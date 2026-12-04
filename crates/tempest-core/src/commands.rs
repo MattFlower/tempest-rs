@@ -103,6 +103,9 @@ pub const COMMANDS: &[Command] = &[
     // takes this id to show the view, and leaves it out of the palette.
     command("pr-dashboard", "Show Code Review", View, None, false),
     command("close-tab", "Close Tab", Tabs, Some("cmd+w"), false),
+    command("tab.move-to-new-window", "Move Tab to New Window", Tabs, None, false),
+    command("window.new", "New Window", App, Some("cmd+shift+n"), false),
+    command("window.close", "Close Window", App, Some("cmd+shift+w"), false),
     command("split-pane", "Split Pane", Panes, Some("cmd+d"), false),
     command("focus-next", "Focus Next Pane", Panes, Some("cmd+]"), false),
     command("focus-prev", "Focus Previous Pane", Panes, Some("cmd+["), false),

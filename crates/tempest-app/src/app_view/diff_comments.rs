@@ -24,6 +24,7 @@ use tempest_core::vcs::git_changes::{FileDiff, GitHost as _};
 use tempest_core::vcs::jj_changes::exact_file;
 use tempest_history::insights::service::{AgentKind, Request as InsightsRequest};
 
+use super::core::AppCore;
 use super::{AppView, SessionWrite};
 use crate::browser_view::PickAgent;
 use crate::diff_comments_ui::{
@@ -734,188 +735,7 @@ pub(super) fn worktree_agent_candidates(
     found
 }
 
-impl AppView {
-    /// Resolve the live agents in `worktree` and the default recipient id
-    /// (visible beside/in front, else last sent to in this worktree, else any).
-    pub(super) fn resolve_worktree_agents(
-        &self,
-        worktree: &str,
-        cx: &gpui_kit::App,
-    ) -> (Vec<PickAgent>, Option<String>, PaneTabKind) {
-        let default_new_agent = self
-            .config
-            .default_pane_kind
-            .filter(|kind| kind.is_agent())
-            .unwrap_or(PaneTabKind::Claude);
-        let Some(tree) = self.trees.get(worktree) else {
-            return (Vec::new(), None, default_new_agent);
-        };
-        let mut local_alive = HashSet::new();
-        if self.host.is_none() {
-            for ((wt, id), tv) in &self.terminals {
-                if wt == worktree && tv.read(cx).exit_code().is_none() {
-                    local_alive.insert(id.clone());
-                }
-            }
-        }
-        let focused = self.focused_panes.get(worktree).map(String::as_str);
-        let remote_machine = hosts::parse_host_path(worktree).and_then(|(machine, _)| {
-            let target = self.machine_target(machine)?.to_owned();
-            let id = self.machine_id(machine).map(str::to_owned);
-            Some((target, id))
-        });
-        let found = worktree_agent_candidates(
-            worktree,
-            tree,
-            focused,
-            &self.hosted,
-            &local_alive,
-            remote_machine,
-        );
-        let candidates: Vec<Candidate> = found.iter().map(|(_, c)| c.clone()).collect();
-        let last = self.diff_comments.last_agent_id(worktree);
-        let default_id = default_target(&candidates, last).map(str::to_owned);
-        let agents = found.into_iter().map(|(agent, _)| agent).collect();
-        (agents, default_id, default_new_agent)
-    }
-
-    /// Build the current session-insights request for `worktree` (for the
-    /// "This Session" diff scope in GitView and JjView).
-    pub(super) fn session_request_for(&self, worktree: &str) -> Option<InsightsRequest> {
-        let agent_kind = |kind: PaneTabKind| match kind {
-            PaneTabKind::Claude => Some(AgentKind::Claude),
-            PaneTabKind::Codex => Some(AgentKind::Codex),
-            PaneTabKind::Pi => Some(AgentKind::Pi),
-            PaneTabKind::Antigravity => Some(AgentKind::Antigravity),
-            _ => None,
-        };
-        let tree = self.trees.get(worktree)?;
-        let agents: Vec<&PaneTab> = tree
-            .all_panes()
-            .into_iter()
-            .flat_map(|pane| &pane.tabs)
-            .filter(|tab| agent_kind(tab.kind).is_some())
-            .collect();
-        let focused = self
-            .focused_panes
-            .get(worktree)
-            .and_then(|id| tree.find_pane(id))
-            .or_else(|| tree.all_panes().into_iter().next());
-        let in_front = focused.and_then(|pane| pane.selected_tab()).map(|tab| tab.id.as_str());
-        let last = self.session_panel_tabs.get(worktree).map(String::as_str);
-        let tab = agents
-            .iter()
-            .find(|tab| Some(tab.id.as_str()) == in_front)
-            .or_else(|| agents.iter().find(|tab| Some(tab.id.as_str()) == last))
-            .or(agents.first())
-            .copied()?;
-        Some(InsightsRequest {
-            workspace_path: worktree.to_owned(),
-            agent_kind: agent_kind(tab.kind),
-            session_id: tab.session_id.clone(),
-        })
-    }
-
-    /// Push the latest persisted comments, in-flight lock set, agent list and
-    /// session target into any open Git or jj view for `worktree`.
-    pub(super) fn sync_vcs_comments(&self, worktree: &str, cx: &mut Context<Self>) {
-        let comments = self.diff_comments.comments(worktree).to_vec();
-        let in_flight = self.diff_comments_in_flight.get(worktree).cloned().unwrap_or_default();
-        let (agents, default_id, default_new_agent) = self.resolve_worktree_agents(worktree, cx);
-        let session_request = self.session_request_for(worktree);
-        let unconfirmed = self.unconfirmed_launch_for(worktree);
-        if let Some(view) = self.git_views.get(worktree).cloned() {
-            view.update(cx, |view, cx| {
-                view.set_comments(comments.clone(), cx);
-                view.set_in_flight(in_flight.clone(), cx);
-                view.set_agents(agents.clone(), default_id.clone(), default_new_agent, cx);
-                view.set_session_request(session_request.clone(), cx);
-                view.set_unconfirmed_launch(unconfirmed.clone(), cx);
-            });
-        }
-        if let Some(view) = self.jj_views.get(worktree).cloned() {
-            view.update(cx, |view, cx| {
-                view.set_comments(comments, cx);
-                view.set_in_flight(in_flight, cx);
-                view.set_agents(agents, default_id, default_new_agent, cx);
-                view.set_session_request(session_request, cx);
-                view.set_unconfirmed_launch(unconfirmed, cx);
-            });
-        }
-    }
-
-    fn unconfirmed_launch_for(&self, worktree: &str) -> Option<(String, String)> {
-        self.pending_launch_comments.iter().find_map(|(id, pending)| {
-            (pending.worktree == worktree && pending.started)
-                .then(|| (id.clone(), pending.recipient_label.clone()))
-        })
-    }
-
-    fn set_vcs_unconfirmed_launch(
-        &self,
-        worktree: &str,
-        launch: Option<(String, String)>,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(view) = self.git_views.get(worktree).cloned() {
-            view.update(cx, |view, cx| view.set_unconfirmed_launch(launch.clone(), cx));
-        }
-        if let Some(view) = self.jj_views.get(worktree).cloned() {
-            view.update(cx, |view, cx| view.set_unconfirmed_launch(launch, cx));
-        }
-    }
-
-    fn sync_vcs_in_flight(&self, worktree: &str, cx: &mut Context<Self>) {
-        let in_flight = self.diff_comments_in_flight.get(worktree).cloned().unwrap_or_default();
-        if let Some(view) = self.git_views.get(worktree).cloned() {
-            view.update(cx, |view, cx| view.set_in_flight(in_flight.clone(), cx));
-        }
-        if let Some(view) = self.jj_views.get(worktree).cloned() {
-            view.update(cx, |view, cx| view.set_in_flight(in_flight, cx));
-        }
-    }
-
-    /// Push an updated active session target into any open Git or jj view for `worktree`.
-    pub(super) fn sync_vcs_session(&self, worktree: &str, cx: &mut Context<Self>) {
-        let session_request = self.session_request_for(worktree);
-        if let Some(view) = self.git_views.get(worktree).cloned() {
-            view.update(cx, |view, cx| view.set_session_request(session_request.clone(), cx));
-        }
-        if let Some(view) = self.jj_views.get(worktree).cloned() {
-            view.update(cx, |view, cx| view.set_session_request(session_request, cx));
-        }
-    }
-
-    /// Refresh only the candidate agents list for `worktree`'s open VCS view.
-    pub(super) fn sync_vcs_agents(&self, worktree: &str, cx: &mut Context<Self>) {
-        let (agents, default_id, default_new_agent) = self.resolve_worktree_agents(worktree, cx);
-        if let Some(view) = self.git_views.get(worktree).cloned() {
-            view.update(cx, |view, cx| {
-                view.set_agents(agents.clone(), default_id.clone(), default_new_agent, cx);
-            });
-        }
-        if let Some(view) = self.jj_views.get(worktree).cloned() {
-            view.update(cx, |view, cx| {
-                view.set_agents(agents, default_id, default_new_agent, cx);
-            });
-        }
-    }
-
-    fn set_vcs_sending(
-        &self,
-        worktree: &str,
-        sending: bool,
-        error: Option<String>,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(view) = self.git_views.get(worktree).cloned() {
-            view.update(cx, |view, cx| view.set_sending(sending, error.clone(), cx));
-        }
-        if let Some(view) = self.jj_views.get(worktree).cloned() {
-            view.update(cx, |view, cx| view.set_sending(sending, error, cx));
-        }
-    }
-
+impl AppCore {
     fn numbered_comments_write(
         number: u64,
         written: Arc<parking_lot::Mutex<u64>>,
@@ -994,7 +814,7 @@ impl AppView {
                     }
                     Err(error) => {
                         this.diff_comments_dirty = true;
-                        this.notice = Some(format!("Could not save diff comments: {error}"));
+                        this.show_notice(format!("Could not save diff comments: {error}"), cx);
                         cx.notify();
                     }
                 }
@@ -1003,86 +823,59 @@ impl AppView {
         .detach();
     }
 
-    /// Handle a comment action emitted by `GitView` or `JjView`.
-    pub(super) fn handle_diff_comment_action(
-        &mut self,
-        worktree: String,
-        action: DiffCommentAction,
-        window: &mut Window,
+    pub(super) fn broadcast_vcs_comments(&self, worktree: &str, cx: &mut Context<Self>) {
+        let views: Vec<_> = self.windows.iter().map(|w| w.view.clone()).collect();
+        let worktree = worktree.to_owned();
+        cx.defer(move |cx| {
+            for view in views {
+                let _ = view.update(cx, |app, cx| app.sync_vcs_comments(&worktree, cx));
+            }
+        });
+    }
+
+    pub(super) fn broadcast_vcs_sending(
+        &self,
+        worktree: &str,
+        sending: bool,
+        error: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        match action {
-            DiffCommentAction::Add(new) => {
-                self.diff_comments.add_comment(&worktree, new, now_ms());
-                self.save_diff_comments(cx);
-                self.sync_vcs_comments(&worktree, cx);
-                cx.notify();
+        let views: Vec<_> = self.windows.iter().map(|w| w.view.clone()).collect();
+        let worktree = worktree.to_owned();
+        cx.defer(move |cx| {
+            for view in views {
+                let _ = view.update(cx, |app, cx| {
+                    app.set_vcs_sending(&worktree, sending, error.clone(), cx);
+                });
             }
-            DiffCommentAction::Edit { id, body } => {
-                if self.diff_comments_in_flight.get(&worktree).is_some_and(|ids| ids.contains(&id))
-                {
-                    return;
-                }
-                if self.diff_comments.edit_comment(&worktree, &id, body, now_ms()) {
-                    self.save_diff_comments(cx);
-                    self.sync_vcs_comments(&worktree, cx);
-                    cx.notify();
-                }
+        });
+    }
+
+    pub(super) fn broadcast_vcs_unconfirmed_launch(
+        &self,
+        worktree: &str,
+        launch: Option<(String, String)>,
+        cx: &mut Context<Self>,
+    ) {
+        let views: Vec<_> = self.windows.iter().map(|w| w.view.clone()).collect();
+        let worktree = worktree.to_owned();
+        cx.defer(move |cx| {
+            for view in views {
+                let _ = view.update(cx, |app, cx| {
+                    app.set_vcs_unconfirmed_launch(&worktree, launch.clone(), cx);
+                });
             }
-            DiffCommentAction::Delete { id } => {
-                if self.diff_comments_in_flight.get(&worktree).is_some_and(|ids| ids.contains(&id))
-                {
-                    return;
-                }
-                if self.diff_comments.delete_comment(&worktree, &id) {
-                    self.save_diff_comments(cx);
-                    self.sync_vcs_comments(&worktree, cx);
-                    cx.notify();
-                }
+        });
+    }
+
+    pub(super) fn broadcast_vcs_in_flight(&self, worktree: &str, cx: &mut Context<Self>) {
+        let views: Vec<_> = self.windows.iter().map(|w| w.view.clone()).collect();
+        let worktree = worktree.to_owned();
+        cx.defer(move |cx| {
+            for view in views {
+                let _ = view.update(cx, |app, cx| app.sync_vcs_in_flight(&worktree, cx));
             }
-            DiffCommentAction::RebindScope { id, scope } => {
-                if self.diff_comments_in_flight.get(&worktree).is_some_and(|ids| ids.contains(&id))
-                {
-                    return;
-                }
-                if self.diff_comments.rebind_scope(&worktree, &id, scope, now_ms()) {
-                    self.save_diff_comments(cx);
-                    self.sync_vcs_comments(&worktree, cx);
-                    cx.notify();
-                }
-            }
-            DiffCommentAction::Reconciled(updates) => {
-                let locked = self.diff_comments_in_flight.get(&worktree);
-                let allowed: Vec<ReconciledComment> = updates
-                    .into_iter()
-                    .filter(|u| locked.is_none_or(|ids| !ids.contains(&u.id)))
-                    .collect();
-                if !allowed.is_empty() && self.diff_comments.apply_reconciled(&worktree, &allowed) {
-                    self.save_diff_comments(cx);
-                    self.sync_vcs_comments(&worktree, cx);
-                    cx.notify();
-                }
-            }
-            DiffCommentAction::RequestAgents => {
-                self.sync_vcs_agents(&worktree, cx);
-            }
-            DiffCommentAction::ClearSent => {
-                if self.diff_comments.clear_sent(&worktree) > 0 {
-                    self.save_diff_comments(cx);
-                    self.sync_vcs_comments(&worktree, cx);
-                    cx.notify();
-                }
-            }
-            DiffCommentAction::SendPending { recipient } => {
-                self.send_diff_comments(worktree, recipient, window, cx);
-            }
-            DiffCommentAction::ConfirmLaunchSent { terminal_id } => {
-                self.succeed_pending_launch_comments(&terminal_id, cx);
-            }
-            DiffCommentAction::DismissLaunchPending { terminal_id } => {
-                self.dismiss_pending_launch_comments(&terminal_id, cx);
-            }
-        }
+        });
     }
 
     /// Record that a newly created terminal process / hosted PTY has started.
@@ -1109,14 +902,17 @@ impl AppView {
             None
         };
         if let Some((worktree, label)) = started {
-            self.set_vcs_unconfirmed_launch(
+            self.broadcast_vcs_unconfirmed_launch(
                 &worktree,
                 Some((terminal_id.to_owned(), label.clone())),
                 cx,
             );
-            self.notice = Some(format!(
-                "Started {label} — delivery unconfirmed. Resolve in the comments tray once ready."
-            ));
+            self.show_notice(
+                format!(
+                    "Started {label} — delivery unconfirmed. Resolve in the comments tray once ready."
+                ),
+                cx,
+            );
             cx.notify();
         }
     }
@@ -1151,10 +947,13 @@ impl AppView {
         self.first_prompts.remove(&(pending.worktree.clone(), terminal_id.to_owned()));
         self.diff_comments_sending.remove(&pending.worktree);
         self.diff_comments_in_flight.remove(&pending.worktree);
-        self.set_vcs_sending(&pending.worktree, false, None, cx);
-        self.set_vcs_unconfirmed_launch(&pending.worktree, None, cx);
-        self.sync_vcs_comments(&pending.worktree, cx);
-        self.notice = Some("Kept diff comments pending so you can edit or resend them.".to_owned());
+        self.broadcast_vcs_sending(&pending.worktree, false, None, cx);
+        self.broadcast_vcs_unconfirmed_launch(&pending.worktree, None, cx);
+        self.broadcast_vcs_comments(&pending.worktree, cx);
+        self.show_notice(
+            "Kept diff comments pending so you can edit or resend them.".to_owned(),
+            cx,
+        );
         cx.notify();
     }
 
@@ -1202,12 +1001,14 @@ impl AppView {
             now_ms(),
         );
         self.save_diff_comments(cx);
-        self.set_vcs_sending(&pending.worktree, false, None, cx);
-        self.set_vcs_unconfirmed_launch(&pending.worktree, None, cx);
-        self.sync_vcs_comments(&pending.worktree, cx);
+        self.broadcast_vcs_sending(&pending.worktree, false, None, cx);
+        self.broadcast_vcs_unconfirmed_launch(&pending.worktree, None, cx);
+        self.broadcast_vcs_comments(&pending.worktree, cx);
         let plural = if marked == 1 { "comment" } else { "comments" };
-        self.notice =
-            Some(format!("Started {} with {marked} diff {plural}.", pending.recipient_label));
+        self.show_notice(
+            format!("Started {} with {marked} diff {plural}.", pending.recipient_label),
+            cx,
+        );
         cx.notify();
     }
 
@@ -1226,11 +1027,371 @@ impl AppView {
         self.first_prompts.remove(&(pending.worktree.clone(), terminal_id.to_owned()));
         self.diff_comments_sending.remove(&pending.worktree);
         self.diff_comments_in_flight.remove(&pending.worktree);
-        self.set_vcs_sending(&pending.worktree, false, Some(error.clone()), cx);
-        self.set_vcs_unconfirmed_launch(&pending.worktree, None, cx);
-        self.sync_vcs_comments(&pending.worktree, cx);
-        self.notice = Some(error);
+        self.broadcast_vcs_sending(&pending.worktree, false, Some(error.clone()), cx);
+        self.broadcast_vcs_unconfirmed_launch(&pending.worktree, None, cx);
+        self.broadcast_vcs_comments(&pending.worktree, cx);
+        self.show_notice(error, cx);
         cx.notify();
+    }
+}
+
+impl AppView {
+    /// Resolve the live agents in `worktree` and the default recipient id
+    /// (visible beside/in front, else last sent to in this worktree, else any).
+    pub(super) fn resolve_worktree_agents(
+        &self,
+        worktree: &str,
+        cx: &gpui_kit::App,
+    ) -> (Vec<PickAgent>, Option<String>, PaneTabKind) {
+        let core = self.core.read(cx);
+        let default_new_agent = core
+            .config
+            .default_pane_kind
+            .filter(|kind| kind.is_agent())
+            .unwrap_or(PaneTabKind::Claude);
+        let mut local_alive = HashSet::new();
+        if core.host.is_none() {
+            for ((wt, id), tv) in &core.terminals {
+                if wt == worktree && tv.read(cx).exit_code().is_none() {
+                    local_alive.insert(id.clone());
+                }
+            }
+        }
+        let focused = self.focused_panes.get(worktree).map(String::as_str);
+        let remote_machine = hosts::parse_host_path(worktree).and_then(|(machine, _)| {
+            let target = core.machine_target(machine)?.to_owned();
+            let id = core.machine_id(machine).map(str::to_owned);
+            Some((target, id))
+        });
+        let mut found = Vec::new();
+        let mut seen_ids = HashSet::new();
+        if let Some(tree) = core.trees.get(worktree) {
+            for (agent, cand) in worktree_agent_candidates(
+                worktree,
+                tree,
+                focused,
+                &core.hosted,
+                &local_alive,
+                remote_machine.clone(),
+            ) {
+                if seen_ids.insert(agent.id.clone()) {
+                    found.push((agent, cand));
+                }
+            }
+        }
+        for win in &core.windows {
+            if win.detached
+                && win.worktree.as_deref() == Some(worktree)
+                && let Some(tree) = &win.detached_tree
+            {
+                for (agent, cand) in worktree_agent_candidates(
+                    worktree,
+                    tree,
+                    None,
+                    &core.hosted,
+                    &local_alive,
+                    remote_machine.clone(),
+                ) {
+                    if seen_ids.insert(agent.id.clone()) {
+                        found.push((agent, cand));
+                    }
+                }
+            }
+        }
+        if found.is_empty() {
+            return (Vec::new(), None, default_new_agent);
+        }
+        let candidates: Vec<Candidate> = found.iter().map(|(_, c)| c.clone()).collect();
+        let last = core.diff_comments.last_agent_id(worktree);
+        let default_id = default_target(&candidates, last).map(str::to_owned);
+        let agents = found.into_iter().map(|(agent, _)| agent).collect();
+        (agents, default_id, default_new_agent)
+    }
+
+    /// Build the current session-insights request for `worktree` (for the
+    /// "This Session" diff scope in GitView and JjView).
+    pub(super) fn session_request_for(
+        &self,
+        worktree: &str,
+        cx: &gpui_kit::App,
+    ) -> Option<InsightsRequest> {
+        let agent_kind = |kind: PaneTabKind| match kind {
+            PaneTabKind::Claude => Some(AgentKind::Claude),
+            PaneTabKind::Codex => Some(AgentKind::Codex),
+            PaneTabKind::Pi => Some(AgentKind::Pi),
+            PaneTabKind::Antigravity => Some(AgentKind::Antigravity),
+            _ => None,
+        };
+        let core = self.core.read(cx);
+        let tree = core.trees.get(worktree)?;
+        let agents: Vec<&PaneTab> = tree
+            .all_panes()
+            .into_iter()
+            .flat_map(|pane| &pane.tabs)
+            .filter(|tab| agent_kind(tab.kind).is_some())
+            .collect();
+        let focused = self
+            .focused_panes
+            .get(worktree)
+            .and_then(|id| tree.find_pane(id))
+            .or_else(|| tree.all_panes().into_iter().next());
+        let in_front = focused.and_then(|pane| pane.selected_tab()).map(|tab| tab.id.as_str());
+        let last = self.session_panel_tabs.get(worktree).map(String::as_str);
+        let tab = agents
+            .iter()
+            .find(|tab| Some(tab.id.as_str()) == in_front)
+            .or_else(|| agents.iter().find(|tab| Some(tab.id.as_str()) == last))
+            .or(agents.first())
+            .copied()?;
+        Some(InsightsRequest {
+            workspace_path: worktree.to_owned(),
+            agent_kind: agent_kind(tab.kind),
+            session_id: tab.session_id.clone(),
+        })
+    }
+
+    /// Push the latest persisted comments, in-flight lock set, agent list and
+    /// session target into any open Git or jj view for `worktree`.
+    pub(super) fn sync_vcs_comments(&self, worktree: &str, cx: &mut Context<Self>) {
+        let (comments, in_flight, unconfirmed) = {
+            let core = self.core.read(cx);
+            (
+                core.diff_comments.comments(worktree).to_vec(),
+                core.diff_comments_in_flight.get(worktree).cloned().unwrap_or_default(),
+                self.unconfirmed_launch_for(worktree, cx),
+            )
+        };
+        let (agents, default_id, default_new_agent) = self.resolve_worktree_agents(worktree, cx);
+        let session_request = self.session_request_for(worktree, cx);
+        if let Some(view) = self.git_views.get(worktree).cloned() {
+            view.update(cx, |view, cx| {
+                view.set_comments(comments.clone(), cx);
+                view.set_in_flight(in_flight.clone(), cx);
+                view.set_agents(agents.clone(), default_id.clone(), default_new_agent, cx);
+                view.set_session_request(session_request.clone(), cx);
+                view.set_unconfirmed_launch(unconfirmed.clone(), cx);
+            });
+        }
+        if let Some(view) = self.jj_views.get(worktree).cloned() {
+            view.update(cx, |view, cx| {
+                view.set_comments(comments, cx);
+                view.set_in_flight(in_flight, cx);
+                view.set_agents(agents, default_id, default_new_agent, cx);
+                view.set_session_request(session_request, cx);
+                view.set_unconfirmed_launch(unconfirmed, cx);
+            });
+        }
+    }
+
+    fn unconfirmed_launch_for(
+        &self,
+        worktree: &str,
+        cx: &gpui_kit::App,
+    ) -> Option<(String, String)> {
+        self.core.read(cx).pending_launch_comments.iter().find_map(|(id, pending)| {
+            (pending.worktree == worktree && pending.started)
+                .then(|| (id.clone(), pending.recipient_label.clone()))
+        })
+    }
+
+    pub(super) fn set_vcs_unconfirmed_launch(
+        &self,
+        worktree: &str,
+        launch: Option<(String, String)>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(view) = self.git_views.get(worktree).cloned() {
+            view.update(cx, |view, cx| view.set_unconfirmed_launch(launch.clone(), cx));
+        }
+        if let Some(view) = self.jj_views.get(worktree).cloned() {
+            view.update(cx, |view, cx| view.set_unconfirmed_launch(launch, cx));
+        }
+    }
+
+    pub(super) fn sync_vcs_in_flight(&self, worktree: &str, cx: &mut Context<Self>) {
+        let in_flight =
+            self.core.read(cx).diff_comments_in_flight.get(worktree).cloned().unwrap_or_default();
+        if let Some(view) = self.git_views.get(worktree).cloned() {
+            view.update(cx, |view, cx| view.set_in_flight(in_flight.clone(), cx));
+        }
+        if let Some(view) = self.jj_views.get(worktree).cloned() {
+            view.update(cx, |view, cx| view.set_in_flight(in_flight, cx));
+        }
+    }
+
+    /// Push an updated active session target into any open Git or jj view for `worktree`.
+    pub(super) fn sync_vcs_session(&self, worktree: &str, cx: &mut Context<Self>) {
+        let session_request = self.session_request_for(worktree, cx);
+        if let Some(view) = self.git_views.get(worktree).cloned() {
+            view.update(cx, |view, cx| view.set_session_request(session_request.clone(), cx));
+        }
+        if let Some(view) = self.jj_views.get(worktree).cloned() {
+            view.update(cx, |view, cx| view.set_session_request(session_request, cx));
+        }
+    }
+
+    /// Refresh only the candidate agents list for `worktree`'s open VCS view.
+    pub(super) fn sync_vcs_agents(&self, worktree: &str, cx: &mut Context<Self>) {
+        let (agents, default_id, default_new_agent) = self.resolve_worktree_agents(worktree, cx);
+        if let Some(view) = self.git_views.get(worktree).cloned() {
+            view.update(cx, |view, cx| {
+                view.set_agents(agents.clone(), default_id.clone(), default_new_agent, cx);
+            });
+        }
+        if let Some(view) = self.jj_views.get(worktree).cloned() {
+            view.update(cx, |view, cx| {
+                view.set_agents(agents, default_id, default_new_agent, cx);
+            });
+        }
+    }
+
+    pub(super) fn set_vcs_sending(
+        &self,
+        worktree: &str,
+        sending: bool,
+        error: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(view) = self.git_views.get(worktree).cloned() {
+            view.update(cx, |view, cx| view.set_sending(sending, error.clone(), cx));
+        }
+        if let Some(view) = self.jj_views.get(worktree).cloned() {
+            view.update(cx, |view, cx| view.set_sending(sending, error, cx));
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn diff_comments_for_quit(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<SessionWrite> {
+        self.core.update(cx, |core, _| core.diff_comments_for_quit())
+    }
+
+    #[cfg(test)]
+    pub(super) fn save_diff_comments(&mut self, cx: &mut Context<Self>) {
+        self.core.update(cx, |core, cx| core.save_diff_comments(cx));
+    }
+
+    #[cfg(test)]
+    pub(super) fn confirm_hosted_agent_ready(
+        &mut self,
+        worktree_path: &str,
+        terminal_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.core.update(cx, |core, cx| {
+            core.confirm_hosted_agent_ready(worktree_path, terminal_id, cx);
+        });
+    }
+
+    /// Handle a comment action emitted by `GitView` or `JjView`.
+    pub(super) fn handle_diff_comment_action(
+        &mut self,
+        worktree: String,
+        action: DiffCommentAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            DiffCommentAction::Add(new) => {
+                self.core.update(cx, |core, cx| {
+                    core.diff_comments.add_comment(&worktree, new, now_ms());
+                    core.save_diff_comments(cx);
+                    core.broadcast_vcs_comments(&worktree, cx);
+                    cx.notify();
+                });
+            }
+            DiffCommentAction::Edit { id, body } => {
+                self.core.update(cx, |core, cx| {
+                    if core
+                        .diff_comments_in_flight
+                        .get(&worktree)
+                        .is_some_and(|ids| ids.contains(&id))
+                    {
+                        return;
+                    }
+                    if core.diff_comments.edit_comment(&worktree, &id, body, now_ms()) {
+                        core.save_diff_comments(cx);
+                        core.broadcast_vcs_comments(&worktree, cx);
+                        cx.notify();
+                    }
+                });
+            }
+            DiffCommentAction::Delete { id } => {
+                self.core.update(cx, |core, cx| {
+                    if core
+                        .diff_comments_in_flight
+                        .get(&worktree)
+                        .is_some_and(|ids| ids.contains(&id))
+                    {
+                        return;
+                    }
+                    if core.diff_comments.delete_comment(&worktree, &id) {
+                        core.save_diff_comments(cx);
+                        core.broadcast_vcs_comments(&worktree, cx);
+                        cx.notify();
+                    }
+                });
+            }
+            DiffCommentAction::RebindScope { id, scope } => {
+                self.core.update(cx, |core, cx| {
+                    if core
+                        .diff_comments_in_flight
+                        .get(&worktree)
+                        .is_some_and(|ids| ids.contains(&id))
+                    {
+                        return;
+                    }
+                    if core.diff_comments.rebind_scope(&worktree, &id, scope, now_ms()) {
+                        core.save_diff_comments(cx);
+                        core.broadcast_vcs_comments(&worktree, cx);
+                        cx.notify();
+                    }
+                });
+            }
+            DiffCommentAction::Reconciled(updates) => {
+                self.core.update(cx, |core, cx| {
+                    let locked = core.diff_comments_in_flight.get(&worktree);
+                    let allowed: Vec<ReconciledComment> = updates
+                        .into_iter()
+                        .filter(|u| locked.is_none_or(|ids| !ids.contains(&u.id)))
+                        .collect();
+                    if !allowed.is_empty()
+                        && core.diff_comments.apply_reconciled(&worktree, &allowed)
+                    {
+                        core.save_diff_comments(cx);
+                        core.broadcast_vcs_comments(&worktree, cx);
+                        cx.notify();
+                    }
+                });
+            }
+            DiffCommentAction::RequestAgents => {
+                self.sync_vcs_agents(&worktree, cx);
+            }
+            DiffCommentAction::ClearSent => {
+                self.core.update(cx, |core, cx| {
+                    if core.diff_comments.clear_sent(&worktree) > 0 {
+                        core.save_diff_comments(cx);
+                        core.broadcast_vcs_comments(&worktree, cx);
+                        cx.notify();
+                    }
+                });
+            }
+            DiffCommentAction::SendPending { recipient } => {
+                self.send_diff_comments(worktree, recipient, window, cx);
+            }
+            DiffCommentAction::ConfirmLaunchSent { terminal_id } => {
+                self.core.update(cx, |core, cx| {
+                    core.succeed_pending_launch_comments(&terminal_id, cx);
+                });
+            }
+            DiffCommentAction::DismissLaunchPending { terminal_id } => {
+                self.core.update(cx, |core, cx| {
+                    core.dismiss_pending_launch_comments(&terminal_id, cx);
+                });
+            }
+        }
     }
 
     /// Reconcile every pending diff comment in `worktree` against its saved
@@ -1242,33 +1403,40 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.diff_comments_sending.contains(&worktree) {
-            return;
-        }
-        let initial_pending: Vec<DiffComment> =
-            self.diff_comments.pending_comments(&worktree).into_iter().cloned().collect();
+        let initial_pending: Vec<DiffComment> = {
+            let core = self.core.read(cx);
+            if core.diff_comments_sending.contains(&worktree) {
+                return;
+            }
+            core.diff_comments.pending_comments(&worktree).into_iter().cloned().collect()
+        };
         if initial_pending.is_empty() {
             self.notice = Some("No pending diff comments to send.".to_owned());
             cx.notify();
             return;
         }
         let locked_ids: HashSet<String> = initial_pending.iter().map(|c| c.id.clone()).collect();
-        self.diff_comments_sending.insert(worktree.clone());
-        self.diff_comments_in_flight.insert(worktree.clone(), locked_ids.clone());
-        self.set_vcs_sending(&worktree, true, None, cx);
-        self.sync_vcs_in_flight(&worktree, cx);
+        self.core.update(cx, |core, cx| {
+            core.diff_comments_sending.insert(worktree.clone());
+            core.diff_comments_in_flight.insert(worktree.clone(), locked_ids.clone());
+            core.broadcast_vcs_sending(&worktree, true, None, cx);
+            core.broadcast_vcs_in_flight(&worktree, cx);
+        });
 
-        let reconcile_env = ReconcileEnv {
-            worktree: worktree.clone(),
-            vcs_type: self.worktree_vcs(&worktree),
-            git_path: self.config.git_path.clone(),
-            jj_path: self.config.jj_path.clone(),
-            remote_client: self.host.as_ref().map(|host| host.client().clone()),
-            session_source: SessionScopeSource {
-                history: self.history.clone(),
-                service: self.insights_service.clone(),
-                config: self.config.clone(),
-            },
+        let reconcile_env = {
+            let core = self.core.read(cx);
+            ReconcileEnv {
+                worktree: worktree.clone(),
+                vcs_type: core.worktree_vcs(&worktree),
+                git_path: core.config.git_path.clone(),
+                jj_path: core.config.jj_path.clone(),
+                remote_client: core.host.as_ref().map(|host| host.client().clone()),
+                session_source: SessionScopeSource {
+                    history: core.history.clone(),
+                    service: core.insights_service.clone(),
+                    config: core.config.clone(),
+                },
+            }
         };
 
         cx.spawn_in(window, async move |this, cx| {
@@ -1280,22 +1448,28 @@ impl AppView {
                 let updates = match reconciled {
                     Ok(updates) => updates,
                     Err(reason) => {
-                        this.diff_comments_sending.remove(&worktree);
-                        this.diff_comments_in_flight.remove(&worktree);
-                        this.set_vcs_sending(&worktree, false, Some(reason.clone()), cx);
-                        this.sync_vcs_in_flight(&worktree, cx);
+                        this.core.update(cx, |core, cx| {
+                            core.diff_comments_sending.remove(&worktree);
+                            core.diff_comments_in_flight.remove(&worktree);
+                            core.broadcast_vcs_sending(&worktree, false, Some(reason.clone()), cx);
+                            core.broadcast_vcs_in_flight(&worktree, cx);
+                        });
                         this.notice = Some(reason);
                         cx.notify();
                         return;
                     }
                 };
-                if !updates.is_empty()
-                    && this.diff_comments.apply_reconciled(&worktree, &updates)
-                {
-                    this.save_diff_comments(cx);
-                    this.sync_vcs_comments(&worktree, cx);
+                if !updates.is_empty() {
+                    this.core.update(cx, |core, cx| {
+                        if core.diff_comments.apply_reconciled(&worktree, &updates) {
+                            core.save_diff_comments(cx);
+                            core.broadcast_vcs_comments(&worktree, cx);
+                        }
+                    });
                 }
                 let pending: Vec<DiffComment> = this
+                    .core
+                    .read(cx)
                     .diff_comments
                     .pending_comments(&worktree)
                     .into_iter()
@@ -1304,10 +1478,12 @@ impl AppView {
                     .collect();
                 let pending_refs: Vec<&DiffComment> = pending.iter().collect();
                 let Some(prompt) = format_comments_prompt(&pending_refs) else {
-                    this.diff_comments_sending.remove(&worktree);
-                    this.diff_comments_in_flight.remove(&worktree);
-                    this.set_vcs_sending(&worktree, false, None, cx);
-                    this.sync_vcs_in_flight(&worktree, cx);
+                    this.core.update(cx, |core, cx| {
+                        core.diff_comments_sending.remove(&worktree);
+                        core.diff_comments_in_flight.remove(&worktree);
+                        core.broadcast_vcs_sending(&worktree, false, None, cx);
+                        core.broadcast_vcs_in_flight(&worktree, cx);
+                    });
                     this.notice = Some("No pending diff comments to send.".to_owned());
                     cx.notify();
                     return;
@@ -1321,12 +1497,14 @@ impl AppView {
                     CommentRecipient::StartNew(kind) => {
                         let kind = if kind.is_agent() { kind } else { PaneTabKind::Claude };
                         let label = agent_kind_label(kind);
-                        if hosts::is_host_path(&worktree) && this.host.is_none() {
+                        if hosts::is_host_path(&worktree) && this.core.read(cx).host.is_none() {
                             let err = "Starting an agent on another machine needs herdr-core (hc), which is not running here.".to_owned();
-                            this.diff_comments_sending.remove(&worktree);
-                            this.diff_comments_in_flight.remove(&worktree);
-                            this.set_vcs_sending(&worktree, false, Some(err.clone()), cx);
-                            this.sync_vcs_in_flight(&worktree, cx);
+                            this.core.update(cx, |core, cx| {
+                                core.diff_comments_sending.remove(&worktree);
+                                core.diff_comments_in_flight.remove(&worktree);
+                                core.broadcast_vcs_sending(&worktree, false, Some(err.clone()), cx);
+                                core.broadcast_vcs_in_flight(&worktree, cx);
+                            });
                             this.notice = Some(err);
                             cx.notify();
                             return;
@@ -1334,12 +1512,14 @@ impl AppView {
                         if this.selected.as_deref() != Some(worktree.as_str()) {
                             this.select_worktree(&worktree, window, cx);
                         }
-                        let Some(pane_id) = this.current_pane().map(|pane| pane.id.clone()) else {
+                        let Some(pane_id) = this.current_pane(cx).map(|pane| pane.id.clone()) else {
                             let err = "No pane is open to start an agent in.".to_owned();
-                            this.diff_comments_sending.remove(&worktree);
-                            this.diff_comments_in_flight.remove(&worktree);
-                            this.set_vcs_sending(&worktree, false, Some(err.clone()), cx);
-                            this.sync_vcs_in_flight(&worktree, cx);
+                            this.core.update(cx, |core, cx| {
+                                core.diff_comments_sending.remove(&worktree);
+                                core.diff_comments_in_flight.remove(&worktree);
+                                core.broadcast_vcs_sending(&worktree, false, Some(err.clone()), cx);
+                                core.broadcast_vcs_in_flight(&worktree, cx);
+                            });
                             this.notice = Some(err);
                             cx.notify();
                             return;
@@ -1348,36 +1528,43 @@ impl AppView {
                         tab.terminal_id = default_worktree_tab(Some(kind)).terminal_id;
                         let Some(terminal_id) = tab.terminal_id.clone() else {
                             let err = "Could not allocate a terminal for the new agent.".to_owned();
-                            this.diff_comments_sending.remove(&worktree);
-                            this.diff_comments_in_flight.remove(&worktree);
-                            this.set_vcs_sending(&worktree, false, Some(err.clone()), cx);
-                            this.sync_vcs_in_flight(&worktree, cx);
+                            this.core.update(cx, |core, cx| {
+                                core.diff_comments_sending.remove(&worktree);
+                                core.diff_comments_in_flight.remove(&worktree);
+                                core.broadcast_vcs_sending(&worktree, false, Some(err.clone()), cx);
+                                core.broadcast_vcs_in_flight(&worktree, cx);
+                            });
                             this.notice = Some(err);
                             cx.notify();
                             return;
                         };
                         // Keep the comments Pending and locked until the newly
                         // launched agent confirms readiness or exits cleanly.
-                        this.first_prompts.insert((worktree.clone(), terminal_id.clone()), prompt);
-                        this.pending_launch_comments.insert(
-                            terminal_id,
-                            PendingLaunchComments {
-                                worktree: worktree.clone(),
-                                submitted,
-                                recipient_label: label.to_owned(),
-                                started: false,
-                            },
-                        );
+                        this.core.update(cx, |core, _| {
+                            core.first_prompts
+                                .insert((worktree.clone(), terminal_id.clone()), prompt);
+                            core.pending_launch_comments.insert(
+                                terminal_id,
+                                PendingLaunchComments {
+                                    worktree: worktree.clone(),
+                                    submitted,
+                                    recipient_label: label.to_owned(),
+                                    started: false,
+                                },
+                            );
+                        });
                         this.vcs_mode.remove(&worktree);
                         this.add_tab(&pane_id, tab, window, cx);
                         cx.notify();
                     }
                     CommentRecipient::Running(mut agent) => {
                         let fail_running = |this: &mut Self, err: String, cx: &mut Context<Self>| {
-                            this.diff_comments_sending.remove(&worktree);
-                            this.diff_comments_in_flight.remove(&worktree);
-                            this.set_vcs_sending(&worktree, false, Some(err.clone()), cx);
-                            this.sync_vcs_comments(&worktree, cx);
+                            this.core.update(cx, |core, cx| {
+                                core.diff_comments_sending.remove(&worktree);
+                                core.diff_comments_in_flight.remove(&worktree);
+                                core.broadcast_vcs_sending(&worktree, false, Some(err.clone()), cx);
+                                core.broadcast_vcs_comments(&worktree, cx);
+                            });
                             this.notice = Some(err);
                             cx.notify();
                         };
@@ -1389,14 +1576,16 @@ impl AppView {
                             );
                             return;
                         }
-                        let Some(post) = this.agent_post() else {
+                        let Some(post) = this.core.read(cx).agent_post() else {
                             // Unhosted local terminals cannot confirm delivery:
                             // copy to clipboard and leave the comments Pending.
                             cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(prompt));
-                            this.diff_comments_sending.remove(&worktree);
-                            this.diff_comments_in_flight.remove(&worktree);
-                            this.set_vcs_sending(&worktree, false, None, cx);
-                            this.sync_vcs_in_flight(&worktree, cx);
+                            this.core.update(cx, |core, cx| {
+                                core.diff_comments_sending.remove(&worktree);
+                                core.diff_comments_in_flight.remove(&worktree);
+                                core.broadcast_vcs_sending(&worktree, false, None, cx);
+                                core.broadcast_vcs_in_flight(&worktree, cx);
+                            });
                             this.notice = Some(format!(
                                 "Terminals are not hosted by herdr-core here, so {count} diff {plural} were copied to the clipboard and kept pending."
                             ));
@@ -1407,18 +1596,25 @@ impl AppView {
                         // async reconciliation so an agent that disappeared or
                         // was replaced (or collided across worktrees) can never
                         // receive another worktree's diff comments.
-                        let Some(running) = this.hosted.get(&agent.id).filter(|running| {
-                            hosted_matches_worktree_agent(
-                                running,
-                                &worktree,
-                                agent.kind.as_deref(),
-                                agent.address.as_deref(),
-                            ) && agent
-                                .instance
-                                .as_deref()
-                                .is_none_or(|inst| running.instance.as_deref() == Some(inst))
-                                && agent.created_ms.is_none_or(|ts| running.created_ms == ts)
-                        }) else {
+                        let running = this
+                            .core
+                            .read(cx)
+                            .hosted
+                            .get(&agent.id)
+                            .filter(|running| {
+                                hosted_matches_worktree_agent(
+                                    running,
+                                    &worktree,
+                                    agent.kind.as_deref(),
+                                    agent.address.as_deref(),
+                                ) && agent
+                                    .instance
+                                    .as_deref()
+                                    .is_none_or(|inst| running.instance.as_deref() == Some(inst))
+                                    && agent.created_ms.is_none_or(|ts| running.created_ms == ts)
+                            })
+                            .cloned();
+                        let Some(running) = running else {
                             fail_running(
                                 this,
                                 format!("{} is no longer running.", agent.label),
@@ -1428,9 +1624,14 @@ impl AppView {
                         };
                         let (live_machine_target, live_machine_id) =
                             if let Some((machine, _)) = hosts::parse_host_path(&worktree) {
-                                let Some(live_target) =
-                                    this.machine_target(machine).map(str::to_owned)
-                                else {
+                                let (live_target, live_id) = {
+                                    let core = this.core.read(cx);
+                                    (
+                                        core.machine_target(machine).map(str::to_owned),
+                                        core.machine_id(machine).map(str::to_owned),
+                                    )
+                                };
+                                let Some(live_target) = live_target else {
                                     fail_running(
                                         this,
                                         format!("SSH host {machine} is not connected."),
@@ -1438,7 +1639,6 @@ impl AppView {
                                     );
                                     return;
                                 };
-                                let live_id = this.machine_id(machine).map(str::to_owned);
                                 if agent
                                     .machine_target
                                     .as_deref()
@@ -1475,20 +1675,23 @@ impl AppView {
                                 .spawn(async move { post.post_agent(&agent, &prompt, true) })
                                 .await;
                             let _ = this.update_in(cx, |this, window, cx| {
-                                this.diff_comments_sending.remove(&worktree);
-                                this.diff_comments_in_flight.remove(&worktree);
                                 match posted {
                                     Ok(()) => {
-                                        let marked = this.diff_comments.mark_sent_matching(
-                                            &worktree,
-                                            &submitted,
-                                            Some(&id),
-                                            &label,
-                                            now_ms(),
-                                        );
-                                        this.save_diff_comments(cx);
-                                        this.set_vcs_sending(&worktree, false, None, cx);
-                                        this.sync_vcs_comments(&worktree, cx);
+                                        let marked = this.core.update(cx, |core, cx| {
+                                            core.diff_comments_sending.remove(&worktree);
+                                            core.diff_comments_in_flight.remove(&worktree);
+                                            let marked = core.diff_comments.mark_sent_matching(
+                                                &worktree,
+                                                &submitted,
+                                                Some(&id),
+                                                &label,
+                                                now_ms(),
+                                            );
+                                            core.save_diff_comments(cx);
+                                            core.broadcast_vcs_sending(&worktree, false, None, cx);
+                                            core.broadcast_vcs_comments(&worktree, cx);
+                                            marked
+                                        });
                                         this.vcs_mode.remove(&worktree);
                                         if this.selected.as_deref() == Some(worktree.as_str()) {
                                             this.select_agent_tab(&id, window, cx);
@@ -1504,13 +1707,17 @@ impl AppView {
                                         });
                                     }
                                     Err(why) => {
-                                        this.set_vcs_sending(
-                                            &worktree,
-                                            false,
-                                            Some(why.clone()),
-                                            cx,
-                                        );
-                                        this.sync_vcs_comments(&worktree, cx);
+                                        this.core.update(cx, |core, cx| {
+                                            core.diff_comments_sending.remove(&worktree);
+                                            core.diff_comments_in_flight.remove(&worktree);
+                                            core.broadcast_vcs_sending(
+                                                &worktree,
+                                                false,
+                                                Some(why.clone()),
+                                                cx,
+                                            );
+                                            core.broadcast_vcs_comments(&worktree, cx);
+                                        });
                                         this.notice = Some(why);
                                     }
                                 }
@@ -1534,7 +1741,7 @@ impl AppView {
         if !self.vcs_mode.contains(&path) {
             self.show_vcs_view(&path, window, cx);
         }
-        match self.worktree_vcs(&path) {
+        match self.core.read(cx).worktree_vcs(&path) {
             VcsType::Git => {
                 if let Some(view) = self.git_views.get(&path).cloned() {
                     view.update(cx, |view, cx| view.add_comment_command(window, cx));
@@ -1559,7 +1766,7 @@ impl AppView {
         if !self.vcs_mode.contains(&path) {
             self.show_vcs_view(&path, window, cx);
         }
-        match self.worktree_vcs(&path) {
+        match self.core.read(cx).worktree_vcs(&path) {
             VcsType::Git => {
                 if let Some(view) = self.git_views.get(&path).cloned() {
                     view.update(cx, |view, cx| view.toggle_comments_tray(cx));
@@ -1581,13 +1788,13 @@ impl AppView {
         let Some(path) = self.selected.clone() else {
             return;
         };
-        if self.diff_comments.pending_count(&path) == 0 {
+        if self.core.read(cx).diff_comments.pending_count(&path) == 0 {
             self.notice = Some("No pending diff comments to send.".to_owned());
             cx.notify();
             return;
         }
         self.sync_vcs_agents(&path, cx);
-        let existing_view = match self.worktree_vcs(&path) {
+        let existing_view = match self.core.read(cx).worktree_vcs(&path) {
             VcsType::Git => self
                 .git_views
                 .get(&path)
@@ -1673,15 +1880,24 @@ mod tests {
         }
     }
 
+    fn active_notice(app: &AppView, cx: &gpui_kit::App) -> Option<String> {
+        app.notice.clone().or_else(|| app.core.read(cx).notice.clone())
+    }
+
+    fn clear_notice(app: &mut AppView, cx: &mut Context<AppView>) {
+        app.notice = None;
+        app.core.update(cx, |core, _| core.notice = None);
+    }
+
     fn install_recorder(view: &Entity<AppView>, cx: &mut VisualTestContext) -> Arc<Recorder> {
         let rec = Arc::new(Recorder::default());
         let post: Arc<dyn AgentPost> = rec.clone();
-        view.update(cx, |app, _| app.pick_post = Some(post));
+        view.update(cx, |app, cx| app.core.update(cx, |core, _| core.pick_post = Some(post)));
         rec
     }
 
     /// Add hidden agent tabs behind the shell tab so they are never launched
-    /// locally, with matching entries in `app.hosted`.
+    /// locally, with matching entries in `core.hosted`.
     fn add_hosted_agents(
         view: &Entity<AppView>,
         cx: &mut VisualTestContext,
@@ -1691,9 +1907,10 @@ mod tests {
             .iter()
             .map(|(k, id, label)| (*k, (*id).to_owned(), (*label).to_owned()))
             .collect();
-        view.update(cx, |app, _| {
-            let (path, tree) = app.current_tree().map(|(p, t)| (p.to_owned(), t.clone())).unwrap();
-            let pane_id = app.current_pane().unwrap().id.clone();
+        view.update(cx, |app, cx| {
+            let (path, tree) =
+                app.current_tree(cx).map(|(p, t)| (p.to_owned(), t.clone())).unwrap();
+            let pane_id = app.current_pane(cx).unwrap().id.clone();
             let tree = tree.updating_pane(&pane_id, &|pane| {
                 let mut pane = pane.clone();
                 for (kind, id, label) in &agents {
@@ -1703,16 +1920,18 @@ mod tests {
                 }
                 pane
             });
-            app.trees.insert(path.clone(), tree);
-            for (kind, id, _) in &agents {
-                let mut h = hosted_agent(
-                    &format!("t-{id}"),
-                    agent_kind_id(*kind).unwrap_or("claude"),
-                    "idle",
-                );
-                h.worktree = path.clone();
-                app.hosted.insert(id.clone(), h);
-            }
+            app.core.update(cx, |core, _| {
+                core.trees.insert(path.clone(), tree);
+                for (kind, id, _) in &agents {
+                    let mut h = hosted_agent(
+                        &format!("t-{id}"),
+                        agent_kind_id(*kind).unwrap_or("claude"),
+                        "idle",
+                    );
+                    h.worktree = path.clone();
+                    core.hosted.insert(id.clone(), h);
+                }
+            });
         });
     }
 
@@ -1800,7 +2019,11 @@ mod tests {
         assert!(rec.posted.lock().is_empty());
         assert!(cx.debug_bounds("local-comment-0").is_some());
         assert_eq!(
-            view.read_with(cx, |app, _| app.diff_comments.pending_count(&scratch.worktree)),
+            view.read_with(cx, |app, cx| app
+                .core
+                .read(cx)
+                .diff_comments
+                .pending_count(&scratch.worktree)),
             1
         );
 
@@ -1817,7 +2040,11 @@ mod tests {
         cx.simulate_click(submit_left, Modifiers::none());
         cx.run_until_parked();
         assert_eq!(
-            view.read_with(cx, |app, _| app.diff_comments.pending_count(&scratch.worktree)),
+            view.read_with(cx, |app, cx| app
+                .core
+                .read(cx)
+                .diff_comments
+                .pending_count(&scratch.worktree)),
             2
         );
 
@@ -1835,7 +2062,11 @@ mod tests {
         cx.simulate_click(submit_alpha, Modifiers::none());
         cx.run_until_parked();
         assert_eq!(
-            view.read_with(cx, |app, _| app.diff_comments.pending_count(&scratch.worktree)),
+            view.read_with(cx, |app, cx| app
+                .core
+                .read(cx)
+                .diff_comments
+                .pending_count(&scratch.worktree)),
             3
         );
 
@@ -1867,7 +2098,11 @@ mod tests {
         cx.simulate_click(del_btn, Modifiers::none());
         cx.run_until_parked();
         assert_eq!(
-            view.read_with(cx, |app, _| app.diff_comments.pending_count(&scratch.worktree)),
+            view.read_with(cx, |app, cx| app
+                .core
+                .read(cx)
+                .diff_comments
+                .pending_count(&scratch.worktree)),
             2
         );
 
@@ -1876,13 +2111,26 @@ mod tests {
         let send_btn = cx.debug_bounds("diff-comments-send").unwrap().center();
         cx.simulate_click(send_btn, Modifiers::none());
         eventually(cx, "failed send clears sending flag", |cx| {
-            view.read_with(cx, |app, _| !app.diff_comments_sending.contains(&scratch.worktree))
+            view.read_with(cx, |app, cx| {
+                !app.core.read(cx).diff_comments_sending.contains(&scratch.worktree)
+            })
         });
         assert_eq!(
-            view.read_with(cx, |app, _| app.diff_comments.pending_count(&scratch.worktree)),
+            view.read_with(cx, |app, cx| app
+                .core
+                .read(cx)
+                .diff_comments
+                .pending_count(&scratch.worktree)),
             2
         );
-        assert_eq!(view.read_with(cx, |app, _| app.diff_comments.sent_count(&scratch.worktree)), 0);
+        assert_eq!(
+            view.read_with(cx, |app, cx| app
+                .core
+                .read(cx)
+                .diff_comments
+                .sent_count(&scratch.worktree)),
+            0
+        );
 
         // Now allow send: one batch prompt arrives in file order (alpha.txt then notes.txt)!
         *rec.refuse.lock() = None;
@@ -1903,13 +2151,24 @@ mod tests {
 
         // After sending, comments are kept as Sent, and can be cleared.
         assert_eq!(
-            view.read_with(cx, |app, _| app.diff_comments.pending_count(&scratch.worktree)),
+            view.read_with(cx, |app, cx| app
+                .core
+                .read(cx)
+                .diff_comments
+                .pending_count(&scratch.worktree)),
             0
         );
-        assert_eq!(view.read_with(cx, |app, _| app.diff_comments.sent_count(&scratch.worktree)), 2);
         assert_eq!(
-            view.read_with(cx, |app, _| {
-                app.diff_comments.last_agent_id(&scratch.worktree).map(str::to_owned)
+            view.read_with(cx, |app, cx| app
+                .core
+                .read(cx)
+                .diff_comments
+                .sent_count(&scratch.worktree)),
+            2
+        );
+        assert_eq!(
+            view.read_with(cx, |app, cx| {
+                app.core.read(cx).diff_comments.last_agent_id(&scratch.worktree).map(str::to_owned)
             }),
             Some("agent-claude".to_owned())
         );
@@ -1923,7 +2182,14 @@ mod tests {
                 cx,
             );
         });
-        assert_eq!(view.read_with(cx, |app, _| app.diff_comments.sent_count(&scratch.worktree)), 0);
+        assert_eq!(
+            view.read_with(cx, |app, cx| app
+                .core
+                .read(cx)
+                .diff_comments
+                .sent_count(&scratch.worktree)),
+            0
+        );
     }
 
     #[gpui_kit::test]
@@ -1963,12 +2229,14 @@ mod tests {
         let (restarted, cx2) =
             cx.add_window_view(|window, cx| AppView::with_paths(paths, false, window, cx));
         eventually(cx2, "restarted app loads diff-comments.json", |cx| {
-            restarted.read_with(cx, |app, _| {
-                app.diff_comments_loaded && app.diff_comments.pending_count(&scratch.worktree) == 1
+            restarted.read_with(cx, |app, cx| {
+                let core = app.core.read(cx);
+                core.diff_comments_loaded
+                    && core.diff_comments.pending_count(&scratch.worktree) == 1
             })
         });
-        restarted.read_with(cx2, |app, _| {
-            let comments = app.diff_comments.comments(&scratch.worktree);
+        restarted.read_with(cx2, |app, cx| {
+            let comments = app.core.read(cx).diff_comments.comments(&scratch.worktree);
             assert_eq!(comments.len(), 1);
             assert_eq!(comments[0].body, "Survives restart");
             assert_eq!(comments[0].status, CommentStatus::Pending);
@@ -2003,8 +2271,10 @@ mod tests {
         std::fs::write(scratch.repo.join("notes.txt"), "// a\n// b\none\nTWO\nthree\n").unwrap();
         view.update_in(cx, |app, window, cx| app.run_command("vcs.refresh", window, cx));
         eventually(cx, "comment re-anchored to line 4", |cx| {
-            view.read_with(cx, |app, _| {
-                app.diff_comments
+            view.read_with(cx, |app, cx| {
+                app.core
+                    .read(cx)
+                    .diff_comments
                     .comments(&scratch.worktree)
                     .first()
                     .is_some_and(|c| c.start_line == 4 && c.end_line == 4 && !c.outdated)
@@ -2016,8 +2286,13 @@ mod tests {
             .unwrap();
         view.update_in(cx, |app, window, cx| app.run_command("vcs.refresh", window, cx));
         eventually(cx, "comment marked outdated", |cx| {
-            view.read_with(cx, |app, _| {
-                app.diff_comments.comments(&scratch.worktree).first().is_some_and(|c| c.outdated)
+            view.read_with(cx, |app, cx| {
+                app.core
+                    .read(cx)
+                    .diff_comments
+                    .comments(&scratch.worktree)
+                    .first()
+                    .is_some_and(|c| c.outdated)
             })
         });
         cx.run_until_parked();
@@ -2031,8 +2306,10 @@ mod tests {
         std::fs::write(scratch.repo.join("notes.txt"), "one\nTWO\n").unwrap();
 
         // Missing binary keeps comments pending and reports an error.
-        view.update(cx, |app, _| {
-            app.config.codex_path = Some("/nonexistent/tempest-test-codex".into());
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.config.codex_path = Some("/nonexistent/tempest-test-codex".into());
+            });
         });
 
         let git_view = open_git_view(&view, &scratch.worktree, cx);
@@ -2069,12 +2346,17 @@ mod tests {
             gv.send_comments_command(cx).unwrap();
         });
         eventually(cx, "missing binary notice shown", |cx| {
-            view.read_with(cx, |app, _| {
-                !app.diff_comments_sending.contains(&scratch.worktree) && app.notice.is_some()
+            view.read_with(cx, |app, cx| {
+                !app.core.read(cx).diff_comments_sending.contains(&scratch.worktree)
+                    && active_notice(app, cx).is_some()
             })
         });
         assert_eq!(
-            view.read_with(cx, |app, _| app.diff_comments.pending_count(&scratch.worktree)),
+            view.read_with(cx, |app, cx| app
+                .core
+                .read(cx)
+                .diff_comments
+                .pending_count(&scratch.worktree)),
             1
         );
 
@@ -2095,26 +2377,40 @@ mod tests {
         std::fs::set_permissions(&fake_codex, std::fs::Permissions::from_mode(0o755)).unwrap();
         let zdotdir = scratch.config.join("empty-zdotdir");
         std::fs::create_dir_all(&zdotdir).unwrap();
-        view.update(cx, |app, _| {
-            app.test_zdotdir = Some(zdotdir);
-            app.config.codex_path = Some(fake_codex.to_string_lossy().into_owned());
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.test_zdotdir = Some(zdotdir);
+                core.config.codex_path = Some(fake_codex.to_string_lossy().into_owned());
+            });
         });
 
         git_view.update(cx, |gv, cx| gv.send_comments_command(cx)).unwrap();
         eventually(cx, "codex tab started and marked comment sent", |cx| {
-            view.read_with(cx, |app, _| {
-                app.current_pane()
+            view.read_with(cx, |app, cx| {
+                let core = app.core.read(cx);
+                app.current_pane(cx)
                     .and_then(|p| p.selected_tab())
                     .is_some_and(|t| t.kind == PaneTabKind::Codex)
-                    && app.pending_launch_comments.is_empty()
-                    && !app.diff_comments_sending.contains(&scratch.worktree)
+                    && core.pending_launch_comments.is_empty()
+                    && !core.diff_comments_sending.contains(&scratch.worktree)
             })
         });
         assert_eq!(
-            view.read_with(cx, |app, _| app.diff_comments.pending_count(&scratch.worktree)),
+            view.read_with(cx, |app, cx| app
+                .core
+                .read(cx)
+                .diff_comments
+                .pending_count(&scratch.worktree)),
             0
         );
-        assert_eq!(view.read_with(cx, |app, _| app.diff_comments.sent_count(&scratch.worktree)), 1);
+        assert_eq!(
+            view.read_with(cx, |app, cx| app
+                .core
+                .read(cx)
+                .diff_comments
+                .sent_count(&scratch.worktree)),
+            1
+        );
         eventually(cx, "stand-in codex received the batch prompt", |_| args_out.is_file());
         let received = std::fs::read_to_string(&args_out).unwrap();
         assert!(received.contains("notes.txt"), "{received}");
@@ -2178,10 +2474,10 @@ mod tests {
             scratch._dir.path().join("codex"),
             scratch._dir.path().join("agy"),
         )));
-        view.update(cx, |app, _| {
-            app.insights_service = service;
-            let (path, tree) = app.current_tree().map(|(p, t)| (p.to_owned(), t.clone())).unwrap();
-            let pane_id = app.current_pane().unwrap().id.clone();
+        view.update(cx, |app, cx| {
+            let (path, tree) =
+                app.current_tree(cx).map(|(p, t)| (p.to_owned(), t.clone())).unwrap();
+            let pane_id = app.current_pane(cx).unwrap().id.clone();
             let tree = tree.updating_pane(&pane_id, &|pane| {
                 let mut pane = pane.clone();
                 let mut tab = PaneTab::new(PaneTabKind::Claude, "Claude");
@@ -2190,7 +2486,10 @@ mod tests {
                 pane.tabs.push(tab);
                 pane
             });
-            app.trees.insert(path, tree);
+            app.core.update(cx, |core, _| {
+                core.insights_service = service;
+                core.trees.insert(path, tree);
+            });
         });
 
         let git_view = open_git_view(&view, &scratch.worktree, cx);
@@ -2263,9 +2562,11 @@ mod tests {
         std::fs::set_permissions(&broken_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
         let zdotdir = scratch.config.join("empty-zdotdir");
         std::fs::create_dir_all(&zdotdir).unwrap();
-        view.update(cx, |app, _| {
-            app.test_zdotdir = Some(zdotdir);
-            app.config.claude_path = Some(broken_bin.to_string_lossy().into_owned());
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.test_zdotdir = Some(zdotdir);
+                core.config.claude_path = Some(broken_bin.to_string_lossy().into_owned());
+            });
         });
 
         let git_view = open_git_view(&view, &scratch.worktree, cx);
@@ -2293,17 +2594,29 @@ mod tests {
             gv.send_comments_command(cx).unwrap();
         });
         eventually(cx, "spawn failure clears sending and surfaces error", |cx| {
-            view.read_with(cx, |app, _| {
-                !app.diff_comments_sending.contains(&scratch.worktree)
-                    && app.pending_launch_comments.is_empty()
-                    && app.notice.is_some()
+            view.read_with(cx, |app, cx| {
+                let core = app.core.read(cx);
+                !core.diff_comments_sending.contains(&scratch.worktree)
+                    && core.pending_launch_comments.is_empty()
+                    && active_notice(app, cx).is_some()
             })
         });
         assert_eq!(
-            view.read_with(cx, |app, _| app.diff_comments.pending_count(&scratch.worktree)),
+            view.read_with(cx, |app, cx| app
+                .core
+                .read(cx)
+                .diff_comments
+                .pending_count(&scratch.worktree)),
             1
         );
-        assert_eq!(view.read_with(cx, |app, _| app.diff_comments.sent_count(&scratch.worktree)), 0);
+        assert_eq!(
+            view.read_with(cx, |app, cx| app
+                .core
+                .read(cx)
+                .diff_comments
+                .sent_count(&scratch.worktree)),
+            0
+        );
     }
 
     #[gpui_kit::test]
@@ -2312,24 +2625,26 @@ mod tests {
     ) {
         let (_scratch, view, cx) = app_on_repo(cx);
         let remote = "ssh://devbox/srv/project".to_owned();
-        view.update(cx, |app, _| {
-            app.config.claude_path = Some("/nonexistent/local-claude".to_owned());
-            app.diff_comments.add_comment(
-                &remote,
-                tempest_core::diff_comments::NewDiffComment {
-                    file_path: "lib.rs".to_owned(),
-                    side: DiffSide::Right,
-                    start_line: 1,
-                    end_line: 1,
-                    quoted_lines: Vec::new(),
-                    anchor_lines: vec!["fn main() {}".to_owned()],
-                    context_before: Vec::new(),
-                    context_after: Vec::new(),
-                    body: "Remote review".to_owned(),
-                    scope: Some("working".to_owned()),
-                },
-                1,
-            );
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.config.claude_path = Some("/nonexistent/local-claude".to_owned());
+                core.diff_comments.add_comment(
+                    &remote,
+                    tempest_core::diff_comments::NewDiffComment {
+                        file_path: "lib.rs".to_owned(),
+                        side: DiffSide::Right,
+                        start_line: 1,
+                        end_line: 1,
+                        quoted_lines: Vec::new(),
+                        anchor_lines: vec!["fn main() {}".to_owned()],
+                        context_before: Vec::new(),
+                        context_after: Vec::new(),
+                        body: "Remote review".to_owned(),
+                        scope: Some("working".to_owned()),
+                    },
+                    1,
+                );
+            });
         });
 
         view.update_in(cx, |app, window, cx| {
@@ -2341,17 +2656,24 @@ mod tests {
             );
         });
         eventually(cx, "remote send finishes without host", |cx| {
-            view.read_with(cx, |app, _| {
-                !app.diff_comments_sending.contains(&remote) && app.notice.is_some()
+            view.read_with(cx, |app, cx| {
+                !app.core.read(cx).diff_comments_sending.contains(&remote)
+                    && active_notice(app, cx).is_some()
             })
         });
-        let notice = view.read_with(cx, |app, _| app.notice.clone().unwrap());
+        let notice = view.read_with(cx, |app, cx| active_notice(app, cx).unwrap());
         assert!(
             notice.contains("herdr-core"),
             "should fail on missing host, not local binary: {notice}"
         );
-        assert_eq!(view.read_with(cx, |app, _| app.diff_comments.pending_count(&remote)), 1);
-        assert_eq!(view.read_with(cx, |app, _| app.diff_comments.sent_count(&remote)), 0);
+        assert_eq!(
+            view.read_with(cx, |app, cx| app.core.read(cx).diff_comments.pending_count(&remote)),
+            1
+        );
+        assert_eq!(
+            view.read_with(cx, |app, cx| app.core.read(cx).diff_comments.sent_count(&remote)),
+            0
+        );
     }
 
     #[gpui_kit::test]
@@ -2383,15 +2705,27 @@ mod tests {
         // leaves the comment Pending so Clear Sent cannot discard an undelivered note.
         view.update_in(cx, |app, window, cx| app.run_command("vcs.send-comments", window, cx));
         eventually(cx, "clipboard fallback finishes", |cx| {
-            view.read_with(cx, |app, _| {
-                !app.diff_comments_sending.contains(&scratch.worktree) && app.notice.is_some()
+            view.read_with(cx, |app, cx| {
+                !app.core.read(cx).diff_comments_sending.contains(&scratch.worktree)
+                    && active_notice(app, cx).is_some()
             })
         });
         assert_eq!(
-            view.read_with(cx, |app, _| app.diff_comments.pending_count(&scratch.worktree)),
+            view.read_with(cx, |app, cx| app
+                .core
+                .read(cx)
+                .diff_comments
+                .pending_count(&scratch.worktree)),
             1
         );
-        assert_eq!(view.read_with(cx, |app, _| app.diff_comments.sent_count(&scratch.worktree)), 0);
+        assert_eq!(
+            view.read_with(cx, |app, cx| app
+                .core
+                .read(cx)
+                .diff_comments
+                .sent_count(&scratch.worktree)),
+            0
+        );
         let copied = cx.read_from_clipboard().and_then(|item| item.text()).unwrap_or_default();
         assert!(copied.contains("Needs retry"), "{copied}");
 
@@ -2400,10 +2734,21 @@ mod tests {
         view.update_in(cx, |app, window, cx| app.run_command("vcs.send-comments", window, cx));
         eventually(cx, "retry delivers comment", |_| !rec.posted.lock().is_empty());
         assert_eq!(
-            view.read_with(cx, |app, _| app.diff_comments.pending_count(&scratch.worktree)),
+            view.read_with(cx, |app, cx| app
+                .core
+                .read(cx)
+                .diff_comments
+                .pending_count(&scratch.worktree)),
             0
         );
-        assert_eq!(view.read_with(cx, |app, _| app.diff_comments.sent_count(&scratch.worktree)), 1);
+        assert_eq!(
+            view.read_with(cx, |app, cx| app
+                .core
+                .read(cx)
+                .diff_comments
+                .sent_count(&scratch.worktree)),
+            1
+        );
     }
 
     #[gpui_kit::test]
@@ -2441,16 +2786,16 @@ mod tests {
         click(cx, "local-composer-3-RIGHT-submit", Modifiers::none());
         cx.run_until_parked();
 
-        let (id1, id2) = view.read_with(cx, |app, _| {
-            let cs = app.diff_comments.comments(&scratch.worktree);
+        let (id1, id2) = view.read_with(cx, |app, cx| {
+            let cs = app.core.read(cx).diff_comments.comments(&scratch.worktree);
             (cs[0].id.clone(), cs[1].id.clone())
         });
 
         // Start a send: while in flight (before the async task settles), both
         // UI editing and AppView edit/delete actions on locked IDs are refused.
         view.update_in(cx, |app, window, cx| app.run_command("vcs.send-comments", window, cx));
-        view.read_with(cx, |app, _| {
-            let locked = app.diff_comments_in_flight.get(&scratch.worktree).unwrap();
+        view.read_with(cx, |app, cx| {
+            let locked = app.core.read(cx).diff_comments_in_flight.get(&scratch.worktree).unwrap();
             assert!(locked.contains(&id1) && locked.contains(&id2));
         });
         git_view.update_in(cx, |gv, window, cx| {
@@ -2471,18 +2816,27 @@ mod tests {
                 cx,
             );
         });
-        view.read_with(cx, |app, _| {
-            let cs = app.diff_comments.comments(&scratch.worktree);
+        view.read_with(cx, |app, cx| {
+            let cs = app.core.read(cx).diff_comments.comments(&scratch.worktree);
             assert_eq!(cs.len(), 2);
             assert_eq!(cs[0].body, "First note");
         });
 
         // Finish delivery and verify both comments were delivered as originally written.
         eventually(cx, "send finishes", |cx| {
-            view.read_with(cx, |app, _| !app.diff_comments_sending.contains(&scratch.worktree))
+            view.read_with(cx, |app, cx| {
+                !app.core.read(cx).diff_comments_sending.contains(&scratch.worktree)
+            })
         });
         assert_eq!(rec.posted.lock().len(), 1);
-        assert_eq!(view.read_with(cx, |app, _| app.diff_comments.sent_count(&scratch.worktree)), 2);
+        assert_eq!(
+            view.read_with(cx, |app, cx| app
+                .core
+                .read(cx)
+                .diff_comments
+                .sent_count(&scratch.worktree)),
+            2
+        );
 
         // Now test an intervening mutation during an in-flight StartNew launch:
         // a stand-in agent script sleeps briefly while pending_launch_comments holds
@@ -2493,24 +2847,28 @@ mod tests {
         std::fs::set_permissions(&slow_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
         let zdotdir = scratch.config.join("empty-zdotdir-inflight");
         std::fs::create_dir_all(&zdotdir).unwrap();
-        let (id3, id4) = view.update(cx, |app, _| {
-            app.test_zdotdir = Some(zdotdir);
-            app.config.claude_path = Some(slow_claude.to_string_lossy().into_owned());
-            let make = |line: usize, body: &str| tempest_core::diff_comments::NewDiffComment {
-                file_path: "notes.txt".to_owned(),
-                side: DiffSide::Right,
-                start_line: line,
-                end_line: line,
-                quoted_lines: Vec::new(),
-                anchor_lines: vec![if line == 2 { "TWO" } else { "THREE" }.to_owned()],
-                context_before: Vec::new(),
-                context_after: Vec::new(),
-                body: body.to_owned(),
-                scope: Some("working".to_owned()),
-            };
-            let c3 = app.diff_comments.add_comment(&scratch.worktree, make(2, "Before edit"), 100);
-            let c4 = app.diff_comments.add_comment(&scratch.worktree, make(3, "Unchanged"), 101);
-            (c3.id, c4.id)
+        let (id3, id4) = view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.test_zdotdir = Some(zdotdir);
+                core.config.claude_path = Some(slow_claude.to_string_lossy().into_owned());
+                let make = |line: usize, body: &str| tempest_core::diff_comments::NewDiffComment {
+                    file_path: "notes.txt".to_owned(),
+                    side: DiffSide::Right,
+                    start_line: line,
+                    end_line: line,
+                    quoted_lines: Vec::new(),
+                    anchor_lines: vec![if line == 2 { "TWO" } else { "THREE" }.to_owned()],
+                    context_before: Vec::new(),
+                    context_after: Vec::new(),
+                    body: body.to_owned(),
+                    scope: Some("working".to_owned()),
+                };
+                let c3 =
+                    core.diff_comments.add_comment(&scratch.worktree, make(2, "Before edit"), 100);
+                let c4 =
+                    core.diff_comments.add_comment(&scratch.worktree, make(3, "Unchanged"), 101);
+                (c3.id, c4.id)
+            })
         });
         view.update_in(cx, |app, window, cx| {
             app.send_diff_comments(
@@ -2523,25 +2881,28 @@ mod tests {
         // Wait until the launch batch has snapshotted `submitted` and is waiting
         // on the new terminal to finish starting.
         eventually(cx, "launch batch registered in pending_launch_comments", |cx| {
-            view.read_with(cx, |app, _| !app.pending_launch_comments.is_empty())
+            view.read_with(cx, |app, cx| !app.core.read(cx).pending_launch_comments.is_empty())
         });
         // Simulate an intervening edit to id3 before launch acknowledgement arrives.
-        view.update(cx, |app, _| {
-            assert!(app.diff_comments.edit_comment(
-                &scratch.worktree,
-                &id3,
-                "Edited mid-flight".into(),
-                999,
-            ));
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                assert!(core.diff_comments.edit_comment(
+                    &scratch.worktree,
+                    &id3,
+                    "Edited mid-flight".into(),
+                    999,
+                ));
+            });
         });
         eventually(cx, "launch batch completes", |cx| {
-            view.read_with(cx, |app, _| {
-                app.pending_launch_comments.is_empty()
-                    && !app.diff_comments_sending.contains(&scratch.worktree)
+            view.read_with(cx, |app, cx| {
+                let core = app.core.read(cx);
+                core.pending_launch_comments.is_empty()
+                    && !core.diff_comments_sending.contains(&scratch.worktree)
             })
         });
-        view.read_with(cx, |app, _| {
-            let cs = app.diff_comments.comments(&scratch.worktree);
+        view.read_with(cx, |app, cx| {
+            let cs = app.core.read(cx).diff_comments.comments(&scratch.worktree);
             let c3 = cs.iter().find(|c| c.id == id3).unwrap();
             let c4 = cs.iter().find(|c| c.id == id4).unwrap();
             assert_eq!(c3.status, CommentStatus::Pending);
@@ -2569,17 +2930,21 @@ mod tests {
         };
 
         // Hold the shared generation lock to simulate an older slow write in flight.
-        let lock = view.read_with(cx, |app, _| app.diff_comments_written.clone());
+        let lock = view.read_with(cx, |app, cx| app.core.read(cx).diff_comments_written.clone());
         let guard = lock.lock();
 
         // Schedule snapshot #1 then immediately add comment #2 (snapshot #2)
         // and request the quit flush while snapshot #1 is still blocked.
         let quit_write = view.update(cx, |app, cx| {
-            app.diff_comments.add_comment(&scratch.worktree, new_comment("first"), 10);
+            app.core.update(cx, |core, _| {
+                core.diff_comments.add_comment(&scratch.worktree, new_comment("first"), 10);
+            });
             app.save_diff_comments(cx);
-            app.diff_comments.add_comment(&scratch.worktree, new_comment("second"), 20);
+            app.core.update(cx, |core, _| {
+                core.diff_comments.add_comment(&scratch.worktree, new_comment("second"), 20);
+            });
             app.save_diff_comments(cx);
-            app.diff_comments_for_quit().expect("quit flush write")
+            app.diff_comments_for_quit(cx).expect("quit flush write")
         });
 
         let handle = std::thread::spawn(quit_write);
@@ -2659,8 +3024,10 @@ mod tests {
             }));
             cx.notify();
         });
-        view.update(cx, |app, _| {
-            app.hosted.remove("agent-codex");
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.hosted.remove("agent-codex");
+            });
         });
         view.update_in(cx, |app, window, cx| app.run_command("vcs.send-comments", window, cx));
         cx.run_until_parked();
@@ -2668,7 +3035,11 @@ mod tests {
         // Must NOT silently send to running Claude!
         assert!(rec.posted.lock().is_empty());
         assert_eq!(
-            view.read_with(cx, |app, _| app.diff_comments.pending_count(&scratch.worktree)),
+            view.read_with(cx, |app, cx| app
+                .core
+                .read(cx)
+                .diff_comments
+                .pending_count(&scratch.worktree)),
             1
         );
         git_view.read_with(cx, |gv, _| {
@@ -2678,16 +3049,15 @@ mod tests {
         // Closing VCS view and running the global `vcs.send-comments` shortcut
         // must STILL respect the cached view's explicit selection (both disappeared
         // running agent refusal AND explicit StartNew choice).
-        view.update(cx, |app, _| {
+        view.update(cx, |app, cx| {
             app.vcs_mode.remove(&scratch.worktree);
-            app.notice = None;
+            clear_notice(app, cx);
         });
         view.update_in(cx, |app, window, cx| app.run_command("vcs.send-comments", window, cx));
         cx.run_until_parked();
         assert!(rec.posted.lock().is_empty(), "closed VCS must not fall back to Claude");
         assert!(
-            view.read_with(cx, |app, _| app
-                .notice
+            view.read_with(cx, |app, cx| active_notice(app, cx)
                 .as_deref()
                 .is_some_and(|n| n.contains("no longer running"))),
             "closed VCS refusal must surface notice"
@@ -2701,24 +3071,31 @@ mod tests {
                 .select_recipient(CommentRecipient::StartNew(PaneTabKind::Codex));
             cx.notify();
         });
-        view.update(cx, |app, _| {
+        view.update(cx, |app, cx| {
             app.vcs_mode.remove(&scratch.worktree);
-            app.config.codex_path = Some("/nonexistent/tempest-missing-codex-closed".into());
-            app.notice = None;
+            app.core.update(cx, |core, _| {
+                core.config.codex_path = Some("/nonexistent/tempest-missing-codex-closed".into());
+            });
+            clear_notice(app, cx);
         });
         view.update_in(cx, |app, window, cx| app.run_command("vcs.send-comments", window, cx));
         eventually(
             cx,
             "closed VCS StartNew(Codex) finishes without falling back to Claude",
             |cx| {
-                view.read_with(cx, |app, _| {
-                    !app.diff_comments_sending.contains(&scratch.worktree) && app.notice.is_some()
+                view.read_with(cx, |app, cx| {
+                    !app.core.read(cx).diff_comments_sending.contains(&scratch.worktree)
+                        && active_notice(app, cx).is_some()
                 })
             },
         );
         assert!(rec.posted.lock().is_empty(), "StartNew(Codex) must not post to Claude");
         assert_eq!(
-            view.read_with(cx, |app, _| app.diff_comments.pending_count(&scratch.worktree)),
+            view.read_with(cx, |app, cx| app
+                .core
+                .read(cx)
+                .diff_comments
+                .pending_count(&scratch.worktree)),
             1
         );
     }
@@ -2880,7 +3257,11 @@ mod tests {
         click(cx, "local-composer-0-LEFT-submit", Modifiers::none());
         cx.run_until_parked();
         assert_eq!(
-            view.read_with(cx, |app, _| app.diff_comments.pending_count(&scratch.worktree)),
+            view.read_with(cx, |app, cx| app
+                .core
+                .read(cx)
+                .diff_comments
+                .pending_count(&scratch.worktree)),
             1
         );
 
@@ -2987,25 +3368,27 @@ mod tests {
         std::fs::set_permissions(&slow_fail, std::fs::Permissions::from_mode(0o755)).unwrap();
         let zdotdir = scratch.config.join("empty-zdotdir-delayed");
         std::fs::create_dir_all(&zdotdir).unwrap();
-        view.update(cx, |app, _| {
-            app.test_zdotdir = Some(zdotdir);
-            app.config.claude_path = Some(slow_fail.to_string_lossy().into_owned());
-            app.diff_comments.add_comment(
-                &scratch.worktree,
-                tempest_core::diff_comments::NewDiffComment {
-                    file_path: "notes.txt".to_owned(),
-                    side: DiffSide::Right,
-                    start_line: 2,
-                    end_line: 2,
-                    quoted_lines: Vec::new(),
-                    anchor_lines: vec!["TWO".to_owned()],
-                    context_before: vec!["one".to_owned()],
-                    context_after: Vec::new(),
-                    body: "Must survive delayed failure".to_owned(),
-                    scope: Some("working".to_owned()),
-                },
-                1,
-            );
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.test_zdotdir = Some(zdotdir);
+                core.config.claude_path = Some(slow_fail.to_string_lossy().into_owned());
+                core.diff_comments.add_comment(
+                    &scratch.worktree,
+                    tempest_core::diff_comments::NewDiffComment {
+                        file_path: "notes.txt".to_owned(),
+                        side: DiffSide::Right,
+                        start_line: 2,
+                        end_line: 2,
+                        quoted_lines: Vec::new(),
+                        anchor_lines: vec!["TWO".to_owned()],
+                        context_before: vec!["one".to_owned()],
+                        context_after: Vec::new(),
+                        body: "Must survive delayed failure".to_owned(),
+                        scope: Some("working".to_owned()),
+                    },
+                    1,
+                );
+            });
         });
 
         view.update_in(cx, |app, window, cx| {
@@ -3017,17 +3400,29 @@ mod tests {
             );
         });
         eventually(cx, "delayed failure completes and clears sending", |cx| {
-            view.read_with(cx, |app, _| {
-                app.pending_launch_comments.is_empty()
-                    && !app.diff_comments_sending.contains(&scratch.worktree)
-                    && app.notice.is_some()
+            view.read_with(cx, |app, cx| {
+                let core = app.core.read(cx);
+                core.pending_launch_comments.is_empty()
+                    && !core.diff_comments_sending.contains(&scratch.worktree)
+                    && active_notice(app, cx).is_some()
             })
         });
         assert_eq!(
-            view.read_with(cx, |app, _| app.diff_comments.pending_count(&scratch.worktree)),
+            view.read_with(cx, |app, cx| app
+                .core
+                .read(cx)
+                .diff_comments
+                .pending_count(&scratch.worktree)),
             1
         );
-        assert_eq!(view.read_with(cx, |app, _| app.diff_comments.sent_count(&scratch.worktree)), 0);
+        assert_eq!(
+            view.read_with(cx, |app, cx| app
+                .core
+                .read(cx)
+                .diff_comments
+                .sent_count(&scratch.worktree)),
+            0
+        );
 
         // Now verify hosted agent readiness confirmation:
         // 1) Started consumes first_prompts and sets started = true, but keeps comments Pending.
@@ -3035,8 +3430,10 @@ mod tests {
         let sleeping = scratch.config.join("stay-alive-claude");
         std::fs::write(&sleeping, "#!/bin/sh\nsleep 30\n").unwrap();
         std::fs::set_permissions(&sleeping, std::fs::Permissions::from_mode(0o755)).unwrap();
-        view.update(cx, |app, _| {
-            app.config.claude_path = Some(sleeping.to_string_lossy().into_owned());
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.config.claude_path = Some(sleeping.to_string_lossy().into_owned());
+            });
         });
         view.update_in(cx, |app, window, cx| {
             app.send_diff_comments(
@@ -3047,25 +3444,39 @@ mod tests {
             );
         });
         eventually(cx, "stay-alive launch starts", |cx| {
-            view.read_with(cx, |app, _| app.pending_launch_comments.values().any(|p| p.started))
+            view.read_with(cx, |app, cx| {
+                app.core.read(cx).pending_launch_comments.values().any(|p| p.started)
+            })
         });
-        let term_id = view.read_with(cx, |app, _| {
-            let (id, pending) = app.pending_launch_comments.iter().next().unwrap();
+        let term_id = view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            let (id, pending) = core.pending_launch_comments.iter().next().unwrap();
             assert!(pending.started);
             assert!(
-                !app.first_prompts.contains_key(&(scratch.worktree.clone(), id.clone())),
+                !core.first_prompts.contains_key(&(scratch.worktree.clone(), id.clone())),
                 "Started must consume first_prompts"
             );
-            assert_eq!(app.diff_comments.pending_count(&scratch.worktree), 1);
-            assert_eq!(app.diff_comments.sent_count(&scratch.worktree), 0);
+            assert_eq!(core.diff_comments.pending_count(&scratch.worktree), 1);
+            assert_eq!(core.diff_comments.sent_count(&scratch.worktree), 0);
             id.clone()
         });
         view.update(cx, |app, cx| app.confirm_hosted_agent_ready(&scratch.worktree, &term_id, cx));
         assert_eq!(
-            view.read_with(cx, |app, _| app.diff_comments.pending_count(&scratch.worktree)),
+            view.read_with(cx, |app, cx| app
+                .core
+                .read(cx)
+                .diff_comments
+                .pending_count(&scratch.worktree)),
             0
         );
-        assert_eq!(view.read_with(cx, |app, _| app.diff_comments.sent_count(&scratch.worktree)), 1);
+        assert_eq!(
+            view.read_with(cx, |app, cx| app
+                .core
+                .read(cx)
+                .diff_comments
+                .sent_count(&scratch.worktree)),
+            1
+        );
     }
 
     #[gpui_kit::test]
@@ -3077,23 +3488,25 @@ mod tests {
         add_hosted_agents(&view, cx, &[(PaneTabKind::Claude, "agent-claude", "Claude")]);
         std::fs::write(scratch.repo.join("notes.txt"), "one\nTWO\n").unwrap();
 
-        view.update(cx, |app, _| {
-            app.diff_comments.add_comment(
-                &scratch.worktree,
-                tempest_core::diff_comments::NewDiffComment {
-                    file_path: "notes.txt".to_owned(),
-                    side: DiffSide::Right,
-                    start_line: 2,
-                    end_line: 2,
-                    quoted_lines: Vec::new(),
-                    anchor_lines: vec!["TWO".to_owned()],
-                    context_before: vec!["one".to_owned()],
-                    context_after: Vec::new(),
-                    body: "Check notes".to_owned(),
-                    scope: Some("working".to_owned()),
-                },
-                1,
-            );
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.diff_comments.add_comment(
+                    &scratch.worktree,
+                    tempest_core::diff_comments::NewDiffComment {
+                        file_path: "notes.txt".to_owned(),
+                        side: DiffSide::Right,
+                        start_line: 2,
+                        end_line: 2,
+                        quoted_lines: Vec::new(),
+                        anchor_lines: vec!["TWO".to_owned()],
+                        context_before: vec!["one".to_owned()],
+                        context_after: Vec::new(),
+                        body: "Check notes".to_owned(),
+                        scope: Some("working".to_owned()),
+                    },
+                    1,
+                );
+            });
         });
 
         // 1) Replace notes.txt with a symlink pointing outside the worktree.
@@ -3105,13 +3518,18 @@ mod tests {
 
         view.update_in(cx, |app, window, cx| app.run_command("vcs.send-comments", window, cx));
         eventually(cx, "external symlink rejected before send", |cx| {
-            view.read_with(cx, |app, _| {
-                !app.diff_comments_sending.contains(&scratch.worktree) && app.notice.is_some()
+            view.read_with(cx, |app, cx| {
+                !app.core.read(cx).diff_comments_sending.contains(&scratch.worktree)
+                    && active_notice(app, cx).is_some()
             })
         });
         assert!(rec.posted.lock().is_empty());
         assert_eq!(
-            view.read_with(cx, |app, _| app.diff_comments.pending_count(&scratch.worktree)),
+            view.read_with(cx, |app, cx| app
+                .core
+                .read(cx)
+                .diff_comments
+                .pending_count(&scratch.worktree)),
             1
         );
 
@@ -3122,17 +3540,22 @@ mod tests {
             .status()
             .unwrap();
         assert!(fifo_status.success());
-        view.update(cx, |app, _| app.notice = None);
+        view.update(cx, clear_notice);
 
         view.update_in(cx, |app, window, cx| app.run_command("vcs.send-comments", window, cx));
         eventually(cx, "fifo rejected without blocking", |cx| {
-            view.read_with(cx, |app, _| {
-                !app.diff_comments_sending.contains(&scratch.worktree) && app.notice.is_some()
+            view.read_with(cx, |app, cx| {
+                !app.core.read(cx).diff_comments_sending.contains(&scratch.worktree)
+                    && active_notice(app, cx).is_some()
             })
         });
         assert!(rec.posted.lock().is_empty());
         assert_eq!(
-            view.read_with(cx, |app, _| app.diff_comments.pending_count(&scratch.worktree)),
+            view.read_with(cx, |app, cx| app
+                .core
+                .read(cx)
+                .diff_comments
+                .pending_count(&scratch.worktree)),
             1
         );
     }
@@ -3224,62 +3647,71 @@ mod tests {
             scratch._dir.path().join("codex"),
             scratch._dir.path().join("agy"),
         )));
-        view.update(cx, |app, _| {
-            app.insights_service = service;
-            app.diff_comments.add_comment(
-                &scratch.worktree,
-                tempest_core::diff_comments::NewDiffComment {
-                    file_path: "notes.txt".to_owned(),
-                    side: DiffSide::Right,
-                    start_line: 2,
-                    end_line: 2,
-                    quoted_lines: Vec::new(),
-                    anchor_lines: vec!["edited".to_owned()],
-                    context_before: vec!["one".to_owned()],
-                    context_after: Vec::new(),
-                    body: "Session note".to_owned(),
-                    scope: Some(format!("session:claude:{session_id}")),
-                },
-                1,
-            );
-            // Make baseline unreadable/unavailable before sending.
-            let _ = std::fs::remove_file(&backup_file);
-            app.config.git_path = Some("/nonexistent/tempest-no-git".to_owned());
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.insights_service = service;
+                core.diff_comments.add_comment(
+                    &scratch.worktree,
+                    tempest_core::diff_comments::NewDiffComment {
+                        file_path: "notes.txt".to_owned(),
+                        side: DiffSide::Right,
+                        start_line: 2,
+                        end_line: 2,
+                        quoted_lines: Vec::new(),
+                        anchor_lines: vec!["edited".to_owned()],
+                        context_before: vec!["one".to_owned()],
+                        context_after: Vec::new(),
+                        body: "Session note".to_owned(),
+                        scope: Some(format!("session:claude:{session_id}")),
+                    },
+                    1,
+                );
+                // Make baseline unreadable/unavailable before sending.
+                let _ = std::fs::remove_file(&backup_file);
+                core.config.git_path = Some("/nonexistent/tempest-no-git".to_owned());
+            });
         });
 
         view.update_in(cx, |app, window, cx| app.run_command("vcs.send-comments", window, cx));
         eventually(cx, "unavailable session baseline fails send", |cx| {
-            view.read_with(cx, |app, _| {
-                !app.diff_comments_sending.contains(&scratch.worktree) && app.notice.is_some()
+            view.read_with(cx, |app, cx| {
+                !app.core.read(cx).diff_comments_sending.contains(&scratch.worktree)
+                    && active_notice(app, cx).is_some()
             })
         });
         assert!(rec.posted.lock().is_empty(), "must not silently send stale session quotes");
         assert_eq!(
-            view.read_with(cx, |app, _| app.diff_comments.pending_count(&scratch.worktree)),
+            view.read_with(cx, |app, cx| app
+                .core
+                .read(cx)
+                .diff_comments
+                .pending_count(&scratch.worktree)),
             1
         );
 
         // Remote SSH worktree with no herdr-core connection also refuses to send
         // unverified comments even when a Running recipient is targeted.
         let remote = "ssh://devbox/srv/app".to_owned();
-        view.update(cx, |app, _| {
-            app.notice = None;
-            app.diff_comments.add_comment(
-                &remote,
-                tempest_core::diff_comments::NewDiffComment {
-                    file_path: "src/lib.rs".to_owned(),
-                    side: DiffSide::Right,
-                    start_line: 1,
-                    end_line: 1,
-                    quoted_lines: Vec::new(),
-                    anchor_lines: vec!["fn a() {}".to_owned()],
-                    context_before: Vec::new(),
-                    context_after: Vec::new(),
-                    body: "Remote note".to_owned(),
-                    scope: Some("working".to_owned()),
-                },
-                2,
-            );
+        view.update(cx, |app, cx| {
+            clear_notice(app, cx);
+            app.core.update(cx, |core, _| {
+                core.diff_comments.add_comment(
+                    &remote,
+                    tempest_core::diff_comments::NewDiffComment {
+                        file_path: "src/lib.rs".to_owned(),
+                        side: DiffSide::Right,
+                        start_line: 1,
+                        end_line: 1,
+                        quoted_lines: Vec::new(),
+                        anchor_lines: vec!["fn a() {}".to_owned()],
+                        context_before: Vec::new(),
+                        context_after: Vec::new(),
+                        body: "Remote note".to_owned(),
+                        scope: Some("working".to_owned()),
+                    },
+                    2,
+                );
+            });
         });
         view.update_in(cx, |app, window, cx| {
             app.send_diff_comments(
@@ -3298,12 +3730,16 @@ mod tests {
             );
         });
         eventually(cx, "disconnected remote worktree fails validation", |cx| {
-            view.read_with(cx, |app, _| {
-                !app.diff_comments_sending.contains(&remote) && app.notice.is_some()
+            view.read_with(cx, |app, cx| {
+                !app.core.read(cx).diff_comments_sending.contains(&remote)
+                    && active_notice(app, cx).is_some()
             })
         });
         assert!(rec.posted.lock().is_empty());
-        assert_eq!(view.read_with(cx, |app, _| app.diff_comments.pending_count(&remote)), 1);
+        assert_eq!(
+            view.read_with(cx, |app, cx| app.core.read(cx).diff_comments.pending_count(&remote)),
+            1
+        );
     }
 
     #[gpui_kit::test]
@@ -3364,10 +3800,10 @@ mod tests {
             scratch._dir.path().join("codex"),
             scratch._dir.path().join("agy"),
         )));
-        view.update(cx, |app, _| {
-            app.insights_service = service;
-            let (path, tree) = app.current_tree().map(|(p, t)| (p.to_owned(), t.clone())).unwrap();
-            let pane_id = app.current_pane().unwrap().id.clone();
+        view.update(cx, |app, cx| {
+            let (path, tree) =
+                app.current_tree(cx).map(|(p, t)| (p.to_owned(), t.clone())).unwrap();
+            let pane_id = app.current_pane(cx).unwrap().id.clone();
             let tree = tree.updating_pane(&pane_id, &|pane| {
                 let mut pane = pane.clone();
                 let mut tab = PaneTab::new(PaneTabKind::Claude, "Claude");
@@ -3377,7 +3813,10 @@ mod tests {
                 pane.tabs.push(tab);
                 pane
             });
-            app.trees.insert(path, tree);
+            app.core.update(cx, |core, _| {
+                core.insights_service = service;
+                core.trees.insert(path, tree);
+            });
         });
 
         let git_view = open_git_view(&view, &scratch.worktree, cx);
@@ -3387,7 +3826,9 @@ mod tests {
         // When herdr-core discovers session A for the running agent, remember_session
         // must push it straight into the already-open This Session view!
         view.update(cx, |app, cx| {
-            app.remember_session("live-agent", &scratch.worktree, "claude", sess_a, cx)
+            app.core.update(cx, |core, cx| {
+                core.remember_session("live-agent", &scratch.worktree, "claude", sess_a, cx)
+            });
         });
         eventually(cx, "remember_session populates open This Session view", |cx| {
             git_view.read_with(cx, |gv, _| {
@@ -3398,24 +3839,28 @@ mod tests {
 
         // Add a comment on historical session B and jump to it from the tray.
         let id_b = view.update(cx, |app, cx| {
-            let c = app.diff_comments.add_comment(
-                &scratch.worktree,
-                tempest_core::diff_comments::NewDiffComment {
-                    file_path: "notes.txt".to_owned(),
-                    side: DiffSide::Right,
-                    start_line: 2,
-                    end_line: 2,
-                    quoted_lines: Vec::new(),
-                    anchor_lines: vec!["session-edit".to_owned()],
-                    context_before: vec!["one".to_owned()],
-                    context_after: Vec::new(),
-                    body: "Historical B note".to_owned(),
-                    scope: Some(format!("session:claude:{sess_b}")),
-                },
-                10,
-            );
+            let id = app.core.update(cx, |core, _| {
+                core.diff_comments
+                    .add_comment(
+                        &scratch.worktree,
+                        tempest_core::diff_comments::NewDiffComment {
+                            file_path: "notes.txt".to_owned(),
+                            side: DiffSide::Right,
+                            start_line: 2,
+                            end_line: 2,
+                            quoted_lines: Vec::new(),
+                            anchor_lines: vec!["session-edit".to_owned()],
+                            context_before: vec!["one".to_owned()],
+                            context_after: Vec::new(),
+                            body: "Historical B note".to_owned(),
+                            scope: Some(format!("session:claude:{sess_b}")),
+                        },
+                        10,
+                    )
+                    .id
+            });
             app.sync_vcs_comments(&scratch.worktree, cx);
-            c.id
+            id
         });
         view.update_in(cx, |app, window, cx| app.run_command("vcs.comments-tray", window, cx));
         cx.run_until_parked();
@@ -3469,69 +3914,71 @@ mod tests {
 
         // Seed 25 pending comments on big.txt + 200 retained Sent comments on another file.
         let mut unrelated_id = String::new();
-        view.update(cx, |app, _| {
-            for i in 1..=25 {
-                let line = i * 10;
-                app.diff_comments.add_comment(
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                for i in 1..=25 {
+                    let line = i * 10;
+                    core.diff_comments.add_comment(
+                        &scratch.worktree,
+                        tempest_core::diff_comments::NewDiffComment {
+                            file_path: "big.txt".to_owned(),
+                            side: DiffSide::Right,
+                            start_line: line,
+                            end_line: line,
+                            quoted_lines: Vec::new(),
+                            anchor_lines: vec![format!("line_{line}_changed")],
+                            context_before: vec![format!("line_{}", line - 1)],
+                            context_after: Vec::new(),
+                            body: format!("Pending note {i}"),
+                            scope: Some("working".to_owned()),
+                        },
+                        i as u64,
+                    );
+                }
+                let c_other = core.diff_comments.add_comment(
                     &scratch.worktree,
                     tempest_core::diff_comments::NewDiffComment {
-                        file_path: "big.txt".to_owned(),
+                        file_path: "other.txt".to_owned(),
                         side: DiffSide::Right,
-                        start_line: line,
-                        end_line: line,
+                        start_line: 1,
+                        end_line: 1,
                         quoted_lines: Vec::new(),
-                        anchor_lines: vec![format!("line_{line}_changed")],
-                        context_before: vec![format!("line_{}", line - 1)],
-                        context_after: Vec::new(),
-                        body: format!("Pending note {i}"),
-                        scope: Some("working".to_owned()),
-                    },
-                    i as u64,
-                );
-            }
-            let c_other = app.diff_comments.add_comment(
-                &scratch.worktree,
-                tempest_core::diff_comments::NewDiffComment {
-                    file_path: "other.txt".to_owned(),
-                    side: DiffSide::Right,
-                    start_line: 1,
-                    end_line: 1,
-                    quoted_lines: Vec::new(),
-                    anchor_lines: vec!["other".to_owned()],
-                    context_before: Vec::new(),
-                    context_after: Vec::new(),
-                    body: "Unrelated pending".to_owned(),
-                    scope: Some("working".to_owned()),
-                },
-                50,
-            );
-            unrelated_id = c_other.id;
-            for j in 0..200 {
-                let c = app.diff_comments.add_comment(
-                    &scratch.worktree,
-                    tempest_core::diff_comments::NewDiffComment {
-                        file_path: "archive.txt".to_owned(),
-                        side: DiffSide::Right,
-                        start_line: j + 1,
-                        end_line: j + 1,
-                        quoted_lines: Vec::new(),
-                        anchor_lines: vec![format!("sent_{j}")],
+                        anchor_lines: vec!["other".to_owned()],
                         context_before: Vec::new(),
                         context_after: Vec::new(),
-                        body: format!("Sent history {j}"),
+                        body: "Unrelated pending".to_owned(),
                         scope: Some("working".to_owned()),
                     },
-                    100 + j as u64,
+                    50,
                 );
-                let submitted = vec![SubmittedComment::from_comment(&c)];
-                app.diff_comments.mark_sent_matching(
-                    &scratch.worktree,
-                    &submitted,
-                    Some("a1"),
-                    "Claude",
-                    500,
-                );
-            }
+                unrelated_id = c_other.id;
+                for j in 0..200 {
+                    let c = core.diff_comments.add_comment(
+                        &scratch.worktree,
+                        tempest_core::diff_comments::NewDiffComment {
+                            file_path: "archive.txt".to_owned(),
+                            side: DiffSide::Right,
+                            start_line: j + 1,
+                            end_line: j + 1,
+                            quoted_lines: Vec::new(),
+                            anchor_lines: vec![format!("sent_{j}")],
+                            context_before: Vec::new(),
+                            context_after: Vec::new(),
+                            body: format!("Sent history {j}"),
+                            scope: Some("working".to_owned()),
+                        },
+                        100 + j as u64,
+                    );
+                    let submitted = vec![SubmittedComment::from_comment(&c)];
+                    core.diff_comments.mark_sent_matching(
+                        &scratch.worktree,
+                        &submitted,
+                        Some("a1"),
+                        "Claude",
+                        500,
+                    );
+                }
+            });
         });
 
         let git_view = open_git_view(&view, &scratch.worktree, cx);
@@ -3593,41 +4040,47 @@ mod tests {
 
         // Coalesced writes: hold the generation lock while firing 5 rapid saves;
         // only 1 in-flight snapshot is allocated while the rest coalesce into dirty.
-        let lock = view.read_with(cx, |app, _| app.diff_comments_written.clone());
-        let start_snap = view.read_with(cx, |app, _| app.diff_comments_snapshot);
+        let lock = view.read_with(cx, |app, cx| app.core.read(cx).diff_comments_written.clone());
+        let start_snap = view.read_with(cx, |app, cx| app.core.read(cx).diff_comments_snapshot);
         let guard = lock.lock();
         view.update(cx, |app, cx| {
             for k in 0..5 {
-                app.diff_comments.add_comment(
-                    &scratch.worktree,
-                    tempest_core::diff_comments::NewDiffComment {
-                        file_path: "coalesce.txt".to_owned(),
-                        side: DiffSide::Right,
-                        start_line: k + 1,
-                        end_line: k + 1,
-                        quoted_lines: Vec::new(),
-                        anchor_lines: vec![format!("c_{k}")],
-                        context_before: Vec::new(),
-                        context_after: Vec::new(),
-                        body: format!("rapid {k}"),
-                        scope: Some("working".to_owned()),
-                    },
-                    900 + k as u64,
-                );
+                app.core.update(cx, |core, _| {
+                    core.diff_comments.add_comment(
+                        &scratch.worktree,
+                        tempest_core::diff_comments::NewDiffComment {
+                            file_path: "coalesce.txt".to_owned(),
+                            side: DiffSide::Right,
+                            start_line: k + 1,
+                            end_line: k + 1,
+                            quoted_lines: Vec::new(),
+                            anchor_lines: vec![format!("c_{k}")],
+                            context_before: Vec::new(),
+                            context_after: Vec::new(),
+                            body: format!("rapid {k}"),
+                            scope: Some("working".to_owned()),
+                        },
+                        900 + k as u64,
+                    );
+                });
                 app.save_diff_comments(cx);
             }
+            let core = app.core.read(cx);
             assert_eq!(
-                app.diff_comments_snapshot,
+                core.diff_comments_snapshot,
                 start_snap + 1,
                 "rapid edits while a write is in flight must coalesce instead of allocating N snapshots"
             );
-            assert!(app.diff_comments_dirty);
+            assert!(core.diff_comments_dirty);
         });
         drop(guard);
         eventually(cx, "coalesced trailing write flushes", |cx| {
-            view.read_with(cx, |app, _| !app.diff_comments_writing && !app.diff_comments_dirty)
+            view.read_with(cx, |app, cx| {
+                let core = app.core.read(cx);
+                !core.diff_comments_writing && !core.diff_comments_dirty
+            })
         });
-        let end_snap = view.read_with(cx, |app, _| app.diff_comments_snapshot);
+        let end_snap = view.read_with(cx, |app, cx| app.core.read(cx).diff_comments_snapshot);
         assert_eq!(end_snap, start_snap + 2, "5 rapid edits must produce at most 2 total writes");
     }
 
@@ -3638,25 +4091,27 @@ mod tests {
         add_hosted_agents(&view, cx, &[(PaneTabKind::Claude, "agent-claude", "Claude")]);
         std::fs::write(scratch.repo.join("notes.txt"), "one\nTWO\n").unwrap();
 
-        let id1 = view.update(cx, |app, _| {
-            app.diff_comments
-                .add_comment(
-                    &scratch.worktree,
-                    tempest_core::diff_comments::NewDiffComment {
-                        file_path: "notes.txt".to_owned(),
-                        side: DiffSide::Right,
-                        start_line: 2,
-                        end_line: 2,
-                        quoted_lines: Vec::new(),
-                        anchor_lines: vec!["TWO".to_owned()],
-                        context_before: vec!["one".to_owned()],
-                        context_after: Vec::new(),
-                        body: "Locked during send".to_owned(),
-                        scope: Some("working".to_owned()),
-                    },
-                    1,
-                )
-                .id
+        let id1 = view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.diff_comments
+                    .add_comment(
+                        &scratch.worktree,
+                        tempest_core::diff_comments::NewDiffComment {
+                            file_path: "notes.txt".to_owned(),
+                            side: DiffSide::Right,
+                            start_line: 2,
+                            end_line: 2,
+                            quoted_lines: Vec::new(),
+                            anchor_lines: vec!["TWO".to_owned()],
+                            context_before: vec!["one".to_owned()],
+                            context_after: Vec::new(),
+                            body: "Locked during send".to_owned(),
+                            scope: Some("working".to_owned()),
+                        },
+                        1,
+                    )
+                    .id
+            })
         });
 
         view.update_in(cx, |app, window, cx| app.run_command("vcs.send-comments", window, cx));
@@ -3677,12 +4132,20 @@ mod tests {
             );
         });
         eventually(cx, "send finishes", |cx| {
-            view.read_with(cx, |app, _| !app.diff_comments_sending.contains(&scratch.worktree))
+            view.read_with(cx, |app, cx| {
+                !app.core.read(cx).diff_comments_sending.contains(&scratch.worktree)
+            })
         });
         assert_eq!(rec.posted.lock().len(), 1);
-        view.read_with(cx, |app, _| {
-            let c =
-                app.diff_comments.comments(&scratch.worktree).iter().find(|c| c.id == id1).unwrap();
+        view.read_with(cx, |app, cx| {
+            let c = app
+                .core
+                .read(cx)
+                .diff_comments
+                .comments(&scratch.worktree)
+                .iter()
+                .find(|c| c.id == id1)
+                .unwrap();
             assert_eq!(c.status, CommentStatus::Sent);
             assert_eq!(c.start_line, 2);
             assert!(!c.outdated);
@@ -3790,10 +4253,10 @@ mod tests {
             scratch._dir.path().join("codex"),
             scratch._dir.path().join("agy"),
         )));
-        let legacy_id = view.update(cx, |app, _| {
-            app.insights_service = service;
-            let (path, tree) = app.current_tree().map(|(p, t)| (p.to_owned(), t.clone())).unwrap();
-            let pane_id = app.current_pane().unwrap().id.clone();
+        let legacy_id = view.update(cx, |app, cx| {
+            let (path, tree) =
+                app.current_tree(cx).map(|(p, t)| (p.to_owned(), t.clone())).unwrap();
+            let pane_id = app.current_pane(cx).unwrap().id.clone();
             let tree = tree.updating_pane(&pane_id, &|pane| {
                 let mut pane = pane.clone();
                 let mut tab = PaneTab::new(PaneTabKind::Claude, "Claude");
@@ -3802,26 +4265,29 @@ mod tests {
                 pane.tabs.push(tab);
                 pane
             });
-            app.trees.insert(path, tree);
-            // Seed a Round-1 legacy `"session"` comment.
-            app.diff_comments
-                .add_comment(
-                    &scratch.worktree,
-                    tempest_core::diff_comments::NewDiffComment {
-                        file_path: "notes.txt".to_owned(),
-                        side: DiffSide::Right,
-                        start_line: 2,
-                        end_line: 2,
-                        quoted_lines: Vec::new(),
-                        anchor_lines: vec!["session-edit".to_owned()],
-                        context_before: vec!["one".to_owned()],
-                        context_after: Vec::new(),
-                        body: "Legacy round-1 note".to_owned(),
-                        scope: Some("session".to_owned()),
-                    },
-                    1,
-                )
-                .id
+            app.core.update(cx, |core, _| {
+                core.insights_service = service;
+                core.trees.insert(path, tree);
+                // Seed a Round-1 legacy `"session"` comment.
+                core.diff_comments
+                    .add_comment(
+                        &scratch.worktree,
+                        tempest_core::diff_comments::NewDiffComment {
+                            file_path: "notes.txt".to_owned(),
+                            side: DiffSide::Right,
+                            start_line: 2,
+                            end_line: 2,
+                            quoted_lines: Vec::new(),
+                            anchor_lines: vec!["session-edit".to_owned()],
+                            context_before: vec!["one".to_owned()],
+                            context_after: Vec::new(),
+                            body: "Legacy round-1 note".to_owned(),
+                            scope: Some("session".to_owned()),
+                        },
+                        1,
+                    )
+                    .id
+            })
         });
 
         let _git_view = open_git_view(&view, &scratch.worktree, cx);
@@ -3837,8 +4303,10 @@ mod tests {
         // Click "Bind to this session" -> rebinds scope to concrete session ID and places inline.
         click(cx, "local-comment-rebind-0", Modifiers::none());
         eventually(cx, "rebound comment moved inline", |cx| {
-            view.read_with(cx, |app, _| {
-                app.diff_comments
+            view.read_with(cx, |app, cx| {
+                app.core
+                    .read(cx)
+                    .diff_comments
                     .comments(&scratch.worktree)
                     .iter()
                     .find(|c| c.id == legacy_id)
@@ -3863,25 +4331,27 @@ mod tests {
         std::fs::set_permissions(&slow_fail, std::fs::Permissions::from_mode(0o755)).unwrap();
         let zdotdir = scratch.config.join("empty-zdotdir-ctrlc");
         std::fs::create_dir_all(&zdotdir).unwrap();
-        view.update(cx, |app, _| {
-            app.test_zdotdir = Some(zdotdir);
-            app.config.claude_path = Some(slow_fail.to_string_lossy().into_owned());
-            app.diff_comments.add_comment(
-                &scratch.worktree,
-                tempest_core::diff_comments::NewDiffComment {
-                    file_path: "notes.txt".to_owned(),
-                    side: DiffSide::Right,
-                    start_line: 2,
-                    end_line: 2,
-                    quoted_lines: Vec::new(),
-                    anchor_lines: vec!["TWO".to_owned()],
-                    context_before: vec!["one".to_owned()],
-                    context_after: Vec::new(),
-                    body: "Ctrl-C must not confirm".to_owned(),
-                    scope: Some("working".to_owned()),
-                },
-                1,
-            );
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.test_zdotdir = Some(zdotdir);
+                core.config.claude_path = Some(slow_fail.to_string_lossy().into_owned());
+                core.diff_comments.add_comment(
+                    &scratch.worktree,
+                    tempest_core::diff_comments::NewDiffComment {
+                        file_path: "notes.txt".to_owned(),
+                        side: DiffSide::Right,
+                        start_line: 2,
+                        end_line: 2,
+                        quoted_lines: Vec::new(),
+                        anchor_lines: vec!["TWO".to_owned()],
+                        context_before: vec!["one".to_owned()],
+                        context_after: Vec::new(),
+                        body: "Ctrl-C must not confirm".to_owned(),
+                        scope: Some("working".to_owned()),
+                    },
+                    1,
+                );
+            });
         });
 
         view.update_in(cx, |app, window, cx| {
@@ -3893,37 +4363,55 @@ mod tests {
             );
         });
         eventually(cx, "slow launch started", |cx| {
-            view.read_with(cx, |app, _| app.pending_launch_comments.values().any(|p| p.started))
+            view.read_with(cx, |app, cx| {
+                app.core.read(cx).pending_launch_comments.values().any(|p| p.started)
+            })
         });
-        let term_id =
-            view.read_with(cx, |app, _| app.pending_launch_comments.keys().next().unwrap().clone());
+        let term_id = view.read_with(cx, |app, cx| {
+            app.core.read(cx).pending_launch_comments.keys().next().unwrap().clone()
+        });
         // Simulate Ctrl-C / Enter (`PromptAnswered`) while slow startup is running.
         view.update(cx, |app, cx| {
-            app.on_terminal_event(
-                &scratch.worktree,
-                &term_id,
-                &crate::terminal_view::TerminalViewEvent::PromptAnswered,
-                cx,
-            );
+            app.core.update(cx, |core, cx| {
+                core.on_terminal_event(
+                    &scratch.worktree,
+                    &term_id,
+                    &crate::terminal_view::TerminalViewEvent::PromptAnswered,
+                    cx,
+                );
+            });
         });
         // Must STILL be Pending and still tracked in pending_launch_comments!
-        view.read_with(cx, |app, _| {
-            assert!(app.pending_launch_comments.contains_key(&term_id));
-            assert_eq!(app.diff_comments.pending_count(&scratch.worktree), 1);
-            assert_eq!(app.diff_comments.sent_count(&scratch.worktree), 0);
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            assert!(core.pending_launch_comments.contains_key(&term_id));
+            assert_eq!(core.diff_comments.pending_count(&scratch.worktree), 1);
+            assert_eq!(core.diff_comments.sent_count(&scratch.worktree), 0);
         });
         // When the delayed process exits 1, failure clears sending and retains Pending.
         eventually(cx, "slow launch fails cleanly", |cx| {
-            view.read_with(cx, |app, _| {
-                app.pending_launch_comments.is_empty()
-                    && !app.diff_comments_sending.contains(&scratch.worktree)
+            view.read_with(cx, |app, cx| {
+                let core = app.core.read(cx);
+                core.pending_launch_comments.is_empty()
+                    && !core.diff_comments_sending.contains(&scratch.worktree)
             })
         });
         assert_eq!(
-            view.read_with(cx, |app, _| app.diff_comments.pending_count(&scratch.worktree)),
+            view.read_with(cx, |app, cx| app
+                .core
+                .read(cx)
+                .diff_comments
+                .pending_count(&scratch.worktree)),
             1
         );
-        assert_eq!(view.read_with(cx, |app, _| app.diff_comments.sent_count(&scratch.worktree)), 0);
+        assert_eq!(
+            view.read_with(cx, |app, cx| app
+                .core
+                .read(cx)
+                .diff_comments
+                .sent_count(&scratch.worktree)),
+            0
+        );
 
         // Part B: An interactive hookless agent receives the prompt without further
         // user input; the tray exposes explicit "Keep pending" and "Mark sent" actions
@@ -3942,8 +4430,10 @@ mod tests {
         )
         .unwrap();
         std::fs::set_permissions(&hookless, std::fs::Permissions::from_mode(0o755)).unwrap();
-        view.update(cx, |app, _| {
-            app.config.claude_path = Some(hookless.to_string_lossy().into_owned());
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.config.claude_path = Some(hookless.to_string_lossy().into_owned());
+            });
         });
 
         let _git_view = open_git_view(&view, &scratch.worktree, cx);
@@ -3971,11 +4461,12 @@ mod tests {
         // Clicking "Keep pending" unlocks the worktree while retaining the comment Pending.
         click(cx, "diff-comments-dismiss-launch", Modifiers::none());
         cx.run_until_parked();
-        view.read_with(cx, |app, _| {
-            assert!(app.pending_launch_comments.is_empty());
-            assert!(!app.diff_comments_sending.contains(&scratch.worktree));
-            assert_eq!(app.diff_comments.pending_count(&scratch.worktree), 1);
-            assert_eq!(app.diff_comments.sent_count(&scratch.worktree), 0);
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            assert!(core.pending_launch_comments.is_empty());
+            assert!(!core.diff_comments_sending.contains(&scratch.worktree));
+            assert_eq!(core.diff_comments.pending_count(&scratch.worktree), 1);
+            assert_eq!(core.diff_comments.sent_count(&scratch.worktree), 0);
         });
 
         // Launch again and click "Mark sent" -> deliberately marks the batch Sent.
@@ -3989,7 +4480,9 @@ mod tests {
             );
         });
         eventually(cx, "second hookless launch started", |cx| {
-            view.read_with(cx, |app, _| app.pending_launch_comments.values().any(|p| p.started))
+            view.read_with(cx, |app, cx| {
+                app.core.read(cx).pending_launch_comments.values().any(|p| p.started)
+            })
         });
         view.update_in(cx, |app, window, cx| {
             app.show_vcs_view(&scratch.worktree, window, cx);
@@ -3999,11 +4492,12 @@ mod tests {
         });
         click(cx, "diff-comments-confirm-launch", Modifiers::none());
         cx.run_until_parked();
-        view.read_with(cx, |app, _| {
-            assert!(app.pending_launch_comments.is_empty());
-            assert!(!app.diff_comments_sending.contains(&scratch.worktree));
-            assert_eq!(app.diff_comments.pending_count(&scratch.worktree), 0);
-            assert_eq!(app.diff_comments.sent_count(&scratch.worktree), 1);
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            assert!(core.pending_launch_comments.is_empty());
+            assert!(!core.diff_comments_sending.contains(&scratch.worktree));
+            assert_eq!(core.diff_comments.pending_count(&scratch.worktree), 0);
+            assert_eq!(core.diff_comments.sent_count(&scratch.worktree), 1);
         });
     }
 
@@ -4188,9 +4682,52 @@ mod tests {
         .to_owned();
 
         // 1) A comment on a nonexistent historical commit must FAIL verification and stay Pending.
-        let missing_id = view.update(cx, |app, _| {
-            app.diff_comments
-                .add_comment(
+        let missing_id = view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.diff_comments
+                    .add_comment(
+                        &scratch.worktree,
+                        tempest_core::diff_comments::NewDiffComment {
+                            file_path: "notes.txt".to_owned(),
+                            side: DiffSide::Right,
+                            start_line: 1,
+                            end_line: 1,
+                            quoted_lines: Vec::new(),
+                            anchor_lines: vec!["one".to_owned()],
+                            context_before: Vec::new(),
+                            context_after: Vec::new(),
+                            body: "Missing commit note".to_owned(),
+                            scope: Some("commit:deadbeefdeadbeefdeadbeef".to_owned()),
+                        },
+                        1,
+                    )
+                    .id
+            })
+        });
+        view.update_in(cx, |app, window, cx| app.run_command("vcs.send-comments", window, cx));
+        eventually(cx, "missing commit rejected", |cx| {
+            view.read_with(cx, |app, cx| {
+                !app.core.read(cx).diff_comments_sending.contains(&scratch.worktree)
+                    && active_notice(app, cx).is_some()
+            })
+        });
+        assert!(rec.posted.lock().is_empty(), "missing commit must abort send");
+        assert_eq!(
+            view.read_with(cx, |app, cx| app
+                .core
+                .read(cx)
+                .diff_comments
+                .pending_count(&scratch.worktree)),
+            1
+        );
+
+        // 2) Delete the invalid-commit comment and add comments on the legitimate
+        // root commit (no parent) and the deletion commit (missing path in child tree):
+        // both must verify cleanly and deliver!
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.diff_comments.delete_comment(&scratch.worktree, &missing_id);
+                core.diff_comments.add_comment(
                     &scratch.worktree,
                     tempest_core::diff_comments::NewDiffComment {
                         file_path: "notes.txt".to_owned(),
@@ -4201,62 +4738,28 @@ mod tests {
                         anchor_lines: vec!["one".to_owned()],
                         context_before: Vec::new(),
                         context_after: Vec::new(),
-                        body: "Missing commit note".to_owned(),
-                        scope: Some("commit:deadbeefdeadbeefdeadbeef".to_owned()),
+                        body: "Root commit note".to_owned(),
+                        scope: Some(format!("commit:{root_hash}")),
                     },
-                    1,
-                )
-                .id
-        });
-        view.update_in(cx, |app, window, cx| app.run_command("vcs.send-comments", window, cx));
-        eventually(cx, "missing commit rejected", |cx| {
-            view.read_with(cx, |app, _| {
-                !app.diff_comments_sending.contains(&scratch.worktree) && app.notice.is_some()
-            })
-        });
-        assert!(rec.posted.lock().is_empty(), "missing commit must abort send");
-        assert_eq!(
-            view.read_with(cx, |app, _| app.diff_comments.pending_count(&scratch.worktree)),
-            1
-        );
-
-        // 2) Delete the invalid-commit comment and add comments on the legitimate
-        // root commit (no parent) and the deletion commit (missing path in child tree):
-        // both must verify cleanly and deliver!
-        view.update(cx, |app, _| {
-            app.diff_comments.delete_comment(&scratch.worktree, &missing_id);
-            app.diff_comments.add_comment(
-                &scratch.worktree,
-                tempest_core::diff_comments::NewDiffComment {
-                    file_path: "notes.txt".to_owned(),
-                    side: DiffSide::Right,
-                    start_line: 1,
-                    end_line: 1,
-                    quoted_lines: Vec::new(),
-                    anchor_lines: vec!["one".to_owned()],
-                    context_before: Vec::new(),
-                    context_after: Vec::new(),
-                    body: "Root commit note".to_owned(),
-                    scope: Some(format!("commit:{root_hash}")),
-                },
-                2,
-            );
-            app.diff_comments.add_comment(
-                &scratch.worktree,
-                tempest_core::diff_comments::NewDiffComment {
-                    file_path: "gone.txt".to_owned(),
-                    side: DiffSide::Left,
-                    start_line: 1,
-                    end_line: 1,
-                    quoted_lines: Vec::new(),
-                    anchor_lines: vec!["bye".to_owned()],
-                    context_before: Vec::new(),
-                    context_after: Vec::new(),
-                    body: "Deleted file note".to_owned(),
-                    scope: Some(format!("commit:{delete_hash}")),
-                },
-                3,
-            );
+                    2,
+                );
+                core.diff_comments.add_comment(
+                    &scratch.worktree,
+                    tempest_core::diff_comments::NewDiffComment {
+                        file_path: "gone.txt".to_owned(),
+                        side: DiffSide::Left,
+                        start_line: 1,
+                        end_line: 1,
+                        quoted_lines: Vec::new(),
+                        anchor_lines: vec!["bye".to_owned()],
+                        context_before: Vec::new(),
+                        context_after: Vec::new(),
+                        body: "Deleted file note".to_owned(),
+                        scope: Some(format!("commit:{delete_hash}")),
+                    },
+                    3,
+                );
+            });
         });
         view.update_in(cx, |app, window, cx| app.run_command("vcs.send-comments", window, cx));
         eventually(cx, "root and delete commit comments delivered", |_| {
@@ -4351,11 +4854,11 @@ mod tests {
             scratch._dir.path().join("codex"),
             scratch._dir.path().join("agy"),
         )));
-        let legacy_id = view.update(cx, |app, _| {
-            app.insights_service = service;
+        let legacy_id = view.update(cx, |app, cx| {
             // Attach TWO active agent tabs with two different session IDs.
-            let (path, tree) = app.current_tree().map(|(p, t)| (p.to_owned(), t.clone())).unwrap();
-            let pane_id = app.current_pane().unwrap().id.clone();
+            let (path, tree) =
+                app.current_tree(cx).map(|(p, t)| (p.to_owned(), t.clone())).unwrap();
+            let pane_id = app.current_pane(cx).unwrap().id.clone();
             let tree = tree.updating_pane(&pane_id, &|pane| {
                 let mut pane = pane.clone();
                 for (tid, sid, label) in
@@ -4368,42 +4871,46 @@ mod tests {
                 }
                 pane
             });
-            app.trees.insert(path.clone(), tree);
-            for tid in ["agent-a", "agent-b"] {
-                let mut h = hosted_agent(tid, "claude", "idle");
-                h.worktree = path.clone();
-                app.hosted.insert(tid.to_owned(), h);
-            }
-            app.diff_comments
-                .add_comment(
-                    &scratch.worktree,
-                    tempest_core::diff_comments::NewDiffComment {
-                        file_path: "notes.txt".to_owned(),
-                        side: DiffSide::Right,
-                        start_line: 2,
-                        end_line: 2,
-                        quoted_lines: Vec::new(),
-                        anchor_lines: vec!["session-edit".to_owned()],
-                        context_before: vec!["one".to_owned()],
-                        context_after: Vec::new(),
-                        body: "Unbound legacy note".to_owned(),
-                        scope: Some("session".to_owned()),
-                    },
-                    1,
-                )
-                .id
+            app.core.update(cx, |core, _| {
+                core.insights_service = service;
+                core.trees.insert(path.clone(), tree);
+                for tid in ["agent-a", "agent-b"] {
+                    let mut h = hosted_agent(tid, "claude", "idle");
+                    h.worktree = path.clone();
+                    core.hosted.insert(tid.to_owned(), h);
+                }
+                core.diff_comments
+                    .add_comment(
+                        &scratch.worktree,
+                        tempest_core::diff_comments::NewDiffComment {
+                            file_path: "notes.txt".to_owned(),
+                            side: DiffSide::Right,
+                            start_line: 2,
+                            end_line: 2,
+                            quoted_lines: Vec::new(),
+                            anchor_lines: vec!["session-edit".to_owned()],
+                            context_before: vec!["one".to_owned()],
+                            context_after: Vec::new(),
+                            body: "Unbound legacy note".to_owned(),
+                            scope: Some("session".to_owned()),
+                        },
+                        1,
+                    )
+                    .id
+            })
         });
 
         // Sending while unbound must refuse to guess between active session A and B!
         view.update_in(cx, |app, window, cx| app.run_command("vcs.send-comments", window, cx));
         eventually(cx, "unbound legacy note rejected", |cx| {
-            view.read_with(cx, |app, _| {
-                !app.diff_comments_sending.contains(&scratch.worktree) && app.notice.is_some()
+            view.read_with(cx, |app, cx| {
+                !app.core.read(cx).diff_comments_sending.contains(&scratch.worktree)
+                    && active_notice(app, cx).is_some()
             })
         });
         assert!(rec.posted.lock().is_empty(), "must not silently pick an active session");
-        assert!(view.read_with(cx, |app, _| {
-            app.notice.as_deref().is_some_and(|n| n.contains("Bind to this session"))
+        assert!(view.read_with(cx, |app, cx| {
+            active_notice(app, cx).as_deref().is_some_and(|n| n.contains("Bind to this session"))
         }));
 
         // Explicitly bind it to session A -> now sends cleanly!
@@ -4433,23 +4940,25 @@ mod tests {
         let secret = outside.path().join("outside-secret.txt");
         std::fs::write(&secret, "TOP-SECRET-EXTERNAL-CONTENT\n").unwrap();
 
-        view.update(cx, |app, _| {
-            app.diff_comments.add_comment(
-                &scratch.worktree,
-                tempest_core::diff_comments::NewDiffComment {
-                    file_path: "notes.txt".to_owned(),
-                    side: DiffSide::Right,
-                    start_line: 2,
-                    end_line: 2,
-                    quoted_lines: Vec::new(),
-                    anchor_lines: vec!["TWO".to_owned()],
-                    context_before: vec!["one".to_owned()],
-                    context_after: Vec::new(),
-                    body: "Saved working note".to_owned(),
-                    scope: Some("working".to_owned()),
-                },
-                1,
-            );
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.diff_comments.add_comment(
+                    &scratch.worktree,
+                    tempest_core::diff_comments::NewDiffComment {
+                        file_path: "notes.txt".to_owned(),
+                        side: DiffSide::Right,
+                        start_line: 2,
+                        end_line: 2,
+                        quoted_lines: Vec::new(),
+                        anchor_lines: vec!["TWO".to_owned()],
+                        context_before: vec!["one".to_owned()],
+                        context_after: Vec::new(),
+                        body: "Saved working note".to_owned(),
+                        scope: Some("working".to_owned()),
+                    },
+                    1,
+                );
+            });
         });
 
         let git_view = open_git_view(&view, &scratch.worktree, cx);
@@ -4506,45 +5015,47 @@ mod tests {
     ) {
         let (scratch, view, cx) = app_on_repo(cx);
         let term_id = "hosted-hookless-1".to_owned();
-        let comment = view.update(cx, |app, _| {
-            let c = app.diff_comments.add_comment(
-                &scratch.worktree,
-                tempest_core::diff_comments::NewDiffComment {
-                    file_path: "notes.txt".to_owned(),
-                    side: DiffSide::Right,
-                    start_line: 1,
-                    end_line: 1,
-                    quoted_lines: Vec::new(),
-                    anchor_lines: vec!["one".to_owned()],
-                    context_before: Vec::new(),
-                    context_after: Vec::new(),
-                    body: "Hidden during creation".to_owned(),
-                    scope: Some("working".to_owned()),
-                },
-                1,
-            );
-            let submitted = vec![SubmittedComment::from_comment(&c)];
-            // Simulate a launch where client.run is still outstanding and the user
-            // switched tabs (so no TerminalView exists to receive Started).
-            app.first_prompts
-                .insert((scratch.worktree.clone(), term_id.clone()), "prompt text".to_owned());
-            app.diff_comments_sending.insert(scratch.worktree.clone());
-            app.diff_comments_in_flight
-                .insert(scratch.worktree.clone(), HashSet::from([c.id.clone()]));
-            app.pending_launch_comments.insert(
-                term_id.clone(),
-                PendingLaunchComments {
-                    worktree: scratch.worktree.clone(),
-                    submitted,
-                    recipient_label: "Pi".to_owned(),
-                    started: false,
-                },
-            );
-            c
+        let comment = view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                let c = core.diff_comments.add_comment(
+                    &scratch.worktree,
+                    tempest_core::diff_comments::NewDiffComment {
+                        file_path: "notes.txt".to_owned(),
+                        side: DiffSide::Right,
+                        start_line: 1,
+                        end_line: 1,
+                        quoted_lines: Vec::new(),
+                        anchor_lines: vec!["one".to_owned()],
+                        context_before: Vec::new(),
+                        context_after: Vec::new(),
+                        body: "Hidden during creation".to_owned(),
+                        scope: Some("working".to_owned()),
+                    },
+                    1,
+                );
+                let submitted = vec![SubmittedComment::from_comment(&c)];
+                // Simulate a launch where client.run is still outstanding and the user
+                // switched tabs (so no TerminalView exists to receive Started).
+                core.first_prompts
+                    .insert((scratch.worktree.clone(), term_id.clone()), "prompt text".to_owned());
+                core.diff_comments_sending.insert(scratch.worktree.clone());
+                core.diff_comments_in_flight
+                    .insert(scratch.worktree.clone(), HashSet::from([c.id.clone()]));
+                core.pending_launch_comments.insert(
+                    term_id.clone(),
+                    PendingLaunchComments {
+                        worktree: scratch.worktree.clone(),
+                        submitted,
+                        recipient_label: "Pi".to_owned(),
+                        started: false,
+                    },
+                );
+                c
+            })
         });
 
         // Authoritative snapshot from herdr-core reports the live hookless process
-        // (no hook state, turn 0, no session ID). AppView must mark it started,
+        // (no hook state, turn 0, no session ID). AppCore must mark it started,
         // consume first_prompts, and surface manual resolution in the tray!
         let mut labels = std::collections::BTreeMap::new();
         labels.insert(tempest_term::hosted::LABEL_TERMINAL.to_owned(), term_id.clone());
@@ -4558,13 +5069,16 @@ mod tests {
             cwd: scratch.worktree.clone(),
             ..Default::default()
         };
-        view.update(cx, |app, cx| app.apply_hosted_snapshot(vec![live_terminal], cx));
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| core.apply_hosted_snapshot(vec![live_terminal], cx));
+        });
 
-        view.read_with(cx, |app, _| {
-            assert!(!app.first_prompts.contains_key(&(scratch.worktree.clone(), term_id.clone())));
-            assert!(app.pending_launch_comments[&term_id].started);
-            assert_eq!(app.diff_comments.pending_count(&scratch.worktree), 1);
-            assert_eq!(app.diff_comments.comments(&scratch.worktree)[0].id, comment.id);
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            assert!(!core.first_prompts.contains_key(&(scratch.worktree.clone(), term_id.clone())));
+            assert!(core.pending_launch_comments[&term_id].started);
+            assert_eq!(core.diff_comments.pending_count(&scratch.worktree), 1);
+            assert_eq!(core.diff_comments.comments(&scratch.worktree)[0].id, comment.id);
         });
 
         // Opening VCS view + tray exposes explicit resolution buttons!
@@ -4653,15 +5167,17 @@ mod tests {
         let remote_worktree = "ssh://devbox/srv/app".to_owned();
 
         // 1. Both the local worktree and a remote worktree have a Claude tab
-        //    with the same terminal ID; `app.hosted` holds the local entry.
+        //    with the same terminal ID; `core.hosted` holds the local entry.
         add_hosted_agents(&view, cx, &[(PaneTabKind::Claude, shared_id, "Claude")]);
-        view.update(cx, |app, _| {
+        view.update(cx, |app, cx| {
             let mut remote_tab = PaneTab::new(PaneTabKind::Claude, "Remote Claude");
             remote_tab.terminal_id = Some(shared_id.to_owned());
-            app.trees.insert(
-                remote_worktree.clone(),
-                PaneNode::Leaf(tempest_core::pane::Pane::new(Some(remote_tab))),
-            );
+            app.core.update(cx, |core, _| {
+                core.trees.insert(
+                    remote_worktree.clone(),
+                    PaneNode::Leaf(tempest_core::pane::Pane::new(Some(remote_tab))),
+                );
+            });
         });
 
         // Remote worktree must NOT offer the colliding local hosted agent!
@@ -4685,26 +5201,28 @@ mod tests {
         // 2. Add a pending comment on the local worktree, then replace the hosted
         //    terminal behind `shared_id` with a DIFFERENT address/instance before
         //    sending the previously selected `picked` recipient.
-        view.update(cx, |app, _| {
-            app.diff_comments.add_comment(
-                &scratch.worktree,
-                tempest_core::diff_comments::NewDiffComment {
-                    file_path: "notes.txt".to_owned(),
-                    side: DiffSide::Right,
-                    start_line: 2,
-                    end_line: 2,
-                    quoted_lines: Vec::new(),
-                    anchor_lines: vec!["TWO".to_owned()],
-                    context_before: vec!["one".to_owned()],
-                    context_after: vec!["three".to_owned()],
-                    body: "Must not go to replacement".to_owned(),
-                    scope: Some("working".to_owned()),
-                },
-                1,
-            );
-            let mut replacement = hosted_agent("t-replacement-99", "claude", "idle");
-            replacement.worktree = scratch.worktree.clone();
-            app.hosted.insert(shared_id.to_owned(), replacement);
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.diff_comments.add_comment(
+                    &scratch.worktree,
+                    tempest_core::diff_comments::NewDiffComment {
+                        file_path: "notes.txt".to_owned(),
+                        side: DiffSide::Right,
+                        start_line: 2,
+                        end_line: 2,
+                        quoted_lines: Vec::new(),
+                        anchor_lines: vec!["TWO".to_owned()],
+                        context_before: vec!["one".to_owned()],
+                        context_after: vec!["three".to_owned()],
+                        body: "Must not go to replacement".to_owned(),
+                        scope: Some("working".to_owned()),
+                    },
+                    1,
+                );
+                let mut replacement = hosted_agent("t-replacement-99", "claude", "idle");
+                replacement.worktree = scratch.worktree.clone();
+                core.hosted.insert(shared_id.to_owned(), replacement);
+            });
         });
 
         view.update_in(cx, |app, window, cx| {
@@ -4716,18 +5234,30 @@ mod tests {
             );
         });
         eventually(cx, "replacement-target send settles with refusal", |cx| {
-            view.read_with(cx, |app, _| {
-                !app.diff_comments_sending.contains(&scratch.worktree) && app.notice.is_some()
+            view.read_with(cx, |app, cx| {
+                !app.core.read(cx).diff_comments_sending.contains(&scratch.worktree)
+                    && active_notice(app, cx).is_some()
             })
         });
 
         assert!(rec.posted.lock().is_empty(), "must never deliver to a replaced hosted instance");
         assert_eq!(
-            view.read_with(cx, |app, _| app.diff_comments.pending_count(&scratch.worktree)),
+            view.read_with(cx, |app, cx| app
+                .core
+                .read(cx)
+                .diff_comments
+                .pending_count(&scratch.worktree)),
             1,
             "comments must stay Pending when selected agent was replaced"
         );
-        assert_eq!(view.read_with(cx, |app, _| app.diff_comments.sent_count(&scratch.worktree)), 0);
+        assert_eq!(
+            view.read_with(cx, |app, cx| app
+                .core
+                .read(cx)
+                .diff_comments
+                .sent_count(&scratch.worktree)),
+            0
+        );
 
         // 3. Same-address, same-label remote host replacement after recipient
         //    selection (SSH alias rebound to a new host/core ID while address,
@@ -4735,25 +5265,27 @@ mod tests {
         //    stale explicit selection and refuse delivery.
         let remote_id = "remote-same-addr";
         let remote_wt = "ssh://rebindbox/srv/app".to_owned();
-        view.update(cx, |app, _| {
-            app.machines.push(tempest_hc::Machine {
-                name: "rebindbox".to_owned(),
-                target: "me@host-1".to_owned(),
-                id: "core-uuid-1".to_owned(),
-                state: "connected".to_owned(),
-                ..Default::default()
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.machines.push(tempest_hc::Machine {
+                    name: "rebindbox".to_owned(),
+                    target: "me@host-1".to_owned(),
+                    id: "core-uuid-1".to_owned(),
+                    state: "connected".to_owned(),
+                    ..Default::default()
+                });
+                let mut tab = PaneTab::new(PaneTabKind::Claude, "Remote Claude");
+                tab.terminal_id = Some(remote_id.to_owned());
+                core.trees.insert(
+                    remote_wt.clone(),
+                    PaneNode::Leaf(tempest_core::pane::Pane::new(Some(tab))),
+                );
+                let mut h = hosted_agent("rebindbox/t1", "claude", "idle");
+                h.worktree = remote_wt.clone();
+                h.instance = Some("inst-original-1".to_owned());
+                h.created_ms = 1000;
+                core.hosted.insert(remote_id.to_owned(), h);
             });
-            let mut tab = PaneTab::new(PaneTabKind::Claude, "Remote Claude");
-            tab.terminal_id = Some(remote_id.to_owned());
-            app.trees.insert(
-                remote_wt.clone(),
-                PaneNode::Leaf(tempest_core::pane::Pane::new(Some(tab))),
-            );
-            let mut h = hosted_agent("rebindbox/t1", "claude", "idle");
-            h.worktree = remote_wt.clone();
-            h.instance = Some("inst-original-1".to_owned());
-            h.created_ms = 1000;
-            app.hosted.insert(remote_id.to_owned(), h);
         });
         let (remote_list, _, _) =
             view.read_with(cx, |app, cx| app.resolve_worktree_agents(&remote_wt, cx));
@@ -4766,20 +5298,22 @@ mod tests {
 
         // Rebind `rebindbox` to `me@host-2` (`core-uuid-2`) with the EXACT SAME
         // short address `rebindbox/t1` and identical worktree/kind/id!
-        view.update(cx, |app, _| {
-            app.machines.retain(|m| m.name != "rebindbox");
-            app.machines.push(tempest_hc::Machine {
-                name: "rebindbox".to_owned(),
-                target: "me@host-2".to_owned(),
-                id: "core-uuid-2".to_owned(),
-                state: "connected".to_owned(),
-                ..Default::default()
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.machines.retain(|m| m.name != "rebindbox");
+                core.machines.push(tempest_hc::Machine {
+                    name: "rebindbox".to_owned(),
+                    target: "me@host-2".to_owned(),
+                    id: "core-uuid-2".to_owned(),
+                    state: "connected".to_owned(),
+                    ..Default::default()
+                });
+                let mut decoy = hosted_agent("rebindbox/t1", "claude", "idle");
+                decoy.worktree = remote_wt.clone();
+                decoy.instance = Some("inst-decoy-2".to_owned());
+                decoy.created_ms = 2000;
+                core.hosted.insert(remote_id.to_owned(), decoy);
             });
-            let mut decoy = hosted_agent("rebindbox/t1", "claude", "idle");
-            decoy.worktree = remote_wt.clone();
-            decoy.instance = Some("inst-decoy-2".to_owned());
-            decoy.created_ms = 2000;
-            app.hosted.insert(remote_id.to_owned(), decoy);
         });
         let (rebound_list, _, _) =
             view.read_with(cx, |app, cx| app.resolve_worktree_agents(&remote_wt, cx));

@@ -13,6 +13,8 @@ here. `PORTING.md` has the full account of what was carried over and how.
 
 ### Added
 
+- **Multiple windows, and moving tabs between them.** Open additional Tempest windows from **File → New Window** (⌘⇧N) or the command palette (**New Window**), and close the window in front with **File → Close Window** (⌘⇧W). Each window has its own selected worktree, pane layout, sidebar, Session panel, overlays (Code Review, Worktree Manager, Scheduled Work, Session Manager) and focus, while Settings remains a single window. Every worktree, terminal, agent, browser page and editor tab lives in one window at a time: selecting a worktree or opening a file already shown in another window brings that window forward instead of duplicating it, and clicking a notification or Attention item focuses the window that owns that tab. Move any tab out into its own window via **Move Tab to New Window** (command palette or tab right-click menu) or by dragging a tab outside a window, and drag tabs between windows showing the same worktree — hosted terminals detach and reattach without restarting, and browser pages and editors with unsaved changes keep their state intact. Open windows (including their position, display, worktree and detached tabs) are remembered across restarts in `session-state.json`; closing one of several windows closes only that window (asking first if a detached window holds unsaved edits or running terminals), and closing the last window quits as before.
+
 ### Fixed
 
 ### Changed

@@ -8,18 +8,19 @@ use std::sync::Arc;
 use gpui_kit::{App, Context};
 pub(super) use tempest_core::layout::{EditorViewState, Layout, RunPaneLayout};
 
+use super::core::AppCore;
 use super::{AppView, SessionWrite};
 
 /// Cap persisted editor view states so `layout.json` stays lean over time.
 const MAX_EDITOR_VIEW_STATES: usize = 500;
 
-impl AppView {
+impl AppCore {
     /// The layout as it stands.
     pub(super) fn layout(&self) -> Layout {
         Layout {
-            sidebar_width: Some(self.sidebar_width),
-            session_panel_width: Some(self.session_panel_width),
-            session_panel_visible: self.session_panel_visible,
+            sidebar_width: Some(self.default_sidebar_width),
+            session_panel_width: Some(self.default_session_panel_width),
+            session_panel_visible: self.default_session_panel_visible,
             run_panes: self.run_pane_layouts(),
             open_directories: self.open_directories(),
             git_list_width: self.git_list_width,
@@ -34,12 +35,12 @@ impl AppView {
     /// Take up a layout read from disk, within what the panels allow.
     pub(super) fn apply_layout(&mut self, layout: Layout) {
         if let Some(width) = layout.sidebar_width.filter(|width| width.is_finite()) {
-            self.sidebar_width = width.clamp(180., 520.);
+            self.default_sidebar_width = width.clamp(180., 520.);
         }
         if let Some(width) = layout.session_panel_width.filter(|width| width.is_finite()) {
-            self.session_panel_width = width.clamp(220., 640.);
+            self.default_session_panel_width = width.clamp(220., 640.);
         }
-        self.session_panel_visible = layout.session_panel_visible;
+        self.default_session_panel_visible = layout.session_panel_visible;
         self.restore_run_panes(&layout.run_panes);
         self.remembered_directories = layout.open_directories;
         self.git_list_width = layout.git_list_width.filter(|width| width.is_finite());
@@ -113,26 +114,33 @@ impl AppView {
 
     /// Snapshot cursor, selection and scroll state from every open built-in
     /// editor in deterministic priority order: background editors first,
-    /// current worktree's visible editors next, and the focused pane's
-    /// selected tab last so it always wins when a file is open in two places.
+    /// visible editors across open windows next, and the active window's
+    /// selected tabs last so they always win when a file is open in two places.
     pub(super) fn snapshot_editor_view_states(&mut self, cx: &App) {
-        let focused_tab =
-            self.current_pane().and_then(|pane| pane.selected_tab()).map(|tab| tab.id.clone());
-        let visible_tabs: HashSet<String> = self
-            .current_tree()
-            .map(|(_, tree)| {
-                tree.all_panes()
-                    .into_iter()
-                    .filter_map(|pane| pane.selected_tab())
-                    .map(|tab| tab.id.clone())
-                    .collect()
-            })
-            .unwrap_or_default();
+        let mut visible_tabs: HashSet<String> = HashSet::new();
+        let mut active_tabs: HashSet<String> = HashSet::new();
+        for w in &self.windows {
+            let tree = if w.detached {
+                w.detached_tree.as_ref()
+            } else {
+                w.worktree.as_deref().and_then(|wt| self.trees.get(wt))
+            };
+            if let Some(tree) = tree {
+                for pane in tree.all_panes() {
+                    if let Some(tab) = pane.selected_tab() {
+                        visible_tabs.insert(tab.id.clone());
+                        if w.is_active {
+                            active_tabs.insert(tab.id.clone());
+                        }
+                    }
+                }
+            }
+        }
 
         let mut ordered_ids: Vec<String> = self.editors.keys().cloned().collect();
         ordered_ids.sort_by(|a, b| {
             let rank = |id: &String| -> u8 {
-                if focused_tab.as_ref() == Some(id) {
+                if active_tabs.contains(id) {
                     2
                 } else if visible_tabs.contains(id) {
                     1
@@ -252,6 +260,22 @@ impl AppView {
     }
 }
 
+impl AppView {
+    pub(super) fn save_layout(&mut self, cx: &mut Context<Self>) {
+        let (window_id, sb_vis, sb_w, sp_vis, sp_w) = (
+            self.window_id.clone(),
+            self.sidebar_visible,
+            self.sidebar_width,
+            self.session_panel_visible,
+            self.session_panel_width,
+        );
+        self.core.update(cx, |core, cx| {
+            core.update_window_ui_state(&window_id, sb_vis, sb_w, sp_vis, sp_w, cx);
+            core.save_layout(cx);
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use gpui_kit::{Entity, MouseButton, TestAppContext, VisualTestContext};
@@ -266,9 +290,9 @@ mod tests {
         view: &Entity<AppView>,
         cx: &mut VisualTestContext,
     ) -> Option<Entity<EditorView>> {
-        view.read_with(cx, |app, _| {
-            let tab = app.current_pane()?.selected_tab()?;
-            app.editors.get(&tab.id).cloned()
+        view.read_with(cx, |app, cx| {
+            let tab = app.current_pane(cx)?.selected_tab()?;
+            app.core.read(cx).editors.get(&tab.id).cloned()
         })
     }
 
@@ -325,8 +349,8 @@ mod tests {
 
         // 1. Switch to another tab and back: cursor, selection and scroll stay intact.
         let _other = open_and_wait(&view, &other_path, None, cx);
-        let tall_tab = view.read_with(cx, |app, _| {
-            let pane = app.current_pane().unwrap();
+        let tall_tab = view.read_with(cx, |app, cx| {
+            let pane = app.current_pane(cx).unwrap();
             let tab = pane
                 .tabs
                 .iter()
@@ -385,13 +409,15 @@ mod tests {
             // Write both layout.json and session-state.json to disk.
             let paths = Paths::new(&scratch.config);
             view.update(vcx, |app, cx| {
-                app.snapshot_editor_view_states(cx);
-                app.layout().save(&paths).unwrap();
-                if let Some(session) = app.session.as_mut()
-                    && let Some((file, bytes)) = session.take_pending_write()
-                {
-                    std::fs::write(file, bytes).unwrap();
-                }
+                app.core.update(cx, |core, cx| {
+                    core.snapshot_editor_view_states(cx);
+                    core.layout().save(&paths).unwrap();
+                    if let Some(session) = core.session.as_mut()
+                        && let Some((file, bytes)) = session.take_pending_write()
+                    {
+                        std::fs::write(file, bytes).unwrap();
+                    }
+                });
             });
             (scratch, tall_path, paths)
         };
@@ -419,8 +445,8 @@ mod tests {
         );
 
         // Closing and explicitly opening at line 5 overrides the saved view state.
-        let tab_info = restarted.read_with(rcx, |app, _| {
-            let pane = app.current_pane().unwrap();
+        let tab_info = restarted.read_with(rcx, |app, cx| {
+            let pane = app.current_pane(cx).unwrap();
             (pane.id.clone(), pane.selected_tab().unwrap().id.clone())
         });
         restarted
@@ -476,8 +502,8 @@ mod tests {
         helper_editor.update(cx, |editor, cx| editor.apply_test_view_state(&helper_pos, cx));
         draw(cx);
 
-        let main_tab = view.read_with(cx, |app, _| {
-            let pane = app.current_pane().unwrap();
+        let main_tab = view.read_with(cx, |app, cx| {
+            let pane = app.current_pane(cx).unwrap();
             let tab = pane
                 .tabs
                 .iter()
@@ -525,59 +551,63 @@ mod tests {
         // 1. Out-of-order write protection & quit flush of uncommitted snapshot:
         //    simulate debounced write A still in flight while quit captures newer B.
         view.update(cx, |app, cx| {
-            app.live = true;
-            let open = HashSet::new();
-            app.record_editor_view_state(
-                "/tmp/a.ts".to_owned(),
-                EditorViewState { cursor_line: 10, ..Default::default() },
-                &open,
-            );
-            let layout_a = app.layout();
-            let (_, write_a) = app.layout_write(layout_a).unwrap();
+            app.core.update(cx, |core, cx| {
+                core.live = true;
+                let open = HashSet::new();
+                core.record_editor_view_state(
+                    "/tmp/a.ts".to_owned(),
+                    EditorViewState { cursor_line: 10, ..Default::default() },
+                    &open,
+                );
+                let layout_a = core.layout();
+                let (_, write_a) = core.layout_write(layout_a).unwrap();
 
-            // Even with no further edits, quit still gets a flush for uncommitted A.
-            assert!(app.layout_for_quit(cx).is_some());
+                // Even with no further edits, quit still gets a flush for uncommitted A.
+                assert!(core.layout_for_quit(cx).is_some());
 
-            // Now move to line 99 and quit writes B before A lands.
-            app.record_editor_view_state(
-                "/tmp/a.ts".to_owned(),
-                EditorViewState { cursor_line: 99, ..Default::default() },
-                &open,
-            );
-            let write_b = app.layout_for_quit(cx).unwrap();
-            write_b().unwrap();
-            // Stale in-flight A finishes later and must NOT overwrite B.
-            write_a().unwrap();
+                // Now move to line 99 and quit writes B before A lands.
+                core.record_editor_view_state(
+                    "/tmp/a.ts".to_owned(),
+                    EditorViewState { cursor_line: 99, ..Default::default() },
+                    &open,
+                );
+                let write_b = core.layout_for_quit(cx).unwrap();
+                write_b().unwrap();
+                // Stale in-flight A finishes later and must NOT overwrite B.
+                write_a().unwrap();
+            });
         });
         let loaded = super::Layout::load(&paths);
         assert_eq!(loaded.editor_view_states.get("/tmp/a.ts").unwrap().cursor_line, 99);
 
         // 2. Recency eviction: filling past MAX_EDITOR_VIEW_STATES evicts the oldest
         //    entry ("/z-oldest.ts"), keeping lexically-earlier but newer "/a-recent.ts".
-        view.update(cx, |app, _| {
-            app.editor_view_states.clear();
-            app.editor_view_order.clear();
-            let open = HashSet::new();
-            app.record_editor_view_state(
-                "/z-oldest.ts".to_owned(),
-                EditorViewState { cursor_line: 1, ..Default::default() },
-                &open,
-            );
-            for i in 0..(super::MAX_EDITOR_VIEW_STATES - 1) {
-                app.record_editor_view_state(
-                    format!("/mid-{i:04}.ts"),
-                    EditorViewState { cursor_line: 2, ..Default::default() },
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.editor_view_states.clear();
+                core.editor_view_order.clear();
+                let open = HashSet::new();
+                core.record_editor_view_state(
+                    "/z-oldest.ts".to_owned(),
+                    EditorViewState { cursor_line: 1, ..Default::default() },
                     &open,
                 );
-            }
-            app.record_editor_view_state(
-                "/a-recent.ts".to_owned(),
-                EditorViewState { cursor_line: 3, ..Default::default() },
-                &open,
-            );
-            assert_eq!(app.editor_view_states.len(), super::MAX_EDITOR_VIEW_STATES);
-            assert!(!app.editor_view_states.contains_key("/z-oldest.ts"));
-            assert!(app.editor_view_states.contains_key("/a-recent.ts"));
+                for i in 0..(super::MAX_EDITOR_VIEW_STATES - 1) {
+                    core.record_editor_view_state(
+                        format!("/mid-{i:04}.ts"),
+                        EditorViewState { cursor_line: 2, ..Default::default() },
+                        &open,
+                    );
+                }
+                core.record_editor_view_state(
+                    "/a-recent.ts".to_owned(),
+                    EditorViewState { cursor_line: 3, ..Default::default() },
+                    &open,
+                );
+                assert_eq!(core.editor_view_states.len(), super::MAX_EDITOR_VIEW_STATES);
+                assert!(!core.editor_view_states.contains_key("/z-oldest.ts"));
+                assert!(core.editor_view_states.contains_key("/a-recent.ts"));
+            });
         });
     }
 }

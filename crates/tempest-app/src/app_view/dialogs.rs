@@ -22,6 +22,7 @@ use tempest_core::worktree::{SourceRepo, Worktree, holds};
 use tempest_core::worktree_titles::TitleSource;
 
 use super::AppView;
+use super::core::AppCore;
 use crate::palette::ScriptChoice;
 use crate::theme;
 
@@ -494,8 +495,12 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(repo) = self.repos.iter().find(|repo| repo.id == repo_id).cloned() else {
-            return;
+        let (repo, default_kind, manager) = {
+            let core = self.core.read(cx);
+            let Some(repo) = core.repos.iter().find(|repo| repo.id == repo_id).cloned() else {
+                return;
+            };
+            (repo, core.config.default_pane_kind, core.manager.clone())
         };
         let name = cx.new(|cx| InputState::new(window, cx).placeholder("my-feature"));
         let branch = cx.new(|cx| {
@@ -504,7 +509,6 @@ impl AppView {
         let source_ref = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Issue #42, owner/repo#42, or GitHub URL")
         });
-        let default_kind = self.config.default_pane_kind;
         let start_agent = default_kind.is_some_and(|kind| kind.is_agent());
         let agent_kind = default_kind
             .filter(|kind| kind.is_agent())
@@ -520,7 +524,7 @@ impl AppView {
         self.open_dialog(dialog, window, cx);
 
         // Fill in the branch list when the VCS answers.
-        let Some(manager) = self.manager.clone() else {
+        let Some(manager) = manager else {
             return;
         };
         let repo_id = repo_id.to_owned();
@@ -598,13 +602,23 @@ impl AppView {
     ) {
         // Removing a directory removes every worktree inside it, with its
         // uncommitted work, and leaves its terminals in a folder that is gone.
-        let nested: Vec<String> = self
-            .worktrees
-            .values()
-            .flatten()
-            .filter(|other| holds(&worktree.path, &other.path))
-            .map(|other| other.name.clone())
-            .collect();
+        let (nested, vcs, manager) = {
+            let core = self.core.read(cx);
+            let nested: Vec<String> = core
+                .worktrees
+                .values()
+                .flatten()
+                .filter(|other| holds(&worktree.path, &other.path))
+                .map(|other| other.name.clone())
+                .collect();
+            let vcs = core
+                .repos
+                .iter()
+                .find(|repo| repo.path == worktree.repo_path)
+                .map(|repo| repo.vcs_type)
+                .unwrap_or(VcsType::Git);
+            (nested, vcs, core.manager.clone())
+        };
         if !nested.is_empty() {
             let verb = if deleting { "delete" } else { "archive" };
             self.notice = Some(format!(
@@ -615,14 +629,8 @@ impl AppView {
             cx.notify();
             return;
         }
-        let vcs = self
-            .repos
-            .iter()
-            .find(|repo| repo.path == worktree.repo_path)
-            .map(|repo| repo.vcs_type)
-            .unwrap_or(VcsType::Git);
         let worktree_path = worktree.path.clone();
-        let Some(manager) = self.manager.clone() else {
+        let Some(manager) = manager else {
             self.open_dialog(
                 Dialog::Archive {
                     worktree,
@@ -709,7 +717,7 @@ impl AppView {
         cx.notify();
 
         if should_fetch_issues {
-            let tools = self.pr_tools();
+            let tools = self.core.read(cx).pr_tools();
             cx.spawn(async move |this, cx| {
                 let fetched = cx
                     .background_executor()
@@ -747,7 +755,10 @@ impl AppView {
     }
 
     pub(super) fn submit_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(state), Some(manager)) = (&mut self.dialog, self.manager.clone()) else {
+        let Some(manager) = self.core.read(cx).manager.clone() else {
+            return;
+        };
+        let Some(state) = &mut self.dialog else {
             return;
         };
         if state.busy {
@@ -784,7 +795,10 @@ impl AppView {
                         };
                         let _ = this.update_in(cx, |this, window, cx| match created {
                             Ok((created, worktrees)) => {
-                                this.worktrees.insert(repo_id, worktrees);
+                                this.core.update(cx, |core, cx| {
+                                    core.worktrees.insert(repo_id, worktrees);
+                                    cx.notify();
+                                });
                                 this.dialog = None;
                                 this.select_worktree(&created.worktree.path, window, cx);
                                 // The worktree exists even if its prepare script failed.
@@ -838,7 +852,7 @@ impl AppView {
                     let dialog_id = state.id;
                     state.busy = true;
                     state.error = None;
-                    let tools = self.pr_tools();
+                    let tools = self.core.read(cx).pr_tools();
                     cx.spawn_in(window, async move |this, cx| {
                         let made = {
                             let repo_id = repo_id.clone();
@@ -861,44 +875,51 @@ impl AppView {
                         };
                         let _ = this.update_in(cx, |this, window, cx| match made {
                             Ok((created, worktrees, detail)) => {
-                                this.worktrees.insert(repo_id, worktrees);
-                                this.issue_links
-                                    .insert(created.worktree.path.clone(), detail.to_linked());
-                                if start_agent {
-                                    let tab =
-                                        tempest_core::pane::default_worktree_tab(Some(agent_kind));
-                                    if let Some(terminal_id) = &tab.terminal_id {
-                                        this.first_prompts.insert(
-                                            (created.worktree.path.clone(), terminal_id.clone()),
-                                            tempest_core::issue::issue_agent_prompt(&detail),
+                                this.core.update(cx, |core, cx| {
+                                    core.worktrees.insert(repo_id, worktrees);
+                                    core.issue_links
+                                        .insert(created.worktree.path.clone(), detail.to_linked());
+                                    if start_agent {
+                                        let tab = tempest_core::pane::default_worktree_tab(Some(
+                                            agent_kind,
+                                        ));
+                                        if let Some(terminal_id) = &tab.terminal_id {
+                                            core.first_prompts.insert(
+                                                (
+                                                    created.worktree.path.clone(),
+                                                    terminal_id.clone(),
+                                                ),
+                                                tempest_core::issue::issue_agent_prompt(&detail),
+                                            );
+                                        }
+                                        core.trees.insert(
+                                            created.worktree.path.clone(),
+                                            tempest_core::pane::PaneNode::Leaf(
+                                                tempest_core::pane::Pane::new(Some(tab)),
+                                            ),
                                         );
+                                        core.save_tree(&created.worktree.path, cx);
+                                    } else if core
+                                        .config
+                                        .default_pane_kind
+                                        .is_some_and(tempest_core::types::PaneTabKind::is_agent)
+                                    {
+                                        // The user unchecked "Start agent" — seed a shell
+                                        // tab so selecting the new worktree does not
+                                        // auto-launch the default agent anyway.
+                                        let tab = tempest_core::pane::default_worktree_tab(Some(
+                                            tempest_core::types::PaneTabKind::Shell,
+                                        ));
+                                        core.trees.insert(
+                                            created.worktree.path.clone(),
+                                            tempest_core::pane::PaneNode::Leaf(
+                                                tempest_core::pane::Pane::new(Some(tab)),
+                                            ),
+                                        );
+                                        core.save_tree(&created.worktree.path, cx);
                                     }
-                                    this.trees.insert(
-                                        created.worktree.path.clone(),
-                                        tempest_core::pane::PaneNode::Leaf(
-                                            tempest_core::pane::Pane::new(Some(tab)),
-                                        ),
-                                    );
-                                    this.save_tree(&created.worktree.path, cx);
-                                } else if this
-                                    .config
-                                    .default_pane_kind
-                                    .is_some_and(tempest_core::types::PaneTabKind::is_agent)
-                                {
-                                    // The user unchecked "Start agent" — seed a shell
-                                    // tab so selecting the new worktree does not
-                                    // auto-launch the default agent anyway.
-                                    let tab = tempest_core::pane::default_worktree_tab(Some(
-                                        tempest_core::types::PaneTabKind::Shell,
-                                    ));
-                                    this.trees.insert(
-                                        created.worktree.path.clone(),
-                                        tempest_core::pane::PaneNode::Leaf(
-                                            tempest_core::pane::Pane::new(Some(tab)),
-                                        ),
-                                    );
-                                    this.save_tree(&created.worktree.path, cx);
-                                }
+                                    cx.notify();
+                                });
                                 let same_dialog =
                                     this.dialog.as_ref().is_some_and(|s| s.id == dialog_id);
                                 if same_dialog {
@@ -954,7 +975,10 @@ impl AppView {
                         .await;
                     let _ = this.update_in(cx, |this, window, cx| match titled {
                         Ok((repo_id, worktrees)) => {
-                            this.worktrees.insert(repo_id, worktrees);
+                            this.core.update(cx, |core, cx| {
+                                core.worktrees.insert(repo_id, worktrees);
+                                cx.notify();
+                            });
                             this.close_dialog(window, cx);
                         }
                         Err(error) => this.fail_dialog(error.0, cx),
@@ -979,8 +1003,10 @@ impl AppView {
                         .await;
                     let _ = this.update_in(cx, |this, window, cx| match renamed {
                         Ok((renamed, worktrees)) => {
-                            this.worktrees.insert(renamed.repo_id.clone(), worktrees);
-                            this.worktree_moved(&renamed.old_path, &renamed.new_path, cx);
+                            this.core.update(cx, |core, cx| {
+                                core.worktrees.insert(renamed.repo_id.clone(), worktrees);
+                                core.worktree_moved(&renamed.old_path, &renamed.new_path, cx);
+                            });
                             let mut notices = Vec::new();
                             if let Some(warning) = renamed.title_error {
                                 notices.push(warning);
@@ -1052,7 +1078,10 @@ impl AppView {
                         .await;
                     let _ = this.update_in(cx, |this, window, cx| match saved {
                         Ok(()) => {
-                            this.repo_settings.insert(path.clone(), kept);
+                            this.core.update(cx, |core, cx| {
+                                core.repo_settings.insert(path.clone(), kept);
+                                cx.notify();
+                            });
                             // The toolbar's menu of scripts follows.
                             this.refresh_scripts(cx);
                             if this.dialog.as_ref().is_some_and(|state| state.id == dialog_id) {
@@ -1114,11 +1143,14 @@ impl AppView {
                         .await;
                     let _ = this.update_in(cx, |this, window, cx| match cloned {
                         Ok((repo, worktrees)) => {
-                            if !this.repos.iter().any(|existing| existing.id == repo.id) {
-                                this.repos.push(repo.clone());
-                            }
                             let first = worktrees.first().map(|worktree| worktree.path.clone());
-                            this.worktrees.insert(repo.id, worktrees);
+                            this.core.update(cx, |core, cx| {
+                                if !core.repos.iter().any(|existing| existing.id == repo.id) {
+                                    core.repos.push(repo.clone());
+                                }
+                                core.worktrees.insert(repo.id, worktrees);
+                                cx.notify();
+                            });
                             this.close_dialog(window, cx);
                             if let Some(path) = first {
                                 this.select_worktree(&path, window, cx);
@@ -1170,7 +1202,7 @@ impl AppView {
                 if root.is_empty() {
                     return self.fail_dialog("Choose where worktrees are kept", cx);
                 }
-                let mut config = self.config.clone();
+                let mut config = self.core.read(cx).config.clone();
                 config.worktree_root = root;
                 state.busy = true;
                 state.error = None;
@@ -1182,7 +1214,10 @@ impl AppView {
                         .await;
                     let _ = this.update_in(cx, |this, window, cx| match saved {
                         Ok(()) => {
-                            this.config = config;
+                            this.core.update(cx, |core, cx| {
+                                core.config = config;
+                                cx.notify();
+                            });
                             this.close_dialog(window, cx);
                         }
                         Err(error) => this.fail_dialog(error.to_string(), cx),
@@ -1222,7 +1257,7 @@ impl AppView {
                 if is_host_dir && host_target.is_none() {
                     return self.fail_dialog("Directory does not belong to this host folder", cx);
                 }
-                let host = self.host.clone();
+                let host = self.core.read(cx).host.clone();
                 state.busy = true;
                 state.error = None;
                 cx.spawn_in(window, async move |this, cx| {
@@ -1313,39 +1348,6 @@ impl AppView {
         cx.notify();
     }
 
-    /// Carry a renamed worktree's layout, selection and saved state to its new path.
-    pub(super) fn worktree_moved(
-        &mut self,
-        old_path: &str,
-        new_path: &str,
-        cx: &mut Context<Self>,
-    ) {
-        // Scripts started in the old directory cannot follow a rename; end
-        // them and withdraw their banners instead of leaving an orphan pane.
-        self.forget_run_pane(old_path, cx);
-        if let Some(tree) = self.trees.remove(old_path) {
-            self.trees.insert(new_path.to_owned(), tree);
-        }
-        for map in [&mut self.focused_panes, &mut self.maximized_panes] {
-            if let Some(value) = map.remove(old_path) {
-                map.insert(new_path.to_owned(), value);
-            }
-        }
-        if let Some(info) = self.sidebar_info.remove(old_path) {
-            self.sidebar_info.insert(new_path.to_owned(), info);
-        }
-        if let Some(issue) = self.issue_links.remove(old_path) {
-            self.issue_links.insert(new_path.to_owned(), issue);
-        }
-        if self.selected.as_deref() == Some(old_path) {
-            self.selected = Some(new_path.to_owned());
-        }
-        if let Some(session) = &mut self.session {
-            session.migrate_worktree_path(old_path, new_path);
-        }
-        self.schedule_save(cx);
-    }
-
     /// Archive a worktree: stop its terminals, remove it, and delete
     /// `expected_branch` if given. A dialog that asked for it (by id) is
     /// closed, or shows what went wrong.
@@ -1354,121 +1356,13 @@ impl AppView {
         worktree: Worktree,
         expected_branch: Option<String>,
         dialog_id: Option<u64>,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(manager) = self.manager.clone() else {
-            return;
-        };
-        // Asked first by the dialogs; checked again here for every other way
-        // in (the pull request watch archives on its own). Removing the
-        // directory would remove the worktrees inside it with their work.
-        let nested: Vec<String> = self
-            .worktrees
-            .values()
-            .flatten()
-            .filter(|other| holds(&worktree.path, &other.path))
-            .map(|other| other.name.clone())
-            .collect();
-        if !nested.is_empty() {
-            let error = format!(
-                "Kept {}: it holds other worktrees ({}).",
-                worktree.name,
-                nested.join(", ")
-            );
-            if dialog_id.is_some() {
-                self.fail_dialog(error, cx);
-            } else {
-                self.notice = Some(error);
-                cx.notify();
-            }
-            return;
-        }
-        // Its terminals go first, so nothing is running inside the
-        // directory while it is removed.
-        self.forget_worktree(&worktree.path, cx);
-        cx.spawn_in(window, async move |this, cx| {
-            let archived = {
-                let worktree = worktree.clone();
-                cx.background_executor()
-                    .spawn(async move {
-                        let mut manager = manager.lock();
-                        let archived = manager.archive_worktree_deleting_branch(
-                            &worktree.id,
-                            expected_branch.as_deref(),
-                        )?;
-                        let repo_id = tempest_core::worktree::stable_id(&worktree.repo_path);
-                        let worktrees = manager.worktrees(&repo_id);
-                        Ok::<_, VcsError>((repo_id, worktrees, archived))
-                    })
-                    .await
-            };
-            let _ = this.update_in(cx, |this, window, cx| match archived {
-                Ok((repo_id, worktrees, archived)) => {
-                    this.worktrees.insert(repo_id, worktrees);
-                    let same_dialog =
-                        this.dialog.as_ref().is_some_and(|state| Some(state.id) == dialog_id);
-                    if same_dialog {
-                        this.dialog = None;
-                    }
-                    if this.selected.as_deref() == Some(worktree.path.as_str()) {
-                        this.selected = None;
-                        let next =
-                            this.worktrees.values().flatten().next().map(|ws| ws.path.clone());
-                        if let Some(next) = next {
-                            // Deleted from the Worktree Manager: it stays open.
-                            let managing = this.managing.take();
-                            this.select_worktree(&next, window, cx);
-                            this.managing = managing;
-                        }
-                    }
-                    let warnings: Vec<String> =
-                        [archived.branch_delete_error, archived.issue_link_error]
-                            .into_iter()
-                            .flatten()
-                            .collect();
-                    if !warnings.is_empty() {
-                        this.notice = Some(warnings.join("\n"));
-                    }
-                    if same_dialog {
-                        this.focus_current_tab(window, cx);
-                    }
-                    cx.notify();
-                }
-                Err(error) => {
-                    if this.dialog.as_ref().is_some_and(|state| Some(state.id) == dialog_id) {
-                        this.fail_dialog(error.0, cx);
-                    } else {
-                        this.notice = Some(error.0);
-                        cx.notify();
-                    }
-                }
-            });
-        })
-        .detach();
-        cx.notify();
-    }
-
-    /// Drop everything held for a worktree, ending its terminals.
-    fn forget_worktree(&mut self, path: &str, cx: &mut Context<Self>) {
-        if let Some(tree) = self.trees.remove(path) {
-            for tab in tree.all_panes().into_iter().flat_map(|p| p.tabs.iter()) {
-                if tab.kind == tempest_core::types::PaneTabKind::Browser {
-                    self.browsers.remove(&tab.id);
-                }
-            }
-        }
-        self.forget_run_pane(path, cx);
-        self.focused_panes.remove(path);
-        self.maximized_panes.remove(path);
-        self.sidebar_info.remove(path);
-        self.issue_links.remove(path);
-        self.browser_tokens.retain(|_, grant| grant.worktree != path);
-        self.trusted_terminal_worktrees.retain(|_, wt| wt != path);
-        self.worktree_canon_cache.remove(path);
-        // Views for this worktree have been dropped above, so identifier removal is safe.
-        crate::browser_view::clear_worktree_agent_logins(path, true, |_| {});
-        self.drop_closed_terminals(cx);
+        let dialog = dialog_id.map(|id| (cx.entity().downgrade(), id));
+        self.core.update(cx, |core, cx| {
+            core.archive_worktree_now(worktree, expected_branch, dialog, cx);
+        });
     }
 
     // --- Rendering ---
@@ -2485,7 +2379,8 @@ impl AppView {
                     );
                 }
 
-                let global_include_off = self.config.worktree_include_disabled == Some(true);
+                let global_include_off =
+                    self.core.read(cx).config.worktree_include_disabled == Some(true);
                 let body = body
                     .child(label("Worktree setup"))
                     .child(
@@ -2971,7 +2866,8 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let draft = Box::new(self.repo_settings.get(&repo.path).cloned().unwrap_or_default());
+        let draft =
+            Box::new(self.core.read(cx).repo_settings.get(&repo.path).cloned().unwrap_or_default());
         let repo_path = repo.path.clone();
         let area = |text: &str, hint: &'static str, window: &mut Window, cx: &mut Context<Self>| {
             let text = text.to_owned();
@@ -3185,18 +3081,19 @@ impl AppView {
     /// The worktree to run or resolve relative script files in for a repository:
     /// the selected worktree if it belongs to `repo_path`, else the repository's
     /// first registered worktree.
-    fn repo_worktree(&self, repo_path: &str) -> Option<String> {
+    fn repo_worktree(&self, repo_path: &str, cx: &gpui_kit::App) -> Option<String> {
+        let core = self.core.read(cx);
         self.selected
             .as_ref()
             .filter(|selected| {
-                self.worktrees
+                core.worktrees
                     .values()
                     .flatten()
                     .any(|worktree| &worktree.path == *selected && worktree.repo_path == repo_path)
             })
             .cloned()
             .or_else(|| {
-                self.worktrees
+                core.worktrees
                     .values()
                     .flatten()
                     .find(|worktree| worktree.repo_path == repo_path)
@@ -3466,7 +3363,7 @@ impl AppView {
         if !draft_has_script(&draft) {
             return;
         }
-        let Some(worktree_path) = self.repo_worktree(&repo_path) else {
+        let Some(worktree_path) = self.repo_worktree(&repo_path, cx) else {
             if let Some(DialogState {
                 dialog: Dialog::RepoSettings { script_editor: Some(editor), .. },
                 ..
@@ -3551,7 +3448,7 @@ impl AppView {
         };
         match action {
             Some((None, tab_id)) => {
-                self.cancel_pending_run(&tab_id);
+                self.core.update(cx, |core, _| core.cancel_pending_run(&tab_id));
                 cx.notify();
             }
             Some((Some(worktree), tab_id)) => {
@@ -3747,7 +3644,7 @@ impl AppView {
     ) {
         let home = tempest_core::config::home_dir();
         let kept = kept_script_path(&script_path, &home);
-        let worktree = self.repo_worktree(repo_path);
+        let worktree = self.repo_worktree(repo_path, cx);
         let (file, target_worktree) = if std::path::Path::new(&kept).is_absolute() {
             (std::path::PathBuf::from(&kept), worktree)
         } else {
@@ -3769,7 +3666,13 @@ impl AppView {
                 Ok(()) => {
                     if let Some(worktree) = target_worktree
                         && this.selected.as_deref() != Some(worktree.as_str())
-                        && this.worktrees.values().flatten().any(|w| w.path == worktree)
+                        && this
+                            .core
+                            .read(cx)
+                            .worktrees
+                            .values()
+                            .flatten()
+                            .any(|w| w.path == worktree)
                     {
                         this.select_worktree(&worktree, window, cx);
                     }
@@ -3795,7 +3698,7 @@ impl AppView {
 
     /// Ask version control again which worktrees a repository has.
     fn refresh_repo_worktrees(&mut self, repo_id: String, cx: &mut Context<Self>) {
-        let Some(manager) = self.manager.clone() else {
+        let Some(manager) = self.core.read(cx).manager.clone() else {
             return;
         };
         cx.spawn(async move |this, cx| {
@@ -3805,7 +3708,10 @@ impl AppView {
                 .spawn(async move { manager.lock().refresh_worktrees(&id) })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.worktrees.insert(repo_id, worktrees);
+                this.core.update(cx, |core, cx| {
+                    core.worktrees.insert(repo_id, worktrees);
+                    cx.notify();
+                });
                 cx.notify();
             });
         })
@@ -3816,7 +3722,7 @@ impl AppView {
     /// Take a repository out of Tempest, once the user has agreed. Its
     /// files, and its worktrees on disk, are left as they are.
     fn remove_repository(&mut self, repo: SourceRepo, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(manager) = self.manager.clone() else {
+        let Some(manager) = self.core.read(cx).manager.clone() else {
             return;
         };
         let answer = window.prompt(
@@ -3841,18 +3747,47 @@ impl AppView {
             let _ = this.update(cx, |this, cx| {
                 match removed {
                     Ok(repos) => {
-                        // Its worktree is no longer the one in front.
-                        let gone = this.worktrees.remove(&repo.id).unwrap_or_default();
-                        for worktree in &gone {
-                            this.forget_run_pane(&worktree.path, cx);
-                        }
-                        if gone
-                            .iter()
-                            .any(|worktree| Some(&worktree.path) == this.selected.as_ref())
-                        {
+                        let gone_paths: Vec<String> = this.core.update(cx, |core, cx| {
+                            let gone = core.worktrees.remove(&repo.id).unwrap_or_default();
+                            let paths: Vec<String> = gone.iter().map(|w| w.path.clone()).collect();
+                            for path in &paths {
+                                core.forget_run_pane(path, cx);
+                            }
+                            core.repos = repos;
+                            let other_views: Vec<_> = core
+                                .windows
+                                .iter()
+                                .filter(|w| w.id != this.window_id)
+                                .map(|w| w.view.clone())
+                                .collect();
+                            for win in &mut core.windows {
+                                if win.worktree.as_ref().is_some_and(|w| paths.contains(w)) {
+                                    win.worktree = None;
+                                }
+                            }
+                            if !other_views.is_empty() {
+                                let gone = paths.clone();
+                                cx.defer(move |cx| {
+                                    for view in other_views {
+                                        let _ = view.update(cx, |app, cx| {
+                                            if app
+                                                .selected
+                                                .as_ref()
+                                                .is_some_and(|w| gone.contains(w))
+                                            {
+                                                app.selected = None;
+                                                cx.notify();
+                                            }
+                                        });
+                                    }
+                                });
+                            }
+                            cx.notify();
+                            paths
+                        });
+                        if this.selected.as_ref().is_some_and(|w| gone_paths.contains(w)) {
                             this.selected = None;
                         }
-                        this.repos = repos;
                     }
                     Err(error) => {
                         this.notice = Some(format!("Could not remove {}: {}", repo.name, error.0))
@@ -3895,7 +3830,16 @@ impl AppView {
                 cx.notify();
             }));
         // Open the worktree's directory in whatever is installed.
-        for app in &self.installed_apps {
+        let (installed_apps, branch) = {
+            let core = self.core.read(cx);
+            (
+                core.installed_apps.clone(),
+                core.sidebar_info
+                    .get(&menu.worktree.path)
+                    .and_then(|info| info.bookmark_name.clone()),
+            )
+        };
+        for app in &installed_apps {
             let (id, target) = (app.id, menu.worktree.path.clone());
             list = list.child(
                 div()
@@ -3912,13 +3856,11 @@ impl AppView {
                     .child(format!("Open in {}", app.name)),
             );
         }
-        if !self.installed_apps.is_empty() {
+        if !installed_apps.is_empty() {
             list = list.child(div().h(px(1.)).mx_2().my_1().bg(theme::surface1()));
         }
         // The branch the sidebar shows, already read in the background; a
         // detached HEAD or a change with no bookmark has none to copy.
-        let branch =
-            self.sidebar_info.get(&menu.worktree.path).and_then(|info| info.bookmark_name.clone());
         if let Some(branch) = branch {
             list = list.child(item("menu-copy-branch", "Copy Branch Name", false).on_click(
                 cx.listener(move |this, _, _, cx| {
@@ -3929,7 +3871,7 @@ impl AppView {
             ));
         }
         let hide_target = menu.worktree.path.clone();
-        let is_hidden = self.is_worktree_hidden(&hide_target);
+        let is_hidden = self.is_worktree_hidden(&hide_target, cx);
         list = list.child(
             item("menu-hide", if is_hidden { "Show in Sidebar" } else { "Hide in Sidebar" }, false)
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -3938,7 +3880,7 @@ impl AppView {
                 })),
         );
         let mute_target = menu.worktree.path.clone();
-        let mute_label = if self.is_worktree_muted(&mute_target) {
+        let mute_label = if self.core.read(cx).is_worktree_muted(&mute_target) {
             "Unmute Notifications"
         } else {
             "Mute Notifications"
@@ -3947,7 +3889,7 @@ impl AppView {
             .child(item("menu-mute", mute_label, false).on_click(cx.listener(
                 move |this, _, _, cx| {
                     this.context_menu = None;
-                    this.toggle_worktree_muted(&mute_target, cx);
+                    this.core.update(cx, |core, cx| core.toggle_worktree_muted(&mute_target, cx));
                 },
             )))
             .child(div().h(px(1.)).mx_2().my_1().bg(theme::surface1()))
@@ -4166,12 +4108,305 @@ fn matching_branches<'a>(branches: &'a [String], typed: &str) -> Vec<&'a str> {
     starting
 }
 
+impl AppCore {
+    /// Carry a renamed worktree's layout, selection and saved state to its new path.
+    pub(super) fn worktree_moved(
+        &mut self,
+        old_path: &str,
+        new_path: &str,
+        cx: &mut Context<Self>,
+    ) {
+        // Scripts started in the old directory cannot follow a rename; end
+        // them and withdraw their banners instead of leaving an orphan pane.
+        self.forget_run_pane(old_path, cx);
+        if let Some(tree) = self.trees.remove(old_path) {
+            self.trees.insert(new_path.to_owned(), tree);
+        }
+        if let Some(info) = self.sidebar_info.remove(old_path) {
+            self.sidebar_info.insert(new_path.to_owned(), info);
+        }
+        if let Some(issue) = self.issue_links.remove(old_path) {
+            self.issue_links.insert(new_path.to_owned(), issue);
+        }
+        for win in &mut self.windows {
+            if win.worktree.as_deref() == Some(old_path) {
+                win.worktree = Some(new_path.to_owned());
+            }
+        }
+        let views: Vec<_> = self.windows.iter().map(|w| w.view.clone()).collect();
+        let (old_owned, new_owned) = (old_path.to_owned(), new_path.to_owned());
+        cx.defer(move |cx| {
+            for view in views {
+                let _ = view.update(cx, |app, cx| {
+                    for map in [&mut app.focused_panes, &mut app.maximized_panes] {
+                        if let Some(value) = map.remove(&old_owned) {
+                            map.insert(new_owned.clone(), value);
+                        }
+                    }
+                    if app.selected.as_deref() == Some(old_owned.as_str()) {
+                        app.selected = Some(new_owned.clone());
+                    }
+                    cx.notify();
+                });
+            }
+        });
+        if let Some(session) = &mut self.session {
+            session.migrate_worktree_path(old_path, new_path);
+        }
+        self.schedule_save(cx);
+        cx.notify();
+    }
+
+    /// Archive a worktree: stop its terminals, remove it, and delete
+    /// `expected_branch` if given. A dialog that asked for it (by view + id) is
+    /// closed, or shows what went wrong.
+    pub(super) fn archive_worktree_now(
+        &mut self,
+        worktree: Worktree,
+        expected_branch: Option<String>,
+        dialog: Option<(gpui_kit::WeakEntity<AppView>, u64)>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(manager) = self.manager.clone() else {
+            return;
+        };
+        // Asked first by the dialogs; checked again here for every other way
+        // in (the pull request watch archives on its own). Removing the
+        // directory would remove the worktrees inside it with their work.
+        let nested: Vec<String> = self
+            .worktrees
+            .values()
+            .flatten()
+            .filter(|other| holds(&worktree.path, &other.path))
+            .map(|other| other.name.clone())
+            .collect();
+        if !nested.is_empty() {
+            let error = format!(
+                "Kept {}: it holds other worktrees ({}).",
+                worktree.name,
+                nested.join(", ")
+            );
+            if let Some((view, _)) = dialog {
+                let _ = view.update(cx, |app, cx| app.fail_dialog(error, cx));
+            } else {
+                self.show_notice(error, cx);
+            }
+            return;
+        }
+        // Its terminals go first, so nothing is running inside the
+        // directory while it is removed.
+        self.forget_worktree(&worktree.path, cx);
+        cx.spawn(async move |this, cx| {
+            let archived = {
+                let worktree = worktree.clone();
+                cx.background_executor()
+                    .spawn(async move {
+                        let mut manager = manager.lock();
+                        let archived = manager.archive_worktree_deleting_branch(
+                            &worktree.id,
+                            expected_branch.as_deref(),
+                        )?;
+                        let repo_id = tempest_core::worktree::stable_id(&worktree.repo_path);
+                        let worktrees = manager.worktrees(&repo_id);
+                        Ok::<_, VcsError>((repo_id, worktrees, archived))
+                    })
+                    .await
+            };
+            enum ArchiveFollowUp {
+                Ok {
+                    affected: Vec<(gpui_kit::AnyWindowHandle, gpui_kit::WeakEntity<AppView>, bool)>,
+                    next_candidate: Option<String>,
+                    dialog_owner:
+                        Option<(gpui_kit::AnyWindowHandle, gpui_kit::WeakEntity<AppView>, u64)>,
+                    warning: Option<String>,
+                },
+                Err {
+                    dialog_owner: Option<(gpui_kit::WeakEntity<AppView>, u64)>,
+                    error: String,
+                },
+            }
+            let follow_up = this
+                .update(cx, |this, cx| match archived {
+                    Ok((repo_id, worktrees, archived)) => {
+                        this.worktrees.insert(repo_id, worktrees);
+                        let warnings: Vec<String> =
+                            [archived.branch_delete_error, archived.issue_link_error]
+                                .into_iter()
+                                .flatten()
+                                .collect();
+                        let warning = (!warnings.is_empty()).then(|| warnings.join("\n"));
+
+                        let affected: Vec<_> = this
+                            .windows
+                            .iter()
+                            .filter(|w| w.worktree.as_deref() == Some(worktree.path.as_str()))
+                            .map(|w| (w.handle, w.view.clone(), w.detached))
+                            .collect();
+                        let next_candidate = this
+                            .worktrees
+                            .values()
+                            .flatten()
+                            .find(|ws| this.primary_window_for(&ws.path).is_none())
+                            .or_else(|| this.worktrees.values().flatten().next())
+                            .map(|ws| ws.path.clone());
+                        let dialog_owner = dialog.as_ref().and_then(|(view, dialog_id)| {
+                            let handle = this
+                                .windows
+                                .iter()
+                                .find(|w| w.view.entity_id() == view.entity_id())
+                                .map(|w| w.handle)?;
+                            Some((handle, view.clone(), *dialog_id))
+                        });
+                        if dialog.is_none()
+                            && affected.iter().all(|(_, _, detached)| *detached)
+                            && let Some(warn) = warning.clone()
+                        {
+                            this.show_notice(warn, cx);
+                        }
+                        cx.notify();
+                        ArchiveFollowUp::Ok { affected, next_candidate, dialog_owner, warning }
+                    }
+                    Err(error) => {
+                        if dialog.is_none() {
+                            this.show_notice(error.0.clone(), cx);
+                        }
+                        ArchiveFollowUp::Err { dialog_owner: dialog, error: error.0 }
+                    }
+                })
+                .ok();
+            match follow_up {
+                Some(ArchiveFollowUp::Ok { affected, next_candidate, dialog_owner, warning }) => {
+                    let dialog_id_for = |view: &gpui_kit::WeakEntity<AppView>| {
+                        dialog_owner
+                            .as_ref()
+                            .filter(|(_, dv, _)| dv.entity_id() == view.entity_id())
+                            .map(|(_, _, id)| *id)
+                    };
+                    let mut handled_dialog_owner = false;
+                    for (handle, view, detached) in affected {
+                        if detached {
+                            let _ = handle.update(cx, |_, window, _| window.remove_window());
+                        } else {
+                            let next = next_candidate.clone();
+                            let dialog_id = dialog_id_for(&view);
+                            if dialog_id.is_some() {
+                                handled_dialog_owner = true;
+                            }
+                            let warn = warning.clone();
+                            let _ = handle.update(cx, |_, window, cx| {
+                                let _ = view.update(cx, |app, cx| {
+                                    let same_dialog = app
+                                        .dialog
+                                        .as_ref()
+                                        .is_some_and(|state| Some(state.id) == dialog_id);
+                                    if same_dialog {
+                                        app.dialog = None;
+                                    }
+                                    app.selected = None;
+                                    if let Some(next) = next {
+                                        let managing = app.managing.take();
+                                        app.select_worktree(&next, window, cx);
+                                        app.managing = managing;
+                                    } else {
+                                        app.sync_window_record(cx);
+                                    }
+                                    if let Some(warn) = warn {
+                                        app.notice = Some(warn);
+                                    }
+                                    if same_dialog {
+                                        app.focus_current_tab(window, cx);
+                                    }
+                                    cx.notify();
+                                });
+                            });
+                        }
+                    }
+                    if !handled_dialog_owner && let Some((handle, view, dialog_id)) = dialog_owner {
+                        let warn = warning.clone();
+                        let _ = handle.update(cx, |_, window, cx| {
+                            let _ = view.update(cx, |app, cx| {
+                                let same_dialog =
+                                    app.dialog.as_ref().is_some_and(|state| state.id == dialog_id);
+                                if same_dialog {
+                                    app.dialog = None;
+                                    app.focus_current_tab(window, cx);
+                                }
+                                if let Some(warn) = warn {
+                                    app.notice = Some(warn);
+                                }
+                                cx.notify();
+                            });
+                        });
+                    }
+                }
+                Some(ArchiveFollowUp::Err { dialog_owner: Some((view, dialog_id)), error }) => {
+                    let _ = view.update(cx, |app, cx| {
+                        if app.dialog.as_ref().is_some_and(|state| state.id == dialog_id) {
+                            app.fail_dialog(error, cx);
+                        } else {
+                            app.notice = Some(error);
+                            cx.notify();
+                        }
+                    });
+                }
+                Some(ArchiveFollowUp::Err { dialog_owner: None, .. }) | None => {}
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Drop everything held for a worktree, ending its terminals.
+    pub(super) fn forget_worktree(&mut self, path: &str, cx: &mut Context<Self>) {
+        if let Some(tree) = self.trees.remove(path) {
+            for tab in tree.all_panes().into_iter().flat_map(|p| p.tabs.iter()) {
+                if tab.kind == tempest_core::types::PaneTabKind::Browser {
+                    self.browsers.remove(&tab.id);
+                }
+            }
+        }
+        for win in &mut self.windows {
+            if win.detached
+                && win.worktree.as_deref() == Some(path)
+                && let Some(tree) = win.detached_tree.take()
+            {
+                for tab in tree.all_panes().into_iter().flat_map(|p| p.tabs.iter()) {
+                    if tab.kind == tempest_core::types::PaneTabKind::Browser {
+                        self.browsers.remove(&tab.id);
+                    }
+                }
+            }
+        }
+        self.forget_run_pane(path, cx);
+        self.sidebar_info.remove(path);
+        self.issue_links.remove(path);
+        self.browser_tokens.retain(|_, grant| grant.worktree != path);
+        self.trusted_terminal_worktrees.retain(|_, wt| wt != path);
+        self.worktree_canon_cache.remove(path);
+        let views: Vec<_> = self.windows.iter().map(|w| w.view.clone()).collect();
+        let owned = path.to_owned();
+        cx.defer(move |cx| {
+            for view in views {
+                let _ = view.update(cx, |app, _| {
+                    app.focused_panes.remove(&owned);
+                    app.maximized_panes.remove(&owned);
+                });
+            }
+        });
+        // Views for this worktree have been dropped above, so identifier removal is safe.
+        crate::browser_view::clear_worktree_agent_logins(path, true, |_| {});
+        self.drop_closed_terminals(cx);
+    }
+}
+
 impl AppView {
     /// On the first run (no config file yet), ask where worktrees go and
     /// say which tools were found.
     pub(super) fn offer_onboarding(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let config = self.config.clone();
-        let config_file = self.paths.config_file();
+        let (config, config_file) = {
+            let core = self.core.read(cx);
+            (core.config.clone(), core.paths.config_file())
+        };
         cx.spawn_in(window, async move |this, cx| {
             let programs = cx
                 .background_executor()
@@ -4197,7 +4432,7 @@ impl AppView {
                 return;
             };
             let _ = this.update_in(cx, |this, window, cx| {
-                let default = this.config.worktree_root.clone();
+                let default = this.core.read(cx).config.worktree_root.clone();
                 let root = cx.new(|cx| InputState::new(window, cx).default_value(default));
                 this.open_dialog(Dialog::Onboarding { root, programs }, window, cx);
             });
@@ -4247,8 +4482,8 @@ mod tests {
         assert!(offered(cx).is_empty());
 
         // Close the first; it is offered, and Enter opens it again.
-        let (pane, tab) = view.read_with(cx, |app, _| {
-            let pane = app.current_pane().unwrap();
+        let (pane, tab) = view.read_with(cx, |app, cx| {
+            let pane = app.current_pane(cx).unwrap();
             let tab = pane.tabs.iter().find(|tab| tab.editor_file_path.as_deref() == Some(&notes));
             (pane.id.clone(), tab.unwrap().id.clone())
         });
@@ -4258,8 +4493,8 @@ mod tests {
         view.update_in(cx, |app, window, cx| app.run_command("palette.recent-files", window, cx));
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();
-        view.read_with(cx, |app, _| {
-            let tab = app.current_pane().and_then(|pane| pane.selected_tab()).unwrap();
+        view.read_with(cx, |app, cx| {
+            let tab = app.current_pane(cx).and_then(|pane| pane.selected_tab()).unwrap();
             assert_eq!(tab.editor_file_path.as_deref(), Some(notes.as_str()));
         });
     }
@@ -4268,8 +4503,8 @@ mod tests {
     fn the_toolbar_opens_tabs_and_panes(cx: &mut TestAppContext) {
         let (_scratch, view, cx) = app_on_repo(cx);
         let panes = |cx: &mut gpui_kit::VisualTestContext| {
-            view.read_with(cx, |app, _| {
-                let (_, tree) = app.current_tree().unwrap();
+            view.read_with(cx, |app, cx| {
+                let (_, tree) = app.current_tree(cx).unwrap();
                 tree.all_panes()
                     .iter()
                     .map(|pane| pane.tabs.iter().map(|tab| tab.kind).collect::<Vec<_>>())
@@ -4338,11 +4573,13 @@ mod tests {
         let worktree = scratch.worktree.clone();
         view.update_in(cx, |app, window, cx| app.run_command("run-pane.toggle", window, cx));
         cx.run_until_parked();
-        let before = view.read_with(cx, |app, _| app.run_pane_height(&worktree));
+        let before = view.read_with(cx, |app, cx| app.core.read(cx).run_pane_height(&worktree));
         // Above the status bar by the pane's height.
         let top = height - px(34.) - px(before);
         drag(point(px(600.), top + px(1.)), point(px(600.), top - px(49.)), cx);
-        view.read_with(cx, |app, _| assert_eq!(app.run_pane_height(&worktree), before + 50.));
+        view.read_with(cx, |app, cx| {
+            assert_eq!(app.core.read(cx).run_pane_height(&worktree), before + 50.)
+        });
     }
 
     #[gpui_kit::test]
@@ -4355,9 +4592,9 @@ mod tests {
         let width = cx.update(|window, _| window.viewport_size().width);
         cx.simulate_click(gpui_kit::point(width / 2., px(160.)), gpui_kit::Modifiers::default());
         cx.run_until_parked();
-        view.read_with(cx, |app, _| {
+        view.read_with(cx, |app, cx| {
             assert!(app.palette.is_none());
-            let tab = app.current_pane().and_then(|pane| pane.selected_tab()).unwrap();
+            let tab = app.current_pane(cx).and_then(|pane| pane.selected_tab()).unwrap();
             assert_eq!(tab.kind, PaneTabKind::KeymapHelp);
         });
     }
@@ -4381,7 +4618,7 @@ mod tests {
             app.submit_dialog(window, cx);
         });
         eventually(cx, "the clone is among the repositories", |cx| {
-            view.read_with(cx, |app, _| app.dialog.is_none() && app.repos.len() == 2)
+            view.read_with(cx, |app, cx| app.dialog.is_none() && app.core.read(cx).repos.len() == 2)
         });
         assert!(target.join(".git").exists());
         // Its own worktree is the one in front.
@@ -4412,8 +4649,8 @@ mod tests {
         cx.simulate_prompt_answer("Create");
         let path = file.to_string_lossy().into_owned();
         eventually(cx, "the file is open", |cx| {
-            view.read_with(cx, |app, _| {
-                app.current_pane()
+            view.read_with(cx, |app, cx| {
+                app.current_pane(cx)
                     .and_then(|pane| pane.selected_tab())
                     .is_some_and(|tab| tab.editor_file_path.as_deref() == Some(path.as_str()))
             })
@@ -4429,9 +4666,9 @@ mod tests {
         cx.run_until_parked();
         cx.simulate_keystrokes("right");
         cx.run_until_parked();
-        view.read_with(cx, |app, _| {
+        view.read_with(cx, |app, cx| {
             assert!(app.palette.is_none());
-            let (_, tree) = app.current_tree().unwrap();
+            let (_, tree) = app.current_tree(cx).unwrap();
             let panes = tree.all_panes();
             assert_eq!(panes.len(), 2);
             // The new pane is on the right, with the shortcuts in it.
@@ -4490,9 +4727,9 @@ mod tests {
             assert!(app.palette.is_some(), "waits for the matches");
         });
         cx.run_until_parked();
-        view.read_with(cx, |app, _| {
+        view.read_with(cx, |app, cx| {
             assert!(app.palette.is_none());
-            let tab = app.current_pane().unwrap().selected_tab().unwrap().clone();
+            let tab = app.current_pane(cx).unwrap().selected_tab().unwrap().clone();
             assert!(
                 tab.editor_file_path
                     .as_deref()
@@ -4520,16 +4757,16 @@ mod tests {
         cx.run_until_parked();
         cx.simulate_keystrokes("right");
         cx.run_until_parked();
-        view.read_with(cx, |app, _| {
+        view.read_with(cx, |app, cx| {
             assert!(app.palette.is_none());
-            let (_, tree) = app.current_tree().unwrap();
+            let (_, tree) = app.current_tree(cx).unwrap();
             let panes = tree.all_panes();
             assert_eq!(panes.len(), 2);
             // The first pane is as it was; the file is in the new one, in front.
             assert_eq!(panes[0].tabs.len(), 1);
             let tab = panes[1].selected_tab().unwrap();
             assert!(tab.editor_file_path.as_deref().is_some_and(|p| p.ends_with("/beside.txt")));
-            assert_eq!(app.current_pane().unwrap().id, panes[1].id);
+            assert_eq!(app.current_pane(cx).unwrap().id, panes[1].id);
         });
     }
 
@@ -4538,7 +4775,7 @@ mod tests {
         let (scratch, view, cx) = app_on_repo(cx);
         std::fs::write(scratch.repo.join("package.json"), r#"{"scripts":{"dev":"echo dev"}}"#)
             .unwrap();
-        let repo = view.read_with(cx, |app, _| app.repos[0].clone());
+        let repo = view.read_with(cx, |app, cx| app.core.read(cx).repos[0].clone());
         let offered = |cx: &mut gpui_kit::VisualTestContext| {
             view.update_in(cx, |app, window, cx| app.run_command("run-script", window, cx));
             eventually(cx, "the scripts are listed", |cx| {
@@ -4619,14 +4856,17 @@ mod tests {
     #[gpui_kit::test]
     fn a_script_can_be_kept_in_a_file_and_edited_in_a_tab(cx: &mut TestAppContext) {
         let (scratch, view, cx) = app_on_repo(cx);
-        let repo = view.read_with(cx, |app, _| app.repos[0].clone());
+        let repo = view.read_with(cx, |app, cx| app.core.read(cx).repos[0].clone());
         // One as tempest2 writes it: a file in the worktree, by a relative path.
         let from_tempest2: RepoSettings = serde_json::from_value(serde_json::json!({
             "prepareScript": "", "archiveScript": "",
             "customScripts": [{ "id": "a", "name": "deploy", "script": "", "scriptPath": "scripts/deploy.sh" }],
         }))
         .unwrap();
-        view.update(cx, |app, _| app.repo_settings.insert(repo.path.clone(), from_tempest2));
+        view.update(cx, |app, cx| {
+            app.core
+                .update(cx, |core, _| core.repo_settings.insert(repo.path.clone(), from_tempest2))
+        });
         std::fs::create_dir_all(scratch.repo.join("scripts")).unwrap();
         std::fs::write(scratch.repo.join("scripts/deploy.sh"), "echo deploying\n").unwrap();
 
@@ -4681,8 +4921,8 @@ mod tests {
 
         // Open File saves, makes the file that is missing, and opens it in a tab.
         let open_files = |cx: &mut gpui_kit::VisualTestContext| {
-            view.read_with(cx, |app, _| {
-                let (_, tree) = app.current_tree().unwrap();
+            view.read_with(cx, |app, cx| {
+                let (_, tree) = app.current_tree(cx).unwrap();
                 tree.all_panes()
                     .iter()
                     .flat_map(|pane| &pane.tabs)
@@ -4715,7 +4955,7 @@ mod tests {
     #[gpui_kit::test]
     fn a_custom_script_can_be_edited_in_place_with_parameters(cx: &mut TestAppContext) {
         let (scratch, view, cx) = app_on_repo(cx);
-        let repo = view.read_with(cx, |app, _| app.repos[0].clone());
+        let repo = view.read_with(cx, |app, cx| app.core.read(cx).repos[0].clone());
         let initial: RepoSettings = serde_json::from_value(serde_json::json!({
             "prepareScript": "",
             "archiveScript": "",
@@ -4736,7 +4976,9 @@ mod tests {
             ]
         }))
         .unwrap();
-        view.update(cx, |app, _| app.repo_settings.insert(repo.path.clone(), initial));
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| core.repo_settings.insert(repo.path.clone(), initial))
+        });
 
         // Open Repository Settings and click Edit on the first script.
         view.update_in(cx, |app, window, cx| app.open_repo_settings(repo.clone(), window, cx));
@@ -4915,7 +5157,7 @@ mod tests {
     fn a_custom_script_test_run_runs_in_the_run_pane(cx: &mut TestAppContext) {
         let (scratch, view, cx) = app_on_repo(cx);
         let worktree = scratch.worktree.clone();
-        let repo = view.read_with(cx, |app, _| app.repos[0].clone());
+        let repo = view.read_with(cx, |app, cx| app.core.read(cx).repos[0].clone());
 
         // Open Repository Settings and start adding a new script (unsaved, even unnamed).
         view.update_in(cx, |app, window, cx| {
@@ -4947,8 +5189,9 @@ mod tests {
         view.update_in(cx, |app, _, cx| app.test_run_custom_script(cx));
         eventually(cx, "test run succeeds in the Run pane", |cx| {
             view.read_with(cx, |app, cx| {
-                app.run_pane_visible(&worktree)
-                    && app.run_pane_output(&worktree, cx).contains("draft test default")
+                let core = app.core.read(cx);
+                core.run_pane_visible(&worktree)
+                    && core.run_pane_output(&worktree, cx).contains("draft test default")
                     && matches!(test_run_state(app), Some(TestRunState::Finished { exit_code: 0 }))
             })
         });
@@ -4985,7 +5228,7 @@ mod tests {
         });
         eventually(cx, "long test run is running", |cx| {
             view.read_with(cx, |app, cx| {
-                app.run_pane_output(&worktree, cx).contains("running-long")
+                app.core.read(cx).run_pane_output(&worktree, cx).contains("running-long")
                     && matches!(test_run_state(app), Some(TestRunState::Running { .. }))
             })
         });
@@ -5009,7 +5252,7 @@ mod tests {
         });
         eventually(cx, "stale test run is running", |cx| {
             view.read_with(cx, |app, cx| {
-                app.run_pane_output(&worktree, cx).contains("stale-run")
+                app.core.read(cx).run_pane_output(&worktree, cx).contains("stale-run")
                     && matches!(test_run_state(app), Some(TestRunState::Running { .. }))
             })
         });
@@ -5048,7 +5291,7 @@ mod tests {
         });
         eventually(cx, "file script test run succeeds", |cx| {
             view.read_with(cx, |app, cx| {
-                app.run_pane_output(&worktree, cx).contains("from-file-script")
+                app.core.read(cx).run_pane_output(&worktree, cx).contains("from-file-script")
                     && matches!(test_run_state(app), Some(TestRunState::Finished { exit_code: 0 }))
             })
         });
@@ -5069,14 +5312,16 @@ mod tests {
     #[gpui_kit::test]
     fn open_file_uses_updated_script_path_from_open_editor(cx: &mut TestAppContext) {
         let (scratch, view, cx) = app_on_repo(cx);
-        let repo = view.read_with(cx, |app, _| app.repos[0].clone());
+        let repo = view.read_with(cx, |app, cx| app.core.read(cx).repos[0].clone());
         let initial: RepoSettings = serde_json::from_value(serde_json::json!({
             "prepareScript": "",
             "archiveScript": "",
             "customScripts": [{ "id": "s1", "name": "deploy", "script": "", "scriptPath": "scripts/a.sh" }],
         }))
         .unwrap();
-        view.update(cx, |app, _| app.repo_settings.insert(repo.path.clone(), initial));
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| core.repo_settings.insert(repo.path.clone(), initial))
+        });
 
         // Open Edit on the file script, change path from a.sh to b.sh, then click the row's Open File.
         view.update_in(cx, |app, window, cx| {
@@ -5098,8 +5343,8 @@ mod tests {
         cx.simulate_click(open, gpui_kit::Modifiers::default());
         let wanted = scratch.repo.join("scripts/b.sh").to_string_lossy().into_owned();
         eventually(cx, "the updated script path b.sh is opened", |cx| {
-            view.read_with(cx, |app, _| {
-                let (_, tree) = app.current_tree().unwrap();
+            view.read_with(cx, |app, cx| {
+                let (_, tree) = app.current_tree(cx).unwrap();
                 tree.all_panes()
                     .iter()
                     .flat_map(|pane| &pane.tabs)
@@ -5126,7 +5371,7 @@ mod tests {
                 },
                 cx,
             );
-            assert_eq!(app.config.editor.as_deref(), Some("nvim"));
+            assert_eq!(app.core.read(cx).config.editor.as_deref(), Some("nvim"));
         });
         eventually(cx, "the settings are saved", |_| {
             std::fs::read_to_string(scratch.config.join("config.json"))
@@ -5140,13 +5385,13 @@ mod tests {
         assert!(saved.contains(r#""defaultPaneKind": "shell""#), "{saved}");
 
         // A worktree made outside Tempest appears on Refresh Worktrees.
-        let repo = view.read_with(cx, |app, _| app.repos[0].clone());
+        let repo = view.read_with(cx, |app, cx| app.core.read(cx).repos[0].clone());
         let other = scratch.repo.parent().unwrap().join("other");
         git(&scratch.repo, &["worktree", "add", "-q", "-b", "other", &other.to_string_lossy()]);
-        view.read_with(cx, |app, _| assert_eq!(app.worktrees[&repo.id].len(), 1));
+        view.read_with(cx, |app, cx| assert_eq!(app.core.read(cx).worktrees[&repo.id].len(), 1));
         view.update_in(cx, |app, _, cx| app.refresh_repo_worktrees(repo.id.clone(), cx));
         eventually(cx, "the worktree is listed", |cx| {
-            view.read_with(cx, |app, _| app.worktrees[&repo.id].len() == 2)
+            view.read_with(cx, |app, cx| app.core.read(cx).worktrees[&repo.id].len() == 2)
         });
 
         // Removing asks first, and leaves the files alone.
@@ -5154,12 +5399,14 @@ mod tests {
         cx.run_until_parked();
         cx.simulate_prompt_answer("Cancel");
         cx.run_until_parked();
-        view.read_with(cx, |app, _| assert_eq!(app.repos.len(), 1));
+        view.read_with(cx, |app, cx| assert_eq!(app.core.read(cx).repos.len(), 1));
         view.update_in(cx, |app, window, cx| app.remove_repository(repo.clone(), window, cx));
         cx.run_until_parked();
         cx.simulate_prompt_answer("Remove");
         eventually(cx, "the repository is gone", |cx| {
-            view.read_with(cx, |app, _| app.repos.is_empty() && app.selected.is_none())
+            view.read_with(cx, |app, cx| {
+                app.core.read(cx).repos.is_empty() && app.selected.is_none()
+            })
         });
         assert!(scratch.repo.join("notes.txt").exists());
         let listed = std::fs::read_to_string(scratch.config.join("repos.json")).unwrap();
@@ -5169,7 +5416,7 @@ mod tests {
     #[gpui_kit::test]
     fn archive_dialog_deletes_or_keeps_branch_and_reports_delete_failure(cx: &mut TestAppContext) {
         let (scratch, view, cx) = app_on_repo(cx);
-        let repo = view.read_with(cx, |app, _| app.repos[0].clone());
+        let repo = view.read_with(cx, |app, cx| app.core.read(cx).repos[0].clone());
         let parent = scratch.repo.parent().unwrap();
         let branch_exists = |branch: &str| {
             std::process::Command::new("git")
@@ -5212,11 +5459,15 @@ mod tests {
 
         view.update_in(cx, |app, _, cx| app.refresh_repo_worktrees(repo.id.clone(), cx));
         eventually(cx, "the worktrees are listed", |cx| {
-            view.read_with(cx, |app, _| app.worktrees[&repo.id].len() == 7)
+            view.read_with(cx, |app, cx| app.core.read(cx).worktrees[&repo.id].len() == 7)
         });
         let worktree_named = |name: &str, cx: &mut gpui_kit::VisualTestContext| {
-            view.read_with(cx, |app, _| {
-                app.worktrees[&repo.id].iter().find(|ws| ws.name == name).unwrap().clone()
+            view.read_with(cx, |app, cx| {
+                app.core.read(cx).worktrees[&repo.id]
+                    .iter()
+                    .find(|ws| ws.name == name)
+                    .unwrap()
+                    .clone()
             })
         };
 
@@ -5267,7 +5518,9 @@ mod tests {
         });
         assert!(!delete_dir.exists());
         assert!(!branch_exists("delete-me"));
-        view.read_with(cx, |app, _| assert_eq!(app.notice, None));
+        view.read_with(cx, |app, cx| {
+            assert_eq!(app.notice.clone().or_else(|| app.core.read(cx).notice.clone()), None)
+        });
 
         // 2. Unchecking the checkbox via click keeps the branch.
         let ws_keep = worktree_named("keep-me", cx);
@@ -5314,7 +5567,9 @@ mod tests {
         });
         assert!(!keep_dir.exists());
         assert!(branch_exists("keep-me"));
-        view.read_with(cx, |app, _| assert_eq!(app.notice, None));
+        view.read_with(cx, |app, cx| {
+            assert_eq!(app.notice.clone().or_else(|| app.core.read(cx).notice.clone()), None)
+        });
 
         // 3. Detached HEAD completes lookup with Ready(None) and hides the checkbox.
         let ws_detached = worktree_named("detached", cx);
@@ -5361,11 +5616,18 @@ mod tests {
         assert!(!switched_dir.exists());
         assert!(branch_exists("switched-a"));
         assert!(branch_exists("switched-b"));
-        view.read_with(cx, |app, _| {
-            let notice = app.notice.as_deref().expect("stale branch mismatch is shown");
+        view.read_with(cx, |app, cx| {
+            let notice = app
+                .notice
+                .clone()
+                .or_else(|| app.core.read(cx).notice.clone())
+                .expect("stale branch mismatch is shown");
             assert!(notice.contains("switched-a"), "{notice}");
         });
-        view.update(cx, |app, _| app.notice = None);
+        view.update(cx, |app, cx| {
+            app.notice = None;
+            app.core.update(cx, |core, _| core.notice = None);
+        });
 
         // 5. If deleting the branch fails, the archive still finishes and shows a notice.
         let ws_shared = worktree_named("shared-a", cx);
@@ -5391,10 +5653,15 @@ mod tests {
         });
         assert!(!shared_a_dir.exists());
         assert!(branch_exists("shared"));
-        view.read_with(cx, |app, _| {
-            let notice = app.notice.as_deref().expect("branch delete error is shown");
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            let notice = app
+                .notice
+                .clone()
+                .or_else(|| core.notice.clone())
+                .expect("branch delete error is shown");
             assert!(notice.contains("shared"), "{notice}");
-            assert!(!app.worktrees[&repo.id].iter().any(|ws| ws.name == "shared-a"));
+            assert!(!core.worktrees[&repo.id].iter().any(|ws| ws.name == "shared-a"));
         });
     }
 
@@ -5404,8 +5671,16 @@ mod tests {
         path: &str,
         cx: &mut gpui_kit::VisualTestContext,
     ) {
-        let id = view.read_with(cx, |app, _| {
-            app.worktrees.values().flatten().find(|ws| ws.path == path).unwrap().id.clone()
+        let id = view.read_with(cx, |app, cx| {
+            app.core
+                .read(cx)
+                .worktrees
+                .values()
+                .flatten()
+                .find(|ws| ws.path == path)
+                .unwrap()
+                .id
+                .clone()
         });
         let row: &'static str = format!("worktree-{id}").leak();
         let place = cx.debug_bounds(row).expect("the worktree's row is drawn").center();
@@ -5420,8 +5695,12 @@ mod tests {
         let (scratch, view, cx) = app_on_repo(cx);
         let path = scratch.worktree.clone();
         eventually(cx, "the sidebar knows the branch", |cx| {
-            view.read_with(cx, |app, _| {
-                app.sidebar_info.get(&path).and_then(|info| info.bookmark_name.as_deref())
+            view.read_with(cx, |app, cx| {
+                app.core
+                    .read(cx)
+                    .sidebar_info
+                    .get(&path)
+                    .and_then(|info| info.bookmark_name.as_deref())
                     == Some("main")
             })
         });
@@ -5442,8 +5721,16 @@ mod tests {
         let path = scratch.worktree.clone();
         let paths = tempest_core::config::Paths::new(&scratch.config);
         let title = |cx: &mut gpui_kit::VisualTestContext| {
-            view.read_with(cx, |app, _| {
-                app.worktrees.values().flatten().find(|ws| ws.path == path).unwrap().title.clone()
+            view.read_with(cx, |app, cx| {
+                app.core
+                    .read(cx)
+                    .worktrees
+                    .values()
+                    .flatten()
+                    .find(|ws| ws.path == path)
+                    .unwrap()
+                    .title
+                    .clone()
             })
         };
 
@@ -5473,8 +5760,15 @@ mod tests {
 
         // The dialog starts from the title, and emptied takes it away.
         view.update_in(cx, |app, window, cx| {
-            let worktree =
-                app.worktrees.values().flatten().find(|ws| ws.path == path).unwrap().clone();
+            let worktree = app
+                .core
+                .read(cx)
+                .worktrees
+                .values()
+                .flatten()
+                .find(|ws| ws.path == path)
+                .unwrap()
+                .clone();
             app.open_title_worktree(worktree, window, cx);
             let Some(DialogState { dialog: Dialog::Title { title, .. }, .. }) = &app.dialog else {
                 panic!("the dialog that asks for a title is open");
@@ -5495,8 +5789,15 @@ mod tests {
 
         // Looking at it and pressing Rename does not make it the user's own.
         view.update_in(cx, |app, window, cx| {
-            let worktree =
-                app.worktrees.values().flatten().find(|ws| ws.path == path).unwrap().clone();
+            let worktree = app
+                .core
+                .read(cx)
+                .worktrees
+                .values()
+                .flatten()
+                .find(|ws| ws.path == path)
+                .unwrap()
+                .clone();
             app.open_title_worktree(worktree, window, cx);
             app.submit_dialog(window, cx);
             assert!(app.dialog.is_none(), "closed at once, with nothing to save");
@@ -5509,18 +5810,21 @@ mod tests {
         let (scratch, view, cx) = app_on_repo(cx);
         let path = scratch.worktree.clone();
         eventually(cx, "the sidebar knows the branch", |cx| {
-            view.read_with(cx, |app, _| app.sidebar_info.contains_key(&path))
+            view.read_with(cx, |app, cx| app.core.read(cx).sidebar_info.contains_key(&path))
         });
         git(&scratch.repo, &["checkout", "-q", "--detach"]);
         // Read again as the sidebar's refresh does, without waiting for it.
-        let target = view.read_with(cx, |app, _| {
-            let manager = app.manager.as_ref().unwrap().lock();
+        let target = view.read_with(cx, |app, cx| {
+            let manager = app.core.read(cx).manager.as_ref().unwrap().lock();
             manager.sidebar_targets().into_iter().find(|t| t.worktree_path == path).unwrap()
         });
         let info = target.info().expect("git answers");
         assert_eq!(info.bookmark_name, None);
         view.update(cx, |app, cx| {
-            app.sidebar_info.insert(path.clone(), info);
+            app.core.update(cx, |core, cx| {
+                core.sidebar_info.insert(path.clone(), info);
+                cx.notify();
+            });
             cx.notify();
         });
         open_worktree_menu(&view, &path, cx);
@@ -5596,7 +5900,7 @@ mod tests {
     #[gpui_kit::test]
     fn about_dialog_preserves_active_form_traps_tab_and_restores_focus(cx: &mut TestAppContext) {
         let (_scratch, view, cx) = app_on_repo_in_root(cx);
-        let repo_id = view.read_with(cx, |app, _| app.repos[0].id.clone());
+        let repo_id = view.read_with(cx, |app, cx| app.core.read(cx).repos[0].id.clone());
 
         // Start a New Worktree form and type a draft into its focused input.
         view.update_in(cx, |app, window, cx| app.open_new_worktree(&repo_id, window, cx));
@@ -5745,7 +6049,9 @@ mod tests {
             app.change_config(|c| c.worktree_root = wt_root.to_string_lossy().into_owned(), cx);
         });
         // Wait for config save to finish updating the manager.
-        eventually(cx, "config saved", |cx| view.read_with(cx, |app, _| !app.saving_config));
+        eventually(cx, "config saved", |cx| {
+            view.read_with(cx, |app, cx| !app.core.read(cx).saving_config)
+        });
 
         std::fs::write(scratch.repo.join(".gitignore"), ".env\n").unwrap();
         std::fs::write(scratch.repo.join(".worktreeinclude"), ".env\n").unwrap();
@@ -5756,7 +6062,7 @@ mod tests {
         crate::app_view::test_support::git(&scratch.repo, &["commit", "-q", "-m", "include"]);
         std::fs::write(scratch.repo.join(".env"), "HELLO=1\n").unwrap();
 
-        let repo = view.read_with(cx, |app, _| app.repos[0].clone());
+        let repo = view.read_with(cx, |app, cx| app.core.read(cx).repos[0].clone());
         view.update_in(cx, |app, window, cx| app.open_new_worktree(&repo.id, window, cx));
         cx.run_until_parked();
         view.update_in(cx, |app, window, cx| {
@@ -5772,8 +6078,11 @@ mod tests {
                     && app.selected.as_deref().is_some_and(|p| p.ends_with("wt-with-env"))
             })
         });
-        let created_path = view.read_with(cx, |app, _| {
-            assert_eq!(app.notice.as_deref(), Some("Copied 1 file from .worktreeinclude"));
+        let created_path = view.read_with(cx, |app, cx| {
+            assert_eq!(
+                app.notice.clone().or_else(|| app.core.read(cx).notice.clone()).as_deref(),
+                Some("Copied 1 file from .worktreeinclude")
+            );
             app.selected.clone().unwrap()
         });
         assert_eq!(
@@ -5793,9 +6102,11 @@ mod tests {
             app.submit_dialog(window, cx);
         });
         eventually(cx, "repo settings saved", |cx| {
-            view.read_with(cx, |app, _| {
+            view.read_with(cx, |app, cx| {
                 app.dialog.is_none()
                     && app
+                        .core
+                        .read(cx)
                         .repo_settings
                         .get(&repo.path)
                         .is_some_and(|s| s.disable_worktree_include == Some(true))
@@ -5927,9 +6238,11 @@ exit 1
                 cx,
             );
         });
-        eventually(cx, "config saved", |cx| view.read_with(cx, |app, _| !app.saving_config));
+        eventually(cx, "config saved", |cx| {
+            view.read_with(cx, |app, cx| !app.core.read(cx).saving_config)
+        });
 
-        let repo = view.read_with(cx, |app, _| app.repos[0].clone());
+        let repo = view.read_with(cx, |app, cx| app.core.read(cx).repos[0].clone());
 
         // 1. From Issue: open dialog, switch to Issue mode, wait for picker, pick #42, create.
         view.update_in(cx, |app, window, cx| {
@@ -5982,12 +6295,16 @@ exit 1
                         .is_some_and(|p| p.ends_with("issue-42-fix-login-timeout"))
             })
         });
-        let issue_wt = view.read_with(cx, |app, _| {
+        let issue_wt = view.read_with(cx, |app, cx| {
             let path = app.selected.clone().unwrap();
-            let linked = app.issue_links.get(&path).expect("issue link remembered");
+            let core = app.core.read(cx);
+            let linked = core.issue_links.get(&path).expect("issue link remembered");
             assert_eq!(linked.number, 42);
             assert_eq!(linked.title, "Fix login timeout");
-            assert_eq!(app.notice.as_deref(), Some("Copied 1 file from .worktreeinclude"));
+            assert_eq!(
+                app.notice.clone().or_else(|| core.notice.clone()).as_deref(),
+                Some("Copied 1 file from .worktreeinclude")
+            );
             path
         });
         assert_eq!(
@@ -6023,11 +6340,15 @@ exit 1
                 app.selected.as_deref().is_some_and(|p| p.ends_with("pr-7-add-health-check"))
             })
         });
-        let pr_wt = view.read_with(cx, |app, _| {
+        let pr_wt = view.read_with(cx, |app, cx| {
             let path = app.selected.clone().unwrap();
-            assert_eq!(app.notice.as_deref(), Some("Copied 1 file from .worktreeinclude"));
+            let core = app.core.read(cx);
             assert_eq!(
-                app.session.as_ref().and_then(|s| s.pr_state(&path)),
+                app.notice.clone().or_else(|| core.notice.clone()).as_deref(),
+                Some("Copied 1 file from .worktreeinclude")
+            );
+            assert_eq!(
+                core.session.as_ref().and_then(|s| s.pr_state(&path)),
                 None,
                 "review PR checkout must not be stored as a pushable OpenPrState"
             );
@@ -6065,7 +6386,10 @@ exit 1
         )
         .unwrap();
         view.update(cx, |app, cx| {
-            app.config.claude_path = Some(standin.to_string_lossy().into_owned());
+            app.core.update(cx, |core, cx| {
+                core.config.claude_path = Some(standin.to_string_lossy().into_owned());
+                cx.notify();
+            });
             cx.notify();
         });
         view.update_in(cx, |app, window, cx| {
@@ -6151,9 +6475,11 @@ exit 1
                 cx,
             );
         });
-        eventually(cx, "config saved", |cx| view.read_with(cx, |app, _| !app.saving_config));
+        eventually(cx, "config saved", |cx| {
+            view.read_with(cx, |app, cx| !app.core.read(cx).saving_config)
+        });
 
-        let repo = view.read_with(cx, |app, _| app.repos[0].clone());
+        let repo = view.read_with(cx, |app, cx| app.core.read(cx).repos[0].clone());
 
         // 1. Default pane kind is Claude, but user explicitly unchecks "Start agent".
         view.update_in(cx, |app, window, cx| {
@@ -6175,8 +6501,8 @@ exit 1
                         .is_some_and(|p| p.ends_with("issue-50-no-agent-please"))
             })
         });
-        view.read_with(cx, |app, _| {
-            let pane = app.current_pane().expect("current pane");
+        view.read_with(cx, |app, cx| {
+            let pane = app.current_pane(cx).expect("current pane");
             assert_eq!(pane.tabs.len(), 1);
             assert_eq!(
                 pane.tabs[0].kind,
@@ -6207,8 +6533,10 @@ exit 1
         // Unblock `gh` and wait for worktree #51 to appear in the sidebar list.
         std::fs::write(&gate, "go").unwrap();
         eventually(cx, "issue #51 added in background without stealing selection", |cx| {
-            view.read_with(cx, |app, _| {
-                app.worktrees
+            view.read_with(cx, |app, cx| {
+                app.core
+                    .read(cx)
+                    .worktrees
                     .get(&repo.id)
                     .is_some_and(|list| list.iter().any(|w| w.name == "issue-51-slow-issue"))
             })

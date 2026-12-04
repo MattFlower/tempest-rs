@@ -11,10 +11,12 @@
 mod agents;
 mod browser;
 mod chrome;
+pub(crate) mod core;
 mod core_install;
 mod cutover;
 mod dialogs;
 pub(crate) mod diff_comments;
+pub(crate) use core::{AppCore, WindowInit, initial_window_options};
 pub(crate) use dialogs::about_key_bindings;
 mod files;
 mod find;
@@ -23,6 +25,8 @@ mod hosts;
 #[cfg(test)]
 mod language_tests;
 mod layout;
+#[cfg(test)]
+mod multi_window_tests;
 mod phone;
 mod pr;
 mod pr_watch;
@@ -39,37 +43,35 @@ mod worktree_manager;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
-
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
-use tempest_core::agents::{AgentCommand, terminal_context_env};
-use tempest_core::attention::Attention;
+use std::time::Duration;
+use tempest_core::agents::terminal_context_env;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::InputEvent;
 use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::{
-    AnyElement, Context, CursorStyle, Entity, FocusHandle, IntoElement, KeyDownEvent, MouseButton,
-    MouseMoveEvent, PathPromptOptions, Pixels, Render, SharedString, Task, Window, anchored,
-    canvas, deferred, div, point, prelude::*, px, relative,
+    AnyElement, AnyWindowHandle, App, Bounds, Context, CursorStyle, Entity, FocusHandle,
+    IntoElement, KeyDownEvent, MouseButton, MouseMoveEvent, MouseUpEvent, PathPromptOptions,
+    Pixels, Point, Render, SharedString, Task, Window, WindowBounds, WindowOptions, anchored,
+    canvas, deferred, div, point, prelude::*, px, relative, size,
 };
-use parking_lot::Mutex;
-use tempest_core::commands::{CHORD_TIMEOUT_MS, KeyOutcome, KeybindingOverrides, Keymap};
-use tempest_core::config::{AppConfig, PathResolver, Paths, SessionsOnQuit, write_atomic};
+use tempest_core::commands::{CHORD_TIMEOUT_MS, KeyOutcome};
+use tempest_core::config::{PathResolver, Paths};
 use tempest_core::pane::{EditorType, Pane, PaneNode, PaneTab, default_worktree_tab};
 use tempest_core::scrollback_store::{ScrollbackRecord, ScrollbackStore};
-use tempest_core::session_state::SessionStateStore;
+use tempest_core::session_state::{SessionStateStore, WindowFrameState};
 use tempest_core::types::PaneTabKind;
-use tempest_core::worktree::{SidebarInfo, SourceRepo, Worktree, WorktreeManager};
-use tempest_hc::{HcNotice, HcTerminal};
+use tempest_core::worktree::{SourceRepo, Worktree, WorktreeManager};
+use tempest_hc::HcTerminal;
 use tempest_term::hosted::{self, OpenSpec, SessionHost};
 use tempest_term::osc::ProgressState;
 use tempest_term::{SpawnOptions, TermSize, Terminal};
 
 use crate::editor_view::{EditorView, EditorViewEvent, FormatSettings};
-use crate::lsp::{LspContext, LspNotice};
+use crate::lsp::LspContext;
 use crate::palette::{Palette, PaletteAction};
 use crate::terminal_view::{TerminalView, TerminalViewEvent};
 use crate::theme;
@@ -153,6 +155,9 @@ pub(crate) const AVAILABLE_COMMANDS: &[&str] = &[
     "new-antigravity",
     "new-shell",
     "close-tab",
+    "tab.move-to-new-window",
+    "window.new",
+    "window.close",
     "split-pane",
     "focus-next",
     "focus-prev",
@@ -384,91 +389,27 @@ fn running_matches_worktree(terminal: &HcTerminal, worktree_path: &str) -> bool 
 }
 
 pub struct AppView {
+    /// Process-wide shared state (`AppCore`) observed by every Tempest window.
+    pub(super) core: Entity<AppCore>,
+    /// Stable identifier for this window, persisted in `session-state.json`.
+    pub(super) window_id: String,
+    /// GPUI handle for this window, used for cross-window routing and singleton
+    /// overlays (such as Settings).
+    pub(super) window_handle: AnyWindowHandle,
+    /// True when this window holds popped-out tabs in its `WindowRecord.detached_tree`
+    /// rather than owning `core.trees[selected]`.
+    pub(super) detached: bool,
+    /// Set once a detached window's close confirmation has been approved.
+    closing_confirmed: bool,
     focus: FocusHandle,
-    manager: Option<Arc<Mutex<WorktreeManager>>>,
     /// The Worktree or Session Manager, shown in place of the worktree's
     /// panes while open.
     managing: Option<worktree_manager::Managing>,
     /// Scheduled Work, shown in place of the worktree's panes while open.
     scheduled_work: Option<Entity<crate::scheduled_work_view::ScheduledWorkView>>,
-    session: Option<SessionStateStore>,
-    scrollback_store: Option<ScrollbackStore>,
-    /// Contents saved by the last run, waiting for their tabs to be opened.
-    saved_scrollback: HashMap<String, ScrollbackRecord>,
-    /// herdr-core, when terminals are hosted there.
-    host: Option<SessionHost>,
-    /// Terminals found running at launch that no tab has claimed yet.
-    running: BTreeMap<String, HcTerminal>,
-    /// Every `(worktree_path, terminal_id)` a tab in an opened worktree refers
-    /// to, so closing one tab ends only the matching terminal on that worktree
-    /// and machine even if a remote host reuses a local terminal id.
-    tab_terminals: HashSet<(String, String)>,
-    sessions_on_quit: SessionsOnQuit,
-    /// The connection to herdr-core dropped and is being re-established.
-    reconnecting: bool,
-    /// What the core says about each of Tempest's terminals, by terminal id.
-    hosted: HashMap<String, agents::Hosted>,
-    /// How browser picks reach agents, when not through herdr-core (a
-    /// test's stand-in).
-    pick_post: Option<Arc<dyn browser::AgentPost>>,
-    /// How downloaded files are opened or revealed (a test's stand-in).
-    download_opener: Option<Arc<dyn browser::DownloadOpener>>,
-    /// The core's address for each, to match its events to them.
-    hosted_addresses: HashMap<String, String>,
-    config: AppConfig,
-    paths: Paths,
-    /// The helper agents report through, if it was built beside the app.
-    hook_binary: Option<PathBuf>,
-    /// Why a tab could not start, by tab id.
-    tab_errors: HashMap<String, String>,
-    /// Decides what to announce about the agents.
-    attention: Attention,
-    /// True once `hosted` reflects an authoritative listing (or there is no
-    /// session host), so startup banner reconciliation will not treat a failed
-    /// initial listing as proof that every terminal died.
-    hosted_snapshot_ready: bool,
-    /// Startup banners waiting for an authoritative hosted snapshot before
-    /// reconciliation can run.
-    pending_delivered_reconcile: Option<Vec<tempest_core::attention::DeliveredBanner>>,
-    #[cfg(test)]
-    performed_effects: Vec<tempest_core::attention::Effect>,
-    /// When the attention system is next due a wake-up, if one is set.
-    attention_tick_at: Option<u64>,
-    /// What the attention system was last told is on screen.
-    seen_visibility: Option<(bool, Vec<String>)>,
-    /// The zero of the attention system's clock.
-    started: Instant,
-    /// Terminals whose command is being worked out in the background, scoped
-    /// to `(worktree_path, terminal_id)`.
-    launching: HashSet<(String, String)>,
-    /// Commands worked out and not yet started, scoped to
-    /// `(worktree_path, terminal_id)` with the exact agent `kind` so a host
-    /// command can never be consumed by a local tab (or different agent kind)
-    /// sharing the same terminal id.
-    prepared: HashMap<(String, String), (String, AgentCommand)>,
-    repos: Vec<SourceRepo>,
-    worktrees: HashMap<String, Vec<Worktree>>,
-    sidebar_info: HashMap<String, SidebarInfo>,
-    /// The last `tempest.titled` seen on each terminal: a new one means an
-    /// agent has given a worktree a title, to be read now.
-    titles_read: HashMap<String, String>,
     selected: Option<String>,
-    /// Pane trees by worktree path, built when a worktree is first opened.
-    trees: HashMap<String, PaneNode>,
     /// The pane with keyboard focus, by worktree path.
     focused_panes: HashMap<String, String>,
-    /// Terminals by `(worktree_path, terminal_id)`.
-    terminals: HashMap<(String, String), Entity<TerminalView>>,
-    /// A session write is already on its way.
-    save_scheduled: bool,
-    /// How many snapshots of the session state have been taken to write,
-    /// and the number of the latest one on disk.
-    session_snapshot: u64,
-    session_written: Arc<parking_lot::Mutex<u64>>,
-    /// The snapshot whose write has been begun and not yet seen to finish.
-    session_unwritten: Option<(u64, PathBuf, Arc<Vec<u8>>)>,
-    keybinding_overrides: Option<KeybindingOverrides>,
-    keymap: Keymap,
     /// Bumped on every chord start, so a stale timeout does nothing.
     chord_generation: u64,
     palette: Option<Palette>,
@@ -476,100 +417,26 @@ pub struct AppView {
     /// The pane shown alone, by worktree path.
     maximized_panes: HashMap<String, String>,
     divider_drag: Option<DividerDrag>,
+    /// Candidate tab drag recorded on left mouse-down; promoted while GPUI has an active drag.
+    tab_drag_candidate: Option<DraggedTab>,
+    tab_drag_active: bool,
     dialog: Option<dialogs::DialogState>,
     about: Option<dialogs::AboutModal>,
     context_menu: Option<dialogs::ContextMenu>,
     /// The menu shown by right-clicking a repository, and where.
     repo_menu: Option<(gpui_kit::Point<Pixels>, SourceRepo)>,
+    /// The menu shown by right-clicking a tab, and where.
+    tab_menu: Option<TabMenu>,
     /// A message to show until dismissed, such as a failed prepare script.
     notice: Option<String>,
-    /// Terminals closed since scrollback was last saved; their files go next time.
-    closed_terminals: Vec<String>,
-    /// Progress reported by terminals (OSC 9;4), by terminal id.
-    progress: HashMap<String, (ProgressState, u8)>,
     /// Move keyboard focus to the current tab on the next render.
     refocus: bool,
-    /// The language servers, once the settings are loaded.
-    lsp: Option<tempest_lsp::registry::Registry>,
-    /// Each server's state as last reported, by server id.
-    lsp_states: BTreeMap<String, tempest_lsp::registry::ServerState>,
-    /// Each running server's resident memory as last sampled and as shown
-    /// ("—" when its process had gone), by server id.
-    lsp_memory: HashMap<String, String>,
-    /// The loop that samples it; replacing it ends the one before.
-    lsp_memory_sampler: Option<Task<()>>,
-    /// The built-in editors of open editor tabs, by tab id.
-    editors: HashMap<String, Entity<EditorView>>,
-    /// Saved cursor, selection and scroll state per file path, kept in `layout.json`.
-    editor_view_states: BTreeMap<String, layout::EditorViewState>,
-    /// Most-recently-used order for `editor_view_states` (oldest first), used for eviction.
-    editor_view_order: Vec<String>,
-    /// Each worktree's files as last listed, for "Go to File".
-    file_lists: HashMap<String, Arc<Vec<String>>>,
-    /// A quit is being confirmed, so a second request changes nothing.
-    quitting: bool,
-    /// The editors, terminals and file managers found on this machine.
-    installed_apps: Vec<&'static tempest_core::open_in::App>,
     /// Find in Files, when it is open.
     find: Option<find::FindPanel>,
     /// The worktrees showing their VCS view in place of their panes.
     vcs_mode: HashSet<String>,
     git_views: HashMap<String, Entity<crate::vcs_view::GitView>>,
     jj_views: HashMap<String, Entity<crate::jj_view::JjView>>,
-    /// Every agent's past sessions, for AI Context and the history viewer.
-    history: crate::ai_context_view::History,
-    /// Shared session-insights transcript cache, used by the Session panel and
-    /// editor tabs showing a session's change markers.
-    insights_service: Arc<parking_lot::Mutex<tempest_history::insights::service::Service>>,
-    /// Pages agents asked to have shown, waiting for the next paint: the
-    /// worktree, the terminal that asked, and the address.
-    pages_to_show: Vec<(String, String, String)>,
-    /// Serialized per-terminal state for fetching remote `tempest.show` pages.
-    remote_show: HashMap<String, agents::RemoteShowState>,
-    /// Per-host launch generation bumped whenever Keychain forwarding consent,
-    /// helper installation, or host membership/target changes so stale prepared
-    /// commands (and any secrets they captured) are discarded before dispatch.
-    host_launch_epoch: HashMap<String, u64>,
-    /// Shared atomic mirror of `host_launch_epoch` passed to `OpenSpec::launch_guard`
-    /// so revoking Keychain consent or changing SSH target after `host.open()`
-    /// still aborts the background `hc.run()` before credentials are dispatched.
-    host_launch_epoch_atoms: HashMap<String, Arc<std::sync::atomic::AtomicU64>>,
-    /// Per-host helper probe generation bumped ONLY on helper install/update,
-    /// SSH target change, or host removal (never on Keychain consent toggles)
-    /// so in-flight helper probes are not abandoned when unrelated host settings
-    /// change.
-    host_probe_gen: HashMap<String, u64>,
-    /// Hosts whose reconnect was observed without a `Window` (e.g. via
-    /// `refresh_machines`) and still owe failed remote editors a retry on the
-    /// next window-backed render pass.
-    pending_editor_retries: HashSet<String>,
-    /// `(machine, epoch)` recorded for each host entry in `self.prepared`,
-    /// keyed by `(worktree_path, terminal_id)`.
-    prepared_epochs: HashMap<(String, String), (String, u64)>,
-    /// Host `(worktree_path, terminal_id)` entries confirmed still alive on
-    /// their host and ready to reattach without re-preparing a new launch command.
-    host_reattach_ready: HashSet<(String, String)>,
-    /// Browser tabs' pages, by tab id.
-    browsers: HashMap<String, Entity<crate::browser_view::BrowserView>>,
-    /// The session's browser downloads, shared by every browser tab.
-    browser_downloads: Entity<tempest_core::browser::DownloadHistory>,
-    /// Narrow local-only `browser.sock` server (`PLAN.md` Phase 4 exception), active when `live`.
-    browser_server: Option<crate::browser_server::BrowserServer>,
-    /// In-memory per-terminal capability tokens (`TEMPEST_BROWSER_TOKEN`) minted
-    /// when `AppView` launches local terminals/agents. Never written to disk.
-    browser_tokens: HashMap<String, browser::BrowserTokenGrant>,
-    /// Immutable worktree pin per live local terminal ID. Populated once at launch
-    /// or initial adoption so subsequent mutable `herdr-core` `WORKTREE` label
-    /// changes can NEVER redirect a terminal's browser authority to another worktree.
-    trusted_terminal_worktrees: HashMap<String, String>,
-    /// Optional explicit external CLI capability token (`TEMPEST_BROWSER_CLI_TOKEN`)
-    /// for controlled non-terminal CLI automation / smoke runs.
-    browser_cli_token: Option<String>,
-    /// Cached canonicalized local worktree paths so `browser.sock` matching never
-    /// performs blocking `std::fs::canonicalize` on the GUI thread.
-    worktree_canon_cache: HashMap<String, PathBuf>,
-    /// Chat History views, by tab id, so split panes keep their own layout state.
-    history_views: HashMap<String, Entity<crate::history_view::HistoryView>>,
     /// The Code Review view, made the first time it is shown.
     code_review: Option<Entity<crate::code_review_view::CodeReviewView>>,
     /// Whether Code Review covers the window: everything right of the
@@ -580,21 +447,6 @@ pub struct AppView {
     /// The Session panel, once it has been shown, and whether it is showing.
     session_panel: Option<Entity<crate::session_panel::SessionPanel>>,
     session_panel_visible: bool,
-    /// Each worktree's Run pane, once it has been used.
-    run_panes: HashMap<String, run::RunPane>,
-    /// Bumped whenever a worktree's Run pane is forgotten so in-flight
-    /// `start_script` continuations cannot recreate it after archive/removal.
-    run_generations: HashMap<String, u64>,
-    run_counter: u64,
-    cancelled_runs: HashSet<String>,
-    /// Test-only: when set, non-live local PTYs run the unchanged production
-    /// `/bin/zsh -l`/`-lic` command with `ZDOTDIR` pointed at this scratch dir.
-    #[cfg(test)]
-    pub(super) test_zdotdir: Option<PathBuf>,
-    /// The scripts each worktree offers, for the toolbar's menu, and the
-    /// worktrees being searched for theirs.
-    scripts: HashMap<String, Arc<Vec<crate::palette::ScriptChoice>>>,
-    scripts_loading: HashSet<String>,
     /// Where the pointer was when the Run pane's top edge was last moved.
     run_pane_drag: Option<Pixels>,
     /// How wide the sidebar and the session panel are, and the edge of
@@ -602,43 +454,6 @@ pub struct AppView {
     sidebar_width: f32,
     session_panel_width: f32,
     edge_drag: Option<(Edge, Pixels)>,
-    /// The layout as last committed to disk.
-    saved_layout: layout::Layout,
-    layout_save_scheduled: bool,
-    /// Monotonic counter and commit tracker so an older in-flight debounced
-    /// layout write can never overwrite a newer write (such as on quit).
-    layout_snapshot: u64,
-    layout_written: Arc<parking_lot::Mutex<u64>>,
-    layout_unwritten: Option<(u64, layout::Layout, Arc<Vec<u8>>)>,
-    /// What agents about to be started are to be told first, scoped to `(worktree_path, terminal_id)`.
-    first_prompts: HashMap<(String, String), String>,
-    /// Each repository's settings, as last read or saved.
-    repo_settings: HashMap<String, tempest_core::config::RepoSettings>,
-    /// Linked issue per worktree path (`issue-links.json`), kept fresh off the
-    /// main thread alongside worktree refreshes.
-    issue_links: BTreeMap<String, tempest_core::issue::LinkedIssue>,
-    /// The settings are being written; and they changed again meanwhile.
-    saving_config: bool,
-    config_changed_while_saving: bool,
-    /// How wide the Git view's and the jj view's lists were last dragged.
-    git_list_width: Option<f32>,
-    jj_list_width: Option<f32>,
-    ai_panel_ratio: Option<f32>,
-    /// The other machines herdr-core has, and whether it has a line to each.
-    machines: Vec<tempest_hc::Machine>,
-    /// Status of `tempest` and `tempest-hook` helper binaries on each SSH host.
-    host_helpers: HashMap<String, hosts::HostHelperUiState>,
-    /// What Settings → Phone last saw of the phone daemon.
-    phone: phone::Phone,
-    /// The offer to install herdr-core was turned down.
-    core_install_declined: bool,
-    /// Where the updater stands: what it found, downloaded or will install.
-    updates: updates::Updates,
-    /// The folders on those machines that are worktrees here.
-    host_folders: tempest_core::hosts::HostFolders,
-    /// The directories that were open in each worktree's file tree when
-    /// the layout was last read.
-    remembered_directories: BTreeMap<String, Vec<String>>,
     /// The file tree's place for the keys, and the entry they are on (a
     /// full path).
     tree_focus: FocusHandle,
@@ -647,82 +462,22 @@ pub struct AppView {
     show_ignored: bool,
     /// The repositories whose hidden worktrees are being shown.
     hidden_shown: std::collections::HashSet<String>,
-    /// Pull requests being checked out: repository and number.
-    checking_out: std::collections::HashSet<(String, u64)>,
-    /// The settings are showing.
+    /// The settings are showing in this window (singleton across process).
     settings_open: bool,
     /// Which page and search query Settings shows.
     settings_state: Option<Entity<gpui_kit::component::setting::SettingsState>>,
-    /// Background performance diagnostics log (`perf/backend.jsonl`).
-    perf_trace: tempest_core::perf_trace::PerfTrace,
-    /// Main-thread stall monitor task, kept alive while `perf_trace` is enabled.
-    perf_monitor: Option<Task<()>>,
     /// Where a new environment variable for an agent is typed.
     env_inputs: Option<settings::EnvInputs>,
     /// Where each agent's extra arguments are typed.
     argument_inputs: Option<settings::ArgumentInputs>,
-    /// How many times a variable has been added, and the latest of those
-    /// for each name.
-    env_asked: u64,
-    env_latest: HashMap<String, u64>,
-    /// Per-instance Keychain service override (tests only; `None` reads
-    /// [`tempest_core::secrets::env_var_service`]).
-    #[cfg(test)]
-    keychain_service: Option<String>,
     /// The command whose shortcut the next key press sets.
     recording_key: Option<&'static str>,
-    /// Whether this is the app proper rather than one under test.
-    live: bool,
-    /// How much of each subscription is used, once asked; and the
-    /// service that asks, made on first use off the main thread.
-    subscriptions: Option<tempest_core::subscription::Response>,
-    subscription_service: Arc<Mutex<Option<tempest_core::subscription::Service>>>,
-    /// Today's token usage, once it is known.
-    usage: Option<tempest_core::usage::UsageResponse>,
     /// The agent tab the panel was last about, by worktree.
     session_panel_tabs: HashMap<String, String>,
-    /// Local diff review comments (`diff-comments.json`), keyed by worktree.
-    diff_comments: tempest_core::diff_comments::DiffCommentStore,
-    diff_comments_loaded: bool,
-    diff_comments_dirty: bool,
-    diff_comments_writing: bool,
-    diff_comments_snapshot: u64,
-    diff_comments_written: Arc<parking_lot::Mutex<u64>>,
-    diff_comments_unwritten: Option<(u64, Arc<tempest_core::diff_comments::DiffCommentStore>)>,
-    diff_comments_sending: HashSet<String>,
-    /// Comment IDs currently in flight per worktree; edits/deletes are blocked
-    /// until delivery succeeds or fails.
-    diff_comments_in_flight: HashMap<String, HashSet<String>>,
-    /// The agent sessions Code Review started, by pull request
-    /// (`review-sessions.json`).
-    review_sessions: tempest_core::pr::review_sessions::ReviewSessions,
-    review_sessions_loaded: bool,
-    review_sessions_dirty: bool,
-    review_sessions_saves: u64,
-    review_sessions_written: Arc<parking_lot::Mutex<u64>>,
-    /// Review sessions a question is on its way to, by terminal id: herdr-core
-    /// holds it while the user has something typed in the agent's prompt.
-    review_asks_waiting: HashSet<String>,
-    /// Comment batches waiting for a newly launched agent tab to start.
-    pending_launch_comments: HashMap<String, diff_comments::PendingLaunchComments>,
-    /// What GitHub last said about each worktree's pull request, and when it was asked.
-    pr_details: HashMap<String, (Instant, Option<tempest_core::pr::detail::PrDetail>)>,
-    /// What each pull request is watched for (`pr-watch.json`).
-    pr_watch: tempest_core::pr::watch::WatchStore,
-    /// What is under way for watched pull requests.
-    pr_work: pr_watch::PrWork,
-    /// What GitHub last said about each pull request, by address, and when it was asked.
-    pr_statuses: HashMap<String, (Instant, Option<tempest_core::pr::review::Detail>)>,
-    /// The pull requests the Session panel lists for each worktree.
-    panel_prs: HashMap<String, Vec<String>>,
-    /// The GitHub account `gh` is signed in as, once known.
-    pr_viewer: Option<String>,
     /// A pull request Code Review is to show the changes of when it next comes up.
     pending_review: Option<(String, String, u64)>,
     /// What the sidebar shows.
     sidebar_mode: SidebarMode,
-    /// The file tree of each worktree it has been shown for.
-    file_trees: HashMap<String, files::FileTree>,
     /// The menu open on a file or folder, if any.
     file_menu: Option<files::FileMenu>,
     /// A terminal whose tab was asked to come forward, on the next render.
@@ -732,559 +487,432 @@ pub struct AppView {
     _tasks: Vec<Task<()>>,
 }
 
-impl AppView {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Self::with_paths(Paths::from_env(), true, window, cx)
-    }
+struct TabMenu {
+    position: Point<Pixels>,
+    pane_id: String,
+    tab_id: String,
+}
 
-    /// The app on a given data directory. When not `live` it keeps to
-    /// itself, for tests: no session daemon, no copy of an installed
-    /// Tempest's settings, no usage lookups and no first-run dialog.
+impl AppView {
+    /// The app on a given data directory, with its own [`AppCore`]. When not
+    /// `live` it keeps to itself, for tests: no session daemon, no copy of an
+    /// installed Tempest's settings, no usage lookups and no first-run dialog.
+    #[cfg(test)]
     pub(crate) fn with_paths(
         paths: Paths,
         live: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let core = cx.new(|cx| AppCore::new(paths, live, cx));
+        Self::with_core(core, WindowInit::initial(), window, cx)
+    }
+
+    /// Create a Tempest window backed by an existing shared [`AppCore`].
+    pub(crate) fn with_core(
+        core: Entity<AppCore>,
+        init: WindowInit,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
-        // Coming to the front, or leaving it, changes what the user has seen.
-        cx.observe_window_activation(window, |_, _, cx| cx.notify()).detach();
-        // Closing the window quits, as in tempest2, and the same way as
-        // Cmd+Q: asking first when that would stop something busy, and
-        // saving the layout and terminals. Left to close by itself the
-        // window would take the app's only view with it and leave the
-        // process running with nothing to show, which opening Tempest
-        // again only brings to the front. The window stays until the
-        // quit goes through, so a cancelled one has it still open.
+        let window_handle = window.window_handle();
+        let window_id = init.id.clone();
+
+        // Repaint whenever shared process-wide state changes.
+        cx.observe(&core, |_, _, cx| cx.notify()).detach();
+
+        // Activation updates attention visibility (with fresh overlay-aware
+        // visible terminals) and active-window routing.
+        cx.observe_window_activation(window, |this, window, cx| {
+            this.release_hidden_terminals(window.is_window_active(), cx);
+            cx.notify();
+        })
+        .detach();
+
+        // Track window frame and display UUID for session persistence and
+        // cross-window tab drag hit-testing.
+        cx.observe_window_bounds(window, |this, window, cx| {
+            let frame = core::frame_from_window_bounds(window.window_bounds());
+            let display_uuid =
+                window.display(cx).and_then(|d| d.uuid().ok()).map(|u| u.to_string());
+            let id = this.window_id.clone();
+            this.core.update(cx, |core, cx| {
+                core.update_window_frame(&id, frame, display_uuid, cx);
+            });
+        })
+        .detach();
+
+        // Closing the last window quits as today; closing one of several closes
+        // only this window (asking first only if a detached window holds dirty
+        // editors or busy terminals that would be stopped).
         let this = cx.entity().downgrade();
         window.on_window_should_close(cx, move |window, cx| {
-            if this.update(cx, |this, cx| this.request_quit(window, cx)).is_err() {
-                cx.quit();
-                return true;
-            }
-            false
-        });
-        let load_paths = paths.clone();
-        let history = crate::ai_context_view::open_history(&paths);
-        let home = tempest_core::config::home_dir();
-        let insights_service =
-            Arc::new(parking_lot::Mutex::new(tempest_history::insights::service::Service::new(
-                home.join(".claude"),
-                home.join(".codex"),
-                home.join(".gemini/antigravity-cli/brain"),
-            )));
-
-        let load_task = cx.spawn_in(window, async move |this, cx| {
-            let loaded =
-                cx.background_executor().spawn(async move { load(load_paths, live) }).await;
-            let _ = this.update_in(cx, |this, window, cx| this.finish_loading(loaded, window, cx));
+            this.update(cx, |this, cx| this.handle_window_should_close(window, cx)).unwrap_or(true)
         });
 
-        let diff_comments_path = tempest_core::diff_comments::DiffCommentStore::file(&paths);
-        let perf_log_file = paths.perf_log_file();
-        let mut extra_tasks = vec![load_task];
-        if live {
-            let socket_path = paths.browser_socket();
-            let server_task = cx.spawn_in(window, async move |this, cx| {
-                let started = cx
-                    .background_executor()
-                    .spawn(async move { crate::browser_server::BrowserServer::start(socket_path) })
-                    .await;
-                let (server, mut rx) = match started {
-                    Ok(pair) => pair,
-                    Err(err) => {
-                        eprintln!("tempest: browser.sock unavailable: {err}");
-                        return;
-                    }
-                };
-                if this
-                    .update(cx, |app, _| {
-                        app.browser_server = Some(server);
-                    })
-                    .is_err()
-                {
-                    return;
+        // Unregister when the window's view is released (idempotent if already
+        // unregistered by `handle_window_should_close` / `request_close_window`).
+        cx.on_release(|this, cx| {
+            let window_id = this.window_id.clone();
+            let handle = this.window_handle;
+            this.core.update(cx, |core, cx| {
+                if core.settings_window == Some(handle) {
+                    core.settings_window = None;
                 }
-                use futures::StreamExt as _;
-                while let Some(rpc) = rx.next().await {
-                    if this
-                        .update_in(cx, |app, window, cx| {
-                            app.handle_browser_rpc(rpc, window, cx);
-                        })
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
+                core.unregister_window(&window_id, cx);
             });
-            extra_tasks.push(server_task);
-        }
-        let browser_cli_token = std::env::var("TEMPEST_BROWSER_CLI_TOKEN")
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty());
+        })
+        .detach();
+
+        let (default_sw, default_spw, default_spv, core_loaded) = {
+            let c = core.read(cx);
+            (
+                c.default_sidebar_width,
+                c.default_session_panel_width,
+                c.default_session_panel_visible,
+                c.loaded,
+            )
+        };
+        let sidebar_visible = init.sidebar_visible.unwrap_or(!init.detached);
+        let sidebar_width = init.sidebar_width.unwrap_or(default_sw);
+        let session_panel_visible = init.session_panel_visible.unwrap_or(default_spv);
+        let session_panel_width = init.session_panel_width.unwrap_or(default_spw);
+
+        let frame = core::frame_from_window_bounds(window.window_bounds());
+        let display_uuid = window.display(cx).and_then(|d| d.uuid().ok()).map(|u| u.to_string());
+        let record = core::WindowRecord {
+            id: window_id.clone(),
+            handle: window_handle,
+            view: cx.entity().downgrade(),
+            worktree: init.worktree.clone(),
+            detached: init.detached,
+            detached_tree: init.detached_tree.clone(),
+            frame: Some(frame),
+            display_uuid,
+            sidebar_visible,
+            sidebar_width,
+            session_panel_visible,
+            session_panel_width,
+            is_active: window.is_window_active(),
+            visible_terminals: Vec::new(),
+            focused_pane: None,
+            last_active_seq: 0,
+        };
+        core.update(cx, |core, cx| {
+            if let Some(wt) = &init.worktree
+                && !init.detached
+                && core_loaded
+            {
+                core.ensure_worktree_tree(wt, cx);
+            }
+            core.register_window(record, cx);
+        });
+
+        let selected = init.worktree;
+        let refocus = selected.is_some();
 
         Self {
+            core,
+            window_id,
+            window_handle,
+            detached: init.detached,
+            closing_confirmed: false,
             focus,
-            manager: None,
             managing: None,
             scheduled_work: None,
-            session: None,
-            scrollback_store: None,
-            saved_scrollback: HashMap::new(),
-            host: None,
-            running: BTreeMap::new(),
-            tab_terminals: HashSet::new(),
-            sessions_on_quit: SessionsOnQuit::Keep,
-            reconnecting: false,
-            hosted: HashMap::new(),
-            pick_post: None,
-            download_opener: None,
-            hosted_addresses: HashMap::new(),
-            config: AppConfig::default(),
-            paths,
-            hook_binary: std::env::current_exe()
-                .ok()
-                .and_then(|exe| Some(exe.parent()?.join("tempest-hook")))
-                .filter(|hook| hook.is_file()),
-            tab_errors: HashMap::new(),
-            attention: Attention::new(),
-            hosted_snapshot_ready: false,
-            pending_delivered_reconcile: None,
-            #[cfg(test)]
-            performed_effects: Vec::new(),
-            attention_tick_at: None,
-            seen_visibility: None,
-            started: Instant::now(),
-            launching: HashSet::new(),
-            prepared: HashMap::new(),
-            repos: Vec::new(),
-            worktrees: HashMap::new(),
-            sidebar_info: HashMap::new(),
-            titles_read: HashMap::new(),
-            selected: None,
-            trees: HashMap::new(),
+            selected,
             focused_panes: HashMap::new(),
-            terminals: HashMap::new(),
-            save_scheduled: false,
-            session_snapshot: 0,
-            session_written: Default::default(),
-            session_unwritten: None,
-            keybinding_overrides: None,
-            keymap: Keymap::new(None),
             chord_generation: 0,
             palette: None,
-            sidebar_visible: true,
+            sidebar_visible,
             maximized_panes: HashMap::new(),
             divider_drag: None,
+            tab_drag_candidate: None,
+            tab_drag_active: false,
             dialog: None,
             about: None,
             context_menu: None,
             repo_menu: None,
+            tab_menu: None,
             notice: None,
-            closed_terminals: Vec::new(),
-            progress: HashMap::new(),
-            refocus: false,
-            lsp: None,
-            lsp_states: BTreeMap::new(),
-            lsp_memory: HashMap::new(),
-            lsp_memory_sampler: None,
-            editors: HashMap::new(),
-            editor_view_states: BTreeMap::new(),
-            editor_view_order: Vec::new(),
-            file_lists: HashMap::new(),
-            quitting: false,
-            installed_apps: Vec::new(),
+            refocus,
             find: None,
             vcs_mode: HashSet::new(),
             git_views: HashMap::new(),
             jj_views: HashMap::new(),
-            history,
-            insights_service,
-            pages_to_show: Vec::new(),
-            remote_show: HashMap::new(),
-            host_launch_epoch: HashMap::new(),
-            host_launch_epoch_atoms: HashMap::new(),
-            host_probe_gen: HashMap::new(),
-            pending_editor_retries: HashSet::new(),
-            prepared_epochs: HashMap::new(),
-            host_reattach_ready: HashSet::new(),
-            browsers: HashMap::new(),
-            browser_downloads: cx.new(|_| tempest_core::browser::DownloadHistory::default()),
-            browser_server: None,
-            browser_tokens: HashMap::new(),
-            trusted_terminal_worktrees: HashMap::new(),
-            browser_cli_token,
-            worktree_canon_cache: HashMap::new(),
-            history_views: HashMap::new(),
             code_review: None,
             code_review_open: false,
             code_review_shown: false,
             session_panel: None,
-            session_panel_visible: false,
-            run_panes: HashMap::new(),
-            run_generations: HashMap::new(),
-            run_counter: 0,
-            cancelled_runs: HashSet::new(),
-            #[cfg(test)]
-            test_zdotdir: None,
-            scripts: HashMap::new(),
-            scripts_loading: HashSet::new(),
+            session_panel_visible,
             run_pane_drag: None,
-            sidebar_width: 260.,
-            session_panel_width: crate::session_panel::WIDTH,
+            sidebar_width,
+            session_panel_width,
             edge_drag: None,
-            saved_layout: layout::Layout::default(),
-            layout_save_scheduled: false,
-            layout_snapshot: 0,
-            layout_written: Arc::new(parking_lot::Mutex::new(0)),
-            layout_unwritten: None,
-            repo_settings: HashMap::new(),
-            issue_links: BTreeMap::new(),
-            saving_config: false,
-            config_changed_while_saving: false,
-            git_list_width: None,
-            jj_list_width: None,
-            ai_panel_ratio: None,
-            machines: Vec::new(),
-            host_helpers: HashMap::new(),
-            phone: Default::default(),
-            core_install_declined: false,
-            updates: updates::Updates::default(),
-            host_folders: Default::default(),
-            remembered_directories: BTreeMap::new(),
             tree_focus: cx.focus_handle(),
             tree_cursor: None,
             show_ignored: false,
-            checking_out: Default::default(),
             hidden_shown: Default::default(),
             settings_open: false,
             settings_state: None,
-            perf_trace: tempest_core::perf_trace::PerfTrace::new(perf_log_file),
-            perf_monitor: None,
             env_inputs: None,
             argument_inputs: None,
-            env_asked: 0,
-            env_latest: HashMap::new(),
-            #[cfg(test)]
-            keychain_service: None,
             recording_key: None,
-            live,
-            subscriptions: None,
-            subscription_service: Arc::default(),
-            usage: None,
-            first_prompts: HashMap::new(),
             session_panel_tabs: HashMap::new(),
-            diff_comments: tempest_core::diff_comments::DiffCommentStore::empty(diff_comments_path),
-            diff_comments_loaded: false,
-            diff_comments_dirty: false,
-            diff_comments_writing: false,
-            diff_comments_snapshot: 0,
-            diff_comments_written: Arc::new(parking_lot::Mutex::new(0)),
-            diff_comments_unwritten: None,
-            diff_comments_sending: HashSet::new(),
-            diff_comments_in_flight: HashMap::new(),
-            pending_launch_comments: HashMap::new(),
-            review_sessions: Default::default(),
-            review_sessions_loaded: false,
-            review_sessions_dirty: false,
-            review_sessions_saves: 0,
-            review_sessions_written: Arc::new(parking_lot::Mutex::new(0)),
-            review_asks_waiting: HashSet::new(),
-            pr_details: HashMap::new(),
-            pr_watch: Default::default(),
-            pr_work: Default::default(),
-            pr_statuses: HashMap::new(),
-            panel_prs: HashMap::new(),
-            pr_viewer: None,
             pending_review: None,
             sidebar_mode: SidebarMode::Worktrees,
-            file_trees: HashMap::new(),
             file_menu: None,
             focus_request: None,
             split_widths: Rc::default(),
-            _tasks: extra_tasks,
+            _tasks: Vec::new(),
         }
     }
 
-    fn finish_loading(&mut self, loaded: Loaded, window: &mut Window, cx: &mut Context<Self>) {
-        let Loaded {
-            manager,
-            session,
-            scrollback_store,
-            scrollback,
-            host,
-            running,
-            layout,
-            host_folders,
-            issue_links,
-            diff_comments,
-            diff_comments_warning,
-            review_sessions,
-            previous,
-            core_missing,
-        } = loaded;
-        self.review_sessions.merge_from_disk(review_sessions);
-        self.review_sessions_loaded = true;
-        if std::mem::take(&mut self.review_sessions_dirty) {
-            self.save_review_sessions(cx);
+    pub(super) fn apply_loaded_defaults(&mut self, cx: &mut Context<Self>) {
+        let (sw, spw, spv) = {
+            let core = self.core.read(cx);
+            (
+                core.default_sidebar_width,
+                core.default_session_panel_width,
+                core.default_session_panel_visible,
+            )
+        };
+        self.sidebar_width = sw;
+        self.session_panel_width = spw;
+        self.session_panel_visible = spv;
+        self.sync_window_record(cx);
+        cx.notify();
+    }
+
+    pub(super) fn apply_restored_window_spec(
+        &mut self,
+        spec: WindowInit,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let old_id = self.window_id.clone();
+        self.window_id = spec.id.clone();
+        if let Some(vis) = spec.sidebar_visible {
+            self.sidebar_visible = vis;
         }
-        self.host_folders = host_folders;
-        self.issue_links = issue_links;
-        self.diff_comments.merge_from_disk(diff_comments);
-        self.diff_comments_loaded = true;
-        if let Some(warning) = diff_comments_warning {
-            self.notice = Some(warning);
+        if let Some(w) = spec.sidebar_width {
+            self.sidebar_width = w;
         }
-        if std::mem::take(&mut self.diff_comments_dirty) {
-            self.save_diff_comments(cx);
+        if let Some(vis) = spec.session_panel_visible {
+            self.session_panel_visible = vis;
         }
+        if let Some(w) = spec.session_panel_width {
+            self.session_panel_width = w;
+        }
+        self.detached = spec.detached;
+        let new_id = self.window_id.clone();
+        self.core.update(cx, |core, _| {
+            if let Some(record) = core.window_by_id_mut(&old_id) {
+                record.id = new_id;
+                record.detached = spec.detached;
+                record.detached_tree = spec.detached_tree.clone();
+                record.sidebar_visible = self.sidebar_visible;
+                record.sidebar_width = self.sidebar_width;
+                record.session_panel_visible = self.session_panel_visible;
+                record.session_panel_width = self.session_panel_width;
+            }
+        });
+        if spec.detached {
+            self.selected = spec.worktree;
+            self.sync_window_record(cx);
+            self.focus_current_tab(window, cx);
+            cx.notify();
+        } else if let Some(path) = spec.worktree {
+            self.select_worktree(&path, window, cx);
+        } else {
+            self.sync_window_record(cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn sync_all_vcs_comments(&self, cx: &mut Context<Self>) {
         for worktree in
             self.git_views.keys().chain(self.jj_views.keys()).cloned().collect::<Vec<_>>()
         {
             self.sync_vcs_comments(&worktree, cx);
         }
-        self.apply_layout(layout);
-        // Seed trusted terminal->worktree bindings strictly from Tempest's own
-        // persisted `session-state.json` pane trees BEFORE adopting any herdr-core
-        // snapshot so mutable herdr-core labels can never establish trust.
-        self.seed_trusted_terminal_worktrees_from_session(&session);
-        self.host = host;
-        // Known before anything is drawn, so a tab whose terminal is still
-        // running attaches to it rather than preparing to start it. When the
-        // initial listing failed, keep `hosted_snapshot_ready = false` until
-        // `watch_session_host` delivers a real snapshot.
-        match (&self.host, running) {
-            (None, _) => {
-                self.hosted_snapshot_ready = true;
-                self.running = BTreeMap::new();
-            }
-            (Some(_), Some(mut running)) => {
-                // Reject any remote terminal whose `worktree` label does not
-                // belong to the SSH machine named in its core address before
-                // adopting strays or populating `hosted`.
-                running.retain(|_, terminal| SessionHost::valid_remote_ownership(terminal));
-                self.hosted_snapshot_ready = true;
-                self.apply_hosted_snapshot(running.values().cloned().collect(), cx);
-                self.running = running;
-            }
-            (Some(_), None) => {
-                self.hosted_snapshot_ready = false;
-                self.running = BTreeMap::new();
-            }
+    }
+
+    pub(super) fn rebind_host_after_reconnect(
+        &mut self,
+        client: tempest_hc::HcClient,
+        cx: &mut Context<Self>,
+    ) {
+        self.refocus = true;
+        let git_views: Vec<_> = self.git_views.values().cloned().collect();
+        for view in git_views {
+            view.update(cx, |view, cx| view.rebind_host(client.clone(), cx));
         }
-        self.sessions_on_quit = manager.config().sessions_on_quit.unwrap_or(SessionsOnQuit::Keep);
-        self.config = manager.config().clone();
-        self.sync_perf_trace(cx);
-        // The settings as loaded have the last word on the theme: on a
-        // first run they were not there to be read at startup.
-        let light = self.config.theme == Some(tempest_core::config::Theme::Light);
-        if light != theme::is_light() {
-            theme::set_light(light, cx);
+        cx.notify();
+    }
+
+    pub(super) fn sync_window_record(&self, cx: &mut Context<Self>) {
+        let id = self.window_id.clone();
+        let selected = self.selected.clone();
+        let focused_pane = selected.as_deref().and_then(|p| self.focused_panes.get(p).cloned());
+        let sidebar_visible = self.sidebar_visible;
+        let sidebar_width = self.sidebar_width;
+        let session_panel_visible = self.session_panel_visible;
+        let session_panel_width = self.session_panel_width;
+        self.core.update(cx, |core, cx| {
+            if let Some(w) = core.window_by_id_mut(&id) {
+                w.worktree = selected;
+                w.focused_pane = focused_pane;
+            }
+            core.update_window_ui_state(
+                &id,
+                sidebar_visible,
+                sidebar_width,
+                session_panel_visible,
+                session_panel_width,
+                cx,
+            );
+        });
+    }
+
+    /// Handle a window close button press or `window.close` command.
+    /// Closing the last window quits; closing one of several closes only it.
+    fn handle_window_should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.closing_confirmed {
+            let id = self.window_id.clone();
+            self.core.update(cx, |core, cx| core.unregister_window(&id, cx));
+            return true;
         }
-        self.start_lsp(cx);
-        self.refresh_worktree_canon_cache(cx);
-        if self.live {
-            self.watch_usage(cx);
-            self.watch_subscriptions(cx);
-            self.offer_onboarding(window, cx);
-            self.watch_machines(window, cx);
-            self.watch_for_updates(cx);
-            self.watch_phone(cx);
-            // Said where it is seen, not only in a log: without it a quit
-            // ends what the user may expect to find running.
-            let wanted = !std::env::var("TEMPEST_NO_DAEMON").is_ok_and(|value| value == "1");
-            if wanted && self.host.is_none() {
-                if core_missing {
-                    self.offer_core_install(window, cx);
-                } else {
-                    self.notice = Some(
-                        "herdr-core (hc) is installed but did not start. Terminals and agents will end when Tempest quits, and SSH hosts are not available."
-                            .to_owned(),
-                    );
+        let window_count = self.core.read(cx).window_count();
+        if window_count <= 1 {
+            self.request_quit(window, cx);
+            return false;
+        }
+        if !self.detached {
+            let id = self.window_id.clone();
+            self.core.update(cx, |core, cx| core.unregister_window(&id, cx));
+            return true;
+        }
+        // Detached window: closing it closes its tabs, so ask first if any tab
+        // has unsaved editor changes or a running terminal that closing would stop.
+        let Some(tree) =
+            self.core.read(cx).window_tree_cloned(&self.window_id).map(|(_, _, tree)| tree)
+        else {
+            let id = self.window_id.clone();
+            self.core.update(cx, |core, cx| core.unregister_window(&id, cx));
+            return true;
+        };
+        let (dirty_editors, busy_terminals) = {
+            let core = self.core.read(cx);
+            let mut dirty = 0usize;
+            let mut busy = 0usize;
+            for pane in tree.all_panes() {
+                for tab in &pane.tabs {
+                    if core.editors.get(&tab.id).is_some_and(|e| e.read(cx).is_dirty()) {
+                        dirty += 1;
+                    }
+                    if let Some(term_id) = &tab.terminal_id
+                        && let Some(wt) = &self.selected
+                    {
+                        let running = if core.host.is_some() {
+                            core.hosted.contains_key(term_id)
+                        } else {
+                            core.terminals
+                                .get(&(wt.clone(), term_id.clone()))
+                                .is_some_and(|tv| tv.read(cx).exit_code().is_none())
+                        };
+                        if running {
+                            busy += 1;
+                        }
+                    }
                 }
             }
+            (dirty, busy)
+        };
+        if dirty_editors == 0 && busy_terminals == 0 {
+            let id = self.window_id.clone();
+            self.core.update(cx, |core, cx| core.unregister_window(&id, cx));
+            return true;
         }
-        // Which apps a worktree can be opened in; looked up once, off this thread.
-        cx.spawn(async move |this, cx| {
-            let apps = cx
-                .background_executor()
-                .spawn(async { tempest_core::open_in::installed(&PathResolver::default()) })
-                .await;
-            let _ = this.update(cx, |this, _| this.installed_apps = apps);
+        let mut reasons = Vec::new();
+        if dirty_editors > 0 {
+            reasons.push(format!(
+                "{dirty_editors} editor{} with unsaved changes",
+                if dirty_editors == 1 { "" } else { "s" }
+            ));
+        }
+        if busy_terminals > 0 {
+            reasons.push(format!(
+                "{busy_terminals} running terminal{}",
+                if busy_terminals == 1 { "" } else { "s" }
+            ));
+        }
+        let detail = format!("This window has {}.", reasons.join(" and "));
+        let answer = window.prompt(
+            gpui_kit::PromptLevel::Warning,
+            "Close this window?",
+            Some(&detail),
+            &["Close Window", "Cancel"],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            if answer.await == Ok(0) {
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.closing_confirmed = true;
+                    let id = this.window_id.clone();
+                    this.core.update(cx, |core, cx| core.unregister_window(&id, cx));
+                    window.remove_window();
+                });
+            }
         })
         .detach();
-        self.scrollback_store = Some(scrollback_store);
-        self.saved_scrollback = scrollback;
-        self.keybinding_overrides = manager.config().keybindings.clone();
-        self.keymap = Keymap::new(self.keybinding_overrides.as_ref());
-        self.repos = manager.repos();
-        // A copy for this thread: the manager can be busy for a long time
-        // (a prepare script), and nothing here may wait for it.
-        self.repo_settings = self
-            .repos
-            .iter()
-            .map(|repo| (repo.path.clone(), manager.repo_settings(&repo.path)))
-            .collect();
-        for repo in &self.repos {
-            self.worktrees.insert(repo.id.clone(), manager.worktrees(&repo.id));
-        }
-        let known: Vec<String> = manager
-            .all_worktrees()
-            .into_iter()
-            .map(|ws| ws.path)
-            .chain(self.host_worktree_paths())
-            .collect();
-        let remembered = session
-            .state()
-            .and_then(|state| state.selected_worktree_path.clone())
-            .filter(|path| known.contains(path));
-        self.session = Some(session);
-        let manager = Arc::new(Mutex::new(manager));
-        self.manager = Some(manager.clone());
+        false
+    }
 
-        let first = remembered.or_else(|| known.first().cloned());
-        if previous.is_empty() {
-            if let Some(path) = first {
+    pub(super) fn restore_pending_windows_or_select(
+        &mut self,
+        fallback: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let planned = self.core.update(cx, |core, _| {
+            let saved = core.pending_windows_restore.take()?;
+            let known: Vec<String> = core
+                .worktrees
+                .values()
+                .flatten()
+                .map(|w| w.path.clone())
+                .chain(core.host_worktree_paths())
+                .collect();
+            Some(core.plan_windows_restore(&saved, &known))
+        });
+        if let Some((first_spec, rest_specs)) = planned {
+            if let Some(spec) = first_spec {
+                self.apply_restored_window_spec(spec, window, cx);
+            } else if let Some(path) = fallback {
                 self.select_worktree(&path, window, cx);
             }
-        } else {
-            // Opening a worktree restores its tabs, and a restored agent
-            // tab resumes its conversation: not while the earlier
-            // Tempest's daemon may still be running that same one.
-            self.offer_to_stop_previous_sessions(previous, first, window, cx);
-        }
-
-        if self.live {
-            // Reconcile any banners macOS Notification Center kept from before
-            // a restart: withdraw dead or already-seen ones, and adopt the
-            // rest so viewing their tab withdraws them later. Always run even
-            // when empty so `Attention` drops its pre-reconcile tracking.
-            cx.spawn(async move |this, cx| {
-                let delivered = crate::native::delivered_notifications().await;
-                let _ = this.update(cx, |this, cx| {
-                    this.reconcile_delivered_notifications(delivered, cx);
+            for (init, frame, display_uuid) in rest_specs {
+                let opts =
+                    core::window_options_for_saved(frame.as_ref(), display_uuid.as_deref(), cx);
+                self.core.update(cx, |core, cx| {
+                    core.open_new_window(init, Some(opts), cx);
                 });
-            })
-            .detach();
+            }
+        } else if let Some(path) = fallback {
+            self.select_worktree(&path, window, cx);
         }
+    }
 
-        // Keep the sidebar's branch names and diff counts fresh, and notice
-        // worktrees added or removed outside Tempest.
-        let perf_trace = self.perf_trace.clone();
-        let refresh_paths = self.paths.clone();
-        let refresh = cx.spawn(async move |this, cx| {
-            loop {
-                let manager = manager.clone();
-                let trace = perf_trace.clone();
-                let paths = refresh_paths.clone();
-                let (changes, infos, issue_links) = cx
-                    .background_executor()
-                    .spawn(async move {
-                        trace.measure_sync("sidebar.refresh", None, || {
-                            let (changes, targets) = {
-                                let mut manager = manager.lock();
-                                (manager.check_for_worktree_changes(), manager.sidebar_targets())
-                            };
-                            let infos: Vec<(String, SidebarInfo)> = targets
-                                .into_iter()
-                                .filter_map(|target| {
-                                    Some((target.worktree_path.clone(), target.info()?))
-                                })
-                                .collect();
-                            let issue_links =
-                                tempest_core::issue::IssueLinkStore::load(&paths).all().clone();
-                            (changes, infos, issue_links)
-                        })
-                    })
-                    .await;
-                let alive = this.update(cx, |this, cx| {
-                    this.apply_worktree_changes(changes, cx);
-                    this.sidebar_info.extend(infos);
-                    if this.issue_links != issue_links {
-                        this.issue_links = issue_links;
-                    }
-                    cx.notify();
-                });
-                if alive.is_err() {
-                    break;
-                }
-                cx.background_executor().timer(SIDEBAR_REFRESH).await;
-            }
-        });
-        self._tasks.push(refresh);
+    fn request_close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.handle_window_should_close(window, cx) {
+            window.remove_window();
+        }
+    }
 
-        let autosave = cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(SCROLLBACK_SAVE_INTERVAL).await;
-                if this.update(cx, |this, cx| this.save_scrollback(cx)).is_err() {
-                    break;
-                }
-            }
-        });
-        self._tasks.push(autosave);
-        self.watch_session_host(cx);
-        self.start_pr_watch(window, cx);
-
-        // On quit, write the layout and every terminal's contents before exiting.
-        cx.on_app_quit(|this, cx| {
-            // Language servers are children of this process; do not leave them.
-            let lsp = this.lsp.clone();
-            let session = this.session.as_mut().and_then(SessionStateStore::take_pending_write);
-            // Or, with nothing new, the snapshot whose write was begun and
-            // has not been seen to finish: quitting may cut that write off.
-            let session = match session {
-                Some((file, bytes)) => Some(this.session_write(file, bytes).1),
-                None => this.session_unwritten.clone().map(|(number, file, bytes)| {
-                    Self::numbered_write(number, this.session_written.clone(), file, bytes)
-                }),
-            };
-            let scrollback = this.scrollback_job(cx);
-            let layout_save = this.layout_for_quit(cx);
-            let comments_save = this.diff_comments_for_quit();
-            // With "keep", hosted terminals simply run on in herdr-core.
-            let stop = (this.sessions_on_quit == SessionsOnQuit::Stop).then(|| this.host.clone());
-            // An update agreed to is put in place once this process has
-            // ended, by a script that waits for it.
-            let swap = this.update_swap_on_quit();
-            cx.background_executor().spawn(async move {
-                if let Some(swap) = swap {
-                    let log = tempest_core::update::swap_log();
-                    let started = log
-                        .parent()
-                        .map_or(Ok(()), std::fs::create_dir_all)
-                        .and_then(|()| tempest_core::update::spawn_swap(&swap, &log));
-                    if let Err(error) = started {
-                        eprintln!("could not start the update: {error}");
-                    }
-                }
-                // Quitting is given a fraction of a second, which is not
-                // enough for a server to say goodbye in: they are ended,
-                // at once and whatever else is slow.
-                let servers = lsp.map(|_| std::thread::spawn(tempest_lsp::server::kill_all));
-                if let Some(write) = session {
-                    let _ = write();
-                }
-                if let Some(write) = layout_save {
-                    let _ = write();
-                }
-                if let Some(write) = comments_save {
-                    let _ = write();
-                }
-                if let Some(job) = scrollback {
-                    job();
-                }
-                if let Some(host) = stop.flatten() {
-                    let _ = host.close_all();
-                }
-                if let Some(servers) = servers {
-                    let _ = servers.join();
-                }
-            })
-        })
-        .detach();
-
+    pub(super) fn run_startup_smoke_aids(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Development aid: type into the focused terminal a moment after
         // startup. `\n` in TEMPEST_DEBUG_TYPE presses return.
         if let Ok(text) = std::env::var("TEMPEST_DEBUG_TYPE") {
@@ -1294,11 +922,11 @@ impl AppView {
                     let selected = this.selected.clone();
                     let terminal = selected
                         .zip(
-                            this.current_pane()
+                            this.current_pane(cx)
                                 .and_then(|pane| pane.selected_tab())
                                 .and_then(|tab| tab.terminal_id.clone()),
                         )
-                        .and_then(|key| this.terminals.get(&key))
+                        .and_then(|key| this.core.read(cx).terminals.get(&key).cloned())
                         .map(|view| view.read(cx).terminal().clone());
                     if let Some(terminal) = terminal {
                         terminal.write(text.replace("\\n", "\r").as_bytes());
@@ -1319,7 +947,9 @@ impl AppView {
                     "debug.phone-on" => self.set_phone_on(true, cx),
                     "debug.phone-off" => self.set_phone_on(false, cx),
                     "debug.new-worktree" | "debug.new-workspace" => {
-                        if let Some(repo_id) = self.repos.first().map(|repo| repo.id.clone()) {
+                        if let Some(repo_id) =
+                            self.core.read(cx).repos.first().map(|repo| repo.id.clone())
+                        {
                             self.open_new_worktree(&repo_id, window, cx);
                         }
                     }
@@ -1342,7 +972,8 @@ impl AppView {
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(Duration::from_secs(3)).await;
                 let _ = this.update(cx, |this, cx| {
-                    for view in this.browsers.values() {
+                    let browsers: Vec<_> = this.core.read(cx).browsers.values().cloned().collect();
+                    for view in browsers {
                         view.read(cx).run_script_for_testing(&script);
                     }
                 });
@@ -1358,9 +989,9 @@ impl AppView {
             let keys: &'static str = keys.leak();
             cx.spawn_in(window, async move |this, cx| {
                 cx.background_executor().timer(Duration::from_secs(4)).await;
-                let browser = this.update(cx, |this, _| {
-                    let tab = this.current_pane()?.selected_tab()?;
-                    this.browsers.get(&tab.id).cloned()
+                let browser = this.update(cx, |this, cx| {
+                    let tab = this.current_pane(cx)?.selected_tab()?;
+                    this.core.read(cx).browsers.get(&tab.id).cloned()
                 });
                 let Ok(Some(browser)) = browser else {
                     return;
@@ -1385,7 +1016,7 @@ impl AppView {
                 cx.background_executor().timer(Duration::from_secs(3)).await;
                 let _ = this.update_in(cx, |this, window, cx| {
                     let view = this.selected.clone().and_then(|path| {
-                        let tab = this.current_pane()?.selected_tab()?.clone();
+                        let tab = this.current_pane(cx)?.selected_tab()?.clone();
                         this.terminal_for(&tab, &path, cx)
                     });
                     if let Some(view) = view {
@@ -1414,208 +1045,76 @@ impl AppView {
         cx.notify();
     }
 
-    // --- Session persistence ---
-
-    /// Write the session soon. Changes within the delay share one write.
-    fn schedule_save(&mut self, cx: &mut Context<Self>) {
-        if self.save_scheduled {
-            return;
-        }
-        self.save_scheduled = true;
-        // Detached: the task clears the flag itself, and must not be
-        // cancelled by anything it does to this view.
-        // One writer: the flag stays up until a write has finished, so a
-        // slow write can never land on top of a later one.
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(SAVE_DELAY).await;
-                let pending = this
-                    .update(cx, |this, _| {
-                        let pending =
-                            this.session.as_mut().and_then(SessionStateStore::take_pending_write);
-                        if pending.is_none() {
-                            this.save_scheduled = false;
-                        }
-                        pending.map(|(file, bytes)| this.session_write(file, bytes))
-                    })
-                    .ok()
-                    .flatten();
-                let Some((number, write)) = pending else {
-                    return;
-                };
-                let written = cx.background_executor().spawn(async move { write() }).await;
-                if written.is_ok() {
-                    // Seen to finish: quitting need not write it again.
-                    let _ = this.update(cx, |this, _| {
-                        if this.session_unwritten.as_ref().is_some_and(|(n, _, _)| *n == number) {
-                            this.session_unwritten = None;
-                        }
-                    });
-                }
-                if written.is_err() {
-                    // Left for the next change, or for quitting, to write.
-                    let _ = this.update(cx, |this, _| {
-                        this.save_scheduled = false;
-                        if let Some(session) = &mut this.session {
-                            session.mark_dirty();
-                        }
-                    });
-                    return;
-                }
-            }
-        })
-        .detach();
-    }
-
-    /// The writing of one snapshot of the session state, to be done off
-    /// the main thread, with the snapshot's number. Snapshots are numbered
-    /// as they are taken, and an older one never lands on a newer:
-    /// quitting writes on its own, while a save from a moment before may
-    /// still be on its way.
-    fn session_write(&mut self, file: PathBuf, bytes: Vec<u8>) -> (u64, SessionWrite) {
-        self.session_snapshot += 1;
-        let (number, bytes) = (self.session_snapshot, Arc::new(bytes));
-        self.session_unwritten = Some((number, file.clone(), bytes.clone()));
-        (number, Self::numbered_write(number, self.session_written.clone(), file, bytes))
-    }
-
-    fn numbered_write(
-        number: u64,
-        written: Arc<parking_lot::Mutex<u64>>,
-        file: PathBuf,
-        bytes: Arc<Vec<u8>>,
-    ) -> SessionWrite {
-        Box::new(move || {
-            let mut written = written.lock();
-            if *written > number {
-                return Ok(());
-            }
-            write_atomic(&file, &bytes)?;
-            *written = number;
-            Ok(())
-        })
-    }
+    // --- Session persistence delegators ---
 
     fn save_tree(&mut self, worktree_path: &str, cx: &mut Context<Self>) {
-        if let (Some(session), Some(tree)) = (&mut self.session, self.trees.get(worktree_path)) {
-            session.save_pane_state(worktree_path, tree.to_state());
-        }
-        self.schedule_save(cx);
+        self.core.update(cx, |core, cx| core.save_tree(worktree_path, cx));
+    }
+
+    pub(super) fn ensure_worktree_tree(&mut self, path: &str, cx: &mut Context<Self>) {
+        self.core.update(cx, |core, cx| core.ensure_worktree_tree(path, cx));
+    }
+
+    #[cfg(test)]
+    pub(super) fn refresh_worktrees(&mut self, cx: &mut Context<Self>) {
+        self.core.update(cx, |core, cx| core.refresh_worktrees(cx));
     }
 
     // --- Worktrees and panes ---
 
-    /// Build a worktree's pane tree if it has not been loaded yet.
-    ///
-    /// A saved layout is restored as before (with any still-running terminals
-    /// adopted alongside it). A worktree with no saved layout takes its tabs
-    /// from any terminals already running in it (such as an agent started by
-    /// `create_worktree`), falling back to the configured default tab only
-    /// when nothing is running there yet.
-    pub(super) fn ensure_worktree_tree(&mut self, path: &str, cx: &mut Context<Self>) {
-        if self.trees.contains_key(path) {
+    fn select_worktree(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
+        // One-owner rule: if another primary window already owns `path`, bring
+        // that window forward instead of duplicating the worktree here.
+        let existing_owner = self
+            .core
+            .read(cx)
+            .primary_window_for(path)
+            .filter(|w| w.id != self.window_id)
+            .map(|w| w.handle);
+        if let Some(handle) = existing_owner {
+            let _ = handle.update(cx, |_, other_window, _| other_window.activate_window());
             return;
         }
-        let saved = self.session.as_ref().and_then(|session| session.pane_state(path));
-        let tree = match saved {
-            Some(state) => {
-                // Hand each tab what its terminal showed last time. The
-                // tab gets a new terminal id, so the old file is moved on.
-                let mut state = state.clone();
-                let mut consumed = Vec::new();
-                let on_host = tempest_core::hosts::is_host_path(path);
-                state.for_each_tab_mut(&mut |tab| {
-                    let Some(old_id) = &tab.terminal_id else {
-                        return;
-                    };
-                    // On a host, a terminal that is not listed may only
-                    // be out of reach. The tab keeps its id and looks
-                    // again once the host answers; with a new id it
-                    // would start a second copy beside the first.
-                    if on_host {
-                        if self
-                            .running
-                            .get(old_id)
-                            .is_some_and(|t| running_matches_worktree(t, path))
-                        {
-                            self.running.remove(old_id);
-                        }
-                        tab.live = Some(true);
-                        return;
-                    }
-                    // Still running in herdr-core: the tab keeps its
-                    // terminal and attaches to the same process (only if the
-                    // running record actually belongs to this local worktree).
-                    if self.running.get(old_id).is_some_and(|t| running_matches_worktree(t, path)) {
-                        self.running.remove(old_id);
-                        tab.live = Some(true);
-                        return;
-                    }
-                    if let Some(record) = self.saved_scrollback.remove(old_id) {
-                        tab.scrollback_content = Some(record.scrollback);
-                        tab.shell_cwd = tab.shell_cwd.take().or(record.cwd);
-                        consumed.push(old_id.clone());
-                    }
+        // If this was a detached window, merge its popped-out tabs back into
+        // its original worktree's primary tree before switching so nothing is lost.
+        if self.detached {
+            let win_id = self.window_id.clone();
+            self.core.update(cx, |core, cx| {
+                let detached_info = core.window_by_id_mut(&win_id).and_then(|w| {
+                    w.detached = false;
+                    Some((w.worktree.clone()?, w.detached_tree.take()?))
                 });
-                let tree = without_code_review_tabs(PaneNode::from_state(&state));
-                self.discard_scrollback(consumed, cx);
-                self.adopt_running_terminals(tree, path)
-            }
-            None => self
-                .tree_from_running_terminals(path)
-                .unwrap_or_else(|| new_worktree_tree(self.config.default_pane_kind)),
-        };
-        self.trees.insert(path.to_owned(), tree);
-        self.drop_closed_terminals(cx);
-        self.save_tree(path, cx);
-        self.save_scrollback(cx);
-    }
-
-    /// Pick up worktrees created outside this window (for example by the
-    /// `tempest` CLI or MCP `create_worktree`) without waiting for the
-    /// periodic sidebar refresh.
-    pub(super) fn refresh_worktrees(&mut self, cx: &mut Context<Self>) {
-        let Some(manager) = self.manager.clone() else {
-            return;
-        };
-        let paths = self.paths.clone();
-        cx.spawn(async move |this, cx| {
-            let (changes, issue_links) = cx
-                .background_executor()
-                .spawn(async move {
-                    let changes = manager.lock().check_for_worktree_changes();
-                    let links = tempest_core::issue::IssueLinkStore::load(&paths).all().clone();
-                    (changes, links)
-                })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                let mut changed = !changes.is_empty();
-                for (repo_id, worktrees) in changes {
-                    this.worktrees.insert(repo_id, worktrees);
-                }
-                if this.issue_links != issue_links {
-                    this.issue_links = issue_links;
-                    changed = true;
-                }
-                if changed {
-                    cx.notify();
+                if let Some((orig_wt, dtree)) = detached_info {
+                    core.ensure_worktree_tree(&orig_wt, cx);
+                    if let Some(primary) = core.trees.get(&orig_wt).cloned() {
+                        let merged = merge_detached_tabs(primary, dtree);
+                        core.trees.insert(orig_wt.clone(), merged);
+                        core.save_tree(&orig_wt, cx);
+                    }
                 }
             });
-        })
-        .detach();
-    }
-
-    fn select_worktree(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
+            self.detached = false;
+        }
         // Going to a worktree is going to see it, not a manager or Scheduled Work.
         self.managing = None;
         self.scheduled_work = None;
         self.file_menu = None;
+        self.tab_menu = None;
         self.ensure_worktree_tree(path, cx);
         self.selected = Some(path.to_owned());
-        if let Some(session) = &mut self.session {
-            session.set_selected_worktree_path(path);
-        }
-        self.schedule_save(cx);
+        let win_id = self.window_id.clone();
+        self.core.update(cx, |core, cx| {
+            if let Some(w) = core.window_by_id_mut(&win_id) {
+                w.worktree = Some(path.to_owned());
+                w.detached = false;
+                w.detached_tree = None;
+            }
+            if let Some(session) = &mut core.session {
+                session.set_selected_worktree_path(path);
+            }
+            core.sync_session_windows(cx);
+            core.schedule_save(cx);
+        });
         self.save_layout(cx);
         // The file tree follows the worktree. Find in Files is still local-only.
         if tempest_core::hosts::is_host_path(path) {
@@ -1628,279 +1127,52 @@ impl AppView {
         cx.notify();
     }
 
-    fn current_tree(&self) -> Option<(&str, &PaneNode)> {
+    pub(super) fn current_tree<'a>(&'a self, cx: &'a App) -> Option<(&'a str, &'a PaneNode)> {
         let path = self.selected.as_deref()?;
-        Some((path, self.trees.get(path)?))
+        let core = self.core.read(cx);
+        if self.detached {
+            let tree = core.window_by_id(&self.window_id)?.detached_tree.as_ref()?;
+            Some((path, tree))
+        } else {
+            Some((path, core.trees.get(path)?))
+        }
+    }
+
+    pub(super) fn active_tree<'a>(&'a self, cx: &'a App) -> Option<&'a PaneNode> {
+        self.current_tree(cx).map(|(_, tree)| tree)
     }
 
     /// The focused pane of the selected worktree, or its first pane.
-    fn current_pane(&self) -> Option<&Pane> {
-        let (path, tree) = self.current_tree()?;
+    pub(super) fn current_pane<'a>(&'a self, cx: &'a App) -> Option<&'a Pane> {
+        let (path, tree) = self.current_tree(cx)?;
         self.focused_panes
             .get(path)
             .and_then(|id| tree.find_pane(id))
             .or_else(|| tree.all_panes().into_iter().next())
     }
 
-    /// Replace the selected worktree's tree and persist it.
+    /// Replace the active tree of this window (primary or detached) and persist it.
     fn set_tree(&mut self, tree: PaneNode, window: &mut Window, cx: &mut Context<Self>) {
         let Some(path) = self.selected.clone() else {
             return;
         };
-        self.trees.insert(path.clone(), tree);
-        self.drop_closed_terminals(cx);
-        self.save_tree(&path, cx);
+        let win_id = self.window_id.clone();
+        let detached = self.detached;
+        self.core.update(cx, |core, cx| {
+            if detached {
+                if let Some(w) = core.window_by_id_mut(&win_id) {
+                    w.detached_tree = Some(tree);
+                }
+                core.drop_closed_terminals(cx);
+                core.sync_session_windows(cx);
+            } else {
+                core.trees.insert(path.clone(), tree);
+                core.drop_closed_terminals(cx);
+                core.save_tree(&path, cx);
+            }
+        });
         self.focus_current_tab(window, cx);
         cx.notify();
-    }
-
-    /// Let go of terminals whose tabs are gone, which ends their processes.
-    fn drop_closed_terminals(&mut self, cx: &mut Context<Self>) {
-        let open: HashSet<(String, String)> = self
-            .trees
-            .iter()
-            .flat_map(|(worktree, tree)| {
-                tree.all_panes().into_iter().flat_map(move |pane| {
-                    pane.tabs
-                        .iter()
-                        .filter_map(move |tab| Some((worktree.clone(), tab.terminal_id.clone()?)))
-                })
-            })
-            .collect();
-        let closed_entries: Vec<(String, String)> =
-            self.tab_terminals.iter().filter(|key| !open.contains(*key)).cloned().collect();
-        self.terminals.retain(|key, _| open.contains(key));
-        self.tab_terminals = open;
-        if closed_entries.is_empty() {
-            return;
-        }
-        for entry @ (worktree, id) in &closed_entries {
-            self.first_prompts.remove(entry);
-            if self.pending_launch_comments.get(id).is_some_and(|p| p.worktree == *worktree) {
-                self.fail_pending_launch_comments(
-                    id,
-                    "Agent tab was closed before starting.".to_owned(),
-                    cx,
-                );
-            }
-        }
-        // Only forget attention / scrollback for terminal ids that no remaining
-        // tab on any other worktree still holds.
-        let still_open_ids: HashSet<&str> =
-            self.tab_terminals.iter().map(|(_, id)| id.as_str()).collect();
-        let closed_unique_ids: Vec<String> = closed_entries
-            .iter()
-            .map(|(_, id)| id)
-            .filter(|id| !still_open_ids.contains(id.as_str()))
-            .cloned()
-            .collect();
-        if !closed_unique_ids.is_empty() {
-            for id in &closed_unique_ids {
-                self.revoke_terminal_browser_grant(id);
-            }
-            self.forget_terminals(&closed_unique_ids, cx);
-        }
-        // A hosted terminal outlives its view, so closing its tab has to
-        // end it explicitly. Off this thread: it is a round trip to the core.
-        if let Some(host) = self.host.clone() {
-            let targets: Vec<(String, Option<String>, String)> = closed_entries
-                .into_iter()
-                .map(|(worktree, id)| {
-                    let machine =
-                        tempest_core::hosts::parse_host_path(&worktree).map(|(m, _)| m.to_owned());
-                    (id, machine, worktree)
-                })
-                .collect();
-            std::thread::spawn(move || {
-                for (id, machine, worktree) in targets {
-                    let _ = host.close_on(&id, machine.as_deref(), Some(&worktree));
-                }
-            });
-        }
-        self.closed_terminals.extend(closed_unique_ids);
-    }
-
-    /// Remove and return every unclaimed running terminal belonging to
-    /// `worktree_path`, oldest first.
-    fn take_running_for(&mut self, worktree_path: &str) -> Vec<(String, HcTerminal)> {
-        let mut ids: Vec<(u64, String)> = self
-            .running
-            .iter()
-            .filter(|(_, terminal)| running_matches_worktree(terminal, worktree_path))
-            .map(|(id, terminal)| (terminal.created_ms, id.clone()))
-            .collect();
-        ids.sort();
-        ids.into_iter()
-            .filter_map(|(_, id)| self.running.remove(&id).map(|terminal| (id, terminal)))
-            .collect()
-    }
-
-    /// A worktree with no saved layout takes its tabs from any terminals
-    /// already running in it instead of opening a default tab alongside them.
-    fn tree_from_running_terminals(&mut self, worktree_path: &str) -> Option<PaneNode> {
-        let strays = self.take_running_for(worktree_path);
-        if strays.is_empty() {
-            return None;
-        }
-        let mut selected = None;
-        let mut tabs = Vec::with_capacity(strays.len());
-        for (id, terminal) in strays {
-            let wants_focus =
-                terminal.labels.get(tempest_hc::labels::FOCUS).is_some_and(|focus| focus == "1");
-            let tab = agents::tab_for_stray(&id, &terminal);
-            if wants_focus || selected.is_none() {
-                selected = Some(tab.id.clone());
-            }
-            tabs.push(tab);
-        }
-        let mut pane = Pane::new(None);
-        pane.tabs = tabs;
-        pane.selected_tab_id = selected;
-        Some(PaneNode::Leaf(pane))
-    }
-
-    /// Give a tab to any terminal still running for this worktree that no
-    /// saved tab refers to, so nothing runs out of sight.
-    fn adopt_running_terminals(&mut self, tree: PaneNode, worktree_path: &str) -> PaneNode {
-        let strays = self.take_running_for(worktree_path);
-        let Some(pane_id) = tree.all_panes().first().map(|pane| pane.id.clone()) else {
-            return tree;
-        };
-        strays.into_iter().fold(tree, |tree, (id, terminal)| {
-            let wants_focus =
-                terminal.labels.get(tempest_hc::labels::FOCUS).is_some_and(|focus| focus == "1");
-            let tab = agents::tab_for_stray(&id, &terminal);
-            tree.updating_pane(&pane_id, &|pane| {
-                let mut pane = pane.clone();
-                if wants_focus || pane.selected_tab_id.is_none() {
-                    pane.selected_tab_id = Some(tab.id.clone());
-                }
-                pane.tabs.push(tab.clone());
-                pane
-            })
-        })
-    }
-
-    /// Follow herdr-core's events. For now this is only how the app learns
-    /// that the connection dropped; agent status arrives the same way.
-    fn watch_session_host(&mut self, cx: &mut Context<Self>) {
-        let Some(host) = self.host.clone() else {
-            return;
-        };
-        let (notices, mut heard) = futures::channel::mpsc::unbounded();
-        cx.spawn(async move |this, cx| {
-            let subscribed = cx
-                .background_executor()
-                .spawn({
-                    let host = host.clone();
-                    async move {
-                        host.subscribe(move |notice| drop(notices.unbounded_send(notice))).ok()
-                    }
-                })
-                .await;
-            let Some(snapshot) = subscribed else {
-                let _ = this.update(cx, |this, cx| this.session_host_lost(cx));
-                return;
-            };
-            let _ = this.update(cx, |this, cx| this.apply_hosted_snapshot(snapshot, cx));
-            use futures::StreamExt;
-            while let Some(notice) = heard.next().await {
-                match notice {
-                    HcNotice::Event(event) => {
-                        if this.update(cx, |this, cx| this.apply_hosted_event(event, cx)).is_err() {
-                            return;
-                        }
-                    }
-                    HcNotice::Resync if !host.is_connected() => {
-                        let _ = this.update(cx, |this, cx| this.session_host_lost(cx));
-                        return;
-                    }
-                    // Events were missed: ask for everything again.
-                    HcNotice::Resync => {
-                        let host = host.clone();
-                        let listed =
-                            cx.background_executor().spawn(async move { host.hosted().ok() }).await;
-                        if let Some(listed) = listed {
-                            let terminals = listed.into_values().collect();
-                            let _ = this
-                                .update(cx, |this, cx| this.apply_hosted_snapshot(terminals, cx));
-                        }
-                    }
-                }
-            }
-        })
-        .detach();
-    }
-
-    /// herdr-core went away (stopped, restarted or crashed). The programs
-    /// may well still be running under its holder. Keep trying to get back
-    /// to them; views are rebuilt, and so reattached, once connected.
-    fn session_host_lost(&mut self, cx: &mut Context<Self>) {
-        if self.reconnecting {
-            return;
-        }
-        self.reconnecting = true;
-        self.terminals.clear();
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(Duration::from_secs(1)).await;
-                let host = cx.background_executor().spawn(async { connect_session_host() }).await;
-                let Some(host) = host else {
-                    if this.update(cx, |_, _| ()).is_err() {
-                        return;
-                    }
-                    continue;
-                };
-                let _ = this.update(cx, |this, cx| {
-                    let client = host.client().clone();
-                    this.host = Some(host);
-                    this.reconnecting = false;
-                    this.refocus = true;
-                    // Rebind open remote editors and Git views to the new client
-                    // while preserving unsaved text.
-                    for editor in this.editors.values() {
-                        editor.read(cx).rebind_host(client.clone());
-                    }
-                    let git_views: Vec<_> = this.git_views.values().cloned().collect();
-                    for view in git_views {
-                        view.update(cx, |view, cx| view.rebind_host(client.clone(), cx));
-                    }
-                    if let Some(root) = this.selected.clone()
-                        && tempest_core::hosts::is_host_path(&root)
-                        && this.file_trees.contains_key(&root)
-                    {
-                        this.refresh_host_tree(&root, cx);
-                    }
-                    this.watch_session_host(cx);
-                    cx.notify();
-                });
-                return;
-            }
-        })
-        .detach();
-    }
-
-    /// Apply refreshed worktree lists and forget Run panes belonging to
-    /// worktrees that disappeared outside Tempest.
-    pub(super) fn apply_worktree_changes(
-        &mut self,
-        changes: Vec<(String, Vec<Worktree>)>,
-        cx: &mut Context<Self>,
-    ) {
-        if changes.is_empty() {
-            return;
-        }
-        for (repo_id, worktrees) in changes {
-            self.worktrees.insert(repo_id, worktrees);
-        }
-        let known: HashSet<String> =
-            self.worktrees.values().flatten().map(|worktree| worktree.path.clone()).collect();
-        let gone: Vec<String> =
-            self.run_panes.keys().filter(|path| !known.contains(*path)).cloned().collect();
-        for path in gone {
-            self.forget_run_pane(&path, cx);
-        }
     }
 
     /// Whether a full-window modal (Settings, a dialog, or About) currently
@@ -1909,115 +1181,43 @@ impl AppView {
         self.settings_open || self.dialog.is_some() || self.about.is_some()
     }
 
-    /// Hosted terminals that are not on screen need no emulator here: the
-    /// core keeps their screens and repaints on attach. Let their views go,
-    /// and tell the attention system which terminals are on screen.
+    /// Report this window's visible terminals to [`AppCore`], which retains
+    /// hosted terminals visible in ANY open window and marks attention seen
+    /// only for the active (key) window.
     fn release_hidden_terminals(&mut self, window_active: bool, cx: &mut Context<Self>) {
-        let (selected_path, visible_ids): (Option<String>, HashSet<String>) = match self
-            .current_tree()
-        {
+        let visible_ids: Vec<String> = match self.current_tree(cx) {
             // Code Review, the Worktree Manager and Scheduled Work cover every pane, the
             // Git view the worktree's.
             _ if self.code_review_open
                 || self.managing.is_some()
                 || self.scheduled_work.is_some() =>
             {
-                (None, HashSet::new())
+                Vec::new()
             }
-            Some((path, _)) if self.vcs_mode.contains(path) => (None, HashSet::new()),
+            Some((path, _)) if self.vcs_mode.contains(path) => Vec::new(),
             Some((path, tree)) => {
                 let maximized = self.maximized_panes.get(path).and_then(|id| tree.find_pane(id));
                 let panes = maximized.map(|pane| vec![pane]).unwrap_or_else(|| tree.all_panes());
-                let ids = panes
+                panes
                     .into_iter()
                     .filter_map(|pane| pane.selected_tab()?.terminal_id.clone())
-                    .collect();
-                (Some(path.to_owned()), ids)
+                    .collect()
             }
-            None => (None, HashSet::new()),
+            None => Vec::new(),
         };
-        let mut visible: Vec<String> = visible_ids.iter().cloned().collect();
-        if let Some(run_terminal) = self.visible_run_terminal() {
-            visible.push(run_terminal.to_owned());
-        }
-        if self.host.is_some() {
-            self.terminals.retain(|(worktree, id), _| {
-                selected_path.as_deref() == Some(worktree.as_str()) && visible_ids.contains(id)
-            });
-            if window_active {
-                self.mark_seen(&visible);
-            }
+        let mut visible = visible_ids;
+        if let Some(run_terminal) = self.visible_run_terminal(cx) {
+            visible.push(run_terminal);
         }
         visible.sort();
         visible.dedup();
-        self.attention_visibility(window_active, &visible, cx);
-    }
-
-    // --- Scrollback persistence ---
-
-    /// Delete saved contents that are no longer needed.
-    fn discard_scrollback(&mut self, ids: Vec<String>, cx: &mut Context<Self>) {
-        let Some(store) = self.scrollback_store.clone().filter(|_| !ids.is_empty()) else {
-            return;
-        };
-        cx.background_executor()
-            .spawn(async move {
-                for id in ids {
-                    store.delete(&id);
-                }
-            })
-            .detach();
-    }
-
-    /// What to write for every open terminal, gathered without doing any I/O.
-    fn scrollback_job(&mut self, cx: &mut Context<Self>) -> Option<impl FnOnce() + Send + use<>> {
-        if self.host.is_some() {
-            // The core keeps every terminal's screen and history itself.
-            self.closed_terminals.clear();
-            return None;
-        }
-        let store = self.scrollback_store.clone()?;
-        let closed = std::mem::take(&mut self.closed_terminals);
-        // A tab not yet shown has no terminal; keep what it was restored with.
-        let mut pending: Vec<PendingScrollback> = Vec::new();
-        for (worktree, tree) in &self.trees {
-            for tab in tree.all_panes().into_iter().flat_map(|pane| pane.tabs.iter()) {
-                let Some(id) = &tab.terminal_id else {
-                    continue;
-                };
-                let terminal = self
-                    .terminals
-                    .get(&(worktree.clone(), id.clone()))
-                    .map(|view| view.read(cx).terminal().clone());
-                pending.push(PendingScrollback {
-                    id: id.clone(),
-                    terminal,
-                    restored: tab.scrollback_content.clone(),
-                    cwd: tab.shell_cwd.clone(),
-                });
-            }
-        }
-        Some(move || {
-            for id in closed {
-                store.delete(&id);
-            }
-            for PendingScrollback { id, terminal, restored, cwd } in pending {
-                let scrollback = match terminal {
-                    Some(terminal) => terminal.serialize(SCROLLBACK_LINES),
-                    None => restored.unwrap_or_default(),
-                };
-                if !scrollback.is_empty() {
-                    let _ = store.write(&id, &ScrollbackRecord { scrollback, cwd });
-                }
-            }
-        })
-    }
-
-    /// Save every terminal's recent output in the background.
-    fn save_scrollback(&mut self, cx: &mut Context<Self>) {
-        if let Some(job) = self.scrollback_job(cx) {
-            cx.background_executor().spawn(async move { job() }).detach();
-        }
+        let id = self.window_id.clone();
+        let focused_pane =
+            self.selected.as_deref().and_then(|p| self.focused_panes.get(p).cloned());
+        self.core.update(cx, |core, cx| {
+            core.set_window_focused_pane(&id, focused_pane);
+            core.update_window_visibility(&id, window_active, visible, cx);
+        });
     }
 
     fn terminal_for(
@@ -2026,242 +1226,7 @@ impl AppView {
         worktree_path: &str,
         cx: &mut Context<Self>,
     ) -> Option<Entity<TerminalView>> {
-        if self.reconnecting {
-            return None;
-        }
-        let id = tab.terminal_id.clone()?;
-        let key = (worktree_path.to_owned(), id.clone());
-        if let Some(view) = self.terminals.get(&key) {
-            return Some(view.clone());
-        }
-        if tempest_core::hosts::is_host_path(worktree_path) {
-            return self.host_terminal_for(tab, &id, worktree_path, cx);
-        }
-        let (mut launch, kind) = self.launch_for_tab(tab, &id, worktree_path, cx)?;
-        let worktree =
-            self.worktrees.values().flatten().find(|worktree| worktree.path == worktree_path);
-        let repo = worktree
-            .and_then(|worktree| self.repos.iter().find(|repo| repo.path == worktree.repo_path));
-        launch.env.extend(terminal_context_env(
-            &id,
-            worktree_path,
-            worktree.map(|worktree| (worktree.id.as_str(), worktree.name.as_str())),
-            repo.map(|repo| repo.id.as_str()),
-            kind,
-        ));
-        // Mint a worktree-scoped capability token, pin `trusted_terminal_worktrees`,
-        // and persist positive `gui_launched_terminal` provenance ONLY when Tempest GUI
-        // is launching a brand-new terminal process. Attaching a view to an already-running,
-        // adopted, or legacy `herdr-core` terminal never upgrades it into trusted authority.
-        let attaching_existing = self.hosted.contains_key(&id) || tab.reattach;
-        if !attaching_existing {
-            let browser_token = self.mint_browser_token(
-                worktree_path.to_owned(),
-                id.clone(),
-                kind,
-                tab.label.clone(),
-            );
-            launch.env.insert("TEMPEST_BROWSER_TOKEN".to_owned(), browser_token);
-            self.mark_tab_gui_launched(worktree_path, &id, cx);
-        }
-        // So the `tempest` command line inside finds the same data.
-        launch.env.insert(
-            "TEMPEST_CONFIG_DIR".to_owned(),
-            self.paths.root().to_string_lossy().into_owned(),
-        );
-        // And the same terminals.
-        launch.env.insert("TEMPEST_HC_SESSION".to_owned(), tempest_hc::session_name());
-        // And any scratch Keychain service override, so nested `tempest` CLI
-        // calls never fall back to the live Keychain service.
-        if let Some(service) = tempest_core::secrets::keychain_service_override() {
-            launch.env.insert(tempest_core::secrets::KEYCHAIN_SERVICE_ENV.to_owned(), service);
-        }
-        let cwd = tab.shell_cwd.clone().unwrap_or_else(|| worktree_path.to_owned());
-        let size = TermSize::new(120, 40);
-        let (terminal, events) = match &self.host {
-            Some(host) => {
-                let labels = agents::launch_labels(tab, kind, &launch);
-                let spec = OpenSpec {
-                    terminal_id: id.clone(),
-                    command: launch.command,
-                    cwd: Some(cwd),
-                    env: BTreeMap::from([
-                        ("TERM".to_owned(), "xterm-256color".to_owned()),
-                        ("COLORTERM".to_owned(), "truecolor".to_owned()),
-                        // As tempest2 names itself to programs, and with our version.
-                        ("TERM_PROGRAM".to_owned(), "tempest".to_owned()),
-                        ("TERM_PROGRAM_VERSION".to_owned(), env!("CARGO_PKG_VERSION").to_owned()),
-                    ])
-                    .into_iter()
-                    .chain(launch.env)
-                    .collect(),
-                    worktree: worktree_path.to_owned(),
-                    kind: kind.to_owned(),
-                    labels,
-                    machine: None,
-                    // What the tab showed before, when its program is not
-                    // found running: after a restart of the machine, or
-                    // the first launch after an earlier Tempest.
-                    restored: tab.scrollback_content.clone(),
-                    attach_only: false,
-                    expected_machine_target: None,
-                    launch_guard: None,
-                };
-                host.open(spec, size)
-            }
-            None => {
-                #[cfg(test)]
-                let command = if self.live || self.test_zdotdir.is_some() {
-                    launch.command
-                } else {
-                    test_shell_command(launch.command)
-                };
-                #[cfg(not(test))]
-                let command = launch.command;
-                #[cfg(test)]
-                if let Some(zdotdir) = &self.test_zdotdir {
-                    launch.env.insert("ZDOTDIR".to_owned(), zdotdir.to_string_lossy().into_owned());
-                }
-                let options = SpawnOptions {
-                    command,
-                    env: launch.env.into_iter().collect(),
-                    cwd: Some(PathBuf::from(cwd)),
-                    restored_scrollback: tab.scrollback_content.clone(),
-                    ..Default::default()
-                };
-                // Opening the PTY and starting the program wait on the
-                // system: the terminal is shown at once and starts off this
-                // thread. One whose view is gone by then starts nothing.
-                let (terminal, events, pending) = Terminal::spawn_deferred(options, size);
-                cx.background_executor().spawn(async move { pending.start() }).detach();
-                (terminal, events)
-            }
-        };
-        let view = cx.new(|cx| TerminalView::new(terminal, events, cx));
-        let event_worktree = worktree_path.to_owned();
-        let terminal_id = id.clone();
-        cx.subscribe(&view, move |this, _, event: &TerminalViewEvent, cx| {
-            this.on_terminal_event(&event_worktree, &terminal_id, event, cx)
-        })
-        .detach();
-        self.terminals.insert((worktree_path.to_owned(), id), view.clone());
-        Some(view)
-    }
-
-    /// Where a terminal's tab is: worktree path, pane id, tab id.
-    fn locate_terminal(&self, terminal_id: &str) -> Option<(String, String, String)> {
-        self.trees.iter().find_map(|(path, tree)| {
-            tree.all_panes().into_iter().find_map(|pane| {
-                let tab =
-                    pane.tabs.iter().find(|tab| tab.terminal_id.as_deref() == Some(terminal_id))?;
-                Some((path.clone(), pane.id.clone(), tab.id.clone()))
-            })
-        })
-    }
-
-    /// Where a terminal's tab is within a specific worktree: pane id, tab id.
-    fn locate_terminal_in(
-        &self,
-        worktree_path: &str,
-        terminal_id: &str,
-    ) -> Option<(String, String)> {
-        let tree = self.trees.get(worktree_path)?;
-        tree.all_panes().into_iter().find_map(|pane| {
-            let tab =
-                pane.tabs.iter().find(|tab| tab.terminal_id.as_deref() == Some(terminal_id))?;
-            Some((pane.id.clone(), tab.id.clone()))
-        })
-    }
-
-    pub(super) fn on_terminal_event(
-        &mut self,
-        worktree_path: &str,
-        terminal_id: &str,
-        event: &TerminalViewEvent,
-        cx: &mut Context<Self>,
-    ) {
-        match event {
-            TerminalViewEvent::Started => {
-                self.on_launch_terminal_started(worktree_path, terminal_id, cx);
-            }
-            TerminalViewEvent::SpawnFailed(message) => {
-                if self
-                    .pending_launch_comments
-                    .get(terminal_id)
-                    .is_some_and(|p| p.worktree == worktree_path)
-                {
-                    self.fail_pending_launch_comments(terminal_id, message.clone(), cx);
-                }
-            }
-            TerminalViewEvent::Exited(code) => {
-                if self
-                    .pending_launch_comments
-                    .get(terminal_id)
-                    .is_some_and(|p| p.worktree == worktree_path)
-                {
-                    self.on_launch_terminal_exited(terminal_id, *code, cx);
-                }
-            }
-            TerminalViewEvent::CloseRequested => {
-                let Some((pane_id, tab_id)) = self.locate_terminal_in(worktree_path, terminal_id)
-                else {
-                    return;
-                };
-                if let Some(tree) = self.trees.get(worktree_path) {
-                    let tree = tree_without_tab(tree, &pane_id, &tab_id);
-                    self.trees.insert(worktree_path.to_owned(), tree);
-                    self.progress.remove(terminal_id);
-                    self.drop_closed_terminals(cx);
-                    self.save_tree(worktree_path, cx);
-                    // Focus moves on the next render, which has the window.
-                    self.refocus = true;
-                    cx.notify();
-                }
-            }
-            TerminalViewEvent::Cwd(cwd) => {
-                let Some((pane_id, tab_id)) = self.locate_terminal_in(worktree_path, terminal_id)
-                else {
-                    return;
-                };
-                if let Some(tree) = self.trees.get(worktree_path) {
-                    let tree = tree.updating_pane(&pane_id, &|pane| {
-                        let mut pane = pane.clone();
-                        if let Some(tab) = pane.tabs.iter_mut().find(|tab| tab.id == tab_id) {
-                            tab.shell_cwd = Some(cwd.clone());
-                        }
-                        pane
-                    });
-                    self.trees.insert(worktree_path.to_owned(), tree);
-                    self.save_tree(worktree_path, cx);
-                }
-            }
-            TerminalViewEvent::Progress { state, value } => {
-                if *state == ProgressState::None {
-                    self.progress.remove(terminal_id);
-                } else {
-                    self.progress.insert(terminal_id.to_owned(), (*state, *value));
-                }
-                cx.notify();
-            }
-            TerminalViewEvent::Notification { title, body } => {
-                self.terminal_notification(terminal_id, title, body.as_deref(), cx);
-            }
-            TerminalViewEvent::PromptAnswered => {
-                self.prompt_answered(terminal_id, cx);
-            }
-            TerminalViewEvent::OpenUrl { url, in_pane: false } => cx.open_url(url),
-            TerminalViewEvent::OpenUrl { url, in_pane: true } => {
-                // Beside the terminal, as a page an agent shows is.
-                if self.locate_terminal_in(worktree_path, terminal_id).is_some() {
-                    self.pages_to_show.push((
-                        worktree_path.to_owned(),
-                        terminal_id.to_owned(),
-                        url.clone(),
-                    ));
-                    cx.notify();
-                }
-            }
-        }
+        self.core.update(cx, |core, cx| core.terminal_for(tab, worktree_path, cx))
     }
 
     fn focus_current_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2274,29 +1239,25 @@ impl AppView {
             self.focus.focus(window, cx);
             return;
         }
-        let editor = self
-            .current_pane()
-            .and_then(|pane| pane.selected_tab())
-            .and_then(|tab| self.editors.get(&tab.id))
-            .cloned();
+        let selected_tab = self.current_pane(cx).and_then(|pane| pane.selected_tab()).cloned();
+        let editor =
+            selected_tab.as_ref().and_then(|tab| self.core.read(cx).editors.get(&tab.id).cloned());
         if let Some(editor) = editor {
             editor.update(cx, |editor, cx| editor.focus(window, cx));
             return;
         }
         // A browser's page, or its address field while it has no page.
-        let browser = self
-            .current_pane()
-            .and_then(|pane| pane.selected_tab())
-            .and_then(|tab| self.browsers.get(&tab.id))
-            .cloned();
+        let browser =
+            selected_tab.as_ref().and_then(|tab| self.core.read(cx).browsers.get(&tab.id).cloned());
         if let Some(browser) = browser {
             browser.update(cx, |browser, cx| browser.focus(window, cx));
             return;
         }
-        let target = self.selected.clone().and_then(|path| {
-            let tab = self.current_pane()?.selected_tab()?.clone();
-            self.terminal_for(&tab, &path, cx)
-        });
+        let target = self
+            .selected
+            .clone()
+            .zip(selected_tab)
+            .and_then(|(path, tab)| self.terminal_for(&tab, &path, cx));
         match target {
             Some(view) => view.read(cx).focus_handle().focus(window, cx),
             None => self.focus.focus(window, cx),
@@ -2313,10 +1274,10 @@ impl AppView {
         // A tab is selected to be seen, not left behind an overlay.
         self.managing = None;
         self.scheduled_work = None;
-        let Some((path, tree)) = self.current_tree() else {
+        let Some((path, tree)) = self.current_tree(cx).map(|(p, t)| (p.to_owned(), t.clone()))
+        else {
             return;
         };
-        let path = path.to_owned();
         let tab_id = tab_id.to_owned();
         let tree = tree.updating_pane(pane_id, &|pane| Pane {
             selected_tab_id: Some(tab_id.clone()),
@@ -2334,10 +1295,10 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((path, tree)) = self.current_tree() else {
+        let Some((path, tree)) = self.current_tree(cx).map(|(p, t)| (p.to_owned(), t.clone()))
+        else {
             return;
         };
-        let path = path.to_owned();
         let tree = tree.updating_pane(pane_id, &|pane| {
             let mut pane = pane.clone();
             pane.selected_tab_id = Some(tab.id.clone());
@@ -2356,15 +1317,20 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((_, tree)) = self.current_tree() else {
-            return;
-        };
-        if tree.find_pane(pane_id).is_none() {
+        let has_pane =
+            self.current_tree(cx).is_some_and(|(_, tree)| tree.find_pane(pane_id).is_some());
+        if !has_pane {
             return;
         }
         // Unsaved changes are not thrown away without asking.
-        if let Some(editor) = self.editors.get(tab_id).filter(|editor| editor.read(cx).is_dirty()) {
-            let editor = editor.clone();
+        let dirty_editor = self
+            .core
+            .read(cx)
+            .editors
+            .get(tab_id)
+            .filter(|editor| editor.read(cx).is_dirty())
+            .cloned();
+        if let Some(editor) = dirty_editor {
             let name = editor.read(cx).file_name();
             let answer = window.prompt(
                 gpui_kit::PromptLevel::Warning,
@@ -2404,11 +1370,48 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((_, tree)) = self.current_tree() else {
+        let Some(tree) = self.current_tree(cx).map(|(_, t)| t.clone()) else {
             return;
         };
-        let tree = tree_without_tab(tree, pane_id, tab_id);
+        if self.detached {
+            let total_tabs: usize = tree.all_panes().iter().map(|p| p.tabs.len()).sum();
+            if total_tabs <= 1 {
+                self.closing_confirmed = true;
+                let id = self.window_id.clone();
+                self.core.update(cx, |core, cx| {
+                    if let Some(w) = core.window_by_id_mut(&id) {
+                        w.detached_tree = None;
+                    }
+                    core.unregister_window(&id, cx);
+                });
+                window.remove_window();
+                return;
+            }
+        }
+        let tree = tree_without_tab(&tree, pane_id, tab_id);
         self.set_tree(tree, window, cx);
+    }
+
+    /// Pop `tab_id` out of this window into a new detached window.
+    fn move_tab_to_new_window(
+        &mut self,
+        pane_id: &str,
+        tab_id: &str,
+        options: Option<WindowOptions>,
+        cx: &mut Context<Self>,
+    ) {
+        let win_id = self.window_id.clone();
+        let moved = self.core.update(cx, |core, cx| {
+            core.move_tab_to_new_window(&win_id, pane_id, tab_id, options, cx)
+        });
+        if !moved {
+            self.notice =
+                Some("Open another tab first to move a tab to its own window.".to_owned());
+            cx.notify();
+        } else {
+            self.refocus = true;
+            cx.notify();
+        }
     }
 
     // --- Keys and commands ---
@@ -2466,8 +1469,7 @@ impl AppView {
             }
             // The settings take the keyboard; Escape puts them away.
             if event.keystroke.key == "escape" {
-                self.settings_open = false;
-                cx.notify();
+                self.close_settings(cx);
                 cx.stop_propagation();
             }
             return;
@@ -2484,7 +1486,8 @@ impl AppView {
             return;
         };
         let in_editor = self.active_editor(window, cx).is_some();
-        match self.keymap.press_in(&chord, in_editor) {
+        let outcome = self.core.update(cx, |core, _| core.keymap.press_in(&chord, in_editor));
+        match outcome {
             KeyOutcome::Unbound => {}
             KeyOutcome::Aborted => cx.stop_propagation(),
             KeyOutcome::Pending => {
@@ -2494,9 +1497,9 @@ impl AppView {
                 cx.spawn(async move |this, cx| {
                     let timeout = Duration::from_millis(CHORD_TIMEOUT_MS);
                     cx.background_executor().timer(timeout).await;
-                    let _ = this.update(cx, |this, _| {
+                    let _ = this.update(cx, |this, cx| {
                         if this.chord_generation == generation {
-                            this.keymap.clear_pending();
+                            this.core.update(cx, |core, _| core.keymap.clear_pending());
                         }
                     });
                 })
@@ -2526,16 +1529,17 @@ impl AppView {
         if self.selected.as_ref().is_some_and(|path| self.vcs_mode.contains(path)) {
             return None;
         }
+        let core = self.core.read(cx);
         let pane_editor = self
-            .current_pane()
+            .current_pane(cx)
             .and_then(|pane| pane.selected_tab())
-            .and_then(|tab| self.editors.get(&tab.id).cloned());
+            .and_then(|tab| core.editors.get(&tab.id).cloned());
         if let Some(editor) =
             pane_editor.filter(|editor| editor.read(cx).is_text_focused(window, cx))
         {
             return Some(editor);
         }
-        self.editors.values().find(|editor| editor.read(cx).is_text_focused(window, cx)).cloned()
+        core.editors.values().find(|editor| editor.read(cx).is_text_focused(window, cx)).cloned()
     }
 
     /// The editor an editor command should act on: the focused one, or else
@@ -2559,9 +1563,9 @@ impl AppView {
         if self.selected.as_ref().is_some_and(|path| self.vcs_mode.contains(path)) {
             return None;
         }
-        self.current_pane()
-            .and_then(|pane| pane.selected_tab())
-            .and_then(|tab| self.editors.get(&tab.id).cloned())
+        let tab_id =
+            self.current_pane(cx).and_then(|pane| pane.selected_tab()).map(|t| t.id.clone())?;
+        self.core.read(cx).editors.get(&tab_id).cloned()
     }
 
     pub(crate) fn run_command(
@@ -2644,6 +1648,7 @@ impl AppView {
             }
             "session-panel.toggle" => {
                 self.session_panel_visible = !self.session_panel_visible;
+                self.sync_window_record(cx);
                 self.save_layout(cx);
                 cx.notify();
             }
@@ -2651,41 +1656,68 @@ impl AppView {
             "run-script" => self.open_script_palette(window, cx),
             // For smoke runs: the settings of the first repository.
             "debug.repo-settings" => {
-                if let Some(repo) = self.repos.first().cloned() {
+                if let Some(repo) = self.core.read(cx).repos.first().cloned() {
                     self.open_repo_settings(repo, window, cx);
                 }
             }
             "palette.recent-files" => self.open_recent_palette(window, cx),
             "open-settings" => {
-                self.settings_open = !self.settings_open;
-                if self.settings_open && self.env_inputs.is_none() {
-                    let page_ix = std::env::var("TEMPEST_SETTINGS_PAGE")
-                        .ok()
-                        .and_then(|wanted| settings::page_index_for(&wanted))
-                        .unwrap_or(0);
-                    self.settings_state = Some(cx.new(|cx| {
-                        let mut state =
-                            gpui_kit::component::setting::SettingsState::new(window, cx);
-                        if page_ix > 0 {
-                            state.set_selected_index(
-                                gpui_kit::component::setting::SelectIndex {
-                                    page_ix,
-                                    group_ix: None,
-                                },
-                                cx,
-                            );
+                if self.settings_open {
+                    self.close_settings(cx);
+                } else {
+                    // Settings stays a single window across the process: if open
+                    // in another window, bring that window forward instead.
+                    let existing = self
+                        .core
+                        .read(cx)
+                        .settings_window
+                        .filter(|handle| *handle != self.window_handle);
+                    if let Some(handle) = existing {
+                        let activated = handle.update(cx, |_, other_win, _| {
+                            other_win.activate_window();
+                        });
+                        if activated.is_ok() {
+                            return;
                         }
-                        state
-                    }));
-                    self.argument_inputs =
-                        Some(settings::ArgumentInputs::new(&self.config.clone(), window, cx));
-                    self.env_inputs = Some(settings::EnvInputs::new(window, cx));
+                    }
+                    self.settings_open = true;
+                    let handle = self.window_handle;
+                    self.core.update(cx, |core, _| {
+                        core.settings_window = Some(handle);
+                    });
+                    if self.env_inputs.is_none() {
+                        let page_ix = std::env::var("TEMPEST_SETTINGS_PAGE")
+                            .ok()
+                            .and_then(|wanted| settings::page_index_for(&wanted))
+                            .unwrap_or(0);
+                        self.settings_state = Some(cx.new(|cx| {
+                            let mut state =
+                                gpui_kit::component::setting::SettingsState::new(window, cx);
+                            if page_ix > 0 {
+                                state.set_selected_index(
+                                    gpui_kit::component::setting::SelectIndex {
+                                        page_ix,
+                                        group_ix: None,
+                                    },
+                                    cx,
+                                );
+                            }
+                            state
+                        }));
+                        let config = self.core.read(cx).config.clone();
+                        self.argument_inputs =
+                            Some(settings::ArgumentInputs::new(&config, window, cx));
+                        self.env_inputs = Some(settings::EnvInputs::new(window, cx));
+                    }
+                    cx.notify();
                 }
-                cx.notify();
             }
             "run-pane.toggle"
                 if (was_managing || was_reviewing)
-                    && self.selected.as_ref().is_some_and(|path| self.run_pane_visible(path)) =>
+                    && self
+                        .selected
+                        .as_ref()
+                        .is_some_and(|path| self.core.read(cx).run_pane_visible(path)) =>
             {
                 cx.notify()
             }
@@ -2711,9 +1743,11 @@ impl AppView {
             "open-with-neovim" => self.open_file_palette(Some(EditorType::Neovim), window, cx),
             "open-with-monaco" => self.open_file_palette(Some(EditorType::BuiltIn), window, cx),
             "attention.next" => self.go_to_next_waiting(window, cx),
-            "notifications.toggle-silence" => self.toggle_silence(cx),
+            "notifications.toggle-silence" => {
+                self.core.update(cx, |core, cx| core.toggle_silence(cx));
+            }
             "new-shell" => {
-                if let Some(pane_id) = self.current_pane().map(|pane| pane.id.clone()) {
+                if let Some(pane_id) = self.current_pane(cx).map(|pane| pane.id.clone()) {
                     let tab = default_worktree_tab(Some(PaneTabKind::Shell));
                     self.add_tab(&pane_id, tab, window, cx);
                 }
@@ -2725,18 +1759,33 @@ impl AppView {
                     "new-antigravity" => PaneTabKind::Antigravity,
                     _ => PaneTabKind::Claude,
                 };
-                if let Some(pane_id) = self.current_pane().map(|pane| pane.id.clone()) {
+                if let Some(pane_id) = self.current_pane(cx).map(|pane| pane.id.clone()) {
                     let tab = default_worktree_tab(Some(kind));
                     self.add_tab(&pane_id, tab, window, cx);
                 }
             }
             "close-tab" => self.close_current_tab(window, cx),
+            "tab.move-to-new-window" => {
+                if let Some((pane_id, tab_id)) = self
+                    .current_pane(cx)
+                    .and_then(|pane| Some((pane.id.clone(), pane.selected_tab_id.clone()?)))
+                {
+                    self.move_tab_to_new_window(&pane_id, &tab_id, None, cx);
+                }
+            }
+            "window.new" => {
+                self.core.update(cx, |core, cx| {
+                    let next = core.next_free_worktree();
+                    core.open_new_window(WindowInit::blank(next), None, cx);
+                });
+            }
+            "window.close" => self.request_close_window(window, cx),
             "split-pane" => self.split_pane(window, cx),
             "focus-next" | "focus-right" => self.focus_adjacent_pane(1, window, cx),
             "focus-prev" | "focus-left" => self.focus_adjacent_pane(-1, window, cx),
             "toggle-maximize" => self.toggle_maximize(window, cx),
             "reset-ratios" => {
-                if let Some((_, tree)) = self.current_tree() {
+                if let Some((_, tree)) = self.current_tree(cx) {
                     let tree = tree.resetting_ratios();
                     self.set_tree(tree, window, cx);
                 }
@@ -2780,6 +1829,7 @@ impl AppView {
             "toggle-sidebar" if was_managing && self.sidebar_visible => cx.notify(),
             "toggle-sidebar" => {
                 self.sidebar_visible = !self.sidebar_visible;
+                self.sync_window_record(cx);
                 cx.notify();
             }
             "add-repo" => self.add_repo(cx),
@@ -2934,15 +1984,18 @@ impl AppView {
         let Some(root) = self.selected.clone() else {
             return;
         };
-        let open: HashSet<&str> = self
-            .current_tree()
+        let open: HashSet<String> = self
+            .current_tree(cx)
             .into_iter()
             .flat_map(|(_, tree)| tree.all_panes())
             .flat_map(|pane| &pane.tabs)
             .flat_map(|tab| [tab.editor_file_path.as_deref(), tab.markdown_file_path.as_deref()])
             .flatten()
+            .map(str::to_owned)
             .collect();
         let files: Vec<String> = self
+            .core
+            .read(cx)
             .session
             .as_ref()
             .map(|session| session.recent_files(&root))
@@ -2974,7 +2027,10 @@ impl AppView {
             return;
         };
         // Show what was found last time at once, and look again.
-        let known = self.file_lists.get(&root).cloned();
+        let (known, host) = {
+            let core = self.core.read(cx);
+            (core.file_lists.get(&root).cloned(), core.host.clone())
+        };
         let list = crate::palette::FileList {
             root: root.clone(),
             editor,
@@ -2985,7 +2041,6 @@ impl AppView {
         };
         let host_target = tempest_core::hosts::parse_host_path(&root)
             .map(|(machine, there)| (machine.to_owned(), there.to_owned()));
-        let host = self.host.clone();
         self.palette = None;
         self.open_palette(Some(list), window, cx);
         cx.spawn_in(window, async move |this, cx| {
@@ -3006,7 +2061,9 @@ impl AppView {
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
-                this.file_lists.insert(root.clone(), files.clone());
+                this.core.update(cx, |core, _| {
+                    core.file_lists.insert(root.clone(), files.clone());
+                });
                 if let Some(list) = this.palette.as_mut().and_then(|palette| palette.files.as_mut())
                     && list.root == root
                     && list.scripts.is_none()
@@ -3088,7 +2145,7 @@ impl AppView {
             } else {
                 format!("{}/{file}", root.trim_end_matches('/'))
             };
-            self.current_tree().is_some_and(|(_, tree)| {
+            self.current_tree(cx).is_some_and(|(_, tree)| {
                 tree.all_panes().iter().flat_map(|pane| pane.tabs.iter()).any(|tab| {
                     [&tab.editor_file_path, &tab.markdown_file_path, &tab.image_file_path]
                         .into_iter()
@@ -3191,26 +2248,14 @@ impl AppView {
         cx.notify();
     }
 
-    /// Whether files open in the built-in editor when nothing says
-    /// otherwise. As in tempest2: only if the `editor` setting is "monaco";
-    /// the default is the terminal editor, `nvim`.
-    fn builtin_editor_is_default(&self) -> bool {
-        self.config.editor.as_deref() == Some("monaco")
+    fn is_builtin_editor(&self, tab: &PaneTab, cx: &App) -> bool {
+        self.core.read(cx).is_builtin_editor(tab)
     }
 
-    /// Whether a tab shows its file in the built-in editor rather than in
-    /// a terminal editor such as Neovim.
-    fn is_builtin_editor(&self, tab: &PaneTab) -> bool {
-        tab.kind == PaneTabKind::Editor
-            && match tab.editor_type {
-                Some(kind) => kind == EditorType::BuiltIn,
-                None => self.builtin_editor_is_default(),
-            }
-    }
-
-    /// Show a file: its tab if it has one in this worktree, else a new
-    /// tab in the current pane. `editor` chooses between the built-in
-    /// editor and the terminal one; `None` follows the settings.
+    /// Show a file: its tab if it has one in this worktree (in this window or
+    /// a detached window on the same worktree), else a new tab in the current
+    /// pane. `editor` chooses between the built-in editor and the terminal one;
+    /// `None` follows the settings.
     pub(crate) fn open_file(
         &mut self,
         path: &str,
@@ -3224,9 +2269,13 @@ impl AppView {
         self.managing = None;
         self.scheduled_work = None;
         // Remembered for "Open Recent File".
-        if let (Some(worktree), Some(session)) = (self.selected.clone(), &mut self.session) {
-            session.record_recent_file(&worktree, path);
-            self.schedule_save(cx);
+        if let Some(worktree) = self.selected.clone() {
+            self.core.update(cx, |core, cx| {
+                if let Some(session) = &mut core.session {
+                    session.record_recent_file(&worktree, path);
+                    core.schedule_save(cx);
+                }
+            });
         }
         let on_host = tempest_core::hosts::is_host_path(path);
         // Markdown and images open in their viewers on local worktrees, unless
@@ -3239,34 +2288,67 @@ impl AppView {
         {
             return self.open_in_viewer(path, window, cx);
         }
-        let configured_editor = self.config.editor.as_deref().unwrap_or("nvim");
-        let builtin = match editor {
-            Some(kind) => kind == EditorType::BuiltIn,
-            None => {
-                self.builtin_editor_is_default()
-                    || (on_host && matches!(configured_editor, "code" | "zed"))
+        let builtin = {
+            let core = self.core.read(cx);
+            let configured_editor = core.config.editor.as_deref().unwrap_or("nvim");
+            match editor {
+                Some(kind) => kind == EditorType::BuiltIn,
+                None => {
+                    core.builtin_editor_is_default()
+                        || (on_host && matches!(configured_editor, "code" | "zed"))
+                }
             }
         };
-        let Some((_, tree)) = self.current_tree() else {
+        let Some(worktree_path) = self.selected.clone() else {
             return;
         };
-        let existing = tree.all_panes().into_iter().find_map(|pane| {
-            let tab = pane.tabs.iter().find(|tab| {
-                tab.kind == PaneTabKind::Editor
-                    && self.is_builtin_editor(tab) == builtin
-                    && tab.editor_file_path.as_deref() == Some(path)
-            })?;
-            Some((pane.id.clone(), tab.id.clone()))
+        // Check this window first.
+        let local_existing = self.current_tree(cx).and_then(|(_, tree)| {
+            tree.all_panes().into_iter().find_map(|pane| {
+                let tab = pane.tabs.iter().find(|tab| {
+                    tab.kind == PaneTabKind::Editor
+                        && self.is_builtin_editor(tab, cx) == builtin
+                        && tab.editor_file_path.as_deref() == Some(path)
+                })?;
+                Some((pane.id.clone(), tab.id.clone()))
+            })
         });
-        if let Some((pane_id, tab_id)) = existing {
+        if let Some((pane_id, tab_id)) = local_existing {
             self.select_tab(&pane_id, &tab_id, window, cx);
             // Already open: its editor goes to the line asked for.
-            if let (Some(line), Some(editor)) = (line, self.editors.get(&tab_id)) {
+            if let (Some(line), Some(editor)) =
+                (line, self.core.read(cx).editors.get(&tab_id).cloned())
+            {
                 editor.update(cx, |editor, cx| editor.go_to_line(line, window, cx));
             }
             return;
         }
-        let Some(pane_id) = self.current_pane().map(|pane| pane.id.clone()) else {
+        // One-owner rule: if this file is already open in ANOTHER window for the
+        // same worktree (e.g. popped out into a detached window), bring that window
+        // forward and jump to the requested line rather than opening a duplicate.
+        let other_existing = self
+            .core
+            .read(cx)
+            .find_open_file_tab(&worktree_path, path, builtin)
+            .filter(|(win_id, _, _)| win_id.as_deref() != Some(self.window_id.as_str()));
+        if let Some((Some(owner_win_id), pane_id, tab_id)) = other_existing {
+            let target =
+                self.core.read(cx).window_by_id(&owner_win_id).map(|w| (w.handle, w.view.clone()));
+            if let Some((handle, view)) = target {
+                let editor_entity = self.core.read(cx).editors.get(&tab_id).cloned();
+                let _ = handle.update(cx, |_, other_win, cx| {
+                    other_win.activate_window();
+                    let _ = view.update(cx, |app, cx| {
+                        app.select_tab(&pane_id, &tab_id, other_win, cx);
+                    });
+                    if let (Some(line), Some(editor)) = (line, editor_entity) {
+                        editor.update(cx, |editor, cx| editor.go_to_line(line, other_win, cx));
+                    }
+                });
+                return;
+            }
+        }
+        let Some(pane_id) = self.current_pane(cx).map(|pane| pane.id.clone()) else {
             return;
         };
         let name = path.rsplit('/').next().unwrap_or(path).to_owned();
@@ -3314,14 +2396,19 @@ impl AppView {
         self.set_code_review_open(false, window, cx);
         self.managing = None;
         self.scheduled_work = None;
-        if let (Some(worktree), Some(session)) = (self.selected.clone(), &mut self.session) {
-            session.record_recent_file(&worktree, path);
-            self.schedule_save(cx);
+        if let Some(worktree) = self.selected.clone() {
+            self.core.update(cx, |core, cx| {
+                if let Some(session) = &mut core.session {
+                    session.record_recent_file(&worktree, path);
+                    core.schedule_save(cx);
+                }
+            });
         }
-        let Some((worktree_path, tree)) = self.current_tree() else {
+        let Some((worktree_path, tree)) =
+            self.current_tree(cx).map(|(p, t)| (p.to_owned(), t.clone()))
+        else {
             return;
         };
-        let worktree_path = worktree_path.to_owned();
         // Reuse an existing built-in editor tab for this file (preferring one
         // already marking session changes) so we never have two independent
         // editors/save-locks/LSP writers for the same path.
@@ -3331,7 +2418,7 @@ impl AppView {
             .find_map(|pane| {
                 let tab = pane.tabs.iter().find(|tab| {
                     tab.kind == PaneTabKind::Editor
-                        && self.is_builtin_editor(tab)
+                        && self.is_builtin_editor(tab, cx)
                         && tab.editor_file_path.as_deref() == Some(path)
                         && tab.session_changes.is_some()
                 })?;
@@ -3341,37 +2428,74 @@ impl AppView {
                 tree.all_panes().into_iter().find_map(|pane| {
                     let tab = pane.tabs.iter().find(|tab| {
                         tab.kind == PaneTabKind::Editor
-                            && self.is_builtin_editor(tab)
+                            && self.is_builtin_editor(tab, cx)
                             && tab.editor_file_path.as_deref() == Some(path)
                     })?;
                     Some((pane.id.clone(), tab.id.clone()))
                 })
             });
         if let Some((pane_id, tab_id)) = existing {
-            if let Some(tree) = self.trees.get(&worktree_path).cloned() {
-                let updated_ref = session_changes.clone();
-                let target_tab_id = tab_id.clone();
-                let next = tree.updating_pane(&pane_id, &|pane| {
-                    let mut pane = pane.clone();
-                    if let Some(tab) = pane.tabs.iter_mut().find(|t| t.id == target_tab_id) {
-                        tab.session_changes = Some(updated_ref.clone());
-                    }
-                    pane
-                });
-                self.trees.insert(worktree_path, next);
-            }
+            let updated_ref = session_changes.clone();
+            let target_tab_id = tab_id.clone();
+            let next = tree.updating_pane(&pane_id, &|pane| {
+                let mut pane = pane.clone();
+                if let Some(tab) = pane.tabs.iter_mut().find(|t| t.id == target_tab_id) {
+                    tab.session_changes = Some(updated_ref.clone());
+                }
+                pane
+            });
+            self.set_tree(next, window, cx);
             self.select_tab(&pane_id, &tab_id, window, cx);
-            if let Some(editor) = self.editors.get(&tab_id).cloned() {
-                let baseline = crate::editor_view::SessionBaselineContext {
-                    request,
-                    history: self.history.clone(),
-                    service: self.insights_service.clone(),
-                };
+            let (editor, history, service) = {
+                let core = self.core.read(cx);
+                (
+                    core.editors.get(&tab_id).cloned(),
+                    core.history.clone(),
+                    core.insights_service.clone(),
+                )
+            };
+            if let Some(editor) = editor {
+                let baseline =
+                    crate::editor_view::SessionBaselineContext { request, history, service };
                 editor.update(cx, |editor, cx| editor.set_session_baseline(baseline, cx));
             }
             return;
         }
-        let Some(pane_id) = self.current_pane().map(|pane| pane.id.clone()) else {
+        // Check if another window (e.g. detached) already holds this built-in editor.
+        let other_existing = self
+            .core
+            .read(cx)
+            .find_open_file_tab(&worktree_path, path, true)
+            .filter(|(win_id, _, _)| win_id.as_deref() != Some(self.window_id.as_str()));
+        if let Some((Some(owner_win_id), pane_id, tab_id)) = other_existing {
+            let (target, editor, history, service) = {
+                let core = self.core.read(cx);
+                (
+                    core.window_by_id(&owner_win_id).map(|w| (w.handle, w.view.clone())),
+                    core.editors.get(&tab_id).cloned(),
+                    core.history.clone(),
+                    core.insights_service.clone(),
+                )
+            };
+            if let Some((handle, view)) = target {
+                let _ = handle.update(cx, |_, other_win, cx| {
+                    other_win.activate_window();
+                    let _ = view.update(cx, |app, cx| {
+                        app.select_tab(&pane_id, &tab_id, other_win, cx);
+                    });
+                    if let Some(editor) = editor {
+                        let baseline = crate::editor_view::SessionBaselineContext {
+                            request,
+                            history,
+                            service,
+                        };
+                        editor.update(cx, |editor, cx| editor.set_session_baseline(baseline, cx));
+                    }
+                });
+                return;
+            }
+        }
+        let Some(pane_id) = self.current_pane(cx).map(|pane| pane.id.clone()) else {
             return;
         };
         let name = path.rsplit('/').next().unwrap_or(path).to_owned();
@@ -3384,9 +2508,10 @@ impl AppView {
 
     /// The keymap reference: every command and the keys that run it, with
     /// the user's own bindings applied.
-    fn render_keymap_help(&self) -> AnyElement {
+    fn render_keymap_help(&self, cx: &App) -> AnyElement {
         use tempest_core::commands::{COMMANDS, CommandCategory, effective_keystroke_for};
         use tempest_core::keystroke::format_keystroke;
+        let overrides = self.core.read(cx).keybinding_overrides.clone();
         let mut page = div()
             .id("keymap-help")
             .size_full()
@@ -3411,8 +2536,8 @@ impl AppView {
                     .child(category.title().to_uppercase()),
             );
             for command in commands {
-                let keys = effective_keystroke_for(command.id, self.keybinding_overrides.as_ref())
-                    .map(format_keystroke);
+                let keys =
+                    effective_keystroke_for(command.id, overrides.as_ref()).map(format_keystroke);
                 // What this build cannot do yet is listed, dimmed.
                 let available = is_available(command.id);
                 section = section.child(
@@ -3445,21 +2570,22 @@ impl AppView {
 
     /// How an editor in the current worktree reaches language servers:
     /// nothing if they are switched off, globally or for the repository.
-    fn lsp_context(&self) -> Option<LspContext> {
+    fn lsp_context(&self, cx: &App) -> Option<LspContext> {
         let worktree_path = self.selected.clone()?;
-        if self.config.lsp_disabled == Some(true) {
+        let core = self.core.read(cx);
+        if core.config.lsp_disabled == Some(true) {
             return None;
         }
         let worktree =
-            self.worktrees.values().flatten().find(|worktree| worktree.path == worktree_path)?;
-        let disabled = self
+            core.worktrees.values().flatten().find(|worktree| worktree.path == worktree_path)?;
+        let disabled = core
             .repo_settings
             .get(&worktree.repo_path)
             .is_some_and(|settings| settings.disable_lsp == Some(true));
         if disabled {
             return None;
         }
-        Some(LspContext { registry: self.lsp.clone()?, workspace_path: worktree_path })
+        Some(LspContext { registry: core.lsp.clone()?, workspace_path: worktree_path })
     }
 
     /// The strip under an editor that says what its language server is
@@ -3476,8 +2602,10 @@ impl AppView {
         let recipe =
             tempest_lsp::recipes::recipe_for_language(tempest_core::files::infer_language(path))?;
         let id = format!("{worktree_path}::{}", recipe.name);
-        let state = self.lsp_states.get(&id)?;
-        let memory = self.lsp_memory.get(&id).cloned();
+        let (state, memory) = {
+            let core = self.core.read(cx);
+            (core.lsp_states.get(&id)?.clone(), core.lsp_memory.get(&id).cloned())
+        };
         let (word, color) = match state.status {
             Status::Installing => ("installing…", theme::blue()),
             Status::Starting => ("starting…", theme::blue()),
@@ -3526,15 +2654,15 @@ impl AppView {
                         .children(state.last_error.clone()),
                 )
                 .child(link("lsp-restart", "Restart").on_click(cx.listener(
-                    move |this, _, _, _| {
-                        if let Some(lsp) = this.lsp.clone() {
+                    move |this, _, _, cx| {
+                        if let Some(lsp) = this.core.read(cx).lsp.clone() {
                             let id = restart_id.clone();
                             std::thread::spawn(move || lsp.restart(&id));
                         }
                     },
                 )))
-                .child(link("lsp-stop", "Stop").on_click(cx.listener(move |this, _, _, _| {
-                    if let Some(lsp) = this.lsp.clone() {
+                .child(link("lsp-stop", "Stop").on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(lsp) = this.core.read(cx).lsp.clone() {
                         let id = stop_id.clone();
                         std::thread::spawn(move || lsp.stop(&id));
                     }
@@ -3544,173 +2672,71 @@ impl AppView {
     }
 
     /// The formatting settings for files of the current worktree.
-    fn format_settings(&self) -> Option<FormatSettings> {
+    fn format_settings(&self, cx: &App) -> Option<FormatSettings> {
         let worktree_path = self.selected.clone()?;
+        let core = self.core.read(cx);
         let repo =
-            self.worktrees.values().flatten().find(|worktree| worktree.path == worktree_path).map(
-                |worktree| self.repo_settings.get(&worktree.repo_path).cloned().unwrap_or_default(),
+            core.worktrees.values().flatten().find(|worktree| worktree.path == worktree_path).map(
+                |worktree| core.repo_settings.get(&worktree.repo_path).cloned().unwrap_or_default(),
             );
-        Some(FormatSettings { config: self.config.clone(), repo, worktree_path })
-    }
-
-    /// Start the language server registry and follow what it reports.
-    fn start_lsp(&mut self, cx: &mut Context<Self>) {
-        let (notices, mut heard) = futures::channel::mpsc::unbounded();
-        let search_path = PathResolver::default().search_path().to_owned();
-        let installer = tempest_lsp::install::Installer::new(
-            self.paths.root().join("lsp"),
-            search_path.clone(),
-        );
-        self.lsp = Some(tempest_lsp::registry::Registry::new(
-            tempest_lsp::recipes::RECIPES,
-            installer,
-            search_path,
-            Box::new(crate::lsp::Notices(notices)),
-        ));
-        cx.spawn(async move |this, cx| {
-            use futures::StreamExt;
-            while let Some(notice) = heard.next().await {
-                let alive = this.update(cx, |this, cx| match notice {
-                    LspNotice::State(state) => {
-                        use tempest_lsp::server::Status;
-                        if !matches!(state.status, Status::Ready | Status::Indexing) {
-                            this.lsp_memory.remove(&state.id);
-                        }
-                        if state.status == Status::Stopped {
-                            this.lsp_states.remove(&state.id);
-                        } else {
-                            this.lsp_states.insert(state.id.clone(), state);
-                        }
-                        cx.notify();
-                    }
-                    LspNotice::Diagnostics { server_id, uri, version, diagnostics } => {
-                        let matching: Vec<_> = this
-                            .editors
-                            .values()
-                            .filter(|editor| {
-                                let view = editor.read(cx);
-                                view.uri() == Some(uri.as_str())
-                                    && view.server_id() == Some(server_id.as_str())
-                            })
-                            .cloned()
-                            .collect();
-                        for editor in matching {
-                            editor.update(cx, |editor, cx| {
-                                editor.set_diagnostics(version, &diagnostics, cx)
-                            });
-                        }
-                    }
-                });
-                if alive.is_err() {
-                    return;
-                }
-            }
-        })
-        .detach();
-        self.sample_lsp_memory(cx);
-    }
-
-    /// Every couple of seconds, ask `ps` how much memory each running
-    /// server of the worktree in front holds (off this thread), and redraw
-    /// only when a figure as shown has changed. Those are the servers the
-    /// editor's strip and the status bar's card can show; with none,
-    /// nothing is run.
-    fn sample_lsp_memory(&mut self, cx: &mut Context<Self>) {
-        let (Some(registry), perf_trace) = (self.lsp.clone(), self.perf_trace.clone()) else {
-            return;
-        };
-        self.lsp_memory_sampler = Some(cx.spawn(async move |this, cx| {
-            use tempest_lsp::{memory, server::Status};
-            let up = |status: Status| matches!(status, Status::Ready | Status::Indexing);
-            loop {
-                cx.background_executor().timer(memory::SAMPLE_INTERVAL).await;
-                // The servers that are up in the worktree in front.
-                let Ok(wanted) = this.update(cx, |this, _| {
-                    let worktree = this.selected.clone();
-                    this.lsp_states
-                        .values()
-                        .filter(|state| Some(&state.workspace_path) == worktree.as_ref())
-                        .filter(|state| up(state.status))
-                        .map(|state| state.id.clone())
-                        .collect::<std::collections::HashSet<_>>()
-                }) else {
-                    return;
-                };
-                let sampled: HashMap<String, String> = if wanted.is_empty() {
-                    HashMap::new()
-                } else {
-                    let (registry, perf_trace) = (registry.clone(), perf_trace.clone());
-                    cx.background_executor()
-                        .spawn(async move {
-                            perf_trace.measure_sync("lsp.memorySample", None, || {
-                                let live: Vec<_> = registry
-                                    .live_pids()
-                                    .into_iter()
-                                    .filter(|(id, _)| wanted.contains(id))
-                                    .collect();
-                                memory::sample_pids(&live)
-                                    .into_iter()
-                                    .map(|sample| {
-                                        (sample.server_id, memory::format_rss(sample.rss_bytes))
-                                    })
-                                    .collect()
-                            })
-                        })
-                        .await
-                };
-                let alive = this.update(cx, |this, cx| {
-                    // A server restarted while `ps` ran is not shown the
-                    // old process's figure.
-                    let mut sampled = sampled;
-                    sampled.retain(|id, _| this.lsp_states.get(id).is_some_and(|s| up(s.status)));
-                    if sampled != this.lsp_memory {
-                        this.lsp_memory = sampled;
-                        cx.notify();
-                    }
-                });
-                if alive.is_err() {
-                    return;
-                }
-            }
-        }));
+        Some(FormatSettings { config: core.config.clone(), repo, worktree_path })
     }
 
     /// Make sure every editor tab on screen has its editor, and let go of
-    /// those whose tabs have closed.
+    /// those whose tabs have closed across ALL windows.
     fn sync_editors(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let open: HashSet<String> = self
-            .trees
-            .values()
-            .flat_map(PaneNode::all_panes)
-            .flat_map(|pane| pane.tabs.iter())
-            .filter(|tab| self.is_builtin_editor(tab))
-            .map(|tab| tab.id.clone())
-            .collect();
-        let closing: Vec<String> =
-            self.editors.keys().filter(|tab_id| !open.contains(*tab_id)).cloned().collect();
-        if !closing.is_empty() {
-            for tab_id in &closing {
-                self.record_editor_tab_view_state(tab_id, cx);
+        // Drop editors whose tabs are gone from EVERY primary tree and detached window.
+        let closed_any = self.core.update(cx, |core, cx| {
+            let open: HashSet<String> = core
+                .all_trees()
+                .into_iter()
+                .flat_map(|(_, tree)| tree.all_panes())
+                .flat_map(|pane| pane.tabs.iter())
+                .filter(|tab| core.is_builtin_editor(tab))
+                .map(|tab| tab.id.clone())
+                .collect();
+            let closing: Vec<String> =
+                core.editors.keys().filter(|tab_id| !open.contains(*tab_id)).cloned().collect();
+            if closing.is_empty() {
+                return false;
             }
-            self.editors.retain(|tab_id, _| open.contains(tab_id));
-            // Any remaining active editor on the same path keeps precedence.
+            for tab_id in &closing {
+                core.record_editor_tab_view_state(tab_id, cx);
+            }
+            core.editors.retain(|tab_id, _| open.contains(tab_id));
+            true
+        });
+        if closed_any {
             self.save_layout(cx);
         }
-        let visible: Vec<PaneTab> = match self.current_tree() {
-            Some((_, tree)) => tree
-                .all_panes()
-                .into_iter()
-                .filter_map(|pane| pane.selected_tab())
-                .filter(|tab| self.is_builtin_editor(tab) && !self.editors.contains_key(&tab.id))
-                .cloned()
-                .collect(),
-            None => Vec::new(),
+        let visible: Vec<PaneTab> = {
+            let core = self.core.read(cx);
+            match self.current_tree(cx) {
+                Some((_, tree)) => tree
+                    .all_panes()
+                    .into_iter()
+                    .filter_map(|pane| pane.selected_tab())
+                    .filter(|tab| {
+                        core.is_builtin_editor(tab) && !core.editors.contains_key(&tab.id)
+                    })
+                    .cloned()
+                    .collect(),
+                None => Vec::new(),
+            }
         };
         for tab in visible {
             let Some(path) = tab.editor_file_path.clone() else {
                 continue;
             };
-            let saved_view_state = self.editor_view_states.get(&path).cloned();
+            let (saved_view_state, host, history, insights_service) = {
+                let core = self.core.read(cx);
+                (
+                    core.editor_view_states.get(&path).cloned(),
+                    core.host.clone(),
+                    core.history.clone(),
+                    core.insights_service.clone(),
+                )
+            };
             let (line, view_state) = if tab.restored_from_session {
                 // Restored tabs prefer their persisted view state, falling back
                 // to `editor_line_number` (e.g. from tempest2) when none is saved.
@@ -3723,12 +2749,12 @@ impl AppView {
             } else {
                 (None, saved_view_state)
             };
-            let format = self.format_settings();
+            let format = self.format_settings(cx);
             let editor = if let Some((machine, remote_path)) =
                 tempest_core::hosts::parse_host_path(&path)
             {
                 let (machine, remote_path) = (machine.to_owned(), remote_path.to_owned());
-                match self.host.clone() {
+                match host {
                     Some(host) => {
                         let host_fs = crate::host_fs::HostFs::new(host.client().clone(), machine);
                         cx.new(|cx| {
@@ -3754,7 +2780,7 @@ impl AppView {
                     }),
                 }
             } else {
-                let lsp = self.lsp_context();
+                let lsp = self.lsp_context(cx);
                 let session_baseline = tab.session_changes.as_ref().and_then(|sc| {
                     use tempest_history::insights::service::{AgentKind, Request};
                     let agent_kind = match sc.agent_kind {
@@ -3770,8 +2796,8 @@ impl AppView {
                             agent_kind: Some(agent_kind),
                             session_id: sc.session_id.clone(),
                         },
-                        history: self.history.clone(),
-                        service: self.insights_service.clone(),
+                        history,
+                        service: insights_service,
                     })
                 });
                 cx.new(|cx| {
@@ -3787,48 +2813,67 @@ impl AppView {
                     )
                 })
             };
+            // Subscribe on `AppCore` so moving an editor tab to another window
+            // and closing the original window never breaks dirty/save/navigation events.
             let tab_id = tab.id.clone();
-            cx.subscribe_in(
-                &editor,
-                window,
-                move |this, _, event: &EditorViewEvent, window, cx| {
-                    match event {
-                        // The tab's label shows whether there are unsaved changes.
+            let editor_clone = editor.clone();
+            self.core.update(cx, |core, cx| {
+                let tab_id_for_sub = tab_id.clone();
+                cx.subscribe(
+                    &editor_clone,
+                    move |core, _, event: &EditorViewEvent, cx| match event {
                         EditorViewEvent::DirtyChanged => cx.notify(),
                         EditorViewEvent::Saved => {
-                            if let Some(root) = this.selected.clone()
+                            if let Some(root) = core
+                                .window_for_tab(&tab_id_for_sub)
+                                .and_then(|w| w.worktree.clone())
                                 && tempest_core::hosts::is_host_path(&root)
                             {
-                                this.read_file_badges(&root, cx);
+                                core.read_file_badges(&root, cx);
                             }
                         }
                         EditorViewEvent::ViewStateChanged => {
-                            this.record_editor_tab_view_state(&tab_id, cx);
-                            this.schedule_layout_write(cx);
+                            core.record_editor_tab_view_state(&tab_id_for_sub, cx);
+                            core.schedule_layout_write(cx);
                         }
                         EditorViewEvent::OpenFile { path, line } => {
-                            // Guard against delayed async import/LSP results arriving
-                            // after the user switched tabs or worktrees.
-                            let still_visible = this.current_tree().is_some_and(|(_, tree)| {
-                                tree.all_panes()
-                                    .into_iter()
-                                    .any(|pane| pane.selected_tab().is_some_and(|t| t.id == tab_id))
+                            let target = core
+                                .window_for_tab(&tab_id_for_sub)
+                                .map(|w| (w.handle, w.view.clone()));
+                            let Some((handle, view)) = target else {
+                                return;
+                            };
+                            let path = path.clone();
+                            let line = *line;
+                            let tab_id = tab_id_for_sub.clone();
+                            cx.defer(move |cx| {
+                                let _ = handle.update(cx, |_, window, cx| {
+                                    let _ = view.update(cx, |app, cx| {
+                                        let still_visible =
+                                            app.current_tree(cx).is_some_and(|(_, tree)| {
+                                                tree.all_panes().into_iter().any(|pane| {
+                                                    pane.selected_tab()
+                                                        .is_some_and(|t| t.id == tab_id)
+                                                })
+                                            });
+                                        if still_visible {
+                                            app.open_file(
+                                                &path,
+                                                line,
+                                                Some(EditorType::BuiltIn),
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                    });
+                                });
                             });
-                            if still_visible {
-                                this.open_file(
-                                    &path.clone(),
-                                    *line,
-                                    Some(EditorType::BuiltIn),
-                                    window,
-                                    cx,
-                                );
-                            }
                         }
-                    }
-                },
-            )
-            .detach();
-            self.editors.insert(tab.id, editor);
+                    },
+                )
+                .detach();
+                core.editors.insert(tab_id, editor_clone);
+            });
             self.refocus = true;
         }
     }
@@ -3836,13 +2881,13 @@ impl AppView {
     // --- Pane commands ---
 
     fn close_current_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(pane) = self.current_pane() else {
+        let Some((pane_id, tab_id)) = self
+            .current_pane(cx)
+            .and_then(|pane| Some((pane.id.clone(), pane.selected_tab_id.clone()?)))
+        else {
             return;
         };
-        if let Some(tab_id) = pane.selected_tab_id.clone() {
-            let pane_id = pane.id.clone();
-            self.close_tab(&pane_id, &tab_id, window, cx);
-        }
+        self.close_tab(&pane_id, &tab_id, window, cx);
     }
 
     /// Move a dragged tab to a pane: before one of its tabs, or to its end.
@@ -3854,10 +2899,16 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.tab_drag_candidate = None;
+        self.tab_drag_active = false;
+        self.core.update(cx, |core, _| {
+            core.cross_window_drag_target = None;
+        });
         if before_tab == Some(dragged.tab_id.as_str()) {
             return;
         }
-        let Some((path, tree)) = self.current_tree() else {
+        let Some((path, tree)) = self.current_tree(cx).map(|(p, t)| (p.to_owned(), t.clone()))
+        else {
             return;
         };
         let Some(target) = tree.find_pane(to_pane) else {
@@ -3872,7 +2923,6 @@ impl AppView {
                 .filter(|tab| tab.id != dragged.tab_id)
                 .position(|tab| tab.id == before)
         });
-        let path = path.to_owned();
         let tree = tree.moving_tab(&dragged.tab_id, &dragged.pane_id, to_pane, at);
         self.focused_panes.insert(path.clone(), to_pane.to_owned());
         self.maximized_panes.remove(&path);
@@ -3885,13 +2935,13 @@ impl AppView {
 
     /// A new pane beside the one in front, holding a tab.
     fn split_pane_with(&mut self, tab: PaneTab, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((path, tree)) = self.current_tree() else {
+        let Some((path, tree)) = self.current_tree(cx).map(|(p, t)| (p.to_owned(), t.clone()))
+        else {
             return;
         };
-        let Some(anchor) = self.current_pane().map(|pane| pane.id.clone()) else {
+        let Some(anchor) = self.current_pane(cx).map(|pane| pane.id.clone()) else {
             return;
         };
-        let path = path.to_owned();
         let new_pane = Pane::new(Some(tab));
         let tree = tree.adding_pane(&new_pane, &anchor);
         self.focused_panes.insert(path.clone(), new_pane.id.clone());
@@ -3902,13 +2952,13 @@ impl AppView {
     /// Make an empty pane beside the one in front and go to it, for what
     /// is opened next.
     fn open_pane_beside(&mut self, before: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((path, tree)) = self.current_tree() else {
+        let Some((path, tree)) = self.current_tree(cx).map(|(p, t)| (p.to_owned(), t.clone()))
+        else {
             return;
         };
-        let Some(anchor) = self.current_pane().map(|pane| pane.id.clone()) else {
+        let Some(anchor) = self.current_pane(cx).map(|pane| pane.id.clone()) else {
             return;
         };
-        let path = path.to_owned();
         let new_pane = Pane::new(None);
         let tree = if before {
             tree.adding_pane_before(&new_pane, &anchor)
@@ -3921,19 +2971,20 @@ impl AppView {
     }
 
     fn focus_adjacent_pane(&mut self, step: isize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((path, tree)) = self.current_tree() else {
+        let Some((path, tree)) = self.current_tree(cx).map(|(p, t)| (p.to_owned(), t.clone()))
+        else {
             return;
         };
         // With one pane maximized there is nowhere to go.
-        if self.maximized_panes.contains_key(path) {
+        if self.maximized_panes.contains_key(&path) {
             return;
         }
         let panes = tree.all_panes();
-        let current = self.current_pane().map(|pane| pane.id.as_str());
-        let index = panes.iter().position(|pane| Some(pane.id.as_str()) == current).unwrap_or(0);
+        let current = self.current_pane(cx).map(|pane| pane.id.clone());
+        let index =
+            panes.iter().position(|pane| Some(pane.id.as_str()) == current.as_deref()).unwrap_or(0);
         let next =
             panes[(index as isize + step).rem_euclid(panes.len() as isize) as usize].id.clone();
-        let path = path.to_owned();
         self.focused_panes.insert(path, next);
         self.focus_current_tab(window, cx);
         cx.notify();
@@ -3944,7 +2995,7 @@ impl AppView {
             return;
         };
         if self.maximized_panes.remove(&path).is_none()
-            && let Some(pane_id) = self.current_pane().map(|pane| pane.id.clone())
+            && let Some(pane_id) = self.current_pane(cx).map(|pane| pane.id.clone())
         {
             self.maximized_panes.insert(path, pane_id);
         }
@@ -3955,9 +3006,10 @@ impl AppView {
     /// Show the plan the Claude session in front is working to, if it has
     /// written one. The transcript is read off the main thread.
     fn open_current_plan(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(worktree), Some(tab)) =
-            (self.selected.clone(), self.current_pane().and_then(|pane| pane.selected_tab()))
-        else {
+        let (Some(worktree), Some(tab)) = (
+            self.selected.clone(),
+            self.current_pane(cx).and_then(|pane| pane.selected_tab()).cloned(),
+        ) else {
             return;
         };
         if tempest_core::hosts::is_host_path(&worktree) {
@@ -4059,7 +3111,7 @@ impl AppView {
     }
 
     fn add_repo(&mut self, cx: &mut Context<Self>) {
-        let Some(manager) = self.manager.clone() else {
+        let Some(manager) = self.core.read(cx).manager.clone() else {
             return;
         };
         let chosen = cx.prompt_for_paths(PathPromptOptions {
@@ -4087,10 +3139,13 @@ impl AppView {
             let _ = this.update(cx, |this, cx| {
                 // A folder that is not a repository is ignored, as in tempest2.
                 if let Ok((repo, worktrees)) = added {
-                    if !this.repos.iter().any(|existing| existing.id == repo.id) {
-                        this.repos.push(repo.clone());
-                    }
-                    this.worktrees.insert(repo.id, worktrees);
+                    this.core.update(cx, |core, cx| {
+                        if !core.repos.iter().any(|existing| existing.id == repo.id) {
+                            core.repos.push(repo.clone());
+                        }
+                        core.worktrees.insert(repo.id, worktrees);
+                        cx.notify();
+                    });
                     cx.notify();
                 }
             });
@@ -4098,9 +3153,143 @@ impl AppView {
         .detach();
     }
 
-    // --- Dividers ---
+    // --- Dividers & cross-window tab drag ---
 
-    fn drag_divider(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+    /// Global screen position of a point in `window`'s local coordinate space.
+    fn global_cursor_pos(window: &Window, pos: Point<Pixels>, cx: &App) -> Point<Pixels> {
+        let display_origin = window.display(cx).map(|d| d.bounds().origin).unwrap_or_default();
+        let origin = window.bounds().origin;
+        point(display_origin.x + origin.x + pos.x, display_origin.y + origin.y + pos.y)
+    }
+
+    /// Find the frontmost *other* open Tempest window whose cached frame contains
+    /// `cursor_global`. Returns `(window_id, handle, worktree)`.
+    fn hit_test_other_window(
+        &self,
+        cursor_global: Point<Pixels>,
+        cx: &App,
+    ) -> Option<(String, AnyWindowHandle, Option<String>)> {
+        let core = self.core.read(cx);
+        let displays = cx.displays();
+        let cx_x = f32::from(cursor_global.x);
+        let cx_y = f32::from(cursor_global.y);
+        core.windows
+            .iter()
+            .filter(|w| w.id != self.window_id)
+            .filter_map(|w| {
+                let frame = w.frame.as_ref()?;
+                let disp_origin = w
+                    .display_uuid
+                    .as_deref()
+                    .and_then(|uuid| {
+                        displays
+                            .iter()
+                            .find(|d| d.uuid().ok().is_some_and(|u| u.to_string() == uuid))
+                    })
+                    .map(|d| d.bounds().origin)
+                    .unwrap_or_default();
+                let left = f32::from(disp_origin.x) + frame.x;
+                let top = f32::from(disp_origin.y) + frame.y;
+                if cx_x >= left
+                    && cx_x <= left + frame.width
+                    && cx_y >= top
+                    && cx_y <= top + frame.height
+                {
+                    Some((w.last_active_seq, w.id.clone(), w.handle, w.worktree.clone()))
+                } else {
+                    None
+                }
+            })
+            .max_by_key(|(seq, _, _, _)| *seq)
+            .map(|(_, id, handle, wt)| (id, handle, wt))
+    }
+
+    /// Build `WindowOptions` placing a torn-off detached window near `cursor_global`
+    /// on the display that contains it.
+    fn detached_window_options_at(cursor_global: Point<Pixels>, cx: &App) -> WindowOptions {
+        let displays = cx.displays();
+        let matched = displays.iter().find(|d| d.bounds().contains(&cursor_global));
+        let primary = cx.primary_display();
+        let target_display = matched.or(primary.as_ref());
+        let (display_id, local_origin) = if let Some(disp) = target_display {
+            let db = disp.bounds();
+            let lx = f32::from(cursor_global.x - db.origin.x) - 180.0;
+            let ly = f32::from(cursor_global.y - db.origin.y) - 24.0;
+            let dw = f32::from(db.size.width).max(640.0);
+            let dh = f32::from(db.size.height).max(480.0);
+            let w = 1100.0_f32.min(dw);
+            let h = 760.0_f32.min(dh);
+            let x = lx.clamp(0.0, (dw - w).max(0.0));
+            let y = ly.clamp(0.0, (dh - h).max(0.0));
+            (
+                Some(disp.id()),
+                WindowFrameState { x, y, width: w, height: h, maximized: false, fullscreen: false },
+            )
+        } else {
+            (
+                None,
+                WindowFrameState {
+                    x: (f32::from(cursor_global.x) - 180.0).max(0.0),
+                    y: (f32::from(cursor_global.y) - 24.0).max(0.0),
+                    width: 1100.0,
+                    height: 760.0,
+                    maximized: false,
+                    fullscreen: false,
+                },
+            )
+        };
+        let rect = Bounds::new(
+            point(px(local_origin.x), px(local_origin.y)),
+            size(px(local_origin.width), px(local_origin.height)),
+        );
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(rect)),
+            display_id,
+            ..gpui_kit::component::TitleBar::window_options()
+        }
+    }
+
+    fn drag_divider(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Cross-window tab drag feedback while dragging a tab outside this window.
+        if self.tab_drag_candidate.is_some() {
+            if cx.has_active_drag() {
+                self.tab_drag_active = true;
+                let bounds = window.bounds();
+                let margin = px(12.);
+                let outside = event.position.x < -margin
+                    || event.position.y < -margin
+                    || event.position.x > bounds.size.width + margin
+                    || event.position.y > bounds.size.height + margin;
+                let next_target = if outside {
+                    let cursor = Self::global_cursor_pos(window, event.position, cx);
+                    self.hit_test_other_window(cursor, cx)
+                        .filter(|(_, _, wt)| wt.is_none() || *wt == self.selected)
+                        .map(|(_, handle, _)| handle)
+                } else {
+                    None
+                };
+                if self.core.read(cx).cross_window_drag_target != next_target {
+                    self.core.update(cx, |core, cx| {
+                        core.cross_window_drag_target = next_target;
+                        cx.notify();
+                    });
+                }
+            } else if event.pressed_button != Some(MouseButton::Left) {
+                self.tab_drag_candidate = None;
+                self.tab_drag_active = false;
+                if self.core.read(cx).cross_window_drag_target.is_some() {
+                    self.core.update(cx, |core, cx| {
+                        core.cross_window_drag_target = None;
+                        cx.notify();
+                    });
+                }
+            }
+        }
         if self.drag_run_pane(event, cx) || self.drag_edge(event, cx) {
             return;
         }
@@ -4118,35 +3307,111 @@ impl AppView {
         let delta = f32::from(event.position.x - drag.last_x) / f32::from(width);
         drag.last_x = event.position.x;
         let (split_id, index) = (drag.split_id.clone(), drag.index);
-        if let Some(path) = self.selected.clone()
-            && let Some(tree) = self.trees.get(&path)
-        {
-            let tree = tree.dragging_divider(&split_id, index, delta as f64);
-            self.trees.insert(path, tree);
+        if let Some(path) = self.selected.clone() {
+            let win_id = self.window_id.clone();
+            let detached = self.detached;
+            self.core.update(cx, |core, cx| {
+                if detached {
+                    if let Some(w) = core.window_by_id_mut(&win_id)
+                        && let Some(tree) = w.detached_tree.as_ref()
+                    {
+                        w.detached_tree =
+                            Some(tree.dragging_divider(&split_id, index, delta as f64));
+                        cx.notify();
+                    }
+                } else if let Some(tree) = core.trees.get(&path) {
+                    let tree = tree.dragging_divider(&split_id, index, delta as f64);
+                    core.trees.insert(path, tree);
+                    cx.notify();
+                }
+            });
             cx.notify();
         }
     }
 
     fn end_divider_drag(&mut self, cx: &mut Context<Self>) {
+        self.tab_drag_candidate = None;
+        self.tab_drag_active = false;
+        if self.core.read(cx).cross_window_drag_target.is_some() {
+            self.core.update(cx, |core, cx| {
+                core.cross_window_drag_target = None;
+                cx.notify();
+            });
+        }
         if self.run_pane_drag.take().is_some() | self.edge_drag.take().is_some() {
+            self.sync_window_record(cx);
             self.save_layout(cx);
         }
         if self.divider_drag.take().is_some()
             && let Some(path) = self.selected.clone()
         {
-            self.save_tree(&path, cx);
+            if self.detached {
+                self.core.update(cx, |core, cx| core.sync_session_windows(cx));
+            } else {
+                self.save_tree(&path, cx);
+            }
         }
     }
 
-    fn toggle_repo(&mut self, repo_id: &str, cx: &mut Context<Self>) {
-        let Some(repo) = self.repos.iter_mut().find(|repo| repo.id == repo_id) else {
+    /// Handle releasing the mouse outside this window: drop a dragged tab onto
+    /// another open Tempest window or tear it out into a new detached window.
+    fn on_mouse_up_outside(
+        &mut self,
+        event: &MouseUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let was_active = std::mem::take(&mut self.tab_drag_active);
+        let candidate = self.tab_drag_candidate.take();
+        if self.core.read(cx).cross_window_drag_target.is_some() {
+            self.core.update(cx, |core, cx| {
+                core.cross_window_drag_target = None;
+                cx.notify();
+            });
+        }
+        self.end_divider_drag(cx);
+        let Some(dragged) = candidate.filter(|_| was_active) else {
             return;
         };
-        repo.is_expanded = !repo.is_expanded;
-        if let Some(session) = &mut self.session {
-            session.set_repo_collapsed(repo_id, !repo.is_expanded);
+        let bounds = window.bounds();
+        let margin = px(12.);
+        let outside = event.position.x < -margin
+            || event.position.y < -margin
+            || event.position.x > bounds.size.width + margin
+            || event.position.y > bounds.size.height + margin;
+        if !outside {
+            return;
         }
-        self.schedule_save(cx);
+        let cursor = Self::global_cursor_pos(window, event.position, cx);
+        if let Some((target_id, _, target_wt)) = self.hit_test_other_window(cursor, cx) {
+            if target_wt.is_none() || target_wt == self.selected {
+                let src_id = self.window_id.clone();
+                self.core.update(cx, |core, cx| {
+                    core.move_tab_between_windows(
+                        &src_id,
+                        &dragged.pane_id,
+                        &dragged.tab_id,
+                        &target_id,
+                        None,
+                        None,
+                        None,
+                        cx,
+                    );
+                });
+            } else {
+                self.notice = Some(
+                    "Tabs can only be dragged into a window showing the same worktree.".to_owned(),
+                );
+                cx.notify();
+            }
+            return;
+        }
+        let opts = Self::detached_window_options_at(cursor, cx);
+        self.move_tab_to_new_window(&dragged.pane_id, &dragged.tab_id, Some(opts), cx);
+    }
+
+    fn toggle_repo(&mut self, repo_id: &str, cx: &mut Context<Self>) {
+        self.core.update(cx, |core, cx| core.toggle_repo(repo_id, cx));
         cx.notify();
     }
 
@@ -4233,15 +3498,19 @@ impl AppView {
             .flex()
             .flex_col()
             .gap_0p5();
-        if self.manager.is_none() {
+        let (loaded, repos, worktrees_map) = {
+            let core = self.core.read(cx);
+            (core.manager.is_some(), core.repos.clone(), core.worktrees.clone())
+        };
+        if !loaded {
             list = list.child(div().p_2().text_color(theme::overlay()).child("Loading…"));
-        } else if self.repos.is_empty() {
+        } else if repos.is_empty() {
             list =
                 list.child(div().p_2().text_color(theme::overlay()).child("No repositories yet."));
         }
-        for (index, repo) in self.repos.iter().enumerate() {
+        for (index, repo) in repos.iter().enumerate() {
             let repo_id = repo.id.clone();
-            let worktrees = self.worktrees.get(&repo.id).map(Vec::as_slice).unwrap_or_default();
+            let worktrees = worktrees_map.get(&repo.id).map(Vec::as_slice).unwrap_or_default();
             let group = SharedString::from(format!("repo-row-{}", repo.id));
             // A repository heads its worktrees: smaller, heavier, quieter.
             list = list.child(
@@ -4321,7 +3590,7 @@ impl AppView {
             // Those put out of the way are under a line of their own,
             // which opens to show them.
             let (hidden, shown): (Vec<&Worktree>, Vec<&Worktree>) =
-                worktrees.iter().partition(|worktree| self.is_worktree_hidden(&worktree.path));
+                worktrees.iter().partition(|worktree| self.is_worktree_hidden(&worktree.path, cx));
             for worktree in shown {
                 list = list.child(self.render_worktree_row(worktree, cx));
             }
@@ -4373,12 +3642,8 @@ impl AppView {
     }
 
     /// Whether a worktree has been put out of the way in the sidebar.
-    pub(crate) fn is_worktree_hidden(&self, worktree_path: &str) -> bool {
-        self.session
-            .as_ref()
-            .and_then(|session| session.state())
-            .and_then(|state| state.hidden_worktree_paths.as_ref())
-            .is_some_and(|hidden| hidden.iter().any(|path| path == worktree_path))
+    pub(crate) fn is_worktree_hidden(&self, worktree_path: &str, cx: &App) -> bool {
+        self.core.read(cx).is_worktree_hidden(worktree_path)
     }
 
     /// Put a worktree out of the way in the sidebar, or bring it back.
@@ -4389,10 +3654,7 @@ impl AppView {
         hidden: bool,
         cx: &mut Context<Self>,
     ) {
-        if let Some(session) = &mut self.session {
-            session.set_worktree_hidden(worktree_path, hidden);
-        }
-        self.schedule_save(cx);
+        self.core.update(cx, |core, cx| core.set_worktree_hidden(worktree_path, hidden, cx));
         cx.notify();
     }
 
@@ -4401,9 +3663,16 @@ impl AppView {
     /// under them its branch.
     fn render_worktree_row(&self, worktree: &Worktree, cx: &mut Context<Self>) -> impl IntoElement {
         let selected = self.selected.as_deref() == Some(worktree.path.as_str());
-        let info = self.sidebar_info.get(&worktree.path);
+        let (info, activity, linked_issue, open_in_other_window) = {
+            let core = self.core.read(cx);
+            (
+                core.sidebar_info.get(&worktree.path).cloned(),
+                core.worktree_activity(&worktree.path),
+                core.issue_links.get(&worktree.path).cloned(),
+                core.primary_window_for(&worktree.path).is_some_and(|w| w.id != self.window_id),
+            )
+        };
         let path = worktree.path.clone();
-        let activity = self.worktree_activity(&worktree.path);
         // The dot sits under the repository's icon, so names line up.
         let dot =
             div().w(px(14.)).h(px(18.)).flex_none().flex().items_center().justify_center().child(
@@ -4418,16 +3687,17 @@ impl AppView {
                     }
                 },
             );
-        let stats = info.and_then(|info| info.diff_stats).filter(|stats| stats.files_changed > 0);
+        let stats =
+            info.as_ref().and_then(|info| info.diff_stats).filter(|stats| stats.files_changed > 0);
         // Under a title, a worktree with no branch to show still says which
         // one it is, by its folder.
         let branch = info
+            .as_ref()
             .and_then(|info| info.bookmark_name.clone())
             .map(|branch| (IconName::GitBranch, branch))
             .or_else(|| {
                 worktree.title.is_some().then(|| (IconName::Folder, worktree.name.clone()))
             });
-        let linked_issue = self.issue_links.get(&worktree.path).cloned();
 
         div()
             .id(SharedString::from(format!("worktree-{}", worktree.id)))
@@ -4488,6 +3758,13 @@ impl AppView {
                             .text_size(px(13.))
                             .text_color(if selected { theme::text() } else { theme::subtext1() })
                             .child(div().flex_1().truncate().child(worktree.label().to_owned()))
+                            .when(open_in_other_window, |row| {
+                                row.child(
+                                    Icon::new(IconName::ExternalLink)
+                                        .with_size(px(10.))
+                                        .text_color(theme::overlay()),
+                                )
+                            })
                             .children(stats.map(|stats| {
                                 // In a box of their own, apart from the name.
                                 div()
@@ -4680,6 +3957,32 @@ impl AppView {
                             (false, _) => theme::overlay(),
                         },
                     ))
+                    .on_mouse_down(MouseButton::Left, {
+                        let candidate = DraggedTab {
+                            pane_id: pane.id.clone(),
+                            tab_id: tab.id.clone(),
+                            label: tab.label.clone(),
+                        };
+                        cx.listener(move |this, _, _, _| {
+                            this.tab_drag_candidate = Some(candidate.clone());
+                            this.tab_drag_active = false;
+                        })
+                    })
+                    .on_mouse_down(MouseButton::Right, {
+                        let (pane_id, tab_id) = (pane.id.clone(), tab.id.clone());
+                        cx.listener(move |this, event: &gpui_kit::MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.context_menu = None;
+                            this.repo_menu = None;
+                            this.file_menu = None;
+                            this.tab_menu = Some(TabMenu {
+                                position: event.position,
+                                pane_id: pane_id.clone(),
+                                tab_id: tab_id.clone(),
+                            });
+                            cx.notify();
+                        })
+                    })
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.select_tab(&pane_id, &tab_id, window, cx)
                     }))
@@ -4691,7 +3994,8 @@ impl AppView {
                             this.close_tab(&pane_id, &tab_id, window, cx)
                         })
                     })
-                    // Tabs are dragged to reorder them, or to another pane.
+                    // Tabs are dragged to reorder them, to another pane, between
+                    // windows, or out of the window into a new window.
                     .on_drag(
                         DraggedTab {
                             pane_id: pane.id.clone(),
@@ -4713,7 +4017,7 @@ impl AppView {
                             this.move_tab(dragged, &to_pane, Some(&before), window, cx);
                         }
                     }))
-                    .children(self.tab_activity(tab).map(|activity| {
+                    .children(self.core.read(cx).tab_activity(tab).map(|activity| {
                         div()
                             .size(px(6.))
                             .flex_none()
@@ -4721,7 +4025,9 @@ impl AppView {
                             .bg(agents::activity_color(activity))
                     }))
                     .children(
-                        self.editors
+                        self.core
+                            .read(cx)
+                            .editors
                             .get(&tab.id)
                             .filter(|editor| editor.read(cx).is_dirty())
                             .map(|_| div().text_color(theme::subtext()).child("●")),
@@ -4729,7 +4035,9 @@ impl AppView {
                     .child(tab.label.clone())
                     // What the file has gained and lost since the last commit.
                     .children(
-                        self.editors
+                        self.core
+                            .read(cx)
+                            .editors
                             .get(&tab.id)
                             .map(|editor| editor.read(cx).change_summary())
                             .filter(|summary| *summary != (0, 0))
@@ -4746,18 +4054,21 @@ impl AppView {
                                     )
                             }),
                     )
-                    .children(tab.terminal_id.as_ref().and_then(|id| self.progress.get(id)).map(
-                        |(state, value)| {
-                            let (text, color) = match state {
-                                ProgressState::Error => (format!("{value}%"), theme::red()),
-                                ProgressState::Pause => (format!("{value}%"), theme::overlay()),
-                                ProgressState::Indeterminate => ("…".to_owned(), theme::blue()),
-                                _ => (format!("{value}%"), theme::blue()),
-                            };
-                            div().text_size(px(10.)).text_color(color).child(text)
-                        },
-                    ))
-                    .children(self.browsers.get(&tab.id).and_then(|view| {
+                    .children(
+                        tab.terminal_id
+                            .as_ref()
+                            .and_then(|id| self.core.read(cx).progress.get(id).copied())
+                            .map(|(state, value)| {
+                                let (text, color) = match state {
+                                    ProgressState::Error => (format!("{value}%"), theme::red()),
+                                    ProgressState::Pause => (format!("{value}%"), theme::overlay()),
+                                    ProgressState::Indeterminate => ("…".to_owned(), theme::blue()),
+                                    _ => (format!("{value}%"), theme::blue()),
+                                };
+                                div().text_size(px(10.)).text_color(color).child(text)
+                            }),
+                    )
+                    .children(self.core.read(cx).browsers.get(&tab.id).and_then(|view| {
                         let view = view.read(cx);
                         match view.control_state() {
                             tempest_core::browser::control::ControlState::AgentDriving(_) => Some(
@@ -4817,57 +4128,63 @@ impl AppView {
         tab_bar = tab_bar.child(self.render_new_tab_button(&pane.id, cx));
 
         let content: AnyElement = match pane.selected_tab() {
-            Some(tab) if self.is_builtin_editor(tab) => match self.editors.get(&tab.id) {
-                Some(editor) => div()
-                    .size_full()
-                    .flex()
-                    .flex_col()
-                    .child(div().flex_1().overflow_hidden().child(editor.clone()))
-                    .children(self.render_lsp_status(tab, worktree_path, cx))
-                    .into_any_element(),
-                None => div().into_any_element(),
-            },
-            Some(tab) if tab.kind == PaneTabKind::KeymapHelp => self.render_keymap_help(),
+            Some(tab) if self.is_builtin_editor(tab, cx) => {
+                match self.core.read(cx).editors.get(&tab.id).cloned() {
+                    Some(editor) => div()
+                        .size_full()
+                        .flex()
+                        .flex_col()
+                        .child(div().flex_1().overflow_hidden().child(editor))
+                        .children(self.render_lsp_status(tab, worktree_path, cx))
+                        .into_any_element(),
+                    None => div().into_any_element(),
+                }
+            }
+            Some(tab) if tab.kind == PaneTabKind::KeymapHelp => self.render_keymap_help(cx),
             Some(tab)
                 if matches!(
                     tab.kind,
                     PaneTabKind::Browser | PaneTabKind::MarkdownViewer | PaneTabKind::ImageViewer
                 ) =>
             {
-                match self.browsers.get(&tab.id) {
-                    Some(view) => view.clone().into_any_element(),
+                match self.core.read(cx).browsers.get(&tab.id).cloned() {
+                    Some(view) => view.into_any_element(),
                     None => div().into_any_element(),
                 }
             }
             Some(tab) if tab.kind == PaneTabKind::HistoryViewer => {
-                match self.history_views.get(&tab.id) {
-                    Some(view) => view.clone().into_any_element(),
+                match self.core.read(cx).history_views.get(&tab.id).cloned() {
+                    Some(view) => view.into_any_element(),
                     None => div().into_any_element(),
                 }
             }
             Some(tab) => match self.terminal_for(tab, worktree_path, cx) {
                 Some(terminal) => terminal.into_any_element(),
-                None => div()
-                    .size_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_color(theme::overlay())
-                    .child(if self.reconnecting {
+                None => {
+                    let core = self.core.read(cx);
+                    let message = if core.reconnecting {
                         "Reconnecting to herdr-core…".to_owned()
                     } else {
                         let launching = tab.terminal_id.as_ref().is_some_and(|id| {
-                            self.launching.contains(&(worktree_path.to_owned(), id.clone()))
+                            core.launching.contains(&(worktree_path.to_owned(), id.clone()))
                         });
-                        match self.tab_errors.get(&tab.id) {
+                        match core.tab_errors.get(&tab.id) {
                             Some(error) => error.clone(),
                             None if launching => format!("Starting {}…", tab.label),
                             None => {
                                 format!("{} tabs are not available in this build yet.", tab.label)
                             }
                         }
-                    })
-                    .into_any_element(),
+                    };
+                    div()
+                        .size_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(theme::overlay())
+                        .child(message)
+                        .into_any_element()
+                }
             },
             None => div().into_any_element(),
         };
@@ -4877,14 +4194,18 @@ impl AppView {
         // content in their pane for a short idle window so screenshots of
         // unselected tabs remain live without stealing focus (`docs/phase0-spikes.md`).
         let selected_id = pane.selected_tab().map(|t| t.id.as_str());
-        let hidden_live_browsers: Vec<Entity<crate::browser_view::BrowserView>> = pane
-            .tabs
-            .iter()
-            .filter(|tab| tab.kind == PaneTabKind::Browser && Some(tab.id.as_str()) != selected_id)
-            .filter_map(|tab| self.browsers.get(&tab.id))
-            .filter(|view| view.read(cx).should_paint_behind())
-            .cloned()
-            .collect();
+        let hidden_live_browsers: Vec<Entity<crate::browser_view::BrowserView>> = {
+            let core = self.core.read(cx);
+            pane.tabs
+                .iter()
+                .filter(|tab| {
+                    tab.kind == PaneTabKind::Browser && Some(tab.id.as_str()) != selected_id
+                })
+                .filter_map(|tab| core.browsers.get(&tab.id))
+                .filter(|view| view.read(cx).should_paint_behind())
+                .cloned()
+                .collect()
+        };
         let pane_bg = theme::pane_background(shows_terminal);
         let mut area = div().flex_1().overflow_hidden().relative();
         if hidden_live_browsers.is_empty() {
@@ -4914,6 +4235,65 @@ impl AppView {
         )
     }
 
+    fn render_tab_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let menu = self.tab_menu.as_ref()?;
+        let can_pop_out = self.current_tree(cx).is_some_and(|(_, tree)| {
+            tree.all_panes().iter().map(|p| p.tabs.len()).sum::<usize>() > 1
+        });
+        let (move_pane, move_tab) = (menu.pane_id.clone(), menu.tab_id.clone());
+        let (close_pane, close_tab) = (menu.pane_id.clone(), menu.tab_id.clone());
+        let list = div()
+            .min_w(px(190.))
+            .py_1()
+            .rounded_lg()
+            .border_1()
+            .border_color(theme::surface1())
+            .bg(theme::surface0())
+            .shadow_xl()
+            .occlude()
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.tab_menu = None;
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .id("tab-menu-move-new-window")
+                    .px_3()
+                    .py_1p5()
+                    .text_size(px(12.))
+                    .when(can_pop_out, |el| {
+                        el.cursor_pointer().hover(|style| style.bg(theme::surface1())).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                this.tab_menu = None;
+                                this.move_tab_to_new_window(&move_pane, &move_tab, None, cx);
+                            }),
+                        )
+                    })
+                    .when(!can_pop_out, |el| el.text_color(theme::overlay()))
+                    .child("Move Tab to New Window"),
+            )
+            .child(div().h(px(1.)).mx_2().my_1().bg(theme::surface1()))
+            .child(
+                div()
+                    .id("tab-menu-close")
+                    .px_3()
+                    .py_1p5()
+                    .text_size(px(12.))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme::surface1()))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.tab_menu = None;
+                        this.close_tab(&close_pane, &close_tab, window, cx);
+                    }))
+                    .child("Close Tab"),
+            );
+        Some(
+            deferred(anchored().position(menu.position).child(list))
+                .with_priority(2)
+                .into_any_element(),
+        )
+    }
+
     /// The window right of the activity bar when neither Code Review nor
     /// the Worktree Manager is covering it: the sidebar, the worktree's
     /// panes (or its Git view) with its toolbar and Run pane, and the
@@ -4923,10 +4303,10 @@ impl AppView {
         body: gpui_kit::Div,
         cx: &mut Context<Self>,
     ) -> gpui_kit::Div {
-        let current = self.current_tree().map(|(path, tree)| (path.to_owned(), tree.clone()));
+        let current = self.current_tree(cx).map(|(path, tree)| (path.to_owned(), tree.clone()));
         let vcs = self.selected.clone().filter(|path| self.vcs_mode.contains(path));
         let main: AnyElement = match current {
-            Some(_) if vcs.is_some() => self.render_vcs_view(&vcs.unwrap_or_default()),
+            Some(_) if vcs.is_some() => self.render_vcs_view(&vcs.unwrap_or_default(), cx),
             Some((path, tree)) => {
                 let maximized =
                     self.maximized_panes.get(&path).and_then(|id| tree.find_pane(id)).cloned();
@@ -4941,7 +4321,7 @@ impl AppView {
                 .items_center()
                 .justify_center()
                 .text_color(theme::overlay())
-                .child(if self.manager.is_some() { "Select a worktree" } else { "" })
+                .child(if self.core.read(cx).manager.is_some() { "Select a worktree" } else { "" })
                 .into_any_element(),
         };
 
@@ -5011,7 +4391,13 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((path, tree)) = self.current_tree() else {
+        self.tab_drag_candidate = None;
+        self.tab_drag_active = false;
+        self.core.update(cx, |core, _| {
+            core.cross_window_drag_target = None;
+        });
+        let Some((path, tree)) = self.current_tree(cx).map(|(p, t)| (p.to_owned(), t.clone()))
+        else {
             return;
         };
         // A pane's only tab is already a pane of its own beside nothing.
@@ -5019,7 +4405,6 @@ impl AppView {
         if tree.find_pane(beside).is_none() || (alone && dragged.pane_id == beside) {
             return;
         }
-        let path = path.to_owned();
         let new_pane = Pane::new(None);
         let tree = if before {
             tree.adding_pane_before(&new_pane, beside)
@@ -5031,6 +4416,157 @@ impl AppView {
         self.maximized_panes.remove(&path);
         self.set_tree(tree, window, cx);
     }
+}
+
+impl AppCore {
+    pub(super) fn terminal_for(
+        &mut self,
+        tab: &PaneTab,
+        worktree_path: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<TerminalView>> {
+        if self.reconnecting {
+            return None;
+        }
+        let id = tab.terminal_id.clone()?;
+        let key = (worktree_path.to_owned(), id.clone());
+        if let Some(view) = self.terminals.get(&key) {
+            return Some(view.clone());
+        }
+        if tempest_core::hosts::is_host_path(worktree_path) {
+            return self.host_terminal_for(tab, &id, worktree_path, cx);
+        }
+        let (mut launch, kind) = self.launch_for_tab(tab, &id, worktree_path, cx)?;
+        let worktree =
+            self.worktrees.values().flatten().find(|worktree| worktree.path == worktree_path);
+        let repo = worktree
+            .and_then(|worktree| self.repos.iter().find(|repo| repo.path == worktree.repo_path));
+        launch.env.extend(terminal_context_env(
+            &id,
+            worktree_path,
+            worktree.map(|worktree| (worktree.id.as_str(), worktree.name.as_str())),
+            repo.map(|repo| repo.id.as_str()),
+            kind,
+        ));
+        // Mint a worktree-scoped capability token, pin `trusted_terminal_worktrees`,
+        // and persist positive `gui_launched_terminal` provenance ONLY when Tempest GUI
+        // is launching a brand-new terminal process. Attaching a view to an already-running,
+        // adopted, or legacy `herdr-core` terminal never upgrades it into trusted authority.
+        let attaching_existing = self.hosted.contains_key(&id) || tab.reattach;
+        if !attaching_existing {
+            let browser_token = self.mint_browser_token(
+                worktree_path.to_owned(),
+                id.clone(),
+                kind,
+                tab.label.clone(),
+            );
+            launch.env.insert("TEMPEST_BROWSER_TOKEN".to_owned(), browser_token);
+            self.mark_tab_gui_launched(worktree_path, &id, cx);
+        }
+        // So the `tempest` command line inside finds the same data.
+        launch.env.insert(
+            "TEMPEST_CONFIG_DIR".to_owned(),
+            self.paths.root().to_string_lossy().into_owned(),
+        );
+        // And the same terminals.
+        launch.env.insert("TEMPEST_HC_SESSION".to_owned(), tempest_hc::session_name());
+        // And any scratch Keychain service override, so nested `tempest` CLI
+        // calls never fall back to the live Keychain service.
+        if let Some(service) = tempest_core::secrets::keychain_service_override() {
+            launch.env.insert(tempest_core::secrets::KEYCHAIN_SERVICE_ENV.to_owned(), service);
+        }
+        let cwd = tab.shell_cwd.clone().unwrap_or_else(|| worktree_path.to_owned());
+        let size = TermSize::new(120, 40);
+        let (terminal, events) = match &self.host {
+            Some(host) => {
+                let labels = agents::launch_labels(tab, kind, &launch);
+                let spec = OpenSpec {
+                    terminal_id: id.clone(),
+                    command: launch.command,
+                    cwd: Some(cwd),
+                    env: BTreeMap::from([
+                        ("TERM".to_owned(), "xterm-256color".to_owned()),
+                        ("COLORTERM".to_owned(), "truecolor".to_owned()),
+                        // As tempest2 names itself to programs, and with our version.
+                        ("TERM_PROGRAM".to_owned(), "tempest".to_owned()),
+                        ("TERM_PROGRAM_VERSION".to_owned(), env!("CARGO_PKG_VERSION").to_owned()),
+                    ])
+                    .into_iter()
+                    .chain(launch.env)
+                    .collect(),
+                    worktree: worktree_path.to_owned(),
+                    kind: kind.to_owned(),
+                    labels,
+                    machine: None,
+                    restored: tab.scrollback_content.clone(),
+                    attach_only: false,
+                    expected_machine_target: None,
+                    launch_guard: None,
+                };
+                host.open(spec, size)
+            }
+            None => {
+                #[cfg(test)]
+                let command = if self.live || self.test_zdotdir.is_some() {
+                    launch.command
+                } else {
+                    test_shell_command(launch.command)
+                };
+                #[cfg(not(test))]
+                let command = launch.command;
+                #[cfg(test)]
+                if let Some(zdotdir) = &self.test_zdotdir {
+                    launch.env.insert("ZDOTDIR".to_owned(), zdotdir.to_string_lossy().into_owned());
+                }
+                let options = SpawnOptions {
+                    command,
+                    env: launch.env.into_iter().collect(),
+                    cwd: Some(PathBuf::from(cwd)),
+                    restored_scrollback: tab.scrollback_content.clone(),
+                    ..Default::default()
+                };
+                let (terminal, events, pending) = Terminal::spawn_deferred(options, size);
+                cx.background_executor().spawn(async move { pending.start() }).detach();
+                (terminal, events)
+            }
+        };
+        let view = cx.new(|cx| TerminalView::new(terminal, events, cx));
+        let event_worktree = worktree_path.to_owned();
+        let terminal_id = id.clone();
+        cx.subscribe(&view, move |this, _, event: &TerminalViewEvent, cx| {
+            this.on_terminal_event(&event_worktree, &terminal_id, event, cx)
+        })
+        .detach();
+        self.terminals.insert((worktree_path.to_owned(), id), view.clone());
+        Some(view)
+    }
+}
+
+/// Merge every tab from a detached window's pane tree back into the first pane
+/// of its worktree's primary tree (skipping any duplicate tab ids).
+fn merge_detached_tabs(primary: PaneNode, detached: PaneNode) -> PaneNode {
+    let Some(target_pane_id) = primary.all_panes().first().map(|p| p.id.clone()) else {
+        return detached;
+    };
+    let existing_ids: HashSet<String> =
+        primary.all_panes().into_iter().flat_map(|p| p.tabs.iter().map(|t| t.id.clone())).collect();
+    let incoming: Vec<PaneTab> = detached
+        .all_panes()
+        .into_iter()
+        .flat_map(|p| p.tabs.iter().cloned())
+        .filter(|t| !existing_ids.contains(&t.id))
+        .collect();
+    if incoming.is_empty() {
+        return primary;
+    }
+    primary.updating_pane(&target_pane_id, &|pane| {
+        let mut pane = pane.clone();
+        if let Some(last) = incoming.last() {
+            pane.selected_tab_id = Some(last.id.clone());
+        }
+        pane.tabs.extend(incoming.clone());
+        pane
+    })
 }
 
 /// The writing of a snapshot of the session state.
@@ -5162,9 +4698,8 @@ impl Render for AppView {
             } else {
                 let matches = palette.matches(&is_available, cx);
                 let query = palette.input.read(cx).value().to_string();
-                palette
-                    .render(&matches, &query, self.keybinding_overrides.as_ref(), &mut pick)
-                    .into_any_element()
+                let overrides = self.core.read(cx).keybinding_overrides.clone();
+                palette.render(&matches, &query, overrides.as_ref(), &mut pick).into_any_element()
             };
             deferred(anchored().position(point(left, px(90.))).child(list)).with_priority(1)
         });
@@ -5182,6 +4717,8 @@ impl Render for AppView {
                 .child(div().flex_1().min_w_0().min_h_0().h_full().overflow_hidden().child(cover)),
             None => self.render_worktree_body(body, cx),
         };
+        let is_drag_target =
+            self.core.read(cx).cross_window_drag_target == Some(self.window_handle);
         div()
             .relative()
             .size_full()
@@ -5189,10 +4726,12 @@ impl Render for AppView {
             .flex_col()
             .bg(theme::base())
             .text_color(theme::text())
+            .when(is_drag_target, |el| el.border_2().border_color(theme::blue()))
             .track_focus(&self.focus)
             .capture_key_down(cx.listener(Self::on_key))
             .on_mouse_move(cx.listener(Self::drag_divider))
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.end_divider_drag(cx)))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up_outside))
             .child(self.render_title_bar(cx))
             .child(body)
             .child(self.render_status_bar(cx))
@@ -5203,26 +4742,33 @@ impl Render for AppView {
             .children(self.render_context_menu(cx))
             .children(self.render_repo_menu(cx))
             .children(self.render_file_menu(cx))
-            .children(self.notice.clone().map(|notice| {
-                div()
-                    .id("notice")
-                    .absolute()
-                    .bottom_4()
-                    .right_4()
-                    .max_w(px(480.))
-                    .p_3()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(theme::red())
-                    .bg(theme::surface0())
-                    .text_size(px(12.))
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.notice = None;
-                        cx.notify();
-                    }))
-                    .child(notice)
-            }))
+            .children(self.render_tab_menu(cx))
+            .children(self.notice.clone().or_else(|| self.core.read(cx).notice.clone()).map(
+                |notice| {
+                    div()
+                        .id("notice")
+                        .absolute()
+                        .bottom_4()
+                        .right_4()
+                        .max_w(px(480.))
+                        .p_3()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(theme::red())
+                        .bg(theme::surface0())
+                        .text_size(px(12.))
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.notice = None;
+                            this.core.update(cx, |core, cx| {
+                                core.notice = None;
+                                cx.notify();
+                            });
+                            cx.notify();
+                        }))
+                        .child(notice)
+                },
+            ))
             .children(self.render_dialog(cx))
             .children(self.render_about(window, cx))
     }
@@ -5232,6 +4778,10 @@ impl Render for AppView {
 impl AppView {
     pub(crate) fn is_about_open(&self) -> bool {
         self.about.is_some()
+    }
+
+    pub(crate) fn core_entity(&self) -> Entity<AppCore> {
+        self.core.clone()
     }
 }
 
@@ -5260,22 +4810,22 @@ mod tests {
     #[gpui_kit::test]
     fn the_plus_of_a_pane_opens_what_is_chosen_in_that_pane(cx: &mut TestAppContext) {
         let (_scratch, view, cx) = app_on_repo(cx);
-        let first = view.read_with(cx, |app, _| app.current_pane().unwrap().id.clone());
+        let first = view.read_with(cx, |app, cx| app.current_pane(cx).unwrap().id.clone());
         // A second pane, which is then the one in front.
         view.update_in(cx, |app, window, cx| {
             app.open_tab_of_kind(PaneTabKind::KeymapHelp, false, true, window, cx)
         });
-        view.read_with(cx, |app, _| assert_ne!(app.current_pane().unwrap().id, first));
+        view.read_with(cx, |app, cx| assert_ne!(app.current_pane(cx).unwrap().id, first));
         // Chosen from the first pane's plus, it opens there, in front.
         view.update_in(cx, |app, window, cx| {
             app.open_tab_in_pane(&first, PaneTabKind::HistoryViewer, false, window, cx)
         });
-        view.read_with(cx, |app, _| {
-            let (_, tree) = app.current_tree().unwrap();
+        view.read_with(cx, |app, cx| {
+            let (_, tree) = app.current_tree(cx).unwrap();
             let pane = tree.find_pane(&first).unwrap();
             assert_eq!(pane.tabs.len(), 2);
             assert_eq!(pane.selected_tab().unwrap().kind, PaneTabKind::HistoryViewer);
-            assert_eq!(app.current_pane().unwrap().id, first);
+            assert_eq!(app.current_pane(cx).unwrap().id, first);
         });
     }
 
@@ -5300,25 +4850,27 @@ mod tests {
         // Left to close, the window would leave the app running with
         // nothing on screen and nothing to bring it back.
         let (_scratch, view, cx) = app_on_repo(cx);
-        view.read_with(cx, |app, _| assert!(!app.quitting));
+        view.read_with(cx, |app, cx| assert!(!app.core.read(cx).quitting));
         assert!(!cx.simulate_close(), "the window closes only with the app");
-        view.read_with(cx, |app, _| assert!(app.quitting, "closing the window asks to quit"));
+        view.read_with(cx, |app, cx| {
+            assert!(app.core.read(cx).quitting, "closing the window asks to quit")
+        });
     }
 
     #[gpui_kit::test]
     fn a_worktree_is_put_out_of_the_way_and_brought_back(cx: &mut TestAppContext) {
         let (scratch, view, cx) = app_on_repo(cx);
         let path = scratch.worktree.clone();
-        view.read_with(cx, |app, _| assert!(!app.is_worktree_hidden(&path)));
+        view.read_with(cx, |app, cx| assert!(!app.is_worktree_hidden(&path, cx)));
         view.update(cx, |app, cx| app.set_worktree_hidden(&path, true, cx));
         cx.run_until_parked();
-        view.read_with(cx, |app, _| {
-            assert!(app.is_worktree_hidden(&path));
+        view.read_with(cx, |app, cx| {
+            assert!(app.is_worktree_hidden(&path, cx));
             // Hidden is only where it is listed: it is still the one in front.
             assert_eq!(app.selected.as_deref(), Some(path.as_str()));
         });
         view.update(cx, |app, cx| app.set_worktree_hidden(&path, false, cx));
-        view.read_with(cx, |app, _| assert!(!app.is_worktree_hidden(&path)));
+        view.read_with(cx, |app, cx| assert!(!app.is_worktree_hidden(&path, cx)));
     }
 
     #[gpui_kit::test]
@@ -5328,7 +4880,8 @@ mod tests {
         // terminal underneath.
         let (_scratch, view, cx) = app_on_repo(cx);
         cx.run_until_parked();
-        let terminal = view.read_with(cx, |app, _| app.terminals.values().next().cloned());
+        let terminal =
+            view.read_with(cx, |app, cx| app.core.read(cx).terminals.values().next().cloned());
         let Some(terminal) = terminal else {
             panic!("the shell tab has no terminal");
         };
@@ -5351,8 +4904,9 @@ mod tests {
         assert!(cx.debug_bounds("split-drop-zone-right").is_none());
 
         // They come with a drag of a tab, and go when it is let go.
-        let tab_id = view
-            .read_with(cx, |app, _| app.current_pane().unwrap().selected_tab().unwrap().id.clone());
+        let tab_id = view.read_with(cx, |app, cx| {
+            app.current_pane(cx).unwrap().selected_tab().unwrap().id.clone()
+        });
         let selector: &'static str = format!("tab-{tab_id}").leak();
         let tab = cx.debug_bounds(selector).expect("the tab is drawn").center();
         let size = cx.update(|window, _| window.viewport_size());
@@ -5374,14 +4928,14 @@ mod tests {
         view.update_in(cx, |app, window, cx| {
             app.open_tab_of_kind(PaneTabKind::HistoryViewer, false, false, window, cx);
         });
-        let first = view.read_with(cx, |app, _| app.current_pane().unwrap().id.clone());
+        let first = view.read_with(cx, |app, cx| app.current_pane(cx).unwrap().id.clone());
         view.update_in(cx, |app, window, cx| {
             app.open_tab_of_kind(PaneTabKind::KeymapHelp, false, true, window, cx)
         });
-        let second = view.read_with(cx, |app, _| app.current_pane().unwrap().id.clone());
+        let second = view.read_with(cx, |app, cx| app.current_pane(cx).unwrap().id.clone());
         let layout = |cx: &mut gpui_kit::VisualTestContext| {
-            view.read_with(cx, |app, _| {
-                let (_, tree) = app.current_tree().unwrap();
+            view.read_with(cx, |app, cx| {
+                let (_, tree) = app.current_tree(cx).unwrap();
                 tree.all_panes()
                     .iter()
                     .map(|pane| pane.tabs.iter().map(|tab| tab.kind).collect::<Vec<_>>())
@@ -5389,8 +4943,8 @@ mod tests {
             })
         };
         let tab = |kind: PaneTabKind, cx: &mut gpui_kit::VisualTestContext| {
-            view.read_with(cx, |app, _| {
-                let (_, tree) = app.current_tree().unwrap();
+            view.read_with(cx, |app, cx| {
+                let (_, tree) = app.current_tree(cx).unwrap();
                 let pane = tree
                     .all_panes()
                     .into_iter()
@@ -5430,8 +4984,8 @@ mod tests {
             app.move_tab(&dragged, &second, Some(&before), window, cx)
         });
         assert_eq!(layout(cx), [vec![Shell], vec![HistoryViewer, KeymapHelp]]);
-        view.read_with(cx, |app, _| {
-            let pane = app.current_pane().unwrap();
+        view.read_with(cx, |app, cx| {
+            let pane = app.current_pane(cx).unwrap();
             assert_eq!(pane.id, second);
             assert_eq!(pane.selected_tab().unwrap().kind, HistoryViewer);
         });

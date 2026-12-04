@@ -18,6 +18,7 @@ use tempest_core::subscription::{self, Level, ProviderId, Quota, Status};
 use tempest_core::usage::{self, UsageTokens};
 
 use super::AppView;
+use super::core::AppCore;
 use crate::theme;
 
 /// The height of the status bar.
@@ -77,7 +78,7 @@ fn level_colour(used_percent: u32) -> Hsla {
     }
 }
 
-impl AppView {
+impl AppCore {
     /// Ask each provider how much of its plan is used, if it is time to
     /// (or `force`: the user asked). What is known is shown at once; the
     /// answers follow.
@@ -171,7 +172,9 @@ impl AppView {
         })
         .detach();
     }
+}
 
+impl AppView {
     /// The status bar along the bottom.
     pub(super) fn render_status_bar(&self, cx: &mut Context<Self>) -> AnyElement {
         let mut bar = div()
@@ -189,8 +192,16 @@ impl AppView {
             .text_color(theme::subtext());
 
         // The branch or bookmark, and what has changed on it.
-        let info = self.selected.as_ref().and_then(|path| self.sidebar_info.get(path));
-        if let Some(branch) = info.and_then(|info| info.bookmark_name.clone()) {
+        let (branch, stats, usage_shown) = {
+            let core = self.core.read(cx);
+            let info = self.selected.as_ref().and_then(|path| core.sidebar_info.get(path));
+            (
+                info.and_then(|info| info.bookmark_name.clone()),
+                info.and_then(|info| info.diff_stats).filter(|stats| stats.files_changed > 0),
+                core.usage.clone(),
+            )
+        };
+        if let Some(branch) = branch {
             bar = bar.child(
                 div()
                     .id("status-branch")
@@ -210,9 +221,7 @@ impl AppView {
                     .child(branch),
             );
         }
-        if let Some(stats) =
-            info.and_then(|info| info.diff_stats).filter(|stats| stats.files_changed > 0)
-        {
+        if let Some(stats) = stats {
             bar = bar.child(
                 div()
                     .flex()
@@ -225,10 +234,10 @@ impl AppView {
         bar = bar.child(div().flex_1());
 
         bar = bar.children(self.render_update_pill(cx));
-        bar = bar.children(self.render_lsp_pill());
+        bar = bar.children(self.render_lsp_pill(cx));
         bar = bar.children(self.render_subscription_pills(cx));
 
-        if let Some(shown) = &self.usage
+        if let Some(shown) = &usage_shown
             && let Some(today) = shown.data.daily_totals
         {
             let stale = shown.is_stale;
@@ -265,9 +274,10 @@ impl AppView {
     /// `TEMPEST_DEBUG_CARD=usage` or `=subscriptions` shows that card.
     pub(super) fn render_debug_card(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let which = std::env::var("TEMPEST_DEBUG_CARD").ok()?;
+        let core = self.core.read(cx);
         let shown = match which.as_str() {
             "subscriptions" => {
-                let shown = self.subscriptions.as_ref()?;
+                let shown = core.subscriptions.as_ref()?;
                 subscription_card(
                     &shown.providers,
                     shown.fetched_at,
@@ -276,7 +286,7 @@ impl AppView {
                 )
             }
             _ => {
-                let shown = self.usage.as_ref()?;
+                let shown = core.usage.as_ref()?;
                 let agents = usage::sort_agent_breakdowns(&shown.data.agent_breakdowns);
                 usage_card(
                     "Today's Usage".into(),
@@ -293,7 +303,7 @@ impl AppView {
     /// One pill for the subscriptions that answered: each provider's
     /// fullest window. The card lists every window of every provider.
     fn render_subscription_pills(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let shown = self.subscriptions.as_ref()?;
+        let shown = self.core.read(cx).subscriptions.clone()?;
         let answered: Vec<&Quota> =
             shown.providers.iter().filter(|quota| quota.headline().is_some()).collect();
         let loading = shown.providers.iter().any(|quota| quota.status == Status::Loading);
@@ -408,10 +418,11 @@ impl AppView {
     /// The language servers of the current worktree: how many, a dot for
     /// the worst of their states, and each by name on hover, with the end
     /// of what it has logged. Nothing when none has been asked for.
-    fn render_lsp_pill(&self) -> Option<AnyElement> {
+    fn render_lsp_pill(&self, cx: &gpui_kit::App) -> Option<AnyElement> {
         use tempest_lsp::server::Status;
         let worktree = self.selected.as_ref()?;
-        let servers: Vec<_> = self
+        let core = self.core.read(cx);
+        let servers: Vec<_> = core
             .lsp_states
             .values()
             .filter(|state| &state.workspace_path == worktree)
@@ -435,8 +446,8 @@ impl AppView {
             .hover(|style| style.bg(theme::surface0()).text_color(theme::text()))
             .child(div().size(px(6.)).rounded_full().bg(server_status(worst).1))
             .child(format!("LSP {}", servers.len()));
-        let registry = self.lsp.clone();
-        let memory = self.lsp_memory.clone();
+        let registry = core.lsp.clone();
+        let memory = core.lsp_memory.clone();
         Some(
             HoverCard::new("status-lsp-card")
                 .anchor(Anchor::BottomRight)
@@ -754,7 +765,9 @@ fn subscription_card(
                 .label(if refreshing { "Refreshing" } else { "Refresh" })
                 .disabled(refreshing)
                 .on_click(move |_, _, cx| {
-                    let _ = view.update(cx, |this, cx| this.refresh_subscriptions(true, cx));
+                    let _ = view.update(cx, |this, cx| {
+                        this.core.update(cx, |core, cx| core.refresh_subscriptions(true, cx));
+                    });
                 }),
         );
 
@@ -883,15 +896,17 @@ mod tests {
             total_cost: 1.5,
         };
         view.update(cx, |app, cx| {
-            app.usage = Some(UsageResponse {
-                data: UsageData {
-                    daily_totals: Some(tokens),
-                    agent_breakdowns: BTreeMap::from([("claude".to_owned(), tokens)]),
-                    project_breakdowns: BTreeMap::new(),
-                },
-                is_stale: false,
+            app.core.update(cx, |core, cx| {
+                core.usage = Some(UsageResponse {
+                    data: UsageData {
+                        daily_totals: Some(tokens),
+                        agent_breakdowns: BTreeMap::from([("claude".to_owned(), tokens)]),
+                        project_breakdowns: BTreeMap::new(),
+                    },
+                    is_stale: false,
+                });
+                cx.notify();
             });
-            cx.notify();
         });
         cx.run_until_parked();
         cx.update(|window, cx| window.draw(cx).clear(cx));
@@ -933,7 +948,9 @@ mod tests {
             eprintln!("skipped: python3 is not installed");
             return;
         };
-        view.update(cx, |app, _| app.lsp = Some(registry.clone()));
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| core.lsp = Some(registry.clone()));
+        });
         let file = format!("{}/notes.txt", scratch.worktree);
         view.update_in(cx, |app, window, cx| app.open_file(&file, None, None, window, cx));
         // The stand-in logs a line once it is up.
@@ -942,16 +959,20 @@ mod tests {
                 && registry.ready_process(&scratch.worktree, "plaintext").is_some()
         });
         view.update(cx, |app, cx| {
-            for state in registry.states() {
-                app.lsp_states.insert(state.id.clone(), state);
-            }
-            app.sample_lsp_memory(cx);
-            cx.notify();
+            app.core.update(cx, |core, cx| {
+                for state in registry.states() {
+                    core.lsp_states.insert(state.id.clone(), state);
+                }
+                core.watch_lsp_memory(cx);
+                cx.notify();
+            });
         });
         // The first sample comes one interval later.
         cx.executor().advance_clock(tempest_lsp::memory::SAMPLE_INTERVAL);
         super::super::test_support::eventually(cx, "the server's memory is sampled", |cx| {
-            view.read_with(cx, |app, _| app.lsp_memory.values().any(|shown| shown != "—"))
+            view.read_with(cx, |app, cx| {
+                app.core.read(cx).lsp_memory.values().any(|shown| shown != "—")
+            })
         });
         cx.run_until_parked();
         cx.update(|window, cx| window.draw(cx).clear(cx));

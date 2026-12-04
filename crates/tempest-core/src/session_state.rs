@@ -78,6 +78,78 @@ pub struct FileTreeSessionState {
     pub auto_reveal: Option<bool>,
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// Saved window geometry, in display-relative coordinates (matching GPUI's
+/// `WindowBounds`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowFrameState {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub maximized: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub fullscreen: bool,
+}
+
+impl WindowFrameState {
+    /// Whether the frame has finite coordinates and a usable size.
+    pub fn is_valid(&self) -> bool {
+        self.x.is_finite()
+            && self.y.is_finite()
+            && self.width.is_finite()
+            && self.height.is_finite()
+            && self.width >= 320.0
+            && self.height >= 240.0
+    }
+}
+
+/// One open Tempest window. Kept under the top-level `windows` key so builds
+/// without multi-window (and tempest2) ignore it as an unknown key and carry
+/// it across saves without losing it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowSessionState {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "workspacePath")]
+    pub worktree_path: Option<String>,
+    /// True when this window holds tabs popped out from `worktree_path` into
+    /// their own pane tree (`pane_tree`) rather than owning the worktree's
+    /// primary tree under `workspaces`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub detached: bool,
+    /// Present for detached windows, whose tabs live outside `workspaces[worktree_path]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pane_tree: Option<PaneNodeState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame: Option<WindowFrameState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_uuid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidebar_visible: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidebar_width: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_panel_visible: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_panel_width: Option<f32>,
+}
+
+/// Read windows one by one so a single unreadable entry does not lose the rest.
+fn lenient_windows<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<WindowSessionState>>, D::Error> {
+    let raw = Option::<Vec<Value>>::deserialize(deserializer)?;
+    Ok(raw.map(|items| {
+        items.into_iter().filter_map(|item| serde_json::from_value(item).ok()).collect()
+    }))
+}
+
 /// Read worktrees one by one, so one unreadable layout does not lose the rest.
 fn lenient_worktrees<'de, D: Deserializer<'de>>(
     deserializer: D,
@@ -109,6 +181,13 @@ pub struct SessionState {
     /// `worktrees` so saving a pane layout cannot overwrite it.
     #[serde(default, skip_serializing_if = "Option::is_none", rename = "recentFilesByWorkspace")]
     pub recent_files_by_worktree: Option<BTreeMap<String, Vec<String>>>,
+    /// Open windows (frame, display, worktree, and detached panes).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_windows"
+    )]
+    pub windows: Option<Vec<WindowSessionState>>,
     /// Keys this version does not interpret, written back as read.
     #[serde(flatten)]
     pub unknown: Map<String, Value>,
@@ -125,6 +204,7 @@ impl SessionState {
             hidden_worktree_paths: None,
             file_tree: None,
             recent_files_by_worktree: None,
+            windows: None,
             unknown: Map::new(),
         }
     }
@@ -169,6 +249,19 @@ impl SessionState {
                 expanded.retain(|path| is_known_path(path));
             }
             file_tree.cursor = file_tree.cursor.take().filter(|cursor| is_known_cursor(cursor));
+        }
+        if let Some(windows) = &mut filtered.windows {
+            windows.retain_mut(|window| {
+                if let Some(path) = window.worktree_path.as_deref()
+                    && !known.contains(path)
+                {
+                    if window.detached {
+                        return false;
+                    }
+                    window.worktree_path = None;
+                }
+                true
+            });
         }
         filtered
     }
@@ -259,6 +352,23 @@ impl SessionStateStore {
             hidden.retain(|path| exists(path));
             cleaned |= hidden.len() != before;
         }
+        if let Some(windows) = &mut state.windows {
+            let before = windows.len();
+            let mut mutated = false;
+            windows.retain_mut(|window| {
+                if let Some(path) = window.worktree_path.as_deref()
+                    && !exists(path)
+                {
+                    if window.detached {
+                        return false;
+                    }
+                    window.worktree_path = None;
+                    mutated = true;
+                }
+                true
+            });
+            cleaned |= mutated || windows.len() != before;
+        }
 
         self.dirty |= cleaned;
         self.state = Some(state);
@@ -272,6 +382,16 @@ impl SessionStateStore {
 
     pub fn set_selected_worktree_path(&mut self, path: &str) {
         self.ensure().selected_worktree_path = Some(path.to_owned());
+    }
+
+    pub fn save_windows(&mut self, windows: Vec<WindowSessionState>) {
+        let state = self.ensure();
+        state.windows = (!windows.is_empty()).then_some(windows);
+        state.saved_at = now_iso();
+    }
+
+    pub fn windows(&self) -> &[WindowSessionState] {
+        self.state.as_ref().and_then(|state| state.windows.as_deref()).unwrap_or_default()
     }
 
     pub fn save_pane_state(&mut self, worktree_path: &str, pane_tree: PaneNodeState) {
@@ -376,6 +496,21 @@ impl SessionStateStore {
             state.selected_worktree_path = None;
             changed = true;
         }
+        if let Some(windows) = &mut state.windows {
+            let before = windows.len();
+            windows.retain_mut(|window| {
+                if window.worktree_path.as_deref() == Some(worktree_path) {
+                    if window.detached {
+                        changed = true;
+                        return false;
+                    }
+                    window.worktree_path = None;
+                    changed = true;
+                }
+                true
+            });
+            changed |= windows.len() != before;
+        }
         self.dirty |= changed;
     }
 
@@ -399,6 +534,11 @@ impl SessionStateStore {
         if let Some(state) = &mut self.state {
             for worktree in state.worktrees.values_mut() {
                 worktree.pane_tree.for_each_tab_mut(&mut update);
+            }
+            for window in state.windows.iter_mut().flatten() {
+                if let Some(tree) = &mut window.pane_tree {
+                    tree.for_each_tab_mut(&mut update);
+                }
             }
         }
     }
@@ -450,12 +590,19 @@ impl SessionStateStore {
         extracted
     }
 
-    /// Every terminal id referenced by a saved tab.
+    /// Every terminal id referenced by a saved tab (including detached windows).
     pub fn terminal_ids(&self) -> BTreeSet<String> {
-        self.all_pane_states()
+        let mut ids: BTreeSet<String> = self
+            .all_pane_states()
             .flat_map(|(_, tree)| tree.tabs())
             .filter_map(|tab| tab.terminal_id.clone())
-            .collect()
+            .collect();
+        for window in self.windows() {
+            if let Some(tree) = &window.pane_tree {
+                ids.extend(tree.tabs().into_iter().filter_map(|tab| tab.terminal_id.clone()));
+            }
+        }
+        ids
     }
 
     /// Follow a worktree whose directory was renamed.
@@ -473,6 +620,11 @@ impl SessionStateStore {
         for path in state.hidden_worktree_paths.iter_mut().flatten() {
             if path == old_path {
                 *path = new_path.to_owned();
+            }
+        }
+        for window in state.windows.iter_mut().flatten() {
+            if window.worktree_path.as_deref() == Some(old_path) {
+                window.worktree_path = Some(new_path.to_owned());
             }
         }
         self.dirty = true;
@@ -841,5 +993,141 @@ mod tests {
         )
         .unwrap();
         assert_eq!(raw["fromANewerBuild"], json!({ "keep": "me" }));
+    }
+
+    #[test]
+    fn windows_persist_migrate_prune_and_stay_compatible() {
+        let fixture = Fixture::new();
+        let w1 = fixture.worktree("w1");
+        let w2 = fixture.worktree("w2");
+        let w2_renamed = fixture.worktree("w2-renamed");
+        let doomed = fixture.worktree("doomed");
+        let mut store = fixture.store();
+        store.save_pane_state(&w1, leaf(json!([shell("t-main")])));
+        store.save_pane_state(&w2, leaf(json!([shell("t-w2")])));
+        store.set_selected_worktree_path(&w1);
+        store.save_windows(vec![
+            WindowSessionState {
+                id: "win-1".to_owned(),
+                worktree_path: Some(w1.clone()),
+                detached: false,
+                pane_tree: None,
+                frame: Some(WindowFrameState {
+                    x: 100.0,
+                    y: 50.0,
+                    width: 1400.0,
+                    height: 900.0,
+                    maximized: false,
+                    fullscreen: false,
+                }),
+                display_uuid: Some("display-a".to_owned()),
+                sidebar_visible: Some(true),
+                sidebar_width: Some(260.0),
+                session_panel_visible: Some(false),
+                session_panel_width: Some(320.0),
+            },
+            WindowSessionState {
+                id: "win-2".to_owned(),
+                worktree_path: Some(w2.clone()),
+                detached: true,
+                pane_tree: Some(leaf(json!([shell("t-detached")]))),
+                frame: Some(WindowFrameState {
+                    x: 1600.0,
+                    y: 40.0,
+                    width: 1200.0,
+                    height: 800.0,
+                    maximized: false,
+                    fullscreen: false,
+                }),
+                display_uuid: Some("display-b".to_owned()),
+                sidebar_visible: Some(false),
+                sidebar_width: None,
+                session_panel_visible: None,
+                session_panel_width: None,
+            },
+            WindowSessionState {
+                id: "win-doomed-detached".to_owned(),
+                worktree_path: Some(doomed.clone()),
+                detached: true,
+                pane_tree: Some(leaf(json!([shell("t-doomed")]))),
+                frame: None,
+                display_uuid: None,
+                sidebar_visible: None,
+                sidebar_width: None,
+                session_panel_visible: None,
+                session_panel_width: None,
+            },
+            WindowSessionState {
+                id: "win-doomed-primary".to_owned(),
+                worktree_path: Some(doomed.clone()),
+                detached: false,
+                pane_tree: None,
+                frame: None,
+                display_uuid: None,
+                sidebar_visible: None,
+                sidebar_width: None,
+                session_panel_visible: None,
+                session_panel_width: None,
+            },
+        ]);
+
+        // terminal_ids includes detached window tabs so scrollback/purge keep them alive.
+        let ids: Vec<String> = store.terminal_ids().into_iter().collect();
+        assert_eq!(ids, ["t-detached", "t-doomed", "t-main", "t-w2"]);
+
+        // update_unseen_done and update_shell_cwds reach detached windows too.
+        assert!(store.update_unseen_done(&HashSet::from(["t-detached".to_owned()])));
+        store.update_shell_cwds(&HashMap::from([("t-detached".to_owned(), "/tmp/det".to_owned())]));
+        store.migrate_worktree_path(&w2, &w2_renamed);
+        store.flush().unwrap();
+
+        // Remove the doomed directory before reload: detached window for it drops,
+        // primary window keeps its slot with worktree_path cleared.
+        std::fs::remove_dir(&doomed).unwrap();
+        let reloaded = fixture.reloaded();
+        let windows = reloaded.windows();
+        assert_eq!(windows.len(), 3);
+        assert_eq!(windows[0].id, "win-1");
+        assert_eq!(windows[0].display_uuid.as_deref(), Some("display-a"));
+        assert_eq!(windows[1].id, "win-2");
+        assert_eq!(windows[1].worktree_path.as_deref(), Some(w2_renamed.as_str()));
+        let detached_tab = &windows[1].pane_tree.as_ref().unwrap().tabs()[0];
+        assert_eq!(detached_tab.unseen_done, Some(true));
+        assert_eq!(detached_tab.shell_cwd.as_deref(), Some("/tmp/det"));
+        assert_eq!(windows[2].id, "win-doomed-primary");
+        assert_eq!(windows[2].worktree_path, None);
+
+        // Version stays 1 and legacy top-level keys stay intact for older builds / tempest2.
+        let raw: Value = serde_json::from_slice(
+            &std::fs::read(fixture.dir.path().join("session-state.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(raw["version"], 1);
+        assert_eq!(raw["selectedWorkspacePath"], w1);
+        assert!(raw["workspaces"].is_object());
+        assert!(raw["windows"].is_array());
+    }
+
+    #[test]
+    fn lenient_windows_skips_corrupt_entries_and_forget_drops_detached() {
+        let fixture = Fixture::new();
+        let w1 = fixture.worktree("w1");
+        let file = json!({
+            "version": 1,
+            "workspaces": {
+                &w1: { "workspacePath": &w1, "paneTree": leaf(json!([shell("t1")])) },
+            },
+            "windows": [
+                { "id": "ok", "workspacePath": &w1, "detached": true, "paneTree": leaf(json!([shell("t2")])) },
+                { "notAnId": 42 },
+            ],
+        });
+        std::fs::write(fixture.dir.path().join("session-state.json"), file.to_string()).unwrap();
+        let mut store = fixture.reloaded();
+        assert_eq!(store.windows().len(), 1);
+        assert_eq!(store.windows()[0].id, "ok");
+
+        store.forget_worktree(&w1);
+        assert!(store.windows().is_empty());
     }
 }

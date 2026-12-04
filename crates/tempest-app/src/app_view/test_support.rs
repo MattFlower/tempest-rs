@@ -104,13 +104,36 @@ fn app_on_repo_with_root(
         cx.add_window_view(|window, cx| AppView::with_paths(paths, false, window, cx))
     };
     eventually(cx, "the repository is listed", |cx| {
-        view.read_with(cx, |app, _| !app.repos.is_empty())
+        view.read_with(cx, |app, cx| !app.core.read(cx).repos.is_empty())
     });
     // No test may start an agent by leaving the default in place.
-    view.read_with(cx, |app, _| {
-        assert_eq!(app.config.default_pane_kind, Some(tempest_core::types::PaneTabKind::Shell))
+    view.read_with(cx, |app, cx| {
+        assert_eq!(
+            app.core.read(cx).config.default_pane_kind,
+            Some(tempest_core::types::PaneTabKind::Shell)
+        )
     });
     view.update_in(cx, |app, window, cx| app.select_worktree(&worktree, window, cx));
     cx.run_until_parked();
     (Scratch { _dir: dir, config, repo, worktree }, view, cx)
+}
+
+/// Add a second git worktree (`branch_name`) to `scratch.repo`, reload the app's
+/// worktree list, and return the new worktree's canonical path.
+pub(super) fn add_second_worktree(
+    scratch: &Scratch,
+    branch_name: &str,
+    view: &Entity<AppView>,
+    cx: &mut VisualTestContext,
+) -> String {
+    let wt_dir = scratch._dir.path().canonicalize().unwrap().join(format!("wt-{branch_name}"));
+    git(&scratch.repo, &["worktree", "add", "-q", "-b", branch_name, &wt_dir.to_string_lossy()]);
+    let wt_path = wt_dir.canonicalize().unwrap().to_string_lossy().into_owned();
+    view.update(cx, |app, cx| app.refresh_worktrees(cx));
+    eventually(cx, "second worktree is listed", |cx| {
+        view.read_with(cx, |app, cx| {
+            app.core.read(cx).worktrees.values().flatten().any(|w| w.path == wt_path)
+        })
+    });
+    wt_path
 }

@@ -24,6 +24,7 @@ use tempest_hc::{HcEvent, HcTerminal, labels};
 use tempest_term::hosted::{LABEL_KIND, LABEL_TERMINAL, LABEL_WORKTREE};
 
 use super::AppView;
+use super::core::AppCore;
 use crate::{native, theme};
 
 /// The turn the user last looked at, kept with the terminal in herdr-core
@@ -240,7 +241,7 @@ impl Hosted {
     }
 }
 
-impl AppView {
+impl AppCore {
     /// Replace what is known with a fresh list from the core.
     pub(super) fn apply_hosted_snapshot(
         &mut self,
@@ -371,10 +372,21 @@ impl AppView {
     }
 
     fn has_local_tab_with_terminal(&self, terminal_id: &str) -> bool {
-        self.trees.iter().any(|(path, tree)| {
+        let in_primary = self.trees.iter().any(|(path, tree)| {
             !tempest_core::hosts::is_host_path(path)
                 && tree.all_panes().into_iter().any(|pane| {
                     pane.tabs.iter().any(|tab| tab.terminal_id.as_deref() == Some(terminal_id))
+                })
+        });
+        if in_primary {
+            return true;
+        }
+        self.windows.iter().any(|w| {
+            w.worktree.as_deref().is_some_and(|path| !tempest_core::hosts::is_host_path(path))
+                && w.detached_tree.as_ref().is_some_and(|tree| {
+                    tree.all_panes().into_iter().any(|pane| {
+                        pane.tabs.iter().any(|tab| tab.terminal_id.as_deref() == Some(terminal_id))
+                    })
                 })
         })
     }
@@ -849,19 +861,24 @@ impl AppView {
         .detach();
     }
 
-    fn now_ms(&self) -> u64 {
+    pub(super) fn now_ms(&self) -> u64 {
         self.started.elapsed().as_millis() as u64
     }
 
-    fn notifications_config(&self) -> tempest_core::config::ResolvedNotificationsConfig {
+    pub(super) fn notifications_config(&self) -> tempest_core::config::ResolvedNotificationsConfig {
         NotificationsConfig::resolve(self.config.notifications.as_ref())
     }
 
     /// Who is in a terminal, for the text of a notification.
     fn subject_of(&self, terminal_id: &str, hosted: &Hosted) -> Subject {
-        let tab = self.trees.values().flat_map(|tree| tree.all_panes()).find_map(|pane| {
-            pane.tabs.iter().find(|tab| tab.terminal_id.as_deref() == Some(terminal_id))
-        });
+        let tab = self
+            .trees
+            .values()
+            .chain(self.windows.iter().filter_map(|w| w.detached_tree.as_ref()))
+            .flat_map(|tree| tree.all_panes())
+            .find_map(|pane| {
+                pane.tabs.iter().find(|tab| tab.terminal_id.as_deref() == Some(terminal_id))
+            });
         let worktree_name = self
             .worktrees
             .values()
@@ -980,13 +997,31 @@ impl AppView {
         if let Some(subject) = self.run_terminal_subject(terminal_id) {
             return subject;
         }
-        let located = self.trees.iter().find_map(|(path, tree)| {
-            tree.all_panes().into_iter().find_map(|pane| {
-                let tab =
-                    pane.tabs.iter().find(|tab| tab.terminal_id.as_deref() == Some(terminal_id))?;
-                Some((path.as_str(), tab))
+        let located = self
+            .trees
+            .iter()
+            .find_map(|(path, tree)| {
+                tree.all_panes().into_iter().find_map(|pane| {
+                    let tab = pane
+                        .tabs
+                        .iter()
+                        .find(|tab| tab.terminal_id.as_deref() == Some(terminal_id))?;
+                    Some((path.as_str(), tab))
+                })
             })
-        });
+            .or_else(|| {
+                self.windows.iter().find_map(|w| {
+                    let path = w.worktree.as_deref()?;
+                    let tree = w.detached_tree.as_ref()?;
+                    tree.all_panes().into_iter().find_map(|pane| {
+                        let tab = pane
+                            .tabs
+                            .iter()
+                            .find(|tab| tab.terminal_id.as_deref() == Some(terminal_id))?;
+                        Some((path, tab))
+                    })
+                })
+            });
         let Some((worktree_path, tab)) = located else {
             return Subject::default();
         };
@@ -1079,6 +1114,19 @@ impl AppView {
                 }
             }
         }
+        for record in &self.windows {
+            if let (Some(worktree), Some(tree)) =
+                (record.worktree.as_deref(), record.detached_tree.as_ref())
+            {
+                for pane in tree.all_panes() {
+                    for tab in &pane.tabs {
+                        if let Some(id) = tab.terminal_id.as_deref() {
+                            keep_if_disconnected_host(worktree, id);
+                        }
+                    }
+                }
+            }
+        }
         if let Some(session) = &self.session {
             for (worktree, state) in session.all_pane_states() {
                 for tab in state.tabs() {
@@ -1129,339 +1177,34 @@ impl AppView {
         }
     }
 
-    /// Bring a terminal's tab forward, in its worktree, at the next frame:
-    /// a click on its notification.
-    pub fn focus_terminal(&mut self, terminal_id: String, cx: &mut Context<Self>) {
-        self.focus_request = Some(terminal_id);
-        cx.notify();
-    }
-
-    /// Reveal a terminal tab by leaving overlays and Git/jj view and clearing
-    /// any conflicting pane maximization.
-    pub(super) fn reveal_terminal_tab(
-        &mut self,
-        path: &str,
-        pane_id: &str,
-        tab_id: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.set_code_review_open(false, window, cx);
-        self.managing = None;
-        self.scheduled_work = None;
-        self.vcs_mode.remove(path);
-        if self.maximized_panes.get(path).is_some_and(|maximized| maximized != pane_id) {
-            self.maximized_panes.remove(path);
-        }
-        self.select_worktree(path, window, cx);
-        self.select_tab(pane_id, tab_id, window, cx);
-    }
-
-    /// Bring forward the tab `focus_request` names. Its worktree may not
-    /// have been opened this run (a notification can be about any terminal
-    /// herdr-core holds), and at launch, when the click on a banner is what
-    /// started Tempest, nothing is loaded yet: the request waits for that.
-    pub(super) fn answer_focus_request(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(terminal_id) = self.focus_request.take() else {
+    /// Route a notification click or `tempest.focus` request to the window
+    /// that owns `terminal_id` (or its worktree), falling back to the active
+    /// or first window.
+    pub(crate) fn route_focus_terminal(&mut self, terminal_id: String, cx: &mut Context<Self>) {
+        let target_record = self
+            .window_owning_terminal(&terminal_id)
+            .or_else(|| {
+                let path = self
+                    .locate_run_terminal(&terminal_id)
+                    .map(|(p, _)| p)
+                    .or_else(|| self.locate_terminal(&terminal_id).map(|(p, _, _)| p))
+                    .or_else(|| self.hosted.get(&terminal_id).map(|h| h.worktree.clone()));
+                path.as_deref().and_then(|p| self.primary_window_for_worktree(p))
+            })
+            .or_else(|| self.active_or_first_window());
+        let Some((handle, view)) = target_record.map(|w| (w.handle, w.view.clone())) else {
             return;
         };
-        if self.manager.is_none() {
-            self.focus_request = Some(terminal_id);
-            return;
-        }
-        if let Some((path, run_tab_id)) = self.locate_run_terminal(&terminal_id) {
-            // A full-window modal (Settings, dialog, About) covers the Run pane;
-            // hold the reveal until the modal closes rather than withdrawing the
-            // banner behind it.
-            if self.has_blocking_overlay() {
-                self.focus_request = Some(terminal_id);
-                return;
-            }
-            if !self.worktrees.values().flatten().any(|w| w.path == path) {
-                self.forget_run_pane(&path, cx);
-                return;
-            }
-            self.reveal_run_tab(&path, &run_tab_id, window, cx);
-            if window.is_window_active() {
-                self.mark_terminal_seen(&terminal_id, cx);
-            }
-            return;
-        }
-        let mut found = self.locate_terminal(&terminal_id);
-        let worktree = self.hosted.get(&terminal_id).map(|hosted| hosted.worktree.clone());
-        if found.is_none()
-            && let Some(path) = &worktree
-        {
-            self.ensure_worktree_tree(path, cx);
-            found = self.locate_terminal(&terminal_id);
-        }
-        match (found, worktree) {
-            (Some((path, pane_id, tab_id)), _) => {
-                self.reveal_terminal_tab(&path, &pane_id, &tab_id, window, cx);
-                if window.is_window_active() {
-                    self.mark_terminal_seen(&terminal_id, cx);
-                }
-            }
-            // The worktree is there, but no tab shows this terminal.
-            (None, Some(path)) if self.trees.contains_key(&path) => {
-                self.set_code_review_open(false, window, cx);
-                self.managing = None;
-                self.scheduled_work = None;
-                self.vcs_mode.remove(&path);
-                self.select_worktree(&path, window, cx);
-            }
-            (None, _) => {}
-        }
-    }
-
-    /// Development aid: post a notification about the selected
-    /// worktree's last terminal tab, as a program in it would
-    /// (TEMPEST_SMOKE_NOTIFY).
-    pub fn post_smoke_notification(&mut self, cx: &mut Context<Self>) {
-        let terminal_id = self.current_tree().and_then(|(_, tree)| {
-            tree.all_panes()
-                .into_iter()
-                .flat_map(|pane| pane.tabs.iter().filter_map(|tab| tab.terminal_id.clone()))
-                .last()
-        });
-        let Some(terminal_id) = terminal_id else {
-            eprintln!("tempest: TEMPEST_SMOKE_NOTIFY found no terminal to notify about");
-            return;
-        };
-        let identifier =
-            self.attention.terminal_notification_identifier(&terminal_id, self.now_ms());
-        if let Some(evicted) = self.attention.record_osc_delivered(&terminal_id, identifier.clone())
-        {
-            self.perform(vec![evicted], cx);
-        }
-        native::post_notification(&identifier, "Tempest", "A test notification: click it", cx);
-    }
-
-    /// Show the agent that has waited longest for the user, preferring
-    /// those that need input.
-    pub(super) fn go_to_next_waiting(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let waiting = self.attention.waiting();
-        let Some(next) = waiting
-            .iter()
-            .find(|agent| !self.attention.is_looking_at(&agent.terminal_id))
-            .or(waiting.first())
-        else {
-            return;
-        };
-        let terminal_id = next.terminal_id.clone();
-        let mut found = self.locate_terminal(&terminal_id);
-        if found.is_none()
-            && let Some(worktree) = self.hosted.get(&terminal_id).map(|h| h.worktree.clone())
-        {
-            self.ensure_worktree_tree(&worktree, cx);
-            found = self.locate_terminal(&terminal_id);
-        }
-        let Some((path, pane_id, tab_id)) = found else {
-            return;
-        };
-        self.reveal_terminal_tab(&path, &pane_id, &tab_id, window, cx);
-    }
-
-    /// The sidebar's list of agents doing or wanting something, most
-    /// urgent first. Clicking one goes to it.
-    pub(super) fn render_attention_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let now = self.now_ms();
-        let silenced = self.notifications_config().silenced;
-        let mut list =
-            div().id("attention-list").flex_1().overflow_y_scroll().p_2().flex().flex_col().gap_1();
-        let active = self.attention.active();
-        if active.is_empty() {
-            list = list.child(
-                div().p_2().text_color(theme::overlay()).child("No agents need you right now."),
-            );
-        }
-        for agent in active {
-            let terminal_id = agent.terminal_id.clone();
-            let state = match agent.state {
-                Activity::NeedsInput => "Needs input",
-                Activity::DoneUnseen => "Finished",
-                Activity::Working => "Working",
-                Activity::Idle => "Idle",
-            };
-            list = list.child(
-                div()
-                    .id(SharedString::from(format!("attention-{}", agent.terminal_id)))
-                    .px_2()
-                    .py_1p5()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .hover(|style| style.bg(theme::surface0()))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.focus_request = Some(terminal_id.clone());
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .size(px(7.))
-                            .flex_none()
-                            .rounded_full()
-                            .bg(activity_color(agent.state)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .overflow_hidden()
-                            .child(div().truncate().child(agent.subject.agent_display()))
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_size(px(11.))
-                                    .text_color(theme::overlay())
-                                    .child(agent.subject.worktree_display()),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_size(px(11.))
-                            .text_color(theme::subtext())
-                            .child(format!("{state} · {}", elapsed(agent.since, now))),
-                    ),
-            );
-        }
-        let link = |id: &'static str, label: &'static str| {
-            div()
-                .id(id)
-                .cursor_pointer()
-                .text_color(theme::subtext())
-                .hover(|style| style.text_color(theme::text()))
-                .child(label)
-        };
-        div()
-            .w_full()
-            .flex_none()
-            .h_full()
-            .flex()
-            .flex_col()
-            .bg(theme::crust())
-            .border_r_1()
-            .border_color(theme::surface0())
-            .child(
-                div()
-                    .px_4()
-                    .pt_3()
-                    .pb_2()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .text_size(px(11.))
-                    .child(div().flex_1().text_color(theme::overlay()).child("ATTENTION"))
-                    .child(
-                        link("attention-silence", if silenced { "Unsilence" } else { "Silence" })
-                            .on_click(cx.listener(|this, _, _, cx| this.toggle_silence(cx))),
-                    ),
-            )
-            .child(list)
-    }
-
-    /// Quit, asking first if that would stop something that is busy.
-    ///
-    /// With sessions kept on quit (the default) nothing stops: they run on
-    /// in herdr-core. With `sessionsOnQuit: "stop"`, working agents and
-    /// running commands would be killed, so the user chooses.
-    pub(crate) fn request_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if std::mem::replace(&mut self.quitting, true) {
-            return;
-        }
-        let Some(host) = self.host.clone() else {
-            // Without herdr-core the terminals live in this process and
-            // nothing reports whether they are busy.
-            cx.quit();
-            return;
-        };
-        let stopping = self.sessions_on_quit == SessionsOnQuit::Stop;
-        cx.spawn_in(window, async move |this, cx| {
-            let hosted = cx
-                .background_executor()
-                .spawn(async move { host.hosted().unwrap_or_default() })
-                .await;
-            // Stopping is for what runs on this machine. What runs on a
-            // host stays, whatever the setting: it is ended by closing its tab.
-            let hosted: BTreeMap<String, HcTerminal> = hosted
-                .into_iter()
-                .filter(|(_, terminal)| {
-                    !stopping || !tempest_term::hosted::is_remote(&terminal.address)
-                })
-                .collect();
-            let is_agent = |terminal: &HcTerminal| {
-                matches!(
-                    terminal.labels.get(LABEL_KIND).map(String::as_str),
-                    Some("claude" | "codex" | "pi" | "antigravity")
-                )
-            };
-            let agents = hosted
-                .values()
-                .filter(|terminal| is_agent(terminal))
-                .filter(|terminal| terminal.reported_state() == Some("working"))
-                .count();
-            let commands = hosted
-                .values()
-                .filter(|terminal| !is_agent(terminal))
-                .filter(|terminal| {
-                    terminal.foreground.as_ref().is_some_and(|program| !is_shell_name(&program.name))
-                })
-                .count();
-
-            let mut choice = if stopping { SessionsOnQuit::Stop } else { SessionsOnQuit::Keep };
-            if stopping && agents + commands > 0 {
-                let detail =
-                    format!("{}. Quitting now will stop them.", describe_busy(agents, commands));
-                let answer = cx.update(|window, cx| {
-                    window.prompt(
-                        gpui_kit::PromptLevel::Warning,
-                        "Stop sessions that are still running?",
-                        Some(&detail),
-                        &["Stop and Quit", "Keep Running and Quit", "Cancel"],
-                        cx,
-                    )
-                });
-                let answer = match answer {
-                    Ok(answer) => answer.await.ok(),
-                    // Never stop busy sessions on a question that could not be asked.
-                    Err(_) => Some(1),
-                };
-                choice = match answer {
-                    Some(0) => SessionsOnQuit::Stop,
-                    Some(1) => SessionsOnQuit::Keep,
-                    _ => {
-                        let _ = this.update(cx, |this, _| {
-                            this.quitting = false;
-                            this.updates.quit_cancelled();
-                        });
-                        return;
-                    }
-                };
-            }
-            let keep_notice = choice == SessionsOnQuit::Keep && !hosted.is_empty();
-            let _ = this.update(cx, |this, cx| {
-                this.sessions_on_quit = choice;
-                if keep_notice {
-                    let count = hosted.len();
-                    native::post_notification(
-                        native::SESSIONS_KEPT_NOTIFICATION,
-                        "Tempest",
-                        &format!(
-                            "{count} {} still running in the background. Reopen Tempest to pick up where you left off, or run `tempest sessions stop --all`.",
-                            if count == 1 { "session is" } else { "sessions are" }
-                        ),
-                        cx,
-                    );
-                }
+        let is_active = self.windows.iter().any(|w| w.handle == handle && w.is_active);
+        cx.defer(move |cx| {
+            let _ = view.update(cx, |v, cx| {
+                v.focus_request = Some(terminal_id);
+                cx.notify();
             });
-            if keep_notice {
-                native::notifications_posted(cx, Duration::from_secs(1)).await;
+            if !is_active {
+                let _ = handle.update(cx, |_, window, _| window.activate_window());
             }
-            let _ = this.update(cx, |_, cx| cx.quit());
-        })
-        .detach();
+        });
     }
 
     /// Apply changed notification settings and save them.
@@ -1508,7 +1251,7 @@ impl AppView {
         terminal: HcTerminal,
         cx: &mut Context<Self>,
     ) {
-        if self.locate_terminal(terminal_id).is_some() {
+        if self.locate_terminal_anywhere(terminal_id).is_some() {
             return;
         }
         let worktree = terminal.labels.get(LABEL_WORKTREE).cloned().unwrap_or_default();
@@ -1526,7 +1269,7 @@ impl AppView {
             if self.session.is_some() {
                 self.ensure_worktree_tree(&worktree, cx);
                 if wants_focus {
-                    self.focus_request = Some(terminal_id.to_owned());
+                    self.route_focus_terminal(terminal_id.to_owned(), cx);
                 }
             }
             return;
@@ -1534,11 +1277,10 @@ impl AppView {
         let Some(tree) = self.trees.get(&worktree) else {
             return;
         };
-        let pane_id = self
-            .focused_panes
-            .get(&worktree)
+        let focused_pane =
+            self.primary_window_for_worktree(&worktree).and_then(|w| w.focused_pane.clone());
+        let pane_id = focused_pane
             .filter(|id| tree.find_pane(id).is_some())
-            .cloned()
             .or_else(|| tree.all_panes().first().map(|pane| pane.id.clone()));
         let Some(pane_id) = pane_id else {
             return;
@@ -1557,7 +1299,7 @@ impl AppView {
         self.drop_closed_terminals(cx);
         self.save_tree(&worktree, cx);
         if wants_focus {
-            self.focus_request = Some(terminal_id.to_owned());
+            self.route_focus_terminal(terminal_id.to_owned(), cx);
         }
     }
 
@@ -1577,38 +1319,82 @@ impl AppView {
         if self.review_sessions.record_session(terminal_id, expected_worktree, session) {
             self.save_review_sessions(cx);
         }
-        let Some(tree) = self.trees.get(expected_worktree) else {
-            return;
-        };
-        let Some((pane_id, tab_id)) = tree.all_panes().into_iter().find_map(|pane| {
-            pane.tabs
-                .iter()
-                .find(|tab| {
-                    tab.terminal_id.as_deref() == Some(terminal_id)
-                        && tab_matches_agent_kind(tab.kind, expected_kind)
-                })
-                .map(|tab| (pane.id.clone(), tab.id.clone()))
-        }) else {
-            return;
-        };
-        let already = tree.find_pane(&pane_id).is_some_and(|pane| {
-            pane.tabs
-                .iter()
-                .any(|tab| tab.id == tab_id && tab.session_id.as_deref() == Some(session))
-        });
-        if already {
-            return;
-        }
-        let tree = tree.updating_pane(&pane_id, &|pane| {
-            let mut pane = pane.clone();
-            if let Some(tab) = pane.tabs.iter_mut().find(|tab| tab.id == tab_id) {
-                tab.session_id = Some(session.to_owned());
+        let mut updated = false;
+        if let Some(tree) = self.trees.get(expected_worktree)
+            && let Some((pane_id, tab_id)) = tree.all_panes().into_iter().find_map(|pane| {
+                pane.tabs
+                    .iter()
+                    .find(|tab| {
+                        tab.terminal_id.as_deref() == Some(terminal_id)
+                            && tab_matches_agent_kind(tab.kind, expected_kind)
+                    })
+                    .map(|tab| (pane.id.clone(), tab.id.clone()))
+            })
+        {
+            let already = tree.find_pane(&pane_id).is_some_and(|pane| {
+                pane.tabs
+                    .iter()
+                    .any(|tab| tab.id == tab_id && tab.session_id.as_deref() == Some(session))
+            });
+            if !already {
+                let tree = tree.updating_pane(&pane_id, &|pane| {
+                    let mut pane = pane.clone();
+                    if let Some(tab) = pane.tabs.iter_mut().find(|tab| tab.id == tab_id) {
+                        tab.session_id = Some(session.to_owned());
+                    }
+                    pane
+                });
+                self.trees.insert(expected_worktree.to_owned(), tree);
+                self.save_tree(expected_worktree, cx);
+                updated = true;
             }
-            pane
-        });
-        self.trees.insert(expected_worktree.to_owned(), tree);
-        self.save_tree(expected_worktree, cx);
-        self.sync_vcs_session(expected_worktree, cx);
+        }
+        // Also check detached windows associated with `expected_worktree`.
+        for record in &mut self.windows {
+            if record.worktree.as_deref() != Some(expected_worktree) {
+                continue;
+            }
+            let Some(tree) = record.detached_tree.as_ref() else {
+                continue;
+            };
+            let Some((pane_id, tab_id)) = tree.all_panes().into_iter().find_map(|pane| {
+                pane.tabs
+                    .iter()
+                    .find(|tab| {
+                        tab.terminal_id.as_deref() == Some(terminal_id)
+                            && tab_matches_agent_kind(tab.kind, expected_kind)
+                    })
+                    .map(|tab| (pane.id.clone(), tab.id.clone()))
+            }) else {
+                continue;
+            };
+            let already = tree.find_pane(&pane_id).is_some_and(|pane| {
+                pane.tabs
+                    .iter()
+                    .any(|tab| tab.id == tab_id && tab.session_id.as_deref() == Some(session))
+            });
+            if !already {
+                let next = tree.updating_pane(&pane_id, &|pane| {
+                    let mut pane = pane.clone();
+                    if let Some(tab) = pane.tabs.iter_mut().find(|tab| tab.id == tab_id) {
+                        tab.session_id = Some(session.to_owned());
+                    }
+                    pane
+                });
+                record.detached_tree = Some(next);
+                updated = true;
+            }
+        }
+        if updated {
+            self.save_windows_state(cx);
+            let views: Vec<_> = self.windows.iter().map(|w| w.view.clone()).collect();
+            let wt = expected_worktree.to_owned();
+            cx.defer(move |cx| {
+                for view in views {
+                    let _ = view.update(cx, |v, cx| v.sync_vcs_session(&wt, cx));
+                }
+            });
+        }
     }
 
     pub(super) fn tab_activity(&self, tab: &PaneTab) -> Option<Activity> {
@@ -1774,6 +1560,461 @@ impl AppView {
     }
 }
 
+impl AppView {
+    /// Bring a terminal's tab forward, in its worktree, at the next frame:
+    /// a click on its notification. Routes to the window that owns the
+    /// terminal or its worktree when multiple windows are open.
+    pub fn focus_terminal(&mut self, terminal_id: String, cx: &mut Context<Self>) {
+        let other_owner = {
+            let core = self.core.read(cx);
+            core.window_owning_terminal(&terminal_id)
+                .or_else(|| {
+                    let path = core
+                        .locate_run_terminal(&terminal_id)
+                        .map(|(p, _)| p)
+                        .or_else(|| core.locate_terminal(&terminal_id).map(|(p, _, _)| p))
+                        .or_else(|| core.hosted.get(&terminal_id).map(|h| h.worktree.clone()));
+                    path.as_deref().and_then(|p| core.primary_window_for_worktree(p))
+                })
+                .filter(|w| w.handle != self.window_handle)
+                .map(|w| w.handle)
+        };
+        if other_owner.is_some() {
+            self.core.update(cx, |core, cx| core.route_focus_terminal(terminal_id, cx));
+            return;
+        }
+        self.focus_request = Some(terminal_id);
+        cx.notify();
+    }
+
+    /// Reveal a terminal tab by leaving overlays and Git/jj view and clearing
+    /// any conflicting pane maximization.
+    pub(super) fn reveal_terminal_tab(
+        &mut self,
+        path: &str,
+        pane_id: &str,
+        tab_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_code_review_open(false, window, cx);
+        self.managing = None;
+        self.scheduled_work = None;
+        self.vcs_mode.remove(path);
+        if self.maximized_panes.get(path).is_some_and(|maximized| maximized != pane_id) {
+            self.maximized_panes.remove(path);
+        }
+        // Only switch worktree if this window isn't already showing the pane
+        // (e.g. a detached window holding `pane_id`).
+        let already_in_this_window =
+            self.current_tree(cx).is_some_and(|(_, tree)| tree.find_pane(pane_id).is_some());
+        if !already_in_this_window {
+            self.select_worktree(path, window, cx);
+        }
+        self.select_tab(pane_id, tab_id, window, cx);
+    }
+
+    /// Bring forward the tab `focus_request` names. Its worktree may not
+    /// have been opened this run (a notification can be about any terminal
+    /// herdr-core holds), and at launch, when the click on a banner is what
+    /// started Tempest, nothing is loaded yet: the request waits for that.
+    pub(super) fn answer_focus_request(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(terminal_id) = self.focus_request.take() else {
+            return;
+        };
+        if self.core.read(cx).manager.is_none() {
+            self.focus_request = Some(terminal_id);
+            return;
+        }
+        // If another window owns this terminal (e.g. a detached window or
+        // another primary window showing its worktree), hand off and activate it.
+        let other_owner = {
+            let core = self.core.read(cx);
+            core.window_owning_terminal(&terminal_id)
+                .filter(|w| w.handle != self.window_handle)
+                .map(|w| w.handle)
+        };
+        if other_owner.is_some() {
+            self.core.update(cx, |core, cx| core.route_focus_terminal(terminal_id, cx));
+            return;
+        }
+        let run_loc = self.core.read(cx).locate_run_terminal(&terminal_id);
+        if let Some((path, run_tab_id)) = run_loc {
+            // If another primary window owns this worktree, route there.
+            let other_primary = self
+                .core
+                .read(cx)
+                .primary_window_for_worktree(&path)
+                .filter(|w| w.handle != self.window_handle);
+            if other_primary.is_some() {
+                self.core.update(cx, |core, cx| core.route_focus_terminal(terminal_id, cx));
+                return;
+            }
+            // A full-window modal (Settings, dialog, About) covers the Run pane;
+            // hold the reveal until the modal closes rather than withdrawing the
+            // banner behind it.
+            if self.has_blocking_overlay() {
+                self.focus_request = Some(terminal_id);
+                return;
+            }
+            let exists = self.core.read(cx).worktrees.values().flatten().any(|w| w.path == path);
+            if !exists {
+                self.core.update(cx, |core, cx| core.forget_run_pane(&path, cx));
+                return;
+            }
+            self.reveal_run_tab(&path, &run_tab_id, window, cx);
+            if window.is_window_active() {
+                self.core.update(cx, |core, cx| core.mark_terminal_seen(&terminal_id, cx));
+            }
+            return;
+        }
+        // Check this window's detached tree first, then primary trees.
+        let local_detached = if self.detached {
+            self.current_tree(cx).and_then(|(path, tree)| {
+                let path = path.to_owned();
+                tree.all_panes().into_iter().find_map(|pane| {
+                    let tab = pane
+                        .tabs
+                        .iter()
+                        .find(|tab| tab.terminal_id.as_deref() == Some(terminal_id.as_str()))?;
+                    Some((path.clone(), pane.id.clone(), tab.id.clone()))
+                })
+            })
+        } else {
+            None
+        };
+        let (found, worktree) = if let Some(loc) = local_detached {
+            (Some(loc), None)
+        } else {
+            self.core.update(cx, |core, cx| {
+                let mut found = core.locate_terminal(&terminal_id);
+                let worktree = core.hosted.get(&terminal_id).map(|hosted| hosted.worktree.clone());
+                if found.is_none()
+                    && let Some(path) = &worktree
+                {
+                    core.ensure_worktree_tree(path, cx);
+                    found = core.locate_terminal(&terminal_id);
+                }
+                (found, worktree)
+            })
+        };
+        // If another primary window owns the target worktree, hand off to it.
+        let target_path = found.as_ref().map(|(p, _, _)| p.as_str()).or(worktree.as_deref());
+        if let Some(path) = target_path
+            && !self.detached
+            && self
+                .core
+                .read(cx)
+                .primary_window_for_worktree(path)
+                .is_some_and(|w| w.handle != self.window_handle)
+        {
+            self.core.update(cx, |core, cx| core.route_focus_terminal(terminal_id, cx));
+            return;
+        }
+        match (found, worktree) {
+            (Some((path, pane_id, tab_id)), _) => {
+                self.reveal_terminal_tab(&path, &pane_id, &tab_id, window, cx);
+                if window.is_window_active() {
+                    self.core.update(cx, |core, cx| core.mark_terminal_seen(&terminal_id, cx));
+                }
+            }
+            // The worktree is there, but no tab shows this terminal.
+            (None, Some(path)) if self.core.read(cx).trees.contains_key(&path) => {
+                self.set_code_review_open(false, window, cx);
+                self.managing = None;
+                self.scheduled_work = None;
+                self.vcs_mode.remove(&path);
+                self.select_worktree(&path, window, cx);
+            }
+            (None, _) => {}
+        }
+    }
+
+    /// Development aid: post a notification about the selected
+    /// worktree's last terminal tab, as a program in it would
+    /// (TEMPEST_SMOKE_NOTIFY).
+    pub fn post_smoke_notification(&mut self, cx: &mut Context<Self>) {
+        let terminal_id = self.current_tree(cx).and_then(|(_, tree)| {
+            tree.all_panes()
+                .into_iter()
+                .flat_map(|pane| pane.tabs.iter().filter_map(|tab| tab.terminal_id.clone()))
+                .last()
+        });
+        let Some(terminal_id) = terminal_id else {
+            eprintln!("tempest: TEMPEST_SMOKE_NOTIFY found no terminal to notify about");
+            return;
+        };
+        self.core.update(cx, |core, cx| {
+            let identifier =
+                core.attention.terminal_notification_identifier(&terminal_id, core.now_ms());
+            if let Some(evicted) =
+                core.attention.record_osc_delivered(&terminal_id, identifier.clone())
+            {
+                core.perform(vec![evicted], cx);
+            }
+            native::post_notification(&identifier, "Tempest", "A test notification: click it", cx);
+        });
+    }
+
+    /// Show the agent that has waited longest for the user, preferring
+    /// those that need input.
+    pub(super) fn go_to_next_waiting(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let terminal_id = {
+            let core = self.core.read(cx);
+            let waiting = core.attention.waiting();
+            waiting
+                .iter()
+                .find(|agent| !core.attention.is_looking_at(&agent.terminal_id))
+                .or(waiting.first())
+                .map(|agent| agent.terminal_id.clone())
+        };
+        let Some(terminal_id) = terminal_id else {
+            return;
+        };
+        // If another window owns this terminal or its worktree, activate that window.
+        let other_owner = {
+            let core = self.core.read(cx);
+            core.window_owning_terminal(&terminal_id)
+                .or_else(|| {
+                    let path = core
+                        .locate_terminal(&terminal_id)
+                        .map(|(p, _, _)| p)
+                        .or_else(|| core.hosted.get(&terminal_id).map(|h| h.worktree.clone()));
+                    path.as_deref().and_then(|p| core.primary_window_for_worktree(p))
+                })
+                .filter(|w| w.handle != self.window_handle)
+                .map(|w| w.handle)
+        };
+        if other_owner.is_some() {
+            self.core.update(cx, |core, cx| core.route_focus_terminal(terminal_id, cx));
+            return;
+        }
+        let found = self.core.update(cx, |core, cx| {
+            let mut found = core.locate_terminal(&terminal_id);
+            if found.is_none()
+                && let Some(worktree) = core.hosted.get(&terminal_id).map(|h| h.worktree.clone())
+            {
+                core.ensure_worktree_tree(&worktree, cx);
+                found = core.locate_terminal(&terminal_id);
+            }
+            found
+        });
+        let Some((path, pane_id, tab_id)) = found else {
+            return;
+        };
+        self.reveal_terminal_tab(&path, &pane_id, &tab_id, window, cx);
+    }
+
+    /// The sidebar's list of agents doing or wanting something, most
+    /// urgent first. Clicking one goes to it.
+    pub(super) fn render_attention_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let core = self.core.read(cx);
+        let now = core.now_ms();
+        let silenced = core.notifications_config().silenced;
+        let mut list =
+            div().id("attention-list").flex_1().overflow_y_scroll().p_2().flex().flex_col().gap_1();
+        let active = core.attention.active();
+        if active.is_empty() {
+            list = list.child(
+                div().p_2().text_color(theme::overlay()).child("No agents need you right now."),
+            );
+        }
+        for agent in active {
+            let terminal_id = agent.terminal_id.clone();
+            let state = match agent.state {
+                Activity::NeedsInput => "Needs input",
+                Activity::DoneUnseen => "Finished",
+                Activity::Working => "Working",
+                Activity::Idle => "Idle",
+            };
+            list = list.child(
+                div()
+                    .id(SharedString::from(format!("attention-{}", agent.terminal_id)))
+                    .px_2()
+                    .py_1p5()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme::surface0()))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.focus_terminal(terminal_id.clone(), cx);
+                    }))
+                    .child(
+                        div()
+                            .size(px(7.))
+                            .flex_none()
+                            .rounded_full()
+                            .bg(activity_color(agent.state)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .overflow_hidden()
+                            .child(div().truncate().child(agent.subject.agent_display()))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(11.))
+                                    .text_color(theme::overlay())
+                                    .child(agent.subject.worktree_display()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(11.))
+                            .text_color(theme::subtext())
+                            .child(format!("{state} · {}", elapsed(agent.since, now))),
+                    ),
+            );
+        }
+        let link = |id: &'static str, label: &'static str| {
+            div()
+                .id(id)
+                .cursor_pointer()
+                .text_color(theme::subtext())
+                .hover(|style| style.text_color(theme::text()))
+                .child(label)
+        };
+        div()
+            .w_full()
+            .flex_none()
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(theme::crust())
+            .border_r_1()
+            .border_color(theme::surface0())
+            .child(
+                div()
+                    .px_4()
+                    .pt_3()
+                    .pb_2()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .text_size(px(11.))
+                    .child(div().flex_1().text_color(theme::overlay()).child("ATTENTION"))
+                    .child(
+                        link("attention-silence", if silenced { "Unsilence" } else { "Silence" })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.core.update(cx, |core, cx| core.toggle_silence(cx));
+                            })),
+                    ),
+            )
+            .child(list)
+    }
+
+    /// Quit, asking first if that would stop something that is busy.
+    ///
+    /// With sessions kept on quit (the default) nothing stops: they run on
+    /// in herdr-core. With `sessionsOnQuit: "stop"`, working agents and
+    /// running commands would be killed, so the user chooses.
+    pub(crate) fn request_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let already = self.core.update(cx, |core, _| std::mem::replace(&mut core.quitting, true));
+        if already {
+            return;
+        }
+        let (host, stopping) = {
+            let core = self.core.read(cx);
+            (core.host.clone(), core.sessions_on_quit == SessionsOnQuit::Stop)
+        };
+        let Some(host) = host else {
+            // Without herdr-core the terminals live in this process and
+            // nothing reports whether they are busy.
+            cx.quit();
+            return;
+        };
+        let core_entity = self.core.clone();
+        cx.spawn_in(window, async move |_this, cx| {
+            let hosted = cx
+                .background_executor()
+                .spawn(async move { host.hosted().unwrap_or_default() })
+                .await;
+            // Stopping is for what runs on this machine. What runs on a
+            // host stays, whatever the setting: it is ended by closing its tab.
+            let hosted: BTreeMap<String, HcTerminal> = hosted
+                .into_iter()
+                .filter(|(_, terminal)| {
+                    !stopping || !tempest_term::hosted::is_remote(&terminal.address)
+                })
+                .collect();
+            let is_agent = |terminal: &HcTerminal| {
+                matches!(
+                    terminal.labels.get(LABEL_KIND).map(String::as_str),
+                    Some("claude" | "codex" | "pi" | "antigravity")
+                )
+            };
+            let agents = hosted
+                .values()
+                .filter(|terminal| is_agent(terminal))
+                .filter(|terminal| terminal.reported_state() == Some("working"))
+                .count();
+            let commands = hosted
+                .values()
+                .filter(|terminal| !is_agent(terminal))
+                .filter(|terminal| {
+                    terminal.foreground.as_ref().is_some_and(|program| !is_shell_name(&program.name))
+                })
+                .count();
+
+            let mut choice = if stopping { SessionsOnQuit::Stop } else { SessionsOnQuit::Keep };
+            if stopping && agents + commands > 0 {
+                let detail =
+                    format!("{}. Quitting now will stop them.", describe_busy(agents, commands));
+                let answer = cx.update(|window, cx| {
+                    window.prompt(
+                        gpui_kit::PromptLevel::Warning,
+                        "Stop sessions that are still running?",
+                        Some(&detail),
+                        &["Stop and Quit", "Keep Running and Quit", "Cancel"],
+                        cx,
+                    )
+                });
+                let answer = match answer {
+                    Ok(answer) => answer.await.ok(),
+                    // Never stop busy sessions on a question that could not be asked.
+                    Err(_) => Some(1),
+                };
+                choice = match answer {
+                    Some(0) => SessionsOnQuit::Stop,
+                    Some(1) => SessionsOnQuit::Keep,
+                    _ => {
+                        core_entity.update(cx, |core, _| {
+                            core.quitting = false;
+                            core.updates.quit_cancelled();
+                        });
+                        return;
+                    }
+                };
+            }
+            let keep_notice = choice == SessionsOnQuit::Keep && !hosted.is_empty();
+            core_entity.update(cx, |core, cx| {
+                core.sessions_on_quit = choice;
+                if keep_notice {
+                    let count = hosted.len();
+                    native::post_notification(
+                        native::SESSIONS_KEPT_NOTIFICATION,
+                        "Tempest",
+                        &format!(
+                            "{count} {} still running in the background. Reopen Tempest to pick up where you left off, or run `tempest sessions stop --all`.",
+                            if count == 1 { "session is" } else { "sessions are" }
+                        ),
+                        cx,
+                    );
+                }
+            });
+            if keep_notice {
+                native::notifications_posted(cx, Duration::from_secs(1)).await;
+            }
+            core_entity.update(cx, |_, cx| cx.quit());
+        })
+        .detach();
+    }
+}
+
 /// Build an agent's command line. Slow: call it off the main thread.
 fn build_command(
     kind: PaneTabKind,
@@ -1881,12 +2122,14 @@ mod tests {
             false,
             100,
         );
-        view.update(cx, |app, cx| app.apply_hosted_event(created_event(&terminal), cx));
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| core.apply_hosted_event(created_event(&terminal), cx));
+        });
         view.update_in(cx, |app, window, cx| app.select_worktree(&sibling, window, cx));
         cx.run_until_parked();
 
-        view.read_with(cx, |app, _| {
-            let tree = app.trees.get(&sibling).expect("worktree tree");
+        view.read_with(cx, |app, cx| {
+            let tree = app.core.read(cx).trees.get(&sibling).expect("worktree tree");
             let panes = tree.all_panes();
             assert_eq!(panes.len(), 1);
             let tabs = &panes[0].tabs;
@@ -1921,14 +2164,16 @@ mod tests {
             200,
         );
         view.update(cx, |app, cx| {
-            app.apply_hosted_snapshot(vec![terminal.clone()], cx);
-            app.running.insert("agent-antigravity-2".to_owned(), terminal);
+            app.core.update(cx, |core, cx| {
+                core.apply_hosted_snapshot(vec![terminal.clone()], cx);
+                core.running.insert("agent-antigravity-2".to_owned(), terminal);
+            });
         });
         view.update_in(cx, |app, window, cx| app.select_worktree(&sibling, window, cx));
         cx.run_until_parked();
 
-        view.read_with(cx, |app, _| {
-            let tree = app.trees.get(&sibling).expect("worktree tree");
+        view.read_with(cx, |app, cx| {
+            let tree = app.core.read(cx).trees.get(&sibling).expect("worktree tree");
             let panes = tree.all_panes();
             assert_eq!(panes.len(), 1);
             let tabs = &panes[0].tabs;
@@ -1960,12 +2205,14 @@ mod tests {
             true,
             300,
         );
-        view.update(cx, |app, cx| app.apply_hosted_event(created_event(&terminal), cx));
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| core.apply_hosted_event(created_event(&terminal), cx));
+        });
         cx.run_until_parked();
 
-        view.read_with(cx, |app, _| {
+        view.read_with(cx, |app, cx| {
             assert_eq!(app.selected.as_deref(), Some(sibling.as_str()));
-            let tree = app.trees.get(&sibling).expect("worktree tree");
+            let tree = app.core.read(cx).trees.get(&sibling).expect("worktree tree");
             let panes = tree.all_panes();
             assert_eq!(panes.len(), 1);
             assert_eq!(panes[0].tabs.len(), 1);
@@ -1987,13 +2234,15 @@ mod tests {
         let terminal =
             launched_terminal("t4", "agent-claude-4", &sibling, "claude", "Claude", false, 400);
         view.update(cx, |app, cx| {
-            app.apply_hosted_snapshot(vec![terminal.clone()], cx);
-            app.running.insert("agent-claude-4".to_owned(), terminal);
+            app.core.update(cx, |core, cx| {
+                core.apply_hosted_snapshot(vec![terminal.clone()], cx);
+                core.running.insert("agent-claude-4".to_owned(), terminal);
+            });
         });
         cx.run_until_parked();
-        view.read_with(cx, |app, _| {
+        view.read_with(cx, |app, cx| {
             assert_eq!(app.selected.as_deref(), Some(scratch.worktree.as_str()));
-            assert!(!app.trees.contains_key(&sibling));
+            assert!(!app.core.read(cx).trees.contains_key(&sibling));
         });
 
         let id = tempest_core::attention::notification_terminal("tempest-attention-agent-claude-4")
@@ -2002,10 +2251,11 @@ mod tests {
         view.update(cx, |app, cx| app.focus_terminal(id, cx));
         cx.run_until_parked();
 
-        view.read_with(cx, |app, _| {
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
             assert_eq!(app.selected.as_deref(), Some(sibling.as_str()));
-            let (_, pane_id, tab_id) = app.locate_terminal("agent-claude-4").expect("its tab");
-            let tree = app.trees.get(&sibling).unwrap();
+            let (_, pane_id, tab_id) = core.locate_terminal("agent-claude-4").expect("its tab");
+            let tree = core.trees.get(&sibling).unwrap();
             let pane = tree.all_panes().into_iter().find(|pane| pane.id == pane_id).unwrap();
             assert_eq!(pane.selected_tab_id.as_deref(), Some(tab_id.as_str()));
             assert!(app.focus_request.is_none());
@@ -2022,8 +2272,8 @@ mod tests {
         view.update_in(cx, |app, window, cx| app.select_worktree(&sibling, window, cx));
         cx.run_until_parked();
 
-        view.read_with(cx, |app, _| {
-            let tree = app.trees.get(&sibling).expect("worktree tree");
+        view.read_with(cx, |app, cx| {
+            let tree = app.core.read(cx).trees.get(&sibling).expect("worktree tree");
             let panes = tree.all_panes();
             assert_eq!(panes.len(), 1);
             assert_eq!(panes[0].tabs.len(), 1);
@@ -2043,8 +2293,10 @@ mod tests {
         // Persist a layout for a worktree that has not been clicked yet in this run.
         let saved_tree =
             PaneNode::Leaf(Pane::new(Some(PaneTab::new(PaneTabKind::KeymapHelp, "Shortcuts"))));
-        view.update(cx, |app, _| {
-            app.session.as_mut().unwrap().save_pane_state(&sibling, saved_tree.to_state());
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.session.as_mut().unwrap().save_pane_state(&sibling, saved_tree.to_state());
+            });
         });
 
         let terminal = launched_terminal(
@@ -2056,12 +2308,14 @@ mod tests {
             false,
             400,
         );
-        view.update(cx, |app, cx| app.apply_hosted_event(created_event(&terminal), cx));
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| core.apply_hosted_event(created_event(&terminal), cx));
+        });
         view.update_in(cx, |app, window, cx| app.select_worktree(&sibling, window, cx));
         cx.run_until_parked();
 
-        view.read_with(cx, |app, _| {
-            let tree = app.trees.get(&sibling).expect("worktree tree");
+        view.read_with(cx, |app, cx| {
+            let tree = app.core.read(cx).trees.get(&sibling).expect("worktree tree");
             let panes = tree.all_panes();
             assert_eq!(panes.len(), 1);
             let kinds: Vec<PaneTabKind> = panes[0].tabs.iter().map(|tab| tab.kind).collect();
@@ -2077,11 +2331,13 @@ mod tests {
 
         let terminal =
             launched_terminal("t5", "agent-codex-5", &open, "codex", "Codex", false, 500);
-        view.update(cx, |app, cx| app.apply_hosted_event(created_event(&terminal), cx));
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| core.apply_hosted_event(created_event(&terminal), cx));
+        });
         cx.run_until_parked();
 
-        view.read_with(cx, |app, _| {
-            let tree = app.trees.get(&open).expect("worktree tree");
+        view.read_with(cx, |app, cx| {
+            let tree = app.core.read(cx).trees.get(&open).expect("worktree tree");
             let panes = tree.all_panes();
             assert_eq!(panes.len(), 1);
             let kinds: Vec<PaneTabKind> = panes[0].tabs.iter().map(|tab| tab.kind).collect();
@@ -2111,19 +2367,21 @@ mod tests {
             false,
             600,
         );
-        view.update(cx, |app, cx| app.apply_hosted_event(created_event(&terminal), cx));
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| core.apply_hosted_event(created_event(&terminal), cx));
+        });
 
         eventually(cx, "sidebar lists the externally created worktree", |cx| {
-            view.read_with(cx, |app, _| {
-                app.worktrees.values().flatten().any(|ws| ws.path == created_path)
+            view.read_with(cx, |app, cx| {
+                app.core.read(cx).worktrees.values().flatten().any(|ws| ws.path == created_path)
             })
         });
 
         view.update_in(cx, |app, window, cx| app.select_worktree(&created_path, window, cx));
         cx.run_until_parked();
 
-        view.read_with(cx, |app, _| {
-            let tree = app.trees.get(&created_path).expect("worktree tree");
+        view.read_with(cx, |app, cx| {
+            let tree = app.core.read(cx).trees.get(&created_path).expect("worktree tree");
             let panes = tree.all_panes();
             assert_eq!(panes.len(), 1);
             assert_eq!(panes[0].tabs.len(), 1);
@@ -2150,7 +2408,7 @@ mod tests {
 
         let pane_id = view.update_in(cx, |app, window, cx| {
             window.activate_window();
-            let tree = app.trees.get(&open).unwrap().clone();
+            let tree = app.core.read(cx).trees.get(&open).unwrap().clone();
             let pane_id = tree.all_panes()[0].id.clone();
             let tree = tree.updating_pane(&pane_id, &|pane| {
                 let mut pane = pane.clone();
@@ -2165,12 +2423,16 @@ mod tests {
 
         // Post OSC 9/99 notifications on both background tabs.
         view.update(cx, |app, cx| {
-            app.performed_effects.clear();
-            app.terminal_notification("shell-seen", "Build done", Some("ok"), cx);
-            app.terminal_notification("shell-closed", "Tests done", Some("ok"), cx);
+            app.core.update(cx, |core, cx| {
+                core.performed_effects.clear();
+                core.terminal_notification("shell-seen", "Build done", Some("ok"), cx);
+                core.terminal_notification("shell-closed", "Tests done", Some("ok"), cx);
+            });
         });
-        let (seen_banner, closed_banner) = view.read_with(cx, |app, _| {
+        let (seen_banner, closed_banner) = view.read_with(cx, |app, cx| {
             let posted: Vec<String> = app
+                .core
+                .read(cx)
                 .performed_effects
                 .iter()
                 .filter_map(|effect| match effect {
@@ -2184,33 +2446,35 @@ mod tests {
 
         // Switching to `bg_seen` withdraws only its OSC banner.
         view.update_in(cx, |app, window, cx| {
-            app.performed_effects.clear();
+            app.core.update(cx, |core, _| core.performed_effects.clear());
             app.select_tab(&pane_id, &bg_seen_id, window, cx);
         });
         cx.run_until_parked();
-        view.read_with(cx, |app, _| {
+        view.read_with(cx, |app, cx| {
+            let effects = &app.core.read(cx).performed_effects;
             assert!(
-                app.performed_effects.contains(&Effect::Withdraw(seen_banner.clone())),
+                effects.contains(&Effect::Withdraw(seen_banner.clone())),
                 "expected {seen_banner} to be withdrawn, got {:?}",
-                app.performed_effects
+                effects
             );
             assert!(
-                !app.performed_effects.contains(&Effect::Withdraw(closed_banner.clone())),
+                !effects.contains(&Effect::Withdraw(closed_banner.clone())),
                 "unseen tab's banner must remain"
             );
         });
 
         // Closing `bg_closed` withdraws its OSC banner immediately.
         view.update_in(cx, |app, window, cx| {
-            app.performed_effects.clear();
+            app.core.update(cx, |core, _| core.performed_effects.clear());
             app.close_tab_now(&pane_id, &bg_closed_id, window, cx);
         });
         cx.run_until_parked();
-        view.read_with(cx, |app, _| {
+        view.read_with(cx, |app, cx| {
+            let effects = &app.core.read(cx).performed_effects;
             assert!(
-                app.performed_effects.contains(&Effect::Withdraw(closed_banner.clone())),
+                effects.contains(&Effect::Withdraw(closed_banner.clone())),
                 "expected {closed_banner} to be withdrawn on close, got {:?}",
-                app.performed_effects
+                effects
             );
         });
     }
@@ -2237,33 +2501,35 @@ mod tests {
 
         view.update_in(cx, |app, window, cx| {
             window.activate_window();
-            app.apply_hosted_snapshot(vec![waiting_agent.clone(), bg_shell.clone()], cx);
-            app.running.insert("agent-claude-10".to_owned(), waiting_agent);
-            app.running.insert("shell-11".to_owned(), bg_shell);
-            app.performed_effects.clear();
-            app.reconcile_delivered_notifications(
-                vec![
-                    DeliveredBanner::new("tempest-sessions-kept", None),
-                    DeliveredBanner::new(
-                        "tempest-attention-gone-99",
-                        Some(BODY_TURN_FINISHED.into()),
-                    ),
-                    DeliveredBanner::new("tempest-osc-gone-98-100-1", None),
-                    DeliveredBanner::new(
-                        "tempest-attention-agent-claude-10",
-                        Some(BODY_TURN_FINISHED.into()),
-                    ),
-                    DeliveredBanner::new("tempest-osc-shell-11-200-1", None),
-                ],
-                cx,
-            );
+            app.core.update(cx, |core, cx| {
+                core.apply_hosted_snapshot(vec![waiting_agent.clone(), bg_shell.clone()], cx);
+                core.running.insert("agent-claude-10".to_owned(), waiting_agent);
+                core.running.insert("shell-11".to_owned(), bg_shell);
+                core.performed_effects.clear();
+                core.reconcile_delivered_notifications(
+                    vec![
+                        DeliveredBanner::new("tempest-sessions-kept", None),
+                        DeliveredBanner::new(
+                            "tempest-attention-gone-99",
+                            Some(BODY_TURN_FINISHED.into()),
+                        ),
+                        DeliveredBanner::new("tempest-osc-gone-98-100-1", None),
+                        DeliveredBanner::new(
+                            "tempest-attention-agent-claude-10",
+                            Some(BODY_TURN_FINISHED.into()),
+                        ),
+                        DeliveredBanner::new("tempest-osc-shell-11-200-1", None),
+                    ],
+                    cx,
+                );
+            });
         });
         cx.run_until_parked();
 
         // Dead banners are withdrawn immediately; live background ones wait.
-        view.read_with(cx, |app, _| {
+        view.read_with(cx, |app, cx| {
             assert_eq!(
-                app.performed_effects,
+                app.core.read(cx).performed_effects,
                 vec![
                     Effect::Withdraw("tempest-attention-gone-99".into()),
                     Effect::Withdraw("tempest-osc-gone-98-100-1".into()),
@@ -2273,36 +2539,35 @@ mod tests {
 
         // Focusing the waiting agent withdraws its adopted pre-restart banner.
         view.update(cx, |app, cx| {
-            app.performed_effects.clear();
+            app.core.update(cx, |core, _| core.performed_effects.clear());
             app.focus_terminal("agent-claude-10".into(), cx);
         });
         cx.run_until_parked();
-        view.read_with(cx, |app, _| {
+        view.read_with(cx, |app, cx| {
+            let effects = &app.core.read(cx).performed_effects;
             assert!(
-                app.performed_effects
-                    .contains(&Effect::Withdraw("tempest-attention-agent-claude-10".into())),
+                effects.contains(&Effect::Withdraw("tempest-attention-agent-claude-10".into())),
                 "expected adopted agent banner to be withdrawn, got {:?}",
-                app.performed_effects
+                effects
             );
             assert!(
-                !app.performed_effects
-                    .contains(&Effect::Withdraw("tempest-osc-shell-11-200-1".into())),
+                !effects.contains(&Effect::Withdraw("tempest-osc-shell-11-200-1".into())),
                 "shell banner must stay until its tab is seen"
             );
         });
 
         // Focusing the background shell withdraws its adopted pre-restart OSC banner.
         view.update(cx, |app, cx| {
-            app.performed_effects.clear();
+            app.core.update(cx, |core, _| core.performed_effects.clear());
             app.focus_terminal("shell-11".into(), cx);
         });
         cx.run_until_parked();
-        view.read_with(cx, |app, _| {
+        view.read_with(cx, |app, cx| {
+            let effects = &app.core.read(cx).performed_effects;
             assert!(
-                app.performed_effects
-                    .contains(&Effect::Withdraw("tempest-osc-shell-11-200-1".into())),
+                effects.contains(&Effect::Withdraw("tempest-osc-shell-11-200-1".into())),
                 "expected adopted OSC banner to be withdrawn, got {:?}",
-                app.performed_effects
+                effects
             );
         });
     }
@@ -2322,30 +2587,33 @@ mod tests {
         // returns BEFORE `watch_session_host` delivers the real snapshot.
         view.update_in(cx, |app, window, cx| {
             window.activate_window();
-            app.hosted_snapshot_ready = false;
-            app.performed_effects.clear();
-            app.reconcile_delivered_notifications(
-                vec![
-                    DeliveredBanner::new(
-                        "tempest-attention-agent-live",
-                        Some(BODY_TURN_FINISHED.into()),
-                    ),
-                    DeliveredBanner::new(
-                        "tempest-attention-agent-dead",
-                        Some(BODY_TURN_FINISHED.into()),
-                    ),
-                ],
-                cx,
-            );
+            app.core.update(cx, |core, cx| {
+                core.hosted_snapshot_ready = false;
+                core.performed_effects.clear();
+                core.reconcile_delivered_notifications(
+                    vec![
+                        DeliveredBanner::new(
+                            "tempest-attention-agent-live",
+                            Some(BODY_TURN_FINISHED.into()),
+                        ),
+                        DeliveredBanner::new(
+                            "tempest-attention-agent-dead",
+                            Some(BODY_TURN_FINISHED.into()),
+                        ),
+                    ],
+                    cx,
+                );
+            });
         });
         cx.run_until_parked();
-        view.read_with(cx, |app, _| {
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
             assert!(
-                app.performed_effects.is_empty(),
+                core.performed_effects.is_empty(),
                 "must not withdraw banners before an authoritative snapshot arrives: {:?}",
-                app.performed_effects
+                core.performed_effects
             );
-            assert!(app.pending_delivered_reconcile.is_some());
+            assert!(core.pending_delivered_reconcile.is_some());
         });
 
         // Now the subscription snapshot arrives with `agent-live` still waiting.
@@ -2354,31 +2622,37 @@ mod tests {
         live_agent.status = Some(tempest_hc::Status { state: "idle".into(), ..Default::default() });
         live_agent.turn = 3;
         view.update(cx, |app, cx| {
-            app.running.insert("agent-live".to_owned(), live_agent.clone());
-            app.apply_hosted_snapshot(vec![live_agent], cx);
+            app.core.update(cx, |core, cx| {
+                core.running.insert("agent-live".to_owned(), live_agent.clone());
+                core.apply_hosted_snapshot(vec![live_agent], cx);
+            });
         });
         cx.run_until_parked();
-        view.read_with(cx, |app, _| {
-            assert!(app.pending_delivered_reconcile.is_none());
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            assert!(core.pending_delivered_reconcile.is_none());
             assert!(
-                app.performed_effects
+                core.performed_effects
                     .contains(&Effect::Withdraw("tempest-attention-agent-dead".into()))
             );
             assert!(
-                !app.performed_effects
+                !core
+                    .performed_effects
                     .contains(&Effect::Withdraw("tempest-attention-agent-live".into()))
             );
         });
 
         // Focusing `agent-live` withdraws its adopted banner.
         view.update(cx, |app, cx| {
-            app.performed_effects.clear();
+            app.core.update(cx, |core, _| core.performed_effects.clear());
             app.focus_terminal("agent-live".into(), cx);
         });
         cx.run_until_parked();
-        view.read_with(cx, |app, _| {
+        view.read_with(cx, |app, cx| {
             assert!(
-                app.performed_effects
+                app.core
+                    .read(cx)
+                    .performed_effects
                     .contains(&Effect::Withdraw("tempest-attention-agent-live".into()))
             );
         });
@@ -2418,11 +2692,15 @@ mod tests {
 
         // Post an OSC banner on the hidden right pane while in Git view and maximized on left.
         view.update(cx, |app, cx| {
-            app.performed_effects.clear();
-            app.terminal_notification("shell-right", "Right build done", None, cx);
+            app.core.update(cx, |core, cx| {
+                core.performed_effects.clear();
+                core.terminal_notification("shell-right", "Right build done", None, cx);
+            });
         });
-        let banner_id = view.read_with(cx, |app, _| {
-            app.performed_effects
+        let banner_id = view.read_with(cx, |app, cx| {
+            app.core
+                .read(cx)
+                .performed_effects
                 .iter()
                 .find_map(|effect| match effect {
                     Effect::Notify(n) => Some(n.identifier.clone()),
@@ -2434,20 +2712,21 @@ mod tests {
         // Clicking the banner reveals the right pane: leaves Git view, clears
         // maximization of the other pane, and withdraws the banner.
         view.update(cx, |app, cx| {
-            app.performed_effects.clear();
+            app.core.update(cx, |core, _| core.performed_effects.clear());
             app.focus_terminal("shell-right".into(), cx);
         });
         cx.run_until_parked();
-        view.read_with(cx, |app, _| {
+        view.read_with(cx, |app, cx| {
+            let effects = &app.core.read(cx).performed_effects;
             assert!(!app.vcs_mode.contains(&open), "must leave Git view to reveal target tab");
             assert!(
                 !app.maximized_panes.contains_key(&open),
                 "must clear conflicting maximization of another pane"
             );
             assert!(
-                app.performed_effects.contains(&Effect::Withdraw(banner_id.clone())),
+                effects.contains(&Effect::Withdraw(banner_id.clone())),
                 "expected {banner_id} to be withdrawn once revealed, got {:?}",
-                app.performed_effects
+                effects
             );
         });
     }
@@ -2469,45 +2748,51 @@ mod tests {
             app.run_script(worktree.clone(), choice, window, cx);
         });
         eventually(cx, "live run tab exists", |cx| {
-            view.read_with(cx, |app, _| app.run_terminal_ids().next().is_some())
+            view.read_with(cx, |app, cx| app.core.read(cx).run_terminal_ids().next().is_some())
         });
-        let live_run_term =
-            view.read_with(cx, |app, _| app.run_terminal_ids().next().unwrap().to_owned());
+        let live_run_term = view.read_with(cx, |app, cx| {
+            app.core.read(cx).run_terminal_ids().next().unwrap().to_owned()
+        });
         let live_run_banner = view.update(cx, |app, cx| {
-            app.performed_effects.clear();
-            app.terminal_notification(&live_run_term, "Live run", None, cx);
-            app.performed_effects
-                .iter()
-                .find_map(|effect| match effect {
-                    Effect::Notify(n) => Some(n.identifier.clone()),
-                    _ => None,
-                })
-                .expect("live run banner")
+            app.core.update(cx, |core, cx| {
+                core.performed_effects.clear();
+                core.terminal_notification(&live_run_term, "Live run", None, cx);
+                core.performed_effects
+                    .iter()
+                    .find_map(|effect| match effect {
+                        Effect::Notify(n) => Some(n.identifier.clone()),
+                        _ => None,
+                    })
+                    .expect("live run banner")
+            })
         });
 
         view.update(cx, |app, cx| {
-            app.hosted_snapshot_ready = false;
-            app.performed_effects.clear();
-            app.reconcile_delivered_notifications(
-                vec![
-                    DeliveredBanner::new("tempest-osc-run-stale-uuid-100-1", None),
-                    DeliveredBanner::new(live_run_banner.clone(), None),
-                    DeliveredBanner::new(
-                        "tempest-attention-agent-deferred",
-                        Some(BODY_TURN_FINISHED.into()),
-                    ),
-                ],
-                cx,
-            );
+            app.core.update(cx, |core, cx| {
+                core.hosted_snapshot_ready = false;
+                core.performed_effects.clear();
+                core.reconcile_delivered_notifications(
+                    vec![
+                        DeliveredBanner::new("tempest-osc-run-stale-uuid-100-1", None),
+                        DeliveredBanner::new(live_run_banner.clone(), None),
+                        DeliveredBanner::new(
+                            "tempest-attention-agent-deferred",
+                            Some(BODY_TURN_FINISHED.into()),
+                        ),
+                    ],
+                    cx,
+                );
+            });
         });
 
-        view.read_with(cx, |app, _| {
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
             assert_eq!(
-                app.performed_effects,
+                core.performed_effects,
                 vec![Effect::Withdraw("tempest-osc-run-stale-uuid-100-1".into())],
                 "stale Run banner must withdraw immediately while live Run and hosted banners stay"
             );
-            let deferred = app.pending_delivered_reconcile.as_ref().expect("deferred banners");
+            let deferred = core.pending_delivered_reconcile.as_ref().expect("deferred banners");
             assert_eq!(deferred.len(), 1);
             assert_eq!(deferred[0].identifier, "tempest-attention-agent-deferred");
         });

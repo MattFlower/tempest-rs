@@ -401,6 +401,7 @@ pub struct EditorView {
     /// slow resolution never overrides a newer click.
     import_click_gen: u64,
     focus: FocusHandle,
+    attached_window: Option<gpui_kit::AnyWindowHandle>,
     _changes: Option<Subscription>,
     _edits: Option<Subscription>,
     _moves: Option<Subscription>,
@@ -661,9 +662,30 @@ impl EditorView {
             last_view_state: None,
             import_click_gen: 0,
             focus: cx.focus_handle(),
+            attached_window: None,
             _changes: None,
             _edits: None,
             _moves: None,
+        }
+    }
+
+    /// Rebind window-scoped subscriptions and background tasks after this
+    /// editor tab moves to another window, preserving buffer and dirty state.
+    pub fn rebind_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let handle = window.window_handle();
+        if self.attached_window == Some(handle) {
+            return;
+        }
+        self.attached_window = Some(handle);
+        if let Content::Ready(state) = &self.content {
+            let state = state.clone();
+            self._edits = Some(cx.subscribe_in(
+                &state,
+                window,
+                |this, _, event: &InputEditsEvent, window, cx| {
+                    this.after_edits(event, window, cx);
+                },
+            ));
         }
     }
 
@@ -689,18 +711,26 @@ impl EditorView {
             if reveal_first { None } else { view_state.map(EditorViewState::sanitized) };
         let restored = initial_view_state.clone();
         let backing = store.clone();
-        cx.spawn_in(window, async move |this, cx| {
+        let initial_window = window.window_handle();
+        cx.spawn(async move |this, cx| {
             let reading = backing.clone();
             let ((text, written), canonical) = cx
                 .background_executor()
                 .spawn(async move { (reading.read_with_stamp(), reading.canonical()) })
                 .await;
-            let opened = this.update_in(cx, |this, window, cx| {
-                this.disk = written;
-                this.canonical = canonical;
-                this.loaded(text, line, restored, window, cx)
+            let target = this
+                .read_with(cx, |this, _| this.attached_window)
+                .ok()
+                .flatten()
+                .unwrap_or(initial_window);
+            let opened = target.update(cx, |_, window, cx| {
+                this.update(cx, |this, cx| {
+                    this.disk = written;
+                    this.canonical = canonical;
+                    this.loaded(text, line, restored, window, cx)
+                })
             });
-            if opened.is_err() {
+            if !matches!(opened, Ok(Ok(()))) {
                 return;
             }
             let interval = backing.poll_interval();
@@ -710,9 +740,13 @@ impl EditorView {
                 let checking = backing.clone();
                 let written =
                     cx.background_executor().spawn(async move { checking.poll_stamp() }).await;
-                let alive =
-                    this.update_in(cx, |this, window, cx| this.disk_checked(written, window, cx));
-                if alive.is_err() {
+                let Ok(Some(target)) = this.read_with(cx, |this, _| this.attached_window) else {
+                    return;
+                };
+                let alive = target.update(cx, |_, window, cx| {
+                    this.update(cx, |this, cx| this.disk_checked(written, window, cx))
+                });
+                if !matches!(alive, Ok(Ok(()))) {
                     return;
                 }
             }
@@ -769,6 +803,7 @@ impl EditorView {
             last_view_state: if line.is_some_and(|l| l > 0) { None } else { initial_view_state },
             import_click_gen: 0,
             focus: cx.focus_handle(),
+            attached_window: Some(initial_window),
             _changes: None,
             _edits: None,
             _moves: None,
@@ -2252,7 +2287,10 @@ impl EditorView {
 }
 
 impl Render for EditorView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.attached_window != Some(window.window_handle()) {
+            self.rebind_window(window, cx);
+        }
         let message = |text: String| {
             div()
                 .size_full()

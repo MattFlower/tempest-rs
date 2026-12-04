@@ -73,10 +73,11 @@ impl AppView {
         self.set_code_review_open(false, window, cx);
         self.managing = None;
 
-        let paths = self.paths.clone();
-        let live = self.live;
-        let (repos, worktrees) = (&self.repos, &self.worktrees);
-        let view = cx.new(|cx| ScheduledWorkView::new(paths, live, repos, worktrees, cx));
+        let (paths, live, repos, worktrees) = {
+            let core = self.core.read(cx);
+            (core.paths.clone(), core.live, core.repos.clone(), core.worktrees.clone())
+        };
+        let view = cx.new(|cx| ScheduledWorkView::new(paths, live, &repos, &worktrees, cx));
         let originating = view.downgrade();
         cx.subscribe_in(&view, window, move |this, _, event: &ScheduledWorkEvent, window, cx| {
             match event {
@@ -110,7 +111,11 @@ impl AppView {
         let Some(view) = self.scheduled_work.clone() else {
             return;
         };
-        view.update(cx, |view, cx| view.set_repos(&self.repos, &self.worktrees, cx));
+        let (repos, worktrees) = {
+            let core = self.core.read(cx);
+            (core.repos.clone(), core.worktrees.clone())
+        };
+        view.update(cx, |view, cx| view.set_repos(&repos, &worktrees, cx));
     }
 
     /// Click-through from run history to the launched agent's tab, falling
@@ -124,14 +129,14 @@ impl AppView {
     ) {
         self.scheduled_work = None;
         if let Some(path) = worktree_path {
-            self.ensure_worktree_tree(path, cx);
+            self.core.update(cx, |core, cx| core.ensure_worktree_tree(path, cx));
         }
-        if let Some((path, pane_id, tab_id)) = self.locate_terminal(agent_id) {
+        if let Some((path, pane_id, tab_id)) = self.core.read(cx).locate_terminal(agent_id) {
             self.reveal_terminal_tab(&path, &pane_id, &tab_id, window, cx);
             return;
         }
         if let Some(path) = worktree_path
-            && self.worktrees.values().flatten().any(|w| w.path == path)
+            && self.core.read(cx).worktrees.values().flatten().any(|w| w.path == path)
         {
             self.select_worktree(path, window, cx);
             return;
@@ -149,13 +154,16 @@ impl AppView {
         originating: WeakEntity<ScheduledWorkView>,
         cx: &mut Context<Self>,
     ) {
-        if !self.live {
+        let (live, paths) = {
+            let core = self.core.read(cx);
+            (core.live, core.paths.clone())
+        };
+        if !live {
             let _ = originating.update(cx, |view, cx| {
                 view.set_run_feedback(None, Some("Run Now is disabled in tests.".into()), cx);
             });
             return;
         }
-        let paths = self.paths.clone();
         cx.spawn(async move |this, cx| {
             let outcome = cx
                 .background_executor()
@@ -278,7 +286,7 @@ impl AppView {
         // Only refresh worktrees when an agent actually launched, and do so
         // asynchronously on the background executor via `AppView::refresh_worktrees`.
         if outcome.as_ref().is_ok_and(|res| res.agent.is_some()) {
-            self.refresh_worktrees(cx);
+            self.core.update(cx, |core, cx| core.refresh_worktrees(cx));
         }
         let (status, issue) = format_run_feedback(outcome);
         let _ = originating.update(cx, |view, cx| {
@@ -339,7 +347,7 @@ mod tests {
         });
 
         // Verify persisted on disk in scratch config dir (never real config or launchd).
-        let paths = view.read_with(cx, |app, _| app.paths.clone());
+        let paths = view.read_with(cx, |app, cx| app.core.read(cx).paths.clone());
         let on_disk = ScheduleStore::of(&paths).load();
         assert_eq!(on_disk.schedules.len(), 1);
         assert!(!on_disk.schedules[0].enabled);
@@ -347,7 +355,7 @@ mod tests {
         // Seed a history record pointing to an agent tab in the scratch worktree.
         let agent_tab_terminal_id = "sched-agent-tab-1".to_owned();
         view.update_in(cx, |app, window, cx| {
-            let pane_id = app.current_pane().unwrap().id.clone();
+            let pane_id = app.current_pane(cx).unwrap().id.clone();
             let mut tab = PaneTab::new(PaneTabKind::Shell, "Scheduled Run");
             tab.terminal_id = Some(agent_tab_terminal_id.clone());
             app.add_tab(&pane_id, tab, window, cx);
@@ -378,10 +386,10 @@ mod tests {
         // Click through to agent tab closes Scheduled Work and selects that tab.
         sw2.update(cx, |sw, cx| sw.trigger_open_run(0, cx));
         cx.run_until_parked();
-        view.read_with(cx, |app, _| {
+        view.read_with(cx, |app, cx| {
             assert!(app.scheduled_work.is_none());
             assert_eq!(app.selected.as_deref(), Some(worktree.as_str()));
-            let selected_tab = app.current_pane().and_then(|p| p.selected_tab());
+            let selected_tab = app.current_pane(cx).and_then(|p| p.selected_tab());
             assert_eq!(
                 selected_tab.and_then(|t| t.terminal_id.as_deref()),
                 Some(agent_tab_terminal_id.as_str())
@@ -501,7 +509,7 @@ mod tests {
         eventually(cx, "bypass schedule created", |cx| {
             sw.read_with(cx, |sw, _| sw.schedule_count() == 1 && !sw.has_editor())
         });
-        let paths = view.read_with(cx, |app, _| app.paths.clone());
+        let paths = view.read_with(cx, |app, cx| app.core.read(cx).paths.clone());
         let initial = ScheduleStore::of(&paths).load().schedules.remove(0);
         let plist =
             agents_dir.path().join(format!("com.tempest.app.dev.schedule.{}.plist", initial.id));
@@ -564,7 +572,7 @@ mod tests {
         use tempest_control::schedule::RunScheduleResult;
 
         let (_scratch, view, cx) = app_on_repo(cx);
-        let paths = view.read_with(cx, |app, _| app.paths.clone());
+        let paths = view.read_with(cx, |app, cx| app.core.read(cx).paths.clone());
 
         // Force a real HistoryStore::append failure by replacing history.jsonl with a directory.
         let history = HistoryStore::of(&paths);

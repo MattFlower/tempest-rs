@@ -86,9 +86,7 @@ impl AppView {
                 }
             }
             let _ = this.update_in(cx, |this, window, cx| {
-                if let Some(path) = then_select {
-                    this.select_worktree(&path, window, cx);
-                }
+                this.restore_pending_windows_or_select(then_select, window, cx);
             });
         })
         .detach();

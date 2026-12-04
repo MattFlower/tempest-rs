@@ -18,16 +18,101 @@ use tempest_core::vcs::git_changes::GitChanges;
 use tempest_core::worktree::Worktree;
 
 use super::AppView;
+use super::core::AppCore;
 use super::dialogs::Dialog;
 use crate::browser_view::PickAgent;
 
+impl AppCore {
+    pub(super) fn pr_tools(&self) -> Tools {
+        Tools::new(&self.config, &PathResolver::default())
+    }
+
+    pub(super) fn remember_pr(
+        &mut self,
+        worktree_path: &str,
+        pr: OpenPrState,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(session) = &mut self.session {
+            session.save_pr_state(worktree_path, Some(pr));
+        }
+        self.schedule_save(cx);
+        cx.notify();
+    }
+
+    /// The repositories and worktrees here, for finding where a pull
+    /// request is checked out.
+    pub(super) fn local_repos(&self) -> Vec<pr::review::LocalRepo> {
+        self.repos
+            .iter()
+            .map(|repo| pr::review::LocalRepo {
+                id: repo.id.clone(),
+                name: repo.name.clone(),
+                path: repo.path.clone(),
+                vcs: repo.vcs_type,
+                worktrees: self
+                    .worktrees
+                    .get(&repo.id)
+                    .into_iter()
+                    .flatten()
+                    .map(|worktree| {
+                        let branch = self
+                            .sidebar_info
+                            .get(&worktree.path)
+                            .and_then(|info| info.bookmark_name.clone());
+                        (worktree.name.clone(), worktree.path.clone(), branch)
+                    })
+                    .collect(),
+            })
+            .collect()
+    }
+
+    /// Write `review-sessions.json` off the main thread, a later state
+    /// never overwritten by an earlier one, and tell every open Code Review.
+    pub(super) fn save_review_sessions(&mut self, cx: &mut Context<Self>) {
+        let sessions = self.review_sessions.clone();
+        let sessions_for_views = sessions.clone();
+        let views: Vec<_> = self.windows.iter().map(|w| w.view.clone()).collect();
+        cx.defer(move |cx| {
+            for view in views {
+                let cr = view.upgrade().and_then(|v| v.read(cx).code_review.clone());
+                if let Some(cr) = cr {
+                    let sessions = sessions_for_views.clone();
+                    cr.update(cx, |view, cx| view.set_review_sessions(sessions, cx));
+                }
+            }
+        });
+        if !self.review_sessions_loaded {
+            self.review_sessions_dirty = true;
+            return;
+        }
+        self.review_sessions_saves += 1;
+        let number = self.review_sessions_saves;
+        let written = self.review_sessions_written.clone();
+        let path = ReviewSessions::file(&self.paths);
+        cx.background_executor()
+            .spawn(async move {
+                let mut written = written.lock();
+                if *written > number {
+                    return;
+                }
+                if let Err(error) = sessions.save(&path) {
+                    eprintln!("tempest: could not save {}: {error}", path.display());
+                }
+                *written = number;
+            })
+            .detach();
+    }
+}
+
 impl AppView {
     /// The selected worktree and how its history is kept.
-    fn pr_worktree(&self) -> Option<(Worktree, VcsType)> {
+    fn pr_worktree(&self, cx: &gpui_kit::App) -> Option<(Worktree, VcsType)> {
         let path = self.selected.as_deref()?;
+        let core = self.core.read(cx);
         let worktree =
-            self.worktrees.values().flatten().find(|worktree| worktree.path == path)?.clone();
-        let vcs = self
+            core.worktrees.values().flatten().find(|worktree| worktree.path == path)?.clone();
+        let vcs = core
             .repos
             .iter()
             .find(|repo| repo.path == worktree.repo_path)
@@ -35,8 +120,8 @@ impl AppView {
         Some((worktree, vcs))
     }
 
-    pub(super) fn pr_tools(&self) -> Tools {
-        Tools::new(&self.config, &PathResolver::default())
+    pub(super) fn pr_tools(&self, cx: &gpui_kit::App) -> Tools {
+        self.core.read(cx).pr_tools()
     }
 
     /// Make an existing pull request the worktree's, and show it.
@@ -48,28 +133,27 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         let pr = OpenPrState { bookmark_name: None, pr_url: url.clone() };
-        self.remember_pr(worktree_path, pr, cx);
-        // What was known was about another pull request, or none.
-        self.pr_details.remove(worktree_path);
+        self.core.update(cx, |core, cx| {
+            core.remember_pr(worktree_path, pr, cx);
+            // What was known was about another pull request, or none.
+            core.pr_details.remove(worktree_path);
+        });
         self.open_in_browser_tab(&url, window, cx);
-    }
-
-    fn remember_pr(&mut self, worktree_path: &str, pr: OpenPrState, cx: &mut Context<Self>) {
-        if let Some(session) = &mut self.session {
-            session.save_pr_state(worktree_path, Some(pr));
-        }
-        self.schedule_save(cx);
-        cx.notify();
     }
 
     /// Ask which pull request of the worktree's repository to check
     /// out for review.
     pub(super) fn open_review_pr(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((worktree, _)) = self.pr_worktree() else {
+        let Some((worktree, _)) = self.pr_worktree(cx) else {
             return;
         };
-        let Some(repo_id) =
-            self.repos.iter().find(|repo| repo.path == worktree.repo_path).map(|r| r.id.clone())
+        let Some(repo_id) = self
+            .core
+            .read(cx)
+            .repos
+            .iter()
+            .find(|repo| repo.path == worktree.repo_path)
+            .map(|r| r.id.clone())
         else {
             return;
         };
@@ -96,28 +180,35 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((worktree, vcs)) = self.pr_worktree() else {
+        let Some((worktree, vcs)) = self.pr_worktree(cx) else {
             return;
         };
-        let known = self
-            .session
-            .as_ref()
-            .and_then(|session| session.pr_state(&worktree.path))
-            .filter(|known| !self.pr_is_done(&known.pr_url))
-            .cloned();
-        let tools = self.pr_tools();
+        let (known, tools) = {
+            let core = self.core.read(cx);
+            let known = core
+                .session
+                .as_ref()
+                .and_then(|session| session.pr_state(&worktree.path))
+                .filter(|known| !core.pr_is_done(&known.pr_url))
+                .cloned();
+            (known, core.pr_tools())
+        };
         let path = PathBuf::from(&worktree.path);
         if let Some(known) = known {
-            self.notice = Some("Pushing to the pull request…".to_owned());
-            cx.spawn(async move |this, cx| {
+            self.core.update(cx, |core, cx| {
+                core.notice = Some("Pushing to the pull request…".to_owned());
+                cx.notify();
+            });
+            let core = self.core.clone();
+            cx.spawn(async move |_this, cx| {
                 let pushed = cx
                     .background_executor()
                     .spawn(async move {
                         pr::update_pr(&tools, &path, vcs, known.bookmark_name.as_deref())
                     })
                     .await;
-                let _ = this.update(cx, |this, cx| {
-                    this.notice = Some(match pushed {
+                core.update(cx, |core, cx| {
+                    core.notice = Some(match pushed {
                         Ok(()) => "Pushed to the pull request.".to_owned(),
                         Err(error) => error.0,
                     });
@@ -125,7 +216,6 @@ impl AppView {
                 });
             })
             .detach();
-            cx.notify();
             return;
         }
         self.open_pr_dialog(draft, window, cx);
@@ -138,13 +228,15 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((worktree, vcs)) = self.pr_worktree() else {
+        let Some((worktree, vcs)) = self.pr_worktree(cx) else {
             return;
         };
-        let tools = self.pr_tools();
+        let (tools, linked_issue) = {
+            let core = self.core.read(cx);
+            (core.pr_tools(), core.issue_links.get(&worktree.path).cloned())
+        };
         let path = PathBuf::from(&worktree.path);
         let repo_path = PathBuf::from(&worktree.repo_path);
-        let linked_issue = self.issue_links.get(&worktree.path).cloned();
         let bookmark = cx.new(|cx| InputState::new(window, cx).placeholder("e.g. my-feature"));
         let title = cx.new(|cx| InputState::new(window, cx).placeholder("PR title"));
         let body = cx.new(|cx| TextareaState::new(window, cx).placeholder("PR description"));
@@ -228,7 +320,7 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let tools = self.pr_tools();
+        let tools = self.pr_tools(cx);
         cx.spawn_in(window, async move |this, cx| {
             let bookmark_name = new.bookmark_name.clone();
             let (path, repo) = (PathBuf::from(&worktree.path), PathBuf::from(&worktree.repo_path));
@@ -240,8 +332,10 @@ impl AppView {
                 Ok(pr_url) => {
                     this.close_dialog(window, cx);
                     this.open_in_browser_tab(&pr_url, window, cx);
-                    this.pr_details.remove(&worktree.path);
-                    this.remember_pr(&worktree.path, OpenPrState { bookmark_name, pr_url }, cx);
+                    this.core.update(cx, |core, cx| {
+                        core.pr_details.remove(&worktree.path);
+                        core.remember_pr(&worktree.path, OpenPrState { bookmark_name, pr_url }, cx);
+                    });
                 }
                 Err(error) => this.fail_dialog(error.0, cx),
             });
@@ -253,17 +347,24 @@ impl AppView {
     /// known is more than a minute old.
     pub(super) fn refresh_pr_detail(&mut self, cx: &mut Context<Self>) {
         const FRESH: std::time::Duration = std::time::Duration::from_secs(60);
-        let Some((worktree, vcs)) = self.pr_worktree() else {
+        let Some((worktree, vcs)) = self.pr_worktree(cx) else {
             return;
         };
-        if self.pr_details.get(&worktree.path).is_some_and(|(asked, _)| asked.elapsed() < FRESH) {
+        let tools = self.core.update(cx, |core, _| {
+            if core.pr_details.get(&worktree.path).is_some_and(|(asked, _)| asked.elapsed() < FRESH)
+            {
+                return None;
+            }
+            // Marked as asked now, so that painting does not ask again meanwhile.
+            let known = core.pr_details.get(&worktree.path).and_then(|(_, detail)| detail.clone());
+            core.pr_details.insert(worktree.path.clone(), (std::time::Instant::now(), known));
+            Some(core.pr_tools())
+        });
+        let Some(tools) = tools else {
             return;
-        }
-        // Marked as asked now, so that painting does not ask again meanwhile.
-        let known = self.pr_details.get(&worktree.path).and_then(|(_, detail)| detail.clone());
-        self.pr_details.insert(worktree.path.clone(), (std::time::Instant::now(), known));
-        let tools = self.pr_tools();
-        cx.spawn(async move |this, cx| {
+        };
+        let core = self.core.clone();
+        cx.spawn(async move |_this, cx| {
             let (path, repo) = (PathBuf::from(&worktree.path), PathBuf::from(&worktree.repo_path));
             let detail = cx
                 .background_executor()
@@ -274,32 +375,32 @@ impl AppView {
                     )
                 })
                 .await;
-            let _ = this.update(cx, |this, cx| {
+            core.update(cx, |core, cx| {
                 // The branch changed while GitHub was asked: what it said
                 // is about another branch, so it is neither linked nor
                 // shown, and the next paint asks again.
                 let Ok(detail) = detail else {
-                    this.pr_details.remove(&worktree.path);
+                    core.pr_details.remove(&worktree.path);
                     cx.notify();
                     return;
                 };
                 // A pull request found this way is the worktree's from now
                 // on, so that Update PR pushes to it.
-                let known = this
+                let known = core
                     .session
                     .as_ref()
                     .and_then(|s| s.pr_state(&worktree.path))
                     .map(|known| known.pr_url.clone());
                 if let Some((detail, head)) = &detail
                     && known.as_deref() != Some(detail.url.as_str())
-                    && known.as_deref().is_none_or(|url| this.pr_is_done(url))
+                    && known.as_deref().is_none_or(|url| core.pr_is_done(url))
                 {
                     let bookmark_name = (vcs == VcsType::Jj).then(|| head.clone());
                     let pr = OpenPrState { bookmark_name, pr_url: detail.url.clone() };
-                    this.remember_pr(&worktree.path, pr, cx);
+                    core.remember_pr(&worktree.path, pr, cx);
                 }
                 let detail = detail.map(|(detail, _)| detail);
-                this.pr_details.insert(worktree.path.clone(), (std::time::Instant::now(), detail));
+                core.pr_details.insert(worktree.path.clone(), (std::time::Instant::now(), detail));
                 cx.notify();
             });
         })
@@ -309,17 +410,21 @@ impl AppView {
     /// Show the worktree's pull request: the one opened from here, or
     /// the one GitHub has for its branch.
     pub(super) fn view_pr_in_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((worktree, vcs)) = self.pr_worktree() else {
+        let Some((worktree, vcs)) = self.pr_worktree(cx) else {
             return;
         };
-        if let Some(known) =
-            self.session.as_ref().and_then(|session| session.pr_state(&worktree.path))
-        {
-            let url = known.pr_url.clone();
+        let known_url = self
+            .core
+            .read(cx)
+            .session
+            .as_ref()
+            .and_then(|session| session.pr_state(&worktree.path))
+            .map(|known| known.pr_url.clone());
+        if let Some(url) = known_url {
             self.open_in_browser_tab(&url, window, cx);
             return;
         }
-        let tools = self.pr_tools();
+        let tools = self.pr_tools(cx);
         cx.spawn_in(window, async move |this, cx| {
             let (path, repo) = (PathBuf::from(&worktree.path), PathBuf::from(&worktree.repo_path));
             let found = cx
@@ -334,42 +439,19 @@ impl AppView {
             let _ = this.update_in(cx, |this, window, cx| match found {
                 Ok((pr_url, bookmark_name)) => {
                     this.open_in_browser_tab(&pr_url, window, cx);
-                    this.remember_pr(&worktree.path, OpenPrState { bookmark_name, pr_url }, cx);
+                    this.core.update(cx, |core, cx| {
+                        core.remember_pr(&worktree.path, OpenPrState { bookmark_name, pr_url }, cx);
+                    });
                 }
                 Err(error) => {
-                    this.notice = Some(error);
-                    cx.notify();
+                    this.core.update(cx, |core, cx| {
+                        core.notice = Some(error);
+                        cx.notify();
+                    });
                 }
             });
         })
         .detach();
-    }
-
-    /// The repositories and worktrees here, for finding where a pull
-    /// request is checked out.
-    fn local_repos(&self) -> Vec<pr::review::LocalRepo> {
-        self.repos
-            .iter()
-            .map(|repo| pr::review::LocalRepo {
-                id: repo.id.clone(),
-                name: repo.name.clone(),
-                path: repo.path.clone(),
-                vcs: repo.vcs_type,
-                worktrees: self
-                    .worktrees
-                    .get(&repo.id)
-                    .into_iter()
-                    .flatten()
-                    .map(|worktree| {
-                        let branch = self
-                            .sidebar_info
-                            .get(&worktree.path)
-                            .and_then(|info| info.bookmark_name.clone());
-                        (worktree.name.clone(), worktree.path.clone(), branch)
-                    })
-                    .collect(),
-            })
-            .collect()
     }
 
     /// Show Code Review over the window, or put it away and go back to
@@ -409,14 +491,18 @@ impl AppView {
             self.code_review_shown = false;
             return;
         }
-        let repos = self.local_repos();
+        let repos = self.core.read(cx).local_repos();
         let newly_shown = !std::mem::replace(&mut self.code_review_shown, true);
         let pending = self.pending_review.take();
         match &self.code_review {
             Some(view) => {
+                let (config, lsp) = {
+                    let core = self.core.read(cx);
+                    (core.config.clone(), core.lsp.clone())
+                };
                 view.update(cx, |view, cx| {
-                    view.set_config(&self.config, cx);
-                    view.set_lsp(self.lsp.clone());
+                    view.set_config(&config, cx);
+                    view.set_lsp(lsp);
                     view.set_repos(repos, cx);
                     if newly_shown {
                         view.shown(cx);
@@ -430,10 +516,17 @@ impl AppView {
                 }
             }
             None => {
-                let tools = self.pr_tools();
-                let paths = self.paths.clone();
-                let history = self.history.clone();
-                let (config, lsp) = (self.config.clone(), self.lsp.clone());
+                let (tools, paths, history, config, lsp, sessions) = {
+                    let core = self.core.read(cx);
+                    (
+                        core.pr_tools(),
+                        core.paths.clone(),
+                        core.history.clone(),
+                        core.config.clone(),
+                        core.lsp.clone(),
+                        core.review_sessions.clone(),
+                    )
+                };
                 let view = cx.new(|cx| {
                     let view = CodeReviewView::new(tools, repos, window, cx)
                         .with_paths(paths)
@@ -451,7 +544,7 @@ impl AppView {
                         CodeReviewEvent::OpenUrl(url) => {
                             // Without a pane it opens in the default browser,
                             // and Code Review stays.
-                            if this.current_pane().is_some() {
+                            if this.current_pane(cx).is_some() {
                                 this.set_code_review_open(false, window, cx);
                             }
                             this.open_in_browser_tab(&url.clone(), window, cx)
@@ -497,7 +590,7 @@ impl AppView {
                             // Written off the main thread, then shown as
                             // any address from Code Review is.
                             let (paths, title, diagram) =
-                                (this.paths.clone(), title.clone(), diagram.clone());
+                                (this.core.read(cx).paths.clone(), title.clone(), diagram.clone());
                             cx.spawn_in(window, async move |this, cx| {
                                 let written = cx
                                     .background_executor()
@@ -509,7 +602,7 @@ impl AppView {
                                     .await;
                                 let _ = this.update_in(cx, |this, window, cx| match written {
                                     Ok(url) => {
-                                        if this.current_pane().is_some() {
+                                        if this.current_pane(cx).is_some() {
                                             this.set_code_review_open(false, window, cx);
                                         }
                                         this.open_in_browser_tab(&url, window, cx);
@@ -520,13 +613,14 @@ impl AppView {
                             .detach();
                         }
                         CodeReviewEvent::SetGuidePrebuild(enabled) => {
-                            this.config.pr_guide_prebuild = Some(*enabled);
-                            this.save_config(cx);
+                            this.core.update(cx, |core, cx| {
+                                core.config.pr_guide_prebuild = Some(*enabled);
+                                core.save_config(cx);
+                            });
                         }
                     }
                 })
                 .detach();
-                let sessions = self.review_sessions.clone();
                 view.update(cx, |view, cx| view.set_review_sessions(sessions, cx));
                 if let Some(pr) = pending {
                     view.update(cx, |view, cx| view.open_changes(pr, cx));
@@ -555,18 +649,23 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (Some(manager), Some(repo)) =
-            (self.manager.clone(), self.repos.iter().find(|repo| repo.id == repo_id).cloned())
-        else {
+        let checking_out = (slug.clone().unwrap_or_default(), number);
+        let started = self.core.update(cx, |core, _| {
+            let (Some(manager), Some(repo)) =
+                (core.manager.clone(), core.repos.iter().find(|repo| repo.id == repo_id).cloned())
+            else {
+                return None;
+            };
+            // A second click while the first is at work would make a second
+            // worktree, or fail and hide what the first did.
+            if !core.checking_out.insert(checking_out.clone()) {
+                return None;
+            }
+            Some((manager, repo, core.pr_tools()))
+        });
+        let Some((manager, repo, tools)) = started else {
             return;
         };
-        // A second click while the first is at work would make a second
-        // worktree, or fail and hide what the first did.
-        let checking_out = (slug.clone().unwrap_or_default(), number);
-        if !self.checking_out.insert(checking_out.clone()) {
-            return;
-        }
-        let tools = self.pr_tools();
         cx.spawn_in(window, async move |this, cx| {
             // What would be run is asked of where it is kept, which is
             // what making the worktree reads.
@@ -595,12 +694,14 @@ impl AppView {
                 }
             };
             let begun = this.update(cx, |this, cx| {
-                if agreed {
-                    this.notice = Some(format!("Checking out pull request #{number}…"));
-                } else {
-                    this.checking_out.remove(&checking_out);
-                }
-                cx.notify();
+                this.core.update(cx, |core, cx| {
+                    if agreed {
+                        core.notice = Some(format!("Checking out pull request #{number}…"));
+                    } else {
+                        core.checking_out.remove(&checking_out);
+                    }
+                    cx.notify();
+                });
             });
             if !agreed || begun.is_err() {
                 return;
@@ -634,7 +735,9 @@ impl AppView {
                     .await
             };
             let _ = this.update_in(cx, |this, window, cx| {
-                this.checking_out.remove(&checking_out);
+                this.core.update(cx, |core, _| {
+                    core.checking_out.remove(&checking_out);
+                });
                 this.finish_check_out(repo_id, made, window, cx);
             });
         })
@@ -649,24 +752,28 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let this = self;
-        {
-            match made {
-                Ok((created, worktrees)) => {
-                    this.worktrees.insert(repo_id, worktrees);
-                    this.set_code_review_open(false, window, cx);
-                    this.select_worktree(&created.worktree.path, window, cx);
+        match made {
+            Ok((created, worktrees)) => {
+                let path = created.worktree.path.clone();
+                let notice = created.notice();
+                self.core.update(cx, |core, cx| {
+                    core.worktrees.insert(repo_id, worktrees);
                     // Do NOT store the reviewed PR as a pushable OpenPrState:
                     // review checkouts sit on synthetic `tempest/pr-N` branches
                     // (and may be fork PRs), so offering Push PR would push to
                     // the wrong remote/branch.
-                    this.notice = created.notice();
+                    core.notice = notice;
                     cx.notify();
-                }
-                Err(error) => {
-                    this.notice = Some(error);
+                });
+                self.set_code_review_open(false, window, cx);
+                self.select_worktree(&path, window, cx);
+                cx.notify();
+            }
+            Err(error) => {
+                self.core.update(cx, |core, cx| {
+                    core.notice = Some(error);
                     cx.notify();
-                }
+                });
             }
         }
     }
@@ -701,7 +808,9 @@ impl AppView {
         self.set_code_review_open(false, window, cx);
         self.select_worktree(&ask.worktree, window, cx);
         let link = (!ask.fresh)
-            .then(|| self.review_sessions.find(&ask.pr, ask.kind, &ask.worktree).cloned())
+            .then(|| {
+                self.core.read(cx).review_sessions.find(&ask.pr, ask.kind, &ask.worktree).cloned()
+            })
             .flatten();
         if let Some(link) = &link {
             let (running, _, _) = self.resolve_worktree_agents(&ask.worktree, cx);
@@ -710,7 +819,7 @@ impl AppView {
                 return;
             }
         }
-        let Some(pane_id) = self.current_pane().map(|pane| pane.id.clone()) else {
+        let Some(pane_id) = self.current_pane(cx).map(|pane| pane.id.clone()) else {
             return;
         };
         let mut tab = PaneTab::new(ask.kind, ask.label.clone());
@@ -723,9 +832,18 @@ impl AppView {
         let resumed = link.and_then(|link| link.session_id);
         let first = if resumed.is_some() { ask.follow_up } else { ask.prompt };
         tab.session_id = resumed.clone();
-        self.first_prompts.insert((ask.worktree.clone(), terminal.clone()), first);
-        self.review_sessions.link(&ask.pr, ask.kind, &ask.worktree, &terminal, resumed, now_ms());
-        self.save_review_sessions(cx);
+        self.core.update(cx, |core, cx| {
+            core.first_prompts.insert((ask.worktree.clone(), terminal.clone()), first);
+            core.review_sessions.link(
+                &ask.pr,
+                ask.kind,
+                &ask.worktree,
+                &terminal,
+                resumed,
+                now_ms(),
+            );
+            core.save_review_sessions(cx);
+        });
         self.add_tab(&pane_id, tab, window, cx);
     }
 
@@ -739,92 +857,69 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         self.select_agent_tab(&agent.id, window, cx);
-        if self.review_asks_waiting.contains(&agent.id) {
+        if self.core.read(cx).review_asks_waiting.contains(&agent.id) {
             // One question at a time: a second would be typed in after the
             // first, as a copy or out of order.
-            self.notice = Some(format!(
-                "Still waiting to ask {} the last question. Send or clear what you are typing in its prompt, then ask again.",
-                agent.label
-            ));
-            cx.notify();
+            self.core.update(cx, |core, cx| {
+                core.notice = Some(format!(
+                    "Still waiting to ask {} the last question. Send or clear what you are typing in its prompt, then ask again.",
+                    agent.label
+                ));
+                cx.notify();
+            });
             return;
         }
-        let Some(post) = self.agent_post() else {
+        let Some(post) = self.core.read(cx).agent_post() else {
             // Not hosted by herdr-core: nothing can type into it from here.
             cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(ask.follow_up));
-            self.notice = Some(format!(
-                "Terminals are not hosted by herdr-core here, so the question for {} was copied to the clipboard.",
-                agent.label
-            ));
-            cx.notify();
+            self.core.update(cx, |core, cx| {
+                core.notice = Some(format!(
+                    "Terminals are not hosted by herdr-core here, so the question for {} was copied to the clipboard.",
+                    agent.label
+                ));
+                cx.notify();
+            });
             return;
         };
         // herdr-core holds the question while something is typed in the
         // agent's prompt (up to a minute after the last key): said now, so
         // that the wait does not look like nothing happening.
-        self.review_asks_waiting.insert(agent.id.clone());
-        self.notice = Some(format!(
-            "Asking {}… If you are typing in its prompt, the question goes in once you send or clear it.",
-            agent.label
-        ));
-        cx.notify();
+        self.core.update(cx, |core, cx| {
+            core.review_asks_waiting.insert(agent.id.clone());
+            core.notice = Some(format!(
+                "Asking {}… If you are typing in its prompt, the question goes in once you send or clear it.",
+                agent.label
+            ));
+            cx.notify();
+        });
         let (pr, kind, worktree) = (ask.pr, ask.kind, ask.worktree);
-        cx.spawn_in(window, async move |this, cx| {
+        let core = self.core.clone();
+        cx.spawn(async move |_this, cx| {
             let (id, label) = (agent.id.clone(), agent.label.clone());
             let text = ask.follow_up;
             let posted = cx
                 .background_executor()
                 .spawn(async move { post.post_agent(&agent, &text, true) })
                 .await;
-            let _ = this.update(cx, |this, cx| {
-                this.review_asks_waiting.remove(&id);
+            core.update(cx, |core, cx| {
+                core.review_asks_waiting.remove(&id);
                 match posted {
                     Ok(()) => {
                         // Used now, so kept longest.
-                        let session = this
+                        let session = core
                             .review_sessions
                             .find(&pr, kind, &worktree)
                             .and_then(|link| link.session_id.clone());
-                        this.review_sessions.link(&pr, kind, &worktree, &id, session, now_ms());
-                        this.save_review_sessions(cx);
-                        this.notice = Some(format!("Asked {label}."));
+                        core.review_sessions.link(&pr, kind, &worktree, &id, session, now_ms());
+                        core.save_review_sessions(cx);
+                        core.notice = Some(format!("Asked {label}."));
                     }
-                    Err(why) => this.notice = Some(why),
+                    Err(why) => core.notice = Some(why),
                 }
                 cx.notify();
             });
         })
         .detach();
-    }
-
-    /// Write `review-sessions.json` off the main thread, a later state
-    /// never overwritten by an earlier one, and tell Code Review.
-    pub(super) fn save_review_sessions(&mut self, cx: &mut Context<Self>) {
-        if let Some(view) = &self.code_review {
-            let sessions = self.review_sessions.clone();
-            view.update(cx, |view, cx| view.set_review_sessions(sessions, cx));
-        }
-        if !self.review_sessions_loaded {
-            self.review_sessions_dirty = true;
-            return;
-        }
-        self.review_sessions_saves += 1;
-        let number = self.review_sessions_saves;
-        let written = self.review_sessions_written.clone();
-        let sessions = self.review_sessions.clone();
-        let path = ReviewSessions::file(&self.paths);
-        cx.background_executor()
-            .spawn(async move {
-                let mut written = written.lock();
-                if *written > number {
-                    return;
-                }
-                if let Err(error) = sessions.save(&path) {
-                    eprintln!("tempest: could not save {}: {error}", path.display());
-                }
-                *written = number;
-            })
-            .detach();
     }
 }
 
@@ -914,7 +1009,7 @@ mod tests {
         });
         view.update_in(cx, |app, window, cx| app.run_command("pr.review", window, cx));
         cx.run_until_parked();
-        let repo_id = view.read_with(cx, |app, _| app.repos[0].id.clone());
+        let repo_id = view.read_with(cx, |app, cx| app.core.read(cx).repos[0].id.clone());
         view.read_with(cx, |app, _| {
             let state = app.dialog.as_ref().expect("a dialog is open");
             assert!(
@@ -927,13 +1022,13 @@ mod tests {
         cx.simulate_input("o/r");
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();
-        view.read_with(cx, |app, _| {
+        view.read_with(cx, |app, cx| {
             let state = app.dialog.as_ref().expect("the dialog stays open");
             assert_eq!(
                 state.error.as_deref(),
                 Some("Give a pull request's number, or its address")
             );
-            assert!(app.checking_out.is_empty());
+            assert!(app.core.read(cx).checking_out.is_empty());
         });
         cx.simulate_keystrokes("escape");
         cx.run_until_parked();
@@ -943,13 +1038,14 @@ mod tests {
     #[gpui_kit::test]
     fn code_review_covers_the_sidebar_session_panel_and_run_pane(cx: &mut TestAppContext) {
         let (_scratch, view, cx) = app_on_repo(cx);
-        let worktree_id = view
-            .read_with(cx, |app, _| app.worktrees.values().flatten().next().unwrap().id.clone());
+        let worktree_id = view.read_with(cx, |app, cx| {
+            app.core.read(cx).worktrees.values().flatten().next().unwrap().id.clone()
+        });
         // Selectors are looked up by `&'static str`.
         let row: &'static str = format!("worktree-{worktree_id}").leak();
         view.update_in(cx, |app, window, cx| {
             // Nothing is asked of GitHub.
-            app.config.gh_path = Some("/usr/bin/false".to_owned());
+            app.core.update(cx, |core, _| core.config.gh_path = Some("/usr/bin/false".to_owned()));
             app.run_command("session-panel.toggle", window, cx);
             app.run_command("run-pane.toggle", window, cx);
         });
@@ -959,7 +1055,7 @@ mod tests {
             shown(cx, row) && shown(cx, "session-panel") && shown(cx, "run-pane-edge")
         });
         let tabs = |cx: &mut gpui_kit::VisualTestContext| {
-            view.read_with(cx, |app, _| app.current_tree().unwrap().1.all_panes()[0].tabs.len())
+            view.read_with(cx, |app, cx| app.current_tree(cx).unwrap().1.all_panes()[0].tabs.len())
         };
         let before = tabs(cx);
 
@@ -1023,8 +1119,10 @@ mod tests {
         // The repository prepares its worktrees with a script. Were it
         // run, it would leave this file.
         let ran = scratch.config.join("prepare-ran");
-        let (repo, manager) =
-            view.read_with(cx, |app, _| (app.repos[0].clone(), app.manager.clone().unwrap()));
+        let (repo, manager) = view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            (core.repos[0].clone(), core.manager.clone().unwrap())
+        });
         let mut settings = manager.lock().repo_settings(&repo.path);
         settings.prepare_script = format!("touch '{}'", ran.display());
         manager.lock().save_repo_settings(&repo.path, &settings).unwrap();
@@ -1035,11 +1133,12 @@ mod tests {
         cx.simulate_input("12");
         cx.simulate_keystrokes("enter");
         eventually(cx, "the check-out is asked about", |cx| cx.has_pending_prompt());
-        view.read_with(cx, |app, _| {
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
             assert!(app.dialog.is_none());
             // Nothing has begun, and asking again would not ask twice.
-            assert_eq!(app.notice, None);
-            assert_eq!(app.checking_out.len(), 1);
+            assert_eq!(core.notice, None);
+            assert_eq!(core.checking_out.len(), 1);
         });
         let (message, detail) = cx.pending_prompt().unwrap();
         assert_eq!(message, "Check out pull request #12?");
@@ -1048,10 +1147,11 @@ mod tests {
         // Declined: nothing is fetched, made or run.
         cx.simulate_prompt_answer("Cancel");
         cx.run_until_parked();
-        view.read_with(cx, |app, _| {
-            assert!(app.checking_out.is_empty());
-            assert_eq!(app.notice, None);
-            assert_eq!(app.worktrees[&repo.id].len(), 1);
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            assert!(core.checking_out.is_empty());
+            assert_eq!(core.notice, None);
+            assert_eq!(core.worktrees[&repo.id].len(), 1);
         });
         assert!(!ran.exists());
     }
@@ -1073,8 +1173,10 @@ mod tests {
 
         view.update_in(cx, |app, window, cx| {
             // Keep the test off the network.
-            app.config.gh_path = Some("/usr/bin/false".to_owned());
-            app.config.claude_path = Some(standin.to_string_lossy().into_owned());
+            app.core.update(cx, |core, _| {
+                core.config.gh_path = Some("/usr/bin/false".to_owned());
+                core.config.claude_path = Some(standin.to_string_lossy().into_owned());
+            });
             app.set_code_review_open(true, window, cx);
             app.sync_code_review(window, cx);
         });
@@ -1093,9 +1195,9 @@ mod tests {
         });
 
         eventually(cx, "Code Review closed and opened PR #1 agent tab", |cx| {
-            view.read_with(cx, |app, _| {
+            view.read_with(cx, |app, cx| {
                 !app.code_review_open
-                    && app.current_pane().is_some_and(|pane| {
+                    && app.current_pane(cx).is_some_and(|pane| {
                         pane.tabs
                             .iter()
                             .any(|tab| tab.kind == PaneTabKind::Claude && tab.label == "PR #1")
@@ -1108,8 +1210,10 @@ mod tests {
         });
 
         // The new session is the pull request's, and keeps the id it reports.
-        let terminal = view.read_with(cx, |app, _| {
+        let terminal = view.read_with(cx, |app, cx| {
             let link = app
+                .core
+                .read(cx)
                 .review_sessions
                 .find("me/project#1", PaneTabKind::Claude, &worktree)
                 .expect("the session is linked to the pull request");
@@ -1117,10 +1221,16 @@ mod tests {
             link.terminal_id.clone()
         });
         view.update(cx, |app, cx| {
-            app.remember_session(&terminal, &worktree, "claude", "sess-review", cx)
+            app.core.update(cx, |core, cx| {
+                core.remember_session(&terminal, &worktree, "claude", "sess-review", cx)
+            });
         });
-        view.read_with(cx, |app, _| {
-            let link = app.review_sessions.find("me/project#1", PaneTabKind::Claude, &worktree);
+        view.read_with(cx, |app, cx| {
+            let link = app.core.read(cx).review_sessions.find(
+                "me/project#1",
+                PaneTabKind::Claude,
+                &worktree,
+            );
             assert_eq!(link.and_then(|link| link.session_id.as_deref()), Some("sess-review"));
         });
         eventually(cx, "the link is saved", |_| {
@@ -1158,8 +1268,8 @@ mod tests {
         }
     }
 
-    fn claude_tabs(app: &AppView, worktree: &str) -> Vec<PaneTab> {
-        app.trees[worktree]
+    fn claude_tabs(app: &AppView, worktree: &str, cx: &gpui_kit::App) -> Vec<PaneTab> {
+        app.core.read(cx).trees[worktree]
             .all_panes()
             .into_iter()
             .flat_map(|pane| pane.tabs.clone())
@@ -1190,43 +1300,45 @@ mod tests {
         cx: &mut gpui_kit::VisualTestContext,
     ) {
         let worktree = worktree.to_owned();
-        view.update(cx, |app, _| {
-            let post: Arc<dyn super::super::browser::AgentPost> = recorder.clone();
-            app.pick_post = Some(post);
-            // The session Code Review started earlier, still running.
-            let pane_id = app.current_pane().unwrap().id.clone();
-            let tree = app.trees[&worktree].updating_pane(&pane_id, &|pane| {
-                let mut pane = pane.clone();
-                let mut tab = PaneTab::new(PaneTabKind::Claude, "PR #7");
-                tab.terminal_id = Some("review-claude".to_owned());
-                pane.tabs.insert(0, tab);
-                pane
+        view.update(cx, |app, cx| {
+            let pane_id = app.current_pane(cx).unwrap().id.clone();
+            app.core.update(cx, |core, _| {
+                let post: Arc<dyn super::super::browser::AgentPost> = recorder.clone();
+                core.pick_post = Some(post);
+                // The session Code Review started earlier, still running.
+                let tree = core.trees[&worktree].updating_pane(&pane_id, &|pane| {
+                    let mut pane = pane.clone();
+                    let mut tab = PaneTab::new(PaneTabKind::Claude, "PR #7");
+                    tab.terminal_id = Some("review-claude".to_owned());
+                    pane.tabs.insert(0, tab);
+                    pane
+                });
+                core.trees.insert(worktree.clone(), tree);
+                core.hosted.insert(
+                    "review-claude".to_owned(),
+                    super::super::agents::Hosted {
+                        address: "t-review".to_owned(),
+                        worktree: worktree.clone(),
+                        kind: "claude".to_owned(),
+                        pid: None,
+                        state: Some("idle".to_owned()),
+                        labelled_at: 0,
+                        turn: 1,
+                        seen_turn: 1,
+                        session: Some("sess-7".to_owned()),
+                        instance: None,
+                        created_ms: 1,
+                    },
+                );
+                core.review_sessions.link(
+                    "me/project#7",
+                    PaneTabKind::Claude,
+                    &worktree,
+                    "review-claude",
+                    Some("sess-7".to_owned()),
+                    1,
+                );
             });
-            app.trees.insert(worktree.clone(), tree);
-            app.hosted.insert(
-                "review-claude".to_owned(),
-                super::super::agents::Hosted {
-                    address: "t-review".to_owned(),
-                    worktree: worktree.clone(),
-                    kind: "claude".to_owned(),
-                    pid: None,
-                    state: Some("idle".to_owned()),
-                    labelled_at: 0,
-                    turn: 1,
-                    seen_turn: 1,
-                    session: Some("sess-7".to_owned()),
-                    instance: None,
-                    created_ms: 1,
-                },
-            );
-            app.review_sessions.link(
-                "me/project#7",
-                PaneTabKind::Claude,
-                &worktree,
-                "review-claude",
-                Some("sess-7".to_owned()),
-                1,
-            );
         });
     }
 
@@ -1242,11 +1354,11 @@ mod tests {
             recorder.posted.lock().clone()
                 == vec![("review-claude".to_owned(), "Please merge main.".to_owned(), true)]
         });
-        view.read_with(cx, |app, _| {
+        view.read_with(cx, |app, cx| {
             // No second session, and the one asked is in front.
-            let tabs = claude_tabs(app, &worktree);
+            let tabs = claude_tabs(app, &worktree, cx);
             assert_eq!(tabs.len(), 1);
-            let front = app.current_pane().and_then(|pane| pane.selected_tab()).unwrap();
+            let front = app.current_pane(cx).and_then(|pane| pane.selected_tab()).unwrap();
             assert_eq!(front.terminal_id.as_deref(), Some("review-claude"));
         });
 
@@ -1254,16 +1366,20 @@ mod tests {
         // becomes the pull request's.
         let (claude, captured) = standin_claude(&scratch.config);
         view.update_in(cx, |app, window, cx| {
-            app.config.claude_path = Some(claude);
+            app.core.update(cx, |core, _| core.config.claude_path = Some(claude));
             app.ask_about_pr(ask(&worktree, true), window, cx)
         });
         eventually(cx, "a new session got the whole prompt", |_| {
             std::fs::read_to_string(&captured)
                 .is_ok_and(|text| text.contains("You are looking at pull request me/project#7"))
         });
-        view.read_with(cx, |app, _| {
-            assert_eq!(claude_tabs(app, &worktree).len(), 2);
-            let link = app.review_sessions.find("me/project#7", PaneTabKind::Claude, &worktree);
+        view.read_with(cx, |app, cx| {
+            assert_eq!(claude_tabs(app, &worktree, cx).len(), 2);
+            let link = app.core.read(cx).review_sessions.find(
+                "me/project#7",
+                PaneTabKind::Claude,
+                &worktree,
+            );
             let link = link.unwrap();
             assert_ne!(link.terminal_id, "review-claude");
             assert_eq!(link.session_id, None);
@@ -1281,21 +1397,23 @@ mod tests {
         recorder.held.store(true, Ordering::SeqCst);
 
         view.update_in(cx, |app, window, cx| app.ask_about_pr(ask(&worktree, false), window, cx));
-        view.read_with(cx, |app, _| {
-            let notice = app.notice.clone().unwrap_or_default();
+        view.read_with(cx, |app, cx| {
+            let notice = app.core.read(cx).notice.clone().unwrap_or_default();
             assert!(notice.starts_with("Asking PR #7"), "{notice}");
             assert!(notice.contains("send or clear it"), "{notice}");
         });
         // Asked again while the first is held: not queued behind it.
         view.update_in(cx, |app, window, cx| app.ask_about_pr(ask(&worktree, false), window, cx));
-        view.read_with(cx, |app, _| {
-            let notice = app.notice.clone().unwrap_or_default();
+        view.read_with(cx, |app, cx| {
+            let notice = app.core.read(cx).notice.clone().unwrap_or_default();
             assert!(notice.starts_with("Still waiting to ask PR #7"), "{notice}");
         });
 
         recorder.held.store(false, Ordering::SeqCst);
         eventually(cx, "the question went in once", |cx| {
-            view.read_with(cx, |app, _| app.notice.as_deref() == Some("Asked PR #7."))
+            view.read_with(cx, |app, cx| {
+                app.core.read(cx).notice.as_deref() == Some("Asked PR #7.")
+            })
         });
         assert_eq!(recorder.posted.lock().len(), 1);
         // And the next question can be asked.
@@ -1308,17 +1426,19 @@ mod tests {
         let (scratch, view, cx) = app_on_repo(cx);
         let worktree = scratch.worktree.clone();
         let (claude, captured) = standin_claude(&scratch.config);
-        view.update(cx, |app, _| {
-            app.config.claude_path = Some(claude);
-            // Started before, its tab since closed.
-            app.review_sessions.link(
-                "me/project#7",
-                PaneTabKind::Claude,
-                &worktree,
-                "closed-terminal",
-                Some("sess-7".to_owned()),
-                1,
-            );
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.config.claude_path = Some(claude);
+                // Started before, its tab since closed.
+                core.review_sessions.link(
+                    "me/project#7",
+                    PaneTabKind::Claude,
+                    &worktree,
+                    "closed-terminal",
+                    Some("sess-7".to_owned()),
+                    1,
+                );
+            });
         });
 
         view.update_in(cx, |app, window, cx| app.ask_about_pr(ask(&worktree, false), window, cx));
@@ -1327,12 +1447,16 @@ mod tests {
                 text.contains("Please merge main.") && !text.contains("You are looking at")
             })
         });
-        view.read_with(cx, |app, _| {
-            let tabs = claude_tabs(app, &worktree);
+        view.read_with(cx, |app, cx| {
+            let tabs = claude_tabs(app, &worktree, cx);
             assert_eq!(tabs.len(), 1);
             assert_eq!(tabs[0].session_id.as_deref(), Some("sess-7"));
-            let link =
-                app.review_sessions.find("me/project#7", PaneTabKind::Claude, &worktree).unwrap();
+            let link = app
+                .core
+                .read(cx)
+                .review_sessions
+                .find("me/project#7", PaneTabKind::Claude, &worktree)
+                .unwrap();
             assert_eq!(link.terminal_id.as_str(), tabs[0].terminal_id.as_deref().unwrap());
             assert_eq!(link.session_id.as_deref(), Some("sess-7"));
         });
@@ -1426,10 +1550,14 @@ echo '{{"title":"PR Twelve","headRefName":"pr-12","headRefOid":"{pr_oid}","url":
                 cx,
             );
         });
-        eventually(cx, "config saved", |cx| view.read_with(cx, |app, _| !app.saving_config));
+        eventually(cx, "config saved", |cx| {
+            view.read_with(cx, |app, cx| !app.core.read(cx).saving_config)
+        });
 
-        let (repo, manager) =
-            view.read_with(cx, |app, _| (app.repos[0].clone(), app.manager.clone().unwrap()));
+        let (repo, manager) = view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            (core.repos[0].clone(), core.manager.clone().unwrap())
+        });
         // Background helper waits until `gh` is actually in flight (after
         // `check_out_pr` captured its empty prepare-script snapshot), adds a
         // prepare script, and releases `gh` so checkout sees the mutation.
@@ -1458,8 +1586,8 @@ echo '{{"title":"PR Twelve","headRefName":"pr-12","headRefOid":"{pr_oid}","url":
             app.check_out_pr(repo.id.clone(), None, 12, window, cx);
         });
         eventually(cx, "PR #12 worktree checked out", |cx| {
-            view.read_with(cx, |app, _| {
-                app.checking_out.is_empty()
+            view.read_with(cx, |app, cx| {
+                app.core.read(cx).checking_out.is_empty()
                     && app.selected.as_deref().is_some_and(|p| p.ends_with("pr-12-pr-twelve"))
             })
         });
@@ -1468,11 +1596,12 @@ echo '{{"title":"PR Twelve","headRefName":"pr-12","headRefOid":"{pr_oid}","url":
             !sentinel.exists(),
             "prepare script added during PR fetch must NOT execute without approval"
         );
-        view.read_with(cx, |app, _| {
+        view.read_with(cx, |app, cx| {
+            let notice = &app.core.read(cx).notice;
             assert!(
-                app.notice.as_deref().is_some_and(|n| n.contains("changed")),
+                notice.as_deref().is_some_and(|n| n.contains("changed")),
                 "expected changed prepare script notice, got {:?}",
-                app.notice
+                notice
             );
         });
     }

@@ -700,8 +700,12 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         self.set_code_review_open(false, window, cx);
-        // Only switch worktrees if this window is not already showing `worktree`,
-        // so an elected detached window stays detached rather than collapsing into primary.
+        // Always dismiss covering overlays (Worktree Manager / Scheduled Work / menus)
+        // even when we skip `select_worktree` to keep an elected detached window detached.
+        self.managing = None;
+        self.scheduled_work = None;
+        self.file_menu = None;
+        self.tab_menu = None;
         if self.selected.as_deref() != Some(worktree) {
             self.select_worktree(worktree, window, cx);
         }

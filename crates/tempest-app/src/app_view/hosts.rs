@@ -2116,7 +2116,7 @@ impl AppView {
             return;
         };
         let machine = machine.to_owned();
-        let (dirty_editors, host_paths): (Vec<(gpui_kit::EntityId, String, u64)>, Vec<String>) = {
+        let dirty_editors: Vec<(gpui_kit::EntityId, String, u64)> = {
             let core = self.core.read(cx);
             let paths: Vec<String> =
                 core.host_folders.of(&machine).map(HostFolder::worktree_path).collect();
@@ -2124,7 +2124,7 @@ impl AppView {
             for p in &paths {
                 dirty.extend(core.dirty_editors_for_worktree(p, cx));
             }
-            (dirty, paths)
+            dirty
         };
         let approved_dirty: std::collections::HashMap<gpui_kit::EntityId, u64> =
             dirty_editors.iter().map(|(id, _, rev)| (*id, *rev)).collect();
@@ -2148,13 +2148,13 @@ impl AppView {
             if answer.await != Ok(0) {
                 return;
             }
-            // Revalidate before disconnecting the host so any new unsaved edit
-            // can still be saved while the remote is reachable.
+            // Revalidate CURRENT folders of `machine` before disconnecting so
+            // any new folder or unsaved edit can still be saved while reachable.
             let unapproved = this
                 .read_with(cx, |this, cx| {
                     let core = this.core.read(cx);
-                    host_paths.iter().any(|p| {
-                        core.dirty_editors_for_worktree(p, cx)
+                    core.host_folders.of(&machine).map(HostFolder::worktree_path).any(|p| {
+                        core.dirty_editors_for_worktree(&p, cx)
                             .into_iter()
                             .any(|(id, _, rev)| approved_dirty.get(&id) != Some(&rev))
                     })
@@ -2184,13 +2184,27 @@ impl AppView {
                 }
                 // Detach the views only: herdr-core no longer lists the
                 // machine's terminals, so nothing there is ended.
+                // Re-check dirty revisions AFTER the async RPC: if any editor was
+                // modified while `remove_machine` ran, keep its tab/window open
+                // for local recovery instead of discarding unapproved edits.
                 let own_id = this.window_id.clone();
-                let (paths, other_affected, next) = this.core.update(cx, |core, cx| {
-                    let paths: Vec<String> =
+                let (paths, retained_dirty, other_affected, next) = this.core.update(cx, |core, cx| {
+                    let all_paths: Vec<String> =
                         core.host_folders.of(&machine).map(HostFolder::worktree_path).collect();
                     let mut close_detached_ids = Vec::new();
                     let mut other_affected = Vec::new();
-                    for path in &paths {
+                    let mut torn_down_paths = Vec::new();
+                    let mut retained_dirty = false;
+                    for path in &all_paths {
+                        let has_unapproved = core
+                            .dirty_editors_for_worktree(path, cx)
+                            .into_iter()
+                            .any(|(id, _, rev)| approved_dirty.get(&id) != Some(&rev));
+                        if has_unapproved {
+                            retained_dirty = true;
+                            continue;
+                        }
+                        torn_down_paths.push(path.clone());
                         if let Some(tree) = core.trees.remove(path) {
                             for pane in tree.all_panes() {
                                 for id in
@@ -2249,8 +2263,13 @@ impl AppView {
                     core.schedule_save(cx);
                     core.refresh_machines(cx);
                     let next = core.next_free_worktree();
-                    (paths, other_affected, next)
+                    (torn_down_paths, retained_dirty, other_affected, next)
                 });
+                if retained_dirty {
+                    this.notice = Some(format!(
+                        "Removed {machine}, but kept tabs with new unsaved edits open so you can copy or save them."
+                    ));
+                }
                 for path in &paths {
                     this.focused_panes.remove(path);
                     this.git_views.remove(path);

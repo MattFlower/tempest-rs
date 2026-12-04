@@ -1004,14 +1004,18 @@ fn edits_made_during_quit_prompt_trigger_revalidation_before_quitting(cx: &mut T
     cx.run_until_parked();
     assert!(core.read_with(cx, |c, _| c.quitting), "still in quit prompt loop for editor B");
 
-    // Cancel the second prompt: abort quit and keep editor B's unsaved edit intact.
-    cx.simulate_prompt_answer("Cancel");
-    cx.run_until_parked();
-    assert!(!core.read_with(cx, |c, _| c.quitting));
+    // Choosing "Save All and Quit" on the second prompt (which names only B)
+    // must save ONLY B and leave explicitly-discarded A original on disk!
+    cx.simulate_prompt_answer("Save All and Quit");
+    eventually(cx, "editor B saved on second quit prompt", |_| {
+        std::fs::read_to_string(&file_b).ok().as_deref() == Some("dirty b during quit\n")
+    });
     assert_eq!(
-        ed_b.read_with(cx, |e, cx| e.text_for_test(cx)).as_deref(),
-        Some("dirty b during quit\n")
+        std::fs::read_to_string(&file_a).unwrap(),
+        "one\ntwo\n",
+        "explicitly discarded editor A must not be written when saving B on the second prompt"
     );
+    assert!(!ed_b.read_with(cx, |e, _| e.is_dirty()));
 }
 
 #[gpui_kit::test]

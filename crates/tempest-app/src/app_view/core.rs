@@ -42,8 +42,10 @@ use crate::lsp::LspNotice;
 use crate::terminal_view::{TerminalView, TerminalViewEvent};
 use crate::theme;
 
-/// One additional window queued for restoration on startup.
-pub(super) type RestoredWindowSpec = (WindowInit, Option<WindowFrameState>, Option<String>);
+/// One additional window queued for restoration on startup: carries its
+/// original persisted `WindowSessionState` so detached trees and scrollback
+/// are only hydrated/consumed once `open_window` succeeds.
+pub(super) type RestoredWindowSpec = (WindowInit, WindowSessionState);
 /// Initial window spec plus any additional restored windows.
 pub(super) type PlannedWindowRestore = (Option<WindowInit>, Vec<RestoredWindowSpec>);
 
@@ -389,6 +391,9 @@ pub(crate) struct AppCore {
     /// Restored windows whose `open_window` failed on startup, preserved in
     /// `session-state.json` so a failed restore does not erase saved layouts.
     pub(super) unopened_restored_windows: Vec<WindowSessionState>,
+    /// Terminal IDs reserved by deferred detached windows during startup restore
+    /// so primary-window stray adoption never steals them before they open.
+    pub(super) pending_restore_terminal_ids: HashSet<String>,
     /// System notification click received before Window 1 finished opening.
     pub(super) pending_notification_terminal: Option<Option<String>>,
     pub(super) active_seq: u64,
@@ -620,6 +625,7 @@ impl AppCore {
             windows: Vec::new(),
             pending_detached_trees: HashMap::new(),
             unopened_restored_windows: Vec::new(),
+            pending_restore_terminal_ids: HashSet::new(),
             pending_notification_terminal: None,
             active_seq: 0,
             settings_window: None,
@@ -863,6 +869,8 @@ impl AppCore {
                     && let Some(tab) = pane.tabs.iter_mut().find(|t| t.id == tab_id)
                 {
                     tab.editor_line_number = Some(line);
+                    // Override restored cursor state so an unmaterialized tab honors the explicit jump.
+                    tab.restored_from_session = false;
                 }
                 pane
             });
@@ -2004,30 +2012,38 @@ impl AppCore {
                             app.run_startup_smoke_aids(window, cx);
                         });
                     });
-                    for (init, frame, display_uuid) in rest_specs {
-                        let fallback_state = WindowSessionState {
-                            id: init.id.clone(),
-                            worktree_path: init.worktree.clone(),
-                            detached: init.detached,
-                            pane_tree: init.detached_tree.as_ref().map(PaneNode::to_state),
-                            frame: frame.clone(),
-                            display_uuid: display_uuid.clone(),
-                            sidebar_visible: init.sidebar_visible,
-                            sidebar_width: init.sidebar_width,
-                            session_panel_visible: init.session_panel_visible,
-                            session_panel_width: init.session_panel_width,
-                            extra: init.extra.clone(),
-                        };
-                        let opts =
-                            window_options_for_saved(frame.as_ref(), display_uuid.as_deref(), cx);
+                    for (init, saved_state) in rest_specs {
+                        let opts = window_options_for_saved(
+                            saved_state.frame.as_ref(),
+                            saved_state.display_uuid.as_deref(),
+                            cx,
+                        );
+                        let fallback_state = saved_state.clone();
                         let opened = gpui_kit::open_window(opts, cx, |window, cx| {
                             window.set_window_title("Tempest");
+                            let mut init = init;
+                            if init.detached
+                                && init.detached_tree.is_none()
+                                && let (Some(wt), Some(pane_state)) =
+                                    (init.worktree.as_deref(), saved_state.pane_tree.as_ref())
+                            {
+                                let tree = core_entity.update(cx, |core, _| {
+                                    for id in
+                                        pane_state.tabs().iter().filter_map(|t| t.terminal_id.as_ref())
+                                    {
+                                        core.pending_restore_terminal_ids.remove(id);
+                                    }
+                                    core.hydrate_saved_tree(pane_state, wt, false)
+                                });
+                                init.detached_tree = Some(tree);
+                            }
                             cx.new(|cx| AppView::with_core(core_entity.clone(), init, window, cx))
                         });
                         if let Err(error) = opened {
                             eprintln!("tempest: could not restore window: {error}");
-                            core_entity.update(cx, |core, _| {
+                            core_entity.update(cx, |core, cx| {
                                 core.unopened_restored_windows.push(fallback_state);
+                                core.sync_session_windows(cx);
                             });
                         }
                     }
@@ -2187,15 +2203,30 @@ impl AppCore {
                 let (Some(path), Some(pane_state)) = (wt, saved.pane_tree.as_ref()) else {
                     continue;
                 };
-                let tree = self.hydrate_saved_tree(pane_state, &path, false);
-                let mut init = WindowInit::detached_with(path, tree);
-                init.id = saved.id.clone();
-                init.sidebar_visible = saved.sidebar_visible;
-                init.sidebar_width = saved.sidebar_width;
-                init.session_panel_visible = saved.session_panel_visible;
-                init.session_panel_width = saved.session_panel_width;
-                init.extra = saved.extra.clone();
-                hydrated.push((init, saved.frame.clone(), saved.display_uuid.clone()));
+                // Hydrate Window 1 immediately (already open); defer hydration for
+                // additional detached windows until `open_window` succeeds so a
+                // failed open never consumes scrollback or alters the saved state.
+                let tree = if hydrated.is_empty() {
+                    Some(self.hydrate_saved_tree(pane_state, &path, false))
+                } else {
+                    for id in pane_state.tabs().iter().filter_map(|t| t.terminal_id.as_ref()) {
+                        self.pending_restore_terminal_ids.insert(id.clone());
+                    }
+                    None
+                };
+                let init = WindowInit {
+                    id: saved.id.clone(),
+                    worktree: Some(path),
+                    detached: true,
+                    detached_tree: tree,
+                    sidebar_visible: saved.sidebar_visible.or(Some(false)),
+                    sidebar_width: saved.sidebar_width,
+                    session_panel_visible: saved.session_panel_visible.or(Some(false)),
+                    session_panel_width: saved.session_panel_width,
+                    extra: saved.extra.clone(),
+                    pending_tab_focus: None,
+                };
+                hydrated.push((init, saved.clone()));
             } else {
                 let wt = wt.filter(|path| claimed_primary.insert(path.clone()));
                 let init = WindowInit {
@@ -2210,7 +2241,7 @@ impl AppCore {
                     extra: saved.extra.clone(),
                     pending_tab_focus: None,
                 };
-                hydrated.push((init, saved.frame.clone(), saved.display_uuid.clone()));
+                hydrated.push((init, saved.clone()));
             }
         }
         if hydrated.is_empty() {
@@ -2446,7 +2477,10 @@ impl AppCore {
         let mut ids: Vec<(u64, String)> = self
             .running
             .iter()
-            .filter(|(_, terminal)| running_matches_worktree(terminal, worktree_path))
+            .filter(|(id, terminal)| {
+                !self.pending_restore_terminal_ids.contains(id.as_str())
+                    && running_matches_worktree(terminal, worktree_path)
+            })
             .map(|(id, terminal)| (terminal.created_ms, id.clone()))
             .collect();
         ids.sort();

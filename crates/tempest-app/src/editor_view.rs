@@ -406,6 +406,8 @@ pub struct EditorView {
     pending_initial_load: Option<PendingInitialLoad>,
     /// Formatted text saved while windowless, waiting to sync into the buffer on rebind.
     pending_saved_text: Option<(u64, String)>,
+    /// Line jump requested while the editor was still loading.
+    pending_go_to_line: Option<u32>,
     _changes: Option<Subscription>,
     _edits: Option<Subscription>,
     _moves: Option<Subscription>,
@@ -679,6 +681,7 @@ impl EditorView {
             attached_window: None,
             pending_initial_load: None,
             pending_saved_text: None,
+            pending_go_to_line: None,
             _changes: None,
             _edits: None,
             _moves: None,
@@ -856,6 +859,7 @@ impl EditorView {
             attached_window: Some(initial_window),
             pending_initial_load: None,
             pending_saved_text: None,
+            pending_go_to_line: None,
             _changes: None,
             _edits: None,
             _moves: None,
@@ -870,6 +874,9 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let pending_line = self.pending_go_to_line.take();
+        let view_state = if pending_line.is_some() { None } else { view_state };
+        let line = pending_line.or(line);
         let text = match text {
             Ok(text) => text,
             Err(error) => {
@@ -1347,9 +1354,12 @@ impl EditorView {
     /// in the text.
     pub fn go_to_line(&mut self, line: u32, window: &mut Window, cx: &mut Context<Self>) {
         if let (Content::Ready(state), Some(row)) = (&self.content, line.checked_sub(1)) {
+            self.pending_go_to_line = None;
             state.update(cx, |state, cx| {
                 state.set_cursor_position(Position::new(row, 0), window, cx)
             });
+        } else if matches!(self.content, Content::Loading) {
+            self.pending_go_to_line = Some(line);
         }
     }
 

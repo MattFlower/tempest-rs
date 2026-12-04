@@ -1983,12 +1983,19 @@ impl AppView {
                     };
                     match answer {
                         Some(0) => {
+                            // Save ONLY editors covered by the current prompt (not
+                            // revisions the user already explicitly approved to discard).
+                            let save_targets: std::collections::HashSet<gpui_kit::EntityId> =
+                                unapproved.iter().map(|(id, _, _)| *id).collect();
                             let dirty_editors: Vec<
                                 gpui_kit::Entity<crate::editor_view::EditorView>,
                             > = core_entity.read_with(cx, |core, cx| {
                                 core.editors
                                     .values()
-                                    .filter(|ed| ed.read(cx).is_dirty())
+                                    .filter(|ed| {
+                                        save_targets.contains(&ed.entity_id())
+                                            && ed.read(cx).is_dirty()
+                                    })
                                     .cloned()
                                     .collect()
                             });
@@ -2000,13 +2007,24 @@ impl AppView {
                                     save_tasks.push(task);
                                 }
                             }
+                            let mut any_failed = false;
                             for task in save_tasks {
-                                let _ = task.await;
+                                if !task.await {
+                                    any_failed = true;
+                                }
                             }
-                            let still_dirty = core_entity.read_with(cx, |core, cx| {
-                                !core.dirty_editor_snapshots(cx).is_empty()
+                            // Only abort on failed saves for the targeted editors;
+                            // previously approved discards stay discarded, and any
+                            // brand-new edits made during save are caught by the loop.
+                            let target_still_dirty = core_entity.read_with(cx, |core, cx| {
+                                core.dirty_editor_snapshots(cx).into_iter().any(|(id, _, rev)| {
+                                    save_targets.contains(&id)
+                                        && unapproved
+                                            .iter()
+                                            .any(|(uid, _, urev)| *uid == id && *urev == rev)
+                                })
                             });
-                            if still_dirty {
+                            if any_failed || target_still_dirty {
                                 core_entity.update(cx, |core, cx| {
                                     core.quitting = false;
                                     core.updates.quit_cancelled();

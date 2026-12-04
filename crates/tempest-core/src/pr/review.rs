@@ -2334,18 +2334,42 @@ pub fn critique_fix_prompt(detail: &Detail, finding: &CritiqueFinding) -> String
     )
 }
 
-/// The new-side line a critique finding can be left on as an inline review
-/// comment: `line`, when the diff of `file` shows it (GitHub takes inline
-/// comments only on lines in the diff).
-pub fn critique_comment_line(file: &DiffFile, line: usize) -> Option<u64> {
-    (line > 0)
-        .then(|| {
-            file.rows.iter().find_map(|row| match unified_comment_target(row) {
-                Some((DiffSide::Right, at)) if at == line as u64 => Some(at),
-                _ => None,
-            })
+/// Where a critique finding can be left as an inline review comment: the
+/// side and line of a row the diff of `file` shows (GitHub takes inline
+/// comments only on lines in the diff), or `None` when no row has that
+/// number.
+///
+/// A finding names a line number but not a side, and was grounded against
+/// either, so the number may belong to the old file or the new one. In
+/// order:
+///
+/// 1. An added line numbered `line` in the new file: `RIGHT`. Findings are
+///    most often about the code a pull request adds.
+/// 2. A removed line numbered `line` in the old file: `LEFT`, on that row.
+///    Old-side numbers are unique, so a context row whose new number is
+///    `line` is then a different line that moved; the removed line is the
+///    only row that has the number as its own on the side it is shown.
+/// 3. A context line numbered `line` in the new file: `RIGHT`.
+///
+/// So a line that exists only as a removed line is never commented on in
+/// the new file.
+pub fn critique_comment_line(file: &DiffFile, line: usize) -> Option<(DiffSide, u64)> {
+    if line == 0 {
+        return None;
+    }
+    let find = |kind: RowKind| {
+        file.rows.iter().find(|row| {
+            row.kind == kind
+                && match kind {
+                    RowKind::Removed => row.old_line == Some(line),
+                    _ => row.new_line == Some(line),
+                }
         })
-        .flatten()
+    };
+    find(RowKind::Added)
+        .or_else(|| find(RowKind::Removed))
+        .or_else(|| find(RowKind::Context))
+        .and_then(unified_comment_target)
 }
 
 /// What the agent already asked about a pull request is told when asked
@@ -2377,11 +2401,40 @@ mod tests {
         let diff = "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -10,3 +10,3 @@\n keep\n-old\n+new\n keep\n";
         let files = super::super::unified_diff::parse_unified_diff_raw(diff);
         let file = &files[0];
-        assert_eq!(critique_comment_line(file, 10), Some(10));
-        assert_eq!(critique_comment_line(file, 11), Some(11));
-        assert_eq!(critique_comment_line(file, 12), Some(12));
+        assert_eq!(critique_comment_line(file, 10), Some((DiffSide::Right, 10)));
+        // Both an added and a removed line are numbered 11: the added one.
+        assert_eq!(critique_comment_line(file, 11), Some((DiffSide::Right, 11)));
+        assert_eq!(critique_comment_line(file, 12), Some((DiffSide::Right, 12)));
         assert_eq!(critique_comment_line(file, 40), None);
         assert_eq!(critique_comment_line(file, 0), None);
+    }
+
+    #[test]
+    fn a_critique_finding_on_a_removed_line_is_commented_on_the_old_side() {
+        // Old 10..=14 are keep, gone1, gone2, keep, keep; new 10..=12 are
+        // keep, keep, keep: new 11 and 12 are old 13 and 14, moved up.
+        let diff = "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -10,5 +10,3 @@\n keep\n-gone1\n-gone2\n keep\n keep\n";
+        let files = super::super::unified_diff::parse_unified_diff_raw(diff);
+        let file = &files[0];
+        // 11 and 12 are removed lines in the old file and moved context in
+        // the new one: the removed lines win.
+        assert_eq!(critique_comment_line(file, 11), Some((DiffSide::Left, 11)));
+        assert_eq!(critique_comment_line(file, 12), Some((DiffSide::Left, 12)));
+        // 10 is the same line on both sides.
+        assert_eq!(critique_comment_line(file, 10), Some((DiffSide::Right, 10)));
+        // 13 and 14 exist only in the old file as context: not in the new.
+        assert_eq!(critique_comment_line(file, 13), None);
+
+        // Only removed: never put on a new-side row.
+        let diff = "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1,2 +0,0 @@\n-one\n-two\n";
+        let files = super::super::unified_diff::parse_unified_diff_raw(diff);
+        assert_eq!(critique_comment_line(&files[0], 2), Some((DiffSide::Left, 2)));
+
+        // An added line beats a removed one of the same number.
+        let diff = "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1,2 +1,3 @@\n one\n-two\n+TWO\n+more\n";
+        let files = super::super::unified_diff::parse_unified_diff_raw(diff);
+        assert_eq!(critique_comment_line(&files[0], 2), Some((DiffSide::Right, 2)));
+        assert_eq!(critique_comment_line(&files[0], 3), Some((DiffSide::Right, 3)));
     }
 
     #[test]

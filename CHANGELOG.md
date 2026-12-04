@@ -18,6 +18,8 @@ here. `PORTING.md` has the full account of what was carried over and how.
 
 ### Fixed
 
+- **Add to Review on an AI Critique finding no longer comments on the wrong code or loses what you typed.** When the guide was written for an older commit, the finding now goes into the Submit Review summary with its file and line and a note naming that commit, instead of opening a comment on whatever is at that line number now. A finding about a deleted line opens its comment on the deleted line, not on an unrelated line that took its number. A finding in another file now scrolls its comment box into view once that file has loaded. If the comment box already holds text, the finding is added after it on the same line, and on another line Tempest asks you to add or cancel that comment first rather than replacing it. Clicking Add to Review again no longer adds the same finding to the summary twice, and the notice says why it went there (no file, no line, a file or line not in the diff). Add to Review now works from the Summary page before the diff has loaded, and is greyed out only when the pull request is closed or merged.
+
 ### Changed
 
 ### Removed

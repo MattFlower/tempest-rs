@@ -332,9 +332,13 @@ impl AppView {
                 Ok(pr_url) => {
                     this.close_dialog(window, cx);
                     this.open_in_browser_tab(&pr_url, window, cx);
+                    let url = super::pr_watch::pr_key(&pr_url);
                     this.core.update(cx, |core, cx| {
                         core.pr_details.remove(&worktree.path);
                         core.remember_pr(&worktree.path, OpenPrState { bookmark_name, pr_url }, cx);
+                        // Asked about now, so that what Settings has new pull
+                        // requests watched for starts at once.
+                        core.poll_pr(url, cx);
                     });
                 }
                 Err(error) => this.fail_dialog(error.0, cx),

@@ -302,6 +302,7 @@ impl AppCore {
                         this.pr_work.unreadable.remove(&url);
                         this.pr_statuses
                             .insert(url.clone(), (Instant::now(), Some(detail.clone())));
+                        this.apply_pr_defaults(&url, &detail, cx);
                         this.act_on_pr(&url, &detail, feedback.as_ref(), cx);
                     }
                     Err(_) => {
@@ -315,6 +316,65 @@ impl AppCore {
             });
         })
         .detach();
+    }
+
+    /// Watch a pull request seen for the first time as Settings → Agents
+    /// → Pull requests says, if it is a new one of the user's own.
+    fn apply_pr_defaults(&mut self, url: &str, detail: &Detail, cx: &mut Context<Self>) {
+        // Once chosen for, or dismissed, it is left as it is.
+        if self.pr_watch.prs.contains_key(url) || !self.pr_work.loaded {
+            return;
+        }
+        let Some(defaults) = self.config.pr_defaults.as_ref() else {
+            return;
+        };
+        if !watch::takes_defaults(defaults, detail, self.pr_viewer.as_deref()) {
+            return;
+        }
+        let worktree = self.pr_worktree_path(url);
+        let agent = worktree.as_deref().and_then(|path| self.pr_agent_terminal(path));
+        let watch = Watch::from_defaults(defaults, agent, worktree, iso8601(now_ms()));
+        if watch.auto_fix {
+            self.pr_work.bump_fix_generation(url);
+        }
+        self.pr_watch.prs.insert(url.to_owned(), watch);
+        self.save_pr_watch(cx);
+    }
+
+    /// The open worktree a pull request is known to be from.
+    fn pr_worktree_path(&self, url: &str) -> Option<String> {
+        let session = self.session.as_ref();
+        self.trees
+            .keys()
+            .find(|path| {
+                session
+                    .and_then(|session| session.pr_state(path))
+                    .is_some_and(|known| pr_key(&known.pr_url) == url)
+                    || self
+                        .panel_prs
+                        .get(*path)
+                        .is_some_and(|urls| urls.iter().any(|listed| pr_key(listed) == url))
+            })
+            .cloned()
+    }
+
+    /// The agent auto-fix tells for a worktree's pull request: its first
+    /// agent tab, in the worktree's own layout or in a window it was moved
+    /// out into.
+    fn pr_agent_terminal(&self, worktree_path: &str) -> Option<String> {
+        let detached = self
+            .windows
+            .iter()
+            .filter(|window| window.worktree.as_deref() == Some(worktree_path))
+            .filter_map(|window| window.detached_tree.as_ref());
+        self.trees
+            .get(worktree_path)
+            .into_iter()
+            .chain(detached)
+            .flat_map(|tree| tree.all_panes())
+            .flat_map(|pane| &pane.tabs)
+            .find(|tab| tab.kind.is_agent() && tab.terminal_id.is_some())
+            .and_then(|tab| tab.terminal_id.clone())
     }
 
     fn act_on_pr(
@@ -779,6 +839,58 @@ impl AppView {
 #[cfg(test)]
 mod tests {
     use super::PrWork;
+    use crate::app_view::test_support::{app_on_repo, eventually};
+    use gpui_kit::TestAppContext;
+    use tempest_core::config::PrDefaultsConfig;
+    use tempest_core::pr::review;
+
+    fn pr(number: u64, author: &str, created_at: &str) -> review::Detail {
+        let json = serde_json::json!({
+            "number": number, "state": "OPEN", "author": { "login": author },
+            "createdAt": created_at, "url": format!("https://github.com/o/r/pull/{number}"),
+        });
+        review::parse_detail(&json.to_string(), "o", "r").unwrap()
+    }
+
+    #[gpui_kit::test]
+    fn a_new_pull_request_of_ones_own_is_watched_as_settings_say(cx: &mut TestAppContext) {
+        let (_scratch, view, cx) = app_on_repo(cx);
+        let (core, worktree) =
+            view.read_with(cx, |app, _| (app.core.clone(), app.selected.clone()));
+        let worktree = worktree.unwrap();
+        eventually(cx, "pr-watch.json read", |cx| {
+            core.read_with(cx, |core, _| core.pr_work.loaded)
+        });
+        let url = |n: u64| format!("https://github.com/o/r/pull/{n}");
+        core.update(cx, |app, _| {
+            let path = worktree.clone();
+            app.panel_prs.insert(path.clone(), (1..=4).map(url).collect());
+            app.pr_viewer = Some("me".into());
+            app.config.pr_defaults = Some(PrDefaultsConfig {
+                auto_fix: Some(true),
+                merge_when_ready: Some(true),
+                auto_archive: None,
+                since: Some("2026-12-04T10:00:00.000Z".into()),
+            });
+            // Already chosen for in the panel: left as it is.
+            app.pr_watch.entry(&url(4)).auto_archive = true;
+        });
+        core.update(cx, |app, cx| {
+            app.apply_pr_defaults(&url(1), &pr(1, "me", "2026-12-04T10:05:00Z"), cx);
+            app.apply_pr_defaults(&url(2), &pr(2, "me", "2026-12-03T10:05:00Z"), cx);
+            app.apply_pr_defaults(&url(3), &pr(3, "someone", "2026-12-04T10:05:00Z"), cx);
+            app.apply_pr_defaults(&url(4), &pr(4, "me", "2026-12-04T10:05:00Z"), cx);
+        });
+        core.read_with(cx, |app, _| {
+            let new = app.pr_watch.get(&url(1));
+            assert!(new.auto_fix && new.merge_when_ready && !new.auto_archive);
+            assert_eq!(new.worktree_path.as_deref(), Some(worktree.as_str()));
+            assert!(!app.pr_watch.prs.contains_key(&url(2)), "opened before the defaults");
+            assert!(!app.pr_watch.prs.contains_key(&url(3)), "someone else's");
+            let chosen = app.pr_watch.get(&url(4));
+            assert!(chosen.auto_archive && !chosen.auto_fix && !chosen.merge_when_ready);
+        });
+    }
 
     #[test]
     fn slow_polls_coalesce_while_superseding_polls_invalidate_older_ones() {

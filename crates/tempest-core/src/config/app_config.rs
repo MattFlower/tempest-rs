@@ -369,6 +369,41 @@ impl NotificationsConfig {
     }
 }
 
+/// What a pull request is watched for from the start, before anyone
+/// chooses for it in the Session panel. Not in tempest2.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrDefaultsConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_fix: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub merge_when_ready: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_archive: Option<bool>,
+    /// When the first of them was turned on (ISO 8601): pull requests
+    /// opened before then are left as they are.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub since: Option<String>,
+}
+
+impl PrDefaultsConfig {
+    pub fn any_on(&self) -> bool {
+        [self.auto_fix, self.merge_when_ready, self.auto_archive].contains(&Some(true))
+    }
+
+    /// Turn one default on or off. Turning the first one on starts the
+    /// clock at `now_iso`; turning the last one off stops it.
+    pub fn set(&mut self, which: fn(&mut Self) -> &mut Option<bool>, on: bool, now_iso: String) {
+        let was_on = self.any_on();
+        *which(self) = on.then_some(true);
+        if !self.any_on() {
+            self.since = None;
+        } else if !was_on || self.since.is_none() {
+            self.since = Some(now_iso);
+        }
+    }
+}
+
 /// The user's settings.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -457,6 +492,9 @@ pub struct AppConfig {
     /// newly created worktrees.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worktree_include_disabled: Option<bool>,
+    /// What new pull requests are watched for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pr_defaults: Option<PrDefaultsConfig>,
     /// Top-level keys this version does not interpret, written back as read.
     #[serde(flatten)]
     pub unknown: Map<String, Value>,
@@ -499,6 +537,7 @@ impl Default for AppConfig {
             pr_guide_prebuild: None,
             max_concurrent_agents: None,
             worktree_include_disabled: None,
+            pr_defaults: None,
             unknown: Map::new(),
         }
     }
@@ -551,6 +590,7 @@ const KNOWN_KEYS: &[&str] = &[
     "prGuidePrebuild",
     "maxConcurrentAgents",
     "worktreeIncludeDisabled",
+    "prDefaults",
 ];
 
 fn string(object: &Map<String, Value>, key: &str) -> Option<String> {
@@ -714,6 +754,16 @@ fn normalize_notifications(raw: &Map<String, Value>) -> Option<NotificationsConf
     })
 }
 
+fn normalize_pr_defaults(raw: &Map<String, Value>) -> Option<PrDefaultsConfig> {
+    let config = PrDefaultsConfig {
+        auto_fix: boolean(raw, "autoFix"),
+        merge_when_ready: boolean(raw, "mergeWhenReady"),
+        auto_archive: boolean(raw, "autoArchive"),
+        since: non_empty_string(raw, "since"),
+    };
+    unless_empty(config)
+}
+
 /// Build a config from parsed JSON, taking each well-formed field and
 /// falling back to the default for the rest.
 pub fn normalize_config(raw: &Value) -> AppConfig {
@@ -787,6 +837,7 @@ pub fn normalize_config(raw: &Value) -> AppConfig {
         .and_then(|n| usize::try_from(n).ok())
         .filter(|&n| n >= 1);
     config.worktree_include_disabled = boolean(raw, "worktreeIncludeDisabled");
+    config.pr_defaults = section(raw, "prDefaults").and_then(normalize_pr_defaults);
 
     config.unknown = raw
         .iter()
@@ -1111,6 +1162,27 @@ mod tests {
         assert_eq!(flag(json!(true)), Some(true));
         assert_eq!(flag(json!(false)), Some(false));
         assert_eq!(flag(json!("yes")), None);
+    }
+
+    #[test]
+    fn pr_defaults_are_read_and_written_back() {
+        let raw = json!({ "prDefaults": {
+            "autoFix": true, "mergeWhenReady": false, "autoArchive": "yes",
+            "since": "2026-12-04T10:00:00.000Z",
+        }});
+        let config = normalize_config(&raw);
+        let defaults = config.pr_defaults.clone().unwrap();
+        assert_eq!(defaults.auto_fix, Some(true));
+        assert_eq!(defaults.merge_when_ready, Some(false));
+        assert_eq!(defaults.auto_archive, None);
+        assert_eq!(defaults.since.as_deref(), Some("2026-12-04T10:00:00.000Z"));
+        let saved = serde_json::to_value(&config).unwrap();
+        assert_eq!(
+            saved["prDefaults"],
+            json!({ "autoFix": true, "mergeWhenReady": false, "since": "2026-12-04T10:00:00.000Z" })
+        );
+        assert!(config.unknown.is_empty());
+        assert_eq!(normalize_config(&json!({ "prDefaults": {} })).pr_defaults, None);
     }
 
     #[test]

@@ -433,6 +433,79 @@ if [ -n \"$2\" ]; then
   if [ \"$actual\" != \"$2\" ]; then exit 41; fi
 fi";
 
+/// Python 3 atomic no-replace file creator (`argv[1]` = destination path,
+/// file bytes on stdin). Writes and `fsync`s a private sibling temp file,
+/// then publishes it to `argv[1]` using `os.link` (atomic no-replace on POSIX)
+/// and unlinks the temp file in `finally`. Never replaces an existing file or
+/// symlink at `argv[1]`.
+///
+/// Exit codes:
+/// - 0: created atomically
+/// - 13: permission denied (`EACCES` / `EPERM`)
+/// - 17: destination already exists (`EEXIST`)
+/// - 45: destination is a dangling symbolic link
+pub const CREATE_EXCLUSIVE_PYTHON: &str = "\
+import errno, os, secrets, stat, sys
+dest = sys.argv[1]
+parent = os.path.dirname(dest) or '.'
+base = os.path.basename(dest)
+if not base or base in ('.', '..'):
+    sys.exit(22)
+data = sys.stdin.buffer.read()
+try:
+    st = os.lstat(dest)
+    if stat.S_ISLNK(st.st_mode) and not os.path.exists(dest):
+        sys.exit(45)
+    sys.exit(17)
+except OSError as e:
+    if e.errno != errno.ENOENT:
+        if e.errno in (errno.EACCES, errno.EPERM):
+            sys.exit(13)
+        sys.stderr.write(str(e))
+        sys.exit(1)
+tmp = os.path.join(parent, '.tempest-new-' + secrets.token_hex(8) + '.tmp')
+fd = -1
+try:
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_CLOEXEC', 0), 0o600)
+    view = memoryview(data)
+    written = 0
+    while written < len(view):
+        n = os.write(fd, view[written:])
+        if n <= 0:
+            raise OSError('short write')
+        written += n
+    os.fsync(fd)
+    umask = os.umask(0)
+    os.umask(umask)
+    os.fchmod(fd, 0o666 & ~umask)
+    os.close(fd)
+    fd = -1
+    # __BEFORE_PUBLISH__
+    os.link(tmp, dest)
+except OSError as e:
+    if e.errno == errno.EEXIST:
+        try:
+            st = os.lstat(dest)
+            if stat.S_ISLNK(st.st_mode) and not os.path.exists(dest):
+                sys.exit(45)
+        except OSError:
+            pass
+        sys.exit(17)
+    if e.errno in (errno.EACCES, errno.EPERM):
+        sys.exit(13)
+    sys.stderr.write(str(e))
+    sys.exit(1)
+finally:
+    if fd >= 0:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass";
+
 /// POSIX `/bin/sh` script (`$1` = folder) that prints the folder's physical
 /// path and the enclosing Git repository's top-level path, NUL-terminated.
 pub const GIT_TOPLEVEL_SCRIPT: &str = "\

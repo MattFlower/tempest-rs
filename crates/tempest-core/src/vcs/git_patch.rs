@@ -1187,29 +1187,40 @@ pub fn build_patch(
                 while cursor < lines.len() && lines[cursor].kind == PatchLineKind::Removed {
                     cursor += 1;
                 }
-                let rem_end = cursor;
-                let add_start = cursor;
                 while cursor < lines.len() && lines[cursor].kind == PatchLineKind::Added {
                     cursor += 1;
                 }
                 let add_end = cursor;
 
-                // Project contiguous `Removed* Added*` blocks row-by-row using
-                // the diff's 1:1 pair alignment (`R[k]` paired with `A[k]`),
-                // then normalize each unbroken run between context `' '` lines
-                // so `-` lines precede `+` lines. This preserves exact position
-                // for arbitrary separated pairs (e.g. selecting rows 1 and 3 of
-                // a 3-row replacement leaves row 2 strictly in the middle).
-                let rem_len = rem_end - rem_start;
-                let add_len = add_end - add_start;
-                let pairs = rem_len.max(add_len);
+                // Project contiguous `Removed* Added*` blocks using the EXACT
+                // same line-alignment algorithm (`diff::side_by_side_indexed`)
+                // that the split diff view renders, then stably order `-` ahead
+                // of `+` within each non-context segment between `' '` lines.
+                // That guarantees unequal blocks (e.g. a comment inserted above
+                // a modified line) and separated replacement pairs land in the
+                // exact position shown on screen.
+                let block_rows: Vec<Row> = lines[rem_start..add_end]
+                    .iter()
+                    .map(|line| Row {
+                        kind: match line.kind {
+                            PatchLineKind::Removed => RowKind::Removed,
+                            PatchLineKind::Added => RowKind::Added,
+                            PatchLineKind::Context => RowKind::Context,
+                        },
+                        old_line: line.old_line,
+                        new_line: line.new_line,
+                        text: line.display_text().to_owned(),
+                        marks: Vec::new(),
+                    })
+                    .collect();
+                let aligned_pairs = diff::side_by_side_indexed(&block_rows);
                 let run_start = emitted.len();
                 let clean_untracked_eol = !is_reverse && patch.is_untracked && patch.clean_eol_lf;
 
                 if !is_reverse {
-                    for k in 0..pairs {
-                        if k < rem_len {
-                            let idx = rem_start + k;
+                    for (left, right) in aligned_pairs {
+                        if let Some(rel_l) = left {
+                            let idx = rem_start + rel_l;
                             let line = &lines[idx];
                             emitted.push(EmittedLine {
                                 prefix: if selected_set.contains(&idx) { '-' } else { ' ' },
@@ -1217,8 +1228,8 @@ pub fn build_patch(
                                 has_newline: line.has_newline,
                             });
                         }
-                        if k < add_len {
-                            let idx = add_start + k;
+                        if let Some(rel_r) = right {
+                            let idx = rem_start + rel_r;
                             if selected_set.contains(&idx) {
                                 let line = &lines[idx];
                                 let raw_text = if clean_untracked_eol && line.has_newline {
@@ -1235,9 +1246,9 @@ pub fn build_patch(
                         }
                     }
                 } else {
-                    for k in 0..pairs {
-                        if k < rem_len {
-                            let idx = rem_start + k;
+                    for (left, right) in aligned_pairs {
+                        if let Some(rel_l) = left {
+                            let idx = rem_start + rel_l;
                             if selected_set.contains(&idx) {
                                 let line = &lines[idx];
                                 emitted.push(EmittedLine {
@@ -1247,8 +1258,8 @@ pub fn build_patch(
                                 });
                             }
                         }
-                        if k < add_len {
-                            let idx = add_start + k;
+                        if let Some(rel_r) = right {
+                            let idx = rem_start + rel_r;
                             let line = &lines[idx];
                             emitted.push(EmittedLine {
                                 prefix: if selected_set.contains(&idx) { '+' } else { ' ' },
@@ -3605,5 +3616,160 @@ mod tests {
         let owner = changes.file_patch("owner_exec.sh", None, false, true).unwrap();
         assert_eq!(grp.file_mode.as_deref(), Some("100644"));
         assert_eq!(owner.file_mode.as_deref(), Some("100755"));
+    }
+
+    #[test]
+    fn unequal_block_uses_split_alignment_for_stage_discard_and_backup() {
+        let repo = ScratchRepo::new();
+        repo.write_bytes("bump.rs", b"let count = 1;\n");
+        repo.commit_all("init");
+        // Insert a comment ABOVE the modified line (the exact split-alignment case).
+        repo.write_bytes("bump.rs", b"// bump\nlet count = 2;\n");
+
+        let changes = repo.changes();
+        let patch = changes.file_patch("bump.rs", None, false, false).unwrap();
+        // Hunk lines: 0:`-let count = 1;`, 1:`+// bump`, 2:`+let count = 2;`
+        // Split view aligns row 0 = (None, `// bump`), row 1 = (`let count = 1;`, `let count = 2;`).
+        // Selecting both sides of the matched count row (0 and 2) and discarding
+        // MUST put `let count = 1;` BELOW the retained `// bump` comment!
+        let sel = BTreeSet::from([0, 2]);
+        let res = changes
+            .apply_hunk_action(&HunkActionRequest {
+                path: "bump.rs",
+                old_path: None,
+                staged: false,
+                untracked: false,
+                hunk_index: 0,
+                selected_lines: Some(&sel),
+                action: HunkAction::Discard,
+                expected_fingerprint: &patch.fingerprint,
+                backup_dir: Some(repo.backups.path()),
+                worktree_label: "test",
+            })
+            .unwrap();
+        assert_eq!(repo.read_bytes("bump.rs"), b"// bump\nlet count = 1;\n");
+
+        // Restoring the discard backup puts back `// bump\nlet count = 2;\n`.
+        changes.restore_discard_backup(res.backup_path.as_deref().unwrap()).unwrap();
+        assert_eq!(repo.read_bytes("bump.rs"), b"// bump\nlet count = 2;\n");
+
+        // Staging both sides of the matched count row (leaving `// bump` unstaged)
+        // stages ONLY `let count = 2;\n` into the index.
+        let patch2 = changes.file_patch("bump.rs", None, false, false).unwrap();
+        changes
+            .apply_hunk_action(&HunkActionRequest {
+                path: "bump.rs",
+                old_path: None,
+                staged: false,
+                untracked: false,
+                hunk_index: 0,
+                selected_lines: Some(&sel),
+                action: HunkAction::Stage,
+                expected_fingerprint: &patch2.fingerprint,
+                backup_dir: None,
+                worktree_label: "test",
+            })
+            .unwrap();
+        assert_eq!(repo.read_index_bytes("bump.rs"), b"let count = 2;\n");
+    }
+
+    #[test]
+    fn untracked_clean_conversion_matches_git_hash_object_and_rejects_ident() {
+        let repo = ScratchRepo::new();
+        repo.write_bytes(".gitattributes", b"*.eol text eol=lf\n*.id ident\n");
+        repo.commit_all("attrs");
+        repo.git(&["config", "core.autocrlf", "true"]);
+
+        let changes = repo.changes();
+
+        // (a) Lone CR + CRLF under `core.autocrlf=true`: Git's automatic text
+        // heuristic preserves the raw CRLFs; partial staging MUST match Git's
+        // filtered hash byte-for-byte instead of stripping `\r`.
+        let mixed = b"first\rseparator\r\nlast\r\n";
+        repo.write_bytes("mixed.txt", mixed);
+        let expected_mixed_hash = repo
+            .tool
+            .output_with_env_and_stdin(
+                &["hash-object", "--stdin", "--path=mixed.txt"],
+                repo.dir.path(),
+                &[],
+                mixed,
+            )
+            .unwrap()
+            .stdout
+            .trim()
+            .to_owned();
+        let p_mixed = changes.file_patch("mixed.txt", None, false, true).unwrap();
+        assert!(!p_mixed.clean_eol_lf, "Git preserves CRLF when lone CR is present");
+        changes
+            .apply_hunk_action(&HunkActionRequest {
+                path: "mixed.txt",
+                old_path: None,
+                staged: false,
+                untracked: true,
+                hunk_index: 0,
+                selected_lines: None,
+                action: HunkAction::Stage,
+                expected_fingerprint: &p_mixed.fingerprint,
+                backup_dir: None,
+                worktree_label: "test",
+            })
+            .unwrap();
+        let staged_mixed_hash = repo.git(&["rev-parse", ":mixed.txt"]).trim().to_owned();
+        assert_eq!(staged_mixed_hash, expected_mixed_hash);
+
+        // (b) Normal CRLF with `text eol=lf`: staged object hash matches Git's filtered hash.
+        let crlf = b"alpha\r\nbeta\r\n";
+        repo.write_bytes("norm.eol", crlf);
+        let expected_crlf_hash = repo
+            .tool
+            .output_with_env_and_stdin(
+                &["hash-object", "--stdin", "--path=norm.eol"],
+                repo.dir.path(),
+                &[],
+                crlf,
+            )
+            .unwrap()
+            .stdout
+            .trim()
+            .to_owned();
+        let p_crlf = changes.file_patch("norm.eol", None, false, true).unwrap();
+        assert!(p_crlf.clean_eol_lf);
+        changes
+            .apply_hunk_action(&HunkActionRequest {
+                path: "norm.eol",
+                old_path: None,
+                staged: false,
+                untracked: true,
+                hunk_index: 0,
+                selected_lines: None,
+                action: HunkAction::Stage,
+                expected_fingerprint: &p_crlf.fingerprint,
+                backup_dir: None,
+                worktree_label: "test",
+            })
+            .unwrap();
+        let staged_crlf_hash = repo.git(&["rev-parse", ":norm.eol"]).trim().to_owned();
+        assert_eq!(staged_crlf_hash, expected_crlf_hash);
+
+        // (c) `ident` attribute: refused as WholeFileOnly.
+        repo.write_bytes("tag.id", b"$Id: deadbeef$\n");
+        let p_id = changes.file_patch("tag.id", None, false, true).unwrap();
+        assert!(p_id.whole_file_only_reason.is_some());
+        let err_id = changes
+            .apply_hunk_action(&HunkActionRequest {
+                path: "tag.id",
+                old_path: None,
+                staged: false,
+                untracked: true,
+                hunk_index: 0,
+                selected_lines: None,
+                action: HunkAction::Stage,
+                expected_fingerprint: &p_id.fingerprint,
+                backup_dir: None,
+                worktree_label: "test",
+            })
+            .unwrap_err();
+        assert!(matches!(err_id, HunkActionError::WholeFileOnly(_)), "err={err_id}");
     }
 }

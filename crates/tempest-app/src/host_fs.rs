@@ -21,8 +21,8 @@ use tempest_core::file_tree::{self, DirEntry, FsError};
 use tempest_core::files::MAX_FILES;
 use tempest_core::hosts::{
     self, CONTAINED_DELETE_SCRIPT, CONTAINED_READ_PYTHON, CONTAINED_READ_WITH_MODE_PYTHON,
-    CREATE_DIR_SCRIPT, CREATE_FILE_SCRIPT, GIT_TOPLEVEL_SCRIPT, LIST_DIR_SCRIPT, LIST_FILES_SCRIPT,
-    PRE_SAVE_CHECK_SCRIPT, STAT_SCRIPT,
+    CREATE_DIR_SCRIPT, CREATE_EXCLUSIVE_PYTHON, CREATE_FILE_SCRIPT, GIT_TOPLEVEL_SCRIPT,
+    LIST_DIR_SCRIPT, LIST_FILES_SCRIPT, PRE_SAVE_CHECK_SCRIPT, STAT_SCRIPT,
 };
 use tempest_core::vcs::git_changes::GitHost;
 use tempest_core::vcs::{self, VcsError};
@@ -493,6 +493,12 @@ impl HostFs {
                 self.machine
             )));
         }
+        // When recreating a file that was confirmed absent (`"MISSING"`), write
+        // and publish it in a single atomic no-replace RPC (`os.link`) so a
+        // competing file created meanwhile can never be silently overwritten.
+        if expected_cksum == Some("MISSING") {
+            return self.write_file_exclusive_script(CREATE_EXCLUSIVE_PYTHON, remote_path, bytes);
+        }
         let check = self
             .exec_sh(PRE_SAVE_CHECK_SCRIPT, &[remote_path, expected_cksum.unwrap_or("")], None)
             .map_err(|error| RemoteWriteError::Other(hc_error(&self.machine, error)))?;
@@ -528,6 +534,48 @@ impl HostFs {
             .file_write(Some(&self.machine), remote_path, None, bytes)
             .map_err(|error| RemoteWriteError::Other(hc_error(&self.machine, error)))?;
         Ok(RemoteStamp { cksum: hosts::posix_cksum(bytes), stat: self.file_stat(remote_path) })
+    }
+
+    pub(crate) fn write_file_exclusive_script(
+        &self,
+        script: &str,
+        remote_path: &str,
+        bytes: &[u8],
+    ) -> Result<RemoteStamp, RemoteWriteError> {
+        let argv = ["python3", "-c", script, remote_path];
+        let out = self
+            .client()
+            .exec_argv(Some(&self.machine), &argv, None, &BTreeMap::new(), Some(bytes), FS_TIMEOUT)
+            .map_err(|error| RemoteWriteError::Other(hc_error(&self.machine, error)))?;
+        if out.timed_out {
+            return Err(RemoteWriteError::Other(format!(
+                "Timed out creating {remote_path} on {}.",
+                self.machine
+            )));
+        }
+        match out.code {
+            Some(0) => Ok(RemoteStamp {
+                cksum: hosts::posix_cksum(bytes),
+                stat: self.file_stat(remote_path),
+            }),
+            Some(13) => Err(RemoteWriteError::PermissionDenied),
+            Some(17) => Err(RemoteWriteError::ChangedOnDisk),
+            Some(45) => Err(RemoteWriteError::Other(
+                "Refusing to write through a dangling symbolic link.".to_owned(),
+            )),
+            Some(127) => Err(RemoteWriteError::Other(format!(
+                "python3 is required on {} for safe file recreation.",
+                self.machine
+            ))),
+            _ => {
+                let reason = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                Err(RemoteWriteError::Other(if reason.is_empty() {
+                    format!("Could not create {remote_path} on {}.", self.machine)
+                } else {
+                    reason
+                }))
+            }
+        }
     }
 
     /// The file's last committed version on the host, for editor gutter marks.
@@ -2019,6 +2067,18 @@ mod tests {
             fs.write_file_checked(&ephem_remote, b"recreated by save\n", Some("MISSING")).is_ok()
         );
         assert_eq!(std::fs::read_to_string(&ephem_local).unwrap(), "recreated by save\n");
+        std::fs::remove_file(&ephem_local).unwrap();
+
+        // Race test: another process creates the remote file AFTER the temp file
+        // is written/synced and BEFORE `os.link` publishes it. Must return
+        // `ChangedOnDisk` and leave the competing file untouched!
+        let racing_script = CREATE_EXCLUSIVE_PYTHON
+            .replace("# __BEFORE_PUBLISH__", "open(dest, 'wb').write(b'competing creator\\n')");
+        assert_eq!(
+            fs.write_file_exclusive_script(&racing_script, &ephem_remote, b"my buffer\n"),
+            Err(RemoteWriteError::ChangedOnDisk)
+        );
+        assert_eq!(std::fs::read_to_string(&ephem_local).unwrap(), "competing creator\n");
         std::fs::remove_file(&ephem_local).unwrap();
 
         // Remote `file_patch` refuses an external symlink without reading it.

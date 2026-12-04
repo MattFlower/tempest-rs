@@ -722,31 +722,32 @@ impl<'a> GitChanges<'a> {
         }
     }
 
-    /// Evaluate `.gitattributes` and `core.autocrlf` for an untracked file so
-    /// partial staging respects `-diff`, clean filters, `working-tree-encoding`,
-    /// and CRLF->LF line-ending normalization.
-    fn untracked_patch_options(&self, file_path: &str) -> Result<UntrackedPatchOptions, VcsError> {
+    /// Evaluate `.gitattributes` and Git's own clean-conversion oracle
+    /// (`git hash-object --stdin --path=...`, read-only) for an untracked file
+    /// so partial staging respects `-diff`, clean filters, `ident`,
+    /// `working-tree-encoding`, and Git's exact CRLF/auto-text heuristics.
+    fn untracked_patch_options(
+        &self,
+        file_path: &str,
+        bytes: &[u8],
+    ) -> Result<UntrackedPatchOptions, VcsError> {
         let raw_attrs = self.run_raw_bounded(
             &[
                 "check-attr",
                 "-z",
                 "diff",
-                "text",
-                "eol",
-                "crlf",
                 "filter",
                 "working-tree-encoding",
+                "ident",
                 "--",
                 file_path,
             ],
             64 * 1024,
         )?;
         let mut diff_attr = "unspecified";
-        let mut text_attr = "unspecified";
-        let mut eol_attr = "unspecified";
-        let mut crlf_attr = "unspecified";
         let mut filter_attr = "unspecified";
         let mut encoding_attr = "unspecified";
+        let mut ident_attr = "unspecified";
 
         let mut parts = raw_attrs.split(|&b| b == 0);
         let _ = parts.next_back();
@@ -756,47 +757,106 @@ impl<'a> GitChanges<'a> {
             let Ok(val_s) = std::str::from_utf8(val) else { continue };
             match attr_s {
                 "diff" => diff_attr = val_s,
-                "text" => text_attr = val_s,
-                "eol" => eol_attr = val_s,
-                "crlf" => crlf_attr = val_s,
                 "filter" => filter_attr = val_s,
                 "working-tree-encoding" => encoding_attr = val_s,
+                "ident" => ident_attr = val_s,
                 _ => {}
             }
         }
 
         let force_binary = diff_attr == "unset";
-        let mut whole_file_only_reason = None;
-        if !force_binary {
-            if !matches!(filter_attr, "unspecified" | "unset") {
-                whole_file_only_reason = Some(format!(
-                    "This untracked file uses Git clean filter “{filter_attr}” — stage it as a whole file instead."
-                ));
-            } else if !matches!(encoding_attr, "unspecified" | "unset") {
-                whole_file_only_reason = Some(format!(
-                    "This untracked file uses working-tree-encoding “{encoding_attr}” — stage it as a whole file instead."
-                ));
-            }
+        if force_binary {
+            return Ok(UntrackedPatchOptions {
+                force_binary: true,
+                clean_eol_lf: false,
+                whole_file_only_reason: None,
+            });
         }
 
-        let clean_eol_lf = if text_attr == "unset" || crlf_attr == "unset" || force_binary {
-            false
-        } else if matches!(eol_attr, "lf" | "crlf")
-            || matches!(text_attr, "set" | "auto")
-            || matches!(crlf_attr, "set" | "input")
-        {
-            true
-        } else {
-            // Fall back to `core.autocrlf` when no explicit attribute applies.
-            let autocrlf = self
-                .output(&["config", "--get", "core.autocrlf"])
-                .ok()
-                .filter(|out| out.code == 0)
-                .map(|out| out.stdout.trim().to_ascii_lowercase());
-            matches!(autocrlf.as_deref(), Some("true" | "input"))
-        };
+        if !matches!(filter_attr, "unspecified" | "unset") {
+            return Ok(UntrackedPatchOptions {
+                force_binary: false,
+                clean_eol_lf: false,
+                whole_file_only_reason: Some(format!(
+                    "This untracked file uses Git clean filter “{filter_attr}” — stage it as a whole file instead."
+                )),
+            });
+        }
+        if !matches!(encoding_attr, "unspecified" | "unset") {
+            return Ok(UntrackedPatchOptions {
+                force_binary: false,
+                clean_eol_lf: false,
+                whole_file_only_reason: Some(format!(
+                    "This untracked file uses working-tree-encoding “{encoding_attr}” — stage it as a whole file instead."
+                )),
+            });
+        }
+        if ident_attr == "set" {
+            return Ok(UntrackedPatchOptions {
+                force_binary: false,
+                clean_eol_lf: false,
+                whole_file_only_reason: Some(
+                    "This untracked file uses the Git `ident` attribute — stage it as a whole file instead."
+                        .to_owned(),
+                ),
+            });
+        }
 
-        Ok(UntrackedPatchOptions { force_binary, clean_eol_lf, whole_file_only_reason })
+        // Only files containing CR can undergo EOL clean conversion once
+        // `filter`, `working-tree-encoding`, and `ident` are ruled out.
+        if !bytes.contains(&b'\r') || bytes.contains(&0) || std::str::from_utf8(bytes).is_err() {
+            return Ok(UntrackedPatchOptions::default());
+        }
+
+        // Ask Git itself (read-only, no `-w`) whether its clean pipeline
+        // changes these exact bytes for `file_path`, and whether pure
+        // `\r\n -> \n` produces the exact same object hash.
+        let path_arg = format!("--path={file_path}");
+        let raw_hash = self
+            .run_with_stdin(&["hash-object", "--stdin", "--no-filters"], bytes)?
+            .trim()
+            .to_owned();
+        let clean_hash =
+            self.run_with_stdin(&["hash-object", "--stdin", &path_arg], bytes)?.trim().to_owned();
+        if raw_hash == clean_hash {
+            return Ok(UntrackedPatchOptions {
+                force_binary: false,
+                clean_eol_lf: false,
+                whole_file_only_reason: None,
+            });
+        }
+
+        let mut lf_bytes = Vec::with_capacity(bytes.len());
+        let mut idx = 0usize;
+        while idx < bytes.len() {
+            if bytes[idx] == b'\r' && bytes.get(idx + 1) == Some(&b'\n') {
+                lf_bytes.push(b'\n');
+                idx += 2;
+            } else {
+                lf_bytes.push(bytes[idx]);
+                idx += 1;
+            }
+        }
+        let lf_hash = self
+            .run_with_stdin(&["hash-object", "--stdin", "--no-filters"], &lf_bytes)?
+            .trim()
+            .to_owned();
+        if lf_hash == clean_hash {
+            Ok(UntrackedPatchOptions {
+                force_binary: false,
+                clean_eol_lf: true,
+                whole_file_only_reason: None,
+            })
+        } else {
+            Ok(UntrackedPatchOptions {
+                force_binary: false,
+                clean_eol_lf: false,
+                whole_file_only_reason: Some(
+                    "This untracked file requires Git clean conversion — stage it as a whole file instead."
+                        .to_owned(),
+                ),
+            })
+        }
     }
 
     /// Ask git for the exact unified patch of one working or staged file,
@@ -836,7 +896,7 @@ impl<'a> GitChanges<'a> {
                     ContainedFileBytes::NotFound => parse_file_patch_bytes(b"", file_path),
                     ContainedFileBytes::Contents { bytes, executable } => {
                         let mode = if executable { "100755" } else { "100644" };
-                        let attrs = self.untracked_patch_options(file_path)?;
+                        let attrs = self.untracked_patch_options(file_path, &bytes)?;
                         build_untracked_file_patch(file_path, &bytes, mode, &attrs)
                     }
                 };

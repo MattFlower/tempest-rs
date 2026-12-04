@@ -3594,6 +3594,8 @@ mod tests {
                     turn: 0,
                     seen_turn: 0,
                     session: None,
+                    instance: None,
+                    created_ms: 0,
                 },
             );
             app.mint_browser_token(worktree.clone(), "agent-1".into(), "claude", "Claude".into())
@@ -3836,6 +3838,8 @@ mod tests {
                     turn: 0,
                     seen_turn: 0,
                     session: None,
+                    instance: None,
+                    created_ms: 0,
                 },
             );
             app.mint_browser_token(

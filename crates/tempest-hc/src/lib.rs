@@ -172,6 +172,9 @@ pub struct Machine {
     pub name: String,
     /// How it is reached: an ssh target, or (`via`) a command.
     pub target: String,
+    /// The remote core's permanent random id.
+    #[serde(default)]
+    pub id: String,
     /// What that machine calls itself.
     #[serde(default)]
     pub host: String,
@@ -653,6 +656,16 @@ impl HcClient {
 
     /// Start a program in a new terminal and return at once.
     pub fn run(&self, params: RunParams) -> Result<HcTerminal, HcError> {
+        self.run_inner(params, false)
+    }
+
+    /// Start a short-lived helper terminal that `herdr-core` removes as soon
+    /// as it exits (`rm: true`, `notify: false`).
+    pub fn run_ephemeral(&self, params: RunParams) -> Result<HcTerminal, HcError> {
+        self.run_inner(params, true)
+    }
+
+    fn run_inner(&self, params: RunParams, ephemeral: bool) -> Result<HcTerminal, HcError> {
         let mut request = json!({
             "argv": params.argv,
             "env": params.env,
@@ -660,6 +673,10 @@ impl HcClient {
             // Tempest decides what belongs together; nothing is anyone's child.
             "no_parent": true,
         });
+        if ephemeral {
+            request["rm"] = Value::Bool(true);
+            request["notify"] = Value::Bool(false);
+        }
         if let Some(cwd) = params.cwd {
             request["cwd"] = Value::from(cwd);
         }
@@ -746,6 +763,48 @@ impl HcClient {
         )?;
         let channel = result["channel"].as_u64().ok_or(HcError::Disconnected)? as u32;
         Ok(Attachment { inner: self.inner.clone(), channel, detached: AtomicBool::new(false) })
+    }
+
+    /// Open a terminal's stream and return both the bound channel
+    /// [`Attachment`] and the exact [`HcTerminal`] metadata that `herdr-core`
+    /// atomically bound to that channel. When `resumed` is true, `herdr-core`
+    /// does not resize the PTY until the viewer becomes active.
+    pub fn attach_checked(
+        &self,
+        terminal: &str,
+        cols: u16,
+        rows: u16,
+        history: u32,
+        resumed: bool,
+        sink: Box<dyn AttachSink>,
+    ) -> Result<(Attachment, HcTerminal), HcError> {
+        let mut params =
+            json!({ "terminal": terminal, "cols": cols, "rows": rows, "history": history });
+        if resumed {
+            params["resumed"] = Value::Bool(true);
+        }
+        let result = self.start_call(
+            "terminal.attach",
+            params,
+            |reply| Pending::Attach(reply, sink),
+            CALL_TIMEOUT,
+        )?;
+        let channel = result["channel"].as_u64().ok_or(HcError::Disconnected)? as u32;
+        let attachment =
+            Attachment { inner: self.inner.clone(), channel, detached: AtomicBool::new(false) };
+        let bound = match result
+            .get("terminal")
+            .cloned()
+            .ok_or(HcError::Disconnected)
+            .and_then(Self::terminal)
+        {
+            Ok(bound) => bound,
+            Err(err) => {
+                attachment.detach();
+                return Err(err);
+            }
+        };
+        Ok((attachment, bound))
     }
 
     /// Hear about every change to terminals carrying all of `labels`.
@@ -997,7 +1056,13 @@ pub struct Attachment {
 impl Attachment {
     /// Send bytes to the program, as typed.
     pub fn write(&self, bytes: &[u8]) {
-        let _ = self.inner.send(&wire::frame(self.channel, DATA, bytes));
+        let _ = self.write_checked(bytes);
+    }
+
+    /// Send bytes to the program, returning any transport error instead of
+    /// silently discarding a dropped connection.
+    pub fn write_checked(&self, bytes: &[u8]) -> Result<(), HcError> {
+        self.inner.send(&wire::frame(self.channel, DATA, bytes))
     }
 
     pub fn resize(&self, cols: u16, rows: u16) {

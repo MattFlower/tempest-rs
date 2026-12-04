@@ -167,6 +167,9 @@ pub struct WorktreeInfo {
     pub repo_id: String,
     pub repo_name: String,
     pub repo_path: String,
+    /// What it has been called, shown in the sidebar in place of its name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     /// The most urgent activity among its agents, or "none".
     pub activity_state: String,
     /// tempest2's `WorkspaceStatus`: "idle", "working" or "needsInput".
@@ -244,6 +247,8 @@ pub struct LaunchAgentResult {
 #[serde(rename_all = "camelCase", default)]
 pub struct CreateWorktreeParams {
     pub name: String,
+    /// What to call it in the sidebar, when the name says too little.
+    pub title: Option<String>,
     pub repo: Option<String>,
     pub caller_worktree: Option<String>,
     pub cwd_fallback: Option<String>,
@@ -266,8 +271,23 @@ pub struct CreateWorktreeResult {
     pub worktree: WorktreeInfo,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prepare_script_error: Option<String>,
+    /// The title asked for was not given: why, and what it is called instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title_note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<LaunchAgentResult>,
+}
+
+/// What came of giving a worktree a title.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetWorktreeTitleResult {
+    /// The worktree, with the title it has now.
+    pub worktree: WorktreeInfo,
+    /// False when the title the user chose themselves was kept instead.
+    pub changed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -283,6 +303,30 @@ pub struct SendMessageParams {
     pub now: bool,
     /// Press Enter after the text. `None` means yes.
     pub enter: Option<bool>,
+    /// Optional concrete herdr-core terminal address (`tN` or `machine/tN`).
+    /// When set, `send` verifies the live terminal matches this exact address
+    /// instead of falling back to another terminal with the same ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_address: Option<String>,
+    /// Optional expected worktree path label on the target terminal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_worktree: Option<String>,
+    /// Optional expected agent kind label (`claude`, `codex`, `pi`, `antigravity`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_kind: Option<String>,
+    /// Optional expected SSH machine target (`user@host` or `via` command)
+    /// when targeting a remote hosted agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_machine_target: Option<String>,
+    /// Optional expected permanent remote herdr-core id (`Machine.id`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_machine_id: Option<String>,
+    /// Optional expected per-terminal instance nonce (`tempest.instance`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_instance: Option<String>,
+    /// Optional expected terminal creation timestamp (`HcTerminal.created_ms`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_created_ms: Option<u64>,
 }
 
 /// How a message reached, or will reach, its target.

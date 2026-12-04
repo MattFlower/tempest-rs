@@ -65,6 +65,8 @@ impl Paths {
 paths! {
     config_file => "config.json";
     repos_file => "repos.json";
+    /// The titles worktrees have been given, by path.
+    worktree_titles_file => "worktree-titles.json";
     repo_settings_file => "repo-settings.json";
     bookmarks_dir => "bookmarks";
     session_state_file => "session-state.json";
@@ -85,6 +87,8 @@ paths! {
     lsp_install_dir => "lsp";
     perf_log_file => "perf", "backend.jsonl";
     scrollback_dir => "scrollback";
+    /// Pending and sent local diff review comments, keyed by worktree.
+    diff_comments_file => "diff-comments.json";
     /// Persistent per-PR review state (viewed hunk hashes, interdiff snapshots).
     review_state_dir => "review-state";
     /// Cached verified PR understanding guides keyed by commit range.

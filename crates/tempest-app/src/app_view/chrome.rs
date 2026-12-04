@@ -184,7 +184,7 @@ impl AppView {
                 .text_size(px(12.))
                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                 .truncate()
-                .child(worktree.name.clone()),
+                .child(worktree.label().to_owned()),
         );
         left = left
             .child(status_badge(self.worktree_activity(&worktree.path).unwrap_or(Activity::Idle)));

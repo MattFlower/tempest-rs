@@ -90,6 +90,19 @@ pub struct Insights {
     pub tool_calls: u32,
 }
 
+/// Result of a bounded baseline lookup for diffing a session file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BoundedBaseline {
+    /// File contents at the start of the agent session.
+    SessionStart(String),
+    /// File contents from the last commit (session-start baseline unavailable).
+    Commit(String),
+    /// No session or commit baseline could be determined.
+    Unknown,
+    /// The backup or baseline violated confinement or exceeded the byte limit.
+    Unavailable(String),
+}
+
 /// A file as it was before a session changed it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Baseline {
@@ -208,6 +221,82 @@ impl Service {
         match tempest_core::vcs::committed_content(Path::new(file_path), config, resolver) {
             Some(committed) => Baseline::Commit(committed),
             None => Baseline::Unknown,
+        }
+    }
+
+    /// Bounded, confinement-checked variant of [`Self::file_baseline`] for
+    /// local diff viewers. Confines session backup paths strictly inside
+    /// `<claude_dir>/file-history/<session>`, reuses caller-validated
+    /// `current_content` for edit reversal instead of reopening `file_path`,
+    /// and bounds both backup reads and VCS output to `max_bytes`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn file_baseline_bounded(
+        &mut self,
+        aggregator: &mut Aggregator,
+        request: &Request,
+        file_path: &str,
+        current_content: Option<&str>,
+        max_bytes: u64,
+        config: &AppConfig,
+        resolver: &PathResolver,
+    ) -> BoundedBaseline {
+        let parsed = self
+            .transcript_for(request)
+            .and_then(|(kind, path)| self.parse_to_end(aggregator, kind, &path));
+        if let Some(acc) =
+            parsed.as_ref().and_then(|path| self.cache.get(path)).map(|entry| &entry.acc)
+        {
+            let backup = acc.file_backups.get(file_path).filter(|backup| backup.version == 1);
+            if let (Some(backup), Some(AgentKind::Claude), Some(session)) =
+                (backup, request.agent_kind, &request.session_id)
+            {
+                match &backup.backup_file_name {
+                    None => return BoundedBaseline::SessionStart(String::new()),
+                    Some(name) => {
+                        let session_ok = !session.is_empty()
+                            && !session.contains(['/', '\\', '\0'])
+                            && session != "."
+                            && session != "..";
+                        if !session_ok {
+                            return BoundedBaseline::Unavailable(
+                                "Invalid session identifier for backup lookup.".to_owned(),
+                            );
+                        }
+                        let rel = format!("file-history/{session}/{name}");
+                        match tempest_core::diff_comments::read_contained_regular_file_optional_root(
+                            &self.claude_dir,
+                            &rel,
+                            max_bytes,
+                        ) {
+                            Ok(tempest_core::diff_comments::ContainedFileRead::Contents(text)) => {
+                                return BoundedBaseline::SessionStart(text);
+                            }
+                            Ok(tempest_core::diff_comments::ContainedFileRead::NotFound) => {}
+                            Err(reason) => return BoundedBaseline::Unavailable(reason),
+                        }
+                    }
+                }
+            }
+            if let Some(ops) = acc.edit_ops.get(file_path).filter(|ops| !ops.is_empty())
+                && let Some(current) = current_content
+            {
+                let max_usize = usize::try_from(max_bytes).unwrap_or(usize::MAX);
+                match super::baseline::undo_edits_bounded(current, ops, max_usize) {
+                    Ok(Some(before)) => return BoundedBaseline::SessionStart(before),
+                    Ok(None) => {}
+                    Err(reason) => return BoundedBaseline::Unavailable(reason),
+                }
+            }
+        }
+        match tempest_core::vcs::committed_content_bounded(
+            Path::new(file_path),
+            config,
+            resolver,
+            max_bytes,
+        ) {
+            Ok(Some(committed)) => BoundedBaseline::Commit(committed),
+            Ok(None) => BoundedBaseline::Unknown,
+            Err(reason) => BoundedBaseline::Unavailable(reason),
         }
     }
 

@@ -11,6 +11,7 @@ use tempest_core::types::VcsType;
 use tempest_core::vcs::Tool;
 
 use super::AppView;
+use crate::diff_comments_ui::SessionScopeSource;
 use crate::host_fs::RemoteGit;
 use crate::jj_view::{JjView, JjViewEvent};
 use crate::vcs_view::{GitView, GitViewEvent};
@@ -82,8 +83,11 @@ impl AppView {
                         }
                         view
                     });
-                    cx.subscribe_in(&view, window, |this, _, event: &GitViewEvent, window, cx| {
-                        match event {
+                    let wt_for_events = path.to_owned();
+                    cx.subscribe_in(
+                        &view,
+                        window,
+                        move |this, _, event: &GitViewEvent, window, cx| match event {
                             GitViewEvent::OpenFile(file) => this.open_from_vcs(file, window, cx),
                             GitViewEvent::ListWidth(width) => {
                                 this.git_list_width = Some(*width);
@@ -93,12 +97,19 @@ impl AppView {
                                 this.ai_panel_ratio = Some(*ratio);
                                 this.save_layout(cx);
                             }
-                        }
-                    })
+                            GitViewEvent::Comment(action) => this.handle_diff_comment_action(
+                                wt_for_events.clone(),
+                                action.clone(),
+                                window,
+                                cx,
+                            ),
+                        },
+                    )
                     .detach();
                     self.git_views.insert(path.to_owned(), view);
                 }
             }
+            self.sync_vcs_comments(path, cx);
             cx.notify();
             return;
         }
@@ -120,8 +131,14 @@ impl AppView {
                 None => {
                     let tool = Tool::new("git", self.config.git_path.clone(), resolver);
                     let width = self.git_list_width;
+                    let session_source = SessionScopeSource {
+                        history: history.clone(),
+                        service: self.insights_service.clone(),
+                        config: self.config.clone(),
+                    };
                     let view = cx.new(|cx| {
                         let mut view = GitView::new(worktree, tool, Some(history), window, cx);
+                        view.set_session_source(session_source);
                         if let Some(width) = width {
                             view.set_list_width(width);
                         }
@@ -130,8 +147,11 @@ impl AppView {
                         }
                         view
                     });
-                    cx.subscribe_in(&view, window, |this, _, event: &GitViewEvent, window, cx| {
-                        match event {
+                    let wt_for_events = path.to_owned();
+                    cx.subscribe_in(
+                        &view,
+                        window,
+                        move |this, _, event: &GitViewEvent, window, cx| match event {
                             GitViewEvent::OpenFile(file) => this.open_from_vcs(file, window, cx),
                             GitViewEvent::ListWidth(width) => {
                                 this.git_list_width = Some(*width);
@@ -141,8 +161,14 @@ impl AppView {
                                 this.ai_panel_ratio = Some(*ratio);
                                 this.save_layout(cx);
                             }
-                        }
-                    })
+                            GitViewEvent::Comment(action) => this.handle_diff_comment_action(
+                                wt_for_events.clone(),
+                                action.clone(),
+                                window,
+                                cx,
+                            ),
+                        },
+                    )
                     .detach();
                     self.git_views.insert(path.to_owned(), view);
                 }
@@ -152,8 +178,14 @@ impl AppView {
                 None => {
                     let tool = Tool::new("jj", self.config.jj_path.clone(), resolver);
                     let width = self.jj_list_width;
+                    let session_source = SessionScopeSource {
+                        history: history.clone(),
+                        service: self.insights_service.clone(),
+                        config: self.config.clone(),
+                    };
                     let view = cx.new(|cx| {
                         let mut view = JjView::new(worktree, tool, Some(history), window, cx);
+                        view.set_session_source(session_source);
                         if let Some(width) = width {
                             view.set_list_width(width);
                         }
@@ -162,8 +194,11 @@ impl AppView {
                         }
                         view
                     });
-                    cx.subscribe_in(&view, window, |this, _, event: &JjViewEvent, window, cx| {
-                        match event {
+                    let wt_for_events = path.to_owned();
+                    cx.subscribe_in(
+                        &view,
+                        window,
+                        move |this, _, event: &JjViewEvent, window, cx| match event {
                             JjViewEvent::OpenFile(file) => this.open_from_vcs(file, window, cx),
                             JjViewEvent::ListWidth(width) => {
                                 this.jj_list_width = Some(*width);
@@ -173,13 +208,20 @@ impl AppView {
                                 this.ai_panel_ratio = Some(*ratio);
                                 this.save_layout(cx);
                             }
-                        }
-                    })
+                            JjViewEvent::Comment(action) => this.handle_diff_comment_action(
+                                wt_for_events.clone(),
+                                action.clone(),
+                                window,
+                                cx,
+                            ),
+                        },
+                    )
                     .detach();
                     self.jj_views.insert(path.to_owned(), view);
                 }
             },
         }
+        self.sync_vcs_comments(path, cx);
         cx.notify();
     }
 

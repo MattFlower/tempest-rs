@@ -4,10 +4,14 @@
 use schemars::generate::SchemaSettings;
 use serde_json::{Map, Value, json};
 
-use crate::api::{AgentList, ErrorReply, Event, Hello, WorktreeList};
+use crate::api::{
+    AgentList, ChallengeReply, ErrorReply, Event, Hello, PairReply, PairRequest, PairingCode,
+    SessionReply, SessionRequest, WorktreeList,
+};
 
-/// The whole `/v1` API: each reply type in `$defs`, and which endpoint
-/// returns which.
+/// The whole `/v1` API: each request and reply type in `$defs`, and which
+/// endpoint takes and returns which. `auth` says whether a session is
+/// needed.
 pub fn v1() -> Value {
     let mut generator = SchemaSettings::draft2020_12().into_generator();
     generator.subschema_for::<Hello>();
@@ -15,6 +19,12 @@ pub fn v1() -> Value {
     generator.subschema_for::<AgentList>();
     generator.subschema_for::<Event>();
     generator.subschema_for::<ErrorReply>();
+    generator.subschema_for::<PairingCode>();
+    generator.subschema_for::<PairRequest>();
+    generator.subschema_for::<PairReply>();
+    generator.subschema_for::<ChallengeReply>();
+    generator.subschema_for::<SessionRequest>();
+    generator.subschema_for::<SessionReply>();
     let defs: Map<String, Value> = generator.take_definitions(true).into_iter().collect();
     json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -31,6 +41,18 @@ pub fn v1() -> Value {
                 "auth": true,
             },
             "errors": { "reply": "#/$defs/ErrorReply" },
+            "POST /v1/pair": {
+                "request": "#/$defs/PairRequest",
+                "reply": "#/$defs/PairReply",
+                "auth": false,
+            },
+            "POST /v1/auth/challenge": { "reply": "#/$defs/ChallengeReply", "auth": false },
+            "POST /v1/auth/session": {
+                "request": "#/$defs/SessionRequest",
+                "reply": "#/$defs/SessionReply",
+                "auth": false,
+            },
+            "pairing QR code": { "content": "#/$defs/PairingCode" },
         },
         "$defs": defs,
     })

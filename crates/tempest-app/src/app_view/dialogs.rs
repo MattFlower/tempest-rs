@@ -22,6 +22,7 @@ use tempest_core::scripts::{
 use tempest_core::types::{AgentKind, VcsType};
 use tempest_core::vcs::{DIRTY_WORKTREE_ERROR, VcsError};
 use tempest_core::worktree::{SourceRepo, Worktree, holds};
+use tempest_core::worktree_titles::TitleSource;
 
 use super::AppView;
 use super::fan_out::{KeepContext, KeepDeleteCandidate};
@@ -139,10 +140,10 @@ pub(super) enum Dialog {
         /// Branches that already exist, to tell "existing" from "new".
         branches: Vec<String>,
     },
-    Rename {
-        worktree: Worktree,
-        name: Entity<InputState>,
-    },
+    /// What the worktree is called in the sidebar.
+    Title { worktree: Worktree, title: Entity<InputState> },
+    /// The worktree's own name, and with it its directory.
+    Rename { worktree: Worktree, name: Entity<InputState> },
     Archive {
         worktree: Worktree,
         vcs: VcsType,
@@ -204,21 +205,12 @@ pub(super) enum Dialog {
         install: bool,
     },
     /// A folder on a host to work in.
-    AddHostFolder {
-        machine: String,
-        path: Entity<InputState>,
-    },
+    AddHostFolder { machine: String, path: Entity<InputState> },
     /// The address of an existing pull request, to make it the worktree's.
-    LinkPr {
-        worktree: String,
-        url: Entity<InputState>,
-    },
+    LinkPr { worktree: String, url: Entity<InputState> },
     /// The number of a pull request of this repository (or one named in
     /// full), to check out into a worktree for review.
-    ReviewPr {
-        repo_id: String,
-        number: Entity<InputState>,
-    },
+    ReviewPr { repo_id: String, number: Entity<InputState> },
     /// The first run: where worktrees go, and which tools were found.
     Onboarding {
         root: Entity<InputState>,
@@ -232,11 +224,7 @@ pub(super) enum Dialog {
         values: Vec<Entity<InputState>>,
     },
     /// A new file or folder in a directory of the file tree.
-    NewEntry {
-        dir: String,
-        folder: bool,
-        name: Entity<InputState>,
-    },
+    NewEntry { dir: String, folder: bool, name: Entity<InputState> },
     OpenPr {
         worktree: Worktree,
         vcs: VcsType,
@@ -297,6 +285,7 @@ impl AppView {
                 self.submit_on_enter(branch, window, cx);
                 Some(name.clone())
             }
+            Dialog::Title { title, .. } => Some(title.clone()),
             Dialog::Rename { name, .. } => Some(name.clone()),
             Dialog::NewEntry { name, .. } => Some(name.clone()),
             Dialog::Onboarding { root, .. } => Some(root.clone()),
@@ -601,6 +590,20 @@ impl AppView {
         .detach();
     }
 
+    /// Ask what the worktree should be called in the sidebar.
+    pub(super) fn open_title_worktree(
+        &mut self,
+        worktree: Worktree,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current = worktree.title.clone().unwrap_or_default();
+        let placeholder = worktree.name.clone();
+        let title = cx
+            .new(|cx| InputState::new(window, cx).placeholder(placeholder).default_value(current));
+        self.open_dialog(Dialog::Title { worktree, title }, window, cx);
+    }
+
     pub(super) fn open_rename_worktree(
         &mut self,
         worktree: Worktree,
@@ -806,6 +809,47 @@ impl AppView {
                 })
                 .detach();
             }
+            Dialog::Title { worktree, title } => {
+                let title = title.read(cx).value().trim().to_owned();
+                // Left as it was: nothing to save, and saving would make an
+                // agent's title the user's own, which agents may not change.
+                if title == worktree.title.clone().unwrap_or_default() {
+                    return self.close_dialog(window, cx);
+                }
+                let worktree_id = worktree.id.clone();
+                let repo_path = worktree.repo_path.clone();
+                state.busy = true;
+                state.error = None;
+                cx.spawn_in(window, async move |this, cx| {
+                    let titled = cx
+                        .background_executor()
+                        .spawn(async move {
+                            let mut manager = manager.lock();
+                            // Nothing typed takes the title away.
+                            manager.set_worktree_title(
+                                &worktree_id,
+                                Some(&title),
+                                TitleSource::User,
+                            )?;
+                            let repo = manager
+                                .repos()
+                                .into_iter()
+                                .find(|repo| repo.path == repo_path)
+                                .ok_or_else(|| VcsError::new("Repository not found"))?;
+                            let worktrees = manager.worktrees(&repo.id);
+                            Ok::<_, VcsError>((repo.id, worktrees))
+                        })
+                        .await;
+                    let _ = this.update_in(cx, |this, window, cx| match titled {
+                        Ok((repo_id, worktrees)) => {
+                            this.worktrees.insert(repo_id, worktrees);
+                            this.close_dialog(window, cx);
+                        }
+                        Err(error) => this.fail_dialog(error.0, cx),
+                    });
+                })
+                .detach();
+            }
             Dialog::Rename { worktree, name } => {
                 let new_name = name.read(cx).value().trim().to_owned();
                 let worktree_id = worktree.id.clone();
@@ -825,6 +869,9 @@ impl AppView {
                         Ok((renamed, worktrees)) => {
                             this.worktrees.insert(renamed.repo_id.clone(), worktrees);
                             this.worktree_moved(&renamed.old_path, &renamed.new_path, cx);
+                            if renamed.title_error.is_some() {
+                                this.notice = renamed.title_error;
+                            }
                             this.close_dialog(window, cx);
                         }
                         Err(error) => this.fail_dialog(error.0, cx),
@@ -1786,15 +1833,30 @@ impl AppView {
                     .into_any_element();
                 (format!("New Worktree in {}", repo.name).into(), body, "Create")
             }
+            Dialog::Title { worktree, title } => {
+                let body = div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(label("Name in the sidebar"))
+                    .child(field(title))
+                    .child(div().text_size(px(11.)).text_color(theme::overlay()).child(format!(
+                        "Only what it is called here changes: its directory, branch and \
+                         worktree name ({}) stay as they are. Leave it empty to go by that name.",
+                        worktree.name
+                    )))
+                    .into_any_element();
+                (format!("Rename {}", worktree.label()).into(), body, "Rename")
+            }
             Dialog::Rename { worktree, name } => {
                 let body = div()
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .child(label("New name"))
+                    .child(label("New directory name"))
                     .child(field(name))
                     .into_any_element();
-                (format!("Rename {}", worktree.name).into(), body, "Rename")
+                (format!("Rename Directory of {}", worktree.label()).into(), body, "Rename")
             }
             Dialog::Archive {
                 worktree,
@@ -1894,7 +1956,7 @@ impl AppView {
                     .into_any_element();
                 let (verb, confirm) =
                     if *deleting { ("Delete", "Delete") } else { ("Archive", "Archive") };
-                (format!("{verb} {}?", worktree.name).into(), body, confirm)
+                (format!("{verb} {}?", worktree.label()).into(), body, confirm)
             }
             Dialog::RepoSettings {
                 repo,
@@ -2716,7 +2778,7 @@ impl AppView {
                             .child("Open as a draft"),
                     )
                     .into_any_element();
-                (format!("Open PR for {}", worktree.name).into(), body, "Open PR")
+                (format!("Open PR for {}", worktree.label()).into(), body, "Open PR")
             }
             Dialog::FanOut {
                 repo,
@@ -4057,6 +4119,7 @@ impl AppView {
         };
         let is_default = menu.worktree.name == "default";
         let (rename_target, archive_target) = (menu.worktree.clone(), menu.worktree.clone());
+        let title_target = menu.worktree.clone();
         let mut list = div()
             .min_w(px(180.))
             .py_1()
@@ -4126,9 +4189,15 @@ impl AppView {
                     this.toggle_worktree_muted(&mute_target, cx);
                 },
             )))
-            .child(div().h(px(1.)).mx_2().my_1().bg(theme::surface1()));
+            .child(div().h(px(1.)).mx_2().my_1().bg(theme::surface1()))
+            // What it is called here, which any worktree can be given.
+            .child(item("menu-title", "Rename…", false).on_click(cx.listener(
+                move |this, _, window, cx| {
+                    this.open_title_worktree(title_target.clone(), window, cx)
+                },
+            )));
         if is_default {
-            // The repository's own directory can be neither renamed nor archived.
+            // The repository's own directory can be neither moved nor archived.
             list = list.child(
                 div()
                     .px_3()
@@ -4139,7 +4208,7 @@ impl AppView {
             );
         } else {
             list = list
-                .child(item("menu-rename", "Rename…", false).on_click(cx.listener(
+                .child(item("menu-rename", "Rename Directory…", false).on_click(cx.listener(
                     move |this, _, window, cx| {
                         this.open_rename_worktree(rename_target.clone(), window, cx)
                     },
@@ -5603,6 +5672,75 @@ mod tests {
         view.read_with(cx, |app, _| assert!(app.context_menu.is_none(), "the menu closed"));
         let copied = cx.read_from_clipboard().and_then(|item| item.text());
         assert_eq!(copied.as_deref(), Some("main"));
+    }
+
+    #[gpui_kit::test]
+    fn a_worktree_is_given_a_title_from_its_menu_and_from_outside(cx: &mut TestAppContext) {
+        use tempest_core::worktree_titles::{self, TitleSource, WorktreeTitle};
+        let (scratch, view, cx) = app_on_repo(cx);
+        let path = scratch.worktree.clone();
+        let paths = tempest_core::config::Paths::new(&scratch.config);
+        let title = |cx: &mut gpui_kit::VisualTestContext| {
+            view.read_with(cx, |app, _| {
+                app.worktrees.values().flatten().find(|ws| ws.path == path).unwrap().title.clone()
+            })
+        };
+
+        // Even the repository's own worktree, which cannot be moved, can be
+        // called something.
+        open_worktree_menu(&view, &path, cx);
+        assert!(cx.debug_bounds("menu-rename").is_none(), "its directory stays where it is");
+        let item = cx.debug_bounds("menu-title").expect("the item is offered").center();
+        cx.simulate_click(item, gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+        view.update_in(cx, |app, window, cx| {
+            assert!(app.context_menu.is_none(), "the menu closed");
+            let Some(DialogState { dialog: Dialog::Title { title, .. }, .. }) = &app.dialog else {
+                panic!("the dialog that asks for a title is open");
+            };
+            title.update(cx, |input, cx| input.set_value("  Fix login loop ", window, cx));
+            app.submit_dialog(window, cx);
+        });
+        eventually(cx, "the worktree goes by its title", |cx| {
+            title(cx).as_deref() == Some("Fix login loop")
+        });
+        view.read_with(cx, |app, _| assert!(app.dialog.is_none(), "the dialog closed"));
+        assert_eq!(
+            worktree_titles::load(&paths)[&path],
+            WorktreeTitle { title: "Fix login loop".into(), by: TitleSource::User }
+        );
+
+        // The dialog starts from the title, and emptied takes it away.
+        view.update_in(cx, |app, window, cx| {
+            let worktree =
+                app.worktrees.values().flatten().find(|ws| ws.path == path).unwrap().clone();
+            app.open_title_worktree(worktree, window, cx);
+            let Some(DialogState { dialog: Dialog::Title { title, .. }, .. }) = &app.dialog else {
+                panic!("the dialog that asks for a title is open");
+            };
+            assert_eq!(title.read(cx).value().as_ref(), "Fix login loop");
+            title.update(cx, |input, cx| input.set_value("", window, cx));
+            app.submit_dialog(window, cx);
+        });
+        eventually(cx, "the worktree goes by its name again", |cx| title(cx).is_none());
+        assert!(worktree_titles::load(&paths).is_empty());
+
+        // A title an agent's tool gives it is read when the app next looks.
+        worktree_titles::set(&paths, &path, Some("Agent's idea"), TitleSource::Agent).unwrap();
+        view.update(cx, |app, cx| app.refresh_worktrees(cx));
+        eventually(cx, "the agent's title is shown", |cx| {
+            title(cx).as_deref() == Some("Agent's idea")
+        });
+
+        // Looking at it and pressing Rename does not make it the user's own.
+        view.update_in(cx, |app, window, cx| {
+            let worktree =
+                app.worktrees.values().flatten().find(|ws| ws.path == path).unwrap().clone();
+            app.open_title_worktree(worktree, window, cx);
+            app.submit_dialog(window, cx);
+            assert!(app.dialog.is_none(), "closed at once, with nothing to save");
+        });
+        assert_eq!(worktree_titles::load(&paths)[&path].by, TitleSource::Agent);
     }
 
     #[gpui_kit::test]

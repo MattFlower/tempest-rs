@@ -410,6 +410,7 @@ impl AppView {
                             raw: false,
                             now: false,
                             enter: None,
+                            ..Default::default()
                         });
                         match sent {
                             Ok(_) => delivered.push(delivery),

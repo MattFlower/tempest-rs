@@ -4,7 +4,9 @@
 //!
 //! Every jj command runs on a background executor.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
@@ -14,12 +16,21 @@ use gpui_kit::{
     KeyDownEvent, MouseButton, Pixels, Point, PromptLevel, SharedString, Subscription, Window,
     deferred, div, px, relative,
 };
+use tempest_core::diff_comments::DiffComment;
+use tempest_core::pr::review::DiffSide;
+use tempest_core::types::PaneTabKind;
 use tempest_core::vcs::Tool;
 use tempest_core::vcs::jj_changes::{
     self, Bookmark, ChangedFile, JjChanges, Log, Revision, parse_revset_bounds,
 };
+use tempest_history::insights::service::Request as InsightsRequest;
 
 use crate::ai_context_view::{self, AiContext, History};
+use crate::browser_view::PickAgent;
+use crate::diff_comments_ui::{
+    DiffCommentAction, LocalDiffComments, SessionScopeSource, load_session_file_diff,
+    load_session_files, parse_session_scope_key, precompute_diff_comments, session_scope_key,
+};
 use crate::theme;
 use crate::vcs_view::{ShownDiff, button, file_row_marked, lay_out, render_diff, section};
 
@@ -38,6 +49,8 @@ pub enum JjViewEvent {
     ListWidth(f32),
     /// The AI Context panel was dragged to this share of the height.
     AiPanelRatio(f32),
+    /// A local diff comment action for `AppView` to persist or send.
+    Comment(DiffCommentAction),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -45,6 +58,7 @@ enum Preset {
     SinceBranch,
     Recent,
     Custom,
+    SessionChanges,
 }
 
 /// Something that needs one more choice before it runs.
@@ -140,8 +154,12 @@ pub struct JjView {
     files_revision: Option<String>,
     selected_file: Option<String>,
     diff: Option<ShownDiff>,
+    diff_error: Option<String>,
+    baseline_note: Option<String>,
     side_by_side: bool,
     description: Entity<TextareaState>,
+    /// The revision change_id whose description is currently loaded in `description`.
+    description_revision: Option<String>,
     /// What the description was when it was loaded, to tell if it was edited.
     loaded_description: String,
     custom: Entity<InputState>,
@@ -163,6 +181,14 @@ pub struct JjView {
     left_width: f32,
     width_drag: Option<Pixels>,
     ai: AiContext,
+    /// Local diff comments, inline cards, range selection and pending-comments tray.
+    comments: LocalDiffComments,
+    /// Handles for the "This Session" scope.
+    session_source: Option<SessionScopeSource>,
+    active_session_request: Option<InsightsRequest>,
+    pinned_session_request: Option<InsightsRequest>,
+    session_summary: String,
+    placement_request: u64,
     /// The theme in which `diff` was prepared; a mismatch triggers a refresh.
     theme_light: bool,
 }
@@ -211,8 +237,11 @@ impl JjView {
             files_revision: None,
             selected_file: None,
             diff: None,
+            diff_error: None,
+            baseline_note: None,
             side_by_side: std::env::var_os("TEMPEST_VCS_SPLIT").is_some(),
             description,
+            description_revision: None,
             loaded_description: String::new(),
             custom,
             bookmark_name,
@@ -229,6 +258,12 @@ impl JjView {
             left_width: LEFT_WIDTH,
             width_drag: None,
             ai: AiContext::new(history),
+            comments: LocalDiffComments::new(window, cx),
+            session_source: None,
+            active_session_request: None,
+            pinned_session_request: None,
+            session_summary: String::new(),
+            placement_request: 0,
             theme_light: theme::is_light(),
         };
         // Development aids, for screenshots: TEMPEST_VCS_SCOPE=recent starts
@@ -283,8 +318,307 @@ impl JjView {
         self.ai.set_ratio(ratio);
     }
 
+    pub(crate) fn set_session_source(&mut self, source: SessionScopeSource) {
+        self.session_source = Some(source);
+    }
+
+    fn effective_session_request(&self) -> Option<&InsightsRequest> {
+        self.pinned_session_request.as_ref().or(self.active_session_request.as_ref())
+    }
+
+    pub(crate) fn set_session_request(
+        &mut self,
+        request: Option<InsightsRequest>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_session_request == request {
+            return;
+        }
+        self.active_session_request = request;
+        if self.preset == Preset::SessionChanges && self.pinned_session_request.is_none() {
+            self.files_request += 1;
+            self.diff_request += 1;
+            self.selected_file = None;
+            self.diff = None;
+            self.diff_error = None;
+            self.baseline_note = None;
+            self.load_files(cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn set_comments(&mut self, comments: Vec<DiffComment>, cx: &mut Context<Self>) {
+        self.comments.set_comments(comments);
+        if let Some(shown) = &self.diff
+            && !self.comments.has_fresh_placement(shown, &shown.scope)
+        {
+            self.recompute_comments_async(cx);
+        }
+        cx.notify();
+    }
+
+    fn recompute_comments_async(&mut self, cx: &mut Context<Self>) {
+        let Some(shown) = self.diff.clone() else {
+            return;
+        };
+        self.placement_request += 1;
+        let req = self.placement_request;
+        let diff_req = self.diff_request;
+        let (comments_snap, comments_gen) = self.comments.snapshot_for_bg();
+        let path = shown.path.clone();
+        let scope = shown.scope.clone();
+        let raw_rows = Arc::clone(&shown.raw_rows);
+        let pair_lines = Arc::clone(&shown.pair_lines);
+        let draft_probe = self.comments.active_draft_probe(&path, &scope);
+        cx.spawn(async move |this, cx| {
+            let pre = cx
+                .background_executor()
+                .spawn(async move {
+                    precompute_diff_comments(
+                        &comments_snap,
+                        comments_gen,
+                        &path,
+                        &raw_rows,
+                        &pair_lines,
+                        &scope,
+                        draft_probe.as_ref().map(|(g, p)| (*g, p)),
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.placement_request != req || this.diff_request != diff_req {
+                    return;
+                }
+                if let Some(current) = this.diff.clone() {
+                    let (updates, draft_notice) = this.comments.install_precomputed(&current, pre);
+                    if let Some(notice) = draft_notice {
+                        this.show_toast(notice, false, cx);
+                    }
+                    if !updates.is_empty() {
+                        cx.emit(JjViewEvent::Comment(DiffCommentAction::Reconciled(updates)));
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn set_in_flight(&mut self, ids: HashSet<String>, cx: &mut Context<Self>) {
+        self.comments.set_in_flight(ids);
+        cx.notify();
+    }
+
+    pub(crate) fn set_agents(
+        &mut self,
+        agents: Vec<PickAgent>,
+        default_id: Option<String>,
+        default_new_agent: PaneTabKind,
+        cx: &mut Context<Self>,
+    ) {
+        self.comments.set_agents(agents, default_id, default_new_agent);
+        cx.notify();
+    }
+
+    pub(crate) fn set_sending(
+        &mut self,
+        sending: bool,
+        error: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.comments.set_sending(sending, error);
+        cx.notify();
+    }
+
+    pub(crate) fn set_unconfirmed_launch(
+        &mut self,
+        launch: Option<(String, String)>,
+        cx: &mut Context<Self>,
+    ) {
+        self.comments.set_unconfirmed_launch(launch);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_comments_tray(&mut self, cx: &mut Context<Self>) {
+        if self.comments.toggle_tray() {
+            cx.emit(JjViewEvent::Comment(DiffCommentAction::RequestAgents));
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn add_comment_command(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(shown) = self.diff.clone() else {
+            self.show_toast("Select a file first to add a comment.", false, cx);
+            return;
+        };
+        if !self.comments.open_composer_for_command(
+            &shown,
+            &shown.scope,
+            self.side_by_side,
+            window,
+            cx,
+        ) {
+            self.show_toast("No diff lines to comment on in this file.", false, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn send_comments_command(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Result<(), &'static str> {
+        if self.comments.pending_count() == 0 {
+            let msg = "No pending comments to send.";
+            self.show_toast(msg, false, cx);
+            return Err(msg);
+        }
+        let Some(recipient) = self.comments.effective_recipient() else {
+            let msg =
+                "Selected agent is no longer running. Choose another agent in the comments tray.";
+            self.show_toast(msg, true, cx);
+            return Err(msg);
+        };
+        cx.emit(JjViewEvent::Comment(DiffCommentAction::SendPending { recipient }));
+        cx.notify();
+        Ok(())
+    }
+
+    fn scope_key(&self) -> String {
+        if self.preset == Preset::SessionChanges {
+            return session_scope_key(self.effective_session_request());
+        }
+        match (&self.selected, &self.bounds) {
+            (Some(change_id), _) if !self.range_mode => format!("jj:{change_id}"),
+            (_, Some((from, to))) => format!("jj-range:{from}..{to}"),
+            _ => "jj".to_owned(),
+        }
+    }
+
+    fn jump_to_comment(
+        &mut self,
+        file_path: String,
+        side: DiffSide,
+        line: usize,
+        saved_scope: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let current_scope =
+            self.diff.as_ref().map_or_else(|| self.scope_key(), |d| d.scope.clone());
+        let scope_matches = saved_scope.as_deref().is_none_or(|s| {
+            s == current_scope || (s == "session" && current_scope.starts_with("session:"))
+        });
+        if scope_matches && self.diff.as_ref().is_some_and(|shown| shown.path == file_path) {
+            if let Some(shown) = self.diff.clone() {
+                self.comments.scroll_to_line(&shown, self.side_by_side, side, line);
+            }
+            cx.notify();
+            return;
+        }
+        // Invalidate any in-flight diff immediately so an older load cannot land.
+        self.diff_request += 1;
+        self.files_request += 1;
+        self.diff = None;
+        self.diff_error = None;
+        self.baseline_note = None;
+        self.comments.request_jump(file_path.clone(), side, line, saved_scope.clone());
+        match saved_scope.as_deref() {
+            Some(s) if s == "session" || s.starts_with("session:") => {
+                self.pinned_session_request =
+                    parse_session_scope_key(&self.worktree.to_string_lossy(), s);
+                self.preset = Preset::SessionChanges;
+                self.log_request += 1;
+                self.selected = None;
+                self.description_revision = None;
+                self.selected_file = Some(file_path);
+                self.close_restore_dialog(cx);
+                self.load_files(cx);
+            }
+            Some(s) if s.starts_with("jj:") => {
+                let rev = s.trim_start_matches("jj:").to_owned();
+                self.pinned_session_request = None;
+                if self.preset == Preset::SessionChanges {
+                    self.preset = Preset::Recent;
+                    self.revset = jj_changes::RECENT_REVSET.to_owned();
+                    self.bounds = None;
+                }
+                if !rev.is_empty() {
+                    // Route through select_revision so description, restore dialog,
+                    // and revision state stay bound to the target change_id.
+                    self.select_revision(rev, cx);
+                    self.selected_file = Some(file_path);
+                } else {
+                    self.selected_file = Some(file_path);
+                    self.load_diff(cx);
+                }
+            }
+            Some(s) if s.starts_with("jj-range:") => {
+                let range = s.trim_start_matches("jj-range:");
+                self.pinned_session_request = None;
+                if let Some((from, to)) = range.split_once("..") {
+                    self.preset = Preset::SinceBranch;
+                    self.revset = format!("{from}..{to}");
+                    self.bounds = Some((from.to_owned(), to.to_owned()));
+                    self.range_mode = true;
+                    self.selected = None;
+                    self.description_revision = None;
+                    self.close_restore_dialog(cx);
+                    self.selected_file = Some(file_path);
+                    self.load_files(cx);
+                } else {
+                    self.selected_file = Some(file_path);
+                    self.load_diff(cx);
+                }
+            }
+            _ => {
+                self.selected_file = Some(file_path);
+                self.load_diff(cx);
+            }
+        }
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn comments_for_test(&self) -> &LocalDiffComments {
+        &self.comments
+    }
+
+    #[cfg(test)]
+    pub(crate) fn comments_mut_for_test(&mut self) -> &mut LocalDiffComments {
+        &mut self.comments
+    }
+
+    #[cfg(test)]
+    pub(crate) fn select_file_for_test(&mut self, path: &str, cx: &mut Context<Self>) {
+        self.selected_file = Some(path.to_owned());
+        self.diff = None;
+        self.diff_error = None;
+        self.baseline_note = None;
+        self.load_diff(cx);
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn diff_loaded_path_for_test(&self) -> Option<&str> {
+        self.diff.as_ref().map(|d| d.path.as_str())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn diff_scope_key_for_test(&self) -> String {
+        self.scope_key()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_preset_session_for_test(&mut self, cx: &mut Context<Self>) {
+        self.set_preset(Preset::SessionChanges, cx);
+    }
+
     /// Read the log again, and everything that hangs off it.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        if self.preset == Preset::SessionChanges {
+            self.load_files(cx);
+            cx.notify();
+            return;
+        }
         let revset = self.revset.clone();
         self.ai.stale();
         // Only the last log asked for is shown, whichever comes back first.
@@ -387,6 +721,27 @@ impl JjView {
             Preset::Recent => jj_changes::RECENT_REVSET,
             // Waits for a revset to be entered.
             Preset::Custom => return cx.notify(),
+            Preset::SessionChanges => {
+                // Invalidate any in-flight log, file-list or diff requests so a
+                // late revision response can never hijack session mode.
+                self.pinned_session_request = None;
+                self.log_request += 1;
+                self.files_request += 1;
+                self.diff_request += 1;
+                self.selected = None;
+                self.description_revision = None;
+                self.selected_file = None;
+                self.diff = None;
+                self.diff_error = None;
+                self.baseline_note = None;
+                self.files.clear();
+                self.files_revision = None;
+                self.overlay = None;
+                self.menu = None;
+                self.close_restore_dialog(cx);
+                self.load_files(cx);
+                return cx.notify();
+            }
         };
         self.show_revset(revset.to_owned(), preset == Preset::SinceBranch, cx);
     }
@@ -400,12 +755,16 @@ impl JjView {
     }
 
     fn show_revset(&mut self, revset: String, is_range: bool, cx: &mut Context<Self>) {
+        self.files_request += 1;
+        self.diff_request += 1;
         self.bounds = if is_range { parse_revset_bounds(&revset) } else { None };
         self.range_mode = self.bounds.is_some();
         self.revset = revset;
         self.selected = None;
         self.selected_file = None;
         self.diff = None;
+        self.diff_error = None;
+        self.baseline_note = None;
         self.close_restore_dialog(cx);
         self.files.clear();
         self.files_revision = None;
@@ -417,10 +776,13 @@ impl JjView {
         if self.bounds.is_none() {
             return;
         }
+        self.diff_request += 1;
         self.range_mode = true;
         self.selected = None;
         self.selected_file = None;
         self.diff = None;
+        self.diff_error = None;
+        self.baseline_note = None;
         self.files.clear();
         self.files_revision = None;
         self.close_restore_dialog(cx);
@@ -429,11 +791,20 @@ impl JjView {
     }
 
     fn select_revision(&mut self, change_id: String, cx: &mut Context<Self>) {
-        if self.selected.as_ref() != Some(&change_id) {
+        if self.selected.as_ref() != Some(&change_id) || self.range_mode {
+            self.diff_request += 1;
             self.selected_file = None;
             self.diff = None;
+            self.diff_error = None;
+            self.baseline_note = None;
             self.files.clear();
             self.files_revision = None;
+            self.description_revision = None;
+            self.loaded_description.clear();
+            let input = self.description.clone();
+            let _ = self.window.update(cx, |_, window, cx| {
+                input.update(cx, |input, cx| input.set_value("", window, cx));
+            });
             self.close_restore_dialog(cx);
         }
         self.selected = Some(change_id.clone());
@@ -453,6 +824,7 @@ impl JjView {
                 let text = description.unwrap_or_else(|_| {
                     this.revision(&change_id).map(|r| r.description.clone()).unwrap_or_default()
                 });
+                this.description_revision = Some(change_id);
                 this.loaded_description = text.clone();
                 let input = this.description.clone();
                 let _ = this.window.update(cx, |_, window, cx| {
@@ -467,6 +839,61 @@ impl JjView {
     fn load_files(&mut self, cx: &mut Context<Self>) {
         self.files_request += 1;
         let request = self.files_request;
+        if self.preset == Preset::SessionChanges {
+            let scope_key = self.scope_key();
+            let Some(source) = self.session_source.clone() else {
+                self.files.clear();
+                self.files_revision = None;
+                self.session_summary = "Session changes are unavailable here".into();
+                self.diff = None;
+                self.diff_error = None;
+                self.baseline_note = None;
+                self.comments.on_diff_loaded(None, &scope_key, self.side_by_side, None);
+                cx.notify();
+                return;
+            };
+            let expected_session = self.effective_session_request().cloned();
+            let req = expected_session.clone().unwrap_or(InsightsRequest {
+                workspace_path: self.worktree.to_string_lossy().into_owned(),
+                agent_kind: None,
+                session_id: None,
+            });
+            let worktree = self.worktree.to_string_lossy().into_owned();
+            cx.spawn(async move |this, cx| {
+                let (scoped, summary) = cx
+                    .background_executor()
+                    .spawn(async move { load_session_files(&source, &req, &worktree) })
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.files_request != request
+                        || this.preset != Preset::SessionChanges
+                        || this.effective_session_request() != expected_session.as_ref()
+                    {
+                        return;
+                    }
+                    this.files = scoped
+                        .into_iter()
+                        .map(|f| ChangedFile { path: f.path, change_type: f.change_type })
+                        .collect();
+                    this.files_revision = None;
+                    this.session_summary = summary;
+                    let still = this
+                        .selected_file
+                        .as_ref()
+                        .is_some_and(|path| this.files.iter().any(|file| &file.path == path));
+                    if !still {
+                        this.selected_file = this.files.first().map(|f| f.path.clone());
+                        this.diff = None;
+                        this.diff_error = None;
+                        this.baseline_note = None;
+                    }
+                    this.load_diff(cx);
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
         let target = match (&self.selected, &self.bounds) {
             (Some(change_id), _) if !self.range_mode => Ok(change_id.clone()),
             (_, Some(bounds)) if self.range_mode => Err(bounds.clone()),
@@ -513,6 +940,10 @@ impl JjView {
     fn load_diff(&mut self, cx: &mut Context<Self>) {
         self.diff_request += 1;
         let request = self.diff_request;
+        let scope_key = self.scope_key();
+        let (comments_snap, comments_gen) = self.comments.snapshot_for_bg();
+        self.diff_error = None;
+        self.baseline_note = None;
         let file = self
             .selected_file
             .as_ref()
@@ -521,8 +952,84 @@ impl JjView {
         ai_context_view::load(self, cx, |view| &mut view.ai, file, worktree);
         let Some(path) = self.selected_file.clone() else {
             self.diff = None;
+            self.comments.on_diff_loaded(None, &scope_key, self.side_by_side, None);
             return;
         };
+        let draft_probe = self.comments.active_draft_probe(&path, &scope_key);
+        if self.preset == Preset::SessionChanges {
+            let Some(source) = self.session_source.clone() else {
+                self.diff = None;
+                self.comments.on_diff_loaded(None, &scope_key, self.side_by_side, None);
+                return;
+            };
+            let req = self.effective_session_request().cloned().unwrap_or(InsightsRequest {
+                workspace_path: self.worktree.to_string_lossy().into_owned(),
+                agent_kind: None,
+                session_id: None,
+            });
+            let worktree = self.worktree.to_string_lossy().into_owned();
+            cx.spawn(async move |this, cx| {
+                let loaded = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let sfd = load_session_file_diff(&source, &req, &worktree, &path)?;
+                        let parts = lay_out(sfd.diff);
+                        let pre = parts.precompute_comments(
+                            &comments_snap,
+                            comments_gen,
+                            &scope_key,
+                            draft_probe.as_ref().map(|(g, p)| (*g, p)),
+                        );
+                        Ok::<_, String>((parts, pre, sfd.baseline_note, scope_key))
+                    })
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.diff_request != request {
+                        return;
+                    }
+                    match loaded {
+                        Ok((parts, pre, baseline_note, captured_scope)) => {
+                            let shown = ShownDiff::from_parts(parts, captured_scope.clone());
+                            let outcome = this.comments.on_diff_loaded(
+                                Some(&shown),
+                                &captured_scope,
+                                this.side_by_side,
+                                Some(pre),
+                            );
+                            this.diff = Some(shown);
+                            this.diff_error = None;
+                            this.baseline_note = baseline_note;
+                            if let Some(notice) = outcome.draft_notice {
+                                this.show_toast(notice, false, cx);
+                            }
+                            if !outcome.updates.is_empty() {
+                                cx.emit(JjViewEvent::Comment(DiffCommentAction::Reconciled(
+                                    outcome.updates,
+                                )));
+                            }
+                            if outcome.needs_async_recompute {
+                                this.recompute_comments_async(cx);
+                            }
+                        }
+                        Err(err) => {
+                            let active_scope = this.scope_key();
+                            this.diff = None;
+                            this.diff_error = Some(err);
+                            this.baseline_note = None;
+                            this.comments.on_diff_loaded(
+                                None,
+                                &active_scope,
+                                this.side_by_side,
+                                None,
+                            );
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
         let target = match (&self.selected, &self.bounds) {
             (Some(change_id), _) if !self.range_mode => Ok(change_id.clone()),
             (_, Some(bounds)) => Err(bounds.clone()),
@@ -531,14 +1038,41 @@ impl JjView {
         self.run(
             cx,
             move |jj| {
-                lay_out(match target {
+                let parts = lay_out(match target {
                     Ok(change_id) => jj.file_diff(&change_id, &path),
                     Err((from, to)) => jj.range_file_diff(&from, &to, &path),
-                })
+                });
+                let pre = parts.precompute_comments(
+                    &comments_snap,
+                    comments_gen,
+                    &scope_key,
+                    draft_probe.as_ref().map(|(g, p)| (*g, p)),
+                );
+                (parts, pre, scope_key)
             },
-            move |this, parts, _| {
+            move |this, (parts, pre, captured_scope), cx| {
                 if this.diff_request == request {
-                    this.diff = Some(parts.into());
+                    let shown = ShownDiff::from_parts(parts, captured_scope.clone());
+                    let outcome = this.comments.on_diff_loaded(
+                        Some(&shown),
+                        &captured_scope,
+                        this.side_by_side,
+                        Some(pre),
+                    );
+                    this.diff = Some(shown);
+                    this.diff_error = None;
+                    this.baseline_note = None;
+                    if let Some(notice) = outcome.draft_notice {
+                        this.show_toast(notice, false, cx);
+                    }
+                    if !outcome.updates.is_empty() {
+                        cx.emit(JjViewEvent::Comment(DiffCommentAction::Reconciled(
+                            outcome.updates,
+                        )));
+                    }
+                    if outcome.needs_async_recompute {
+                        this.recompute_comments_async(cx);
+                    }
                 }
             },
         );
@@ -595,6 +1129,10 @@ impl JjView {
         let Some(change_id) = self.selected.clone() else {
             return;
         };
+        // Never describe a revision with text loaded for a different revision.
+        if self.description_revision.as_deref() != Some(change_id.as_str()) {
+            return;
+        }
         // Nothing is taken as saved that could not be started.
         if self.busy.is_some() {
             return;
@@ -875,6 +1413,9 @@ impl JjView {
             .child(preset("jj-since", "Since Branch Started", Preset::SinceBranch))
             .child(preset("jj-recent", "Recent Revisions", Preset::Recent))
             .child(preset("jj-custom", "Custom Revset…", Preset::Custom))
+            .when(self.session_source.is_some(), |bar| {
+                bar.child(preset("jj-session", "This Session", Preset::SessionChanges))
+            })
             .when(self.preset == Preset::Custom, |bar| {
                 bar.child(
                     div()
@@ -906,10 +1447,17 @@ impl JjView {
                 cx.listener(|this, _, _, cx| this.op("Undoing…", "Undone", cx, |jj| jj.undo())),
             ))
             .child(div().w(px(1.)).h(px(16.)).mx_1().bg(theme::surface1()))
+            .child(self.comments.render_tray_button("jj-comments-tray", cx, |this, cx| {
+                this.toggle_comments_tray(cx);
+            }))
             .child(
                 button("jj-layout", if self.side_by_side { "Unified" } else { "Split" }).on_click(
                     cx.listener(|this, _, _, cx| {
                         this.side_by_side = !this.side_by_side;
+                        let shown = this.diff.clone();
+                        let scope =
+                            shown.as_ref().map_or_else(|| this.scope_key(), |d| d.scope.clone());
+                        this.comments.on_layout_toggled(shown.as_ref(), &scope, this.side_by_side);
                         cx.notify();
                     }),
                 ),
@@ -922,7 +1470,12 @@ impl JjView {
     }
 
     fn render_log(&self, cx: &mut Context<Self>) -> AnyElement {
-        let mut list = div().id("jj-log").flex_1().overflow_y_scroll().py_1();
+        let mut list = div()
+            .id("jj-log")
+            .debug_selector(|| "jj-log".to_owned())
+            .flex_1()
+            .overflow_y_scroll()
+            .py_1();
         if let Some(error) = &self.revset_error {
             list = list.child(
                 div()
@@ -1050,8 +1603,11 @@ impl JjView {
     /// The chosen revision: who and what, its description, what can be done to it.
     fn render_detail(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let revision = self.selected_revision().filter(|_| !self.range_mode)?;
-        let dirty = self.description.read(cx).value().trim_end() != self.loaded_description;
-        let locked = revision.is_immutable;
+        let description_ready =
+            self.description_revision.as_deref() == Some(revision.change_id.as_str());
+        let dirty = description_ready
+            && self.description.read(cx).value().trim_end() != self.loaded_description;
+        let locked = revision.is_immutable || !description_ready;
         let action = |id: &'static str, label: &'static str, enabled: bool| {
             button(id, label).when(!enabled, |button| button.text_color(theme::overlay()))
         };
@@ -1169,25 +1725,37 @@ impl JjView {
     }
 
     fn render_files(&self, cx: &mut Context<Self>) -> AnyElement {
-        let title = match (&self.bounds, self.range_mode) {
-            (Some((from, to)), true) => format!("CHANGED IN {from}..{to}"),
-            _ => format!("FILES ({})", self.files.len()),
+        let title = if self.preset == Preset::SessionChanges {
+            if self.session_summary.is_empty() {
+                format!("THIS SESSION ({})", self.files.len())
+            } else {
+                self.session_summary.clone()
+            }
+        } else {
+            match (&self.bounds, self.range_mode) {
+                (Some((from, to)), true) => format!("CHANGED IN {from}..{to}"),
+                _ => format!("FILES ({})", self.files.len()),
+            }
         };
         let mut header = section(title);
-        if self.bounds.is_some() && !self.range_mode {
+        if self.preset != Preset::SessionChanges && self.bounds.is_some() && !self.range_mode {
             header = header.child(
                 button("jj-range", "Show Whole Range")
                     .on_click(cx.listener(|this, _, _, cx| this.show_range(cx))),
             );
         }
-        let mut list = div()
-            .id("jj-files")
-            .h(px(220.))
-            .flex_none()
-            .overflow_y_scroll()
-            .border_t_1()
-            .border_color(theme::surface0())
-            .child(header);
+        let mut list = if self.preset == Preset::SessionChanges {
+            div().id("jj-files").flex_1().overflow_y_scroll().child(header)
+        } else {
+            div()
+                .id("jj-files")
+                .h(px(220.))
+                .flex_none()
+                .overflow_y_scroll()
+                .border_t_1()
+                .border_color(theme::surface0())
+                .child(header)
+        };
         if self.files.is_empty() {
             list = list.child(
                 div().p_3().text_size(px(12.)).text_color(theme::overlay()).child("No files"),
@@ -1198,6 +1766,7 @@ impl JjView {
                 (file.path.clone(), file.path.clone(), file.path.clone(), file.path.clone());
             let selected = self.selected_file.as_ref() == Some(&file.path);
             let target_rev = (!self.range_mode).then(|| self.files_revision.clone()).flatten();
+            let comment_count = self.comments.file_pending_count(&file.path);
             list = list.child(
                 file_row_marked(
                     format!("jj-file-{}", file.path),
@@ -1206,6 +1775,18 @@ impl JjView {
                     selected,
                     self.ai.is_marked(&self.worktree.join(&file.path).to_string_lossy()),
                 )
+                .when(comment_count > 0, |row| {
+                    row.child(
+                        div()
+                            .flex_none()
+                            .px_1()
+                            .rounded_sm()
+                            .bg(theme::surface0())
+                            .text_size(px(10.))
+                            .text_color(theme::blue())
+                            .child(comment_count.to_string()),
+                    )
+                })
                 .debug_selector(move || format!("jj-file-{debug_path}"))
                 .on_click(cx.listener(move |this, event: &gpui_kit::ClickEvent, _, cx| {
                     if event.click_count() > 1 {
@@ -1214,6 +1795,9 @@ impl JjView {
                         return;
                     }
                     this.selected_file = Some(select.clone());
+                    this.diff = None;
+                    this.diff_error = None;
+                    this.baseline_note = None;
                     this.load_diff(cx);
                     cx.notify();
                 }))
@@ -1981,17 +2565,25 @@ impl Render for JjView {
                 self.load_restore_preview(source, true, cx);
             }
         }
-        let left = div()
-            .w(px(self.left_width))
-            .flex_none()
-            .h_full()
-            .flex()
-            .flex_col()
-            .border_r_1()
-            .border_color(theme::surface0())
-            .child(self.render_log(cx))
-            .children(self.render_detail(cx))
-            .child(self.render_files(cx));
+        let left = {
+            let col = div()
+                .w(px(self.left_width))
+                .flex_none()
+                .h_full()
+                .flex()
+                .flex_col()
+                .border_r_1()
+                .border_color(theme::surface0());
+            if self.preset == Preset::SessionChanges {
+                // In This Session mode, hide the revision graph and detail pane
+                // so revision operations cannot conflict with the session diff.
+                col.child(self.render_files(cx))
+            } else {
+                col.child(self.render_log(cx))
+                    .children(self.render_detail(cx))
+                    .child(self.render_files(cx))
+            }
+        };
         // The edge between the lists and the diff, to drag.
         let dragging = self.width_drag.is_some();
         let edge = div()
@@ -2010,6 +2602,29 @@ impl Render for JjView {
                     cx.stop_propagation();
                 }),
             );
+        let shown = self.diff.clone();
+        let scope_key = shown.as_ref().map_or_else(|| self.scope_key(), |d| d.scope.clone());
+        let diff_error = self.diff_error.clone();
+        let baseline_note = self.baseline_note.clone();
+        let diff_el = self.comments.render_commented_diff(
+            shown.as_ref(),
+            diff_error.as_deref(),
+            baseline_note.as_deref(),
+            scope_key,
+            self.side_by_side,
+            cx,
+            |view| &mut view.comments,
+            |view| view.diff.as_ref(),
+            |view| view.side_by_side,
+            |_, action, cx| cx.emit(JjViewEvent::Comment(action)),
+        );
+        let tray = self.comments.render_tray(
+            cx,
+            |view| &mut view.comments,
+            |view| view.side_by_side,
+            |_, action, cx| cx.emit(JjViewEvent::Comment(action)),
+            |view, path, side, line, scope, cx| view.jump_to_comment(path, side, line, scope, cx),
+        );
         div()
             .relative()
             .size_full()
@@ -2041,16 +2656,21 @@ impl Render for JjView {
             .child(self.render_toolbar(cx))
             .child(
                 // The diff and, when agents did anything to this file,
-                // what they did under it.
-                div().flex_1().flex().overflow_hidden().child(left).child(edge).child(
-                    ai_context_view::column(
-                        render_diff(self.diff.as_ref(), self.side_by_side),
+                // what they did under it, plus the optional comments tray on the right.
+                div()
+                    .flex_1()
+                    .flex()
+                    .overflow_hidden()
+                    .child(left)
+                    .child(edge)
+                    .child(ai_context_view::column(
+                        diff_el,
                         &self.ai,
                         cx,
                         |view| &mut view.ai,
                         |_, ratio, cx| cx.emit(JjViewEvent::AiPanelRatio(ratio)),
-                    ),
-                ),
+                    ))
+                    .children(tray),
             )
             .children(self.render_overlay(cx))
             .children(self.render_menu(cx))
@@ -2502,5 +3122,233 @@ mod tests {
         });
         cx.run_until_parked();
         assert!(view.read_with(cx, |view, _| view.restore.is_none()));
+    }
+
+    #[gpui_kit::test]
+    fn jj_diff_lines_can_be_commented_in_revision_and_range_modes(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let resolver = tempest_core::config::PathResolver::default();
+        if resolver.resolve("jj", None).is_err() {
+            eprintln!("skipped: jj is not installed");
+            return;
+        }
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let jj = |args: &[&str]| {
+            let done = std::process::Command::new("jj")
+                .args(args)
+                .current_dir(&root)
+                .env("JJ_USER", "Tester")
+                .env("JJ_EMAIL", "t@example.com")
+                .output()
+                .unwrap();
+            assert!(
+                done.status.success(),
+                "jj {args:?}: {}",
+                String::from_utf8_lossy(&done.stderr)
+            );
+        };
+        jj(&["git", "init"]);
+        std::fs::write(root.join("a.txt"), "one\ntwo\n").unwrap();
+        jj(&["describe", "-m", "first"]);
+        jj(&["new", "-m", "second"]);
+        std::fs::write(root.join("a.txt"), "one\nTWO\nthree\n").unwrap();
+
+        let tool = Tool::new("jj", None, resolver);
+        let emitted: Rc<RefCell<Vec<DiffCommentAction>>> = Rc::default();
+        let emitted_sub = emitted.clone();
+        let (view, cx) =
+            cx.add_window_view(|window, cx| JjView::new(root.clone(), tool, None, window, cx));
+        cx.update(|_, cx| {
+            cx.subscribe(&view, move |_, event: &JjViewEvent, _| {
+                if let JjViewEvent::Comment(action) = event {
+                    emitted_sub.borrow_mut().push(action.clone());
+                }
+            })
+            .detach();
+        });
+        cx.run_until_parked();
+
+        // Select a.txt in range mode (default SinceBranch, where a.txt is newly added:
+        // row 0 = line 1 "one", row 1 = line 2 "TWO", row 2 = line 3 "three").
+        view.update(cx, |v, cx| v.select_file_for_test("a.txt", cx));
+        cx.run_until_parked();
+        assert_eq!(
+            view.read_with(cx, |v, _| v.diff_loaded_path_for_test().map(str::to_owned)),
+            Some("a.txt".into())
+        );
+        let add = cx.debug_bounds("local-add-1-RIGHT").expect("add gutter button").center();
+        cx.simulate_click(add, gpui_kit::Modifiers::none());
+        cx.run_until_parked();
+        view.update_in(cx, |v, window, cx| {
+            v.comments_mut_for_test().set_composer_text_for_test("Check jj range", window, cx);
+        });
+        let submit = cx.debug_bounds("local-composer-1-RIGHT-submit").expect("submit").center();
+        cx.simulate_click(submit, gpui_kit::Modifiers::none());
+        cx.run_until_parked();
+
+        assert!(emitted.borrow().iter().any(|a| matches!(
+            a,
+            DiffCommentAction::Add(new)
+                if new.file_path == "a.txt"
+                    && new.side == DiffSide::Right
+                    && new.start_line == 2
+                    && new.body == "Check jj range"
+                    && new.scope.as_deref().is_some_and(|s| s.starts_with("jj-range:"))
+        )));
+
+        // Switch to single-revision mode (the working copy revision `second`, where
+        // row 0 = context "one", row 1 = removed "two", row 2 = added "TWO").
+        let current = view.read_with(cx, |v, _| {
+            v.log.revisions.iter().find(|r| r.is_working_copy).unwrap().change_id.clone()
+        });
+        view.update(cx, |v, cx| v.select_revision(current.clone(), cx));
+        cx.run_until_parked();
+        view.update(cx, |v, cx| v.select_file_for_test("a.txt", cx));
+        cx.run_until_parked();
+        let add_old = cx.debug_bounds("local-add-1-LEFT").expect("old-line gutter button").center();
+        cx.simulate_click(add_old, gpui_kit::Modifiers::none());
+        cx.run_until_parked();
+        view.update_in(cx, |v, window, cx| {
+            v.comments_mut_for_test().set_composer_text_for_test("Check jj rev", window, cx);
+        });
+        let submit_old = cx.debug_bounds("local-composer-1-LEFT-submit").expect("submit").center();
+        cx.simulate_click(submit_old, gpui_kit::Modifiers::none());
+        cx.run_until_parked();
+
+        assert!(emitted.borrow().iter().any(|a| matches!(
+            a,
+            DiffCommentAction::Add(new)
+                if new.file_path == "a.txt"
+                    && new.side == DiffSide::Left
+                    && new.start_line == 2
+                    && new.body == "Check jj rev"
+                    && new.scope.as_deref() == Some(&format!("jj:{current}"))
+        )));
+        assert_eq!(view.read_with(cx, |v, _| v.comments_for_test().pending_count()), 0);
+
+        // Switching to This Session hides the revision log/detail pane and uses
+        // session-scoped identity in scope_key.
+        assert!(
+            cx.debug_bounds("jj-log").is_some(),
+            "revision log should be visible before session mode"
+        );
+        view.update(cx, |v, cx| {
+            v.set_session_request(
+                Some(InsightsRequest {
+                    workspace_path: root.to_string_lossy().into_owned(),
+                    agent_kind: Some(tempest_history::insights::service::AgentKind::Claude),
+                    session_id: Some("sess-jj-1".to_owned()),
+                }),
+                cx,
+            );
+            v.set_preset_session_for_test(cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.diff_scope_key_for_test(), "session:claude:sess-jj-1");
+            assert!(v.selected.is_none());
+        });
+        assert!(
+            cx.debug_bounds("jj-log").is_none(),
+            "revision log must be hidden in This Session mode"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn jj_tray_jump_routes_through_select_revision_and_never_overwrites_target_description(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let resolver = tempest_core::config::PathResolver::default();
+        if resolver.resolve("jj", None).is_err() {
+            eprintln!("skipped: jj is not installed");
+            return;
+        }
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let jj = |args: &[&str]| {
+            let done = std::process::Command::new("jj")
+                .args(args)
+                .current_dir(&root)
+                .env("JJ_USER", "Tester")
+                .env("JJ_EMAIL", "t@example.com")
+                .output()
+                .unwrap();
+            assert!(
+                done.status.success(),
+                "jj {args:?}: {}",
+                String::from_utf8_lossy(&done.stderr)
+            );
+            String::from_utf8_lossy(&done.stdout).into_owned()
+        };
+        jj(&["git", "init"]);
+        std::fs::write(root.join("a.txt"), "rev A\n").unwrap();
+        jj(&["describe", "-m", "Description A"]);
+        jj(&["new", "-m", "Description B"]);
+        std::fs::write(root.join("b.txt"), "rev B\n").unwrap();
+
+        let tool = Tool::new("jj", None, resolver);
+        let (view, cx) =
+            cx.add_window_view(|window, cx| JjView::new(root.clone(), tool, None, window, cx));
+        cx.run_until_parked();
+
+        let (rev_a, rev_b) = view.read_with(cx, |v, _| {
+            let b = v
+                .log
+                .revisions
+                .iter()
+                .find(|r| r.description.contains("Description B"))
+                .unwrap()
+                .change_id
+                .clone();
+            let a = v
+                .log
+                .revisions
+                .iter()
+                .find(|r| r.description.contains("Description A"))
+                .unwrap()
+                .change_id
+                .clone();
+            (a, b)
+        });
+
+        // Select revision A, wait for its description to load, then type an unsaved draft.
+        view.update(cx, |v, cx| v.select_revision(rev_a.clone(), cx));
+        cx.run_until_parked();
+        view.update_in(cx, |v, window, cx| {
+            assert_eq!(v.description_revision.as_deref(), Some(rev_a.as_str()));
+            v.description.update(cx, |input, cx| {
+                input.set_value("Unsaved draft for A", window, cx);
+            });
+        });
+
+        // Jump directly to a comment on revision B: must clear A's draft binding
+        // immediately so save_description cannot write A's text onto B, then load B's
+        // real description and target file.
+        let scope_b = format!("jj:{rev_b}");
+        view.update(cx, |v, cx| {
+            v.jump_to_comment("b.txt".to_owned(), DiffSide::Right, 1, Some(scope_b), cx);
+            assert_eq!(v.selected.as_deref(), Some(rev_b.as_str()));
+            assert!(v.description_revision.is_none());
+            assert!(v.diff.is_none());
+            // Attempting to save before B's description loads must be a no-op.
+            v.save_description(cx);
+        });
+        cx.run_until_parked();
+
+        view.read_with(cx, |v, cx| {
+            assert_eq!(v.selected.as_deref(), Some(rev_b.as_str()));
+            assert_eq!(v.description_revision.as_deref(), Some(rev_b.as_str()));
+            assert_eq!(v.description.read(cx).value(), "Description B");
+            assert_eq!(v.diff_loaded_path_for_test(), Some("b.txt"));
+        });
+        let actual_b = jj(&["log", "--no-graph", "-r", &rev_b, "-T", "description"]);
+        assert_eq!(actual_b.trim(), "Description B");
     }
 }

@@ -16,11 +16,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use parking_lot::{Mutex, RwLock};
+use tempest_core::diff_comments::ContainedFileRead;
 use tempest_core::file_tree::{self, DirEntry, FsError};
 use tempest_core::files::MAX_FILES;
 use tempest_core::hosts::{
-    self, CONTAINED_DELETE_SCRIPT, CREATE_DIR_SCRIPT, CREATE_FILE_SCRIPT, GIT_TOPLEVEL_SCRIPT,
-    LIST_DIR_SCRIPT, LIST_FILES_SCRIPT, PRE_SAVE_CHECK_SCRIPT, STAT_SCRIPT,
+    self, CONTAINED_DELETE_SCRIPT, CONTAINED_READ_PYTHON, CREATE_DIR_SCRIPT, CREATE_FILE_SCRIPT,
+    GIT_TOPLEVEL_SCRIPT, LIST_DIR_SCRIPT, LIST_FILES_SCRIPT, PRE_SAVE_CHECK_SCRIPT, STAT_SCRIPT,
 };
 use tempest_core::vcs::git_changes::GitHost;
 use tempest_core::vcs::{self, VcsError};
@@ -338,6 +339,74 @@ impl HostFs {
         }
     }
 
+    /// Read a regular file strictly inside `remote_worktree` on the host using
+    /// a descriptor-relative reader (`O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK`)
+    /// rooted at `remote_worktree`, refusing ancestor or final symlinks,
+    /// non-regular files (such as FIFOs or directories), permission errors
+    /// (kept distinct from `NotFound`), and files exceeding `max_bytes`.
+    pub fn read_contained_regular_file(
+        &self,
+        remote_worktree: &str,
+        rel_path: &str,
+        max_bytes: u64,
+    ) -> Result<ContainedFileRead, String> {
+        self.read_contained_regular_file_script(
+            CONTAINED_READ_PYTHON,
+            remote_worktree,
+            rel_path,
+            max_bytes,
+        )
+    }
+
+    pub(crate) fn read_contained_regular_file_script(
+        &self,
+        script: &str,
+        remote_worktree: &str,
+        rel_path: &str,
+        max_bytes: u64,
+    ) -> Result<ContainedFileRead, String> {
+        let cap_str = max_bytes.to_string();
+        let argv = ["python3", "-c", script, remote_worktree, rel_path, &cap_str];
+        let out = self
+            .client()
+            .exec_argv(Some(&self.machine), &argv, None, &BTreeMap::new(), None, FS_TIMEOUT)
+            .map_err(|error| hc_error(&self.machine, error))?;
+        if out.timed_out {
+            return Err(format!("Timed out reading {rel_path} on {}.", self.machine));
+        }
+        match out.code {
+            Some(0) => {
+                if out.truncated || out.stdout.len() as u64 > max_bytes {
+                    return Err(format!(
+                        "{rel_path} is too large to diff (exceeds {} MB).",
+                        (max_bytes / (1024 * 1024)).max(1)
+                    ));
+                }
+                Ok(ContainedFileRead::Contents(String::from_utf8_lossy(&out.stdout).into_owned()))
+            }
+            Some(2) => Ok(ContainedFileRead::NotFound),
+            Some(13) => Err(format!("Permission denied reading {rel_path} on {}.", self.machine)),
+            Some(18) => Err("Refusing to read through a symbolic link.".to_owned()),
+            Some(21) => Err("Cannot diff a non-regular file.".to_owned()),
+            Some(22) => Err("Path escapes the worktree.".to_owned()),
+            Some(27) => Err(format!(
+                "{rel_path} is too large to diff (exceeds {} MB).",
+                (max_bytes / (1024 * 1024)).max(1)
+            )),
+            Some(127) => {
+                Err(format!("python3 is required on {} for safe file reads.", self.machine))
+            }
+            _ => {
+                let reason = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                Err(if reason.is_empty() {
+                    format!("Could not read {rel_path} on {}.", self.machine)
+                } else {
+                    reason
+                })
+            }
+        }
+    }
+
     /// Read a text file on the host (paged up to 8 MiB raw) and return both
     /// its text and a [`RemoteStamp`] whose checksum is computed from the exact
     /// bytes read (eliminating read-vs-stat races).
@@ -489,8 +558,16 @@ impl RemoteGit {
         *self.verified_root.lock() = false;
     }
 
-    fn client(&self) -> HcClient {
+    pub(crate) fn client(&self) -> HcClient {
         self.client.read().clone()
+    }
+
+    pub(crate) fn machine(&self) -> &str {
+        &self.machine
+    }
+
+    pub(crate) fn worktree(&self) -> &str {
+        &self.worktree
     }
 
     fn safe_relative<'a>(&self, relative: &'a str) -> Option<&'a str> {

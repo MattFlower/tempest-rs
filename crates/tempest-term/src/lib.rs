@@ -86,6 +86,8 @@ pub enum TerminalEvent {
     Wakeup,
     Title(String),
     Bell,
+    /// Starting the program succeeded and its child process or remote session is running.
+    Started,
     /// Starting the program failed before it could run (followed by `Exit(None)`).
     SpawnFailed(String),
     Exit(Option<u32>),
@@ -512,6 +514,7 @@ impl PendingPty {
         // that writes before it reads cannot stall the sending.
         if let Err(error) = StartedPty::watch(reader, child, ended, feeder.clone(), slave) {
             feeder.feed(format!("\x1b[31m{error}\x1b[0m\r\n").as_bytes());
+            feeder.spawn_failed(error.to_string());
             pty.release();
             return;
         }
@@ -525,6 +528,9 @@ impl PendingPty {
                 Some(link.size)
             }
         };
+        if latest_size.is_some() {
+            feeder.started();
+        }
         let Some(latest_size) = latest_size else {
             // Let go of while it started: it ends at once.
             pty.release();
@@ -636,6 +642,11 @@ impl Feeder {
                 &self.watching,
             );
         }
+    }
+
+    /// Starting the program succeeded.
+    pub fn started(&self) {
+        let _ = self.shared.events.unbounded_send(TerminalEvent::Started);
     }
 
     /// Starting the program failed before a child process could run.

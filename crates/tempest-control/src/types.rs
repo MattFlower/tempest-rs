@@ -325,6 +325,30 @@ pub struct SendMessageParams {
     pub now: bool,
     /// Press Enter after the text. `None` means yes.
     pub enter: Option<bool>,
+    /// Optional concrete herdr-core terminal address (`tN` or `machine/tN`).
+    /// When set, `send` verifies the live terminal matches this exact address
+    /// instead of falling back to another terminal with the same ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_address: Option<String>,
+    /// Optional expected worktree path label on the target terminal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_worktree: Option<String>,
+    /// Optional expected agent kind label (`claude`, `codex`, `pi`, `antigravity`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_kind: Option<String>,
+    /// Optional expected SSH machine target (`user@host` or `via` command)
+    /// when targeting a remote hosted agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_machine_target: Option<String>,
+    /// Optional expected permanent remote herdr-core id (`Machine.id`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_machine_id: Option<String>,
+    /// Optional expected per-terminal instance nonce (`tempest.instance`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_instance: Option<String>,
+    /// Optional expected terminal creation timestamp (`HcTerminal.created_ms`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_created_ms: Option<u64>,
 }
 
 /// How a message reached, or will reach, its target.

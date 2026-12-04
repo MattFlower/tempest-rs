@@ -42,6 +42,9 @@ pub const SHOW: &str = "tempest.show";
 /// terminal, so reconnects and exact-target sends can distinguish the original
 /// terminal from a replacement reusing the same short address and labels.
 pub const INSTANCE: &str = "tempest.instance";
+/// When the terminal's agent last gave a worktree a title, in milliseconds
+/// since the epoch. The titles are in a file; this tells the app to read it.
+pub const TITLED: &str = "tempest.titled";
 /// The schedule id that launched this terminal, when started by Scheduled Work.
 pub const SCHEDULE: &str = "tempest.schedule";
 /// The run id of the Scheduled Work invocation that launched this terminal.

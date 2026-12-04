@@ -18,8 +18,14 @@ pub enum Command {
     WorktreeList {
         repo: Option<String>,
     },
+    /// Give a worktree a title, or with none take it away.
+    WorktreeTitle {
+        title: Option<String>,
+        worktree: Option<String>,
+    },
     WorktreeCreate {
         name: String,
+        title: Option<String>,
         repo: Option<String>,
         branch: Option<String>,
         use_existing_branch: bool,
@@ -473,6 +479,7 @@ pub fn parse(args: &[String]) -> Result<Parsed, ArgError> {
                 Flag("repo", Some('r'), true),
                 Flag("branch", Some('b'), true),
                 Flag("use-existing-branch", None, false),
+                Flag("title", None, true),
                 Flag("agent", Some('a'), true),
                 JSON,
             ];
@@ -503,6 +510,7 @@ pub fn parse(args: &[String]) -> Result<Parsed, ArgError> {
             done(
                 Command::WorktreeCreate {
                     name,
+                    title: flags.take("title"),
                     repo: flags.take("repo"),
                     branch: flags.take("branch"),
                     use_existing_branch: flags.has("use-existing-branch"),
@@ -511,8 +519,24 @@ pub fn parse(args: &[String]) -> Result<Parsed, ArgError> {
                 json,
             )
         }
+        ("worktree" | "workspace", Some("title")) => {
+            let mut flags = parse_flags(
+                rest,
+                &[Flag("worktree", Some('w'), true), Flag("clear", None, false), JSON],
+            )?;
+            let json = flags.has("json");
+            let title = flags.positionals.first().cloned();
+            if title.is_some() == flags.has("clear") {
+                return Err(ArgError {
+                    message: "Usage: tempest worktree title <title> | --clear [--worktree <id|name|path>]".into(),
+                    json,
+                });
+            }
+            no_extra(flags.positionals.get(1..).unwrap_or_default(), json)?;
+            done(Command::WorktreeTitle { title, worktree: flags.take("worktree") }, json)
+        }
         ("worktree" | "workspace", verb) => fail(format!(
-            "Unknown worktree command '{}'. Expected: list, create",
+            "Unknown worktree command '{}'. Expected: list, create, title",
             verb.unwrap_or_default()
         )),
 
@@ -1094,6 +1118,7 @@ mod tests {
         assert_eq!(
             command("worktree create fix-login --repo api -b main --use-existing-branch"),
             Command::WorktreeCreate {
+                title: None,
                 name: "fix-login".into(),
                 repo: Some("api".into()),
                 branch: Some("main".into()),
@@ -1110,6 +1135,30 @@ mod tests {
         assert_eq!(launch.prompt.as_deref(), Some("go"));
         assert!(launch.focus);
         assert_eq!(error("worktree create"), "Usage: tempest worktree create <name> [options]");
+        let Command::WorktreeCreate { title, .. } = command("worktree create x --title Login")
+        else {
+            panic!("not a create");
+        };
+        assert_eq!(title.as_deref(), Some("Login"));
+    }
+
+    #[test]
+    fn giving_a_worktree_a_title_and_taking_it_away() {
+        let words =
+            |words: &[&str]| parse(&words.iter().map(|w| w.to_string()).collect::<Vec<_>>());
+        assert_eq!(
+            words(&["worktree", "title", "Fix login loop", "-w", "api"]).unwrap().command,
+            Command::WorktreeTitle {
+                title: Some("Fix login loop".into()),
+                worktree: Some("api".into())
+            }
+        );
+        assert_eq!(
+            command("worktree title --clear"),
+            Command::WorktreeTitle { title: None, worktree: None }
+        );
+        assert!(error("worktree title").starts_with("Usage: tempest worktree title"));
+        assert!(error("worktree title x --clear").starts_with("Usage: tempest worktree title"));
         assert!(error("worktree create x --prompt go").ends_with("require --agent"));
         assert!(error("worktree create x --agent gpt").starts_with("Unsupported agent 'gpt'"));
     }

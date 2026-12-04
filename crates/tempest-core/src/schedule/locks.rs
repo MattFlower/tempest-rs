@@ -65,6 +65,12 @@ impl ScheduleLock {
     }
 }
 
+impl Drop for ScheduleLock {
+    fn drop(&mut self) {
+        let _ = self._file.unlock();
+    }
+}
+
 /// Short-lived exclusive gate around counting active runs + reservations and
 /// claiming a new [`SlotReservation`].
 pub struct ConcurrencyGateLock {
@@ -89,6 +95,12 @@ impl ConcurrencyGateLock {
                 Err(std::fs::TryLockError::Error(err)) => return Err(err),
             }
         }
+    }
+}
+
+impl Drop for ConcurrencyGateLock {
+    fn drop(&mut self) {
+        let _ = self._file.unlock();
     }
 }
 
@@ -254,6 +266,7 @@ impl ActiveRunLedger {
 impl Drop for SlotReservation {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
+        let _ = self._file.unlock();
     }
 }
 

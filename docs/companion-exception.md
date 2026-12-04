@@ -293,10 +293,11 @@ that schema, reviewed against this document.
 
 ### Its limits
 
-- **Network.** Until pairing and TLS exist (session 4), it listens on
-  `127.0.0.1` only, with a development token, and refuses any other
-  address. After that:
-  - it listens only on the interfaces chosen in Settings;
+- **Network.** Pairing and TLS exist since session 4
+  (`docs/companion-api.md`, "Security"); the development token and plain
+  HTTP are gone. So:
+  - it listens only on the interfaces chosen in Settings, and on
+    `127.0.0.1` alone until one is chosen;
   - it speaks only TLS with a pinned certificate;
   - only paired keys are let in, and pairing attempts are rate-limited;
   - it never asks for a router port to be opened.

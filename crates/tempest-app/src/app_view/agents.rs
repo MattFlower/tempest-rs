@@ -415,6 +415,7 @@ impl AppView {
                         event.data.get("exit_code").and_then(|v| v.as_u64()).map(|c| c as u32);
                     self.on_launch_terminal_exited(&id, exit_code, cx);
                 }
+                self.titles_read.remove(&id);
             }
             "status" => {
                 let worktree = if let Some(hosted) = self.hosted.get_mut(&id) {
@@ -486,6 +487,12 @@ impl AppView {
                     .then(|| event.data["labels"][labels::SHOW].as_str())
                     .flatten()
                     .and_then(tempest_core::host_helpers::parse_remote_show_label);
+                // An agent here has given a worktree a title: read them now
+                // rather than at the next look round.
+                let titled = (!remote)
+                    .then(|| event.data["labels"][labels::TITLED].as_str())
+                    .flatten()
+                    .map(str::to_owned);
                 if let Some(session) = session {
                     self.remember_session(&id, &worktree, &kind, &session, cx);
                 }
@@ -495,6 +502,11 @@ impl AppView {
                     .is_some_and(|h| h.state.is_some() || h.turn > 0 || h.session.is_some())
                 {
                     self.confirm_hosted_agent_ready(&worktree, &id, cx);
+                }
+                if let Some(titled) = titled
+                    && self.titles_read.insert(id.clone(), titled.clone()) != Some(titled)
+                {
+                    self.refresh_worktrees(cx);
                 }
                 if let Some(page) = local_page {
                     self.pages_to_show.push(page);
@@ -821,7 +833,7 @@ impl AppView {
             .values()
             .flatten()
             .find(|ws| ws.path == hosted.worktree)
-            .map(|worktree| worktree.name.clone())
+            .map(|worktree| worktree.label().to_owned())
             .or_else(|| {
                 let (machine, path) = tempest_core::hosts::parse_host_path(&hosted.worktree)?;
                 let folder = self
@@ -947,7 +959,7 @@ impl AppView {
         let worktree = self.worktrees.values().flatten().find(|ws| ws.path == worktree_path);
         Subject {
             worktree_path: worktree_path.to_owned(),
-            worktree_name: worktree.map(|worktree| worktree.name.clone()),
+            worktree_name: worktree.map(|worktree| worktree.label().to_owned()),
             // Without herdr-core hooks cannot drive notifications, so never
             // suppress OSC 9/99 as hook-covered.
             kind: "shell".to_owned(),

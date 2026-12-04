@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 
 use tempest_control::service::{Caller, Control};
 use tempest_control::types::{
-    ActivityLabel, AgentKind, ControlError, Delivery, ExitCode, LaunchAgentParams,
-    SendMessageParams, WaitStatus, WaitTarget,
+    ActivityLabel, AgentKind, ControlError, CreateWorktreeParams, Delivery, ExitCode,
+    LaunchAgentParams, SendMessageParams, WaitStatus, WaitTarget,
 };
 use tempest_core::config::Paths;
 use tempest_hc::{HcClient, find_hc};
@@ -374,6 +374,64 @@ fn what_cannot_be_observed_is_refused_up_front() {
     };
     assert_eq!(code(shell.launch(nowhere).unwrap_err()), "workspace_not_found");
     let _ = Path::new("/");
+}
+
+#[test]
+fn worktrees_are_given_titles_and_the_users_own_is_kept() {
+    let Some(scratch) = Scratch::start() else {
+        eprintln!("skipped: hc is not installed");
+        return;
+    };
+    // An agent creates a worktree with a title, and it is listed with it.
+    let mut agent = scratch.control(Some("agent-1"));
+    let created = agent
+        .create_worktree(CreateWorktreeParams {
+            name: "fix-login".into(),
+            title: Some("  Fix login\nredirect loop ".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(created.worktree.title.as_deref(), Some("Fix login redirect loop"));
+    let title_of = |control: &mut Control, name: &str| {
+        let listed = control.worktrees(None).unwrap();
+        listed.into_iter().find(|worktree| worktree.name == name).unwrap().title
+    };
+    assert_eq!(title_of(&mut agent, "fix-login").as_deref(), Some("Fix login redirect loop"));
+
+    // With no worktree named, the caller's own (here the repository's) is titled.
+    let set = agent.set_worktree_title(None, Some("Release chores")).unwrap();
+    assert!(set.changed);
+    assert_eq!(
+        (set.worktree.name.as_str(), set.worktree.title.as_deref()),
+        ("default", Some("Release chores"))
+    );
+
+    // The user's own title, given from a plain shell, is not an agent's to replace.
+    let mut shell = scratch.control(None);
+    assert!(shell.set_worktree_title(Some("fix-login"), Some("Mine")).unwrap().changed);
+    let kept = agent.set_worktree_title(Some("fix-login"), Some("Agent's idea")).unwrap();
+    assert!(!kept.changed);
+    assert_eq!(kept.worktree.title.as_deref(), Some("Mine"));
+    assert!(kept.note.unwrap().contains("Mine"));
+    // Until the user takes it away.
+    // Serving MCP counts as an agent even without TEMPEST_AGENT_ID, which
+    // Codex does not pass to the servers it starts.
+    let mut codex = scratch.control(None);
+    codex.serving_agent = true;
+    assert!(!codex.set_worktree_title(Some("fix-login"), Some("Codex's idea")).unwrap().changed);
+    assert_eq!(shell.set_worktree_title(Some("fix-login"), None).unwrap().worktree.title, None);
+    assert!(agent.set_worktree_title(Some("fix-login"), Some("Agent's idea")).unwrap().changed);
+    assert!(
+        !agent.set_worktree_title(Some("fix-login"), Some("Agent's idea")).unwrap().changed,
+        "the same title again is no change"
+    );
+    // Each command is a process of its own, and reads the titles afresh.
+    assert_eq!(title_of(&mut scratch.control(None), "fix-login").as_deref(), Some("Agent's idea"));
+
+    assert_eq!(
+        code(agent.set_worktree_title(Some("nowhere"), Some("x")).unwrap_err()),
+        "workspace_not_found"
+    );
 }
 
 #[test]

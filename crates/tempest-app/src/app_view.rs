@@ -63,7 +63,7 @@ use tempest_core::session_state::SessionStateStore;
 use tempest_core::types::PaneTabKind;
 use tempest_core::worktree::{SidebarInfo, SourceRepo, Worktree, WorktreeManager};
 use tempest_hc::{HcNotice, HcTerminal};
-use tempest_term::hosted::{self, OpenSpec, SessionHost};
+use tempest_term::hosted::{self, OpenSpec, PreLaunchLock, SessionHost};
 use tempest_term::osc::ProgressState;
 use tempest_term::{SpawnOptions, TermSize, Terminal};
 
@@ -706,6 +706,23 @@ pub struct AppView {
     /// Width of each split as last painted, to turn drag distances into ratios.
     split_widths: Rc<RefCell<HashMap<String, Pixels>>>,
     _tasks: Vec<Task<()>>,
+}
+
+/// Build a `PreLaunchLock` for `SessionHost::open` that takes the shared
+/// per-worktree launch lock (`try_acquire_worktree_launch_lock`) before
+/// `client.run` creates a local terminal and holds it through registration.
+pub(crate) fn local_worktree_launch_lock(paths: Paths, worktree_path: String) -> PreLaunchLock {
+    PreLaunchLock(Arc::new(move || {
+        let guard = tempest_core::fan_out::try_acquire_worktree_launch_lock(&paths, &worktree_path)
+            .map_err(|err| {
+                if err.kind() == std::io::ErrorKind::WouldBlock {
+                    "Cannot start terminal: this worktree is currently being deleted.".to_owned()
+                } else {
+                    format!("Could not verify archive lock for worktree: {err}")
+                }
+            })?;
+        Ok(Box::new(guard) as Box<dyn std::any::Any + Send>)
+    }))
 }
 
 impl AppView {
@@ -1992,6 +2009,10 @@ impl AppView {
                     attach_only: false,
                     expected_machine_target: None,
                     launch_guard: None,
+                    pre_launch_lock: Some(local_worktree_launch_lock(
+                        self.paths.clone(),
+                        worktree_path.to_owned(),
+                    )),
                 };
                 host.open(spec, size)
             }

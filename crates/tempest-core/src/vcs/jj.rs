@@ -86,92 +86,6 @@ impl JjProvider {
         }
         Ok(self.bookmarks_at("@", true, &self.repo_path)?.iter().any(|name| name == bookmark))
     }
-
-    /// Resolve the current jj workspace name registered for `workspace_path`,
-    /// without snapshotting (`--ignore-working-copy`). Returns `None` if the
-    /// path is not a workspace or the output is ambiguous.
-    fn workspace_name_at(&self, workspace_path: &Path) -> Option<String> {
-        let out = self
-            .jj
-            .run(
-                &[
-                    "workspace",
-                    "list",
-                    "--ignore-working-copy",
-                    "-T",
-                    r#"if(target.current_working_copy(), name ++ "\n")"#,
-                ],
-                workspace_path,
-            )
-            .ok()?;
-        let mut lines = out.lines().map(str::trim).filter(|line| !line.is_empty());
-        let name = lines.next()?.to_owned();
-        if lines.next().is_some() {
-            return None;
-        }
-        Some(name)
-    }
-
-    /// Safely roll back a just-created jj workspace after a subsequent
-    /// `bookmark create` failure: verifies repository ownership, creation
-    /// identity, AND that `at_path` is still registered under `name` before
-    /// forgetting, stops without deleting files if `workspace forget` fails,
-    /// and re-verifies identity immediately before `remove_dir_all`.
-    fn rollback_created_workspace(
-        &self,
-        name: &str,
-        at_path: &Path,
-        created_identity: Option<&crate::fan_out::WorktreeIdentity>,
-        bookmark: &str,
-        bookmark_err: &VcsError,
-    ) -> VcsError {
-        let still_ours = created_identity.is_some_and(|id| id.matches(at_path))
-            && self.is_own_workspace(at_path)
-            && self.workspace_name_at(at_path).as_deref() == Some(name);
-        if !still_ours {
-            return VcsError::new(format!(
-                "Created workspace '{}' at {}, failed to create bookmark '{}': {}; skipped rollback because the directory changed, was renamed, or is no longer registered as this workspace",
-                name,
-                at_path.display(),
-                bookmark,
-                bookmark_err.0.trim()
-            ));
-        }
-        if let Err(forget_err) = self.jj.run(&["workspace", "forget", name], &self.repo_path) {
-            return VcsError::new(format!(
-                "Created workspace '{}' at {}, failed to create bookmark '{}': {}; rollback stopped because workspace forget failed ({}) — directory left intact",
-                name,
-                at_path.display(),
-                bookmark,
-                bookmark_err.0.trim(),
-                forget_err.0.trim()
-            ));
-        }
-        if !created_identity.is_some_and(|id| id.matches(at_path)) {
-            return VcsError::new(format!(
-                "Failed to create bookmark '{}' and forgot workspace '{}', but skipped removing {} because its directory identity changed: {}",
-                bookmark,
-                name,
-                at_path.display(),
-                bookmark_err.0.trim()
-            ));
-        }
-        if let Err(rm_err) = std::fs::remove_dir_all(at_path) {
-            return VcsError::new(format!(
-                "Failed to create bookmark '{}' and forgot workspace '{}', but could not remove {}: {rm_err} (original error: {})",
-                bookmark,
-                name,
-                at_path.display(),
-                bookmark_err.0.trim()
-            ));
-        }
-        VcsError::new(format!(
-            "Failed to create bookmark '{}' (rolled back workspace '{}'): {}",
-            bookmark,
-            name,
-            bookmark_err.0.trim()
-        ))
-    }
 }
 
 impl VcsProvider for JjProvider {
@@ -274,15 +188,18 @@ impl VcsProvider for JjProvider {
             &["workspace", "add", path_str(at_path), "--name", name, "-r", start_point],
             &self.repo_path,
         )?;
-        let created_identity = crate::fan_out::WorktreeIdentity::capture(at_path);
         if let Err(err) = self.jj.run(&["bookmark", "create", branch, "-r", "@"], at_path) {
-            return Err(self.rollback_created_workspace(
+            // jj has no atomic conditional `workspace forget` bound to a
+            // verified path/registration, so never run destructive automatic
+            // rollback here: preserve the partial workspace and report its path
+            // for manual recovery.
+            return Err(VcsError::new(format!(
+                "Created jj workspace '{}' at {}, but failed to create bookmark '{}': {}. Left the partial workspace intact for manual recovery.",
                 name,
-                at_path,
-                created_identity.as_ref(),
+                at_path.display(),
                 branch,
-                &err,
-            ));
+                err.0.trim()
+            )));
         }
         Ok(())
     }
@@ -709,18 +626,19 @@ mod tests {
         let ws1 = workspaces.join("fan-1");
         jj.create_worktree_at("fan-1", &ws1, "fan-out/run-1", &base.commit).unwrap();
 
-        // Duplicate bookmark name must fail AND roll back the just-created workspace
-        // from both the jj workspace registry and the filesystem.
+        // Duplicate bookmark name must fail cleanly, preserve the partial
+        // workspace (no destructive automatic rollback), and report its path
+        // for manual recovery.
         let ws2 = workspaces.join("fan-2");
+        let dup_err =
+            jj.create_worktree_at("fan-2", &ws2, "fan-out/run-1", &base.commit).unwrap_err();
         assert!(
-            jj.create_worktree_at("fan-2", &ws2, "fan-out/run-1", &base.commit).is_err(),
-            "duplicate bookmark creation must fail"
+            dup_err.0.contains(&ws2.display().to_string()) && dup_err.0.contains("manual recovery"),
+            "error must report partial workspace path: {}",
+            dup_err.0
         );
-        assert!(!ws2.exists(), "failed bookmark creation must roll back workspace directory");
-        assert!(
-            !jj.list_worktrees(&workspaces).unwrap().iter().any(|w| w.name == "fan-2"),
-            "failed bookmark creation must forget workspace registration"
-        );
+        assert!(ws2.is_dir(), "partial workspace directory must be preserved intact");
+        jj.archive_worktree_checked("fan-2", &ws2, true).unwrap();
 
         // Under snapshot.auto-track=none(), a non-ignored new file is absent from
         // `jj diff -r @ --summary` yet MUST still be detected as uncommitted work!
@@ -774,80 +692,51 @@ mod tests {
         std::fs::remove_file(ws1.join("draft.txt")).unwrap();
         sh(&ws1, r#"jj --quiet config set --repo 'snapshot.auto-track' 'all()'"#);
 
-        // Verify rollback safety:
-        // 1) If `at_path` was replaced by a different directory, rollback must NOT delete it.
-        let replaced_dir = workspaces.join("replaced-ws");
-        std::fs::create_dir_all(&replaced_dir).unwrap();
-        std::fs::write(replaced_dir.join("keep.txt"), "unrelated").unwrap();
-        let wrong_id = crate::fan_out::WorktreeIdentity::capture(&ws1).unwrap();
-        let rb_err = jj.rollback_created_workspace(
-            "nonexistent-ws",
-            &replaced_dir,
-            Some(&wrong_id),
-            "bad-bm",
-            &VcsError::new("boom"),
-        );
-        assert!(rb_err.0.contains("skipped rollback"), "got: {}", rb_err.0);
-        assert!(replaced_dir.join("keep.txt").is_file(), "replaced dir must remain untouched");
-
-        // 2) If `workspace forget` fails (non-zero exit) AFTER name & identity
-        //    verification succeed, rollback must stop and leave the directory intact.
-        let ws_forget_fail = workspaces.join("forget-fail");
-        jj.create_worktree_at("forget-fail", &ws_forget_fail, "fan-out/ff", &base.commit).unwrap();
-        let ff_id = crate::fan_out::WorktreeIdentity::capture(&ws_forget_fail).unwrap();
-        let fail_forget_script = workspaces.join("jj-fail-forget.sh");
+        // Verify bookmark-create failure preserves the partial workspace without
+        // destructive automatic rollback — even if the workspace is renamed in
+        // place and another workspace reuses its old jj name before `bookmark
+        // create` returns!
+        let ws_orig = workspaces.join("ws-orig");
+        let ws_reused = workspaces.join("ws-reused");
+        let interleave_script = workspaces.join("jj-interleave-bookmark.sh");
         let real_jj = crate::config::PathResolver::default().resolve("jj", None).unwrap();
         std::fs::write(
-            &fail_forget_script,
+            &interleave_script,
             format!(
-                "#!/bin/sh\nif [ \"$1\" = \"workspace\" ] && [ \"$2\" = \"forget\" ]; then\n  echo 'simulated forget failure' >&2\n  exit 1\nfi\nexec '{}' \"$@\"\n",
-                real_jj.display()
+                "#!/bin/sh\nif [ \"$1\" = \"bookmark\" ] && [ \"$2\" = \"create\" ]; then\n  '{}' --quiet workspace rename ws-renamed\n  '{}' --quiet -R '{}' workspace add '{}' --name ws-orig -r '{}'\n  echo 'simulated bookmark create failure' >&2\n  exit 1\nfi\nexec '{}' \"$@\"\n",
+                real_jj.display(),
+                real_jj.display(),
+                repo.display(),
+                ws_reused.display(),
+                base.commit,
+                real_jj.display(),
             ),
         )
         .unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&fail_forget_script, std::fs::Permissions::from_mode(0o755))
+            std::fs::set_permissions(&interleave_script, std::fs::Permissions::from_mode(0o755))
                 .unwrap();
         }
-        let failing_jj = JjProvider::new(&repo, tool(&fail_forget_script.to_string_lossy()));
-        let ff_err = failing_jj.rollback_created_workspace(
-            "forget-fail",
-            &ws_forget_fail,
-            Some(&ff_id),
-            "bad-bm",
-            &VcsError::new("boom"),
+        let interleaved_jj = JjProvider::new(&repo, tool(&interleave_script.to_string_lossy()));
+        let bm_err = interleaved_jj
+            .create_worktree_at("ws-orig", &ws_orig, "fan-out/interleaved", &base.commit)
+            .unwrap_err();
+        assert!(
+            bm_err.0.contains(&ws_orig.display().to_string())
+                && bm_err.0.contains("manual recovery"),
+            "error must report created workspace path for manual recovery, got: {}",
+            bm_err.0
         );
-        assert!(ff_err.0.contains("workspace forget failed"), "got: {}", ff_err.0);
-        assert!(ws_forget_fail.exists(), "directory must remain intact when forget fails");
-        jj.archive_worktree_checked("forget-fail", &ws_forget_fail, true).unwrap();
-
-        // 3) If a created workspace is renamed in place and another workspace
-        //    reuses its old jj name in the same repo, rollback for the old name
-        //    must NOT forget the reused workspace or delete the renamed directory.
-        let ws_orig = workspaces.join("ws-orig");
-        let ws_reused = workspaces.join("ws-reused");
-        jj.create_worktree_at("ws-orig", &ws_orig, "fan-out/orig", &base.commit).unwrap();
-        let orig_id = crate::fan_out::WorktreeIdentity::capture(&ws_orig).unwrap();
-        sh(&ws_orig, "jj --quiet workspace rename ws-renamed");
-        jj.create_worktree_at("ws-orig", &ws_reused, "fan-out/reused", &base.commit).unwrap();
-        let renamed_err = jj.rollback_created_workspace(
-            "ws-orig",
-            &ws_orig,
-            Some(&orig_id),
-            "bad-bm",
-            &VcsError::new("boom"),
+        assert!(ws_orig.is_dir(), "renamed partial workspace directory must stay intact");
+        assert!(ws_reused.is_dir(), "reused workspace directory must stay intact");
+        let ws_list = tool("jj").run(&["workspace", "list"], &repo).unwrap();
+        assert!(
+            ws_list.contains("ws-renamed:"),
+            "renamed workspace must still be registered: {ws_list}"
         );
-        assert!(renamed_err.0.contains("skipped rollback"), "got: {}", renamed_err.0);
-        assert!(ws_orig.exists(), "renamed workspace directory must stay intact");
-        assert_eq!(jj.workspace_name_at(&ws_orig).as_deref(), Some("ws-renamed"));
-        assert!(ws_reused.exists(), "reused workspace directory must stay intact");
-        assert_eq!(
-            jj.workspace_name_at(&ws_reused).as_deref(),
-            Some("ws-orig"),
-            "reused workspace registration must NOT be forgotten"
-        );
+        assert!(ws_list.contains("ws-orig:"), "reused workspace must NOT be forgotten: {ws_list}");
         jj.archive_worktree_checked("ws-renamed", &ws_orig, true).unwrap();
         jj.archive_worktree_checked("ws-orig", &ws_reused, true).unwrap();
 

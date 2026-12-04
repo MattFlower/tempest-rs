@@ -1152,6 +1152,7 @@ impl AppView {
             attach_only,
             expected_machine_target,
             launch_guard,
+            pre_launch_lock: None,
         };
         let (terminal, events): (_, futures::channel::mpsc::UnboundedReceiver<TerminalEvent>) =
             host.open(spec, size);

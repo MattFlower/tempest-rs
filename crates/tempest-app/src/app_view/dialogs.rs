@@ -1212,6 +1212,12 @@ impl AppView {
                         cx,
                     );
                 }
+                if from_keep && self.live && self.host.is_none() {
+                    return self.fail_dialog(
+                        "Cannot delete this worktree from Keep without a connected terminal session (herdr-core).",
+                        cx,
+                    );
+                }
                 if let Some(ctx) = &keep_context {
                     if self.keep_generation != ctx.generation {
                         return self.fail_dialog(
@@ -1379,6 +1385,7 @@ impl AppView {
             };
             let host = self.host.clone();
             let paths = self.paths.clone();
+            let live_mode = self.live;
             #[cfg(test)]
             let post_lock_busy_probe = self.keep_post_lock_busy_probe.clone();
             cx.spawn_in(window, async move |this, cx| {
@@ -1433,6 +1440,10 @@ impl AppView {
                                 control
                                     .has_live_local_agent_in_worktree(&worktree.path)
                                     .unwrap_or(true)
+                            } else if live_mode {
+                                return Err(VcsError::new(
+                                    "Cannot delete this worktree from Keep without a connected terminal session (herdr-core).",
+                                ));
                             } else {
                                 false
                             };
@@ -1592,6 +1603,10 @@ impl AppView {
                                     }
                                     Ok(false) => {}
                                 }
+                            } else if live_mode {
+                                return Err(VcsError::new(
+                                    "Cannot delete this worktree from Keep without a connected terminal session (herdr-core).",
+                                ));
                             }
                             if !allow_dirty
                                 && manager.worktree_has_uncommitted_changes(&worktree.id)?

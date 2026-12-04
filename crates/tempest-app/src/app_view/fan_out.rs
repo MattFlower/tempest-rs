@@ -1113,6 +1113,13 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.live && self.host.is_none() {
+            self.notice = Some(
+                "Cannot delete sibling worktrees from Keep without a connected terminal session (herdr-core); cannot verify whether agents are still running.".to_owned(),
+            );
+            cx.notify();
+            return;
+        }
         let Some(run) = self.fan_out_runs.iter().find(|r| r.id == run_id).cloned() else {
             return;
         };
@@ -2929,5 +2936,243 @@ mod tests {
             Path::new(&sibling).exists(),
             "last surviving contestant must NOT be deleted when winner vanished"
         );
+    }
+
+    #[gpui_kit::test]
+    fn fan_out_keep_refuses_delete_in_live_no_daemon_mode(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let worktrees_root = scratch.config.join("wt-root");
+        let manager = view.read_with(cx, |app, _| app.manager.clone().unwrap());
+        {
+            let mut mgr = manager.lock();
+            let mut cfg = mgr.config().clone();
+            cfg.worktree_root = worktrees_root.to_string_lossy().into_owned();
+            mgr.save_config(cfg).unwrap();
+        }
+        view.update(cx, |app, _| {
+            app.config.worktree_root = worktrees_root.to_string_lossy().into_owned();
+        });
+
+        // Start and persist a real 2-contestant run while test in-process mode is on.
+        view.update_in(cx, |app, window, cx| {
+            app.run_command("fan-out.start", window, cx);
+            if let Some(DialogState { dialog: Dialog::FanOut { prompt, name, .. }, .. }) =
+                &app.dialog
+            {
+                prompt.update(cx, |p, cx| p.set_value("No-daemon keep guard", window, cx));
+                name.update(cx, |n, cx| n.set_value("nodaemon-keep", window, cx));
+            }
+            app.submit_dialog(window, cx);
+        });
+        eventually(cx, "2-contestant run persisted", |cx| {
+            view.read_with(cx, |app, _| {
+                app.fan_out_runs.first().is_some_and(|r| r.contestants.len() == 2)
+            })
+        });
+        let (run_id, winner, sibling) = view.read_with(cx, |app, _| {
+            let run = &app.fan_out_runs[0];
+            (
+                run.id.clone(),
+                run.contestants[0].worktree_path.clone(),
+                run.contestants[1].worktree_path.clone(),
+            )
+        });
+
+        // 1) Simulate reopening the persisted run in a live app with no herdr-core
+        //    connection (TEMPEST_NO_DAEMON=1 or failed core connect): Keep must
+        //    refuse destructive cleanup and leave the sibling intact.
+        view.update_in(cx, |app, window, cx| {
+            app.host = None;
+            app.live = true;
+            app.open_fan_out_view(Some(run_id.clone()), window, cx);
+            app.keep_contestant(run_id.clone(), winner.clone(), window, cx);
+        });
+        view.read_with(cx, |app, _| {
+            assert!(app.dialog.is_none(), "no destructive Archive dialog may open without core");
+            assert!(
+                app.notice.as_deref().is_some_and(|n| n.contains("herdr-core")),
+                "notice should explain herdr-core is required: {:?}",
+                app.notice
+            );
+        });
+        assert!(Path::new(&sibling).exists(), "sibling must survive in live no-daemon mode");
+
+        // 2) Even if a Keep Archive dialog was already open and the core connection
+        //    is gone by Submit time, Submit / Phase 1–2 must refuse deletion too.
+        view.update_in(cx, |app, window, cx| {
+            app.live = false;
+            app.keep_contestant(run_id.clone(), winner.clone(), window, cx);
+        });
+        eventually(cx, "keep archive dialog opened", |cx| {
+            view.read_with(cx, |app, _| {
+                matches!(
+                    &app.dialog,
+                    Some(DialogState {
+                        dialog: Dialog::Archive {
+                            branch: ArchiveBranchState::Ready(_),
+                            from_keep: true,
+                            ..
+                        },
+                        ..
+                    })
+                )
+            })
+        });
+        view.update_in(cx, |app, window, cx| {
+            app.host = None;
+            app.live = true;
+            app.submit_dialog(window, cx);
+        });
+        view.read_with(cx, |app, _| {
+            assert!(
+                app.dialog
+                    .as_ref()
+                    .and_then(|s| s.error.as_deref())
+                    .is_some_and(|e| e.contains("herdr-core")),
+                "Submit without herdr-core must fail closed: {:?}",
+                app.dialog.as_ref().and_then(|s| s.error.as_deref())
+            );
+        });
+        assert!(Path::new(&sibling).exists(), "sibling must survive when core is disconnected");
+    }
+
+    #[test]
+    fn session_host_open_respects_worktree_archive_lock_and_missing_dir() {
+        use std::collections::BTreeMap;
+        use std::time::{Duration, Instant};
+        use tempest_control::service::{Caller, Control};
+        use tempest_core::config::{PathResolver, Paths};
+        use tempest_hc::HcClient;
+        use tempest_term::hosted::{OpenSpec, SessionHost};
+        use tempest_term::{TermSize, TerminalEvent};
+
+        let Ok(hc_bin) = PathResolver::default().resolve("hc", None) else {
+            eprintln!("skipped: hc is not installed");
+            return;
+        };
+        let root = tempfile::Builder::new().prefix("tapp-hc").tempdir_in("/tmp").unwrap();
+        let session_name = format!("app-keep-lock-{}", std::process::id());
+        let started = std::process::Command::new(&hc_bin)
+            .args(["server", "start"])
+            .env("HC_SESSION", &session_name)
+            .env("XDG_STATE_HOME", root.path())
+            .env_remove("XDG_RUNTIME_DIR")
+            .env_remove("HC_SOCKET")
+            .output()
+            .unwrap();
+        assert!(started.status.success(), "hc server start failed");
+        let socket =
+            root.path().join("herdr-core").join(&session_name).join(format!("{session_name}.sock"));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let client = loop {
+            match HcClient::connect_socket(&socket) {
+                Ok(c) => break c,
+                Err(err) => assert!(Instant::now() < deadline, "hc connect failed: {err}"),
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let host = SessionHost::from_client(client.clone());
+
+        let data = root.path().join("data");
+        let wt_dir = root.path().join("wt-keep");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&wt_dir).unwrap();
+        let paths = Paths::new(&data);
+        let wt_path = wt_dir.canonicalize().unwrap().to_string_lossy().into_owned();
+        let control = Control::new(client.clone(), paths.clone(), Caller::default());
+
+        let make_spec = |term_id: &str, target_wt: &str| OpenSpec {
+            terminal_id: term_id.to_owned(),
+            command: vec!["/bin/sh".into(), "-c".into(), "sleep 30".into()],
+            cwd: Some(target_wt.to_owned()),
+            env: BTreeMap::new(),
+            worktree: target_wt.to_owned(),
+            kind: "claude".into(),
+            labels: BTreeMap::new(),
+            machine: None,
+            restored: None,
+            attach_only: false,
+            expected_machine_target: None,
+            launch_guard: None,
+            pre_launch_lock: Some(crate::app_view::local_worktree_launch_lock(
+                paths.clone(),
+                target_wt.to_owned(),
+            )),
+        };
+
+        // 1. Hold Keep's exclusive archive lock: `SessionHost::open` MUST fail
+        //    closed without registering any live terminal in herdr-core.
+        let archive_lock =
+            tempest_core::fan_out::acquire_worktree_archive_lock(&paths, &wt_path).unwrap();
+        let (_term_blocked, mut events_blocked) =
+            host.open(make_spec("gui-blocked-1", &wt_path), TermSize::new(80, 24));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut spawn_err = None;
+        while Instant::now() < deadline {
+            if let Ok(ev) = events_blocked.try_recv()
+                && let TerminalEvent::SpawnFailed(msg) = ev
+            {
+                spawn_err = Some(msg);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            spawn_err.as_deref().is_some_and(|m| m.contains("currently being deleted")),
+            "SessionHost::open must fail with archive-lock message, got: {spawn_err:?}"
+        );
+        assert!(
+            !control.has_live_local_agent_in_worktree(&wt_path).unwrap(),
+            "no live local agent may be registered while archive lock is held"
+        );
+
+        // 2. Release archive lock: `SessionHost::open` now succeeds and the new
+        //    local agent is immediately visible to `has_live_local_agent_in_worktree`.
+        drop(archive_lock);
+        let (_term_ok, _events_ok) =
+            host.open(make_spec("gui-allowed-2", &wt_path), TermSize::new(80, 24));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !control.has_live_local_agent_in_worktree(&wt_path).unwrap()
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            control.has_live_local_agent_in_worktree(&wt_path).unwrap(),
+            "GUI SessionHost::open terminal must be observed once archive lock is released"
+        );
+
+        // 3. If the worktree directory was deleted right before `SessionHost::open`
+        //    acquired the shared launch lock, launch is refused cleanly too.
+        let gone_dir = root.path().join("wt-gone");
+        std::fs::create_dir_all(&gone_dir).unwrap();
+        let gone_path = gone_dir.canonicalize().unwrap().to_string_lossy().into_owned();
+        std::fs::remove_dir_all(&gone_dir).unwrap();
+        let (_term_gone, mut events_gone) =
+            host.open(make_spec("gui-gone-3", &gone_path), TermSize::new(80, 24));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut gone_err = None;
+        while Instant::now() < deadline {
+            if let Ok(ev) = events_gone.try_recv()
+                && let TerminalEvent::SpawnFailed(msg) = ev
+            {
+                gone_err = Some(msg);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            gone_err.as_deref().is_some_and(|m| m.contains("no longer exists")),
+            "SessionHost::open on deleted worktree must refuse cleanly, got: {gone_err:?}"
+        );
+        assert!(!control.has_live_local_agent_in_worktree(&gone_path).unwrap());
+
+        for t in client
+            .list_all(&BTreeMap::from([(tempest_hc::labels::OWNER.to_owned(), "1".to_owned())]))
+            .unwrap_or_default()
+        {
+            let _ = client.kill(&t.address);
+        }
+        let _ = client.stop_server();
     }
 }

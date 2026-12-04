@@ -13,6 +13,8 @@ here. `PORTING.md` has the full account of what was carried over and how.
 
 ### Added
 
+- **Read Markdown changes rendered.** When the file you are looking at in Code Review, the Git view or the jj view is Markdown, a **Rendered** button beside the diff layout switch shows the new document as it reads, with its changes marked: added paragraphs, list items, tables and code blocks on green, removed ones on red, and reworded ones with the removed words struck through and the added words highlighted in place. Click it again (**Text** in the Git and jj views) to go back to the line diff; in Code Review **R** switches too, and the choice holds as you move between files. In Code Review the rest of the file comes from the pull request's local checkout when there is one, or else from GitHub. Line comments are still made in the text view.
+
 ### Fixed
 
 ### Changed

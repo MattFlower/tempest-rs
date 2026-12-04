@@ -1404,6 +1404,7 @@ impl AppView {
             && !self.worktrees.values().flatten().any(|ws| ws.path == worktree)
         {
             self.refresh_worktrees(cx);
+            self.reload_fan_out_runs(cx);
         }
         if !self.trees.contains_key(&worktree) {
             self.running.insert(terminal_id.to_owned(), terminal);

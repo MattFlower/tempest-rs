@@ -188,15 +188,36 @@ impl VcsProvider for JjProvider {
             &["workspace", "add", path_str(at_path), "--name", name, "-r", start_point],
             &self.repo_path,
         )?;
-        self.jj.run(&["bookmark", "create", branch, "-r", "@"], at_path).map_err(|err| {
-            VcsError::new(format!(
-                "Created workspace '{}' at {}, but failed to create bookmark '{}': {}",
-                name,
-                at_path.display(),
-                branch,
-                err.0.trim()
-            ))
-        })?;
+        if let Err(err) = self.jj.run(&["bookmark", "create", branch, "-r", "@"], at_path) {
+            // Roll back the just-created workspace so failed creation leaves
+            // neither a dangling jj workspace registration nor an orphan directory.
+            let mut rollback_errors = Vec::new();
+            if let Err(forget_err) = self.jj.run(&["workspace", "forget", name], &self.repo_path) {
+                rollback_errors.push(format!("workspace forget: {}", forget_err.0.trim()));
+            }
+            if at_path.exists()
+                && let Err(rm_err) = std::fs::remove_dir_all(at_path)
+            {
+                rollback_errors.push(format!("remove {}: {rm_err}", at_path.display()));
+            }
+            return if rollback_errors.is_empty() {
+                Err(VcsError::new(format!(
+                    "Failed to create bookmark '{}' (rolled back workspace '{}'): {}",
+                    branch,
+                    name,
+                    err.0.trim()
+                )))
+            } else {
+                Err(VcsError::new(format!(
+                    "Created workspace '{}' at {}, failed to create bookmark '{}': {}; rollback also failed ({})",
+                    name,
+                    at_path.display(),
+                    branch,
+                    err.0.trim(),
+                    rollback_errors.join("; ")
+                )))
+            };
+        }
         Ok(())
     }
 
@@ -245,7 +266,53 @@ impl VcsProvider for JjProvider {
 
     fn has_uncommitted_changes(&self, workspace_path: &Path) -> Result<bool, VcsError> {
         let out = self.jj.run(&["diff", "-r", "@", "--summary"], workspace_path)?;
-        Ok(!out.trim().is_empty())
+        if !out.trim().is_empty() {
+            return Ok(true);
+        }
+        // Files outside `snapshot.auto-track` or above `snapshot.max-new-file-size`
+        // do not appear in `@`'s diff. Compare non-ignored on-disk entries against
+        // `@`'s tracked file list and fail closed on any unknown/unreadable entry.
+        let tracked_out =
+            self.jj.run(&["file", "list", "-r", "@", "--color=never"], workspace_path)?;
+        let tracked: std::collections::HashSet<String> =
+            tracked_out.lines().map(str::to_owned).collect();
+
+        let walker = ignore::WalkBuilder::new(workspace_path)
+            .hidden(false)
+            .follow_links(false)
+            .git_ignore(true)
+            .git_global(true)
+            .git_exclude(true)
+            .require_git(false)
+            .filter_entry(|entry| {
+                let name = entry.file_name();
+                name != ".jj" && name != ".git"
+            })
+            .build();
+
+        for entry in walker {
+            let Ok(entry) = entry else {
+                return Ok(true);
+            };
+            if entry.depth() == 0 {
+                continue;
+            }
+            if entry.file_type().is_some_and(|ft| ft.is_dir()) {
+                continue;
+            }
+            let Ok(rel) = entry.path().strip_prefix(workspace_path) else {
+                return Ok(true);
+            };
+            let rel_str = rel
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/");
+            if !tracked.contains(&rel_str) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn list_worktrees(&self, worktree_root: &Path) -> Result<Vec<WorktreeEntry>, VcsError> {
@@ -572,12 +639,52 @@ mod tests {
         let ws1 = workspaces.join("fan-1");
         jj.create_worktree_at("fan-1", &ws1, "fan-out/run-1", &base.commit).unwrap();
 
-        // Duplicate bookmark name must surface an error rather than being swallowed.
+        // Duplicate bookmark name must fail AND roll back the just-created workspace
+        // from both the jj workspace registry and the filesystem.
         let ws2 = workspaces.join("fan-2");
         assert!(
             jj.create_worktree_at("fan-2", &ws2, "fan-out/run-1", &base.commit).is_err(),
             "duplicate bookmark creation must fail"
         );
+        assert!(!ws2.exists(), "failed bookmark creation must roll back workspace directory");
+        assert!(
+            !jj.list_worktrees(&workspaces).unwrap().iter().any(|w| w.name == "fan-2"),
+            "failed bookmark creation must forget workspace registration"
+        );
+
+        // Under snapshot.auto-track=none(), a non-ignored new file is absent from
+        // `jj diff -r @ --summary` yet MUST still be detected as uncommitted work!
+        struct CleanupDir(Option<PathBuf>);
+        impl Drop for CleanupDir {
+            fn drop(&mut self) {
+                if let Some(dir) = self.0.take() {
+                    let _ = std::fs::remove_dir_all(dir);
+                }
+            }
+        }
+        sh(&ws1, r#"jj --quiet config set --repo 'snapshot.auto-track' 'none()'"#);
+        let repo_config_dir = tool("jj")
+            .run(&["config", "path", "--repo"], &repo)
+            .ok()
+            .and_then(|out| PathBuf::from(out.trim()).parent().map(Path::to_path_buf))
+            .filter(|dir| {
+                dir.parent().and_then(Path::file_name).and_then(|n| n.to_str()) == Some("repos")
+            });
+        let _cleanup_jj_config = CleanupDir(repo_config_dir);
+        assert!(
+            !jj.has_uncommitted_changes(&ws1).unwrap(),
+            "clean workspace starts with no uncommitted changes"
+        );
+        std::fs::write(ws1.join("untracked-wip.txt"), "do not lose me\n").unwrap();
+        assert!(
+            jj.has_uncommitted_changes(&ws1).unwrap(),
+            "untracked file outside snapshot.auto-track must report dirty"
+        );
+        let err = jj.archive_worktree_checked("fan-1", &ws1, false).unwrap_err();
+        assert_eq!(err.0, crate::vcs::DIRTY_WORKTREE_ERROR);
+        assert!(ws1.join("untracked-wip.txt").is_file());
+        std::fs::remove_file(ws1.join("untracked-wip.txt")).unwrap();
+        sh(&ws1, r#"jj --quiet config set --repo 'snapshot.auto-track' 'all()'"#);
 
         // Edit an existing file and add a file with spaces in its name.
         std::fs::write(ws1.join("notes.txt"), "one\ntwo\nthree\n").unwrap();

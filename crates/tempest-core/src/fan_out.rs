@@ -5,7 +5,9 @@
 //! Pure domain logic and persistence — no UI dependency.
 
 use std::collections::{BTreeMap, HashSet};
-use std::fs::{File, OpenOptions};
+use std::fs::File;
+#[cfg(not(unix))]
+use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime};
@@ -29,9 +31,14 @@ pub const DEFAULT_MAX_CONCURRENT_AGENTS: usize = 8;
 /// Maximum runs retained in `fan-out-runs.json`.
 pub const MAX_STORED_RUNS: usize = 50;
 
-/// How long an in-flight capacity reservation remains valid before being
-/// treated as stale if its owner process is somehow stuck.
-const RESERVATION_TTL_MS: u64 = 10 * 60 * 1000;
+/// Safety ceiling for non-self live PID entries in the reservation ledger
+/// (guards against OS PID recycling after a crash; live owners also refresh via
+/// `SlotReservationGuard::touch`).
+const RESERVATION_STALE_PID_CEILING_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// Maximum JSON size accepted when reading private fan-out metadata files.
+const MAX_STORE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_LEDGER_BYTES: usize = 512 * 1024;
 
 /// Maximum length of an auto-derived run name prefix.
 const MAX_RUN_NAME_LEN: usize = 32;
@@ -59,10 +66,8 @@ pub struct WorktreeIdentity {
 }
 
 impl WorktreeIdentity {
-    /// Capture the directory's current filesystem identity without following a
-    /// final symlink.
-    pub fn capture(path: &Path) -> Option<Self> {
-        let meta = std::fs::symlink_metadata(path).ok()?;
+    /// Capture identity from an already-opened directory's `fstat` metadata.
+    pub fn from_metadata(meta: &std::fs::Metadata) -> Option<Self> {
         if !meta.file_type().is_dir() {
             return None;
         }
@@ -81,9 +86,16 @@ impl WorktreeIdentity {
         Some(Self { dev, ino, created_ns })
     }
 
-    /// True only if `path` currently resolves to the exact same directory.
-    pub fn matches(&self, path: &Path) -> bool {
-        let Some(current) = Self::capture(path) else {
+    /// Capture the directory's current filesystem identity without following a
+    /// final symlink.
+    pub fn capture(path: &Path) -> Option<Self> {
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        Self::from_metadata(&meta)
+    }
+
+    /// True only if `meta` (from `fstat` on an opened directory fd) matches this identity.
+    pub fn matches_metadata(&self, meta: &std::fs::Metadata) -> bool {
+        let Some(current) = Self::from_metadata(meta) else {
             return false;
         };
         if current.dev != self.dev || current.ino != self.ino {
@@ -93,6 +105,14 @@ impl WorktreeIdentity {
             (Some(a), Some(b)) => a == b,
             _ => true,
         }
+    }
+
+    /// True only if `path` currently resolves to the exact same directory.
+    pub fn matches(&self, path: &Path) -> bool {
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            return false;
+        };
+        self.matches_metadata(&meta)
     }
 }
 
@@ -347,47 +367,153 @@ pub fn plan_run(
     Ok(RunPlan { run_name, prompt: prompt.to_owned(), base, contestants: planned })
 }
 
-// --- Private verified locking & 0600 atomic writes ---
+// --- Private verified locking, bounded reads & 0600 atomic writes ---
 
-/// Ensure the Tempest data directory exists and acquire an advisory lock on a
-/// verified regular (non-symlink) `0600` lock file inside it.
-fn acquire_private_lock(paths: &Paths, lock_name: &str) -> std::io::Result<File> {
-    let dir = paths.root();
-    if !dir.exists() {
+#[cfg(unix)]
+fn open_verified_private_dir(dir: &Path, create: bool) -> std::io::Result<File> {
+    use std::ffi::CString;
+    use std::os::fd::FromRawFd;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    if create && !dir.exists() {
         std::fs::create_dir_all(dir)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
-        }
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
     }
-    let dir_meta = std::fs::metadata(dir)?;
-    if !dir_meta.is_dir() {
+    let c_dir = CString::new(dir.as_os_str().as_encoded_bytes()).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "Config directory contains NUL")
+    })?;
+    let raw = unsafe {
+        libc::open(
+            c_dir.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let dir_file = unsafe { File::from_raw_fd(raw) };
+    let meta = dir_file.metadata()?;
+    if !meta.file_type().is_dir() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             format!("Config root is not a directory: {}", dir.display()),
         ));
     }
-    let lock_path = dir.join(lock_name);
-    let mut opts = OpenOptions::new();
-    opts.create(true).truncate(false).read(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    let euid = unsafe { libc::geteuid() };
+    if meta.uid() != euid {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("Config root is not owned by the current user: {}", dir.display()),
+        ));
     }
-    let lock_file = opts.open(&lock_path)?;
+    if (meta.mode() & 0o022) != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("Refusing to use shared group/world-writable config root: {}", dir.display()),
+        ));
+    }
+    Ok(dir_file)
+}
+
+/// Ensure the Tempest data directory is verified owner-private and acquire an
+/// advisory lock on a verified regular, single-link, owner-owned `0600` lock
+/// file opened relative to that directory descriptor.
+#[cfg(unix)]
+fn acquire_private_lock(paths: &Paths, lock_name: &str) -> std::io::Result<File> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let dir_file = open_verified_private_dir(paths.root(), true)?;
+    let c_name = CString::new(lock_name.as_bytes()).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "Invalid lock file name")
+    })?;
+    let euid = unsafe { libc::geteuid() };
+    let deadline = Instant::now() + Duration::from_secs(2);
+
+    while Instant::now() < deadline {
+        let raw = unsafe {
+            libc::openat(
+                dir_file.as_raw_fd(),
+                c_name.as_ptr(),
+                libc::O_RDWR
+                    | libc::O_CREAT
+                    | libc::O_NOFOLLOW
+                    | libc::O_NONBLOCK
+                    | libc::O_CLOEXEC,
+                0o600 as libc::c_uint,
+            )
+        };
+        if raw < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let lock_file = unsafe { File::from_raw_fd(raw) };
+        let meta = lock_file.metadata()?;
+        if !meta.file_type().is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("Lock path is not a regular file: {lock_name}"),
+            ));
+        }
+        if meta.uid() != euid {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("Lock file is not owned by the current user: {lock_name}"),
+            ));
+        }
+        if meta.nlink() != 1 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("Lock file has unexpected hard links: {lock_name}"),
+            ));
+        }
+        lock_file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+
+        if lock_file.try_lock().is_ok() {
+            // Confirm the directory entry still points to this exact lock inode.
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            let rc = unsafe {
+                libc::fstatat(
+                    dir_file.as_raw_fd(),
+                    c_name.as_ptr(),
+                    &mut st,
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            };
+            if rc == 0
+                && (st.st_mode & libc::S_IFMT) == libc::S_IFREG
+                && st.st_uid == euid
+                && st.st_nlink == 1
+                && st.st_dev as u64 == meta.dev()
+                && st.st_ino as u64 == meta.ino()
+            {
+                return Ok(lock_file);
+            }
+            // Lock inode was replaced while waiting; release and retry.
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::WouldBlock,
+        format!("Could not acquire lock on {lock_name}"),
+    ))
+}
+
+#[cfg(not(unix))]
+fn acquire_private_lock(paths: &Paths, lock_name: &str) -> std::io::Result<File> {
+    let dir = paths.root();
+    if !dir.exists() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let lock_path = dir.join(lock_name);
+    let lock_file =
+        OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&lock_path)?;
     let meta = lock_file.metadata()?;
     if !meta.file_type().is_file() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             format!("Lock path is not a regular file: {}", lock_path.display()),
         ));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = lock_file.set_permissions(std::fs::Permissions::from_mode(0o600));
     }
     let deadline = Instant::now() + Duration::from_secs(2);
     while Instant::now() < deadline {
@@ -402,17 +528,183 @@ fn acquire_private_lock(paths: &Paths, lock_name: &str) -> std::io::Result<File>
     ))
 }
 
-/// Write `bytes` atomically to `dir/file_name` with mode `0600` using an
-/// exclusive no-follow temporary file with an unpredictable UUID name, and
-/// refuse if `dir/file_name` is an existing symlink.
+/// Read up to `max_bytes` from a verified regular owner-owned file inside a
+/// verified owner-private directory using `openat(..., O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)`
+/// so a symlink or FIFO can never redirect reads or hang app initialization.
+/// Returns `Ok(None)` when the file or directory does not exist (`NotFound`).
+#[cfg(unix)]
+fn read_private_file_bounded(
+    dir: &Path,
+    file_name: &str,
+    max_bytes: usize,
+) -> std::io::Result<Option<Vec<u8>>> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::fs::MetadataExt;
+
+    let dir_file = match open_verified_private_dir(dir, false) {
+        Ok(f) => f,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let c_name = CString::new(file_name.as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "Invalid file name"))?;
+    let raw = unsafe {
+        libc::openat(
+            dir_file.as_raw_fd(),
+            c_name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if raw < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ENOENT) {
+            return Ok(None);
+        }
+        return Err(err);
+    }
+    let mut file = unsafe { File::from_raw_fd(raw) };
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("Refusing to read non-regular file: {file_name}"),
+        ));
+    }
+    let euid = unsafe { libc::geteuid() };
+    if meta.uid() != euid {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("File is not owned by the current user: {file_name}"),
+        ));
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{file_name} exceeds maximum size ({max_bytes} bytes)"),
+        ));
+    }
+    let mut buf = Vec::new();
+    (&mut file).take((max_bytes as u64).saturating_add(1)).read_to_end(&mut buf)?;
+    if buf.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{file_name} exceeds maximum size ({max_bytes} bytes)"),
+        ));
+    }
+    Ok(Some(buf))
+}
+
+#[cfg(not(unix))]
+fn read_private_file_bounded(
+    dir: &Path,
+    file_name: &str,
+    max_bytes: usize,
+) -> std::io::Result<Option<Vec<u8>>> {
+    let path = dir.join(file_name);
+    let mut file = match File::open(&path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("Refusing to read non-regular file: {file_name}"),
+        ));
+    }
+    let mut buf = Vec::new();
+    (&mut file).take((max_bytes as u64).saturating_add(1)).read_to_end(&mut buf)?;
+    if buf.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{file_name} exceeds maximum size ({max_bytes} bytes)"),
+        ));
+    }
+    Ok(Some(buf))
+}
+
+/// Write `bytes` atomically to `dir/file_name` with mode `0600` using
+/// directory-relative `openat(..., O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC)`
+/// and `renameat` inside a verified owner-private directory.
+#[cfg(unix)]
+fn write_private_atomic(dir: &Path, file_name: &str, bytes: &[u8]) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir_file = open_verified_private_dir(dir, true)?;
+    let euid = unsafe { libc::geteuid() };
+    let c_target = CString::new(file_name.as_bytes()).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "Invalid target file name")
+    })?;
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let stat_rc = unsafe {
+        libc::fstatat(dir_file.as_raw_fd(), c_target.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW)
+    };
+    if stat_rc == 0 {
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("Refusing to overwrite non-regular file: {file_name}"),
+            ));
+        }
+        if st.st_uid != euid {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("Refusing to overwrite file not owned by current user: {file_name}"),
+            ));
+        }
+    }
+
+    let tmp_name = format!(".{file_name}.{}.tmp", uuid::Uuid::new_v4());
+    let c_tmp = CString::new(tmp_name.as_bytes()).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "Invalid temp file name")
+    })?;
+    let raw = unsafe {
+        libc::openat(
+            dir_file.as_raw_fd(),
+            c_tmp.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600 as libc::c_uint,
+        )
+    };
+    if raw < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut file = unsafe { File::from_raw_fd(raw) };
+    let write_res = (|| -> std::io::Result<()> {
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(err) = write_res {
+        unsafe { libc::unlinkat(dir_file.as_raw_fd(), c_tmp.as_ptr(), 0) };
+        return Err(err);
+    }
+    let rename_rc = unsafe {
+        libc::renameat(
+            dir_file.as_raw_fd(),
+            c_tmp.as_ptr(),
+            dir_file.as_raw_fd(),
+            c_target.as_ptr(),
+        )
+    };
+    if rename_rc < 0 {
+        let err = std::io::Error::last_os_error();
+        unsafe { libc::unlinkat(dir_file.as_raw_fd(), c_tmp.as_ptr(), 0) };
+        return Err(err);
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
 fn write_private_atomic(dir: &Path, file_name: &str, bytes: &[u8]) -> std::io::Result<()> {
     if !dir.exists() {
         std::fs::create_dir_all(dir)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
-        }
     }
     let target = dir.join(file_name);
     if let Ok(meta) = std::fs::symlink_metadata(&target)
@@ -424,22 +716,10 @@ fn write_private_atomic(dir: &Path, file_name: &str, bytes: &[u8]) -> std::io::R
         ));
     }
     let temp = dir.join(format!(".{file_name}.{}.tmp", uuid::Uuid::new_v4()));
-    let mut opts = OpenOptions::new();
-    opts.create_new(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    }
-    let mut file = opts.open(&temp)?;
+    let mut file = OpenOptions::new().create_new(true).write(true).open(&temp)?;
     let write_res = (|| -> std::io::Result<()> {
         file.write_all(bytes)?;
         file.sync_all()?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        }
         Ok(())
     })();
     drop(file);
@@ -465,7 +745,8 @@ struct ReservationEntry {
     id: String,
     pid: u32,
     slots: usize,
-    expires_at_ms: u64,
+    #[serde(default)]
+    updated_at_ms: u64,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -494,12 +775,29 @@ fn pid_is_alive(pid: u32) -> bool {
     }
 }
 
-fn load_reservations(paths: &Paths) -> ReservationLedger {
-    let path = paths.root().join(RESERVATIONS_FILE);
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return ReservationLedger::default();
+fn reservation_is_live(entry: &ReservationEntry, now: u64) -> bool {
+    if entry.slots == 0 || !pid_is_alive(entry.pid) {
+        return false;
+    }
+    if entry.pid == std::process::id() {
+        return true;
+    }
+    // Keep foreign live-PID reservations for the owner's lifetime (supporting
+    // arbitrarily slow prepare scripts), with a 24h ceiling against PID reuse.
+    now.saturating_sub(entry.updated_at_ms) <= RESERVATION_STALE_PID_CEILING_MS
+}
+
+fn load_reservations_strict(paths: &Paths) -> std::io::Result<ReservationLedger> {
+    let Some(bytes) = read_private_file_bounded(paths.root(), RESERVATIONS_FILE, MAX_LEDGER_BYTES)?
+    else {
+        return Ok(ReservationLedger::default());
     };
-    serde_json::from_str(&text).unwrap_or_default()
+    serde_json::from_slice(&bytes).map_err(|e| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("Corrupt reservation ledger (refusing to bypass cap): {e}"),
+        )
+    })
 }
 
 /// RAII reservation of concurrent-agent slots across Tempest processes (app and
@@ -512,6 +810,15 @@ pub struct SlotReservationGuard {
 }
 
 impl SlotReservationGuard {
+    /// Refresh the reservation's heartbeat timestamp (call around long prepare
+    /// scripts to keep the lease fresh).
+    pub fn touch(&self) {
+        if self.remaining == 0 {
+            return;
+        }
+        let _ = update_reservation_slots(&self.paths, &self.id, self.remaining);
+    }
+
     /// Release one reserved slot right after its agent actually launches (and
     /// is now counted among live terminals).
     pub fn consume_one(&mut self) {
@@ -541,33 +848,39 @@ impl Drop for SlotReservationGuard {
 fn update_reservation_slots(paths: &Paths, id: &str, remaining: usize) -> std::io::Result<()> {
     let _lock = acquire_private_lock(paths, RESERVATIONS_LOCK)?;
     let now = crate::time::now_ms();
-    let mut ledger = load_reservations(paths);
-    ledger.entries.retain(|e| e.expires_at_ms > now && pid_is_alive(e.pid) && e.slots > 0);
+    let mut ledger = load_reservations_strict(paths)?;
+    ledger.entries.retain(|e| reservation_is_live(e, now));
     if remaining == 0 {
         ledger.entries.retain(|e| e.id != id);
     } else if let Some(entry) = ledger.entries.iter_mut().find(|e| e.id == id) {
         entry.slots = remaining;
+        entry.updated_at_ms = now;
     }
     let bytes = serde_json::to_vec_pretty(&ledger).map_err(std::io::Error::other)?;
     write_private_atomic(paths.root(), RESERVATIONS_FILE, &bytes)
 }
 
-/// Atomically reserve `requested` concurrent-agent slots across processes before
-/// creating worktrees or launching agents. Prunes expired and dead-PID entries,
-/// checks `running_agents + other_reserved + requested <= effective_agent_cap`,
-/// and returns a RAII [`SlotReservationGuard`].
-pub fn reserve_agent_slots(
+/// Atomically sample live agents and reserve `requested` concurrent-agent slots
+/// across processes under the reservation transaction lock before creating
+/// worktrees or launching agents. Because `sample_live` runs while the lock is
+/// held, concurrent callers cannot race on stale live counts.
+pub fn reserve_agent_slots<F>(
     paths: &Paths,
-    running_agents: usize,
     requested: usize,
     max_concurrent_agents: Option<usize>,
-) -> Result<SlotReservationGuard, FanOutError> {
+    sample_live: F,
+) -> Result<SlotReservationGuard, FanOutError>
+where
+    F: FnOnce() -> Result<usize, String>,
+{
     let cap = effective_agent_cap(max_concurrent_agents);
     let _lock = acquire_private_lock(paths, RESERVATIONS_LOCK)
         .map_err(|e| FanOutError::ReservationFailed(e.to_string()))?;
+    let running_agents = sample_live().map_err(FanOutError::ReservationFailed)?;
     let now = crate::time::now_ms();
-    let mut ledger = load_reservations(paths);
-    ledger.entries.retain(|e| e.expires_at_ms > now && pid_is_alive(e.pid) && e.slots > 0);
+    let mut ledger = load_reservations_strict(paths)
+        .map_err(|e| FanOutError::ReservationFailed(e.to_string()))?;
+    ledger.entries.retain(|e| reservation_is_live(e, now));
 
     let reserved_elsewhere: usize =
         ledger.entries.iter().fold(0usize, |acc, e| acc.saturating_add(e.slots));
@@ -581,7 +894,7 @@ pub fn reserve_agent_slots(
         id: id.clone(),
         pid: std::process::id(),
         slots: requested,
-        expires_at_ms: now.saturating_add(RESERVATION_TTL_MS),
+        updated_at_ms: now,
     });
     let bytes = serde_json::to_vec_pretty(&ledger)
         .map_err(|e| FanOutError::ReservationFailed(e.to_string()))?;
@@ -626,13 +939,22 @@ impl FanOutContestant {
 
     /// True if the recorded worktree still exists AND matches its creation
     /// identity (when recorded). Legacy records without `worktree_identity`
-    /// fall back to directory existence.
+    /// remain viewable via directory existence, whereas destructive operations
+    /// MUST call [`Self::has_verified_identity_on_disk`].
     pub fn worktree_matches_on_disk(&self) -> bool {
         let path = Path::new(&self.worktree_path);
         match &self.worktree_identity {
             Some(identity) => identity.matches(path),
             None => std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_dir()),
         }
+    }
+
+    /// True ONLY when `worktree_identity` was positively recorded AND matches
+    /// the directory currently at `worktree_path`. Required for destructive
+    /// "Keep this one" cleanup and verified diff reads.
+    pub fn has_verified_identity_on_disk(&self) -> bool {
+        let path = Path::new(&self.worktree_path);
+        self.worktree_identity.as_ref().is_some_and(|identity| identity.matches(path))
     }
 }
 
@@ -681,20 +1003,21 @@ impl FanOutStore {
     }
 
     /// Fallible read used before mutations: returns empty ONLY when the file
-    /// does not exist (`NotFound`), and returns an error on corrupt JSON or I/O
-    /// failures so a malformed file never wipes existing run history.
+    /// does not exist (`NotFound`), refuses symlinks/FIFOs/foreign files via
+    /// bounded nonblocking `openat`, and returns an error on corrupt JSON so a
+    /// malformed file never wipes existing run history.
     pub fn load_strict(paths: &Paths) -> std::io::Result<Self> {
-        let path = paths.fan_out_runs_file();
-        match std::fs::read_to_string(&path) {
-            Ok(text) => serde_json::from_str(&text).map_err(|e| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("Corrupt fan-out-runs.json (refusing to overwrite): {e}"),
-                )
-            }),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(err) => Err(err),
-        }
+        let Some(bytes) =
+            read_private_file_bounded(paths.root(), "fan-out-runs.json", MAX_STORE_BYTES)?
+        else {
+            return Ok(Self::default());
+        };
+        serde_json::from_slice(&bytes).map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("Corrupt fan-out-runs.json (refusing to overwrite): {e}"),
+            )
+        })
     }
 
     /// Save atomically with `0600` permissions to `fan-out-runs.json`.
@@ -755,6 +1078,32 @@ impl FanOutStore {
     /// Insert or update a run safely across processes.
     pub fn append_run(paths: &Paths, run: FanOutRun) -> std::io::Result<Self> {
         Self::update_locked(paths, |store| store.add_run(run))
+    }
+
+    /// Checkpoint an in-progress run under lock: merges new contestants into
+    /// the existing record while preserving any concurrent `kept_worktree_path`
+    /// selection, and does not resurrect a run that the user removed after the
+    /// initial checkpoint (`is_initial = false`).
+    pub fn checkpoint_run(
+        paths: &Paths,
+        run: FanOutRun,
+        is_initial: bool,
+    ) -> std::io::Result<Self> {
+        Self::update_locked(paths, |store| {
+            if let Some(existing) = store.runs.iter_mut().find(|r| r.id == run.id) {
+                for contestant in run.contestants {
+                    if let Some(slot) =
+                        existing.contestants.iter_mut().find(|c| c.id == contestant.id)
+                    {
+                        *slot = contestant;
+                    } else {
+                        existing.contestants.push(contestant);
+                    }
+                }
+            } else if is_initial {
+                store.add_run(run);
+            }
+        })
     }
 }
 
@@ -923,14 +1272,18 @@ pub fn shared_changed_files(per_contestant: &[Vec<String>]) -> Vec<(String, Vec<
 }
 
 /// Read up to `max_bytes` from a repository-relative file inside `worktree_path`
-/// by walking every component with `openat(..., O_NOFOLLOW)` from the worktree
-/// root and validating `fstat` + bounded read on that exact open descriptor.
+/// by opening `worktree_path` with `O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC`,
+/// optionally verifying `expected_identity` on that exact directory descriptor,
+/// and walking every component with `openat(..., O_NOFOLLOW | O_CLOEXEC)` before
+/// validating `fstat` + bounded read on the opened file descriptor.
 ///
-/// Returns `Ok(None)` if the file does not exist (`ENOENT`), `Err` on symlink
-/// traversal, non-regular files (FIFOs/devices/directories), or oversized files.
+/// Returns `Ok(None)` if the file does not exist (`ENOENT`), `Err` on identity
+/// mismatch, symlink traversal, non-regular files (FIFOs/devices/directories),
+/// or oversized files.
 #[cfg(unix)]
-pub fn read_worktree_bytes_nofollow(
+pub fn read_worktree_bytes_verified(
     worktree_path: &Path,
+    expected_identity: Option<&WorktreeIdentity>,
     relative: &str,
     max_bytes: usize,
 ) -> Result<Option<Vec<u8>>, String> {
@@ -956,12 +1309,29 @@ pub fn read_worktree_bytes_nofollow(
 
     let c_root = CString::new(worktree_path.as_os_str().as_encoded_bytes())
         .map_err(|_| "Invalid worktree path".to_owned())?;
-    let raw_root = unsafe { libc::open(c_root.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY) };
+    let raw_root = unsafe {
+        libc::open(
+            c_root.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
     if raw_root < 0 {
         let err = std::io::Error::last_os_error();
         return Err(format!("Worktree unavailable: {err}"));
     }
-    let mut dir_fd = unsafe { OwnedFd::from_raw_fd(raw_root) };
+    let root_file = unsafe { File::from_raw_fd(raw_root) };
+    let root_meta = root_file.metadata().map_err(|e| format!("Worktree unavailable: {e}"))?;
+    if !root_meta.file_type().is_dir() {
+        return Err("Worktree root is not a directory".to_owned());
+    }
+    if let Some(expected) = expected_identity
+        && !expected.matches_metadata(&root_meta)
+    {
+        return Err(
+            "Worktree directory identity changed; refusing to read file for comparison.".to_owned()
+        );
+    }
+    let mut dir_fd: OwnedFd = root_file.into();
 
     let last_idx = components.len() - 1;
     for comp in &components[..last_idx] {
@@ -969,7 +1339,7 @@ pub fn read_worktree_bytes_nofollow(
             libc::openat(
                 dir_fd.as_raw_fd(),
                 comp.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
             )
         };
         if next < 0 {
@@ -986,7 +1356,7 @@ pub fn read_worktree_bytes_nofollow(
         libc::openat(
             dir_fd.as_raw_fd(),
             components[last_idx].as_ptr(),
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
         )
     };
     if raw_file < 0 {
@@ -1016,11 +1386,19 @@ pub fn read_worktree_bytes_nofollow(
 }
 
 #[cfg(not(unix))]
-pub fn read_worktree_bytes_nofollow(
+pub fn read_worktree_bytes_verified(
     worktree_path: &Path,
+    expected_identity: Option<&WorktreeIdentity>,
     relative: &str,
     max_bytes: usize,
 ) -> Result<Option<Vec<u8>>, String> {
+    if let Some(expected) = expected_identity
+        && !expected.matches(worktree_path)
+    {
+        return Err(
+            "Worktree directory identity changed; refusing to read file for comparison.".to_owned()
+        );
+    }
     let rel = Path::new(relative);
     if relative.is_empty()
         || rel.is_absolute()
@@ -1054,6 +1432,39 @@ pub fn read_worktree_bytes_nofollow(
         return Err(format!("{relative} is too large to diff (> {max_bytes} bytes)"));
     }
     Ok(Some(buf))
+}
+
+/// Read up to `max_bytes` from a repository-relative file inside `worktree_path`
+/// without following symlinks at the root or any path component.
+pub fn read_worktree_bytes_nofollow(
+    worktree_path: &Path,
+    relative: &str,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, String> {
+    read_worktree_bytes_verified(worktree_path, None, relative, max_bytes)
+}
+
+/// Read a repository-relative text file safely inside `worktree_path` for
+/// side-by-side comparison, verifying `expected_identity` on the opened root fd.
+pub fn read_worktree_file_for_diff_verified(
+    worktree_path: &Path,
+    expected_identity: &WorktreeIdentity,
+    relative: &str,
+) -> Result<String, String> {
+    const MAX_DIFF_BYTES: usize = 2 * 1024 * 1024;
+    let Some(bytes) = read_worktree_bytes_verified(
+        worktree_path,
+        Some(expected_identity),
+        relative,
+        MAX_DIFF_BYTES,
+    )?
+    else {
+        return Ok(String::new());
+    };
+    if bytes.contains(&0) {
+        return Err(format!("{relative} appears to be a binary file"));
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// Read a repository-relative text file safely inside `worktree_path` for
@@ -1183,23 +1594,59 @@ mod tests {
 
     #[test]
     fn capacity_reservation_blocks_concurrent_overflow_and_releases_on_drop() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::new(dir.path());
+        let live_agents = Arc::new(AtomicUsize::new(0));
 
-        let mut first = reserve_agent_slots(&paths, 0, 2, Some(3)).unwrap();
-        // A second concurrent caller asking for 2 more against cap 3 is refused.
-        let err = reserve_agent_slots(&paths, 0, 2, Some(3)).err().unwrap();
+        // Caller A reserves 2 slots against cap 3 while live == 0.
+        let mut first =
+            reserve_agent_slots(&paths, 2, Some(3), || Ok(live_agents.load(Ordering::SeqCst)))
+                .unwrap();
+
+        // Concurrent caller B asking for 2 more against cap 3 is refused.
+        let err =
+            reserve_agent_slots(&paths, 2, Some(3), || Ok(live_agents.load(Ordering::SeqCst)))
+                .err()
+                .unwrap();
         assert_eq!(err, FanOutError::GlobalCapExceeded { running: 2, requested: 2, cap: 3 });
 
-        // Consuming one slot transitions it out of the reservation ledger.
+        // Caller A launches 2 real agents and consumes its reservations; live_agents becomes 2.
+        live_agents.fetch_add(1, Ordering::SeqCst);
         first.consume_one();
-        // Still 1 slot reserved + 1 live = 2 occupied -> asking for 2 more still fails.
-        assert!(reserve_agent_slots(&paths, 1, 2, Some(3)).is_err());
-
-        // Dropping releases the remaining reservation so a new 2-slot run fits (1 live + 2 = 3).
+        // Still 1 reserved + 1 live = 2 -> asking for 2 fails.
+        assert!(
+            reserve_agent_slots(&paths, 2, Some(3), || Ok(live_agents.load(Ordering::SeqCst)))
+                .is_err()
+        );
+        live_agents.fetch_add(1, Ordering::SeqCst);
+        first.consume_one();
         drop(first);
-        let second = reserve_agent_slots(&paths, 1, 2, Some(3)).unwrap();
+
+        // Even with zero ledger reservations left, sampling live inside the lock sees 2 live
+        // agents and refuses a 2-slot reservation at cap 3 (closing the stale-snapshot race).
+        let err =
+            reserve_agent_slots(&paths, 2, Some(3), || Ok(live_agents.load(Ordering::SeqCst)))
+                .err()
+                .unwrap();
+        assert_eq!(err, FanOutError::GlobalCapExceeded { running: 2, requested: 2, cap: 3 });
+
+        // Once 1 live agent finishes (live == 1), a new 2-slot run fits (1 + 2 == 3).
+        live_agents.store(1, Ordering::SeqCst);
+        let second =
+            reserve_agent_slots(&paths, 2, Some(3), || Ok(live_agents.load(Ordering::SeqCst)))
+                .unwrap();
+        second.touch();
         drop(second);
+
+        // Corrupt reservation ledger fails closed rather than bypassing the global cap.
+        std::fs::write(paths.root().join(RESERVATIONS_FILE), "corrupt{{{").unwrap();
+        assert!(matches!(
+            reserve_agent_slots(&paths, 2, Some(8), || Ok(0)),
+            Err(FanOutError::ReservationFailed(_))
+        ));
     }
 
     #[test]
@@ -1322,16 +1769,83 @@ mod tests {
         assert!(FanOutStore::append_run(&paths, run.clone()).is_err());
         assert_eq!(std::fs::read_to_string(paths.fan_out_runs_file()).unwrap(), "not json{{{");
 
-        // Pre-planted symlink at fan-out-runs.json is refused.
+        // Checkpoint preserves concurrent `kept_worktree_path` and never resurrects a removed run.
+        let cp_dir = tempfile::tempdir().unwrap();
+        let cp_paths = Paths::new(cp_dir.path());
+        FanOutStore::checkpoint_run(&cp_paths, run.clone(), true).unwrap();
+        FanOutStore::update_locked(&cp_paths, |s| {
+            assert!(s.mark_kept(&run.id, "/definitely/deleted/worktree"));
+        })
+        .unwrap();
+        let mut second_stage = run.clone();
+        second_stage.kept_worktree_path = None;
+        second_stage.contestants.push(FanOutContestant {
+            id: "c2".into(),
+            agent: AgentKind::Codex,
+            model: None,
+            effort: None,
+            worktree_id: "wt2".into(),
+            worktree_name: "my-run-codex".into(),
+            worktree_path: "/definitely/deleted/worktree-2".into(),
+            branch_name: "my-run-codex".into(),
+            worktree_identity: None,
+            agent_id: Some("agent-2".into()),
+            prepare_error: None,
+            launch_error: None,
+        });
+        let merged = FanOutStore::checkpoint_run(&cp_paths, second_stage.clone(), false).unwrap();
+        assert_eq!(merged.runs[0].contestants.len(), 2);
+        assert_eq!(
+            merged.runs[0].kept_worktree_path.as_deref(),
+            Some("/definitely/deleted/worktree"),
+            "checkpoint must preserve concurrent Keep selection"
+        );
+        // Removing the run prevents a later non-initial checkpoint from resurrecting it.
+        FanOutStore::update_locked(&cp_paths, |s| {
+            s.remove_run(&run.id);
+        })
+        .unwrap();
+        let after_remove = FanOutStore::checkpoint_run(&cp_paths, second_stage, false).unwrap();
+        assert!(after_remove.runs.is_empty());
+
+        // Pre-planted symlink, shared world-writable root, hardlinked lock, and FIFO record are refused.
         #[cfg(unix)]
         {
+            use std::ffi::CString;
+            use std::os::unix::fs::PermissionsExt;
+
             let sym_dir = tempfile::tempdir().unwrap();
             let sym_paths = Paths::new(sym_dir.path());
             let victim = sym_dir.path().join("victim.txt");
             std::fs::write(&victim, "untouched").unwrap();
             std::os::unix::fs::symlink(&victim, sym_paths.fan_out_runs_file()).unwrap();
-            assert!(FanOutStore::append_run(&sym_paths, run).is_err());
+            assert!(FanOutStore::append_run(&sym_paths, run.clone()).is_err());
             assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched");
+
+            // Shared group/world-writable config root is refused.
+            let shared_dir = tempfile::tempdir().unwrap();
+            std::fs::set_permissions(shared_dir.path(), std::fs::Permissions::from_mode(0o777))
+                .unwrap();
+            let shared_paths = Paths::new(shared_dir.path());
+            assert!(FanOutStore::append_run(&shared_paths, run.clone()).is_err());
+
+            // Hardlinked lock file (nlink > 1) is refused.
+            let link_dir = tempfile::tempdir().unwrap();
+            let link_paths = Paths::new(link_dir.path());
+            let lock_file = link_dir.path().join(RUNS_LOCK);
+            std::fs::write(&lock_file, "").unwrap();
+            std::fs::hard_link(&lock_file, link_dir.path().join("extra-link")).unwrap();
+            assert!(FanOutStore::append_run(&link_paths, run.clone()).is_err());
+
+            // FIFO at fan-out-runs.json fails immediately without blocking!
+            let fifo_dir = tempfile::tempdir().unwrap();
+            let fifo_paths = Paths::new(fifo_dir.path());
+            let fifo_c =
+                CString::new(fifo_paths.fan_out_runs_file().as_os_str().as_encoded_bytes())
+                    .unwrap();
+            assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+            assert!(FanOutStore::load_strict(&fifo_paths).is_err());
+            assert!(FanOutStore::append_run(&fifo_paths, run).is_err());
         }
     }
 
@@ -1513,11 +2027,29 @@ mod tests {
         std::fs::write(wt.join("sub/ok.txt"), "hello").unwrap();
         std::os::unix::fs::symlink(&outside, wt.join("leak.txt")).unwrap();
         std::os::unix::fs::symlink(dir.path(), wt.join("linkdir")).unwrap();
+        let wt_id = WorktreeIdentity::capture(&wt).unwrap();
 
-        assert_eq!(read_worktree_file_for_diff(&wt, "sub/ok.txt").unwrap(), "hello");
+        assert_eq!(
+            read_worktree_file_for_diff_verified(&wt, &wt_id, "sub/ok.txt").unwrap(),
+            "hello"
+        );
         assert!(read_worktree_file_for_diff(&wt, "leak.txt").is_err());
         assert!(read_worktree_file_for_diff(&wt, "linkdir/secret.txt").is_err());
         assert!(read_worktree_file_for_diff(&wt, "../secret.txt").is_err());
+
+        // Replacing the worktree root with a symlink or another directory after
+        // identity capture must be refused!
+        let decoy = dir.path().join("decoy");
+        std::fs::create_dir_all(decoy.join("sub")).unwrap();
+        std::fs::write(decoy.join("sub/ok.txt"), "spoofed").unwrap();
+        std::fs::remove_dir_all(&wt).unwrap();
+        std::os::unix::fs::symlink(&decoy, &wt).unwrap();
+        assert!(read_worktree_file_for_diff(&wt, "sub/ok.txt").is_err());
+        assert!(read_worktree_file_for_diff_verified(&wt, &wt_id, "sub/ok.txt").is_err());
+        std::fs::remove_file(&wt).unwrap();
+        std::fs::create_dir_all(wt.join("sub")).unwrap();
+        std::fs::write(wt.join("sub/ok.txt"), "replaced").unwrap();
+        assert!(read_worktree_file_for_diff_verified(&wt, &wt_id, "sub/ok.txt").is_err());
     }
 
     #[test]
@@ -1565,7 +2097,9 @@ mod tests {
         .trim()
         .to_owned();
 
-        // Create an origin-only remote ref (`refs/remotes/origin/remote-only`) to test bare-name resolution.
+        // Create an origin-only remote ref (`refs/remotes/origin/remote-only`)
+        // AND a same-named tag pointing at a DIFFERENT commit (`feat_sha`), to
+        // verify origin-only branches win over tags (matching `list_branches`).
         run_git(&repo, &["update-ref", "refs/remotes/origin/remote-only", &main_sha]);
 
         run_git(&repo, &["checkout", "-q", "-b", "feat"]);
@@ -1584,6 +2118,7 @@ mod tests {
         .trim()
         .to_owned();
         assert_ne!(main_sha, feat_sha);
+        run_git(&repo, &["tag", "remote-only", &feat_sha]);
 
         let paths = Paths::new(&data);
         std::fs::create_dir_all(&data).unwrap();

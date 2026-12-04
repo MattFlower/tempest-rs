@@ -210,18 +210,28 @@ impl VcsProvider for GitProvider {
                 {
                     return Err(VcsError::new(format!("Invalid base reference: {reference}")));
                 }
+                // Match `list_branches` precedence: local branch first, then
+                // origin-only remote branch (so an origin branch wins over a
+                // same-named tag), and finally any explicit ref / tag / SHA.
+                let local_branch = format!("refs/heads/{reference}^{{commit}}");
+                let origin_branch = format!("refs/remotes/origin/{reference}^{{commit}}");
                 let direct = format!("{reference}^{{commit}}");
                 let resolved = self
-                    .run(&["rev-parse", "--verify", "--end-of-options", &direct], &self.repo_path)
-                    .or_else(|direct_err| {
-                        // `list_branches` offers origin-only branches by bare name
-                        // (stripping `refs/remotes/origin/`), so resolve them here too.
-                        let origin = format!("refs/remotes/origin/{reference}^{{commit}}");
+                    .run(
+                        &["rev-parse", "--verify", "--end-of-options", &local_branch],
+                        &self.repo_path,
+                    )
+                    .or_else(|_| {
                         self.run(
-                            &["rev-parse", "--verify", "--end-of-options", &origin],
+                            &["rev-parse", "--verify", "--end-of-options", &origin_branch],
                             &self.repo_path,
                         )
-                        .map_err(|_| direct_err)
+                    })
+                    .or_else(|_| {
+                        self.run(
+                            &["rev-parse", "--verify", "--end-of-options", &direct],
+                            &self.repo_path,
+                        )
                     })?;
                 let commit = resolved.trim().to_owned();
                 if !is_commit_id(&commit) {

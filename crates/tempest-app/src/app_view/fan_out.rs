@@ -38,13 +38,30 @@ pub(super) struct AgentLaunchOverride {
     pub effort: Option<String>,
 }
 
+enum ContestantAction {
+    GoToAgent(Option<String>),
+    OpenDiff,
+    OpenPr,
+}
+
+/// Context carried through a "Keep this one" deletion queue so stale callbacks
+/// never fire across run switches or after the chosen winner disappears.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct KeepContext {
+    pub run_id: String,
+    pub winner_path: String,
+    pub winner_name: String,
+    pub winner_identity: WorktreeIdentity,
+    pub generation: u64,
+}
+
 /// One sibling worktree queued for user-confirmed deletion by "Keep this one".
 /// Clean/dirty state and busy state are re-sampled freshly right before opening
 /// each confirmation dialog so sequential deletions never act on stale snapshots.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct KeepDeleteCandidate {
     pub worktree: Worktree,
-    pub expected_identity: Option<WorktreeIdentity>,
+    pub expected_identity: WorktreeIdentity,
 }
 
 fn keep_dirty_warning(has_uncommitted: Option<bool>) -> Option<String> {
@@ -397,11 +414,12 @@ impl AppView {
                 FanOutBaseChoice::CurrentHead => BaseSpec::CurrentHead,
                 FanOutBaseChoice::Branch => {
                     let b = branch.read(cx).value().trim().to_owned();
-                    match BaseSpec::parse_cli(&b) {
-                        Ok(BaseSpec::Ref(r)) => BaseSpec::Ref(r),
-                        Ok(other) => other,
-                        Err(err) => return self.fail_dialog(err, cx),
+                    if b.is_empty() || b.starts_with('-') || b.chars().any(char::is_control) {
+                        return self.fail_dialog("Invalid branch or ref name", cx);
                     }
+                    // Treat explicit Branch / ref input literally so branches named
+                    // "trunk" or "head" are not hijacked as CLI aliases.
+                    BaseSpec::Ref(b)
                 }
             };
             let specs: Vec<ContestantSpec> = contestants
@@ -471,37 +489,14 @@ impl AppView {
             let outcome = cx
                 .background_executor()
                 .spawn(async move {
-                    let running_agents = if let Some(session_host) = &host {
-                        let caller = Caller {
-                            agent_id: None,
-                            worktree_path: None,
-                            cwd: repo.path.clone(),
-                            hc_terminal: None,
-                            host: None,
-                        };
-                        let control =
-                            Control::new(session_host.client().clone(), paths.clone(), caller);
-                        match control.live_agent_count() {
-                            Ok(count) => count,
-                            Err(err) => {
-                                return FanOutOutcome {
-                                    repo_id: repo.id,
-                                    worktrees: None,
-                                    all_runs: None,
-                                    created_tabs: Vec::new(),
-                                    result: Err(err.message),
-                                };
-                            }
-                        }
-                    } else {
-                        snapshot_running_agents
-                    };
-
                     let plan_and_base = (|| -> Result<_, String> {
                         let mgr = manager.lock();
                         let existing_worktrees: Vec<String> =
                             mgr.worktrees(&repo.id).into_iter().map(|wt| wt.name).collect();
                         let existing_branches = mgr.branches(&repo.id);
+                        // Validate names and contestant count before acquiring the
+                        // cross-process reservation lock (the authoritative live
+                        // count is sampled INSIDE `reserve_agent_slots` under lock).
                         let plan = plan_run(
                             &prompt_text,
                             explicit_name.as_deref(),
@@ -509,7 +504,7 @@ impl AppView {
                             specs,
                             &existing_worktrees,
                             &existing_branches,
-                            running_agents,
+                            0,
                             max_concurrent,
                         )
                         .map_err(|e| e.to_string())?;
@@ -533,9 +528,27 @@ impl AppView {
 
                     let mut reservation = match reserve_agent_slots(
                         &paths,
-                        running_agents,
                         plan.contestants.len(),
                         max_concurrent,
+                        || {
+                            if let Some(session_host) = &host {
+                                let caller = Caller {
+                                    agent_id: None,
+                                    worktree_path: None,
+                                    cwd: repo.path.clone(),
+                                    hc_terminal: None,
+                                    host: None,
+                                };
+                                let control = Control::new(
+                                    session_host.client().clone(),
+                                    paths.clone(),
+                                    caller,
+                                );
+                                control.live_agent_count().map_err(|err| err.message)
+                            } else {
+                                Ok(snapshot_running_agents)
+                            }
+                        },
                     ) {
                         Ok(guard) => guard,
                         Err(err) => {
@@ -583,6 +596,7 @@ impl AppView {
                         .filter(|p| p.is_file());
 
                     for planned in plan.contestants {
+                        reservation.touch();
                         let created = {
                             let mut mgr = manager.lock();
                             mgr.create_worktree_at(
@@ -676,6 +690,7 @@ impl AppView {
                             ));
                         }
 
+                        let is_initial = run.contestants.is_empty();
                         run.contestants.push(FanOutContestant {
                             id: uuid::Uuid::new_v4().to_string(),
                             agent: planned.spec.agent,
@@ -691,9 +706,9 @@ impl AppView {
                             launch_error,
                         });
 
-                        // Checkpoint after each contestant so partial runs are
-                        // never lost if a later worktree fails.
-                        match FanOutStore::append_run(&paths, run.clone()) {
+                        // Checkpoint after each contestant under lock, preserving
+                        // any concurrent Keep selection or removal.
+                        match FanOutStore::checkpoint_run(&paths, run.clone(), is_initial) {
                             Ok(store) => latest_runs = Some(store.runs),
                             Err(err) => {
                                 let worktrees = Some(manager.lock().worktrees(&repo.id));
@@ -721,7 +736,8 @@ impl AppView {
 
             let _ = this.update_in(cx, |this, window, cx| {
                 // Always reconcile any worktrees, tabs, and runs that were
-                // created before an error or before the dialog was dismissed.
+                // created before an error or before the dialog was dismissed,
+                // merging into any existing pane tree rather than replacing it.
                 let reconciled = outcome.worktrees.is_some()
                     || outcome.all_runs.is_some()
                     || !outcome.created_tabs.is_empty();
@@ -732,13 +748,7 @@ impl AppView {
                     this.fan_out_runs = all_runs;
                 }
                 for (wt_path, tab, launch_override) in outcome.created_tabs {
-                    if let (Some(ov), Some(tid)) = (launch_override, tab.terminal_id.clone()) {
-                        this.launch_overrides.insert((wt_path.clone(), tid), ov);
-                    }
-                    let pane = Pane::new(Some(tab));
-                    let pane_id = pane.id.clone();
-                    this.trees.insert(wt_path.clone(), PaneNode::Leaf(pane));
-                    this.focused_panes.insert(wt_path, pane_id);
+                    this.reconcile_fan_out_tab(wt_path, tab, launch_override);
                 }
                 if reconciled {
                     this.schedule_save(cx);
@@ -771,6 +781,53 @@ impl AppView {
             });
         })
         .detach();
+    }
+
+    /// Merge a newly launched fan-out agent tab into `wt_path`'s pane tree
+    /// without clobbering any already-adopted tab, user-opened tabs, dirty
+    /// editors, splits, or focus.
+    pub(super) fn reconcile_fan_out_tab(
+        &mut self,
+        wt_path: String,
+        tab: PaneTab,
+        launch_override: Option<AgentLaunchOverride>,
+    ) {
+        if let (Some(ov), Some(tid)) = (launch_override, tab.terminal_id.clone()) {
+            self.launch_overrides.insert((wt_path.clone(), tid), ov);
+        }
+        if let Some(existing_tree) = self.trees.get(&wt_path) {
+            let already_adopted = tab.terminal_id.as_deref().is_some_and(|wanted| {
+                existing_tree
+                    .all_panes()
+                    .into_iter()
+                    .any(|pane| pane.tabs.iter().any(|t| t.terminal_id.as_deref() == Some(wanted)))
+            });
+            if already_adopted {
+                return;
+            }
+            let target_pane_id = self
+                .focused_panes
+                .get(&wt_path)
+                .filter(|id| existing_tree.find_pane(id).is_some())
+                .cloned()
+                .or_else(|| existing_tree.all_panes().first().map(|p| p.id.clone()));
+            if let Some(pane_id) = target_pane_id {
+                let updated = existing_tree.updating_pane(&pane_id, &|pane| {
+                    let mut pane = pane.clone();
+                    if pane.selected_tab_id.is_none() {
+                        pane.selected_tab_id = Some(tab.id.clone());
+                    }
+                    pane.tabs.push(tab.clone());
+                    pane
+                });
+                self.trees.insert(wt_path, updated);
+                return;
+            }
+        }
+        let pane = Pane::new(Some(tab));
+        let pane_id = pane.id.clone();
+        self.trees.insert(wt_path.clone(), PaneNode::Leaf(pane));
+        self.focused_panes.insert(wt_path, pane_id);
     }
 
     // --- Compare Agent Runs overlay view ---
@@ -813,19 +870,36 @@ impl AppView {
             window,
             |this, _, event: &FanOutViewEvent, window, cx| match event {
                 FanOutViewEvent::StartNewRun => this.open_fan_out_dialog(None, window, cx),
-                FanOutViewEvent::GoToAgent { worktree_path, agent_id } => {
-                    this.go_to_contestant_agent(
-                        &worktree_path.clone(),
-                        agent_id.clone(),
+                FanOutViewEvent::RefreshRuns => this.reload_fan_out_runs(cx),
+                FanOutViewEvent::SelectedRunChanged => {
+                    this.keep_generation = this.keep_generation.wrapping_add(1);
+                }
+                FanOutViewEvent::GoToAgent { worktree_path, agent_id, expected_identity } => {
+                    this.open_verified_contestant_action(
+                        worktree_path.clone(),
+                        expected_identity.clone(),
+                        ContestantAction::GoToAgent(agent_id.clone()),
                         window,
                         cx,
                     );
                 }
-                FanOutViewEvent::OpenDiff { worktree_path } => {
-                    this.open_contestant_diff(&worktree_path.clone(), window, cx);
+                FanOutViewEvent::OpenDiff { worktree_path, expected_identity } => {
+                    this.open_verified_contestant_action(
+                        worktree_path.clone(),
+                        expected_identity.clone(),
+                        ContestantAction::OpenDiff,
+                        window,
+                        cx,
+                    );
                 }
-                FanOutViewEvent::OpenPr { worktree_path } => {
-                    this.open_contestant_pr(&worktree_path.clone(), window, cx);
+                FanOutViewEvent::OpenPr { worktree_path, expected_identity } => {
+                    this.open_verified_contestant_action(
+                        worktree_path.clone(),
+                        expected_identity.clone(),
+                        ContestantAction::OpenPr,
+                        window,
+                        cx,
+                    );
                 }
                 FanOutViewEvent::KeepContestant { run_id, worktree_path } => {
                     this.keep_contestant(run_id.clone(), worktree_path.clone(), window, cx);
@@ -844,6 +918,7 @@ impl AppView {
     }
 
     pub(super) fn close_fan_out_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.keep_generation = self.keep_generation.wrapping_add(1);
         if self.fan_out_view.take().is_some() {
             self.focus_current_tab(window, cx);
             cx.notify();
@@ -901,6 +976,69 @@ impl AppView {
 
     // --- Contestant actions ---
 
+    fn open_verified_contestant_action(
+        &mut self,
+        worktree_path: String,
+        expected_identity: Option<WorktreeIdentity>,
+        action: ContestantAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(expected) = expected_identity else {
+            // Legacy record without recorded creation identity: allow viewing
+            // navigation if the worktree is still registered.
+            if !self.worktrees.values().flatten().any(|wt| wt.path == worktree_path) {
+                self.notice = Some("That contestant's worktree is no longer present.".to_owned());
+                cx.notify();
+                return;
+            }
+            return self.perform_contestant_action(&worktree_path, action, window, cx);
+        };
+        let path_bg = worktree_path.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let matches = cx
+                .background_executor()
+                .spawn(async move { expected.matches(Path::new(&path_bg)) })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if !matches || !this.worktrees.values().flatten().any(|wt| wt.path == worktree_path)
+                {
+                    this.notice = Some(
+                        "Contestant worktree is missing or was replaced by a different worktree."
+                            .to_owned(),
+                    );
+                    if let Some(view) = this.fan_out_view.clone() {
+                        view.update(cx, |v, cx| v.refresh(cx));
+                    }
+                    cx.notify();
+                    return;
+                }
+                this.perform_contestant_action(&worktree_path, action, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn perform_contestant_action(
+        &mut self,
+        worktree_path: &str,
+        action: ContestantAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            ContestantAction::GoToAgent(agent_id) => {
+                self.go_to_contestant_agent(worktree_path, agent_id, window, cx);
+            }
+            ContestantAction::OpenDiff => {
+                self.open_contestant_diff(worktree_path, window, cx);
+            }
+            ContestantAction::OpenPr => {
+                self.open_contestant_pr(worktree_path, window, cx);
+            }
+        }
+    }
+
     fn go_to_contestant_agent(
         &mut self,
         worktree_path: &str,
@@ -956,8 +1094,8 @@ impl AppView {
     /// Keep `kept_worktree_path` and offer to delete the other contestants'
     /// worktrees one by one through the existing Archive/Delete confirmation
     /// dialog (never silently, never a busy agent's, never one with unsaved
-    /// editors, never a replaced path, and requiring explicit confirmation for
-    /// any worktree with uncommitted changes).
+    /// editors, never without a positive creation-identity match, and requiring
+    /// explicit confirmation for any worktree with uncommitted changes).
     pub(super) fn keep_contestant(
         &mut self,
         run_id: String,
@@ -971,6 +1109,8 @@ impl AppView {
         let Some(manager) = self.manager.clone() else {
             return;
         };
+        self.keep_generation = self.keep_generation.wrapping_add(1);
+        let generation = self.keep_generation;
         let all_worktrees: Vec<Worktree> = self.worktrees.values().flatten().cloned().collect();
         let kept_name = run
             .contestants
@@ -1016,40 +1156,59 @@ impl AppView {
 
         let paths = self.paths.clone();
         let kept_name_bg = kept_name.clone();
+        let run_id_bg = run_id.clone();
+        let kept_path_bg = kept_worktree_path.clone();
         cx.spawn_in(window, async move |this, cx| {
             let prepared = cx
                 .background_executor()
                 .spawn(async move {
-                    // Verify the chosen winner itself still exists and has not been replaced.
-                    let winner_ok = snapshots.iter().find(|s| s.path == kept_worktree_path).is_some_and(
-                        |winner| {
+                    // Require a POSITIVE creation-identity match on the chosen winner
+                    // (legacy records without `worktree_identity` remain viewable but
+                    // cannot drive destructive Keep cleanup).
+                    let winner_identity = snapshots
+                        .iter()
+                        .find(|s| s.path == kept_path_bg)
+                        .and_then(|winner| {
                             let path = Path::new(&winner.path);
-                            winner.worktree.is_some()
-                                && path.exists()
-                                && winner.expected_identity.as_ref().is_none_or(|id| id.matches(path))
-                        },
-                    );
-                    if !winner_ok {
+                            if winner.worktree.is_none() || !path.exists() {
+                                return None;
+                            }
+                            let id = winner.expected_identity.as_ref()?;
+                            id.matches(path).then(|| id.clone())
+                        });
+                    let Some(winner_identity) = winner_identity else {
                         return Err(format!(
-                            "Cannot keep {kept_name_bg}: its worktree is missing or was replaced."
+                            "Cannot keep {kept_name_bg}: its worktree identity was not recorded, or the worktree is missing or was replaced."
                         ));
-                    }
+                    };
 
-                    let updated_runs = FanOutStore::update_locked(&paths, |store| {
-                        store.mark_kept(&run_id, &kept_worktree_path);
+                    // Persist the Keep choice strictly; surface missing-run or I/O errors.
+                    let mut marked = false;
+                    let updated_store = FanOutStore::update_locked(&paths, |store| {
+                        marked = store.mark_kept(&run_id_bg, &kept_path_bg);
                     })
-                    .ok()
-                    .map(|s| s.runs);
+                    .map_err(|err| format!("Could not record kept contestant: {err}"))?;
+                    if !marked {
+                        return Err("Run record no longer exists; cancelled cleanup.".to_owned());
+                    }
 
                     let targets = manager.lock().sidebar_targets();
                     let mut inputs = Vec::with_capacity(snapshots.len());
-                    let mut wt_map: HashMap<String, (Worktree, Option<WorktreeIdentity>)> =
-                        HashMap::new();
+                    let mut unrecorded_siblings: Vec<String> = Vec::new();
+                    let mut wt_map: HashMap<String, (Worktree, WorktreeIdentity)> = HashMap::new();
                     for snap in snapshots {
                         let path = Path::new(&snap.path);
                         let exists = snap.worktree.is_some() && path.exists();
+                        let is_other = snap.path != kept_path_bg;
+                        if is_other && exists && snap.expected_identity.is_none() {
+                            unrecorded_siblings.push(format!(
+                                "{} (Worktree identity was not recorded; delete manually if intended.)",
+                                snap.name
+                            ));
+                        }
+                        // Require POSITIVE identity match for destructive cleanup.
                         let identity_matches = exists
-                            && snap.expected_identity.as_ref().is_none_or(|id| id.matches(path));
+                            && snap.expected_identity.as_ref().is_some_and(|id| id.matches(path));
                         let is_default =
                             snap.worktree.as_ref().is_some_and(|w| w.name == "default");
                         let has_uncommitted = if exists && identity_matches {
@@ -1060,8 +1219,8 @@ impl AppView {
                         } else {
                             Some(false)
                         };
-                        if let Some(wt) = snap.worktree {
-                            wt_map.insert(snap.path.clone(), (wt, snap.expected_identity));
+                        if let (Some(wt), Some(id)) = (snap.worktree, snap.expected_identity) {
+                            wt_map.insert(snap.path.clone(), (wt, id));
                         }
                         inputs.push(ContestantCleanupInput {
                             worktree_path: snap.path,
@@ -1075,34 +1234,43 @@ impl AppView {
                             has_uncommitted,
                         });
                     }
-                    let plan = plan_keep_cleanup(&kept_worktree_path, &inputs);
-                    Ok((updated_runs, plan, wt_map))
+                    let plan = plan_keep_cleanup(&kept_path_bg, &inputs);
+                    Ok((updated_store.runs, winner_identity, plan, wt_map, unrecorded_siblings))
                 })
                 .await;
 
             let _ = this.update_in(cx, |this, window, cx| {
-                let (updated_runs, plan, wt_map) = match prepared {
-                    Ok(ok) => ok,
-                    Err(msg) => {
-                        this.notice = Some(msg);
+                let (updated_runs, winner_identity, plan, wt_map, unrecorded_siblings) =
+                    match prepared {
+                        Ok(ok) => ok,
+                        Err(msg) => {
+                            this.notice = Some(msg);
+                            cx.notify();
+                            return;
+                        }
+                    };
+                this.fan_out_runs = updated_runs;
+                if this.keep_generation != generation {
+                    cx.notify();
+                    return;
+                }
+                if view_id.is_some() {
+                    let same_view =
+                        this.fan_out_view.as_ref().is_some_and(|v| {
+                            v.entity_id() == view_id.unwrap()
+                                && v.read(cx).selected_run_id() == Some(run_id.as_str())
+                        });
+                    if !same_view {
                         cx.notify();
                         return;
                     }
-                };
-                if let Some(runs) = updated_runs {
-                    this.fan_out_runs = runs;
-                }
-                if view_id.is_some()
-                    && this.fan_out_view.as_ref().map(|v| v.entity_id()) != view_id
-                {
-                    cx.notify();
-                    return;
                 }
                 let mut blocked_messages: Vec<String> = plan
                     .blocked()
                     .into_iter()
                     .map(|(item, reason)| format!("{} ({reason})", item.worktree_name))
                     .collect();
+                blocked_messages.extend(unrecorded_siblings);
 
                 let mut queue: Vec<KeepDeleteCandidate> = Vec::new();
                 for item in plan.eligible() {
@@ -1137,8 +1305,15 @@ impl AppView {
                     ));
                 }
 
+                let keep_ctx = KeepContext {
+                    run_id,
+                    winner_path: kept_worktree_path,
+                    winner_name: kept_name,
+                    winner_identity,
+                    generation,
+                };
                 if !queue.is_empty() && this.dialog.is_none() {
-                    this.advance_keep_queue(queue, window, cx);
+                    this.advance_keep_queue(keep_ctx, queue, window, cx);
                 } else {
                     cx.notify();
                 }
@@ -1147,15 +1322,20 @@ impl AppView {
         .detach();
     }
 
-    /// Re-sample the next eligible sibling worktree off-thread and open its
-    /// Archive/Delete confirmation dialog, skipping any that vanished, were
+    /// Re-sample the winner and the next eligible sibling worktree off-thread
+    /// and open its Archive/Delete confirmation dialog, stopping if the winner
+    /// vanished or the run changed, and skipping any sibling that vanished, was
     /// replaced on disk, became busy, or gained unsaved editors.
     pub(super) fn advance_keep_queue(
         &mut self,
+        keep_ctx: KeepContext,
         mut queue: Vec<KeepDeleteCandidate>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.keep_generation != keep_ctx.generation {
+            return;
+        }
         let Some(manager) = self.manager.clone() else {
             return;
         };
@@ -1191,32 +1371,58 @@ impl AppView {
 
             let next_path = next.worktree.path.clone();
             let expected_identity = next.expected_identity.clone();
+            let winner_path = keep_ctx.winner_path.clone();
+            let winner_identity = keep_ctx.winner_identity.clone();
             cx.spawn_in(window, async move |this, cx| {
-                let (still_matches, has_uncommitted) = cx
+                let (winner_ok, still_matches, has_uncommitted) = cx
                     .background_executor()
                     .spawn(async move {
+                        let winner_ok = winner_identity.matches(Path::new(&winner_path));
+                        if !winner_ok {
+                            return (false, false, Some(false));
+                        }
                         let path = Path::new(&next_path);
-                        let matches = path.exists()
-                            && expected_identity.as_ref().is_none_or(|id| id.matches(path));
+                        let matches = path.exists() && expected_identity.matches(path);
                         if !matches {
-                            return (false, Some(false));
+                            return (true, false, Some(false));
                         }
                         let targets = manager.lock().sidebar_targets();
                         let dirty = targets
                             .iter()
                             .find(|t| t.worktree_path == next_path)
                             .and_then(|t| t.has_uncommitted_changes().ok());
-                        (true, dirty)
+                        (true, true, dirty)
                     })
                     .await;
 
                 let _ = this.update_in(cx, |this, window, cx| {
-                    if view_id.is_some()
-                        && this.fan_out_view.as_ref().map(|v| v.entity_id()) != view_id
-                    {
+                    if this.keep_generation != keep_ctx.generation {
                         return;
                     }
+                    if view_id.is_some() {
+                        let same_view = this.fan_out_view.as_ref().is_some_and(|v| {
+                            v.entity_id() == view_id.unwrap()
+                                && v.read(cx).selected_run_id() == Some(keep_ctx.run_id.as_str())
+                        });
+                        if !same_view {
+                            return;
+                        }
+                    }
                     if this.dialog.is_some() {
+                        return;
+                    }
+                    if !winner_ok
+                        || !this
+                            .worktrees
+                            .values()
+                            .flatten()
+                            .any(|wt| wt.path == keep_ctx.winner_path)
+                    {
+                        this.notice = Some(format!(
+                            "Stopped cleanup: kept worktree {} is missing or was replaced.",
+                            keep_ctx.winner_name
+                        ));
+                        cx.notify();
                         return;
                     }
                     let present =
@@ -1226,7 +1432,7 @@ impl AppView {
                             "Skipped {}: its worktree is missing or was replaced.",
                             next.worktree.name
                         ));
-                        this.advance_keep_queue(queue, window, cx);
+                        this.advance_keep_queue(keep_ctx, queue, window, cx);
                         return;
                     }
                     if this.is_worktree_agent_busy(&next.worktree.path) {
@@ -1234,7 +1440,7 @@ impl AppView {
                             "Skipped {}: its agent is running or busy.",
                             next.worktree.name
                         ));
-                        this.advance_keep_queue(queue, window, cx);
+                        this.advance_keep_queue(keep_ctx, queue, window, cx);
                         return;
                     }
                     if this.has_unsaved_editors_in_worktree(&next.worktree.path, cx) {
@@ -1242,7 +1448,7 @@ impl AppView {
                             "Skipped {}: it has unsaved editor changes.",
                             next.worktree.name
                         ));
-                        this.advance_keep_queue(queue, window, cx);
+                        this.advance_keep_queue(keep_ctx, queue, window, cx);
                         return;
                     }
                     let dirty_warning = keep_dirty_warning(has_uncommitted);
@@ -1250,6 +1456,7 @@ impl AppView {
                         next.worktree,
                         dirty_warning,
                         next.expected_identity,
+                        keep_ctx,
                         queue,
                         window,
                         cx,
@@ -2274,8 +2481,321 @@ mod tests {
         view.read_with(cx, |app, _| {
             let err = app.dialog.as_ref().and_then(|s| s.error.as_deref()).unwrap_or("");
             assert!(
-                err.contains("Base reference") || err.contains("Prompt"),
+                err.contains("Invalid branch") || err.contains("Prompt"),
                 "Enter in single-line field must submit: {err}"
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn fan_out_keep_rechecks_busy_and_unsaved_after_archive_script(cx: &mut TestAppContext) {
+        use tempest_core::pane::EditorType;
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let worktrees_root = scratch.config.join("wt-root");
+        let ran_file = scratch.config.join("archive-ran");
+        let repo_path = view.read_with(cx, |app, _| app.repos[0].path.clone());
+        let manager = view.read_with(cx, |app, _| app.manager.clone().unwrap());
+        {
+            let mut mgr = manager.lock();
+            let mut cfg = mgr.config().clone();
+            cfg.worktree_root = worktrees_root.to_string_lossy().into_owned();
+            mgr.save_config(cfg).unwrap();
+            let mut settings = mgr.repo_settings(&repo_path);
+            settings.archive_script = format!("echo ran >> '{}'", ran_file.display());
+            mgr.save_repo_settings(&repo_path, &settings).unwrap();
+        }
+        view.update(cx, |app, _| {
+            app.config.worktree_root = worktrees_root.to_string_lossy().into_owned();
+        });
+
+        // Start a clean 2-contestant run.
+        view.update_in(cx, |app, window, cx| {
+            app.run_command("fan-out.start", window, cx);
+            if let Some(DialogState { dialog: Dialog::FanOut { prompt, name, .. }, .. }) =
+                &app.dialog
+            {
+                prompt.update(cx, |p, cx| p.set_value("Archive quiescence test", window, cx));
+                name.update(cx, |n, cx| n.set_value("gated-keep", window, cx));
+            }
+            app.submit_dialog(window, cx);
+        });
+        eventually(cx, "2-contestant run created", |cx| {
+            view.read_with(cx, |app, _| {
+                app.fan_out_runs.first().is_some_and(|r| r.contestants.len() == 2)
+            })
+        });
+        let (run_id, winner, sibling, sibling_agent) = view.read_with(cx, |app, _| {
+            let run = &app.fan_out_runs[0];
+            (
+                run.id.clone(),
+                run.contestants[0].worktree_path.clone(),
+                run.contestants[1].worktree_path.clone(),
+                run.contestants[1].agent_id.clone().unwrap(),
+            )
+        });
+
+        // Open a clean built-in editor tab in sibling (NOT dirty yet).
+        let file_path = Path::new(&sibling).join("notes.txt").to_string_lossy().into_owned();
+        view.update_in(cx, |app, window, cx| {
+            app.select_worktree(&sibling, window, cx);
+            app.open_file(&file_path, None, Some(EditorType::BuiltIn), window, cx);
+        });
+        let tab_id = view.read_with(cx, |app, _| {
+            app.trees[&sibling]
+                .all_panes()
+                .into_iter()
+                .flat_map(|p| p.tabs.iter())
+                .find(|t| t.editor_file_path.as_deref() == Some(file_path.as_str()))
+                .unwrap()
+                .id
+                .clone()
+        });
+        eventually(cx, "editor loaded", |cx| {
+            view.read_with(cx, |app, cx| {
+                app.editors.get(&tab_id).is_some_and(|ed| !ed.read(cx).text(cx).is_empty())
+            })
+        });
+
+        // Trigger Keep on winner -> Archive dialog opens for clean sibling.
+        view.update_in(cx, |app, window, cx| {
+            app.open_fan_out_view(Some(run_id.clone()), window, cx);
+            app.keep_contestant(run_id.clone(), winner.clone(), window, cx);
+        });
+        eventually(cx, "archive dialog ready", |cx| {
+            view.read_with(cx, |app, _| {
+                matches!(
+                    &app.dialog,
+                    Some(DialogState {
+                        dialog: Dialog::Archive {
+                            worktree,
+                            branch: ArchiveBranchState::Ready(_),
+                            from_keep: true,
+                            ..
+                        },
+                        ..
+                    }) if worktree.path == sibling
+                )
+            })
+        });
+
+        // Case A: Submit passes pre-submit checks and enters Phase 1 (busy=true).
+        // Before Phase 1 completes, Escape/Cancel is blocked while busy, and the
+        // sibling's agent transitions to `working`. After the archive script finishes,
+        // the post-script quiescence gate MUST refuse Phase 2 deletion!
+        view.update_in(cx, |app, window, cx| {
+            app.submit_dialog(window, cx);
+            assert!(app.dialog.as_ref().is_some_and(|s| s.busy));
+            app.close_dialog(window, cx);
+            assert!(app.dialog.is_some(), "busy Keep dialog must refuse Escape/Cancel");
+            app.hosted.insert(
+                sibling_agent.clone(),
+                Hosted {
+                    address: "t-mid-script".into(),
+                    worktree: sibling.clone(),
+                    kind: "codex".into(),
+                    state: Some("working".into()),
+                    labelled_at: 0,
+                    turn: 0,
+                    seen_turn: 0,
+                    session: None,
+                },
+            );
+        });
+        eventually(cx, "quiescence gate refused busy agent after archive script", |cx| {
+            view.read_with(cx, |app, _| {
+                app.dialog.as_ref().is_some_and(|s| {
+                    !s.busy && s.error.as_deref().is_some_and(|e| e.contains("busy"))
+                })
+            })
+        });
+        assert!(ran_file.is_file(), "Phase 1 archive script ran before quiescence gate");
+        assert!(Path::new(&sibling).exists(), "sibling must NOT be deleted when agent went busy");
+
+        // Case B: Clear hosted agent, submit again -> dirty the open built-in editor
+        // AFTER Submit while Phase 1 is queued -> after the archive script finishes,
+        // the post-script quiescence gate MUST refuse Phase 2 and preserve the buffer!
+        let _ = std::fs::remove_file(&ran_file);
+        let editor = view.read_with(cx, |app, _| app.editors.get(&tab_id).unwrap().clone());
+        view.update_in(cx, |app, window, cx| {
+            app.hosted.clear();
+            app.submit_dialog(window, cx);
+            assert!(app.dialog.as_ref().is_some_and(|s| s.busy));
+        });
+        editor.update_in(cx, |ed, window, cx| {
+            ed.set_text_for_test("late unsaved edit\n", window, cx);
+        });
+        assert!(editor.read_with(cx, |ed, _| ed.is_dirty()));
+        eventually(cx, "quiescence gate refused unsaved editor after archive script", |cx| {
+            view.read_with(cx, |app, _| {
+                app.dialog.as_ref().is_some_and(|s| {
+                    !s.busy && s.error.as_deref().is_some_and(|e| e.contains("unsaved editor"))
+                })
+            })
+        });
+        assert!(ran_file.is_file(), "Phase 1 archive script ran before quiescence gate");
+        assert!(Path::new(&sibling).exists(), "sibling must NOT be deleted with new dirty editor");
+        assert!(editor.read_with(cx, |ed, _| ed.is_dirty()), "dirty editor must remain intact");
+    }
+
+    #[gpui_kit::test]
+    fn fan_out_keep_refuses_legacy_record_without_worktree_identity(cx: &mut TestAppContext) {
+        use tempest_core::fan_out::{FanOutContestant, FanOutRun};
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let worktrees_root = scratch.config.join("wt-root");
+        let repo_id = view.read_with(cx, |app, _| app.repos[0].id.clone());
+        let repo_path = view.read_with(cx, |app, _| app.repos[0].path.clone());
+        let repo_name = view.read_with(cx, |app, _| app.repos[0].name.clone());
+        let manager = view.read_with(cx, |app, _| app.manager.clone().unwrap());
+        let (wt_a, wt_b) = {
+            let mut mgr = manager.lock();
+            let mut cfg = mgr.config().clone();
+            cfg.worktree_root = worktrees_root.to_string_lossy().into_owned();
+            mgr.save_config(cfg).unwrap();
+            let a = mgr.create_worktree(&repo_id, "legacy-a", Some("legacy-a"), false).unwrap();
+            let b = mgr.create_worktree(&repo_id, "legacy-b", Some("legacy-b"), false).unwrap();
+            let all = mgr.worktrees(&repo_id);
+            view.update(cx, |app, _| {
+                app.config.worktree_root = worktrees_root.to_string_lossy().into_owned();
+                app.worktrees.insert(repo_id.clone(), all);
+            });
+            (a.worktree, b.worktree)
+        };
+
+        // Persist a legacy run record whose contestants have `worktree_identity: None`.
+        let legacy_run = FanOutRun {
+            id: "legacy-run".into(),
+            name: "legacy".into(),
+            repo_id: repo_id.clone(),
+            repo_path,
+            repo_name,
+            prompt: "Old run".into(),
+            base_label: "main".into(),
+            base_commit: git_head(&scratch.worktree),
+            created_at_ms: 1_700_000_000_000,
+            kept_worktree_path: None,
+            contestants: vec![
+                FanOutContestant {
+                    id: "la".into(),
+                    agent: AgentKind::Claude,
+                    model: None,
+                    effort: None,
+                    worktree_id: wt_a.id.clone(),
+                    worktree_name: wt_a.name.clone(),
+                    worktree_path: wt_a.path.clone(),
+                    branch_name: "legacy-a".into(),
+                    worktree_identity: None,
+                    agent_id: None,
+                    prepare_error: None,
+                    launch_error: None,
+                },
+                FanOutContestant {
+                    id: "lb".into(),
+                    agent: AgentKind::Codex,
+                    model: None,
+                    effort: None,
+                    worktree_id: wt_b.id.clone(),
+                    worktree_name: wt_b.name.clone(),
+                    worktree_path: wt_b.path.clone(),
+                    branch_name: "legacy-b".into(),
+                    worktree_identity: None,
+                    agent_id: None,
+                    prepare_error: None,
+                    launch_error: None,
+                },
+            ],
+        };
+        let paths = tempest_core::config::Paths::new(&scratch.config);
+        FanOutStore::append_run(&paths, legacy_run.clone()).unwrap();
+        view.update(cx, |app, _| {
+            app.fan_out_runs = vec![legacy_run];
+        });
+
+        // Legacy run remains viewable in Compare, yet destructive Keep is refused
+        // when creation identity was not recorded!
+        view.update_in(cx, |app, window, cx| {
+            app.open_fan_out_view(Some("legacy-run".into()), window, cx);
+            app.keep_contestant("legacy-run".into(), wt_a.path.clone(), window, cx);
+        });
+        eventually(cx, "legacy Keep refused cleanly", |cx| {
+            view.read_with(cx, |app, _| {
+                app.notice.as_deref().is_some_and(|n| n.contains("identity was not recorded"))
+            })
+        });
+        view.read_with(cx, |app, cx| {
+            assert!(app.dialog.is_none());
+            assert_eq!(app.fan_out_view.as_ref().unwrap().read(cx).run_count(), 1);
+        });
+        assert!(Path::new(&wt_b.path).exists(), "replacement/legacy sibling must remain untouched");
+    }
+
+    #[gpui_kit::test]
+    fn fan_out_completion_merges_into_existing_tree_preserving_adopted_tab_and_dirty_editor(
+        cx: &mut TestAppContext,
+    ) {
+        use tempest_core::pane::{EditorType, Pane, PaneNode, PaneTab};
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let wt_path = scratch.worktree.clone();
+        let file_path = Path::new(&wt_path).join("notes.txt").to_string_lossy().into_owned();
+
+        // Simulate herdr-core having already adopted agent tab `agent-42` AND the
+        // user opening + editing a built-in editor tab in the same worktree before
+        // `submit_fan_out_dialog` finishes reconciling.
+        let mut adopted_tab = PaneTab::new(AgentKind::Claude.to_pane_tab_kind(), "Claude");
+        adopted_tab.terminal_id = Some("agent-42".into());
+        adopted_tab.reattach = true;
+        let adopted_tab_id = adopted_tab.id.clone();
+
+        view.update_in(cx, |app, window, cx| {
+            let pane = Pane::new(Some(adopted_tab));
+            let pane_id = pane.id.clone();
+            app.trees.insert(wt_path.clone(), PaneNode::Leaf(pane));
+            app.focused_panes.insert(wt_path.clone(), pane_id);
+            app.select_worktree(&wt_path, window, cx);
+            app.open_file(&file_path, None, Some(EditorType::BuiltIn), window, cx);
+        });
+        let editor_tab_id = view.read_with(cx, |app, _| {
+            app.trees[&wt_path]
+                .all_panes()
+                .into_iter()
+                .flat_map(|p| p.tabs.iter())
+                .find(|t| t.editor_file_path.as_deref() == Some(file_path.as_str()))
+                .unwrap()
+                .id
+                .clone()
+        });
+        eventually(cx, "editor loaded", |cx| {
+            view.read_with(cx, |app, cx| {
+                app.editors.get(&editor_tab_id).is_some_and(|ed| !ed.read(cx).text(cx).is_empty())
+            })
+        });
+        let editor = view.read_with(cx, |app, _| app.editors.get(&editor_tab_id).unwrap().clone());
+        editor.update_in(cx, |ed, window, cx| ed.focus(window, cx));
+        cx.run_until_parked();
+        cx.simulate_input("unsaved work ");
+        cx.run_until_parked();
+        assert!(editor.read_with(cx, |ed, _| ed.is_dirty()));
+
+        // Now reconcile the fan-out tab for the SAME `terminal_id`: must NOT drop
+        // the editor tab or overwrite the already-adopted tab!
+        let mut duplicate = PaneTab::new(AgentKind::Claude.to_pane_tab_kind(), "Claude");
+        duplicate.terminal_id = Some("agent-42".into());
+        duplicate.reattach = true;
+        view.update(cx, |app, _| {
+            app.reconcile_fan_out_tab(wt_path.clone(), duplicate, None);
+        });
+
+        view.read_with(cx, |app, cx| {
+            let tabs: Vec<&PaneTab> =
+                app.trees[&wt_path].all_panes().into_iter().flat_map(|p| p.tabs.iter()).collect();
+            assert_eq!(tabs.len(), 2, "must preserve both adopted tab and editor tab");
+            assert!(tabs.iter().any(|t| t.id == adopted_tab_id), "adopted tab id preserved");
+            assert!(tabs.iter().any(|t| t.id == editor_tab_id), "editor tab preserved");
+            assert!(
+                app.editors.get(&editor_tab_id).is_some_and(|ed| ed.read(cx).is_dirty()),
+                "unsaved editor text preserved"
             );
         });
     }

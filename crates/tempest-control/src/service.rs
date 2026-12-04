@@ -338,6 +338,19 @@ impl Control {
         Ok(self.all_agents()?.iter().filter(|agent| agent.terminal.is_live()).count())
     }
 
+    /// True if any live coding-agent terminal in `worktree_path` is working,
+    /// waiting for input, or running without an `idle` hook state.
+    pub fn has_busy_or_unknown_agent_in_worktree(
+        &self,
+        worktree_path: &str,
+    ) -> Result<bool, ControlError> {
+        Ok(self.all_agents()?.into_iter().any(|agent| {
+            agent.terminal.is_live()
+                && agent.label(labels::WORKTREE).as_deref() == Some(worktree_path)
+                && agent.activity() != ActivityLabel::Idle
+        }))
+    }
+
     /// Every agent terminal, live local ones first where an id appears twice.
     fn all_agents(&self) -> Result<Vec<Agent>, ControlError> {
         let ours = BTreeMap::from([(labels::OWNER.to_owned(), "1".to_owned())]);
@@ -661,12 +674,14 @@ impl Control {
         let repo =
             resolve::repo(&repos, &all_worktrees, params.repo.as_deref(), Some(&context))?.clone();
 
-        let running_agents = self.live_agent_count()?;
         let max_concurrent_agents = self.manager().config().max_concurrent_agents;
         let existing_worktrees: Vec<String> =
             self.manager().worktrees(&repo.id).into_iter().map(|wt| wt.name).collect();
         let existing_branches = self.manager().branches(&repo.id);
 
+        // Validate prompt, contestant count, and name collisions before acquiring
+        // the cross-process reservation lock (the authoritative live-agent count
+        // is sampled INSIDE `reserve_agent_slots` while the lock is held).
         let plan = plan_run(
             &params.prompt,
             params.name.as_deref(),
@@ -674,18 +689,16 @@ impl Control {
             params.contestants,
             &existing_worktrees,
             &existing_branches,
-            running_agents,
+            0,
             max_concurrent_agents,
         )
         .map_err(Self::map_fan_out_error)?;
 
-        let mut reservation = reserve_agent_slots(
-            &self.paths,
-            running_agents,
-            plan.contestants.len(),
-            max_concurrent_agents,
-        )
-        .map_err(Self::map_fan_out_error)?;
+        let mut reservation =
+            reserve_agent_slots(&self.paths, plan.contestants.len(), max_concurrent_agents, || {
+                self.live_agent_count().map_err(|err| err.message)
+            })
+            .map_err(Self::map_fan_out_error)?;
 
         // Fail before side effects if `fan-out-runs.json` is corrupt.
         FanOutStore::load_strict(&self.paths).map_err(|error| {
@@ -721,6 +734,7 @@ impl Control {
         };
 
         for planned in plan.contestants {
+            reservation.touch();
             let created = match self.manager().create_worktree_at(
                 &repo.id,
                 &planned.worktree_name,
@@ -730,7 +744,7 @@ impl Control {
                 Ok(created) => created,
                 Err(error) => {
                     let note = if !run.contestants.is_empty() {
-                        match FanOutStore::append_run(&self.paths, run.clone()) {
+                        match FanOutStore::checkpoint_run(&self.paths, run.clone(), false) {
                             Ok(_) => format!(
                                 " (run {} saved with {} earlier contestant(s))",
                                 run.id,
@@ -774,6 +788,7 @@ impl Control {
                 Err(error) => (None, Some(error.message)),
             };
 
+            let is_initial = run.contestants.is_empty();
             run.contestants.push(FanOutContestant {
                 id: uuid::Uuid::new_v4().to_string(),
                 agent: planned.spec.agent,
@@ -788,7 +803,8 @@ impl Control {
                 prepare_error: created.prepare_error,
                 launch_error,
             });
-            if let Err(save_err) = FanOutStore::append_run(&self.paths, run.clone()) {
+            if let Err(save_err) = FanOutStore::checkpoint_run(&self.paths, run.clone(), is_initial)
+            {
                 return Err(ControlError::new(
                     500,
                     "run_persist_failed",

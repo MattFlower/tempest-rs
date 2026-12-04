@@ -660,6 +660,64 @@ impl WorktreeManager {
         self.archive_worktree_with_policy(worktree_id, policy, true, None)
     }
 
+    /// Phase 1 of checked Keep deletion: verifies `expected_identity`, runs the
+    /// repository's archive script (if configured), and re-verifies identity
+    /// afterwards WITHOUT removing the worktree yet. This lets the caller
+    /// re-establish agent/editor quiescence before Phase 2 commits removal.
+    pub fn prepare_archive_worktree_checked(
+        &self,
+        worktree_id: &str,
+        expected_identity: &crate::fan_out::WorktreeIdentity,
+    ) -> Result<(), VcsError> {
+        let (repo_index, index) =
+            self.locate(worktree_id).ok_or_else(|| VcsError::new("Worktree not found"))?;
+        let worktree = &self.repos[repo_index].worktrees[index];
+        let path = Path::new(&worktree.path);
+        if !expected_identity.matches(path) {
+            return Err(VcsError::new(format!(
+                "Refused to remove {}: a different directory now exists at that path.",
+                worktree.name
+            )));
+        }
+        let archive = self.repo_settings.get(&worktree.repo_path).archive_script;
+        if !archive.trim().is_empty() {
+            let result = run_script(&archive, path);
+            if result.exit_code != 0 {
+                return Err(VcsError::new(script_failure("Archive", &result)));
+            }
+        }
+        if !expected_identity.matches(path) {
+            return Err(VcsError::new(format!(
+                "Refused to remove {}: directory identity changed before removal.",
+                worktree.name
+            )));
+        }
+        Ok(())
+    }
+
+    /// Phase 2 of checked Keep deletion: re-verifies `expected_identity`, checks
+    /// clean status when `allow_dirty` is `false`, removes the worktree via
+    /// `provider.archive_worktree_checked`, and deletes `expected_branch` if
+    /// still exclusively checked out.
+    pub fn commit_archive_worktree_checked(
+        &mut self,
+        worktree_id: &str,
+        expected_branch: Option<&str>,
+        allow_dirty: bool,
+        expected_identity: &crate::fan_out::WorktreeIdentity,
+    ) -> Result<ArchivedWorktree, VcsError> {
+        let policy = match expected_branch {
+            Some(branch) => ArchiveBranch::Expected(branch.to_owned()),
+            None => ArchiveBranch::Keep,
+        };
+        self.commit_archive_worktree_with_policy(
+            worktree_id,
+            policy,
+            allow_dirty,
+            Some(expected_identity),
+        )
+    }
+
     /// Checked archive used by multi-agent fan-out cleanup ("Keep this one"):
     /// verifies `expected_identity` (preventing deletion of a replacement
     /// worktree that reused the same path) before running the archive script
@@ -689,14 +747,8 @@ impl WorktreeManager {
     ) -> Result<ArchivedWorktree, VcsError> {
         let (repo_index, index) =
             self.locate(worktree_id).ok_or_else(|| VcsError::new("Worktree not found"))?;
-        let entry = &self.repos[repo_index];
-        let worktree = entry.worktrees[index].clone();
-        let provider = entry.provider.clone();
+        let worktree = self.repos[repo_index].worktrees[index].clone();
         let path = Path::new(&worktree.path);
-        let kind = match provider.vcs_type() {
-            VcsType::Git => "branch",
-            VcsType::Jj => "bookmark",
-        };
         if let Some(expected) = expected_identity
             && !expected.matches(path)
         {
@@ -713,6 +765,31 @@ impl WorktreeManager {
                 return Err(VcsError::new(script_failure("Archive", &result)));
             }
         }
+        self.commit_archive_worktree_with_policy(
+            worktree_id,
+            policy,
+            allow_dirty,
+            expected_identity,
+        )
+    }
+
+    fn commit_archive_worktree_with_policy(
+        &mut self,
+        worktree_id: &str,
+        policy: ArchiveBranch,
+        allow_dirty: bool,
+        expected_identity: Option<&crate::fan_out::WorktreeIdentity>,
+    ) -> Result<ArchivedWorktree, VcsError> {
+        let (repo_index, index) =
+            self.locate(worktree_id).ok_or_else(|| VcsError::new("Worktree not found"))?;
+        let entry = &self.repos[repo_index];
+        let worktree = entry.worktrees[index].clone();
+        let provider = entry.provider.clone();
+        let path = Path::new(&worktree.path);
+        let kind = match provider.vcs_type() {
+            VcsType::Git => "branch",
+            VcsType::Jj => "bookmark",
+        };
         if let Some(expected) = expected_identity
             && !expected.matches(path)
         {

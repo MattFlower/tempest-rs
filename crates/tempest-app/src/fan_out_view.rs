@@ -19,7 +19,8 @@ use gpui_kit::{
 use parking_lot::Mutex;
 use tempest_core::diff::{CONTEXT, Row, RowKind, side_by_side, unified};
 use tempest_core::fan_out::{
-    FanOutContestant, FanOutRun, read_worktree_file_for_diff, shared_changed_files,
+    FanOutContestant, FanOutRun, WorktreeIdentity, read_worktree_file_for_diff_verified,
+    shared_changed_files,
 };
 use tempest_core::vcs::DiffStats;
 use tempest_core::worktree::WorktreeManager;
@@ -51,11 +52,28 @@ pub struct ContestantLive {
 /// Events emitted from [`FanOutView`] back to [`AppView`].
 pub enum FanOutViewEvent {
     StartNewRun,
-    GoToAgent { worktree_path: String, agent_id: Option<String> },
-    OpenDiff { worktree_path: String },
-    OpenPr { worktree_path: String },
-    KeepContestant { run_id: String, worktree_path: String },
-    RemoveRunRecord { run_id: String },
+    RefreshRuns,
+    SelectedRunChanged,
+    GoToAgent {
+        worktree_path: String,
+        agent_id: Option<String>,
+        expected_identity: Option<WorktreeIdentity>,
+    },
+    OpenDiff {
+        worktree_path: String,
+        expected_identity: Option<WorktreeIdentity>,
+    },
+    OpenPr {
+        worktree_path: String,
+        expected_identity: Option<WorktreeIdentity>,
+    },
+    KeepContestant {
+        run_id: String,
+        worktree_path: String,
+    },
+    RemoveRunRecord {
+        run_id: String,
+    },
     Close,
 }
 
@@ -144,7 +162,6 @@ impl FanOutView {
         self.runs.len()
     }
 
-    #[cfg(test)]
     pub fn selected_run_id(&self) -> Option<&str> {
         self.selected_run_id.as_deref()
     }
@@ -178,6 +195,7 @@ impl FanOutView {
             self.diff_request += 1;
             self.shared_diff = None;
             self.load_selected_run_metrics(cx);
+            cx.emit(FanOutViewEvent::SelectedRunChanged);
             cx.notify();
         }
     }
@@ -220,7 +238,8 @@ impl FanOutView {
         cx.notify();
     }
 
-    /// Re-read diff stats and changed files for the selected run.
+    /// Re-read diff stats and changed files for the selected run, and ask
+    /// [`AppView`] to reload `fan-out-runs.json` so CLI runs appear immediately.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         self.generation += 1;
         self.diff_request += 1;
@@ -229,6 +248,7 @@ impl FanOutView {
         }
         self.shared_diff = None;
         self.load_selected_run_metrics(cx);
+        cx.emit(FanOutViewEvent::RefreshRuns);
         cx.notify();
     }
 
@@ -332,6 +352,8 @@ impl FanOutView {
         let run_id = run.id.clone();
         let left_path = PathBuf::from(&left.worktree_path);
         let right_path = PathBuf::from(&right.worktree_path);
+        let left_identity = left.worktree_identity.clone();
+        let right_identity = right.worktree_identity.clone();
         let left_label = left.display_label();
         let right_label = right.display_label();
         self.diff_request += 1;
@@ -342,8 +364,19 @@ impl FanOutView {
             let rows = cx
                 .background_executor()
                 .spawn(async move {
-                    let left_text = read_worktree_file_for_diff(&left_path, &file_for_task)?;
-                    let right_text = read_worktree_file_for_diff(&right_path, &file_for_task)?;
+                    let (Some(left_id), Some(right_id)) = (left_identity, right_identity) else {
+                        return Err(
+                            "Cannot compare files: worktree identity was not recorded for this run."
+                                .to_owned(),
+                        );
+                    };
+                    let left_text =
+                        read_worktree_file_for_diff_verified(&left_path, &left_id, &file_for_task)?;
+                    let right_text = read_worktree_file_for_diff_verified(
+                        &right_path,
+                        &right_id,
+                        &file_for_task,
+                    )?;
                     let diff_rows = unified(&left_text, &right_text, CONTEXT);
                     Ok::<_, String>(side_by_side(&diff_rows))
                 })
@@ -499,6 +532,11 @@ impl FanOutView {
         let metrics = self.metrics.get(&(run.id.clone(), contestant.worktree_path.clone()));
         let exists =
             live.is_none_or(|l| l.worktree_exists) && metrics.is_none_or(|m| m.identity_matches);
+        // Require positive background identity verification before enabling
+        // target actions so clicking during load cannot hit a replaced path.
+        let verified_exists =
+            live.is_none_or(|l| l.worktree_exists) && metrics.is_some_and(|m| m.identity_matches);
+        let verified_for_keep = verified_exists && contestant.worktree_identity.is_some();
         let status = live.map(|l| l.status.clone()).unwrap_or_default();
         let checks = live.and_then(|l| l.checks_summary.clone());
         let kept = run.kept_worktree_path.as_deref() == Some(contestant.worktree_path.as_str());
@@ -506,8 +544,11 @@ impl FanOutView {
         let (status_label, status_color) = status_badge_style(&status);
         let wt_path_agent = contestant.worktree_path.clone();
         let agent_id = contestant.agent_id.clone();
+        let id_agent = contestant.worktree_identity.clone();
         let wt_path_diff = contestant.worktree_path.clone();
+        let id_diff = contestant.worktree_identity.clone();
         let wt_path_pr = contestant.worktree_path.clone();
+        let id_pr = contestant.worktree_identity.clone();
         let wt_path_keep = contestant.worktree_path.clone();
         let run_id_keep = run.id.clone();
 
@@ -711,11 +752,12 @@ impl FanOutView {
                             .small()
                             .icon(IconName::Bot)
                             .label("Agent")
-                            .disabled(!exists)
+                            .disabled(!verified_exists)
                             .on_click(cx.listener(move |_, _, _, cx| {
                                 cx.emit(FanOutViewEvent::GoToAgent {
                                     worktree_path: wt_path_agent.clone(),
                                     agent_id: agent_id.clone(),
+                                    expected_identity: id_agent.clone(),
                                 });
                             })),
                     )
@@ -726,10 +768,11 @@ impl FanOutView {
                             .small()
                             .icon(IconName::FileDiff)
                             .label("Diff")
-                            .disabled(!exists)
+                            .disabled(!verified_exists)
                             .on_click(cx.listener(move |_, _, _, cx| {
                                 cx.emit(FanOutViewEvent::OpenDiff {
                                     worktree_path: wt_path_diff.clone(),
+                                    expected_identity: id_diff.clone(),
                                 });
                             })),
                     )
@@ -740,10 +783,11 @@ impl FanOutView {
                             .small()
                             .icon(IconName::GitPullRequest)
                             .label("Open PR")
-                            .disabled(!exists)
+                            .disabled(!verified_exists)
                             .on_click(cx.listener(move |_, _, _, cx| {
                                 cx.emit(FanOutViewEvent::OpenPr {
                                     worktree_path: wt_path_pr.clone(),
+                                    expected_identity: id_pr.clone(),
                                 });
                             })),
                     )
@@ -755,7 +799,7 @@ impl FanOutView {
                             .small()
                             .icon(IconName::Check)
                             .label("Keep this one")
-                            .disabled(!exists)
+                            .disabled(!verified_for_keep)
                             .on_click(cx.listener(move |_, _, _, cx| {
                                 cx.emit(FanOutViewEvent::KeepContestant {
                                     run_id: run_id_keep.clone(),

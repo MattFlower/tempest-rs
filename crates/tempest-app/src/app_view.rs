@@ -371,6 +371,9 @@ pub struct AppView {
     fan_out_view: Option<Entity<crate::fan_out_view::FanOutView>>,
     /// Recorded multi-agent fan-out runs, newest first.
     fan_out_runs: Vec<tempest_core::fan_out::FanOutRun>,
+    /// Monotonic counter incremented on every Keep start, run switch, or Compare
+    /// close so stale queued Keep completions never fire across run switches.
+    keep_generation: u64,
     session: Option<SessionStateStore>,
     scrollback_store: Option<ScrollbackStore>,
     /// Contents saved by the last run, waiting for their tabs to be opened.
@@ -725,6 +728,7 @@ impl AppView {
             worktree_manager: None,
             fan_out_view: None,
             fan_out_runs: Vec::new(),
+            keep_generation: 0,
             session: None,
             scrollback_store: None,
             saved_scrollback: HashMap::new(),
@@ -1043,7 +1047,7 @@ impl AppView {
                     })
                     .await;
                 let alive = this.update(cx, |this, cx| {
-                    if !changes.is_empty() {
+                    if !changes.is_empty() || this.fan_out_view.is_some() {
                         this.reload_fan_out_runs(cx);
                     }
                     this.apply_worktree_changes(changes, cx);
@@ -1429,6 +1433,7 @@ impl AppView {
                 for (repo_id, worktrees) in changes {
                     this.worktrees.insert(repo_id, worktrees);
                 }
+                this.reload_fan_out_runs(cx);
                 cx.notify();
             });
         })

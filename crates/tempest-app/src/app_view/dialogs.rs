@@ -24,7 +24,7 @@ use tempest_core::vcs::{DIRTY_WORKTREE_ERROR, VcsError};
 use tempest_core::worktree::{SourceRepo, Worktree, holds};
 
 use super::AppView;
-use super::fan_out::KeepDeleteCandidate;
+use super::fan_out::{KeepContext, KeepDeleteCandidate};
 use crate::palette::ScriptChoice;
 use crate::theme;
 
@@ -160,6 +160,9 @@ pub(super) enum Dialog {
         /// Recorded filesystem identity of the contestant worktree being
         /// deleted from "Keep this one", so a reused path is never removed.
         expected_identity: Option<WorktreeIdentity>,
+        /// Run, winner identity, and operation generation for "Keep this one"
+        /// so stale queues never cross run switches or outlive a missing winner.
+        keep_context: Option<KeepContext>,
         /// Shown when "Keep this one" offers to delete a worktree with uncommitted
         /// changes (or whose clean state could not be checked). Requires explicit confirmation.
         dirty_warning: Option<String>,
@@ -359,6 +362,14 @@ impl AppView {
     }
 
     pub(super) fn close_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Keep destructive teardown modal while busy so the user cannot dismiss
+        // it and edit the sibling worktree while its archive/removal is running.
+        if matches!(
+            &self.dialog,
+            Some(DialogState { busy: true, dialog: Dialog::Archive { from_keep: true, .. }, .. })
+        ) {
+            return;
+        }
         if self.dialog.take().is_some() {
             self.focus_current_tab(window, cx);
             cx.notify();
@@ -607,7 +618,7 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.ask_to_archive(worktree, false, false, None, None, Vec::new(), window, cx);
+        self.ask_to_archive(worktree, false, false, None, None, None, Vec::new(), window, cx);
     }
 
     /// Archive under the name the Worktree Manager gives it: the same
@@ -618,17 +629,19 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.ask_to_archive(worktree, true, false, None, None, Vec::new(), window, cx);
+        self.ask_to_archive(worktree, true, false, None, None, None, Vec::new(), window, cx);
     }
 
     /// Offer to delete a sibling contestant worktree from "Keep this one",
     /// carrying any uncommitted-changes warning, recorded worktree identity,
-    /// and the remaining confirmation queue.
+    /// keep context, and the remaining confirmation queue.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn open_delete_worktree_for_keep(
         &mut self,
         worktree: Worktree,
         dirty_warning: Option<String>,
-        expected_identity: Option<WorktreeIdentity>,
+        expected_identity: WorktreeIdentity,
+        keep_context: KeepContext,
         keep_queue: Vec<KeepDeleteCandidate>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -637,7 +650,8 @@ impl AppView {
             worktree,
             true,
             true,
-            expected_identity,
+            Some(expected_identity),
+            Some(keep_context),
             dirty_warning,
             keep_queue,
             window,
@@ -652,6 +666,7 @@ impl AppView {
         deleting: bool,
         from_keep: bool,
         expected_identity: Option<WorktreeIdentity>,
+        keep_context: Option<KeepContext>,
         dirty_warning: Option<String>,
         keep_queue: Vec<KeepDeleteCandidate>,
         window: &mut Window,
@@ -688,6 +703,7 @@ impl AppView {
                     deleting,
                     from_keep,
                     expected_identity,
+                    keep_context,
                     dirty_warning,
                     dirty_confirmed: false,
                     keep_queue,
@@ -706,6 +722,7 @@ impl AppView {
                 deleting,
                 from_keep,
                 expected_identity,
+                keep_context,
                 dirty_warning,
                 dirty_confirmed: false,
                 keep_queue,
@@ -1140,6 +1157,12 @@ impl AppView {
                 let worktree = worktree.clone();
                 let expected_branch = (*delete_branch).then(|| branch.clone()).flatten();
                 let dialog_id = state.id;
+                if from_keep && expected_identity.is_none() {
+                    return self.fail_dialog(
+                        "Cannot delete this worktree from Keep: its creation identity was not recorded.",
+                        cx,
+                    );
+                }
                 if from_keep && self.is_worktree_agent_busy(&worktree.path) {
                     return self.fail_dialog(
                         "Cannot delete this worktree while its agent is still running or busy.",
@@ -1267,31 +1290,245 @@ impl AppView {
             return;
         }
         // For regular archive, stop terminals up front so nothing holds the
-        // directory open while it is removed. For "Keep this one", keep tabs
-        // and unsaved editor state intact until the checked removal actually
-        // succeeds (in case the worktree became dirty or identity mismatched).
-        if !from_keep {
-            self.forget_worktree(&worktree.path, cx);
+        // directory open while it is removed. For "Keep this one", run two-phase
+        // teardown: Phase 1 verifies identity & runs any archive script, then we
+        // re-check authoritative busy/unsaved-editor quiescence on the main
+        // thread BEFORE Phase 2 commits removal and forgets the worktree.
+        if from_keep {
+            let Some(expected_identity) = expected_identity else {
+                let msg =
+                    "Cannot delete this worktree from Keep: its creation identity was not recorded."
+                        .to_owned();
+                if dialog_id.is_some() {
+                    self.fail_dialog(msg, cx);
+                } else {
+                    self.notice = Some(msg);
+                    cx.notify();
+                }
+                return;
+            };
+            let host = self.host.clone();
+            let paths = self.paths.clone();
+            cx.spawn_in(window, async move |this, cx| {
+                // Phase 1 (off main thread): verify identity, run archive script,
+                // re-verify identity, and query authoritative herdr-core agent state.
+                let phase1 = {
+                    let manager = manager.clone();
+                    let worktree = worktree.clone();
+                    let expected_identity = expected_identity.clone();
+                    let host = host.clone();
+                    let paths = paths.clone();
+                    cx.background_executor()
+                        .spawn(async move {
+                            manager
+                                .lock()
+                                .prepare_archive_worktree_checked(&worktree.id, &expected_identity)?;
+                            let hc_busy = if let Some(session_host) = &host {
+                                let caller = tempest_control::service::Caller {
+                                    agent_id: None,
+                                    worktree_path: Some(worktree.path.clone()),
+                                    cwd: worktree.path.clone(),
+                                    hc_terminal: None,
+                                    host: None,
+                                };
+                                let control = tempest_control::service::Control::new(
+                                    session_host.client().clone(),
+                                    paths,
+                                    caller,
+                                );
+                                // Fail closed if herdr-core cannot establish quiescence.
+                                control
+                                    .has_busy_or_unknown_agent_in_worktree(&worktree.path)
+                                    .unwrap_or(true)
+                            } else {
+                                false
+                            };
+                            Ok::<bool, VcsError>(hc_busy)
+                        })
+                        .await
+                };
+
+                // Quiescence gate on main thread AFTER archive script, BEFORE destructive commit.
+                let proceed = this
+                    .update_in(cx, |this, _, cx| -> bool {
+                        let same_dialog =
+                            this.dialog.as_ref().is_some_and(|state| Some(state.id) == dialog_id);
+                        let hc_busy = match phase1 {
+                            Ok(busy) => busy,
+                            Err(error) => {
+                                if same_dialog {
+                                    this.fail_dialog(error.0, cx);
+                                } else {
+                                    this.notice = Some(error.0);
+                                    cx.notify();
+                                }
+                                return false;
+                            }
+                        };
+                        if dialog_id.is_some() && !same_dialog {
+                            return false;
+                        }
+                        if hc_busy || this.is_worktree_agent_busy(&worktree.path) {
+                            this.fail_dialog(
+                                "Cannot delete this worktree: its agent became busy while preparing deletion.",
+                                cx,
+                            );
+                            return false;
+                        }
+                        if this.has_unsaved_editors_in_worktree(&worktree.path, cx) {
+                            this.fail_dialog(
+                                "Cannot delete this worktree: it gained unsaved editor changes while preparing deletion.",
+                                cx,
+                            );
+                            return false;
+                        }
+                        let still_nested = this
+                            .worktrees
+                            .values()
+                            .flatten()
+                            .any(|other| holds(&worktree.path, &other.path));
+                        if still_nested {
+                            this.fail_dialog(
+                                format!("Kept {}: it holds other worktrees.", worktree.name),
+                                cx,
+                            );
+                            return false;
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !proceed {
+                    return;
+                }
+
+                // Phase 2 (off main thread): re-check authoritative herdr-core state,
+                // re-verify identity & clean status, and commit removal.
+                let archived = {
+                    let worktree = worktree.clone();
+                    cx.background_executor()
+                        .spawn(async move {
+                            if let Some(session_host) = &host {
+                                let caller = tempest_control::service::Caller {
+                                    agent_id: None,
+                                    worktree_path: Some(worktree.path.clone()),
+                                    cwd: worktree.path.clone(),
+                                    hc_terminal: None,
+                                    host: None,
+                                };
+                                let control = tempest_control::service::Control::new(
+                                    session_host.client().clone(),
+                                    paths,
+                                    caller,
+                                );
+                                if control
+                                    .has_busy_or_unknown_agent_in_worktree(&worktree.path)
+                                    .unwrap_or(true)
+                                {
+                                    return Err(VcsError::new(
+                                        "Cannot delete this worktree: its agent became busy before removal.",
+                                    ));
+                                }
+                            }
+                            let mut manager = manager.lock();
+                            let archived = manager.commit_archive_worktree_checked(
+                                &worktree.id,
+                                expected_branch.as_deref(),
+                                allow_dirty,
+                                &expected_identity,
+                            )?;
+                            let repo_id = tempest_core::worktree::stable_id(&worktree.repo_path);
+                            let worktrees = manager.worktrees(&repo_id);
+                            Ok::<_, VcsError>((repo_id, worktrees, archived))
+                        })
+                        .await
+                };
+
+                let _ = this.update_in(cx, |this, window, cx| match archived {
+                    Ok((repo_id, worktrees, archived)) => {
+                        this.forget_worktree(&worktree.path, cx);
+                        this.worktrees.insert(repo_id, worktrees);
+                        let same_dialog =
+                            this.dialog.as_ref().is_some_and(|state| Some(state.id) == dialog_id);
+                        let (next_keep_context, next_keep_queue) = if same_dialog {
+                            match this.dialog.take() {
+                                Some(DialogState {
+                                    dialog: Dialog::Archive { keep_context, keep_queue, .. },
+                                    ..
+                                }) => (keep_context, keep_queue),
+                                _ => (None, Vec::new()),
+                            }
+                        } else {
+                            (None, Vec::new())
+                        };
+                        if this.selected.as_deref() == Some(worktree.path.as_str()) {
+                            this.selected = None;
+                            let next =
+                                this.worktrees.values().flatten().next().map(|ws| ws.path.clone());
+                            if let Some(next) = next {
+                                let managing = this.worktree_manager.take();
+                                let comparing = this.fan_out_view.take();
+                                this.select_worktree(&next, window, cx);
+                                this.worktree_manager = managing;
+                                this.fan_out_view = comparing;
+                            }
+                        }
+                        if let Some(error) = archived.branch_delete_error {
+                            this.notice = Some(error);
+                        }
+                        if let Some(ctx) = next_keep_context
+                            && !next_keep_queue.is_empty()
+                        {
+                            this.advance_keep_queue(ctx, next_keep_queue, window, cx);
+                        } else if same_dialog {
+                            this.focus_current_tab(window, cx);
+                        }
+                        cx.notify();
+                    }
+                    Err(error) => {
+                        if let Some(state) = &mut this.dialog
+                            && Some(state.id) == dialog_id
+                        {
+                            if error.0 == DIRTY_WORKTREE_ERROR
+                                && let Dialog::Archive { dirty_warning, dirty_confirmed, .. } =
+                                    &mut state.dialog
+                            {
+                                *dirty_warning = Some(
+                                    "Uncommitted changes appeared in this worktree before it was deleted. Confirm below to discard them."
+                                        .to_owned(),
+                                );
+                                *dirty_confirmed = false;
+                                state.busy = false;
+                                state.error = Some(
+                                    "Worktree now has uncommitted changes; confirm below to delete."
+                                        .to_owned(),
+                                );
+                                cx.notify();
+                                return;
+                            }
+                            this.fail_dialog(error.0, cx);
+                        } else {
+                            this.notice = Some(error.0);
+                            cx.notify();
+                        }
+                    }
+                });
+            })
+            .detach();
+            cx.notify();
+            return;
         }
+
+        self.forget_worktree(&worktree.path, cx);
         cx.spawn_in(window, async move |this, cx| {
             let archived = {
                 let worktree = worktree.clone();
                 cx.background_executor()
                     .spawn(async move {
                         let mut manager = manager.lock();
-                        let archived = if from_keep {
-                            manager.archive_worktree_checked(
-                                &worktree.id,
-                                expected_branch.as_deref(),
-                                allow_dirty,
-                                expected_identity.as_ref(),
-                            )?
-                        } else {
-                            manager.archive_worktree_deleting_branch(
-                                &worktree.id,
-                                expected_branch.as_deref(),
-                            )?
-                        };
+                        let archived = manager.archive_worktree_deleting_branch(
+                            &worktree.id,
+                            expected_branch.as_deref(),
+                        )?;
                         let repo_id = tempest_core::worktree::stable_id(&worktree.repo_path);
                         let worktrees = manager.worktrees(&repo_id);
                         Ok::<_, VcsError>((repo_id, worktrees, archived))
@@ -1300,23 +1537,12 @@ impl AppView {
             };
             let _ = this.update_in(cx, |this, window, cx| match archived {
                 Ok((repo_id, worktrees, archived)) => {
-                    if from_keep {
-                        this.forget_worktree(&worktree.path, cx);
-                    }
                     this.worktrees.insert(repo_id, worktrees);
                     let same_dialog =
                         this.dialog.as_ref().is_some_and(|state| Some(state.id) == dialog_id);
-                    let next_keep_queue = if same_dialog {
-                        match this.dialog.take() {
-                            Some(DialogState {
-                                dialog: Dialog::Archive { keep_queue, .. },
-                                ..
-                            }) => keep_queue,
-                            _ => Vec::new(),
-                        }
-                    } else {
-                        Vec::new()
-                    };
+                    if same_dialog {
+                        this.dialog = None;
+                    }
                     if this.selected.as_deref() == Some(worktree.path.as_str()) {
                         this.selected = None;
                         let next =
@@ -1333,35 +1559,13 @@ impl AppView {
                     if let Some(error) = archived.branch_delete_error {
                         this.notice = Some(error);
                     }
-                    if !next_keep_queue.is_empty() {
-                        this.advance_keep_queue(next_keep_queue, window, cx);
-                    } else if same_dialog {
+                    if same_dialog {
                         this.focus_current_tab(window, cx);
                     }
                     cx.notify();
                 }
                 Err(error) => {
-                    if let Some(state) = &mut this.dialog
-                        && Some(state.id) == dialog_id
-                    {
-                        if from_keep
-                            && error.0 == DIRTY_WORKTREE_ERROR
-                            && let Dialog::Archive { dirty_warning, dirty_confirmed, .. } =
-                                &mut state.dialog
-                        {
-                            *dirty_warning = Some(
-                                "Uncommitted changes appeared in this worktree before it was deleted. Confirm below to discard them."
-                                    .to_owned(),
-                            );
-                            *dirty_confirmed = false;
-                            state.busy = false;
-                            state.error = Some(
-                                "Worktree now has uncommitted changes; confirm below to delete."
-                                    .to_owned(),
-                            );
-                            cx.notify();
-                            return;
-                        }
+                    if this.dialog.as_ref().is_some_and(|state| Some(state.id) == dialog_id) {
                         this.fail_dialog(error.0, cx);
                     } else {
                         this.notice = Some(error.0);
@@ -2810,7 +3014,7 @@ impl AppView {
                     .flex()
                     .justify_end()
                     .gap_2()
-                    .when(has_keep_queue, |row| {
+                    .when(has_keep_queue && !state.busy, |row| {
                         row.child(self.button(
                             "dialog-skip",
                             "Skip",
@@ -2818,11 +3022,13 @@ impl AppView {
                             cx,
                             |this, window, cx| {
                                 if let Some(DialogState {
-                                    dialog: Dialog::Archive { keep_queue, .. },
+                                    busy: false,
+                                    dialog: Dialog::Archive { keep_context, keep_queue, .. },
                                     ..
                                 }) = this.dialog.take()
+                                    && let Some(ctx) = keep_context
                                 {
-                                    this.advance_keep_queue(keep_queue, window, cx);
+                                    this.advance_keep_queue(ctx, keep_queue, window, cx);
                                 }
                             },
                         ))

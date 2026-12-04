@@ -657,6 +657,7 @@ impl AppView {
                                     focus: false,
                                     from_agent_id: None,
                                     no_header: true,
+                                    ..Default::default()
                                 }) {
                                     Ok(launched) => {
                                         reservation.consume_one();
@@ -853,6 +854,7 @@ impl AppView {
         // Putting other window-covering overlays away first.
         self.set_code_review_open(false, window, cx);
         self.worktree_manager = None;
+        self.scheduled_work = None;
 
         if let Some(existing) = self.fan_out_view.clone() {
             if let Some(run_id) = select_run_id {

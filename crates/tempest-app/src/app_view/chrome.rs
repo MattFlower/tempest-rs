@@ -377,12 +377,13 @@ impl AppView {
     /// The strip of icons down the left edge that chooses what the
     /// sidebar and the main area show.
     pub(super) fn render_activity_bar(&self, cx: &mut Context<Self>) -> AnyElement {
-        // Code Review and the Worktree Manager cover the sidebar, the Git
-        // view and the Run pane: while either shows, theirs are not lit.
+        // Code Review, the Worktree Manager and Scheduled Work cover the sidebar,
+        // the Git view and the Run pane: while any shows, theirs are not lit.
         let review = self.code_review_open;
         let managing = self.worktree_manager.is_some();
         let comparing = self.fan_out_view.is_some();
-        let covered = review || managing || comparing;
+        let scheduling = self.scheduled_work.is_some();
+        let covered = review || managing || comparing || scheduling;
         let showing =
             |mode: SidebarMode| !covered && self.sidebar_visible && self.sidebar_mode == mode;
         let has_worktree = self.selected.is_some();
@@ -500,6 +501,15 @@ impl AppView {
                 "fan-out.compare",
                 comparing,
                 comparing || !self.repos.is_empty(),
+                theme::blue(),
+                cx,
+            ))
+            .child(activity_button(
+                IconName::Clock,
+                "Scheduled Work",
+                "scheduled-work",
+                scheduling,
+                true,
                 theme::blue(),
                 cx,
             ))

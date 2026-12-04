@@ -5,12 +5,14 @@
 use std::path::{Path, PathBuf};
 
 use tempest_control::cli::{self, Io};
+use tempest_control::schedule::{ScheduleEnv, SystemFailureNotifier};
 use tempest_control::service::{Caller, Control};
 use tempest_control::types::ControlError;
 use tempest_core::agents::{HOST_AGENT_ARGS_ENV, HOST_MACHINE_ENV, HostAgentArgs, MCP_TOOLS_ENV};
 use tempest_core::config::{McpToolConfig, PathResolver, Paths, home_dir};
 use tempest_core::host_helpers::REMOTE_DATA_REL;
 use tempest_core::hosts;
+use tempest_core::schedule::default_scheduler;
 use tempest_hc::HcClient;
 
 /// Reach the core that hosts Tempest's terminals: the one this terminal
@@ -20,6 +22,17 @@ use tempest_hc::HcClient;
 /// Returns whether the core is the caller's own, so that `HC_TERMINAL_ID`
 /// (an address in that core) is not taken to mean a terminal in another.
 fn connect_core(on_host: bool) -> Result<(HcClient, bool), ControlError> {
+    let default_session = tempest_hc::session_name();
+    connect_core_for_session(on_host, Some(&default_session), false, true)
+        .map(|(hc, own)| (hc.expect("started"), own))
+}
+
+fn connect_core_for_session(
+    on_host: bool,
+    explicit_session: Option<&str>,
+    is_explicit_override: bool,
+    start_if_stopped: bool,
+) -> Result<(Option<HcClient>, bool), ControlError> {
     let unavailable = |error: tempest_hc::HcError| {
         ControlError::new(
             503,
@@ -27,13 +40,22 @@ fn connect_core(on_host: bool) -> Result<(HcClient, bool), ControlError> {
             format!("Could not reach herdr-core: {error}"),
         )
     };
+    let explicit = explicit_session.map(str::trim).filter(|s| !s.is_empty());
+    let session = explicit.map(str::to_owned).unwrap_or_else(tempest_hc::session_name);
+    if !start_if_stopped {
+        let socket = tempest_hc::socket_path(&session);
+        if !socket.exists() {
+            return Ok((None, false));
+        }
+        return HcClient::connect_socket(&socket).map(|hc| (Some(hc), false)).map_err(unavailable);
+    }
     let terminal_socket = std::env::var_os("HC_TERMINAL_SOCKET")
         .filter(|socket| !socket.is_empty())
         .map(PathBuf::from);
-    let named = named_session_override(on_host, &|name| std::env::var(name).ok());
-    let session = tempest_hc::session_name();
+    let named =
+        is_explicit_override || named_session_override(on_host, &|name| std::env::var(name).ok());
     if let Some(socket) = own_core(terminal_socket.as_deref(), named.then_some(session.as_str())) {
-        return HcClient::connect_socket(socket).map(|hc| (hc, true)).map_err(unavailable);
+        return HcClient::connect_socket(socket).map(|hc| (Some(hc), true)).map_err(unavailable);
     }
     let hc = PathResolver::default().resolve("hc", None).map_err(|_| {
         ControlError::new(
@@ -42,7 +64,7 @@ fn connect_core(on_host: bool) -> Result<(HcClient, bool), ControlError> {
             "herdr-core (`hc`) is not installed, so there are no sessions to control.",
         )
     })?;
-    HcClient::connect(&session, &hc).map(|hc| (hc, false)).map_err(unavailable)
+    HcClient::connect(&session, &hc).map(|hc| (Some(hc), false)).map_err(unavailable)
 }
 
 /// Whether environment overrides ask to ignore `HC_TERMINAL_SOCKET` when its
@@ -296,8 +318,57 @@ fn main() {
     }
     let (stdout, stderr, stdin) = (std::io::stdout(), std::io::stderr(), std::io::stdin());
     let mut io = Io { out: &mut stdout.lock(), err: &mut stderr.lock(), stdin: &mut stdin.lock() };
+    let backend = default_scheduler();
+    let notifier = SystemFailureNotifier;
+    let current_exe = std::env::current_exe().ok();
+    let hc_override = tempest_core::schedule::hc_session_override_from_env();
+    let session_paths = paths.clone();
+    let session_cwd = cwd.clone();
+    let session_mcp_tools = mcp_tools_override.clone();
+    let session_host_args = host_agent_args.clone();
+    let connect_session = |session_override: Option<&str>,
+                           start_if_stopped: bool|
+     -> Result<Option<Control>, ControlError> {
+        let resolved = session_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| tempest_hc::session_name_for_config_dir(session_paths.root()));
+        let (Some(hc), own) =
+            connect_core_for_session(on_host, Some(&resolved), true, start_if_stopped)?
+        else {
+            return Ok(None);
+        };
+        let caller = Caller::from_env(
+            &|name| std::env::var(name).ok().filter(|_| own || name != "HC_TERMINAL_ID"),
+            session_cwd.clone(),
+        );
+        let mut control = Control::new(hc, session_paths.clone(), caller);
+        control.hook_binary = hook_binary();
+        control.mcp_binary = std::env::current_exe().ok();
+        control.mcp_hint = control.mcp_binary.is_some();
+        control.mcp_tools_override = session_mcp_tools.clone();
+        control.host_agent_args = session_host_args.clone();
+        Ok(Some(control))
+    };
+    let schedule_env = ScheduleEnv {
+        paths: &paths,
+        backend: backend.as_ref(),
+        tempest_binary: current_exe.as_deref(),
+        hc_session_override: hc_override.as_deref(),
+        connect_session: Some(&connect_session),
+        notifier: &notifier,
+        on_host,
+        cwd: &cwd,
+    };
     let browser = tempest_control::browser::BrowserClient::from_env(&paths, on_host, false);
-    let code = cli::run_with_browser(&args, &mut io, &mut connect, Some(browser));
+    let code = cli::run_with_schedule_and_browser(
+        &args,
+        &mut io,
+        &schedule_env,
+        &mut connect,
+        Some(browser),
+    );
     std::process::exit(code);
 }
 

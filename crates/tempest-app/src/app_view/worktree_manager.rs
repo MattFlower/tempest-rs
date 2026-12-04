@@ -30,10 +30,14 @@ pub(super) fn keeps_worktree_manager(command_id: &str) -> bool {
 }
 
 impl AppView {
-    /// Whether Code Review, the Worktree Manager, or Compare Agent Runs covers
-    /// the sidebar, the worktree, the Session panel and the Run pane.
+    /// Whether Code Review, the Worktree Manager, Compare Agent Runs, or
+    /// Scheduled Work covers the sidebar, the worktree, the Session panel and
+    /// the Run pane.
     pub(super) fn is_window_covered(&self) -> bool {
-        self.code_review_open || self.worktree_manager.is_some() || self.fan_out_view.is_some()
+        self.code_review_open
+            || self.worktree_manager.is_some()
+            || self.fan_out_view.is_some()
+            || self.scheduled_work.is_some()
     }
 
     /// Open the manager, or close it.
@@ -54,6 +58,7 @@ impl AppView {
             return;
         }
         self.fan_out_view = None;
+        self.scheduled_work = None;
         let tools = self.pr_tools();
         let (repos, worktrees) = (&self.repos, &self.worktrees);
         let view = cx.new(|cx| WorktreeManagerView::new(repos, worktrees, manager, tools, cx));

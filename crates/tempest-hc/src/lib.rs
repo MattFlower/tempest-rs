@@ -444,6 +444,17 @@ pub fn session_name() -> String {
     session_for(var("TEMPEST_HC_SESSION"), config_dir, usual)
 }
 
+/// The default herdr-core session for a specific Tempest data directory,
+/// computed strictly from `config_dir` and this build's channel — ignoring any
+/// caller `TEMPEST_HC_SESSION` environment override.
+pub fn session_name_for_config_dir(config_dir: &Path) -> String {
+    let dir = real_path(&config_dir.to_string_lossy());
+    let usual = std::env::var("HOME").ok().filter(|value| !value.is_empty()).map(|home| {
+        real_path(&format!("{}/.config/{}", home.trim_end_matches('/'), default_session()))
+    });
+    session_for(None, Some(dir), usual)
+}
+
 /// A directory's path as it really is, whether or not the directory has
 /// been made yet: the same before and after, so that the name taken from
 /// it does not change when the app first writes its settings there.

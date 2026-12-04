@@ -1224,6 +1224,7 @@ impl Control {
                 focus: params.focus,
                 from_agent_id: params.from_agent_id,
                 no_header: params.no_header,
+                ..Default::default()
             })?),
             None => None,
         };
@@ -1456,6 +1457,7 @@ impl Control {
                 focus: false,
                 from_agent_id: params.from_agent_id.clone(),
                 no_header: params.no_header,
+                ..Default::default()
             });
             reservation.consume_one();
 
@@ -1962,6 +1964,8 @@ impl Control {
             (labels::HOOKS_REASON, command.hooks_disabled_reason.clone()),
             (labels::PARENT, parent.clone()),
             (labels::FOCUS, params.focus.then(|| "1".to_owned())),
+            (labels::SCHEDULE, params.schedule_id.clone()),
+            (labels::SCHEDULE_RUN, params.schedule_run_id.clone()),
         ];
         for (name, value) in optional {
             if let Some(value) = value {
@@ -2079,6 +2083,7 @@ impl Control {
                 worktree_path: worktree.path.clone(),
                 terminal_id: Some(terminal_id.clone()),
                 plan_mode: params.plan_mode,
+                permission_mode: params.permission_mode,
                 prompt,
                 model: params.model,
                 effort: params.effort,
@@ -2126,6 +2131,8 @@ impl Control {
             (labels::HOOKS_REASON, command.hooks_disabled_reason.clone()),
             (labels::PARENT, parent.clone()),
             (labels::FOCUS, params.focus.then(|| "1".to_owned())),
+            (labels::SCHEDULE, params.schedule_id.clone()),
+            (labels::SCHEDULE_RUN, params.schedule_run_id.clone()),
         ];
         for (name, value) in optional {
             if let Some(value) = value {
@@ -2965,12 +2972,26 @@ impl Control {
 
     // --- Background sessions ---
 
-    /// Every terminal Tempest has running in herdr-core, agents and shells.
+    /// Every live terminal Tempest has running in herdr-core, agents and shells.
     pub fn sessions(&self) -> Result<Vec<HcTerminal>, ControlError> {
         let ours = BTreeMap::from([(labels::OWNER.to_owned(), "1".to_owned())]);
         Ok(self
             .hc
             .list(&ours)
+            .map_err(hc_error)?
+            .into_iter()
+            .filter(|terminal| self.visible_in_this_core(terminal))
+            .collect())
+    }
+
+    /// Every terminal Tempest owns in herdr-core, INCLUDING finished terminals
+    /// (used for post-launch run-ID reconciliation when an agent exits before a
+    /// timed-out launch reply is reconciled).
+    pub fn all_sessions(&self) -> Result<Vec<HcTerminal>, ControlError> {
+        let ours = BTreeMap::from([(labels::OWNER.to_owned(), "1".to_owned())]);
+        Ok(self
+            .hc
+            .list_all(&ours)
             .map_err(hc_error)?
             .into_iter()
             .filter(|terminal| self.visible_in_this_core(terminal))

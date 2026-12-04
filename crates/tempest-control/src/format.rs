@@ -1,5 +1,10 @@
 //! What the `tempest` command line prints when `--json` is not given.
 
+use tempest_core::schedule::{RunRecord, ScheduleTarget};
+
+use crate::schedule::{
+    RemoveScheduleResult, RunScheduleResult, ScheduleMutationResult, ScheduleSummary,
+};
 use crate::types::{
     AgentInfo, AgentMessagesResult, CreateWorktreeResult, Delivery, FanOutRun, LaunchAgentResult,
     RepoInfo, SendMessageResult, SetWorktreeTitleResult, WaitResult, WaitStatus, WhoamiResult,
@@ -324,6 +329,116 @@ pub fn fan_out_runs(runs: &[FanOutRun]) -> String {
         })
         .collect();
     table(&["ID", "NAME", "REPO", "BASE", "CONTESTANTS"], &rows)
+}
+
+pub fn schedules(items: &[ScheduleSummary]) -> String {
+    if items.is_empty() {
+        return "No schedules configured.".to_owned();
+    }
+    let rows: Vec<Vec<String>> = items
+        .iter()
+        .map(|item| {
+            let s = &item.schedule;
+            let state = if s.enabled { "enabled" } else { "paused" }.to_owned();
+            let target = match &s.target {
+                ScheduleTarget::ExistingWorktree { worktree_path } => worktree_path
+                    .rsplit('/')
+                    .find(|part| !part.is_empty())
+                    .unwrap_or(worktree_path)
+                    .to_owned(),
+                ScheduleTarget::NewWorktree { name_pattern, .. } => {
+                    format!("new:{name_pattern}")
+                }
+            };
+            let last = match &item.last_run {
+                Some(run) => format!("{} ({})", run.outcome.label(), run.trigger.label()),
+                None => "-".to_owned(),
+            };
+            let next = item.next_run_at.clone().unwrap_or_else(|| "-".to_owned());
+            vec![
+                s.id.clone(),
+                s.name.clone(),
+                state,
+                s.agent.to_string(),
+                item.cadence_label.clone(),
+                target,
+                next,
+                last,
+            ]
+        })
+        .collect();
+    table(&["ID", "NAME", "STATE", "AGENT", "WHEN", "TARGET", "NEXT RUN", "LAST RUN"], &rows)
+}
+
+pub fn schedule_mutation(verb: &str, result: &ScheduleMutationResult) -> String {
+    let s = &result.schedule;
+    let state = if s.enabled { "enabled" } else { "paused" };
+    let mut lines = vec![
+        format!("{verb} schedule '{}' ({})", s.name, s.id),
+        format!("  state:      {state}"),
+        format!("  agent:      {} (permissions: {})", s.agent, s.permission_mode.as_str()),
+        format!("  when:       {}", s.cadence.describe()),
+        format!("  launchd:    {}", result.launchd_label),
+    ];
+    if let Some(next) = &result.next_run_at {
+        lines.push(format!("  next run:   {next}"));
+    }
+    if let Some(warning) = &result.permission_warning {
+        lines.push(format!("  warning:    {warning}"));
+    }
+    lines.join("\n")
+}
+
+pub fn schedule_removed(result: &RemoveScheduleResult) -> String {
+    format!(
+        "Removed schedule '{}' ({}) and unloaded {}.",
+        result.name, result.id, result.launchd_label
+    )
+}
+
+pub fn schedule_run(result: &RunScheduleResult) -> String {
+    let r = &result.record;
+    let mut lines = vec![format!(
+        "Schedule '{}' ({}) — {} [{}]",
+        r.schedule_name,
+        r.schedule_id,
+        r.outcome.label(),
+        r.trigger.label()
+    )];
+    if let Some(wt) = &r.worktree_path {
+        lines.push(format!("  worktree: {wt}"));
+    }
+    if let Some(agent_id) = &r.agent_id {
+        lines.push(format!("  agent:    {agent_id}"));
+    }
+    if let Some(warning) = &r.warning {
+        lines.push(format!("  warning:  {warning}"));
+    }
+    if let Some(error) = &r.error {
+        lines.push(format!("  detail:   {error}"));
+    }
+    lines.join("\n")
+}
+
+pub fn schedule_history(records: &[RunRecord]) -> String {
+    if records.is_empty() {
+        return "No scheduled run history yet.".to_owned();
+    }
+    let rows: Vec<Vec<String>> = records
+        .iter()
+        .map(|r| {
+            vec![
+                r.started_at.clone(),
+                r.schedule_name.clone(),
+                r.trigger.label().to_owned(),
+                r.outcome.label().to_owned(),
+                r.agent_id.clone().unwrap_or_else(|| "-".to_owned()),
+                r.worktree_path.clone().unwrap_or_else(|| "-".to_owned()),
+                r.error.clone().or_else(|| r.warning.clone()).unwrap_or_else(|| "-".to_owned()),
+            ]
+        })
+        .collect();
+    table(&["TIME", "SCHEDULE", "TRIGGER", "OUTCOME", "AGENT", "WORKTREE", "DETAIL"], &rows)
 }
 
 pub fn browser_tabs(resp: &tempest_core::browser::protocol::TabsResponse) -> String {

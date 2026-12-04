@@ -883,6 +883,7 @@ fn call_tool(
                 focus: args.flag("focus")?,
                 from_agent_id: None,
                 no_header: args.flag("no_header")?,
+                ..Default::default()
             };
             done(json!({ "agent": connect()?.launch(params)? }))
         }

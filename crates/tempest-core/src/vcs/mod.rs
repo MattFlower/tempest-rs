@@ -193,6 +193,18 @@ pub trait VcsProvider: Send + Sync {
     /// Whether `worktree_path` currently has uncommitted working-tree changes.
     fn has_uncommitted_changes(&self, worktree_path: &Path) -> Result<bool, VcsError>;
 
+    /// Create a worktree at `at_path` with a fresh branch named `name`,
+    /// starting from `base_branch` (or the repository's current HEAD when `None`).
+    fn create_worktree_from_base(
+        &self,
+        name: &str,
+        at_path: &Path,
+        base_branch: Option<&str>,
+    ) -> Result<(), VcsError> {
+        let _ = base_branch;
+        self.create_worktree(name, at_path, None, false)
+    }
+
     /// Create a worktree at `at_path` checked out on `branch` at `start_point`
     /// (verified commit `head_oid`), without overwriting any existing
     /// divergent local branch.

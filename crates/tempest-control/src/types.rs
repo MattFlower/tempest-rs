@@ -2,6 +2,7 @@
 //! wire are camelCase, as in Tempest 2, so `--json` output is unchanged.
 
 use serde::{Deserialize, Serialize};
+use tempest_core::agents::PermissionMode;
 pub use tempest_core::fan_out::{ContestantSpec, FanOutContestant, FanOutRun};
 pub use tempest_core::types::AgentKind;
 pub use tempest_core::vcs::BaseSpec;
@@ -217,11 +218,20 @@ pub struct LaunchAgentParams {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub plan_mode: bool,
+    /// Explicit permission mode for scheduled runs; `None` keeps interactive defaults.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<PermissionMode>,
     pub label: Option<String>,
     pub focus: bool,
     /// The sending agent, for the header on the prompt.
     pub from_agent_id: Option<String>,
     pub no_header: bool,
+    /// Set when launched by Scheduled Work (`tempest.schedule` label).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule_id: Option<String>,
+    /// Set when launched by Scheduled Work (`tempest.schedule-run` label).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule_run_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

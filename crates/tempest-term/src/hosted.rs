@@ -43,6 +43,21 @@ fn new_instance_nonce() -> String {
 /// Lines of history the core replays above the screen on attach.
 const ATTACH_HISTORY: u32 = 5_000;
 
+/// Optional pre-launch lock hook invoked immediately before `SessionHost` calls
+/// `client.run` to start a new hosted terminal. The returned guard is held
+/// until `client.run` finishes registering the terminal in herdr-core; returning
+/// `Err(message)` refuses the launch without starting a process.
+#[derive(Clone)]
+pub struct PreLaunchLock(
+    pub Arc<dyn Fn() -> Result<Box<dyn std::any::Any + Send>, String> + Send + Sync>,
+);
+
+impl std::fmt::Debug for PreLaunchLock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PreLaunchLock(..)")
+    }
+}
+
 /// What a tab wants running.
 #[derive(Clone, Debug, Default)]
 pub struct OpenSpec {
@@ -78,6 +93,10 @@ pub struct OpenSpec {
     /// Keychain consent or changing host state after `open` aborts a
     /// credential-bearing launch before it can dispatch.
     pub launch_guard: Option<(Arc<std::sync::atomic::AtomicU64>, u64)>,
+    /// Optional lock acquired right before `client.run` creates a new hosted
+    /// terminal and held through registration (used to serialize local
+    /// terminal/agent creation against worktree deletion).
+    pub pre_launch_lock: Option<PreLaunchLock>,
 }
 
 enum ConnectOutcome {
@@ -716,6 +735,39 @@ impl SessionHost {
                 labels.insert(LABEL_WORKTREE.to_owned(), spec.worktree.clone());
                 labels.insert(LABEL_KIND.to_owned(), spec.kind.clone());
                 labels.entry(LABEL_INSTANCE.to_owned()).or_insert_with(new_instance_nonce);
+                // Acquire any caller-supplied launch lock (e.g. shared
+                // per-worktree archive lock), validate that the local worktree
+                // directory still exists under the lock, and hold the guard
+                // until `client.run` finishes registering the terminal in core.
+                let _pre_launch_guard = if let Some(lock) = &spec.pre_launch_lock {
+                    Some((lock.0)().map_err(|message| {
+                        ConnectError::Launch(HcError::Refused {
+                            kind: "worktree_archiving".to_owned(),
+                            message,
+                        })
+                    })?)
+                } else {
+                    None
+                };
+                if spec.machine.is_none() && spec.pre_launch_lock.is_some() {
+                    if !spec.worktree.is_empty() && !std::path::Path::new(&spec.worktree).is_dir() {
+                        return Err(ConnectError::Launch(HcError::Refused {
+                            kind: "worktree_not_found".to_owned(),
+                            message: format!(
+                                "Worktree directory no longer exists: {}",
+                                spec.worktree
+                            ),
+                        }));
+                    }
+                    if let Some(cwd) = spec.cwd.as_deref()
+                        && !std::path::Path::new(cwd).is_dir()
+                    {
+                        return Err(ConnectError::Launch(HcError::Refused {
+                            kind: "worktree_not_found".to_owned(),
+                            message: format!("Worktree directory no longer exists: {cwd}"),
+                        }));
+                    }
+                }
                 let term = self
                     .client
                     .run(RunParams {
@@ -728,6 +780,7 @@ impl SessionHost {
                         on: spec.machine.clone(),
                     })
                     .map_err(ConnectError::Launch)?;
+                drop(_pre_launch_guard);
                 // Notify the view right after creation succeeds (before attach)
                 // so a subsequent attach failure cannot falsely roll back a
                 // created process.
@@ -1178,6 +1231,7 @@ mod tests {
             attach_only: false,
             expected_machine_target: None,
             launch_guard: None,
+            pre_launch_lock: None,
         }
     }
 

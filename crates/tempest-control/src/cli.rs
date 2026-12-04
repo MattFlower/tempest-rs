@@ -26,7 +26,8 @@ use crate::schedule::{
 use crate::service::Control;
 use crate::time::iso8601;
 use crate::types::{
-    ControlError, CreateWorktreeParams, ExitCode, LaunchAgentParams, SendMessageParams,
+    ControlError, CreateWorktreeParams, ExitCode, FanOutParams, LaunchAgentParams,
+    SendMessageParams,
 };
 use tempest_core::browser::snapshot::UNTRUSTED_CONTENT_NOTICE;
 
@@ -239,6 +240,28 @@ fn execute(
             let result = connect()?.wait(&target, wait_for, timeout)?;
             io.show(json, &result, format::waited(&result));
             return Ok(result.exit_code);
+        }
+        Command::RunFanOut { prompt, prompt_file, agents, base, name, repo, from, no_header } => {
+            let prompt_text = prompt_of(&Launch { prompt, prompt_file, ..Default::default() }, io)?
+                .unwrap_or_default();
+            let run = connect()?.fan_out(FanOutParams {
+                prompt: prompt_text,
+                contestants: agents,
+                base,
+                name,
+                repo,
+                from_agent_id: from,
+                no_header,
+            })?;
+            io.show(json, &json!({ "ok": true, "run": run }), format::fan_out_run(&run));
+        }
+        Command::RunList { repo } => {
+            let runs = connect()?.fan_out_runs(repo.as_deref())?;
+            io.show(json, &json!({ "ok": true, "runs": runs }), format::fan_out_runs(&runs));
+        }
+        Command::RunShow { id } => {
+            let run = connect()?.fan_out_run(&id)?;
+            io.show(json, &json!({ "ok": true, "run": run }), format::fan_out_run(&run));
         }
         Command::SessionsList => {
             let control = connect()?;

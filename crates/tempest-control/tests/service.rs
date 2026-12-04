@@ -1125,6 +1125,196 @@ fn host_mode_agent_control_launches_messages_shows_pages_and_refuses_worktree_op
 }
 
 #[test]
+fn cli_fan_out_creates_worktrees_runs_prepare_launches_agents_and_enforces_caps() {
+    let Some(scratch) = Scratch::start() else {
+        eprintln!("skipped: hc is not installed");
+        return;
+    };
+
+    // Configure a prepare script and a dedicated worktree root inside the scratch dir.
+    let worktrees_root = scratch.dir.path().join("worktrees");
+    let data = scratch.dir.path().join("data");
+    let agent = scratch.dir.path().join("fake-agent");
+    // Record argv into a file in each worktree so we can verify model, effort, and prompt.
+    let probe_agent = r#"#!/bin/sh
+printf '%s\n' "$@" > .launched-args.tmp && mv .launched-args.tmp .launched-args
+printf '\033]7501;state=idle:app=claude\033\\'
+sleep 30
+"#;
+    std::fs::write(&agent, probe_agent).unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let config = serde_json::json!({
+        "worktreeRoot": worktrees_root,
+        "claudePath": agent,
+        "codexPath": agent,
+        "claudeArgs": [],
+        "codexArgs": [],
+        "maxConcurrentAgents": 4,
+    });
+    std::fs::write(data.join("config.json"), config.to_string()).unwrap();
+
+    let mut setup_ctrl = scratch.control(None);
+    let repo_path = setup_ctrl.manager().repos()[0].path.clone();
+    let mut settings = setup_ctrl.manager().repo_settings(&repo_path);
+    settings.prepare_script = "echo prepared > .prepared-marker".to_owned();
+    setup_ctrl.manager().save_repo_settings(&repo_path, &settings).unwrap();
+
+    // Helper to run the `tempest` CLI entry point against this scratch core.
+    let run_cli = |args: &[&str]| -> (i32, String, String) {
+        let owned: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let mut stdin = &[][..];
+        let mut io = tempest_control::cli::Io { out: &mut out, err: &mut err, stdin: &mut stdin };
+        let mut connect = || Ok(scratch.control(None));
+        let code = tempest_control::cli::run(&owned, &mut io, &mut connect);
+        (code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
+    };
+
+    // Fewer than 2 contestants is refused.
+    let (exit, out, _) =
+        run_cli(&["run", "fan-out", "--prompt", "Fix bug", "--agent", "claude", "--json"]);
+    assert_eq!(exit, 1);
+    let err_json: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(err_json["code"], "too_few_contestants");
+
+    // More than 5 contestants is refused.
+    let (exit, out, _) = run_cli(&[
+        "run", "fan-out", "--prompt", "Fix bug", "--agent", "claude", "--agent", "codex",
+        "--agent", "claude", "--agent", "codex", "--agent", "claude", "--agent", "codex", "--json",
+    ]);
+    assert_eq!(exit, 1);
+    let err_json: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(err_json["code"], "too_many_contestants");
+
+    // Start a real 3-contestant fan-out (including same kind twice with different models).
+    let (exit, out, err) = run_cli(&[
+        "run",
+        "fan-out",
+        "--prompt",
+        "Implement dark mode",
+        "--name",
+        "dark-mode",
+        "--base",
+        "trunk",
+        "--agent",
+        "claude:opus:high",
+        "--agent",
+        "claude:sonnet",
+        "--agent",
+        "codex:gpt-5.3-codex:medium",
+        "--json",
+    ]);
+    assert_eq!(exit, 0, "stderr: {err}\nstdout: {out}");
+    let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(parsed["ok"], true);
+    let run_id = parsed["run"]["id"].as_str().unwrap().to_owned();
+    let base_commit = parsed["run"]["baseCommit"].as_str().unwrap().to_owned();
+    let contestants = parsed["run"]["contestants"].as_array().unwrap();
+    assert_eq!(contestants.len(), 3);
+
+    // Every contestant got its own worktree at the exact same base commit, ran prepare, and launched.
+    for c in contestants {
+        let wt_path = Path::new(c["worktreePath"].as_str().unwrap());
+        assert!(wt_path.is_dir(), "worktree should exist: {}", wt_path.display());
+        assert!(wt_path.join(".prepared-marker").is_file(), "prepare script must run");
+        assert!(c["agentId"].as_str().is_some(), "agent id must be recorded");
+        assert!(c["launchError"].is_null());
+        let head = std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(wt_path)
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8(head.stdout).unwrap().trim(), base_commit);
+    }
+
+    // Verify the stand-in agents actually received the prompt, model, and effort flags.
+    let wt0 = Path::new(contestants[0]["worktreePath"].as_str().unwrap());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !wt0.join(".launched-args").is_file() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let args0 = std::fs::read_to_string(wt0.join(".launched-args")).unwrap();
+    assert!(args0.contains("--model\nopus"), "{args0}");
+    assert!(args0.contains("--effort\nhigh"), "{args0}");
+    assert!(args0.contains("Implement dark mode"), "{args0}");
+
+    // Global cap (4): 3 agents already running, requesting 2 more -> refused!
+    let (exit, out, _) = run_cli(&[
+        "run",
+        "fan-out",
+        "--prompt",
+        "Another task",
+        "--agent",
+        "claude",
+        "--agent",
+        "codex",
+        "--json",
+    ]);
+    assert_eq!(exit, 1);
+    let cap_err: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(cap_err["code"], "agent_cap_exceeded");
+
+    // `tempest run list` and `tempest run show` find the recorded run.
+    let (exit, list_out, _) = run_cli(&["run", "list", "--json"]);
+    assert_eq!(exit, 0);
+    let list_json: serde_json::Value = serde_json::from_str(&list_out).unwrap();
+    assert_eq!(list_json["runs"].as_array().unwrap().len(), 1);
+
+    let (exit, show_out, _) = run_cli(&["run", "show", &run_id, "--json"]);
+    assert_eq!(exit, 0);
+    let show_json: serde_json::Value = serde_json::from_str(&show_out).unwrap();
+    assert_eq!(show_json["run"]["name"], "dark-mode");
+
+    // SSH host context refuses fan-out clearly.
+    let host_caller = Caller {
+        agent_id: None,
+        worktree_path: Some("ssh://buildbox/srv/app".into()),
+        cwd: "/srv/app".into(),
+        hc_terminal: None,
+        host: Some(tempest_control::service::HostContext {
+            machine: "buildbox".into(),
+            folder: "/srv/app".into(),
+        }),
+    };
+    let mut host_ctrl = Control::new(
+        HcClient::connect_socket(&scratch.socket).unwrap(),
+        Paths::new(data),
+        host_caller,
+    );
+    let host_err = host_ctrl
+        .fan_out(tempest_control::types::FanOutParams {
+            prompt: "hi".into(),
+            contestants: tempest_core::fan_out::ContestantSpec::defaults(),
+            base: tempest_core::vcs::BaseSpec::Trunk,
+            name: None,
+            repo: None,
+            from_agent_id: None,
+            no_header: false,
+        })
+        .unwrap_err();
+    assert_eq!(code(host_err), "unsupported_on_host");
+    assert_eq!(code(host_ctrl.fan_out_runs(None).unwrap_err()), "unsupported_on_host");
+    assert_eq!(code(host_ctrl.fan_out_run(&run_id).unwrap_err()), "unsupported_on_host");
+
+    // Legacy SSH path-only caller (worktree_path starts with ssh://, host: None)
+    // must also be refused across fan_out, run list, and run show.
+    let path_only_host = Caller {
+        agent_id: None,
+        worktree_path: Some("ssh://buildbox/srv/app".into()),
+        cwd: "/srv/app".into(),
+        hc_terminal: None,
+        host: None,
+    };
+    let mut path_host_ctrl = Control::new(
+        HcClient::connect_socket(&scratch.socket).unwrap(),
+        Paths::new(scratch.dir.path().join("data")),
+        path_only_host,
+    );
+    assert_eq!(code(path_host_ctrl.fan_out_runs(None).unwrap_err()), "unsupported_on_host");
+    assert_eq!(code(path_host_ctrl.fan_out_run(&run_id).unwrap_err()), "unsupported_on_host");
+}
+
+#[test]
 fn create_worktree_from_pr_and_issue_with_worktreeinclude() {
     let Some(scratch) = Scratch::start() else {
         eprintln!("skipped: hc is not installed");
@@ -2386,4 +2576,230 @@ while True:
     let _ = scratch.client.remove_machine(machine);
     let _ = far1_client.stop_server();
     let _ = far2_client.stop_server();
+}
+
+#[test]
+fn keep_local_agent_scope_ignores_remote_same_path_and_archive_lock_blocks_launch() {
+    let Some(scratch) = Scratch::start() else {
+        eprintln!("skipped: hc is not installed");
+        return;
+    };
+    let hc_bin = tempest_core::config::PathResolver::default().resolve("hc", None).unwrap();
+    let far_root = tempfile::Builder::new().prefix("tck").tempdir_in("/tmp").unwrap();
+    let far_name = format!("far-keep-{}", std::process::id());
+    let started_far = std::process::Command::new(&hc_bin)
+        .args(["server", "start"])
+        .env("HC_SESSION", &far_name)
+        .env("XDG_STATE_HOME", far_root.path())
+        .env_remove("XDG_RUNTIME_DIR")
+        .env_remove("HC_SOCKET")
+        .output()
+        .unwrap();
+    assert!(started_far.status.success());
+    let far_socket =
+        far_root.path().join("herdr-core").join(&far_name).join(format!("{far_name}.sock"));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let far_client = loop {
+        match HcClient::connect_socket(&far_socket) {
+            Ok(client) => break client,
+            Err(error) => assert!(Instant::now() < deadline, "{error}"),
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let link = far_root.path().join("link.sh");
+    std::fs::write(
+        &link,
+        format!(
+            "unset XDG_RUNTIME_DIR HC_SOCKET HC_SESSION\nXDG_STATE_HOME={} exec sh -c \"$1\"\n",
+            far_root.path().display(),
+        ),
+    )
+    .unwrap();
+    let far_machine = "keepbox";
+    scratch
+        .client
+        .add_machine_via(&format!("sh {}", link.display()), far_machine, Some(&far_name))
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if scratch
+            .client
+            .machines()
+            .is_ok_and(|ms| ms.iter().any(|m| m.name == far_machine && m.is_connected()))
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // Set up a real local repo + stand-in claude binary in scratch data.
+    let data = scratch.dir.path().join("data");
+    let repo = scratch.dir.path().join("repo");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&repo).unwrap();
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["config", "user.name", "Test"],
+        &["config", "user.email", "t@example.com"],
+        &["config", "commit.gpgsign", "false"],
+    ] {
+        assert!(
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    std::fs::write(repo.join("a.txt"), "hello\n").unwrap();
+    assert!(
+        std::process::Command::new("git")
+            .args(["add", "-A"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        std::process::Command::new("git")
+            .args(["commit", "-q", "-m", "init"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let fake_claude = scratch.dir.path().join("fake-claude.sh");
+    std::fs::write(&fake_claude, "#!/bin/sh\nsleep 30\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let paths = Paths::new(&data);
+    let wt_path = repo.canonicalize().unwrap().to_string_lossy().into_owned();
+    std::fs::write(
+        paths.config_file(),
+        serde_json::json!({
+            "agents": { "claude": { "binaryPath": fake_claude } }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut mgr = tempest_core::worktree::WorktreeManager::load(
+        paths.clone(),
+        tempest_core::config::PathResolver::default(),
+        &|_| false,
+    );
+    mgr.add_repo(&wt_path).unwrap();
+
+    let shared_agent_id = "shared-keep-agent";
+    // 1. Start a federated REMOTE terminal carrying the EXACT same local worktree path.
+    let remote_term = scratch
+        .client
+        .run(tempest_hc::RunParams {
+            argv: vec!["/bin/sh".into(), "-c".into(), "sleep 30".into()],
+            cwd: Some("/tmp".into()),
+            labels: std::collections::BTreeMap::from([
+                (tempest_hc::labels::OWNER.to_owned(), "1".to_owned()),
+                (tempest_hc::labels::TERMINAL.to_owned(), shared_agent_id.to_owned()),
+                (tempest_hc::labels::WORKTREE.to_owned(), wt_path.clone()),
+                (tempest_hc::labels::KIND.to_owned(), "claude".to_owned()),
+                (tempest_hc::labels::STATUS.to_owned(), "working".to_owned()),
+            ]),
+            cols: 80,
+            rows: 24,
+            on: Some(far_machine.into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(remote_term.address.contains('/'));
+
+    let mut ctrl = Control::new(scratch.client.clone(), paths.clone(), Caller::default());
+    assert!(
+        !ctrl.has_live_local_agent_in_worktree(&wt_path).unwrap(),
+        "remote federated terminal sharing the same path must NOT match local cleanup scope"
+    );
+
+    // 2. Start a LOCAL live agent in the same worktree (even marked `idle` and
+    //    sharing the remote agent's terminal ID).
+    let local_term = scratch
+        .client
+        .run(tempest_hc::RunParams {
+            argv: vec!["/bin/sh".into(), "-c".into(), "sleep 30".into()],
+            cwd: Some(wt_path.clone()),
+            labels: std::collections::BTreeMap::from([
+                (tempest_hc::labels::OWNER.to_owned(), "1".to_owned()),
+                (tempest_hc::labels::TERMINAL.to_owned(), shared_agent_id.to_owned()),
+                (tempest_hc::labels::WORKTREE.to_owned(), wt_path.clone()),
+                (tempest_hc::labels::KIND.to_owned(), "claude".to_owned()),
+                (tempest_hc::labels::STATUS.to_owned(), "idle".to_owned()),
+            ]),
+            cols: 80,
+            rows: 24,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(
+        ctrl.has_live_local_agent_in_worktree(&wt_path).unwrap(),
+        "any live local coding agent (even idle) must fail closed for local cleanup"
+    );
+
+    // 3. Stop the local terminal; remote terminal stays alive and local check clears.
+    scratch.client.kill(&local_term.address).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while ctrl.has_live_local_agent_in_worktree(&wt_path).unwrap() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(!ctrl.has_live_local_agent_in_worktree(&wt_path).unwrap());
+    let remote_still_live = scratch
+        .client
+        .list_all(&std::collections::BTreeMap::from([(
+            tempest_hc::labels::OWNER.to_owned(),
+            "1".to_owned(),
+        )]))
+        .unwrap()
+        .into_iter()
+        .any(|t| t.address == remote_term.address && t.is_live());
+    assert!(remote_still_live, "remote terminal must remain untouched");
+
+    // 4. While Keep holds the exclusive per-worktree archive lock, `Control::launch`
+    //    into that worktree is refused with `worktree_archiving`.
+    let archive_lock =
+        tempest_core::fan_out::acquire_worktree_archive_lock(&paths, &wt_path).unwrap();
+    let blocked = ctrl
+        .launch(LaunchAgentParams {
+            agent: Some(AgentKind::Claude),
+            worktree: Some(wt_path.clone()),
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert_eq!(code(blocked), "worktree_archiving");
+
+    // 5. Releasing the archive lock allows `Control::launch` to succeed, and
+    //    `has_live_local_agent_in_worktree` immediately observes the new agent.
+    drop(archive_lock);
+    let launched = ctrl
+        .launch(LaunchAgentParams {
+            agent: Some(AgentKind::Claude),
+            worktree: Some(wt_path.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(ctrl.has_live_local_agent_in_worktree(&wt_path).unwrap());
+
+    // Cleanup
+    for t in scratch
+        .client
+        .list_all(&std::collections::BTreeMap::from([(
+            tempest_hc::labels::TERMINAL.to_owned(),
+            launched.id,
+        )]))
+        .unwrap_or_default()
+    {
+        let _ = scratch.client.kill(&t.address);
+    }
+    let _ = scratch.client.kill(&remote_term.address);
+    let _ = scratch.client.remove_machine(far_machine);
+    let _ = far_client.stop_server();
 }

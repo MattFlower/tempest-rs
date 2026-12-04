@@ -292,6 +292,7 @@ pub(crate) struct HunkUiBridge<V: 'static> {
     pub is_binary: bool,
     pub is_non_utf8: bool,
     pub is_conflict: bool,
+    pub whole_file_only_reason: Option<String>,
     pub busy: bool,
     pub hunks: Arc<Vec<PatchHunk>>,
     pub row_meta: Arc<Vec<PatchRowMeta>>,
@@ -311,6 +312,7 @@ impl<V: 'static> Clone for HunkUiBridge<V> {
             is_binary: self.is_binary,
             is_non_utf8: self.is_non_utf8,
             is_conflict: self.is_conflict,
+            whole_file_only_reason: self.whole_file_only_reason.clone(),
             busy: self.busy,
             hunks: self.hunks.clone(),
             row_meta: self.row_meta.clone(),
@@ -1701,20 +1703,23 @@ impl LocalDiffComments {
         let is_binary = hunks.as_ref().is_some_and(|h| h.is_binary);
         let is_non_utf8 = hunks.as_ref().is_some_and(|h| h.is_non_utf8);
         let is_conflict = hunks.as_ref().is_some_and(|h| h.is_conflict);
-        let empty_text = if is_binary {
-            "Binary file — stage, unstage, or discard the whole file instead."
+        let whole_file_reason = hunks.as_ref().and_then(|h| h.whole_file_only_reason.clone());
+        let empty_text: String = if is_binary {
+            "Binary file — stage, unstage, or discard the whole file instead.".to_owned()
         } else if is_non_utf8 {
-            "Non-UTF-8 file — stage, unstage, or discard the whole file instead."
+            "Non-UTF-8 file — stage, unstage, or discard the whole file instead.".to_owned()
         } else if is_conflict {
-            "Merge conflicts — resolve conflicts before staging or discarding hunks."
+            "Merge conflicts — resolve conflicts before staging or discarding hunks.".to_owned()
+        } else if let Some(reason) = whole_file_reason {
+            reason
         } else if shown.empty {
-            "Nothing to show for this file"
+            "Nothing to show for this file".to_owned()
         } else {
-            "No differences"
+            "No differences".to_owned()
         };
         let body: AnyElement = if shown.prepared.rows.is_empty() {
             if placed.unplaced.is_empty() {
-                message(empty_text.to_owned(), false)
+                message(empty_text, false)
             } else {
                 let render_ctx = LocalRenderCtx {
                     file_path: Rc::<str>::from(shown.path.as_str()),

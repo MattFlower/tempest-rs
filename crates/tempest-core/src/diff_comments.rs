@@ -426,7 +426,8 @@ fn read_contained_regular_file_bytes_inner(
                 (max_bytes / (1024 * 1024)).max(1)
             ));
         }
-        let executable = meta.permissions().mode() & 0o111 != 0;
+        // Match Git's own executable-bit semantics (owner execute `0o100`).
+        let executable = meta.permissions().mode() & 0o100 != 0;
         let mut buf = Vec::with_capacity((meta.len() as usize).min(max_bytes as usize));
         file.take(max_bytes + 1)
             .read_to_end(&mut buf)

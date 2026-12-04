@@ -31,7 +31,7 @@ use tempest_core::vim;
 use serde_json::Value;
 use tempest_lsp::edits::{EditHunk, diff_hunks, map_offset};
 
-use crate::host_fs::{HostFs, RemoteStamp, RemoteWriteError};
+use crate::host_fs::{HostFs, RemoteReadError, RemoteStamp, RemoteWriteError};
 use crate::lsp::{DocumentSync, LspContext, LspFormat, Provider, file_uri, uri_path};
 use crate::theme;
 
@@ -203,7 +203,22 @@ pub(super) enum FileStore {
 #[derive(Clone, PartialEq, Eq)]
 enum FileStamp {
     Local(SystemTime),
+    /// Confirmed absent on disk (e.g. after discarding an untracked file).
+    /// Saving uses exclusive creation (`create_new(true)`) so a file recreated
+    /// externally before Save is never silently overwritten.
+    LocalMissing,
     Remote(RemoteStamp),
+    /// Confirmed absent on the remote host; saving passes `"MISSING"` so an
+    /// externally recreated file triggers `ChangedOnDisk`.
+    RemoteMissing,
+}
+
+enum ReloadRead {
+    Ok(String, Option<FileStamp>),
+    /// Confirmed absent (`NotFound`) on disk or remote host.
+    Missing,
+    /// Transient transport error, permission failure, binary/oversized file, etc.
+    Error(String),
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -219,6 +234,25 @@ impl FileStore {
             FileStore::Remote { host, remote_path } => match host.read_file(remote_path) {
                 Ok((text, stamp)) => (Ok(text), Some(FileStamp::Remote(stamp))),
                 Err(error) => (Err(error), None),
+            },
+        }
+    }
+
+    fn read_for_reload(&self) -> ReloadRead {
+        match self {
+            FileStore::Local(path) => match read(path) {
+                Ok(text) => ReloadRead::Ok(text, modified(path).map(FileStamp::Local)),
+                Err(error) => match std::fs::symlink_metadata(path) {
+                    Err(meta_err) if meta_err.kind() == std::io::ErrorKind::NotFound => {
+                        ReloadRead::Missing
+                    }
+                    _ => ReloadRead::Error(error),
+                },
+            },
+            FileStore::Remote { host, remote_path } => match host.read_file_checked(remote_path) {
+                Ok((text, stamp)) => ReloadRead::Ok(text, Some(FileStamp::Remote(stamp))),
+                Err(RemoteReadError::Missing) => ReloadRead::Missing,
+                Err(RemoteReadError::Other(error)) => ReloadRead::Error(error),
             },
         }
     }
@@ -239,6 +273,21 @@ impl FileStore {
     ) -> Result<Option<FileStamp>, SaveError> {
         match self {
             FileStore::Local(path) => {
+                if matches!(known, Some(FileStamp::LocalMissing)) {
+                    use std::io::Write as _;
+                    return match std::fs::OpenOptions::new().write(true).create_new(true).open(path)
+                    {
+                        Ok(mut file) => file
+                            .write_all(bytes)
+                            .and_then(|()| file.sync_all())
+                            .map(|()| modified(path).map(FileStamp::Local))
+                            .map_err(|error| SaveError::Write(error.to_string())),
+                        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                            Err(SaveError::ChangedOnDisk(modified(path).map(FileStamp::Local)))
+                        }
+                        Err(error) => Err(SaveError::Write(error.to_string())),
+                    };
+                }
                 let now = modified(path).map(FileStamp::Local);
                 if now.is_some() && known.is_some() && now.as_ref() != known {
                     return Err(SaveError::ChangedOnDisk(now));
@@ -250,6 +299,7 @@ impl FileStore {
             FileStore::Remote { host, remote_path } => {
                 let expected = match known {
                     Some(FileStamp::Remote(stamp)) => Some(stamp.cksum.as_str()),
+                    Some(FileStamp::RemoteMissing) => Some("MISSING"),
                     _ => None,
                 };
                 match host.write_file_checked(remote_path, bytes, expected) {
@@ -1151,10 +1201,12 @@ impl EditorView {
         }
         let changed = match (&polled, &self.disk) {
             (PollStamp::Local(now), Some(FileStamp::Local(known))) => now != known,
+            (PollStamp::Local(_), Some(FileStamp::LocalMissing)) => true,
             (PollStamp::Local(_), None) => true,
             (PollStamp::RemoteStat(now), Some(FileStamp::Remote(known))) => {
                 known.stat.as_deref() != Some(now.as_str())
             }
+            (PollStamp::RemoteStat(now), Some(FileStamp::RemoteMissing)) => now != "missing",
             (PollStamp::RemoteStat(_), None) => false,
             _ => false,
         };
@@ -1162,6 +1214,9 @@ impl EditorView {
             return;
         }
         match (&polled, &mut self.disk) {
+            // Keep expected-absent stamps intact until the user reloads or
+            // acknowledges, so Save still detects external recreation.
+            (_, Some(FileStamp::LocalMissing | FileStamp::RemoteMissing)) => {}
             (PollStamp::Local(now), slot) => *slot = Some(FileStamp::Local(*now)),
             (PollStamp::RemoteStat(now), Some(FileStamp::Remote(stamp))) => {
                 stamp.stat = Some(now.clone());
@@ -1194,8 +1249,8 @@ impl EditorView {
         };
         let store = self.store.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let (text, stamp) =
-                cx.background_executor().spawn(async move { store.read_with_stamp() }).await;
+            let loaded =
+                cx.background_executor().spawn(async move { store.read_for_reload() }).await;
             let _ = this.update_in(cx, |this, window, cx| {
                 // Typed in while the file was being read: what was typed
                 // stays, and the user is asked, as for any unsaved change.
@@ -1211,21 +1266,39 @@ impl EditorView {
                 let Content::Ready(state) = &this.content else {
                     return;
                 };
-                let Ok(text) = text else {
-                    // The file was removed or became unreadable on disk (for
-                    // instance, after discarding an untracked file). Keep the
-                    // buffer visible so no text is silently lost, flag it as
-                    // changed on disk, mark it dirty so saving recreates it,
-                    // and refresh the VCS baseline markers.
-                    this.changed_on_disk = true;
-                    this.disk = None;
-                    if !this.dirty {
-                        this.dirty = true;
-                        cx.emit(EditorViewEvent::DirtyChanged);
+                let (text, stamp) = match loaded {
+                    ReloadRead::Ok(text, stamp) => (text, stamp),
+                    ReloadRead::Missing => {
+                        // Confirmed absent on disk (for instance, after
+                        // discarding an untracked file). Keep the buffer visible
+                        // so no text is silently lost, record an explicit
+                        // missing stamp so Save refuses to overwrite any file
+                        // recreated externally in the meantime, and mark dirty.
+                        this.changed_on_disk = true;
+                        this.disk = Some(if this.store.is_remote() {
+                            FileStamp::RemoteMissing
+                        } else {
+                            FileStamp::LocalMissing
+                        });
+                        this.notice =
+                            Some("This file was removed on disk. Save to recreate it.".to_owned());
+                        if !this.dirty {
+                            this.dirty = true;
+                            cx.emit(EditorViewEvent::DirtyChanged);
+                        }
+                        this.refresh_baseline(cx);
+                        cx.notify();
+                        return;
                     }
-                    this.refresh_baseline(cx);
-                    cx.notify();
-                    return;
+                    ReloadRead::Error(err) => {
+                        // Transient read/transport/permission/binary error:
+                        // preserve `this.disk` and `this.dirty` so a later Save
+                        // still checks conflict against the last known stamp.
+                        this.changed_on_disk = true;
+                        this.notice = Some(format!("Could not reload from disk: {err}"));
+                        cx.notify();
+                        return;
+                    }
                 };
                 if stamp.is_some() {
                     this.disk = stamp;
@@ -1680,7 +1753,11 @@ impl EditorView {
                     }
                     Err(SaveError::MissingOnDisk) => {
                         this.conflicts += 1;
-                        this.disk = None;
+                        this.disk = Some(if this.store.is_remote() {
+                            FileStamp::RemoteMissing
+                        } else {
+                            FileStamp::LocalMissing
+                        });
                         this.changed_on_disk = true;
                         this.notice = Some(
                             "Not saved: the file was removed on disk. Save again to recreate it."
@@ -2442,7 +2519,9 @@ impl Render for EditorView {
                             this.changed_on_disk = false;
                             // User acknowledged the external change: allow the next
                             // save to overwrite with this buffer.
-                            if this.store.is_remote() {
+                            if this.store.is_remote()
+                                || matches!(this.disk, Some(FileStamp::LocalMissing))
+                            {
                                 this.disk = None;
                             }
                             cx.notify();
@@ -3113,5 +3192,38 @@ mod tests {
             pasted_ranges(&[(edit(9, 9, 11), after1), (edit(0, 0, 2), after2)]),
             vec![0..2, 11..13]
         );
+    }
+
+    #[test]
+    fn reload_distinguishes_read_error_from_deletion_and_guards_recreation_on_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("doc.txt");
+        std::fs::write(&file, "initial\n").unwrap();
+        let store = FileStore::Local(file.clone());
+
+        let (initial, stamp0) = store.read_with_stamp();
+        assert_eq!(initial.unwrap(), "initial\n");
+        assert!(stamp0.is_some());
+
+        // Replacing the file with binary content yields `ReloadRead::Error`, NOT `Missing`.
+        std::fs::write(&file, [0u8, 1, 2, 3]).unwrap();
+        assert!(matches!(store.read_for_reload(), ReloadRead::Error(_)));
+
+        // Removing the file yields `ReloadRead::Missing`.
+        std::fs::remove_file(&file).unwrap();
+        assert!(matches!(store.read_for_reload(), ReloadRead::Missing));
+
+        // If another process recreates the file before Save, saving with
+        // `FileStamp::LocalMissing` refuses to overwrite it (`ChangedOnDisk`).
+        std::fs::write(&file, "created externally\n").unwrap();
+        let conflict = store.save_bytes(b"my buffer\n", Some(&FileStamp::LocalMissing));
+        assert!(matches!(conflict, Err(SaveError::ChangedOnDisk(_))));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "created externally\n");
+
+        // When the file is genuinely absent, saving with `LocalMissing` recreates it.
+        std::fs::remove_file(&file).unwrap();
+        let saved = store.save_bytes(b"my buffer\n", Some(&FileStamp::LocalMissing));
+        assert!(saved.is_ok());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "my buffer\n");
     }
 }

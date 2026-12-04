@@ -321,8 +321,15 @@ impl AppView {
             cx.notify();
             return;
         }
-        if !self.vcs_mode.contains(&path) {
+        let was_visible = self.vcs_mode.contains(&path);
+        if !was_visible {
             self.show_vcs_view(&path, window, cx);
+            // Never stage, unstage, or discard a stale cached hunk while the
+            // Git view was hidden; bring the Git view into focus first so the
+            // user can see the refreshed diff before mutating it.
+            if !matches!(command_id, "vcs.next-hunk" | "vcs.prev-hunk") {
+                return;
+            }
         }
         let Some(view) = self.git_views.get(&path).cloned() else {
             return;
@@ -780,6 +787,41 @@ mod tests {
                         && ed.is_dirty()
                         && ed.text(cx) == "unsaved local edits\n"
                 })
+        });
+    }
+
+    #[gpui_kit::test]
+    fn hunk_mutation_command_while_git_view_hidden_opens_view_without_mutating(
+        cx: &mut TestAppContext,
+    ) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        std::fs::write(scratch.repo.join("a.txt"), "one\ntwo\n").unwrap();
+        git(&scratch.repo, &["add", "a.txt"]);
+        git(&scratch.repo, &["commit", "-q", "-m", "base"]);
+        std::fs::write(scratch.repo.join("a.txt"), "one\nTWO\n").unwrap();
+
+        let git_view = open_git_view(&view, &scratch.worktree, cx);
+        eventually(cx, "a.txt listed", |cx| {
+            git_view.read_with(cx, |gv, _| gv.has_status_file_for_test("a.txt", false))
+        });
+        git_view.update(cx, |gv, cx| gv.select_file_for_test("a.txt", false, cx));
+        eventually(cx, "a.txt loaded", |cx| {
+            git_view.read_with(cx, |gv, _| gv.hunk_count_for_test() == 1)
+        });
+
+        // Leave Git view so it is hidden behind the workspace pane.
+        view.update_in(cx, |app, window, cx| app.run_command("terminal-view", window, cx));
+        cx.run_until_parked();
+
+        // First `vcs.stage-hunk` while hidden only opens Git view — must NOT stage!
+        view.update_in(cx, |app, window, cx| app.run_command("vcs.stage-hunk", window, cx));
+        cx.run_until_parked();
+        assert!(!git_view.read_with(cx, |gv, _| gv.has_status_file_for_test("a.txt", true)));
+
+        // Second `vcs.stage-hunk` once Git view is visible stages the hunk.
+        view.update_in(cx, |app, window, cx| app.run_command("vcs.stage-hunk", window, cx));
+        eventually(cx, "a.txt staged once visible", |cx| {
+            git_view.read_with(cx, |gv, _| gv.has_status_file_for_test("a.txt", true))
         });
     }
 }

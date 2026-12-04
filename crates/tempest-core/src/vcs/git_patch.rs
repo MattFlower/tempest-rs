@@ -55,9 +55,39 @@ pub enum HunkActionError {
     /// Conflicted (unmerged) files must be resolved before partial staging/discarding.
     #[error("Resolve merge conflicts in this file before staging or discarding hunks.")]
     MergeConflict,
+    /// File requires whole-file staging/discarding (e.g. Git clean filter or
+    /// working-tree-encoding on an untracked file).
+    #[error("{0}")]
+    WholeFileOnly(String),
     /// Any other Git, validation, or I/O failure.
     #[error("{0}")]
     Vcs(#[from] VcsError),
+}
+
+/// How to restore a saved discard backup patch back to its original worktree.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RestoreTarget {
+    /// Local worktree directory path.
+    Local(String),
+    /// Remote SSH host with a verified SSH target (`user@host` or `user@host:port`)
+    /// from herdr-core (never the local herdr-core alias), plus the remote worktree path.
+    Ssh { target: String, remote_root: String },
+    /// Remote herdr-core machine reached through a non-SSH transport (`via`
+    /// command) or whose SSH target could not be verified.
+    HerdrMachine { machine: String, remote_root: String },
+}
+
+/// Git attribute flags evaluated for an untracked working-tree file.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UntrackedPatchOptions {
+    /// True when `.gitattributes` sets `-diff` (or `binary`).
+    pub force_binary: bool,
+    /// True when Git normalizes CRLF -> LF into the index on `git add`
+    /// (`text`, `text=auto`, `eol=lf`/`crlf`, `crlf`, or `core.autocrlf`).
+    pub clean_eol_lf: bool,
+    /// Present when `.gitattributes` configures a `filter` or
+    /// `working-tree-encoding` whose clean conversion cannot be bypassed.
+    pub whole_file_only_reason: Option<String>,
 }
 
 impl HunkActionError {
@@ -184,6 +214,12 @@ pub struct ParsedFilePatch {
     pub is_binary: bool,
     pub is_non_utf8: bool,
     pub is_conflict: bool,
+    /// True when an untracked file's `.gitattributes` / `core.autocrlf` clean
+    /// conversion normalizes CRLF -> LF on `git add`.
+    pub clean_eol_lf: bool,
+    /// Present when partial operations are refused for this file (e.g. a Git
+    /// clean filter or `working-tree-encoding` on an untracked file).
+    pub whole_file_only_reason: Option<String>,
     pub file_mode: Option<String>,
     pub old_mode: Option<String>,
     pub new_mode: Option<String>,
@@ -388,16 +424,24 @@ fn section_paths(section: &str) -> (Option<String>, Option<String>, bool) {
 }
 
 /// Construct a [`ParsedFilePatch`] for an untracked file directly from its
-/// safely read raw bytes and POSIX mode (`"100644"` or `"100755"`), without
-/// shelling out to `git diff --no-index` against an unchecked working path.
+/// safely read raw bytes, POSIX mode (`"100644"` or `"100755"`), and evaluated
+/// Git attributes, without shelling out to `git diff --no-index` against an
+/// unchecked working path.
 pub fn build_untracked_file_patch(
     path: &str,
     bytes: &[u8],
     mode: &str,
+    opts: &UntrackedPatchOptions,
 ) -> Result<ParsedFilePatch, VcsError> {
     let mut fp_hasher = Sha256::new();
     fp_hasher.update(b"untracked\0");
     fp_hasher.update(mode.as_bytes());
+    fp_hasher.update(b"\0");
+    fp_hasher.update(if opts.force_binary { b"1" } else { b"0" });
+    fp_hasher.update(if opts.clean_eol_lf { b"1" } else { b"0" });
+    if let Some(reason) = &opts.whole_file_only_reason {
+        fp_hasher.update(reason.as_bytes());
+    }
     fp_hasher.update(b"\0");
     fp_hasher.update(bytes);
     let digest = fp_hasher.finalize();
@@ -407,9 +451,9 @@ pub fn build_untracked_file_patch(
         let _ = write!(&mut fingerprint, "{byte:02x}");
     }
 
-    // Treat any file containing a NUL byte as binary so unified patch lines
-    // never attempt to represent NUL-containing content.
-    let is_binary = bytes.contains(&0);
+    // Respect `-diff` / `binary` in `.gitattributes`, and treat any file
+    // containing a NUL byte as binary.
+    let is_binary = opts.force_binary || bytes.contains(&0);
     if is_binary {
         return Ok(ParsedFilePatch {
             path: path.to_owned(),
@@ -421,6 +465,29 @@ pub fn build_untracked_file_patch(
             is_binary: true,
             is_non_utf8: false,
             is_conflict: false,
+            clean_eol_lf: false,
+            whole_file_only_reason: None,
+            file_mode: Some(mode.to_owned()),
+            old_mode: None,
+            new_mode: None,
+            hunks: Vec::new(),
+            fingerprint,
+        });
+    }
+
+    if let Some(reason) = &opts.whole_file_only_reason {
+        return Ok(ParsedFilePatch {
+            path: path.to_owned(),
+            old_path: None,
+            is_new_file: true,
+            is_untracked: true,
+            is_deleted_file: false,
+            is_renamed: false,
+            is_binary: false,
+            is_non_utf8: false,
+            is_conflict: false,
+            clean_eol_lf: opts.clean_eol_lf,
+            whole_file_only_reason: Some(reason.clone()),
             file_mode: Some(mode.to_owned()),
             old_mode: None,
             new_mode: None,
@@ -440,6 +507,8 @@ pub fn build_untracked_file_patch(
             is_binary: false,
             is_non_utf8: true,
             is_conflict: false,
+            clean_eol_lf: false,
+            whole_file_only_reason: None,
             file_mode: Some(mode.to_owned()),
             old_mode: None,
             new_mode: None,
@@ -459,6 +528,8 @@ pub fn build_untracked_file_patch(
             is_binary: false,
             is_non_utf8: false,
             is_conflict: false,
+            clean_eol_lf: opts.clean_eol_lf,
+            whole_file_only_reason: None,
             file_mode: Some(mode.to_owned()),
             old_mode: None,
             new_mode: None,
@@ -501,6 +572,8 @@ pub fn build_untracked_file_patch(
         is_binary: false,
         is_non_utf8: false,
         is_conflict: false,
+        clean_eol_lf: opts.clean_eol_lf,
+        whole_file_only_reason: None,
         file_mode: Some(mode.to_owned()),
         old_mode: None,
         new_mode: None,
@@ -536,6 +609,8 @@ pub fn parse_file_patch_bytes(
             is_binary: false,
             is_non_utf8: true,
             is_conflict: false,
+            clean_eol_lf: false,
+            whole_file_only_reason: None,
             file_mode: None,
             old_mode: None,
             new_mode: None,
@@ -567,6 +642,8 @@ pub fn parse_file_patch_checked(
             is_binary: false,
             is_non_utf8: false,
             is_conflict: true,
+            clean_eol_lf: false,
+            whole_file_only_reason: None,
             file_mode: None,
             old_mode: None,
             new_mode: None,
@@ -576,18 +653,17 @@ pub fn parse_file_patch_checked(
     }
 
     let sections = split_diff_sections(raw_diff);
-    let matched = sections
-        .iter()
-        .copied()
-        .find(|section| {
-            let (old, new, deleted) = section_paths(section);
-            if deleted {
-                old.as_deref() == Some(target_path) || new.as_deref() == Some(target_path)
-            } else {
-                new.as_deref() == Some(target_path)
-            }
-        })
-        .or_else(|| (sections.len() == 1).then(|| sections[0]));
+    // Require an exact match for `target_path` — never fall back to an
+    // unrelated single section (for instance, when a stale rename `A -> B`
+    // query returns an independent modification to `A`).
+    let matched = sections.iter().copied().find(|section| {
+        let (old, new, deleted) = section_paths(section);
+        if deleted {
+            old.as_deref() == Some(target_path) || new.as_deref() == Some(target_path)
+        } else {
+            new.as_deref() == Some(target_path)
+        }
+    });
 
     let Some(section) = matched else {
         return Ok(ParsedFilePatch {
@@ -600,6 +676,8 @@ pub fn parse_file_patch_checked(
             is_binary: false,
             is_non_utf8: false,
             is_conflict: false,
+            clean_eol_lf: false,
+            whole_file_only_reason: None,
             file_mode: None,
             old_mode: None,
             new_mode: None,
@@ -797,6 +875,8 @@ pub fn parse_file_patch_checked(
         is_binary,
         is_non_utf8: false,
         is_conflict: false,
+        clean_eol_lf: false,
+        whole_file_only_reason: None,
         file_mode,
         old_mode,
         new_mode,
@@ -817,6 +897,8 @@ pub fn parse_file_patch(raw_diff: &str, target_path: &str) -> ParsedFilePatch {
         is_binary: false,
         is_non_utf8: false,
         is_conflict: false,
+        clean_eol_lf: false,
+        whole_file_only_reason: None,
         file_mode: None,
         old_mode: None,
         new_mode: None,
@@ -834,7 +916,12 @@ pub fn parse_file_patch(raw_diff: &str, target_path: &str) -> ParsedFilePatch {
 /// `diff::unified`); instead, row 0 carries `header_before: Some(0)` so the
 /// viewer renders the hunk header bar directly above it.
 pub fn to_diff_rows(patch: &ParsedFilePatch) -> (Vec<Row>, Vec<PatchRowMeta>) {
-    if patch.is_binary || patch.is_non_utf8 || patch.is_conflict || patch.hunks.is_empty() {
+    if patch.is_binary
+        || patch.is_non_utf8
+        || patch.is_conflict
+        || patch.whole_file_only_reason.is_some()
+        || patch.hunks.is_empty()
+    {
         return (Vec::new(), Vec::new());
     }
     let mut rows = Vec::new();
@@ -988,6 +1075,9 @@ pub fn build_patch(
     if patch.is_conflict {
         return Err(HunkActionError::MergeConflict);
     }
+    if let Some(reason) = &patch.whole_file_only_reason {
+        return Err(HunkActionError::WholeFileOnly(reason.clone()));
+    }
     let Some(hunk) = patch.hunks.get(hunk_index) else {
         return Err(HunkActionError::vcs("Selected hunk no longer exists."));
     };
@@ -1104,68 +1194,86 @@ pub fn build_patch(
                 }
                 let add_end = cursor;
 
+                // Project contiguous `Removed* Added*` blocks row-by-row using
+                // the diff's 1:1 pair alignment (`R[k]` paired with `A[k]`),
+                // then normalize each unbroken run between context `' '` lines
+                // so `-` lines precede `+` lines. This preserves exact position
+                // for arbitrary separated pairs (e.g. selecting rows 1 and 3 of
+                // a 3-row replacement leaves row 2 strictly in the middle).
+                let rem_len = rem_end - rem_start;
+                let add_len = add_end - add_start;
+                let pairs = rem_len.max(add_len);
+                let run_start = emitted.len();
+                let clean_untracked_eol = !is_reverse && patch.is_untracked && patch.clean_eol_lf;
+
                 if !is_reverse {
-                    // Forward (Stage): applied to the old side (index).
-                    // Keep every Removed line in its exact order (selected as '-',
-                    // unselected as ' '), placing selected '+' lines immediately
-                    // after the last selected '-' so in-place replacements keep
-                    // their position ahead of trailing unselected '-' lines.
-                    let last_sel_rem = (rem_start..rem_end).rfind(|i| selected_set.contains(i));
-                    let split = last_sel_rem.map_or(rem_end, |i| i + 1);
-                    for (idx, line) in lines.iter().enumerate().take(split).skip(rem_start) {
-                        emitted.push(EmittedLine {
-                            prefix: if selected_set.contains(&idx) { '-' } else { ' ' },
-                            raw_text: &line.raw_text,
-                            has_newline: line.has_newline,
-                        });
-                    }
-                    for (idx, line) in lines.iter().enumerate().take(add_end).skip(add_start) {
-                        if selected_set.contains(&idx) {
+                    for k in 0..pairs {
+                        if k < rem_len {
+                            let idx = rem_start + k;
+                            let line = &lines[idx];
                             emitted.push(EmittedLine {
-                                prefix: '+',
+                                prefix: if selected_set.contains(&idx) { '-' } else { ' ' },
                                 raw_text: &line.raw_text,
                                 has_newline: line.has_newline,
                             });
                         }
-                    }
-                    for line in lines.iter().take(rem_end).skip(split) {
-                        emitted.push(EmittedLine {
-                            prefix: ' ',
-                            raw_text: &line.raw_text,
-                            has_newline: line.has_newline,
-                        });
+                        if k < add_len {
+                            let idx = add_start + k;
+                            if selected_set.contains(&idx) {
+                                let line = &lines[idx];
+                                let raw_text = if clean_untracked_eol && line.has_newline {
+                                    line.raw_text.strip_suffix('\r').unwrap_or(&line.raw_text)
+                                } else {
+                                    &line.raw_text
+                                };
+                                emitted.push(EmittedLine {
+                                    prefix: '+',
+                                    raw_text,
+                                    has_newline: line.has_newline,
+                                });
+                            }
+                        }
                     }
                 } else {
-                    // Reverse (Unstage / Discard): applied with `--reverse` to the
-                    // new side (index or working tree). Keep every Added line in
-                    // its exact order (selected as '+', unselected as ' '), placing
-                    // selected '-' lines immediately before the first selected '+'
-                    // so leading unselected '+' lines stay ahead of them.
-                    let first_sel_add = (add_start..add_end).find(|i| selected_set.contains(i));
-                    let split = first_sel_add.unwrap_or(add_start);
-                    for line in lines.iter().take(split).skip(add_start) {
-                        emitted.push(EmittedLine {
-                            prefix: ' ',
-                            raw_text: &line.raw_text,
-                            has_newline: line.has_newline,
-                        });
-                    }
-                    for (idx, line) in lines.iter().enumerate().take(rem_end).skip(rem_start) {
-                        if selected_set.contains(&idx) {
+                    for k in 0..pairs {
+                        if k < rem_len {
+                            let idx = rem_start + k;
+                            if selected_set.contains(&idx) {
+                                let line = &lines[idx];
+                                emitted.push(EmittedLine {
+                                    prefix: '-',
+                                    raw_text: &line.raw_text,
+                                    has_newline: line.has_newline,
+                                });
+                            }
+                        }
+                        if k < add_len {
+                            let idx = add_start + k;
+                            let line = &lines[idx];
                             emitted.push(EmittedLine {
-                                prefix: '-',
+                                prefix: if selected_set.contains(&idx) { '+' } else { ' ' },
                                 raw_text: &line.raw_text,
                                 has_newline: line.has_newline,
                             });
                         }
                     }
-                    for (idx, line) in lines.iter().enumerate().take(add_end).skip(split) {
-                        emitted.push(EmittedLine {
-                            prefix: if selected_set.contains(&idx) { '+' } else { ' ' },
-                            raw_text: &line.raw_text,
-                            has_newline: line.has_newline,
-                        });
+                }
+                // Within each contiguous non-context segment between `' '`
+                // lines, stably place `-` lines ahead of `+` lines for
+                // canonical unified diff output.
+                let mut seg = run_start;
+                while seg < emitted.len() {
+                    if emitted[seg].prefix == ' ' {
+                        seg += 1;
+                        continue;
                     }
+                    let mut seg_end = seg;
+                    while seg_end < emitted.len() && emitted[seg_end].prefix != ' ' {
+                        seg_end += 1;
+                    }
+                    emitted[seg..seg_end]
+                        .sort_by_key(|line| if line.prefix == '-' { 0u8 } else { 1u8 });
+                    seg = seg_end;
                 }
             }
             emitted = fixup_eof_lines(emitted, is_reverse);
@@ -1509,16 +1617,166 @@ fn open_private_backup_dir(backup_dir: &Path) -> Result<std::os::fd::OwnedFd, Vc
     Ok(dir_fd)
 }
 
+/// Split an optional trailing `:port` from an SSH destination (`user@host:2222`
+/// or `[::1]:2222`), returning `None` if `target` is unsafe for `ssh` CLI args.
+fn parse_ssh_destination(target: &str) -> Option<(&str, Option<&str>)> {
+    if target.is_empty()
+        || target.starts_with('-')
+        || target.contains("://")
+        || target.bytes().any(|b| b <= 0x20 || b == 0x7f)
+    {
+        return None;
+    }
+    if let Some((host_part, port_part)) = target.rsplit_once(':')
+        && !port_part.is_empty()
+        && port_part.bytes().all(|b| b.is_ascii_digit())
+    {
+        if let Some(bracketed) = host_part.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            return (!bracketed.is_empty()).then_some((bracketed, Some(port_part)));
+        }
+        if !host_part.is_empty() && !host_part.contains(':') {
+            return Some((host_part, Some(port_part)));
+        }
+    }
+    Some((target, None))
+}
+
+/// Format a safe, shell-escaped restore instruction for a saved discard backup.
+pub fn format_restore_command(
+    restore_target: Option<&RestoreTarget>,
+    worktree_label: &str,
+    backup_path: &Path,
+) -> String {
+    let quoted_backup = posix_shell_quote(&backup_path.to_string_lossy());
+    match restore_target {
+        Some(RestoreTarget::Local(root)) if !root.is_empty() => {
+            format!("git -C {} apply {}", posix_shell_quote(root), quoted_backup)
+        }
+        Some(RestoreTarget::Ssh { target, remote_root }) => {
+            if let Some((dest, port)) = parse_ssh_destination(target) {
+                let remote_cmd = format!("git -C {} apply", posix_shell_quote(remote_root));
+                if let Some(port) = port {
+                    format!(
+                        "ssh -p {} -- {} {} < {}",
+                        posix_shell_quote(port),
+                        posix_shell_quote(dest),
+                        posix_shell_quote(&remote_cmd),
+                        quoted_backup
+                    )
+                } else {
+                    format!(
+                        "ssh -- {} {} < {}",
+                        posix_shell_quote(dest),
+                        posix_shell_quote(&remote_cmd),
+                        quoted_backup
+                    )
+                }
+            } else {
+                format!(
+                    "stream {} into `git -C {} apply` on host {} (through herdr-core)",
+                    quoted_backup,
+                    posix_shell_quote(remote_root),
+                    posix_shell_quote(target)
+                )
+            }
+        }
+        Some(RestoreTarget::HerdrMachine { machine, remote_root }) => {
+            format!(
+                "stream {} into `git -C {} apply` on herdr-core host {} (custom transport)",
+                quoted_backup,
+                posix_shell_quote(remote_root),
+                posix_shell_quote(machine)
+            )
+        }
+        _ if crate::hosts::parse_host_path(worktree_label).is_some() => {
+            format!(
+                "stream {} into `git apply` inside {} via your verified SSH connection",
+                quoted_backup,
+                posix_shell_quote(worktree_label)
+            )
+        }
+        _ => format!("git apply {quoted_backup}"),
+    }
+}
+
+/// Read a saved discard backup file without following symlinks, up to
+/// [`MAX_PATCH_BYTES`] + 64 KiB (to allow for the comment header).
+pub fn read_discard_backup_bytes(backup_path: &Path) -> Result<Vec<u8>, VcsError> {
+    use std::io::Read as _;
+    let max_bytes = MAX_PATCH_BYTES + 64 * 1024;
+    #[cfg(unix)]
+    let file = {
+        use std::ffi::CString;
+        use std::os::fd::FromRawFd as _;
+        use std::os::unix::ffi::OsStrExt as _;
+        let path_c = CString::new(backup_path.as_os_str().as_bytes())
+            .map_err(|_| VcsError::new("Backup path contains a NUL byte."))?;
+        // SAFETY: `path_c` is a valid NUL-terminated path; `O_NOFOLLOW | O_NONBLOCK`
+        // refuses symlinks and FIFOs.
+        let raw_fd = unsafe {
+            libc::open(
+                path_c.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        if raw_fd < 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(VcsError::new(format!(
+                "Could not open discard backup {}: {err}",
+                backup_path.display()
+            )));
+        }
+        // SAFETY: `raw_fd` is a newly opened valid file descriptor.
+        unsafe { std::fs::File::from_raw_fd(raw_fd) }
+    };
+    #[cfg(not(unix))]
+    let file = std::fs::File::open(backup_path).map_err(|err| {
+        VcsError::new(format!("Could not open discard backup {}: {err}", backup_path.display()))
+    })?;
+
+    let meta = file.metadata().map_err(|err| {
+        VcsError::new(format!("Could not inspect discard backup {}: {err}", backup_path.display()))
+    })?;
+    if !meta.is_file() {
+        return Err(VcsError::new(format!(
+            "Discard backup {} is not a regular file.",
+            backup_path.display()
+        )));
+    }
+    let mut buf = Vec::new();
+    file.take(max_bytes + 1).read_to_end(&mut buf).map_err(|err| {
+        VcsError::new(format!("Could not read discard backup {}: {err}", backup_path.display()))
+    })?;
+    if buf.len() as u64 > max_bytes {
+        return Err(VcsError::new("Discard backup exceeds maximum supported patch size."));
+    }
+    Ok(buf)
+}
+
 /// Save a recoverable discard backup patch under `backup_dir` (e.g.
 /// `Paths::discard_backups_dir()`) with `0700`/`0600` permissions before
 /// running `git apply --reverse`, without following symlinks.
 ///
-/// Does **not** prune older backups; call [`prune_discard_backups`] only after
-/// the discard itself has succeeded so an ambiguous transport error never
-/// removes earlier recovery patches.
+/// Syncs both the backup file and its containing directory entry before
+/// returning so a crash cannot lose the backup after discard. Does **not**
+/// prune older backups; call [`prune_discard_backups`] only after the discard
+/// itself has succeeded.
 pub fn save_discard_backup(
     backup_dir: &Path,
     worktree_label: &str,
+    file_path: &str,
+    patch_bytes: &[u8],
+) -> Result<PathBuf, VcsError> {
+    save_discard_backup_with_target(backup_dir, worktree_label, None, file_path, patch_bytes)
+}
+
+/// Variant of [`save_discard_backup`] accepting a verified [`RestoreTarget`]
+/// so remote SSH worktrees record the verified SSH destination (or custom
+/// transport note) rather than guessing `ssh <alias>`.
+pub fn save_discard_backup_with_target(
+    backup_dir: &Path,
+    worktree_label: &str,
+    restore_target: Option<&RestoreTarget>,
     file_path: &str,
     patch_bytes: &[u8],
 ) -> Result<PathBuf, VcsError> {
@@ -1528,18 +1786,7 @@ pub fn save_discard_backup(
     let filename = format!("{now_ms}-{slug}-{short_id}.patch");
     let backup_path = backup_dir.join(&filename);
 
-    let quoted_backup = posix_shell_quote(&backup_path.to_string_lossy());
-    let restore_cmd =
-        if let Some((machine, remote_root)) = crate::hosts::parse_host_path(worktree_label) {
-            format!(
-                "ssh {} {} < {}",
-                posix_shell_quote(machine),
-                posix_shell_quote(&format!("git -C {} apply", posix_shell_quote(remote_root))),
-                quoted_backup
-            )
-        } else {
-            format!("git apply {quoted_backup}")
-        };
+    let restore_cmd = format_restore_command(restore_target, worktree_label, &backup_path);
     let header = format!(
         "# Saved by Tempest before discarding changes\n\
          # Worktree: {}\n\
@@ -1579,7 +1826,19 @@ pub fn save_discard_backup(
         let write_res = (|| -> std::io::Result<()> {
             file.write_all(header.as_bytes())?;
             file.write_all(patch_bytes)?;
-            file.sync_all()
+            file.sync_all()?;
+            // Sync the containing directory entry so the new backup filename
+            // is durable before authorizing the destructive discard.
+            // SAFETY: `dir_fd` is a valid open directory fd.
+            if unsafe { libc::fsync(dir_fd.as_raw_fd()) } != 0 {
+                let err = std::io::Error::last_os_error();
+                // Ignore EINVAL / ENOTSUP on filesystems that don't support
+                // fsync on directory descriptors (e.g. virtual/memory mounts).
+                if !matches!(err.raw_os_error(), Some(libc::EINVAL | libc::ENOTSUP)) {
+                    return Err(err);
+                }
+            }
+            Ok(())
         })();
         if let Err(error) = write_res {
             // SAFETY: `dir_fd` and `file_c` are valid; unlink relative to `dir_fd`.
@@ -1941,9 +2200,9 @@ mod tests {
         let add2_ix = lines.iter().position(|l| l.raw_text == "add2").unwrap();
         let sel: BTreeSet<usize> = [rem1_ix, add2_ix].into_iter().collect();
 
-        // Stage ONLY -rem1 and +add2: +add2 replaces -rem1 in place before
-        // unselected -rem2 (which stays in the index as context), while +add1
-        // is dropped.
+        // Stage ONLY -rem1 (row 0) and +add2 (row 1): row 0 removes `rem1`
+        // (dropping unselected `+add1`), while row 1 keeps unselected `rem2`
+        // and inserts `+add2` in row 1's position.
         changes
             .apply_hunk_action(&HunkActionRequest {
                 path: "f.txt",
@@ -1958,7 +2217,7 @@ mod tests {
                 worktree_label: "test",
             })
             .unwrap();
-        assert_eq!(repo.read_index_bytes("f.txt"), b"ctx1\nadd2\nrem2\nctx2\n");
+        assert_eq!(repo.read_index_bytes("f.txt"), b"ctx1\nrem2\nadd2\nctx2\n");
 
         // Now unstage ONLY +add2 from the staged diff (leaving -rem1 staged!).
         let staged = changes.file_patch("f.txt", None, true, false).unwrap();
@@ -2706,7 +2965,7 @@ mod tests {
         let backup_path = Path::new(backup_path_str);
         assert!(backup_path.exists());
         let backup_text = std::fs::read_to_string(backup_path).unwrap();
-        assert!(backup_text.contains("ssh 'box' 'git -C '\\''/repo'\\'' apply' < "));
+        assert!(!backup_text.contains("ssh 'box'"), "must not guess ssh <alias>: {backup_text}");
         repo.git(&["apply", backup_path_str]);
         assert_eq!(repo.read_bytes("f.txt"), b"one\nCHANGED\nthree\n");
     }
@@ -3060,5 +3319,291 @@ mod tests {
             })
             .unwrap_err();
         assert_eq!(err, HunkActionError::MergeConflict);
+    }
+
+    #[test]
+    fn status_omits_non_utf8_paths_without_aliasing_fffd_sibling() {
+        use crate::vcs::git_changes::parse_status_z_bytes;
+
+        // Raw NUL-delimited `git status --porcelain=v2 -z` output containing:
+        // 1. An invalid-UTF-8 modified file `bad\xff.txt`
+        // 2. A valid-UTF-8 sibling `bad\u{FFFD}.txt`
+        // 3. A rename whose new path is invalid UTF-8 (must still consume origPath!)
+        // 4. A rename whose origPath is invalid UTF-8
+        // 5. A normal trailing modified file `after.txt` (proving stream alignment)
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"# branch.head main\0");
+        raw.extend_from_slice(b"1 .M N... 100644 100644 100644 0000 0000 bad\xff.txt\0");
+        raw.extend_from_slice(
+            "1 .M N... 100644 100644 100644 0000 0000 bad\u{fffd}.txt\0".as_bytes(),
+        );
+        raw.extend_from_slice(
+            b"2 R. N... 100644 100644 100644 0000 0000 R100 inv\xfe.txt\0valid_orig.txt\0",
+        );
+        raw.extend_from_slice(
+            b"2 R. N... 100644 100644 100644 0000 0000 R100 valid_new.txt\0inv\xfe_orig.txt\0",
+        );
+        raw.extend_from_slice(b"1 .M N... 100644 100644 100644 0000 0000 after.txt\0");
+
+        let status = parse_status_z_bytes(&raw);
+        let paths: Vec<&str> = status.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, vec!["bad\u{fffd}.txt", "after.txt"]);
+
+        // Also round-trip the real valid U+FFFD filename through a scratch git repo.
+        let repo = ScratchRepo::new();
+        let valid_fffd = "bad\u{fffd}.txt";
+        repo.write_bytes(valid_fffd, b"one\ntwo\n");
+        repo.commit_all("init");
+        repo.write_bytes(valid_fffd, b"one\nTWO\n");
+        let changes = repo.changes();
+        let live_status = changes.status().unwrap();
+        assert_eq!(live_status.files.len(), 1);
+        assert_eq!(live_status.files[0].path, valid_fffd);
+        let patch = changes.file_patch(valid_fffd, None, false, false).unwrap();
+        changes
+            .apply_hunk_action(&HunkActionRequest {
+                path: valid_fffd,
+                old_path: None,
+                staged: false,
+                untracked: false,
+                hunk_index: 0,
+                selected_lines: None,
+                action: HunkAction::Stage,
+                expected_fingerprint: &patch.fingerprint,
+                backup_dir: None,
+                worktree_label: "test",
+            })
+            .unwrap();
+        assert_eq!(repo.read_index_bytes(valid_fffd), b"one\nTWO\n");
+    }
+
+    #[test]
+    fn separated_replacement_pairs_preserve_exact_row_order() {
+        let repo = ScratchRepo::new();
+        repo.write_bytes("rows.txt", b"old1\nold2\nold3\n");
+        repo.commit_all("init");
+        repo.write_bytes("rows.txt", b"new1\nnew2\nnew3\n");
+
+        let changes = repo.changes();
+        let patch = changes.file_patch("rows.txt", None, false, false).unwrap();
+        // Hunk lines: 0:-old1, 1:-old2, 2:-old3, 3:+new1, 4:+new2, 5:+new3.
+        // Select rows 1 and 3 (leaving middle row 2 unselected).
+        let sel = BTreeSet::from([0, 2, 3, 5]);
+        changes
+            .apply_hunk_action(&HunkActionRequest {
+                path: "rows.txt",
+                old_path: None,
+                staged: false,
+                untracked: false,
+                hunk_index: 0,
+                selected_lines: Some(&sel),
+                action: HunkAction::Stage,
+                expected_fingerprint: &patch.fingerprint,
+                backup_dir: None,
+                worktree_label: "test",
+            })
+            .unwrap();
+        assert_eq!(repo.read_index_bytes("rows.txt"), b"new1\nold2\nnew3\n");
+        assert_eq!(repo.read_bytes("rows.txt"), b"new1\nnew2\nnew3\n");
+
+        // Now reset, stage all 3 rows, and unstage rows 1 and 3: middle row `new2` stays in place.
+        repo.git(&["add", "rows.txt"]);
+        let staged = changes.file_patch("rows.txt", None, true, false).unwrap();
+        changes
+            .apply_hunk_action(&HunkActionRequest {
+                path: "rows.txt",
+                old_path: None,
+                staged: true,
+                untracked: false,
+                hunk_index: 0,
+                selected_lines: Some(&sel),
+                action: HunkAction::Unstage,
+                expected_fingerprint: &staged.fingerprint,
+                backup_dir: None,
+                worktree_label: "test",
+            })
+            .unwrap();
+        assert_eq!(repo.read_index_bytes("rows.txt"), b"old1\nnew2\nold3\n");
+
+        // Now reset index to HEAD, discard rows 1 and 3 from working tree, and verify backup recovery.
+        repo.git(&["reset", "-q", "HEAD"]);
+        let unstaged = changes.file_patch("rows.txt", None, false, false).unwrap();
+        let res = changes
+            .apply_hunk_action(&HunkActionRequest {
+                path: "rows.txt",
+                old_path: None,
+                staged: false,
+                untracked: false,
+                hunk_index: 0,
+                selected_lines: Some(&sel),
+                action: HunkAction::Discard,
+                expected_fingerprint: &unstaged.fingerprint,
+                backup_dir: Some(repo.backups.path()),
+                worktree_label: "test",
+            })
+            .unwrap();
+        assert_eq!(repo.read_bytes("rows.txt"), b"old1\nnew2\nold3\n");
+        changes.restore_discard_backup(res.backup_path.as_deref().unwrap()).unwrap();
+        assert_eq!(repo.read_bytes("rows.txt"), b"new1\nnew2\nnew3\n");
+    }
+
+    #[test]
+    fn untracked_files_respect_gitattributes_eol_clean_filter_and_nodiff() {
+        let repo = ScratchRepo::new();
+        repo.write_bytes(
+            ".gitattributes",
+            b"*.eol text eol=lf\n*.flt filter=myclean\n*.nodiff -diff\n",
+        );
+        repo.commit_all("attributes");
+        repo.git(&["config", "filter.myclean.clean", "tr a-z A-Z"]);
+
+        let changes = repo.changes();
+
+        // (a) `text eol=lf`: untracked CRLF file stages LF into index (matching `git add`),
+        // while keeping exact CRLF in working tree and discard backups.
+        repo.write_bytes("notes.eol", b"one\r\ntwo\r\n");
+        let p_eol = changes.file_patch("notes.eol", None, false, true).unwrap();
+        assert!(p_eol.clean_eol_lf);
+        changes
+            .apply_hunk_action(&HunkActionRequest {
+                path: "notes.eol",
+                old_path: None,
+                staged: false,
+                untracked: true,
+                hunk_index: 0,
+                selected_lines: Some(&BTreeSet::from([0])),
+                action: HunkAction::Stage,
+                expected_fingerprint: &p_eol.fingerprint,
+                backup_dir: None,
+                worktree_label: "test",
+            })
+            .unwrap();
+        assert_eq!(repo.read_index_bytes("notes.eol"), b"one\n");
+        assert_eq!(repo.read_bytes("notes.eol"), b"one\r\ntwo\r\n");
+
+        // (b) Clean filter: refused cleanly as whole-file-only so raw bytes never bypass the filter.
+        repo.write_bytes("secret.flt", b"hello\n");
+        let p_flt = changes.file_patch("secret.flt", None, false, true).unwrap();
+        assert!(p_flt.whole_file_only_reason.is_some());
+        let err_flt = changes
+            .apply_hunk_action(&HunkActionRequest {
+                path: "secret.flt",
+                old_path: None,
+                staged: false,
+                untracked: true,
+                hunk_index: 0,
+                selected_lines: None,
+                action: HunkAction::Stage,
+                expected_fingerprint: &p_flt.fingerprint,
+                backup_dir: None,
+                worktree_label: "test",
+            })
+            .unwrap_err();
+        assert!(matches!(err_flt, HunkActionError::WholeFileOnly(_)), "err={err_flt}");
+
+        // (c) `-diff`: valid UTF-8 untracked file treated as binary (whole-file only).
+        repo.write_bytes("plain.nodiff", b"hello world\n");
+        let p_nodiff = changes.file_patch("plain.nodiff", None, false, true).unwrap();
+        assert!(p_nodiff.is_binary);
+        assert_eq!(
+            changes
+                .apply_hunk_action(&HunkActionRequest {
+                    path: "plain.nodiff",
+                    old_path: None,
+                    staged: false,
+                    untracked: true,
+                    hunk_index: 0,
+                    selected_lines: None,
+                    action: HunkAction::Stage,
+                    expected_fingerprint: &p_nodiff.fingerprint,
+                    backup_dir: None,
+                    worktree_label: "test",
+                })
+                .unwrap_err(),
+            HunkActionError::BinaryFile
+        );
+    }
+
+    #[test]
+    fn restore_command_uses_verified_ssh_target_never_alias() {
+        let backup = Path::new("/tmp/my backups/123-a-deadbeef.patch");
+        let ssh_cmd = format_restore_command(
+            Some(&RestoreTarget::Ssh {
+                target: "deploy@build.example.com:2222".to_owned(),
+                remote_root: "/srv/my app".to_owned(),
+            }),
+            "ssh://build-box/srv/my app",
+            backup,
+        );
+        assert!(
+            ssh_cmd.contains("ssh -p '2222' -- 'deploy@build.example.com'"),
+            "ssh_cmd={ssh_cmd}"
+        );
+        assert!(!ssh_cmd.contains("build-box"), "must not use alias: {ssh_cmd}");
+
+        let via_cmd = format_restore_command(
+            Some(&RestoreTarget::HerdrMachine {
+                machine: "box".to_owned(),
+                remote_root: "/tmp/repo".to_owned(),
+            }),
+            "ssh://box/tmp/repo",
+            backup,
+        );
+        assert!(!via_cmd.contains("ssh 'box'"), "via_cmd={via_cmd}");
+
+        let unsafe_target_cmd = format_restore_command(
+            Some(&RestoreTarget::Ssh {
+                target: "-oProxyCommand=evil".to_owned(),
+                remote_root: "/srv/app".to_owned(),
+            }),
+            "ssh://box/srv/app",
+            backup,
+        );
+        assert!(!unsafe_target_cmd.starts_with("ssh "), "unsafe_target_cmd={unsafe_target_cmd}");
+    }
+
+    #[test]
+    fn stale_rename_query_does_not_match_unrelated_source_file() {
+        let repo = ScratchRepo::new();
+        repo.write_bytes("a.txt", b"one\ntwo\n");
+        repo.commit_all("init");
+
+        // Index has an independent staged modification to `a.txt` (no rename to `b.txt`).
+        repo.write_bytes("a.txt", b"one\nTWO\n");
+        repo.git(&["add", "a.txt"]);
+
+        let changes = repo.changes();
+        // Simulate a stale UI query for an earlier rename `a.txt -> b.txt`.
+        let patch = changes.file_patch("b.txt", Some("a.txt"), true, false).unwrap();
+        assert!(patch.hunks.is_empty(), "must not match unrelated a.txt section");
+        assert_eq!(patch.path, "b.txt");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn group_execute_only_untracked_file_stays_100644() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let repo = ScratchRepo::new();
+        repo.write_bytes("seed.txt", b"seed\n");
+        repo.commit_all("init");
+
+        repo.write_bytes("grp_exec.sh", b"#!/bin/sh\necho hi\n");
+        std::fs::set_permissions(
+            repo.dir.path().join("grp_exec.sh"),
+            std::fs::Permissions::from_mode(0o650),
+        )
+        .unwrap();
+        repo.write_bytes("owner_exec.sh", b"#!/bin/sh\necho hi\n");
+        std::fs::set_permissions(
+            repo.dir.path().join("owner_exec.sh"),
+            std::fs::Permissions::from_mode(0o744),
+        )
+        .unwrap();
+
+        let changes = repo.changes();
+        let grp = changes.file_patch("grp_exec.sh", None, false, true).unwrap();
+        let owner = changes.file_patch("owner_exec.sh", None, false, true).unwrap();
+        assert_eq!(grp.file_mode.as_deref(), Some("100644"));
+        assert_eq!(owner.file_mode.as_deref(), Some("100755"));
     }
 }

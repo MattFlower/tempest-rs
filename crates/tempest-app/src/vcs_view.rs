@@ -88,6 +88,7 @@ pub(crate) struct ShownPatch {
     pub is_binary: bool,
     pub is_non_utf8: bool,
     pub is_conflict: bool,
+    pub whole_file_only_reason: Option<String>,
     pub fingerprint: String,
     pub hunks: Arc<Vec<PatchHunk>>,
     pub row_meta: Arc<Vec<PatchRowMeta>>,
@@ -582,8 +583,11 @@ pub(crate) fn lay_out_patch(patch: ParsedFilePatch, staged: bool, untracked: boo
         .collect();
     let split_meta = split_row_meta(&row_meta, &pair_indices);
     let (added, removed) = diff::totals(&rows);
-    let empty =
-        !patch.is_binary && !patch.is_non_utf8 && !patch.is_conflict && patch.hunks.is_empty();
+    let empty = !patch.is_binary
+        && !patch.is_non_utf8
+        && !patch.is_conflict
+        && patch.whole_file_only_reason.is_none()
+        && patch.hunks.is_empty();
     let colours = colour_patch_for_theme(&patch.path, patch.old_path.as_deref(), &rows, is_light);
     let prepared = prepare_rows_and_pairs(&rows, &pairs, &colours, is_light);
     let pair_lines: Vec<(Option<usize>, Option<usize>)> = prepared
@@ -604,6 +608,7 @@ pub(crate) fn lay_out_patch(patch: ParsedFilePatch, staged: bool, untracked: boo
         is_binary: patch.is_binary,
         is_non_utf8: patch.is_non_utf8,
         is_conflict: patch.is_conflict,
+        whole_file_only_reason: patch.whole_file_only_reason,
         fingerprint: patch.fingerprint,
         hunks: Arc::new(patch.hunks),
         row_meta: Arc::new(row_meta),
@@ -1999,6 +2004,10 @@ impl GitView {
         }
         if patch.is_conflict {
             self.show_toast(HunkActionError::MergeConflict.to_string(), true, cx);
+            return;
+        }
+        if let Some(reason) = &patch.whole_file_only_reason {
+            self.show_toast(reason.clone(), true, cx);
             return;
         }
         match action {
@@ -3507,6 +3516,7 @@ impl Render for GitView {
                     is_binary: patch.is_binary,
                     is_non_utf8: patch.is_non_utf8,
                     is_conflict: patch.is_conflict,
+                    whole_file_only_reason: patch.whole_file_only_reason.clone(),
                     busy: self.hunk_busy,
                     hunks: patch.hunks.clone(),
                     row_meta: patch.row_meta.clone(),

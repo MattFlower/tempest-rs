@@ -402,7 +402,7 @@ try:
             out.extend(chunk)
         if len(out) > limit:
             sys.exit(27)
-        sys.stdout.buffer.write(b'1' if (st.st_mode & 0o111) else b'0')
+        sys.stdout.buffer.write(b'1' if (st.st_mode & 0o100) else b'0')
         sys.stdout.buffer.write(out)
     finally:
         os.close(fd)
@@ -415,15 +415,17 @@ finally:
 /// - 0: safe to write
 /// - 13: permission denied (read-only)
 /// - 21: not a regular file
-/// - 41: content checksum differs from expected (changed on disk)
+/// - 41: content checksum differs from expected (changed on disk), or file
+///   reappeared while expected to be missing (`$2 == "MISSING"`)
 /// - 44: file disappeared while expected to exist
 /// - 45: target is a dangling symlink
 pub const PRE_SAVE_CHECK_SCRIPT: &str = "\
 if [ ! -e \"$1\" ]; then
   if [ -L \"$1\" ]; then exit 45; fi
-  if [ -n \"$2\" ]; then exit 44; fi
+  if [ -n \"$2\" ] && [ \"$2\" != \"MISSING\" ]; then exit 44; fi
   exit 0
 fi
+if [ \"$2\" = \"MISSING\" ]; then exit 41; fi
 if [ ! -f \"$1\" ]; then exit 21; fi
 if [ ! -w \"$1\" ]; then exit 13; fi
 if [ -n \"$2\" ]; then

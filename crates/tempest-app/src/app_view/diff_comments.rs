@@ -264,16 +264,14 @@ pub(crate) fn load_checked_git_file_diff_remote(
             )? {
                 Some(text) => text,
                 None => {
-                    let rename_old = tempest_core::vcs::git_changes::GitChanges::on_host(remote)
+                    let status = tempest_core::vcs::git_changes::GitChanges::on_host(remote)
                         .status()
-                        .ok()
-                        .and_then(|status| {
-                            status
-                                .files
-                                .into_iter()
-                                .find(|f| f.staged && f.path == file_path)
-                                .and_then(|f| f.old_path)
-                        });
+                        .map_err(|e| e.0)?;
+                    let rename_old = status
+                        .files
+                        .into_iter()
+                        .find(|f| f.staged && f.path == file_path)
+                        .and_then(|f| f.old_path);
                     if let Some(old) = rename_old
                         && validate_safe_rel_path(&old).is_ok()
                     {
@@ -411,17 +409,15 @@ pub(crate) fn load_checked_git_file_diff_local(
             )? {
                 Some(text) => text,
                 None => {
-                    let rename_old =
+                    let status =
                         tempest_core::vcs::git_changes::GitChanges::new(git_tool, worktree_path)
                             .status()
-                            .ok()
-                            .and_then(|status| {
-                                status
-                                    .files
-                                    .into_iter()
-                                    .find(|f| f.staged && f.path == file_path)
-                                    .and_then(|f| f.old_path)
-                            });
+                            .map_err(|e| e.0)?;
+                    let rename_old = status
+                        .files
+                        .into_iter()
+                        .find(|f| f.staged && f.path == file_path)
+                        .and_then(|f| f.old_path);
                     if let Some(old) = rename_old
                         && validate_safe_rel_path(&old).is_ok()
                     {

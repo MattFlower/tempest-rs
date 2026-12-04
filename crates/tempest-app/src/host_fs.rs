@@ -55,6 +55,14 @@ pub struct RemoteStamp {
     pub stat: Option<String>,
 }
 
+/// Outcome of a remote file read distinguishing confirmed absence from
+/// transient transport, permission, or binary/size errors.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RemoteReadError {
+    Missing,
+    Other(String),
+}
+
 /// Outcome of a guarded remote file save.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RemoteWriteError {
@@ -67,15 +75,27 @@ pub enum RemoteWriteError {
 /// Read an entire UTF-8 text file via paged `file.read` calls up to
 /// [`MAX_REMOTE_BYTES`] raw bytes, so files with heavy JSON escaping that fit
 /// within the 8 MiB `file.write` cap can always be reopened.
-fn read_text_paged(client: &HcClient, machine: &str, remote_path: &str) -> Result<String, String> {
+fn read_text_paged_checked(
+    client: &HcClient,
+    machine: &str,
+    remote_path: &str,
+) -> Result<String, RemoteReadError> {
     let mut text = String::new();
     let mut offset: Option<usize> = None;
     loop {
-        let out = client
-            .file_read_range(Some(machine), remote_path, None, offset, None)
-            .map_err(|error| hc_error(machine, error))?;
+        let out = client.file_read_range(Some(machine), remote_path, None, offset, None).map_err(
+            |error| {
+                if error.kind() == Some("not_found") {
+                    RemoteReadError::Missing
+                } else {
+                    RemoteReadError::Other(hc_error(machine, error))
+                }
+            },
+        )?;
         if text.len().saturating_add(out.text.len()) > MAX_REMOTE_BYTES {
-            return Err("This file is too large to open here (over 8 MB).".to_owned());
+            return Err(RemoteReadError::Other(
+                "This file is too large to open here (over 8 MB).".to_owned(),
+            ));
         }
         text.push_str(&out.text);
         if !out.is_truncated() {
@@ -84,10 +104,19 @@ fn read_text_paged(client: &HcClient, machine: &str, remote_path: &str) -> Resul
         let next = out.last.saturating_add(1);
         // Guard against a zero-progress page (e.g. a single >8 MB line).
         if offset.is_some_and(|prev| next <= prev) || out.last == 0 {
-            return Err("This file is too large to open here (over 8 MB).".to_owned());
+            return Err(RemoteReadError::Other(
+                "This file is too large to open here (over 8 MB).".to_owned(),
+            ));
         }
         offset = Some(next);
     }
+}
+
+fn read_text_paged(client: &HcClient, machine: &str, remote_path: &str) -> Result<String, String> {
+    read_text_paged_checked(client, machine, remote_path).map_err(|err| match err {
+        RemoteReadError::Missing => "Not found".to_owned(),
+        RemoteReadError::Other(msg) => msg,
+    })
 }
 
 /// Filesystem operations on one remote machine reached through herdr-core.
@@ -412,7 +441,19 @@ impl HostFs {
     /// its text and a [`RemoteStamp`] whose checksum is computed from the exact
     /// bytes read (eliminating read-vs-stat races).
     pub fn read_file(&self, remote_path: &str) -> Result<(String, RemoteStamp), String> {
-        let text = read_text_paged(&self.client(), &self.machine, remote_path)?;
+        self.read_file_checked(remote_path).map_err(|err| match err {
+            RemoteReadError::Missing => "Not found".to_owned(),
+            RemoteReadError::Other(msg) => msg,
+        })
+    }
+
+    /// Variant of [`Self::read_file`] that distinguishes confirmed absence
+    /// (`RemoteReadError::Missing`) from transient/permission/binary failures.
+    pub fn read_file_checked(
+        &self,
+        remote_path: &str,
+    ) -> Result<(String, RemoteStamp), RemoteReadError> {
+        let text = read_text_paged_checked(&self.client(), &self.machine, remote_path)?;
         let cksum = hosts::posix_cksum(text.as_bytes());
         let stat = self.file_stat(remote_path);
         Ok((text, RemoteStamp { cksum, stat }))
@@ -808,6 +849,23 @@ impl GitHost for RemoteGit {
                     reason
                 }))
             }
+        }
+    }
+
+    fn restore_target(&self) -> Option<tempest_core::vcs::git_patch::RestoreTarget> {
+        use tempest_core::vcs::git_patch::RestoreTarget;
+        let machine =
+            self.client().machines().ok().and_then(|list| {
+                list.into_iter().find(|m| m.name == self.machine && m.is_connected())
+            });
+        match machine {
+            Some(m) if !m.via && !m.target.is_empty() => {
+                Some(RestoreTarget::Ssh { target: m.target, remote_root: self.worktree.clone() })
+            }
+            _ => Some(RestoreTarget::HerdrMachine {
+                machine: self.machine.clone(),
+                remote_root: self.worktree.clone(),
+            }),
         }
     }
 }
@@ -1930,10 +1988,38 @@ mod tests {
         assert_eq!(std::fs::read_to_string(repo.join("notes.txt")).unwrap(), "one\ntwo\n");
         let backup_path = discard_res.backup_path.unwrap();
         let backup_contents = std::fs::read_to_string(&backup_path).unwrap();
-        assert!(backup_contents.contains("ssh 'box' 'git -C "));
-        // Re-apply the backup on the remote repo and confirm the edit returns.
-        git(&repo, &["apply", backup_path.to_str().unwrap()]);
+        // ScratchHost connects via custom `via` transport, so header must not guess `ssh 'box'`.
+        assert!(!backup_contents.contains("ssh 'box'"), "backup_contents={backup_contents}");
+        // Re-apply the backup through the verified `RemoteGit` transport (`machine.exec` stdin)!
+        changes.restore_discard_backup(&backup_path).unwrap();
         assert_eq!(std::fs::read_to_string(repo.join("notes.txt")).unwrap(), "one\nTWO\n");
+
+        // Remote checked reads distinguish confirmed absence from binary errors,
+        // and `write_file_checked(..., Some("MISSING"))` refuses to overwrite a
+        // recreated remote file.
+        let ephem_local = repo.join("ephemeral.txt");
+        let ephem_remote = format!("{repo_str}/ephemeral.txt");
+        assert_eq!(fs.read_file_checked(&ephem_remote), Err(RemoteReadError::Missing));
+        // Invalid UTF-8 / binary bytes fail as `Other` (never `Missing`).
+        std::fs::write(&ephem_local, [0xffu8, 0xfe, 0x00, 0x01]).unwrap();
+        assert!(matches!(fs.read_file_checked(&ephem_remote), Err(RemoteReadError::Other(_))));
+        // Unreadable file also fails as `Other` (never `Missing`).
+        std::fs::write(&ephem_local, "secret\n").unwrap();
+        std::fs::set_permissions(&ephem_local, std::fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(matches!(fs.read_file_checked(&ephem_remote), Err(RemoteReadError::Other(_))));
+        std::fs::set_permissions(&ephem_local, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::write(&ephem_local, "recreated on host\n").unwrap();
+        assert_eq!(
+            fs.write_file_checked(&ephem_remote, b"old buffer\n", Some("MISSING")),
+            Err(RemoteWriteError::ChangedOnDisk)
+        );
+        assert_eq!(std::fs::read_to_string(&ephem_local).unwrap(), "recreated on host\n");
+        std::fs::remove_file(&ephem_local).unwrap();
+        assert!(
+            fs.write_file_checked(&ephem_remote, b"recreated by save\n", Some("MISSING")).is_ok()
+        );
+        assert_eq!(std::fs::read_to_string(&ephem_local).unwrap(), "recreated by save\n");
+        std::fs::remove_file(&ephem_local).unwrap();
 
         // Remote `file_patch` refuses an external symlink without reading it.
         let ext_secret = tempfile::tempdir().unwrap();

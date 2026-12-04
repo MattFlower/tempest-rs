@@ -517,23 +517,8 @@ fn write_exclusive_atomic(path: &PathBuf, bytes: &[u8]) -> Result<Option<FileSta
 
     let mut file = open_res.map_err(|error| SaveError::Write(error.to_string()))?;
     let write_res = file.write_all(bytes).and_then(|()| file.sync_all());
-    #[cfg(unix)]
-    let perm_res = write_res.and_then(|()| {
-        use std::os::unix::fs::PermissionsExt as _;
-        // Respect the process umask when publishing a brand-new file.
-        // SAFETY: `umask` has no preconditions; we immediately restore it.
-        let mask = unsafe {
-            let m = libc::umask(0);
-            libc::umask(m);
-            m
-        };
-        let mode = 0o666u32 & !u32::from(mask);
-        file.set_permissions(std::fs::Permissions::from_mode(mode))
-    });
-    #[cfg(not(unix))]
-    let perm_res = write_res;
     drop(file);
-    if let Err(error) = perm_res {
+    if let Err(error) = write_res {
         let _ = std::fs::remove_file(&tmp);
         return Err(SaveError::Write(error.to_string()));
     }
@@ -1277,6 +1262,33 @@ impl EditorView {
         } else {
             self.reload(window, cx);
         }
+    }
+
+    /// Acknowledge the observed external change ("Keep My Changes") without
+    /// disabling conflict detection for newer concurrent writes that arrive
+    /// before the user saves.
+    fn acknowledge_external_change(&mut self, cx: &mut Context<Self>) {
+        self.changed_on_disk = false;
+        match (&self.disk, &self.observed_poll) {
+            (Some(FileStamp::LocalMissing), Some(PollStamp::Local(observed))) => {
+                self.disk = Some(FileStamp::Local(*observed));
+            }
+            (Some(FileStamp::LocalMissing), _) => {}
+            (Some(FileStamp::RemoteMissing), Some(PollStamp::RemoteStat(stat)))
+                if stat != "missing" =>
+            {
+                self.disk = None;
+            }
+            (Some(FileStamp::RemoteMissing), _) => {}
+            (_, Some(PollStamp::Local(observed))) => {
+                self.disk = Some(FileStamp::Local(*observed));
+            }
+            _ if self.store.is_remote() => {
+                self.disk = None;
+            }
+            _ => {}
+        }
+        cx.notify();
     }
 
     /// Replace the text with the file's, keeping the cursor where it was.
@@ -2563,16 +2575,9 @@ impl Render for EditorView {
                         choice("editor-reload", "Reload from Disk")
                             .on_click(cx.listener(|this, _, window, cx| this.reload(window, cx))),
                     )
-                    .child(choice("editor-keep", "Keep My Changes").on_click(cx.listener(
-                        |this, _, _, cx| {
-                            this.changed_on_disk = false;
-                            // User acknowledged the external change: allow the next
-                            // save to overwrite with this buffer.
-                            this.disk = None;
-                            this.observed_poll = None;
-                            cx.notify();
-                        },
-                    )))
+                    .child(choice("editor-keep", "Keep My Changes").on_click(
+                        cx.listener(|this, _, _, cx| this.acknowledge_external_change(cx)),
+                    ))
             }))
             .child(div().flex_1().overflow_hidden().child(body))
             .children(self.vim.as_ref().map(|vim| {
@@ -3336,5 +3341,68 @@ mod tests {
         }
         drop(save_task);
         assert_eq!(std::fs::read(&file).unwrap(), binary);
+    }
+
+    #[gpui_kit::test]
+    fn acknowledge_revision_b_still_refuses_overwriting_newer_revision_c_before_poll(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("doc.txt");
+        std::fs::write(&file, "rev A\n").unwrap();
+
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            EditorView::open(file.clone(), None, None, None, None, None, window, cx)
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !view.read_with(cx, |ed, _| ed.is_ready()) {
+            assert!(std::time::Instant::now() < deadline, "editor never became ready");
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Make local buffer dirty, then external writer produces rev B.
+        view.update_in(cx, |ed, window, cx| {
+            ed.set_text_for_test("my local edit\n", window, cx);
+        });
+        let mtime_a = modified(&file).unwrap();
+        let mtime_b = mtime_a + Duration::from_secs(10);
+        std::fs::write(&file, "rev B\n").unwrap();
+        std::fs::File::options().write(true).open(&file).unwrap().set_modified(mtime_b).unwrap();
+        let mtime_b = modified(&file).unwrap();
+
+        // Poll observes rev B and shows conflict banner.
+        view.update_in(cx, |ed, window, cx| {
+            ed.disk_checked(Some(PollStamp::Local(mtime_b)), window, cx);
+        });
+        assert!(view.read_with(cx, |ed, _| ed.has_conflict_for_test()));
+
+        // User clicks "Keep My Changes" — acknowledges rev B ONLY.
+        view.update_in(cx, |ed, _, cx| {
+            ed.acknowledge_external_change(cx);
+        });
+        assert!(!view.read_with(cx, |ed, _| ed.has_conflict_for_test()));
+
+        // Before the next poll, another writer produces rev C on disk.
+        let mtime_c = mtime_b + Duration::from_secs(10);
+        std::fs::write(&file, "rev C\n").unwrap();
+        std::fs::File::options().write(true).open(&file).unwrap().set_modified(mtime_c).unwrap();
+
+        // Saving now MUST detect ChangedOnDisk against acknowledged rev B and preserve rev C!
+        let save_task = view.update_in(cx, |ed, window, cx| ed.save(window, cx));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            cx.run_until_parked();
+            if view.read_with(cx, |ed, _| {
+                ed.notice.as_deref().is_some_and(|n| n.contains("changed on disk"))
+            }) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(save_task);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "rev C\n");
     }
 }

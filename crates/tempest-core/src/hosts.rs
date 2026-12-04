@@ -465,8 +465,10 @@ except OSError as e:
         sys.exit(1)
 tmp = os.path.join(parent, '.tempest-new-' + secrets.token_hex(8) + '.tmp')
 fd = -1
+created_tmp = False
 try:
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_CLOEXEC', 0), 0o600)
+    created_tmp = True
     view = memoryview(data)
     written = 0
     while written < len(view):
@@ -501,10 +503,11 @@ finally:
             os.close(fd)
         except OSError:
             pass
-    try:
-        os.unlink(tmp)
-    except OSError:
-        pass";
+    if created_tmp:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass";
 
 /// POSIX `/bin/sh` script (`$1` = folder) that prints the folder's physical
 /// path and the enclosing Git repository's top-level path, NUL-terminated.

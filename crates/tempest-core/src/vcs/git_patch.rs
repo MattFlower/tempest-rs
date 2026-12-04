@@ -1167,125 +1167,98 @@ pub fn build_patch(
                 }
             }
 
-            // Build the raw line sequence for the target direction, grouping
-            // contiguous `Removed* Added*` blocks so partial single-line
-            // replacements land in place rather than after trailing unselected
-            // lines.
+            // Replay the EXACT full-file row & split alignment pass
+            // (`to_diff_rows` -> `diff::side_by_side_indexed` -> `split_row_meta`)
+            // used by the diff viewer, sharing the same 200,000-unit alignment
+            // budget across all hunks and blocks so displayed pairs and patch
+            // projection can never diverge (even when earlier blocks exhaust
+            // the alignment budget).
+            let (all_rows, all_row_meta) = to_diff_rows(patch);
+            let pair_indices = diff::side_by_side_indexed(&all_rows);
+            let all_split_meta = split_row_meta(&all_row_meta, &pair_indices);
+
             let mut emitted: Vec<EmittedLine<'_>> = Vec::with_capacity(lines.len() + 2);
-            let mut cursor = 0usize;
-            while cursor < lines.len() {
-                if lines[cursor].kind == PatchLineKind::Context {
-                    emitted.push(EmittedLine {
-                        prefix: ' ',
-                        raw_text: &lines[cursor].raw_text,
-                        has_newline: lines[cursor].has_newline,
-                    });
-                    cursor += 1;
+            let clean_untracked_eol = !is_reverse && patch.is_untracked && patch.clean_eol_lf;
+
+            for meta in all_split_meta {
+                let SplitRowMeta::Pair { hunk_index: h, left_line, right_line, .. } = meta else {
+                    continue;
+                };
+                if h != hunk_index {
                     continue;
                 }
-                let rem_start = cursor;
-                while cursor < lines.len() && lines[cursor].kind == PatchLineKind::Removed {
-                    cursor += 1;
+                if let (Some((l_idx, _)), Some((r_idx, _))) = (left_line, right_line)
+                    && l_idx == r_idx
+                {
+                    let line = &lines[l_idx];
+                    emitted.push(EmittedLine {
+                        prefix: ' ',
+                        raw_text: &line.raw_text,
+                        has_newline: line.has_newline,
+                    });
+                    continue;
                 }
-                while cursor < lines.len() && lines[cursor].kind == PatchLineKind::Added {
-                    cursor += 1;
-                }
-                let add_end = cursor;
-
-                // Project contiguous `Removed* Added*` blocks using the EXACT
-                // same line-alignment algorithm (`diff::side_by_side_indexed`)
-                // that the split diff view renders, then stably order `-` ahead
-                // of `+` within each non-context segment between `' '` lines.
-                // That guarantees unequal blocks (e.g. a comment inserted above
-                // a modified line) and separated replacement pairs land in the
-                // exact position shown on screen.
-                let block_rows: Vec<Row> = lines[rem_start..add_end]
-                    .iter()
-                    .map(|line| Row {
-                        kind: match line.kind {
-                            PatchLineKind::Removed => RowKind::Removed,
-                            PatchLineKind::Added => RowKind::Added,
-                            PatchLineKind::Context => RowKind::Context,
-                        },
-                        old_line: line.old_line,
-                        new_line: line.new_line,
-                        text: line.display_text().to_owned(),
-                        marks: Vec::new(),
-                    })
-                    .collect();
-                let aligned_pairs = diff::side_by_side_indexed(&block_rows);
-                let run_start = emitted.len();
-                let clean_untracked_eol = !is_reverse && patch.is_untracked && patch.clean_eol_lf;
-
                 if !is_reverse {
-                    for (left, right) in aligned_pairs {
-                        if let Some(rel_l) = left {
-                            let idx = rem_start + rel_l;
-                            let line = &lines[idx];
-                            emitted.push(EmittedLine {
-                                prefix: if selected_set.contains(&idx) { '-' } else { ' ' },
-                                raw_text: &line.raw_text,
-                                has_newline: line.has_newline,
-                            });
-                        }
-                        if let Some(rel_r) = right {
-                            let idx = rem_start + rel_r;
-                            if selected_set.contains(&idx) {
-                                let line = &lines[idx];
-                                let raw_text = if clean_untracked_eol && line.has_newline {
-                                    line.raw_text.strip_suffix('\r').unwrap_or(&line.raw_text)
-                                } else {
-                                    &line.raw_text
-                                };
-                                emitted.push(EmittedLine {
-                                    prefix: '+',
-                                    raw_text,
-                                    has_newline: line.has_newline,
-                                });
-                            }
-                        }
+                    if let Some((idx, _)) = left_line {
+                        let line = &lines[idx];
+                        emitted.push(EmittedLine {
+                            prefix: if selected_set.contains(&idx) { '-' } else { ' ' },
+                            raw_text: &line.raw_text,
+                            has_newline: line.has_newline,
+                        });
+                    }
+                    if let Some((idx, _)) = right_line
+                        && selected_set.contains(&idx)
+                    {
+                        let line = &lines[idx];
+                        let raw_text = if clean_untracked_eol && line.has_newline {
+                            line.raw_text.strip_suffix('\r').unwrap_or(&line.raw_text)
+                        } else {
+                            &line.raw_text
+                        };
+                        emitted.push(EmittedLine {
+                            prefix: '+',
+                            raw_text,
+                            has_newline: line.has_newline,
+                        });
                     }
                 } else {
-                    for (left, right) in aligned_pairs {
-                        if let Some(rel_l) = left {
-                            let idx = rem_start + rel_l;
-                            if selected_set.contains(&idx) {
-                                let line = &lines[idx];
-                                emitted.push(EmittedLine {
-                                    prefix: '-',
-                                    raw_text: &line.raw_text,
-                                    has_newline: line.has_newline,
-                                });
-                            }
-                        }
-                        if let Some(rel_r) = right {
-                            let idx = rem_start + rel_r;
-                            let line = &lines[idx];
-                            emitted.push(EmittedLine {
-                                prefix: if selected_set.contains(&idx) { '+' } else { ' ' },
-                                raw_text: &line.raw_text,
-                                has_newline: line.has_newline,
-                            });
-                        }
+                    if let Some((idx, _)) = left_line
+                        && selected_set.contains(&idx)
+                    {
+                        let line = &lines[idx];
+                        emitted.push(EmittedLine {
+                            prefix: '-',
+                            raw_text: &line.raw_text,
+                            has_newline: line.has_newline,
+                        });
+                    }
+                    if let Some((idx, _)) = right_line {
+                        let line = &lines[idx];
+                        emitted.push(EmittedLine {
+                            prefix: if selected_set.contains(&idx) { '+' } else { ' ' },
+                            raw_text: &line.raw_text,
+                            has_newline: line.has_newline,
+                        });
                     }
                 }
-                // Within each contiguous non-context segment between `' '`
-                // lines, stably place `-` lines ahead of `+` lines for
-                // canonical unified diff output.
-                let mut seg = run_start;
-                while seg < emitted.len() {
-                    if emitted[seg].prefix == ' ' {
-                        seg += 1;
-                        continue;
-                    }
-                    let mut seg_end = seg;
-                    while seg_end < emitted.len() && emitted[seg_end].prefix != ' ' {
-                        seg_end += 1;
-                    }
-                    emitted[seg..seg_end]
-                        .sort_by_key(|line| if line.prefix == '-' { 0u8 } else { 1u8 });
-                    seg = seg_end;
+            }
+            // Within each contiguous non-context segment between `' '` lines,
+            // stably place `-` lines ahead of `+` lines for canonical unified
+            // diff output.
+            let mut seg = 0usize;
+            while seg < emitted.len() {
+                if emitted[seg].prefix == ' ' {
+                    seg += 1;
+                    continue;
                 }
+                let mut seg_end = seg;
+                while seg_end < emitted.len() && emitted[seg_end].prefix != ' ' {
+                    seg_end += 1;
+                }
+                emitted[seg..seg_end]
+                    .sort_by_key(|line| if line.prefix == '-' { 0u8 } else { 1u8 });
+                seg = seg_end;
             }
             emitted = fixup_eof_lines(emitted, is_reverse);
 
@@ -3771,5 +3744,108 @@ mod tests {
             })
             .unwrap_err();
         assert!(matches!(err_id, HunkActionError::WholeFileOnly(_)), "err={err_id}");
+    }
+
+    #[test]
+    fn multi_block_alignment_budget_exhaustion_matches_displayed_split_pairs() {
+        let repo = ScratchRepo::new();
+        // Build an earlier hunk with 25 long similar changed lines (~100 tokens
+        // each -> 25 * 100 * 100 = 250,000 > 200,000 MAX_DIFF_WORK) followed by
+        // enough context to start a second hunk containing the unequal block
+        // `"let count = 1;"` -> `"// bump\nlet count = 2;"`.
+        let mut old_text = String::new();
+        let mut new_text = String::new();
+        // Drive the shared 200,000-unit alignment budget below 10 units across
+        // earlier blocks so the final hunk falls back to positional pairing.
+        let long_prefix: String = (0..25).map(|t| format!("t{t} ")).collect();
+        for i in 0..90 {
+            old_text.push_str(&format!("{long_prefix}old{i}\n"));
+            new_text.push_str(&format!("{long_prefix}new{i}\n"));
+        }
+        for i in 0..8 {
+            let ctx = format!("sep_a_{i}\n");
+            old_text.push_str(&ctx);
+            new_text.push_str(&ctx);
+        }
+        for i in 0..150 {
+            old_text.push_str(&format!("aa bb cc dd ee old{i}\n"));
+            new_text.push_str(&format!("aa bb cc dd ee new{i}\n"));
+        }
+        for i in 0..8 {
+            let ctx = format!("sep_b_{i}\n");
+            old_text.push_str(&ctx);
+            new_text.push_str(&ctx);
+        }
+        for i in 0..50 {
+            old_text.push_str(&format!("x old{i}\n"));
+            new_text.push_str(&format!("x new{i}\n"));
+        }
+        for i in 0..10 {
+            let ctx = format!("context_line_{i}\n");
+            old_text.push_str(&ctx);
+            new_text.push_str(&ctx);
+        }
+        old_text.push_str("let count = 1;\n");
+        new_text.push_str("// bump\nlet count = 2;\n");
+
+        repo.write_bytes("budget.rs", old_text.as_bytes());
+        repo.commit_all("init");
+        repo.write_bytes("budget.rs", new_text.as_bytes());
+
+        let changes = repo.changes();
+        let patch = changes.file_patch("budget.rs", None, false, false).unwrap();
+        let target_hunk = patch.hunks.len() - 1;
+        assert!(target_hunk >= 1);
+
+        // Confirm the full-file split display fell back to positional pairing
+        // in the final hunk because earlier hunks exhausted the 200,000-unit
+        // alignment budget: row 0 of the change block pairs (`let count = 1;`,
+        // `// bump`), and row 1 pairs (`None`, `let count = 2;`).
+        let (rows, row_meta) = to_diff_rows(&patch);
+        let pair_indices = diff::side_by_side_indexed(&rows);
+        let split_meta = split_row_meta(&row_meta, &pair_indices);
+        let PatchHunkKind::Content { lines: h_lines, .. } = &patch.hunks[target_hunk].kind else {
+            panic!("expected content hunk");
+        };
+        let rem_count1 = h_lines.iter().position(|l| l.raw_text == "let count = 1;").unwrap();
+        let add_bump = h_lines.iter().position(|l| l.raw_text == "// bump").unwrap();
+        let displayed_first_pair =
+            split_meta.iter().find_map(|m| match *m {
+                SplitRowMeta::Pair {
+                    hunk_index, left_line: Some((l, true)), right_line, ..
+                } if hunk_index == target_hunk => Some((l, right_line.map(|(r, _)| r))),
+                _ => None,
+            });
+        assert_eq!(
+            displayed_first_pair,
+            Some((rem_count1, Some(add_bump))),
+            "earlier hunks must exhaust full-file alignment budget so target hunk pairs positionally"
+        );
+
+        // Discarding ONLY `-let count = 1;` (paired visually with `// bump` at
+        // the top of the block!) MUST follow the exact displayed positional
+        // pairing and restore `let count = 1;` ABOVE `// bump` (matching what
+        // the user sees on screen, not a separate per-block budget!).
+        let sel = BTreeSet::from([rem_count1]);
+        changes
+            .apply_hunk_action(&HunkActionRequest {
+                path: "budget.rs",
+                old_path: None,
+                staged: false,
+                untracked: false,
+                hunk_index: target_hunk,
+                selected_lines: Some(&sel),
+                action: HunkAction::Discard,
+                expected_fingerprint: &patch.fingerprint,
+                backup_dir: Some(repo.backups.path()),
+                worktree_label: "test",
+            })
+            .unwrap();
+        let after = String::from_utf8(repo.read_bytes("budget.rs")).unwrap();
+        assert!(
+            after.ends_with("let count = 1;\n// bump\nlet count = 2;\n"),
+            "after tail={:?}",
+            &after[after.len().saturating_sub(80)..]
+        );
     }
 }

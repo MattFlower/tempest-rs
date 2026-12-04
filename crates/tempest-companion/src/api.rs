@@ -11,17 +11,19 @@ pub const API_VERSIONS: &[&str] = &["v1"];
 
 /// What this daemon can do. A phone shows or hides what it offers from
 /// these, never by comparing version numbers.
-pub const FEATURES: &[&str] = &["worktrees", "agents", "events"];
+pub const FEATURES: &[&str] = &["worktrees", "agents", "events", "pairing"];
 
-/// `GET /v1/hello`. Needs no token, so a phone can tell an old daemon
-/// from a wrong token.
+/// `GET /v1/hello`. Needs no session, so a phone can tell what a daemon
+/// serves before it has one.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Hello {
     /// Always `tempest-companion`.
     pub name: String,
     /// The daemon's version, which is the Tempest version it shipped with.
-    /// For display and bug reports only.
+    /// For display and bug reports only. Empty when asked without a
+    /// session from another machine: strangers on the network are not
+    /// told which build this is.
     pub version: String,
     /// The API versions served, such as `v1`.
     pub api_versions: Vec<String>,
@@ -217,8 +219,92 @@ pub struct ErrorReply {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ApiError {
-    /// `unauthorized`, `not_found`, `bad_request`, `herdr_core_unavailable`,
-    /// `internal`. More kinds may be added; treat an unknown one as `internal`.
+    /// `unauthorized`, `not_paired`, `pairing_closed`, `approval_denied`,
+    /// `approval_timeout`, `too_busy`, `not_found`, `bad_request`,
+    /// `herdr_core_unavailable`, `internal`. More kinds may be added; treat
+    /// an unknown one as `internal`.
     pub kind: String,
     pub message: String,
+}
+
+/// What a pairing QR code holds, as JSON. Shown by Settings → Phone on
+/// the Mac; it never travels over the network.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PairingCode {
+    /// Always 1: the version of this QR code's format.
+    pub tempest: u32,
+    /// The Mac's name, to list it under.
+    pub name: String,
+    /// IPv4 addresses the daemon listens on. Try each.
+    pub addresses: Vec<String>,
+    pub port: u16,
+    /// SHA-256 of the daemon's certificate, 64 lowercase hex characters.
+    /// The phone accepts only that certificate.
+    pub fingerprint: String,
+    /// The one-time code: 32 lowercase hex characters, good for five
+    /// minutes and one pairing.
+    pub code: String,
+}
+
+/// The body of `POST /v1/pair`. The daemon ignores fields it does not
+/// know, which is where a notification key will be added.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PairRequest {
+    /// The code from the QR code.
+    pub code: String,
+    /// The phone's P-256 public key: the uncompressed point (65 bytes,
+    /// X9.63) in standard base64.
+    pub public_key: String,
+    /// What to call the phone in Settings → Phone. At most 64 characters
+    /// are kept.
+    pub name: String,
+    /// ECDSA P-256 with SHA-256, ASN.1 DER, in standard base64, over
+    /// `tempest-companion pair v1\n<fingerprint>\n<code>\n<publicKey>`.
+    pub signature: String,
+}
+
+/// The reply to `POST /v1/pair`, once the Mac's user has allowed it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PairReply {
+    /// The phone's id: the first 16 bytes of SHA-256 of its public key,
+    /// in hex. The phone can work it out itself.
+    pub phone_id: String,
+    /// When it was paired, in milliseconds since 1970.
+    pub paired_at: u64,
+}
+
+/// The reply to `POST /v1/auth/challenge`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ChallengeReply {
+    /// 32 random bytes in standard base64. Good for one
+    /// `POST /v1/auth/session`.
+    pub challenge: String,
+    /// How many seconds it stays good.
+    pub expires_in: u64,
+}
+
+/// The body of `POST /v1/auth/session`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionRequest {
+    pub phone_id: String,
+    /// The challenge, as it was given.
+    pub challenge: String,
+    /// ECDSA P-256 with SHA-256, ASN.1 DER, in standard base64, over
+    /// `tempest-companion auth v1\n<fingerprint>\n<phoneId>\n<challenge>`.
+    pub signature: String,
+}
+
+/// The reply to `POST /v1/auth/session`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionReply {
+    /// Sent as `Authorization: Bearer <token>` on every other request.
+    pub token: String,
+    /// How many seconds the session lasts. It is not extended.
+    pub expires_in: u64,
 }

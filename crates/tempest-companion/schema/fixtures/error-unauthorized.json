@@ -1,6 +1,6 @@
 {
   "error": {
     "kind": "unauthorized",
-    "message": "Send the development token as `Authorization: Bearer <token>`"
+    "message": "Open a session first: POST /v1/auth/challenge, sign it, POST /v1/auth/session, then send the token as `Authorization: Bearer <token>`"
   }
 }

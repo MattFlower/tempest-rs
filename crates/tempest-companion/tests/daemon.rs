@@ -5,26 +5,26 @@
 //! `RECORD_FIXTURES=1` also writes what it heard, with paths, ids and
 //! times replaced by fixed ones, to `schema/fixtures/`.
 
+mod common;
+
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
 use tempest_companion::api::{AgentStatus, Event};
+use tempest_companion::auth::Limits;
 use tempest_companion::hub::{self, CoreAddress, Hub};
-use tempest_companion::server::{self, Companion};
 use tempest_control::service::{Caller, Control};
 use tempest_control::types::{AgentKind, LaunchAgentParams, SendMessageParams};
+use tempest_core::companion::Files;
 use tempest_core::config::Paths;
 use tempest_hc::{HcClient, find_hc, labels};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::Message;
 
-const TOKEN: &str = "test-token";
+use common::{Daemon, Phone, Socket};
 
 /// Reads lines as prompts. A line containing "ask" stops at a permission
 /// prompt until the next line answers it.
@@ -134,34 +134,6 @@ impl Drop for Scratch {
     }
 }
 
-/// A GET over plain HTTP/1.1: the status and the JSON body.
-async fn get(port: u16, path: &str, token: Option<&str>) -> (u16, Value) {
-    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-    let auth = token.map(|token| format!("Authorization: Bearer {token}\r\n")).unwrap_or_default();
-    let request =
-        format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n{auth}Connection: close\r\n\r\n");
-    stream.write_all(request.as_bytes()).await.unwrap();
-    let mut reply = Vec::new();
-    stream.read_to_end(&mut reply).await.unwrap();
-    let reply = String::from_utf8(reply).unwrap();
-    let status = reply[9..12].parse().unwrap();
-    let body = reply.split_once("\r\n\r\n").map(|(_, body)| body).unwrap_or_default();
-    (status, serde_json::from_str(body).unwrap_or(Value::Null))
-}
-
-type Socket =
-    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
-
-async fn events(port: u16, query: &str, token: &str) -> Result<Socket, String> {
-    let mut request =
-        format!("ws://127.0.0.1:{port}/v1/events{query}").into_client_request().unwrap();
-    request.headers_mut().insert("Authorization", format!("Bearer {token}").parse().unwrap());
-    tokio_tungstenite::connect_async(request)
-        .await
-        .map(|(socket, _)| socket)
-        .map_err(|error| error.to_string())
-}
-
 /// Read events until one passes `wanted`, keeping every one heard.
 async fn until(
     socket: &mut Socket,
@@ -202,34 +174,95 @@ async fn phones_see_agents_change_status_live() {
     let hub = Hub::new();
     hub::follow_core(hub.clone(), CoreAddress { socket: scratch.socket.clone() });
     hub::follow_worktrees(hub.clone(), scratch.paths(), Duration::from_millis(300));
-    let companion = Arc::new(Companion {
-        hub: hub.clone(),
-        token: TOKEN.into(),
-        heartbeat: Duration::from_millis(400),
-    });
-    let listener = server::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    tokio::spawn(async move { axum::serve(listener, server::router(companion)).await });
-    assert!(server::bind("0.0.0.0:0".parse().unwrap()).await.is_err(), "loopback only");
+    let daemon = Daemon::on(
+        Files::of(&scratch.paths()),
+        hub.clone(),
+        Limits { approval: Duration::from_secs(10), ..Limits::default() },
+        Duration::from_millis(400),
+    );
 
     let mut fixtures: BTreeMap<&str, Value> = BTreeMap::new();
 
-    // Hello needs no token; everything else does.
-    let (status, hello) = get(port, "/v1/hello", None).await;
+    // Hello needs no session; everything else does.
+    let (status, hello) = daemon.get("/v1/hello", None).await;
     assert_eq!(status, 200);
     assert_eq!(hello["apiVersions"], serde_json::json!(["v1"]));
     assert!(hello["features"].as_array().unwrap().iter().any(|f| f == "events"));
     fixtures.insert("hello", hello);
-    let (status, refused) = get(port, "/v1/agents", None).await;
+    let (status, refused) = daemon.get("/v1/agents", None).await;
     assert_eq!((status, refused["error"]["kind"].as_str()), (401, Some("unauthorized")));
     fixtures.insert("error-unauthorized", refused);
-    let (status, _) = get(port, "/v1/agents", Some("wrong")).await;
-    assert_eq!(status, 401);
-    assert!(events(port, "", "wrong").await.is_err(), "the stream wants the token too");
-    let (status, missing) = get(port, "/v1/nothing", Some(TOKEN)).await;
+    assert!(daemon.events("", Some("wrong")).await.is_err(), "the stream wants a session too");
+
+    // Pair a phone, as Settings → Phone and the phone app do between them.
+    let phone = Phone::new("Sam's iPhone");
+    let (status, closed) =
+        daemon.post("/v1/pair", &phone.pair_request(&daemon.fingerprint, &"0".repeat(32))).await;
+    assert_eq!((status, closed["error"]["kind"].as_str()), (403, Some("pairing_closed")));
+    fixtures.insert("error-pairing-closed", closed);
+    let unpaired = daemon.session(&phone).await.unwrap_err();
+    assert_eq!(unpaired.1["error"]["kind"], "not_paired");
+    fixtures.insert("error-not-paired", unpaired.1);
+    let (_, code) = daemon.show_code();
+    let addresses = ["192.168.1.20".to_owned(), "100.101.102.103".to_owned()];
+    fixtures.insert(
+        "pairing-code",
+        tempest_core::companion::store::pairing_code(
+            "Studio Mac",
+            &addresses,
+            7419,
+            &daemon.fingerprint,
+            &code,
+        ),
+    );
+    let pair_request = phone.pair_request(&daemon.fingerprint, &code);
+    let ((status, paired), _) =
+        tokio::join!(daemon.post("/v1/pair", &pair_request), daemon.decide(true));
+    assert_eq!(status, 200, "{paired}");
+    fixtures.insert("pair-request", pair_request.clone());
+    fixtures.insert("pair-reply", paired);
+    let (_, challenge) = daemon.post("/v1/auth/challenge", &serde_json::json!({})).await;
+    let session_request =
+        phone.session_request(&daemon.fingerprint, challenge["challenge"].as_str().unwrap());
+    let (status, session) = daemon.post("/v1/auth/session", &session_request).await;
+    assert_eq!(status, 200, "{session}");
+    let token = session["token"].as_str().unwrap().to_owned();
+    let token = token.as_str();
+    // What a phone signs, spelled out, for the phone app's tests to
+    // check its own messages and signature format against.
+    fixtures.insert(
+        "vector-pair",
+        serde_json::json!({
+            "fingerprint": daemon.fingerprint,
+            "code": code,
+            "publicKey": phone.public_key,
+            "phoneId": phone.id,
+            "checkDigits": tempest_core::companion::store::check_digits(&phone.public_key),
+            "message": tempest_core::companion::store::pair_message(
+                &daemon.fingerprint, &code, &phone.public_key),
+            "signature": pair_request["signature"],
+        }),
+    );
+    fixtures.insert(
+        "vector-auth",
+        serde_json::json!({
+            "fingerprint": daemon.fingerprint,
+            "publicKey": phone.public_key,
+            "phoneId": phone.id,
+            "challenge": challenge["challenge"],
+            "message": tempest_core::companion::store::auth_message(
+                &daemon.fingerprint, &phone.id, challenge["challenge"].as_str().unwrap()),
+            "signature": session_request["signature"],
+        }),
+    );
+    fixtures.insert("auth-challenge", challenge);
+    fixtures.insert("auth-session-request", session_request);
+    fixtures.insert("auth-session", session);
+
+    let (status, missing) = daemon.get("/v1/nothing", Some(token)).await;
     assert_eq!((status, missing["error"]["kind"].as_str()), (404, Some("not_found")));
     fixtures.insert("error-not-found", missing);
-    let (status, not_a_socket) = get(port, "/v1/events", Some(TOKEN)).await;
+    let (status, not_a_socket) = daemon.get("/v1/events", Some(token)).await;
     assert_eq!((status, not_a_socket["error"]["kind"].as_str()), (400, Some("bad_request")));
     fixtures.insert("error-bad-request", not_a_socket);
 
@@ -240,7 +273,7 @@ async fn phones_see_agents_change_status_live() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
-    let mut socket = events(port, "", TOKEN).await.unwrap();
+    let mut socket = daemon.events("", Some(token)).await.unwrap();
     let mut heard = Vec::new();
     let first = until(&mut socket, &mut heard, "snapshot", |_| true).await;
     let Event::Snapshot { epoch, agents, worktrees, .. } = first else {
@@ -305,11 +338,11 @@ async fn phones_see_agents_change_status_live() {
             if worktrees[0].status == Some(AgentStatus::NeedsInput))
     })
     .await;
-    let (status, listed) = get(port, "/v1/agents", Some(TOKEN)).await;
+    let (status, listed) = daemon.get("/v1/agents", Some(token)).await;
     assert_eq!(status, 200);
     assert_eq!(listed["agents"][0]["status"], "needsInput");
     fixtures.insert("agents", listed);
-    let (status, worktree_list) = get(port, "/v1/worktrees", Some(TOKEN)).await;
+    let (status, worktree_list) = daemon.get("/v1/worktrees", Some(token)).await;
     assert_eq!(
         (status, worktree_list["worktrees"][0]["status"].as_str()),
         (200, Some("needsInput"))
@@ -339,18 +372,20 @@ async fn phones_see_agents_change_status_live() {
     .await;
     let Event::Heartbeat { seq } = beat else { unreachable!() };
     assert_eq!(seq, hub.seq());
-    let mut resumed = events(port, &format!("?epoch={epoch}&since={seq}"), TOKEN).await.unwrap();
+    let mut resumed =
+        daemon.events(&format!("?epoch={epoch}&since={seq}"), Some(token)).await.unwrap();
     let mut resumed_heard = Vec::new();
     let next = until(&mut resumed, &mut resumed_heard, "anything", |_| true).await;
     assert!(matches!(next, Event::Heartbeat { seq: same } if same == seq), "{next:?}");
     // From an earlier change, the ones after it, with no snapshot.
     let mut replayed =
-        events(port, &format!("?epoch={epoch}&since={}", seq - 1), TOKEN).await.unwrap();
+        daemon.events(&format!("?epoch={epoch}&since={}", seq - 1), Some(token)).await.unwrap();
     let next = until(&mut replayed, &mut Vec::new(), "the replay", |_| true).await;
     assert_eq!(next.seq(), seq);
     assert!(!matches!(next, Event::Snapshot { .. }));
     // Another epoch cannot be resumed: a fresh snapshot instead.
-    let mut stranger = events(port, &format!("?epoch=old&since={seq}"), TOKEN).await.unwrap();
+    let mut stranger =
+        daemon.events(&format!("?epoch=old&since={seq}"), Some(token)).await.unwrap();
     let next = until(&mut stranger, &mut Vec::new(), "a snapshot", |_| true).await;
     let snapshot = match &next {
         Event::Snapshot { agents, .. } => {
@@ -436,7 +471,9 @@ fn fix_times(value: &mut Value) {
     match value {
         Value::Object(map) => {
             for (key, field) in map.iter_mut() {
-                if (key == "statusSince" || key == "createdAt") && field.is_u64() {
+                if (key == "statusSince" || key == "createdAt" || key == "pairedAt")
+                    && field.is_u64()
+                {
                     *field = Value::from(1_796_000_000_000u64);
                 } else {
                     fix_times(field);

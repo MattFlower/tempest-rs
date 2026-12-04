@@ -15,7 +15,7 @@ they outlive the app. The app is one client of it among several:
 | The app | `tempest-app` through `tempest-term::hosted` | Starts terminals for tabs, attaches to the ones on screen, follows events |
 | `tempest` (CLI and `tempest mcp`) | `tempest-cli` over `tempest-control` | Launches agents, sends to them, reads them, waits for them |
 | `tempest-hook` | `tempest-hook` | Run by an agent's hooks; reports its status and session id |
-| `tempest-companion` | `tempest-companion` | Off by default. Serves paired phones the companion API (`docs/companion-api.md`): worktrees, agents and their status, events. Run by launchd once Settings → Phone turns it on (see below) |
+| `tempest-companion` | `tempest-companion` | Off by default. Serves paired phones the companion API (`docs/companion-api.md`) over TLS: worktrees, agents and their status, events. Run by launchd once Settings → Phone turns it on (see below) |
 
 There is no server inside the app and no socket of the app's own
 (PLAN.md, Phase 4). Everything they need to share is in herdr-core:
@@ -48,6 +48,19 @@ Easy to get wrong, because it is the one client that runs on its own:
 - **After an update** the app, at startup, restarts it
   (`launchctl kickstart -k`) when `/v1/hello` reports another version or
   the bundle's `tempest-companion` is newer than the run in `state.json`.
+- **The app tells it things only by writing files** in
+  `<data dir>/companion/` (`tempest_core::companion::store`), which the
+  daemon reads twice a second: `settings.json` (port, local network,
+  Tailscale), `pairing.json` (the hash of the code in the QR code),
+  `pairing-decision.json` (Allow or Deny) and `phones.json` (removing a
+  phone, under `flock`). The daemon answers in `state.json`. Do not add a
+  socket, a signal or a request for this.
+- **TLS only, and nobody gets in without pairing**: not loopback, not the
+  app, not a test. `probe_hello` pins `tls-cert.der`. There is no token;
+  a test that needs the API pairs a key (`tests/common/mod.rs`).
+- **Every app-side write is skipped when `live` is false**
+  (`AppView::phone_write`): the folder is the user's real one, whatever
+  scratch directory a test or a smoke run uses.
 - `tempest companion status` shows all of this with Tempest closed.
 - An ad hoc signed bundle can register it (tried on macOS 27.2). A run
   from `target/release` cannot: it has no bundle, so the page says so.

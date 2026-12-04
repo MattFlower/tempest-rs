@@ -853,7 +853,7 @@ impl AppView {
         };
         // Putting other window-covering overlays away first.
         self.set_code_review_open(false, window, cx);
-        self.worktree_manager = None;
+        self.managing = None;
         self.scheduled_work = None;
 
         if let Some(existing) = self.fan_out_view.clone() {

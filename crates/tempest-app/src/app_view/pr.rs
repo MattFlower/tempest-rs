@@ -387,7 +387,7 @@ impl AppView {
         if open {
             // These cover the same place: one at a time.
             self.fan_out_view = None;
-            self.worktree_manager = None;
+            self.managing = None;
             self.scheduled_work = None;
             // Out of the tab behind, which would go on taking the keys.
             self.focus.focus(window, cx);
@@ -994,13 +994,9 @@ mod tests {
         // It and the Worktree Manager cover the same place: one at a time.
         view.update_in(cx, |app, window, cx| app.run_command("worktree-manager", window, cx));
         view.update_in(cx, |app, window, cx| app.run_command("dashboard-view", window, cx));
-        view.read_with(cx, |app, _| {
-            assert!(app.code_review_open && app.worktree_manager.is_none())
-        });
+        view.read_with(cx, |app, _| assert!(app.code_review_open && app.managing.is_none()));
         view.update_in(cx, |app, window, cx| app.run_command("worktree-manager", window, cx));
-        view.read_with(cx, |app, _| {
-            assert!(!app.code_review_open && app.worktree_manager.is_some())
-        });
+        view.read_with(cx, |app, _| assert!(!app.code_review_open && app.managing.is_some()));
         view.update_in(cx, |app, window, cx| app.run_command("dashboard-view", window, cx));
         view.update_in(cx, |app, window, cx| app.run_command("vcs-view", window, cx));
         view.read_with(cx, |app, _| {

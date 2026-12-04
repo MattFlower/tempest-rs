@@ -1895,10 +1895,10 @@ impl AppView {
                             let next =
                                 this.worktrees.values().flatten().next().map(|ws| ws.path.clone());
                             if let Some(next) = next {
-                                let managing = this.worktree_manager.take();
+                                let managing = this.managing.take();
                                 let comparing = this.fan_out_view.take();
                                 this.select_worktree(&next, window, cx);
-                                this.worktree_manager = managing;
+                                this.managing = managing;
                                 this.fan_out_view = comparing;
                             }
                         }
@@ -1979,10 +1979,10 @@ impl AppView {
                             this.worktrees.values().flatten().next().map(|ws| ws.path.clone());
                         if let Some(next) = next {
                             // Deleted from Worktree Manager or Compare Agent Runs: keep it open.
-                            let managing = this.worktree_manager.take();
+                            let managing = this.managing.take();
                             let comparing = this.fan_out_view.take();
                             this.select_worktree(&next, window, cx);
-                            this.worktree_manager = managing;
+                            this.managing = managing;
                             this.fan_out_view = comparing;
                         }
                     }
@@ -3837,7 +3837,7 @@ impl AppView {
                 move |this, _, window, cx| {
                     this.repo_menu = None;
                     this.open_worktree_manager(window, cx);
-                    if let Some(view) = this.worktree_manager.clone() {
+                    if let Some(view) = this.worktree_manager_view() {
                         view.update(cx, |view, cx| view.show_repo(&managed.id, cx));
                     }
                 },

@@ -168,7 +168,8 @@ impl AppView {
                         .find(&schedule_id)
                         .ok()
                         .and_then(|s| s.hc_session_override.clone());
-                    let session = persisted_session.unwrap_or_else(tempest_hc::session_name);
+                    let session = persisted_session
+                        .unwrap_or_else(|| tempest_hc::session_name_for_config_dir(paths.root()));
                     let hc_override = hc_session_override_from_env();
                     let backend = default_scheduler();
                     let notifier = NoopNotifier;
@@ -187,7 +188,9 @@ impl AppView {
                                 .map(str::trim)
                                 .filter(|s| !s.is_empty())
                                 .map(str::to_owned)
-                                .unwrap_or_else(tempest_hc::session_name);
+                                .unwrap_or_else(|| {
+                                    tempest_hc::session_name_for_config_dir(paths.root())
+                                });
                             let client = if start_if_stopped {
                                 let hc =
                                     PathResolver::default().resolve("hc", None).map_err(|_| {

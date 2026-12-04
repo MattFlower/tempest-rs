@@ -31,7 +31,9 @@ pub use history::{
     HistoryStore, MAX_HISTORY_RECORDS, PendingSlotClaim, RunOutcome, RunRecord, RunTrigger,
     ScheduleRunState,
 };
-pub use locks::{ConcurrencyGateLock, ScheduleLock, SlotReservation, count_unique_active_runs};
+pub use locks::{
+    ActiveRunLedger, ConcurrencyGateLock, ScheduleLock, SlotReservation, count_unique_active_runs,
+};
 pub use platform::{
     LaunchctlOps, LaunchdScheduler, NoopScheduler, ScheduledJobSpec, ScheduledJobStatus,
     SchedulerBackend, build_job_spec, channel_schedule_prefix, default_scheduler,
@@ -416,11 +418,11 @@ pub(crate) fn write_private_atomic_via_temp(
                 format!("Parent directory {} is not owned by the current user", parent.display()),
             ));
         }
-        if (st.st_mode & 0o002) != 0 {
+        if (st.st_mode & 0o022) != 0 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 format!(
-                    "Refusing to write private schedule data into world-writable directory {}",
+                    "Refusing to write private schedule data into group- or world-writable directory {}",
                     parent.display()
                 ),
             ));
@@ -522,21 +524,45 @@ fn merge_cadence_extensions(new_cadence: &mut Value, old_cadence: &Value) {
         _ => return,
     };
     preserve_unknown_variant_keys(new_cadence, old_cadence, known);
-    // If both are `custom` with matching interval counts, preserve unknown keys per interval.
+    // If both are `custom`, preserve unknown keys on surviving intervals by
+    // matching known calendar fields `(month, day, weekday, hour, minute)`
+    // rather than array position so insertion, deletion, and reordering keep
+    // each rule's extension keys attached to the right rule.
     if new_cadence.get("type").and_then(Value::as_str) == Some("custom")
         && old_cadence.get("type").and_then(Value::as_str) == Some("custom")
         && let (Some(new_arr), Some(old_arr)) = (
             new_cadence.get_mut("intervals").and_then(Value::as_array_mut),
             old_cadence.get("intervals").and_then(Value::as_array),
         )
-        && new_arr.len() == old_arr.len()
     {
         const INTERVAL_KEYS: &[&str] = &["month", "day", "weekday", "hour", "minute"];
-        for (n, o) in new_arr.iter_mut().zip(old_arr.iter()) {
-            if let (Some(no), Some(oo)) = (n.as_object_mut(), o.as_object()) {
-                for (k, v) in oo {
-                    if !INTERVAL_KEYS.contains(&k.as_str()) && !no.contains_key(k) {
-                        no.insert(k.clone(), v.clone());
+        type IntervalKey = (Option<u64>, Option<u64>, Option<u64>, Option<u64>, Option<u64>);
+        let interval_key = |obj: &Map<String, Value>| -> IntervalKey {
+            (
+                obj.get("month").and_then(Value::as_u64),
+                obj.get("day").and_then(Value::as_u64),
+                obj.get("weekday").and_then(Value::as_u64),
+                obj.get("hour").and_then(Value::as_u64),
+                obj.get("minute").and_then(Value::as_u64),
+            )
+        };
+        let mut by_key: std::collections::HashMap<
+            IntervalKey,
+            std::collections::VecDeque<&Map<String, Value>>,
+        > = std::collections::HashMap::new();
+        for o in old_arr {
+            if let Some(oo) = o.as_object() {
+                by_key.entry(interval_key(oo)).or_default().push_back(oo);
+            }
+        }
+        for n in new_arr.iter_mut() {
+            if let Some(no) = n.as_object_mut() {
+                let key = interval_key(no);
+                if let Some(oo) = by_key.get_mut(&key).and_then(|q| q.pop_front()) {
+                    for (k, v) in oo {
+                        if !INTERVAL_KEYS.contains(&k.as_str()) && !no.contains_key(k) {
+                            no.insert(k.clone(), v.clone());
+                        }
                     }
                 }
             }
@@ -1129,18 +1155,22 @@ mod tests {
             assert_eq!(root_mode, 0o750, "caller-owned root directory mode must be preserved");
             assert_eq!(file_mode, 0o600, "schedules.json inside 0750 root must still be 0600");
 
-            // World-writable directory (0777) is refused WITHOUT changing its permissions!
-            let world_dir = dir.path().join("world-dir");
-            std::fs::create_dir(&world_dir).unwrap();
-            std::fs::set_permissions(&world_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
-            let world_target = world_dir.join("schedules.json");
-            let err = write_private_atomic(&world_target, b"{}").unwrap_err();
-            assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
-            assert_eq!(
-                std::fs::metadata(&world_dir).unwrap().permissions().mode() & 0o777,
-                0o777,
-                "unsuitable root must fail without modifying its permissions"
-            );
+            // Group-writable (0770) and world-writable (0777) directories are refused
+            // WITHOUT modifying their permissions!
+            for bad_mode in [0o770_u32, 0o777_u32] {
+                let bad_dir = dir.path().join(format!("bad-dir-{bad_mode:o}"));
+                std::fs::create_dir(&bad_dir).unwrap();
+                std::fs::set_permissions(&bad_dir, std::fs::Permissions::from_mode(bad_mode))
+                    .unwrap();
+                let bad_target = bad_dir.join("schedules.json");
+                let err = write_private_atomic(&bad_target, b"{}").unwrap_err();
+                assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+                assert_eq!(
+                    std::fs::metadata(&bad_dir).unwrap().permissions().mode() & 0o777,
+                    bad_mode,
+                    "unsuitable {bad_mode:o} root must fail without modifying its permissions"
+                );
+            }
 
             // Replacement write keeps 0600 (never downgrades to 0644).
             store
@@ -1207,6 +1237,90 @@ mod tests {
             ext_after["schedules"][0]["cadence"]["futureCadenceJitter"],
             serde_json::json!(120)
         );
+
+        // Custom interval extensions survive insertion, reorder, and deletion by rule identity.
+        let custom_dir = tempfile::tempdir().unwrap();
+        let custom_store = ScheduleStore::of(&Paths::new(custom_dir.path()));
+        let custom_doc = serde_json::json!({
+            "version": 1,
+            "maxConcurrentRuns": 2,
+            "schedules": [{
+                "id": "s-cust1",
+                "name": "Custom Ext",
+                "repoPath": "/tmp/repo",
+                "target": { "type": "existingWorktree", "worktreePath": "/tmp/repo" },
+                "agent": "claude",
+                "permissionMode": "default",
+                "prompt": "check",
+                "cadence": {
+                    "type": "custom",
+                    "intervals": [
+                        { "weekday": 1, "hour": 9, "minute": 0, "ruleTag": "monday-tag" },
+                        { "weekday": 5, "hour": 17, "minute": 30, "ruleTag": "friday-tag" }
+                    ]
+                },
+                "enabled": true,
+                "createdAt": "2026-12-03T00:00:00.000Z",
+                "updatedAt": "2026-12-03T00:00:00.000Z"
+            }]
+        });
+        std::fs::write(custom_store.path(), serde_json::to_string_pretty(&custom_doc).unwrap())
+            .unwrap();
+        // Insert a new rule at index 0 AND reorder Friday before Monday.
+        custom_store
+            .mutate(|f| {
+                f.schedules[0].cadence = ScheduleCadence::Custom {
+                    intervals: vec![
+                        CalendarInterval {
+                            weekday: Some(3),
+                            hour: Some(12),
+                            minute: Some(0),
+                            ..Default::default()
+                        },
+                        CalendarInterval {
+                            weekday: Some(5),
+                            hour: Some(17),
+                            minute: Some(30),
+                            ..Default::default()
+                        },
+                        CalendarInterval {
+                            weekday: Some(1),
+                            hour: Some(9),
+                            minute: Some(0),
+                            ..Default::default()
+                        },
+                    ],
+                };
+                Ok(())
+            })
+            .unwrap();
+        let after_ins: Value =
+            serde_json::from_str(&std::fs::read_to_string(custom_store.path()).unwrap()).unwrap();
+        let arr = after_ins["schedules"][0]["cadence"]["intervals"].as_array().unwrap();
+        assert_eq!(arr.len(), 3);
+        assert!(arr[0].get("ruleTag").is_none());
+        assert_eq!(arr[1]["ruleTag"], serde_json::json!("friday-tag"));
+        assert_eq!(arr[2]["ruleTag"], serde_json::json!("monday-tag"));
+
+        // Delete Friday rule -> Monday rule still retains "monday-tag".
+        custom_store
+            .mutate(|f| {
+                f.schedules[0].cadence = ScheduleCadence::Custom {
+                    intervals: vec![CalendarInterval {
+                        weekday: Some(1),
+                        hour: Some(9),
+                        minute: Some(0),
+                        ..Default::default()
+                    }],
+                };
+                Ok(())
+            })
+            .unwrap();
+        let after_del: Value =
+            serde_json::from_str(&std::fs::read_to_string(custom_store.path()).unwrap()).unwrap();
+        let arr2 = after_del["schedules"][0]["cadence"]["intervals"].as_array().unwrap();
+        assert_eq!(arr2.len(), 1);
+        assert_eq!(arr2[0]["ruleTag"], serde_json::json!("monday-tag"));
 
         // Pre-existing temp path is refused with AlreadyExists without clobbering either file.
         let existing_temp = dir.path().join(".preexisting.tmp");

@@ -11,8 +11,8 @@ use serde_json::Value;
 use tempest_control::cli::{self, Io};
 use tempest_control::schedule::{
     AddScheduleParams, EditScheduleParams, FailureNotifier, NoopNotifier, RunHooks,
-    RunScheduleOptions, ScheduleEnv, TargetSpec, add_schedule, edit_schedule, run_schedule,
-    run_schedule_with_hooks, schedule_history, set_schedule_enabled,
+    RunScheduleOptions, ScheduleEnv, TargetSpec, add_schedule, edit_schedule, remove_schedule,
+    run_schedule, run_schedule_with_hooks, schedule_history, set_schedule_enabled,
 };
 use tempest_control::service::{Caller, Control};
 use tempest_control::types::{ControlError, SendMessageParams};
@@ -1686,6 +1686,192 @@ fn two_cores_sharing_one_store_enforce_cap_and_use_persisted_routing() {
             .get(labels::TERMINAL)
             .map(String::as_str)
             == Some(agent_b.as_str()))
+    );
+
+    // Finish B so active count returns to 0 before testing deletion-during-live-run.
+    core_b
+        .control()
+        .send(SendMessageParams {
+            target_id: agent_b.clone(),
+            message: "done".into(),
+            raw: true,
+            now: true,
+            enter: Some(true),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(wait_until(Duration::from_secs(5), || {
+        core_b
+            .control()
+            .sessions()
+            .unwrap()
+            .iter()
+            .find(|t| t.labels.get(labels::TERMINAL).map(String::as_str) == Some(agent_b.as_str()))
+            .is_some_and(|t| t.reported_state() == Some("idle"))
+    }));
+
+    // 4. Delete Schedule A WHILE its agent is still running in `core-a`:
+    //    `active-runs.json` must keep `core-a` tracked so Schedule B in `core-b`
+    //    STILL honors cap 1 even after Schedule A is removed from `schedules.json`!
+    let ra2 =
+        run_schedule(&env_a, &sched_a.id, RunScheduleOptions::default(), &mut caller_on_b).unwrap();
+    assert_eq!(ra2.record.outcome, RunOutcome::Launched);
+    let agent_a2 = ra2.agent.unwrap().id;
+    remove_schedule(&env_a, &sched_a.id).unwrap();
+
+    let rb_after_delete =
+        run_schedule(&env_b, &sched_b.id, RunScheduleOptions::default(), &mut caller_on_b).unwrap();
+    assert_eq!(
+        rb_after_delete.record.outcome,
+        RunOutcome::SkippedConcurrencyCap,
+        "deleting a schedule while its agent is live must not lose track of its peer core"
+    );
+
+    // Once the deleted schedule's agent finishes in `core-a`, B is admitted and ledger prunes!
+    core_a
+        .control()
+        .send(SendMessageParams {
+            target_id: agent_a2.clone(),
+            message: "done".into(),
+            raw: true,
+            now: true,
+            enter: Some(true),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(wait_until(Duration::from_secs(5), || {
+        core_a
+            .control()
+            .sessions()
+            .unwrap()
+            .iter()
+            .find(|t| t.labels.get(labels::TERMINAL).map(String::as_str) == Some(agent_a2.as_str()))
+            .is_some_and(|t| t.reported_state() == Some("idle"))
+    }));
+
+    let rb_after_finish =
+        run_schedule(&env_b, &sched_b.id, RunScheduleOptions::default(), &mut caller_on_b).unwrap();
+    assert_eq!(rb_after_finish.record.outcome, RunOutcome::Launched);
+    let agent_b2 = rb_after_finish.agent.unwrap().id;
+    core_b
+        .control()
+        .send(SendMessageParams {
+            target_id: agent_b2.clone(),
+            message: "done".into(),
+            raw: true,
+            now: true,
+            enter: Some(true),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(wait_until(Duration::from_secs(5), || {
+        core_b
+            .control()
+            .sessions()
+            .unwrap()
+            .iter()
+            .find(|t| t.labels.get(labels::TERMINAL).map(String::as_str) == Some(agent_b2.as_str()))
+            .is_some_and(|t| t.reported_state() == Some("idle"))
+    }));
+
+    // 5. Unnamed (store-default) core + named (`core-b`) core:
+    //    Schedule U has `hc_session_override: None` (resolves deterministically from
+    //    `paths.root()`, independent of caller's `TEMPEST_HC_SESSION`).
+    let default_session_name = tempest_hc::session_name_for_config_dir(paths.root());
+    let sock_default = core_a.socket.clone();
+    let sock_named = core_b.socket.clone();
+    let conn_paths2 = paths.clone();
+    let conn_cwd2 = cwd.clone();
+    let default_session_expected = default_session_name.clone();
+    let connect_unnamed_and_named =
+        move |session: Option<&str>, _start: bool| -> Result<Option<Control>, ControlError> {
+            let sock = match session {
+                Some(s) if s == default_session_expected => &sock_default,
+                Some("core-b") => &sock_named,
+                other => panic!("unexpected session lookup: {other:?}"),
+            };
+            let client = HcClient::connect_socket(sock).map_err(|err| {
+                ControlError::new(503, "tempest_not_running", format!("connect failed: {err}"))
+            })?;
+            Ok(Some(Control::new(
+                client,
+                conn_paths2.clone(),
+                Caller { cwd: conn_cwd2.clone(), ..Default::default() },
+            )))
+        };
+
+    let env_unnamed = ScheduleEnv {
+        paths: &paths,
+        backend: &backend,
+        tempest_binary: Some(&fake_bin),
+        hc_session_override: None,
+        connect_session: Some(&connect_unnamed_and_named),
+        notifier: &notifier,
+        on_host: false,
+        cwd: &cwd,
+    };
+    let sched_u = add_schedule(
+        &env_unnamed,
+        AddScheduleParams {
+            name: "Unnamed Default Core Job".into(),
+            repo: Some(cwd.clone()),
+            target: TargetSpec::ExistingWorktree { worktree: None },
+            agent: ScheduledAgent::Claude,
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::Default,
+            prompt: "default core".into(),
+            cadence: ScheduleCadence::Daily { hour: 9, minute: 0 },
+            enabled: true,
+        },
+    )
+    .unwrap()
+    .schedule;
+    assert_eq!(sched_u.hc_session_override, None);
+
+    // Caller env simulates `TEMPEST_HC_SESSION=core-b` and default connect pointing to `core-b`:
+    // manual run of unnamed Schedule U MUST STILL route to `default_session_name` (`core_a`)!
+    let env_named_caller = ScheduleEnv {
+        paths: &paths,
+        backend: &backend,
+        tempest_binary: Some(&fake_bin),
+        hc_session_override: Some("core-b"),
+        connect_session: Some(&connect_unnamed_and_named),
+        notifier: &notifier,
+        on_host: false,
+        cwd: &cwd,
+    };
+    let ru = run_schedule(
+        &env_named_caller,
+        &sched_u.id,
+        RunScheduleOptions::default(),
+        &mut caller_on_b,
+    )
+    .unwrap();
+    assert_eq!(ru.record.outcome, RunOutcome::Launched);
+    let agent_u = ru.agent.unwrap().id;
+    assert!(
+        core_a.control().sessions().unwrap().iter().any(|t| t
+            .labels
+            .get(labels::TERMINAL)
+            .map(String::as_str)
+            == Some(agent_u.as_str())),
+        "manual run of unnamed schedule from named caller must route to store default core"
+    );
+
+    // While unnamed Schedule U is active in store default core, running named Schedule B
+    // under `hc_session_override = Some("core-b")` MUST discover U's default core and skip!
+    let rb_vs_unnamed = run_schedule(
+        &env_named_caller,
+        &sched_b.id,
+        RunScheduleOptions::default(),
+        &mut caller_on_b,
+    )
+    .unwrap();
+    assert_eq!(
+        rb_vs_unnamed.record.outcome,
+        RunOutcome::SkippedConcurrencyCap,
+        "named core B must resolve unnamed schedule A to store default core and respect cap 1"
     );
 }
 

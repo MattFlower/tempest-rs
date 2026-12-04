@@ -24,8 +24,8 @@ use tempest_core::agents::PermissionMode;
 use tempest_core::config::{PathResolver, Paths};
 use tempest_core::hosts;
 use tempest_core::schedule::{
-    CatchUpDecision, ConcurrencyGateLock, HistoryStore, LocalDateTime, RunOutcome, RunRecord,
-    RunTrigger, Schedule, ScheduleCadence, ScheduleLock, ScheduleStore, ScheduleTarget,
+    ActiveRunLedger, CatchUpDecision, ConcurrencyGateLock, HistoryStore, LocalDateTime, RunOutcome,
+    RunRecord, RunTrigger, Schedule, ScheduleCadence, ScheduleLock, ScheduleStore, ScheduleTarget,
     ScheduledAgent, SchedulerBackend, SlotReservation, build_job_spec, concurrency_cap_reached,
     count_unique_active_runs, decide_catch_up, expand_worktree_pattern, new_schedule_id,
     resolve_tempest_binary, terminal_counts_as_active, validate_schedule, validate_schedule_id,
@@ -129,6 +129,20 @@ pub struct ScheduleEnv<'a> {
     pub cwd: &'a str,
 }
 
+/// Resolve the authoritative `herdr-core` session identity for `schedule`
+/// inside `paths`, independent of any caller `TEMPEST_HC_SESSION` environment
+/// variable: explicit `schedule.hc_session_override` if set, otherwise the
+/// store's deterministic default session derived from `paths.root()` & channel.
+pub fn resolved_session_for_schedule(paths: &Paths, schedule: &Schedule) -> String {
+    schedule
+        .hc_session_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| tempest_hc::session_name_for_config_dir(paths.root()))
+}
+
 fn connect_peer_session_default(
     paths: &Paths,
     session_override: Option<&str>,
@@ -137,7 +151,7 @@ fn connect_peer_session_default(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
-        .unwrap_or_else(tempest_hc::session_name);
+        .unwrap_or_else(|| tempest_hc::session_name_for_config_dir(paths.root()));
     let socket = tempest_hc::socket_path(&session);
     if !socket.exists() {
         return Ok(None);
@@ -788,11 +802,10 @@ pub fn run_schedule_with_hooks(
         return Ok(RunScheduleResult { record, agent: None, prepare_script_error: None });
     };
 
+    let target_session = resolved_session_for_schedule(env.paths, &schedule);
     let mut connect_target = || -> Result<Control, ControlError> {
-        if let Some(target_session) = schedule.hc_session_override.as_deref()
-            && let Some(conn) = env.connect_session
-        {
-            return conn(Some(target_session), true)?.ok_or_else(|| {
+        if let Some(conn) = env.connect_session {
+            return conn(Some(target_session.as_str()), true)?.ok_or_else(|| {
                 ControlError::new(
                     503,
                     "tempest_not_running",
@@ -1007,6 +1020,20 @@ pub fn run_schedule_with_hooks(
             return Ok(RunScheduleResult { record, agent: None, prepare_script_error: None });
         }
 
+        let mut ledger = match ActiveRunLedger::load(env.paths) {
+            Ok(ledger) => ledger,
+            Err(err) => {
+                return fail(
+                    None,
+                    ControlError::new(
+                        500,
+                        "active_ledger_read_failed",
+                        format!("Could not read active schedule runs ledger: {err}"),
+                    ),
+                );
+            }
+        };
+
         if !opts.force {
             let mut active_terminal_runs: Vec<(Option<String>, String)> = sessions
                 .iter()
@@ -1026,21 +1053,27 @@ pub fn run_schedule_with_hooks(
                 })
                 .collect();
 
-            // Reconcile store-wide concurrency across any peer `herdr-core` sessions
-            // referenced by other schedules sharing this same `schedules.json`.
-            let current_session = schedule.hc_session_override.as_deref();
-            let mut peer_sessions: Vec<Option<String>> = Vec::new();
-            for other in &file.schedules {
-                if other.hc_session_override.as_deref() != current_session
-                    && !peer_sessions.contains(&other.hc_session_override)
-                {
-                    peer_sessions.push(other.hc_session_override.clone());
+            // Reconcile store-wide concurrency across ALL distinct peer `herdr-core`
+            // sessions: both from the durable active-runs ledger (so removing a
+            // schedule while its agent is still running never loses track of that
+            // peer core) and from current schedule definitions, resolving unnamed
+            // schedules purely from the store's config directory (never caller env).
+            let mut peer_sessions: Vec<String> = Vec::new();
+            for s in ledger.sessions() {
+                if s != target_session && !peer_sessions.contains(&s) {
+                    peer_sessions.push(s);
                 }
             }
-            for peer_opt in peer_sessions {
+            for other in &file.schedules {
+                let resolved = resolved_session_for_schedule(env.paths, other);
+                if resolved != target_session && !peer_sessions.contains(&resolved) {
+                    peer_sessions.push(resolved);
+                }
+            }
+            for peer_session in &peer_sessions {
                 let peer_ctrl = match env.connect_session {
-                    Some(conn) => conn(peer_opt.as_deref(), false),
-                    None => connect_peer_session_default(env.paths, peer_opt.as_deref()),
+                    Some(conn) => conn(Some(peer_session.as_str()), false),
+                    None => connect_peer_session_default(env.paths, Some(peer_session.as_str())),
                 };
                 match peer_ctrl {
                     Ok(Some(ctrl)) => match ctrl.sessions() {
@@ -1070,6 +1103,18 @@ pub fn run_schedule_with_hooks(
                 }
             }
 
+            // Prune finished runs from the store-wide active-runs ledger now that
+            // every tracked session has been queried.
+            let mut live_run_ids: HashSet<String> = reserved_run_ids.iter().cloned().collect();
+            for (rid, _) in &active_terminal_runs {
+                if let Some(rid) = rid {
+                    live_run_ids.insert(rid.clone());
+                }
+            }
+            if ledger.prune(&live_run_ids) {
+                let _ = ledger.save(env.paths);
+            }
+
             let total_active = count_unique_active_runs(&reserved_run_ids, &active_terminal_runs);
             if concurrency_cap_reached(total_active, max_concurrent) {
                 let mut record = make_record(
@@ -1090,13 +1135,25 @@ pub fn run_schedule_with_hooks(
             }
         }
 
-        SlotReservation::acquire(env.paths, &run_id).map_err(|err| {
+        let reservation = SlotReservation::acquire(env.paths, &run_id).map_err(|err| {
             ControlError::new(
                 500,
                 "lock_failed",
                 format!("Could not reserve concurrency slot: {err}"),
             )
-        })?
+        })?;
+        ledger.runs.insert(run_id.clone(), target_session.clone());
+        if let Err(err) = ledger.save(env.paths) {
+            return fail(
+                None,
+                ControlError::new(
+                    500,
+                    "active_ledger_write_failed",
+                    format!("Could not persist active schedule runs ledger: {err}"),
+                ),
+            );
+        }
+        reservation
     };
 
     // 5. Prepare the target worktree OUTSIDE the global concurrency gate.

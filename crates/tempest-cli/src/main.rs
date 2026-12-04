@@ -22,12 +22,15 @@ use tempest_hc::HcClient;
 /// Returns whether the core is the caller's own, so that `HC_TERMINAL_ID`
 /// (an address in that core) is not taken to mean a terminal in another.
 fn connect_core(on_host: bool) -> Result<(HcClient, bool), ControlError> {
-    connect_core_for_session(on_host, None, true).map(|(hc, own)| (hc.expect("started"), own))
+    let default_session = tempest_hc::session_name();
+    connect_core_for_session(on_host, Some(&default_session), false, true)
+        .map(|(hc, own)| (hc.expect("started"), own))
 }
 
 fn connect_core_for_session(
     on_host: bool,
     explicit_session: Option<&str>,
+    is_explicit_override: bool,
     start_if_stopped: bool,
 ) -> Result<(Option<HcClient>, bool), ControlError> {
     let unavailable = |error: tempest_hc::HcError| {
@@ -50,7 +53,7 @@ fn connect_core_for_session(
         .filter(|socket| !socket.is_empty())
         .map(PathBuf::from);
     let named =
-        explicit.is_some() || named_session_override(on_host, &|name| std::env::var(name).ok());
+        is_explicit_override || named_session_override(on_host, &|name| std::env::var(name).ok());
     if let Some(socket) = own_core(terminal_socket.as_deref(), named.then_some(session.as_str())) {
         return HcClient::connect_socket(socket).map(|hc| (Some(hc), true)).map_err(unavailable);
     }
@@ -324,8 +327,13 @@ fn main() {
     let connect_session = |session_override: Option<&str>,
                            start_if_stopped: bool|
      -> Result<Option<Control>, ControlError> {
+        let resolved = session_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| tempest_hc::session_name_for_config_dir(session_paths.root()));
         let (Some(hc), own) =
-            connect_core_for_session(on_host, session_override, start_if_stopped)?
+            connect_core_for_session(on_host, Some(&resolved), true, start_if_stopped)?
         else {
             return Ok(None);
         };

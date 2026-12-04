@@ -10,13 +10,15 @@
 //!   is preparing its worktree and launching its agent, automatically released
 //!   when the run launches, fails, or crashes.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
+
 use crate::config::Paths;
-use crate::schedule::validate_schedule_id;
+use crate::schedule::{validate_schedule_id, write_private_atomic};
 
 fn open_lock_file(path: &Path) -> std::io::Result<File> {
     if let Some(parent) = path.parent() {
@@ -189,6 +191,64 @@ pub fn count_unique_active_runs(
         }
     }
     unique.len()
+}
+
+/// Store-wide ledger (`schedules/active-runs.json`) mapping active `run_id` ->
+/// `herdr-core` session name, maintained under [`ConcurrencyGateLock`].
+///
+/// Keeping session routing per active run (independent of `schedules.json`)
+/// ensures removing a schedule while its agent is still running never causes
+/// other schedules in the store to lose track of that live peer core.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveRunLedger {
+    #[serde(default)]
+    pub runs: BTreeMap<String, String>,
+}
+
+impl ActiveRunLedger {
+    fn path(paths: &Paths) -> PathBuf {
+        paths.schedules_dir().join("active-runs.json")
+    }
+
+    /// Load the ledger strictly: missing file yields an empty ledger; any I/O
+    /// or parse error propagates so admission fails closed.
+    pub fn load(paths: &Paths) -> std::io::Result<Self> {
+        let path = Self::path(paths);
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(err) => return Err(err),
+        };
+        serde_json::from_slice(&bytes).map_err(|err| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("Corrupted active-runs ledger {}: {err}", path.display()),
+            )
+        })
+    }
+
+    pub fn save(&self, paths: &Paths) -> std::io::Result<()> {
+        let mut bytes = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
+        bytes.push(b'\n');
+        write_private_atomic(&Self::path(paths), &bytes)
+    }
+
+    /// Distinct session names referenced by currently tracked active runs.
+    pub fn sessions(&self) -> Vec<String> {
+        let mut out: Vec<String> = self.runs.values().cloned().collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    /// Retain only entries whose `run_id` is still present in `live_run_ids`.
+    /// Returns `true` if any stale entries were removed.
+    pub fn prune(&mut self, live_run_ids: &HashSet<String>) -> bool {
+        let before = self.runs.len();
+        self.runs.retain(|run_id, _| live_run_ids.contains(run_id));
+        self.runs.len() != before
+    }
 }
 
 impl Drop for SlotReservation {

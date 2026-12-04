@@ -16,6 +16,12 @@ use super::VcsError;
 use crate::diff::{self, Row, RowKind};
 use crate::pr::unified_diff::{parse_diff_git_header, unquote_git_path};
 
+/// Maximum raw patch / working-file byte size loaded for diffing and partial operations (2 MiB).
+pub const MAX_PATCH_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Maximum diff lines parsed from a patch before refusing to lay out rows/pairs.
+pub const MAX_PATCH_ROWS: usize = 25_000;
+
 /// Maximum number of discard backup patches kept in `discard-backups/`.
 const MAX_DISCARD_BACKUPS: usize = 50;
 
@@ -43,6 +49,12 @@ pub enum HunkActionError {
     /// Binary files cannot be staged, unstaged, or discarded partially.
     #[error("Binary files can only be staged, unstaged, or discarded as a whole file.")]
     BinaryFile,
+    /// Non-UTF-8 files cannot be safely staged, unstaged, or discarded partially.
+    #[error("Non-UTF-8 files can only be staged, unstaged, or discarded as a whole file.")]
+    NonUtf8File,
+    /// Conflicted (unmerged) files must be resolved before partial staging/discarding.
+    #[error("Resolve merge conflicts in this file before staging or discarding hunks.")]
+    MergeConflict,
     /// Any other Git, validation, or I/O failure.
     #[error("{0}")]
     Vcs(#[from] VcsError),
@@ -163,14 +175,21 @@ pub struct ParsedFilePatch {
     pub path: String,
     pub old_path: Option<String>,
     pub is_new_file: bool,
+    /// True when the file is currently untracked (not yet in the index), so
+    /// staging creates the index entry atomically with `new file mode` in a
+    /// single `git apply --cached` call.
+    pub is_untracked: bool,
     pub is_deleted_file: bool,
     pub is_renamed: bool,
     pub is_binary: bool,
+    pub is_non_utf8: bool,
+    pub is_conflict: bool,
     pub file_mode: Option<String>,
     pub old_mode: Option<String>,
     pub new_mode: Option<String>,
     pub hunks: Vec<PatchHunk>,
-    /// SHA-256 hex digest of the raw `git diff` section for this file.
+    /// SHA-256 hex digest of the raw `git diff` section (or untracked file
+    /// bytes + mode) for this file.
     pub fingerprint: String,
 }
 
@@ -228,9 +247,6 @@ pub struct BuiltPatch {
     pub added: usize,
     /// Number of removed lines affected by this patch.
     pub removed: usize,
-    /// True when staging an untracked file needs `git add -N` first before
-    /// piping `bytes` to `git apply --cached`.
-    pub needs_intent_to_add: bool,
 }
 
 /// Validate that a repository-relative path contains only normal relative
@@ -283,11 +299,11 @@ pub fn format_patch_path(prefix: &str, path: &str, for_marker: bool) -> String {
                 b'\r' => out.push_str("\\r"),
                 b'"' => out.push_str("\\\""),
                 b'\\' => out.push_str("\\\\"),
-                b if b < 0x20 || b == 0x7f => {
+                b if !(0x20..0x7f).contains(&b) => {
                     use std::fmt::Write as _;
                     let _ = write!(&mut out, "\\{b:03o}");
                 }
-                _ => out.push(byte as char),
+                b => out.push(b as char),
             }
         }
         out.push('"');
@@ -371,11 +387,194 @@ fn section_paths(section: &str) -> (Option<String>, Option<String>, bool) {
     (old_path, new_path, is_deleted)
 }
 
-/// Parse git's diff output for `target_path` into a structured [`ParsedFilePatch`].
-///
-/// Preserves exact `\r` bytes in content lines (for CRLF files) and exact
-/// `\ No newline at end of file` markers so built patches apply cleanly.
-pub fn parse_file_patch(raw_diff: &str, target_path: &str) -> ParsedFilePatch {
+/// Construct a [`ParsedFilePatch`] for an untracked file directly from its
+/// safely read raw bytes and POSIX mode (`"100644"` or `"100755"`), without
+/// shelling out to `git diff --no-index` against an unchecked working path.
+pub fn build_untracked_file_patch(
+    path: &str,
+    bytes: &[u8],
+    mode: &str,
+) -> Result<ParsedFilePatch, VcsError> {
+    let mut fp_hasher = Sha256::new();
+    fp_hasher.update(b"untracked\0");
+    fp_hasher.update(mode.as_bytes());
+    fp_hasher.update(b"\0");
+    fp_hasher.update(bytes);
+    let digest = fp_hasher.finalize();
+    let mut fingerprint = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut fingerprint, "{byte:02x}");
+    }
+
+    // Treat any file containing a NUL byte as binary so unified patch lines
+    // never attempt to represent NUL-containing content.
+    let is_binary = bytes.contains(&0);
+    if is_binary {
+        return Ok(ParsedFilePatch {
+            path: path.to_owned(),
+            old_path: None,
+            is_new_file: true,
+            is_untracked: true,
+            is_deleted_file: false,
+            is_renamed: false,
+            is_binary: true,
+            is_non_utf8: false,
+            is_conflict: false,
+            file_mode: Some(mode.to_owned()),
+            old_mode: None,
+            new_mode: None,
+            hunks: Vec::new(),
+            fingerprint,
+        });
+    }
+
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return Ok(ParsedFilePatch {
+            path: path.to_owned(),
+            old_path: None,
+            is_new_file: true,
+            is_untracked: true,
+            is_deleted_file: false,
+            is_renamed: false,
+            is_binary: false,
+            is_non_utf8: true,
+            is_conflict: false,
+            file_mode: Some(mode.to_owned()),
+            old_mode: None,
+            new_mode: None,
+            hunks: Vec::new(),
+            fingerprint,
+        });
+    };
+
+    if text.is_empty() {
+        return Ok(ParsedFilePatch {
+            path: path.to_owned(),
+            old_path: None,
+            is_new_file: true,
+            is_untracked: true,
+            is_deleted_file: false,
+            is_renamed: false,
+            is_binary: false,
+            is_non_utf8: false,
+            is_conflict: false,
+            file_mode: Some(mode.to_owned()),
+            old_mode: None,
+            new_mode: None,
+            hunks: vec![PatchHunk {
+                index: 0,
+                kind: PatchHunkKind::EmptyFile { deleted: false, mode: mode.to_owned() },
+            }],
+            fingerprint,
+        });
+    }
+
+    let mut lines: Vec<PatchLine> = Vec::new();
+    for (new_no, chunk) in (1usize..).zip(text.split_inclusive('\n')) {
+        if lines.len() >= MAX_PATCH_ROWS {
+            return Err(VcsError::new(format!(
+                "Diff is too large to display (exceeds {MAX_PATCH_ROWS} lines)."
+            )));
+        }
+        let (raw_text, has_newline) = match chunk.strip_suffix('\n') {
+            Some(stripped) => (stripped, true),
+            None => (chunk, false),
+        };
+        lines.push(PatchLine {
+            kind: PatchLineKind::Added,
+            old_line: None,
+            new_line: Some(new_no),
+            raw_text: raw_text.to_owned(),
+            has_newline,
+        });
+    }
+    let count = lines.len();
+    let header = format!("@@ -0,0 +1,{count} @@");
+    Ok(ParsedFilePatch {
+        path: path.to_owned(),
+        old_path: None,
+        is_new_file: true,
+        is_untracked: true,
+        is_deleted_file: false,
+        is_renamed: false,
+        is_binary: false,
+        is_non_utf8: false,
+        is_conflict: false,
+        file_mode: Some(mode.to_owned()),
+        old_mode: None,
+        new_mode: None,
+        hunks: vec![PatchHunk {
+            index: 0,
+            kind: PatchHunkKind::Content {
+                header,
+                old_start: 0,
+                old_count: 0,
+                new_start: 1,
+                new_count: count,
+                lines,
+            },
+        }],
+        fingerprint,
+    })
+}
+
+/// Parse raw `git diff` bytes for `target_path` without lossy UTF-8 decoding,
+/// refusing non-UTF-8 diffs cleanly and enforcing [`MAX_PATCH_ROWS`].
+pub fn parse_file_patch_bytes(
+    raw_bytes: &[u8],
+    target_path: &str,
+) -> Result<ParsedFilePatch, VcsError> {
+    let Ok(raw_diff) = std::str::from_utf8(raw_bytes) else {
+        return Ok(ParsedFilePatch {
+            path: target_path.to_owned(),
+            old_path: None,
+            is_new_file: false,
+            is_untracked: false,
+            is_deleted_file: false,
+            is_renamed: false,
+            is_binary: false,
+            is_non_utf8: true,
+            is_conflict: false,
+            file_mode: None,
+            old_mode: None,
+            new_mode: None,
+            hunks: Vec::new(),
+            fingerprint: sha256_hex(raw_bytes),
+        });
+    };
+    parse_file_patch_checked(raw_diff, target_path)
+}
+
+/// Parse git's diff output for `target_path` into a structured [`ParsedFilePatch`],
+/// enforcing [`MAX_PATCH_ROWS`] and flagging merge conflicts (`diff --cc`).
+pub fn parse_file_patch_checked(
+    raw_diff: &str,
+    target_path: &str,
+) -> Result<ParsedFilePatch, VcsError> {
+    if raw_diff.starts_with("diff --cc ")
+        || raw_diff.starts_with("diff --combined ")
+        || raw_diff.contains("\ndiff --cc ")
+        || raw_diff.contains("\ndiff --combined ")
+    {
+        return Ok(ParsedFilePatch {
+            path: target_path.to_owned(),
+            old_path: None,
+            is_new_file: false,
+            is_untracked: false,
+            is_deleted_file: false,
+            is_renamed: false,
+            is_binary: false,
+            is_non_utf8: false,
+            is_conflict: true,
+            file_mode: None,
+            old_mode: None,
+            new_mode: None,
+            hunks: Vec::new(),
+            fingerprint: sha256_hex(raw_diff.as_bytes()),
+        });
+    }
+
     let sections = split_diff_sections(raw_diff);
     let matched = sections
         .iter()
@@ -391,19 +590,22 @@ pub fn parse_file_patch(raw_diff: &str, target_path: &str) -> ParsedFilePatch {
         .or_else(|| (sections.len() == 1).then(|| sections[0]));
 
     let Some(section) = matched else {
-        return ParsedFilePatch {
+        return Ok(ParsedFilePatch {
             path: target_path.to_owned(),
             old_path: None,
             is_new_file: false,
+            is_untracked: false,
             is_deleted_file: false,
             is_renamed: false,
             is_binary: false,
+            is_non_utf8: false,
+            is_conflict: false,
             file_mode: None,
             old_mode: None,
             new_mode: None,
             hunks: Vec::new(),
             fingerprint: sha256_hex(raw_diff.as_bytes()),
-        };
+        });
     };
 
     let fingerprint = sha256_hex(section.as_bytes());
@@ -421,6 +623,7 @@ pub fn parse_file_patch(raw_diff: &str, target_path: &str) -> ParsedFilePatch {
     let mut in_hunk = false;
     let mut old_no = 0usize;
     let mut new_no = 0usize;
+    let mut total_rows = 0usize;
 
     let mut lines: Vec<&str> = section.split('\n').collect();
     if lines.last() == Some(&"") {
@@ -506,35 +709,43 @@ pub fn parse_file_patch(raw_diff: &str, target_path: &str) -> ParsedFilePatch {
             if let Some(last) = hunk_lines.last_mut() {
                 last.has_newline = false;
             }
-        } else if let Some(rest) = raw_line.strip_prefix('+') {
-            hunk_lines.push(PatchLine {
-                kind: PatchLineKind::Added,
-                old_line: None,
-                new_line: Some(new_no),
-                raw_text: rest.to_owned(),
-                has_newline: true,
-            });
-            new_no = new_no.saturating_add(1);
-        } else if let Some(rest) = raw_line.strip_prefix('-') {
-            hunk_lines.push(PatchLine {
-                kind: PatchLineKind::Removed,
-                old_line: Some(old_no),
-                new_line: None,
-                raw_text: rest.to_owned(),
-                has_newline: true,
-            });
-            old_no = old_no.saturating_add(1);
         } else {
-            let rest = raw_line.strip_prefix(' ').unwrap_or(raw_line);
-            hunk_lines.push(PatchLine {
-                kind: PatchLineKind::Context,
-                old_line: Some(old_no),
-                new_line: Some(new_no),
-                raw_text: rest.to_owned(),
-                has_newline: true,
-            });
-            old_no = old_no.saturating_add(1);
-            new_no = new_no.saturating_add(1);
+            total_rows += 1;
+            if total_rows > MAX_PATCH_ROWS {
+                return Err(VcsError::new(format!(
+                    "Diff is too large to display (exceeds {MAX_PATCH_ROWS} lines)."
+                )));
+            }
+            if let Some(rest) = raw_line.strip_prefix('+') {
+                hunk_lines.push(PatchLine {
+                    kind: PatchLineKind::Added,
+                    old_line: None,
+                    new_line: Some(new_no),
+                    raw_text: rest.to_owned(),
+                    has_newline: true,
+                });
+                new_no = new_no.saturating_add(1);
+            } else if let Some(rest) = raw_line.strip_prefix('-') {
+                hunk_lines.push(PatchLine {
+                    kind: PatchLineKind::Removed,
+                    old_line: Some(old_no),
+                    new_line: None,
+                    raw_text: rest.to_owned(),
+                    has_newline: true,
+                });
+                old_no = old_no.saturating_add(1);
+            } else {
+                let rest = raw_line.strip_prefix(' ').unwrap_or(raw_line);
+                hunk_lines.push(PatchLine {
+                    kind: PatchLineKind::Context,
+                    old_line: Some(old_no),
+                    new_line: Some(new_no),
+                    raw_text: rest.to_owned(),
+                    has_newline: true,
+                });
+                old_no = old_no.saturating_add(1);
+                new_no = new_no.saturating_add(1);
+            }
         }
     }
 
@@ -576,19 +787,42 @@ pub fn parse_file_patch(raw_diff: &str, target_path: &str) -> ParsedFilePatch {
         }
     }
 
-    ParsedFilePatch {
+    Ok(ParsedFilePatch {
         path,
         old_path,
         is_new_file,
+        is_untracked: false,
         is_deleted_file,
         is_renamed,
         is_binary,
+        is_non_utf8: false,
+        is_conflict: false,
         file_mode,
         old_mode,
         new_mode,
         hunks,
         fingerprint,
-    }
+    })
+}
+
+/// Convenience wrapper for tests / empty diffs.
+pub fn parse_file_patch(raw_diff: &str, target_path: &str) -> ParsedFilePatch {
+    parse_file_patch_checked(raw_diff, target_path).unwrap_or_else(|_| ParsedFilePatch {
+        path: target_path.to_owned(),
+        old_path: None,
+        is_new_file: false,
+        is_untracked: false,
+        is_deleted_file: false,
+        is_renamed: false,
+        is_binary: false,
+        is_non_utf8: false,
+        is_conflict: false,
+        file_mode: None,
+        old_mode: None,
+        new_mode: None,
+        hunks: Vec::new(),
+        fingerprint: sha256_hex(raw_diff.as_bytes()),
+    })
 }
 
 /// Convert a [`ParsedFilePatch`] into diff viewer [`Row`]s (with word-level
@@ -600,7 +834,7 @@ pub fn parse_file_patch(raw_diff: &str, target_path: &str) -> ParsedFilePatch {
 /// `diff::unified`); instead, row 0 carries `header_before: Some(0)` so the
 /// viewer renders the hunk header bar directly above it.
 pub fn to_diff_rows(patch: &ParsedFilePatch) -> (Vec<Row>, Vec<PatchRowMeta>) {
-    if patch.is_binary || patch.hunks.is_empty() {
+    if patch.is_binary || patch.is_non_utf8 || patch.is_conflict || patch.hunks.is_empty() {
         return (Vec::new(), Vec::new());
     }
     let mut rows = Vec::new();
@@ -748,6 +982,12 @@ pub fn build_patch(
     if patch.is_binary {
         return Err(HunkActionError::BinaryFile);
     }
+    if patch.is_non_utf8 {
+        return Err(HunkActionError::NonUtf8File);
+    }
+    if patch.is_conflict {
+        return Err(HunkActionError::MergeConflict);
+    }
     let Some(hunk) = patch.hunks.get(hunk_index) else {
         return Err(HunkActionError::vcs("Selected hunk no longer exists."));
     };
@@ -766,12 +1006,7 @@ pub fn build_patch(
             }
             let text =
                 format!("diff --git {a_path} {b_path}\nold mode {old_mode}\nnew mode {new_mode}\n");
-            Ok(BuiltPatch {
-                bytes: text.into_bytes(),
-                added: 0,
-                removed: 0,
-                needs_intent_to_add: false,
-            })
+            Ok(BuiltPatch { bytes: text.into_bytes(), added: 0, removed: 0 })
         }
         PatchHunkKind::Rename { old_path, new_path } => {
             if selected_lines.is_some_and(|s| !s.is_empty()) {
@@ -784,12 +1019,7 @@ pub fn build_patch(
                 format_rename_path(old_path),
                 format_rename_path(new_path),
             );
-            Ok(BuiltPatch {
-                bytes: text.into_bytes(),
-                added: 0,
-                removed: 0,
-                needs_intent_to_add: false,
-            })
+            Ok(BuiltPatch { bytes: text.into_bytes(), added: 0, removed: 0 })
         }
         PatchHunkKind::EmptyFile { deleted, mode } => {
             if selected_lines.is_some_and(|s| !s.is_empty()) {
@@ -803,12 +1033,7 @@ pub fn build_patch(
                 format!("new file mode {mode}")
             };
             let text = format!("diff --git {a_path} {b_path}\n{mode_line}\n");
-            Ok(BuiltPatch {
-                bytes: text.into_bytes(),
-                added: 0,
-                removed: 0,
-                needs_intent_to_add: false,
-            })
+            Ok(BuiltPatch { bytes: text.into_bytes(), added: 0, removed: 0 })
         }
         PatchHunkKind::Content { old_start, new_start, lines, .. } => {
             let total_changed = lines.iter().filter(|l| l.kind != PatchLineKind::Context).count();
@@ -943,7 +1168,7 @@ pub fn build_patch(
                     }
                 }
             }
-            emitted = fixup_eof_context_lines(emitted, is_reverse);
+            emitted = fixup_eof_lines(emitted, is_reverse);
 
             let out_old_count = emitted.iter().filter(|l| matches!(l.prefix, ' ' | '-')).count();
             let out_new_count = emitted.iter().filter(|l| matches!(l.prefix, ' ' | '+')).count();
@@ -952,26 +1177,35 @@ pub fn build_patch(
             // is being created/deleted wholesale or modified partially.
             let mode = patch.file_mode.as_deref().unwrap_or("100644");
             let mut out = String::new();
-            let mut needs_intent_to_add = false;
 
             let (out_old_start, out_new_start) = if patch.is_new_file {
                 if !is_reverse {
-                    // Staging an untracked or intent-to-add file: after
-                    // `git add -N`, the file already exists as an empty blob
-                    // in the index, so we patch it as `a/path -> b/path`.
-                    needs_intent_to_add = true;
-                    out.push_str(&format!(
-                        "diff --git {a_path} {b_path}\n--- {a_marker}\n+++ {b_marker}\n"
-                    ));
-                    let os = if out_old_count == 0 { 0 } else { *old_start };
-                    let ns = if out_new_count == 0 {
-                        0
-                    } else if out_old_count == 0 {
-                        os.saturating_add(1).max(1)
+                    if patch.is_untracked {
+                        // Untracked file (absent from index): build a single
+                        // atomic `new file mode` patch against `/dev/null` so
+                        // `git apply --cached` creates the index entry with the
+                        // exact mode and selected lines in one step, failing
+                        // closed without touching anything if another client
+                        // staged the path concurrently.
+                        out.push_str(&format!(
+                            "diff --git {a_path} {b_path}\nnew file mode {mode}\n--- /dev/null\n+++ {b_marker}\n"
+                        ));
+                        (0, if out_new_count == 0 { 0 } else { 1 })
                     } else {
-                        os
-                    };
-                    (os, ns)
+                        // File already exists in index as intent-to-add (`git add -N`).
+                        out.push_str(&format!(
+                            "diff --git {a_path} {b_path}\n--- {a_marker}\n+++ {b_marker}\n"
+                        ));
+                        let os = if out_old_count == 0 { 0 } else { *old_start };
+                        let ns = if out_new_count == 0 {
+                            0
+                        } else if out_old_count == 0 {
+                            os.saturating_add(1).max(1)
+                        } else {
+                            os
+                        };
+                        (os, ns)
+                    }
                 } else if all_selected && single_content_hunk {
                     // Unstaging or discarding all lines of a new file deletes
                     // it from the index / working tree cleanly.
@@ -1066,51 +1300,73 @@ pub fn build_patch(
                 bytes: out.into_bytes(),
                 added: selected_added,
                 removed: selected_removed,
-                needs_intent_to_add,
             })
         }
     }
 }
 
-fn fixup_eof_context_lines<'a>(
-    emitted: Vec<EmittedLine<'a>>,
-    is_reverse: bool,
-) -> Vec<EmittedLine<'a>> {
+/// Repair EOF `\ No newline at end of file` markers across projected old and
+/// new sides:
+/// - Any context line lacking a newline that is followed by a line on the
+///   projected opposite side is split into `-text` / `+text` so the trailing
+///   newline is added on the side that continues.
+/// - Any `+` or `-` line lacking a newline that is followed by another line on
+///   its own projected side gets `has_newline = true` so `\ No newline` is
+///   never emitted mid-file.
+fn fixup_eof_lines<'a>(emitted: Vec<EmittedLine<'a>>, is_reverse: bool) -> Vec<EmittedLine<'a>> {
     let mut fixed = Vec::with_capacity(emitted.len() + 1);
     for (idx, line) in emitted.iter().enumerate() {
-        if line.prefix == ' ' && !line.has_newline {
-            let followed_on_other_side = emitted[idx + 1..].iter().any(|next| {
-                if !is_reverse {
-                    matches!(next.prefix, ' ' | '+')
-                } else {
-                    matches!(next.prefix, ' ' | '-')
+        if !line.has_newline {
+            let tail = &emitted[idx + 1..];
+            let followed_old = tail.iter().any(|next| matches!(next.prefix, ' ' | '-'));
+            let followed_new = tail.iter().any(|next| matches!(next.prefix, ' ' | '+'));
+            match line.prefix {
+                ' ' => {
+                    let followed_other = if !is_reverse { followed_new } else { followed_old };
+                    if followed_other {
+                        if !is_reverse {
+                            fixed.push(EmittedLine {
+                                prefix: '-',
+                                raw_text: line.raw_text,
+                                has_newline: false,
+                            });
+                            fixed.push(EmittedLine {
+                                prefix: '+',
+                                raw_text: line.raw_text,
+                                has_newline: true,
+                            });
+                        } else {
+                            fixed.push(EmittedLine {
+                                prefix: '-',
+                                raw_text: line.raw_text,
+                                has_newline: true,
+                            });
+                            fixed.push(EmittedLine {
+                                prefix: '+',
+                                raw_text: line.raw_text,
+                                has_newline: false,
+                            });
+                        }
+                        continue;
+                    }
                 }
-            });
-            if followed_on_other_side {
-                if !is_reverse {
-                    fixed.push(EmittedLine {
-                        prefix: '-',
-                        raw_text: line.raw_text,
-                        has_newline: false,
-                    });
+                '+' if followed_new => {
                     fixed.push(EmittedLine {
                         prefix: '+',
                         raw_text: line.raw_text,
                         has_newline: true,
                     });
-                } else {
+                    continue;
+                }
+                '-' if followed_old => {
                     fixed.push(EmittedLine {
                         prefix: '-',
                         raw_text: line.raw_text,
                         has_newline: true,
                     });
-                    fixed.push(EmittedLine {
-                        prefix: '+',
-                        raw_text: line.raw_text,
-                        has_newline: false,
-                    });
+                    continue;
                 }
-                continue;
+                _ => {}
             }
         }
         fixed.push(line.clone());
@@ -1134,98 +1390,345 @@ fn sanitize_comment_line(text: &str) -> String {
     text.chars().map(|ch| if ch == '\n' || ch == '\r' { ' ' } else { ch }).collect()
 }
 
+/// POSIX single-quote escaping safe for arbitrary paths in shell instructions.
+fn posix_shell_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+/// Whether `name` matches Tempest's exact backup filename format:
+/// `<digits>-<slug>-<8-hex>.patch`. Pruning only ever unlinks files matching
+/// this pattern.
+fn is_tempest_backup_filename(name: &str) -> bool {
+    let Some(stem) = name.strip_suffix(".patch") else {
+        return false;
+    };
+    let Some((prefix, hex_id)) = stem.rsplit_once('-') else {
+        return false;
+    };
+    if hex_id.len() != 8 || !hex_id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    let Some((ts, slug)) = prefix.split_once('-') else {
+        return false;
+    };
+    !ts.is_empty()
+        && ts.bytes().all(|b| b.is_ascii_digit())
+        && !slug.is_empty()
+        && slug.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+/// Open (creating if missing) a private, non-symlink backup directory owned by
+/// the current user with mode `0700`. Fails closed if `backup_dir` is a symlink,
+/// non-directory, owned by another user, or cannot be `chmod 0700`.
+#[cfg(unix)]
+fn open_private_backup_dir(backup_dir: &Path) -> Result<std::os::fd::OwnedFd, VcsError> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+    use std::os::unix::ffi::OsStrExt as _;
+
+    if let Some(parent) = backup_dir.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|error| {
+            VcsError::new(format!(
+                "Could not prepare parent directory for discard backups {}: {error}",
+                parent.display()
+            ))
+        })?;
+    }
+
+    let dir_c = CString::new(backup_dir.as_os_str().as_bytes())
+        .map_err(|_| VcsError::new("Discard backup directory path contains a NUL byte."))?;
+    // `mkdir` never follows a final symlink and returns EEXIST if present.
+    // SAFETY: `dir_c` is a valid NUL-terminated path.
+    if unsafe { libc::mkdir(dir_c.as_ptr(), 0o700) } != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::EEXIST) {
+            return Err(VcsError::new(format!(
+                "Could not create discard backup directory {}: {error}",
+                backup_dir.display(),
+                error = err
+            )));
+        }
+    }
+
+    // Open without following a symlink on the final component.
+    // SAFETY: `dir_c` is a valid NUL-terminated path.
+    let raw_fd = unsafe {
+        libc::open(
+            dir_c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw_fd < 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(match err.raw_os_error() {
+            Some(libc::ELOOP | libc::ENOTDIR) => VcsError::new(format!(
+                "Refusing to use discard backup directory {}: path is a symbolic link or not a directory.",
+                backup_dir.display()
+            )),
+            _ => VcsError::new(format!(
+                "Could not open discard backup directory {}: {err}",
+                backup_dir.display()
+            )),
+        });
+    }
+    // SAFETY: `raw_fd` is a newly opened valid directory descriptor.
+    let dir_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+
+    let mut stat_buf: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `dir_fd` is valid and `stat_buf` is valid writable memory.
+    if unsafe { libc::fstat(dir_fd.as_raw_fd(), &mut stat_buf) } != 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(VcsError::new(format!(
+            "Could not inspect discard backup directory {}: {err}",
+            backup_dir.display()
+        )));
+    }
+    if (stat_buf.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+        return Err(VcsError::new(format!(
+            "Discard backup path {} is not a directory.",
+            backup_dir.display()
+        )));
+    }
+    // SAFETY: `geteuid` has no preconditions.
+    if stat_buf.st_uid != unsafe { libc::geteuid() } {
+        return Err(VcsError::new(format!(
+            "Refusing to use discard backup directory {}: owned by another user.",
+            backup_dir.display()
+        )));
+    }
+    // SAFETY: `dir_fd` is a valid open directory fd owned by the current user.
+    if unsafe { libc::fchmod(dir_fd.as_raw_fd(), 0o700) } != 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(VcsError::new(format!(
+            "Could not set private permissions on discard backup directory {}: {err}",
+            backup_dir.display()
+        )));
+    }
+    Ok(dir_fd)
+}
+
 /// Save a recoverable discard backup patch under `backup_dir` (e.g.
 /// `Paths::discard_backups_dir()`) with `0700`/`0600` permissions before
-/// running `git apply --reverse`.
+/// running `git apply --reverse`, without following symlinks.
 ///
-/// The saved file can be re-applied directly with `git apply "<path>"` to put
-/// the discarded changes back.
+/// Does **not** prune older backups; call [`prune_discard_backups`] only after
+/// the discard itself has succeeded so an ambiguous transport error never
+/// removes earlier recovery patches.
 pub fn save_discard_backup(
     backup_dir: &Path,
     worktree_label: &str,
     file_path: &str,
     patch_bytes: &[u8],
 ) -> Result<PathBuf, VcsError> {
-    std::fs::create_dir_all(backup_dir).map_err(|error| {
-        VcsError::new(format!(
-            "Could not create discard backup directory {}: {error}",
-            backup_dir.display()
-        ))
-    })?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let _ = std::fs::set_permissions(backup_dir, std::fs::Permissions::from_mode(0o700));
-    }
-
     let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
     let slug = sanitize_backup_slug(file_path);
     let short_id = &uuid::Uuid::new_v4().simple().to_string()[..8];
     let filename = format!("{now_ms}-{slug}-{short_id}.patch");
-    let backup_path = backup_dir.join(filename);
+    let backup_path = backup_dir.join(&filename);
 
-    let mut open = std::fs::OpenOptions::new();
-    open.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        open.mode(0o600);
-    }
-    let mut file = open.open(&backup_path).map_err(|error| {
-        VcsError::new(format!("Could not save discard backup {}: {error}", backup_path.display()))
-    })?;
-
+    let quoted_backup = posix_shell_quote(&backup_path.to_string_lossy());
+    let restore_cmd =
+        if let Some((machine, remote_root)) = crate::hosts::parse_host_path(worktree_label) {
+            format!(
+                "ssh {} {} < {}",
+                posix_shell_quote(machine),
+                posix_shell_quote(&format!("git -C {} apply", posix_shell_quote(remote_root))),
+                quoted_backup
+            )
+        } else {
+            format!("git apply {quoted_backup}")
+        };
     let header = format!(
         "# Saved by Tempest before discarding changes\n\
          # Worktree: {}\n\
          # File: {}\n\
-         # Restore with: git apply \"{}\"\n\n",
+         # Restore with: {}\n\n",
         sanitize_comment_line(worktree_label),
         sanitize_comment_line(file_path),
-        sanitize_comment_line(&backup_path.to_string_lossy()),
+        sanitize_comment_line(&restore_cmd),
     );
-    let write_res = (|| -> std::io::Result<()> {
-        file.write_all(header.as_bytes())?;
-        file.write_all(patch_bytes)?;
-        file.sync_all()
-    })();
-    if let Err(error) = write_res {
-        let _ = std::fs::remove_file(&backup_path);
-        return Err(VcsError::new(format!(
-            "Could not write discard backup {}: {error}",
-            backup_path.display()
-        )));
+
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::fd::{AsRawFd as _, FromRawFd as _};
+
+        let dir_fd = open_private_backup_dir(backup_dir)?;
+        let file_c = CString::new(filename.as_str())
+            .map_err(|_| VcsError::new("Backup filename contains a NUL byte."))?;
+        // SAFETY: `dir_fd` is a valid verified directory fd and `file_c` is NUL-terminated.
+        let raw_file = unsafe {
+            libc::openat(
+                dir_fd.as_raw_fd(),
+                file_c.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o600 as libc::c_uint,
+            )
+        };
+        if raw_file < 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(VcsError::new(format!(
+                "Could not save discard backup {}: {err}",
+                backup_path.display()
+            )));
+        }
+        // SAFETY: `raw_file` is a newly opened valid file descriptor.
+        let mut file = unsafe { std::fs::File::from_raw_fd(raw_file) };
+        let write_res = (|| -> std::io::Result<()> {
+            file.write_all(header.as_bytes())?;
+            file.write_all(patch_bytes)?;
+            file.sync_all()
+        })();
+        if let Err(error) = write_res {
+            // SAFETY: `dir_fd` and `file_c` are valid; unlink relative to `dir_fd`.
+            unsafe {
+                libc::unlinkat(dir_fd.as_raw_fd(), file_c.as_ptr(), 0);
+            }
+            return Err(VcsError::new(format!(
+                "Could not write discard backup {}: {error}",
+                backup_path.display()
+            )));
+        }
     }
 
-    prune_discard_backups(backup_dir, &backup_path);
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(backup_dir).map_err(|error| {
+            VcsError::new(format!(
+                "Could not create discard backup directory {}: {error}",
+                backup_dir.display()
+            ))
+        })?;
+        let mut file =
+            std::fs::OpenOptions::new().write(true).create_new(true).open(&backup_path).map_err(
+                |error| {
+                    VcsError::new(format!(
+                        "Could not save discard backup {}: {error}",
+                        backup_path.display()
+                    ))
+                },
+            )?;
+        let write_res = (|| -> std::io::Result<()> {
+            file.write_all(header.as_bytes())?;
+            file.write_all(patch_bytes)?;
+            file.sync_all()
+        })();
+        if let Err(error) = write_res {
+            let _ = std::fs::remove_file(&backup_path);
+            return Err(VcsError::new(format!(
+                "Could not write discard backup {}: {error}",
+                backup_path.display()
+            )));
+        }
+    }
+
     Ok(backup_path)
 }
 
-fn prune_discard_backups(backup_dir: &Path, keep: &Path) {
-    let Ok(entries) = std::fs::read_dir(backup_dir) else {
-        return;
-    };
+/// Prune old Tempest-created discard backups in `backup_dir` (relative to the
+/// verified non-symlink directory handle on Unix), keeping `keep_path` plus at
+/// most `MAX_DISCARD_BACKUPS - 1` newer Tempest backups within
+/// `MAX_DISCARD_BACKUP_AGE`. Call only after a discard has succeeded.
+pub fn prune_discard_backups(backup_dir: &Path, keep_path: &Path) {
+    let keep_name = keep_path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
     let now = SystemTime::now();
-    let mut patches: Vec<(SystemTime, PathBuf)> = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path == keep || path.extension().and_then(|e| e.to_str()) != Some("patch") {
-            continue;
+
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::fd::AsRawFd as _;
+
+        let Ok(dir_fd) = open_private_backup_dir(backup_dir) else {
+            return;
+        };
+        let Ok(entries) = std::fs::read_dir(backup_dir) else {
+            return;
+        };
+        let mut patches: Vec<(SystemTime, String)> = Vec::new();
+        for entry in entries.flatten() {
+            let name_os = entry.file_name();
+            let Some(name) = name_os.to_str() else {
+                continue;
+            };
+            if name == keep_name || !is_tempest_backup_filename(name) {
+                continue;
+            }
+            let Ok(name_c) = CString::new(name) else {
+                continue;
+            };
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            // SAFETY: `dir_fd` and `name_c` are valid; `AT_SYMLINK_NOFOLLOW` never follows symlinks.
+            if unsafe {
+                libc::fstatat(
+                    dir_fd.as_raw_fd(),
+                    name_c.as_ptr(),
+                    &mut st,
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            } != 0
+            {
+                continue;
+            }
+            if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+                continue;
+            }
+            let modified = UNIX_EPOCH
+                .checked_add(Duration::from_secs(st.st_mtime.max(0) as u64))
+                .unwrap_or(UNIX_EPOCH);
+            if now.duration_since(modified).is_ok_and(|age| age > MAX_DISCARD_BACKUP_AGE) {
+                // SAFETY: `dir_fd` and `name_c` are valid.
+                unsafe {
+                    libc::unlinkat(dir_fd.as_raw_fd(), name_c.as_ptr(), 0);
+                }
+                continue;
+            }
+            patches.push((modified, name.to_owned()));
         }
-        let modified =
-            entry.metadata().and_then(|meta| meta.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
-        if now.duration_since(modified).is_ok_and(|age| age > MAX_DISCARD_BACKUP_AGE) {
-            let _ = std::fs::remove_file(&path);
-            continue;
+        let limit = MAX_DISCARD_BACKUPS.saturating_sub(1);
+        if patches.len() > limit {
+            patches.sort_by_key(|a| std::cmp::Reverse(a.0));
+            for (_, old_name) in patches.into_iter().skip(limit) {
+                if let Ok(name_c) = CString::new(old_name) {
+                    // SAFETY: `dir_fd` and `name_c` are valid.
+                    unsafe {
+                        libc::unlinkat(dir_fd.as_raw_fd(), name_c.as_ptr(), 0);
+                    }
+                }
+            }
         }
-        patches.push((modified, path));
     }
-    // Keep at most `MAX_DISCARD_BACKUPS - 1` older backups alongside `keep`.
-    let limit = MAX_DISCARD_BACKUPS.saturating_sub(1);
-    if patches.len() > limit {
-        patches.sort_by_key(|a| std::cmp::Reverse(a.0));
-        for (_, old) in patches.into_iter().skip(limit) {
-            let _ = std::fs::remove_file(old);
+
+    #[cfg(not(unix))]
+    {
+        let Ok(entries) = std::fs::read_dir(backup_dir) else {
+            return;
+        };
+        let mut patches: Vec<(SystemTime, PathBuf)> = Vec::new();
+        for entry in entries.flatten() {
+            let name_os = entry.file_name();
+            let Some(name) = name_os.to_str() else {
+                continue;
+            };
+            if name == keep_name || !is_tempest_backup_filename(name) {
+                continue;
+            }
+            let path = entry.path();
+            let modified =
+                entry.metadata().and_then(|meta| meta.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
+            if now.duration_since(modified).is_ok_and(|age| age > MAX_DISCARD_BACKUP_AGE) {
+                let _ = std::fs::remove_file(&path);
+                continue;
+            }
+            patches.push((modified, path));
+        }
+        let limit = MAX_DISCARD_BACKUPS.saturating_sub(1);
+        if patches.len() > limit {
+            patches.sort_by_key(|a| std::cmp::Reverse(a.0));
+            for (_, old) in patches.into_iter().skip(limit) {
+                let _ = std::fs::remove_file(old);
+            }
         }
     }
 }
@@ -2078,17 +2581,484 @@ mod tests {
     }
 
     #[test]
-    fn discard_backup_pruning_caps_count() {
+    fn discard_backup_pruning_caps_count_and_preserves_foreign_files() {
         let dir = tempfile::tempdir().unwrap();
+        // A foreign .patch file must never be touched by Tempest's pruning.
+        let foreign = dir.path().join("user-notes.patch");
+        std::fs::write(&foreign, b"do not delete\n").unwrap();
+
+        let mut last = PathBuf::new();
         for i in 0..55 {
-            save_discard_backup(dir.path(), "/ws", "a.txt", format!("patch {i}\n").as_bytes())
-                .unwrap();
+            last =
+                save_discard_backup(dir.path(), "/ws", "a.txt", format!("patch {i}\n").as_bytes())
+                    .unwrap();
         }
-        let count = std::fs::read_dir(dir.path())
+        // `save_discard_backup` alone does not prune until discard succeeds.
+        let before_prune = std::fs::read_dir(dir.path()).unwrap().count();
+        assert_eq!(before_prune, 56);
+
+        prune_discard_backups(dir.path(), &last);
+        assert!(foreign.exists(), "foreign .patch file must survive pruning");
+        assert!(last.exists(), "most recent backup must survive pruning");
+        let tempest_count = std::fs::read_dir(dir.path())
             .unwrap()
             .filter_map(Result::ok)
-            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("patch"))
+            .filter(|e| e.file_name().to_str().is_some_and(is_tempest_backup_filename))
             .count();
-        assert!(count <= MAX_DISCARD_BACKUPS, "count={count}");
+        assert!(tempest_count <= MAX_DISCARD_BACKUPS, "tempest_count={tempest_count}");
+    }
+
+    #[test]
+    fn discard_keeps_backup_on_ambiguous_apply_failure_and_prunes_only_on_success() {
+        use crate::diff_comments::ContainedFileBytes;
+        use crate::vcs::Output;
+        use crate::vcs::git_changes::{GitHost, LocalGit};
+
+        struct FailAfterApplyHost {
+            inner: LocalGit,
+        }
+
+        impl GitHost for FailAfterApplyHost {
+            fn run_git(&self, args: &[&str]) -> Result<Output, VcsError> {
+                self.inner.run_git(args)
+            }
+
+            fn run_git_raw_bounded(
+                &self,
+                args: &[&str],
+                max_bytes: u64,
+            ) -> Result<(i32, Vec<u8>, String), VcsError> {
+                self.inner.run_git_raw_bounded(args, max_bytes)
+            }
+
+            fn run_git_with_stdin(&self, args: &[&str], stdin: &[u8]) -> Result<Output, VcsError> {
+                // Apply the reverse patch on disk, then simulate a transport
+                // failure (e.g. SSH disconnect) before returning.
+                let _ = self.inner.run_git_with_stdin(args, stdin)?;
+                Err(VcsError::new("connection reset by peer"))
+            }
+
+            fn read_file(&self, relative: &str) -> Option<String> {
+                self.inner.read_file(relative)
+            }
+
+            fn read_working_file_checked(
+                &self,
+                relative: &str,
+                max_bytes: u64,
+            ) -> Result<ContainedFileBytes, VcsError> {
+                self.inner.read_working_file_checked(relative, max_bytes)
+            }
+
+            fn remove_file(&self, relative: &str) -> Result<(), VcsError> {
+                self.inner.remove_file(relative)
+            }
+        }
+
+        let repo = ScratchRepo::new();
+        repo.write_bytes("f.txt", b"one\ntwo\nthree\n");
+        repo.commit_all("init");
+        repo.write_bytes("f.txt", b"one\nCHANGED\nthree\n");
+
+        // Pre-populate 55 old backups to confirm failed discards do not prune.
+        for i in 0..55 {
+            save_discard_backup(
+                repo.backups.path(),
+                "/ws",
+                "old.txt",
+                format!("old {i}\n").as_bytes(),
+            )
+            .unwrap();
+        }
+        let count_before = std::fs::read_dir(repo.backups.path()).unwrap().count();
+        assert_eq!(count_before, 55);
+
+        let local_git = LocalGit::new(repo.tool.clone(), repo.dir.path().to_path_buf());
+        let flaky = FailAfterApplyHost { inner: local_git };
+        let changes = GitChanges::on_host(&flaky);
+        let patch = changes.file_patch("f.txt", None, false, false).unwrap();
+
+        let err = changes
+            .apply_hunk_action(&HunkActionRequest {
+                path: "f.txt",
+                old_path: None,
+                staged: false,
+                untracked: false,
+                hunk_index: 0,
+                selected_lines: None,
+                action: HunkAction::Discard,
+                expected_fingerprint: &patch.fingerprint,
+                backup_dir: Some(repo.backups.path()),
+                worktree_label: "ssh://box/repo",
+            })
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("connection reset by peer"), "msg={msg}");
+        assert!(msg.contains("backup kept at "), "msg={msg}");
+
+        // Working tree was already reverted by the simulated ambiguous apply.
+        assert_eq!(repo.read_bytes("f.txt"), b"one\ntwo\nthree\n");
+        // No pruning occurred and the newly written backup survived.
+        assert_eq!(std::fs::read_dir(repo.backups.path()).unwrap().count(), 56);
+
+        // Extract the backup path from the error and confirm it restores the lost edit.
+        let backup_path_str = msg.split("backup kept at ").nth(1).unwrap().trim_end_matches(')');
+        let backup_path = Path::new(backup_path_str);
+        assert!(backup_path.exists());
+        let backup_text = std::fs::read_to_string(backup_path).unwrap();
+        assert!(backup_text.contains("ssh 'box' 'git -C '\\''/repo'\\'' apply' < "));
+        repo.git(&["apply", backup_path_str]);
+        assert_eq!(repo.read_bytes("f.txt"), b"one\nCHANGED\nthree\n");
+    }
+
+    #[test]
+    fn non_utf8_added_and_deleted_bytes_are_refused_without_corruption() {
+        let repo = ScratchRepo::new();
+        // (a) Untracked non-UTF-8 file (Latin-1 `café`).
+        repo.write_bytes("latin_new.txt", b"caf\xe9\nline2\n");
+        let changes = repo.changes();
+        let p_new = changes.file_patch("latin_new.txt", None, false, true).unwrap();
+        assert!(p_new.is_non_utf8);
+        assert!(p_new.hunks.is_empty());
+        let err = changes
+            .apply_hunk_action(&HunkActionRequest {
+                path: "latin_new.txt",
+                old_path: None,
+                staged: false,
+                untracked: true,
+                hunk_index: 0,
+                selected_lines: None,
+                action: HunkAction::Stage,
+                expected_fingerprint: &p_new.fingerprint,
+                backup_dir: None,
+                worktree_label: "test",
+            })
+            .unwrap_err();
+        assert_eq!(err, HunkActionError::NonUtf8File);
+
+        // (b) Tracked UTF-8 file with a non-UTF-8 line added.
+        repo.write_bytes("tracked.txt", b"hello\nworld\n");
+        repo.commit_all("init");
+        repo.write_bytes("tracked.txt", b"hello\ncaf\xe9\nworld\n");
+        let p_add = changes.file_patch("tracked.txt", None, false, false).unwrap();
+        assert!(p_add.is_non_utf8);
+        assert_eq!(
+            changes
+                .apply_hunk_action(&HunkActionRequest {
+                    path: "tracked.txt",
+                    old_path: None,
+                    staged: false,
+                    untracked: false,
+                    hunk_index: 0,
+                    selected_lines: None,
+                    action: HunkAction::Stage,
+                    expected_fingerprint: &p_add.fingerprint,
+                    backup_dir: None,
+                    worktree_label: "test",
+                })
+                .unwrap_err(),
+            HunkActionError::NonUtf8File
+        );
+        assert_eq!(repo.read_index_bytes("tracked.txt"), b"hello\nworld\n");
+
+        // (c) Tracked non-UTF-8 file with a non-UTF-8 line deleted.
+        repo.write_bytes("latin_del.txt", b"top\ncaf\xe9\nbottom\n");
+        repo.commit_all("commit latin");
+        repo.write_bytes("latin_del.txt", b"top\nbottom\n");
+        let p_del = changes.file_patch("latin_del.txt", None, false, false).unwrap();
+        assert!(p_del.is_non_utf8);
+        assert_eq!(
+            changes
+                .apply_hunk_action(&HunkActionRequest {
+                    path: "latin_del.txt",
+                    old_path: None,
+                    staged: false,
+                    untracked: false,
+                    hunk_index: 0,
+                    selected_lines: None,
+                    action: HunkAction::Discard,
+                    expected_fingerprint: &p_del.fingerprint,
+                    backup_dir: Some(repo.backups.path()),
+                    worktree_label: "test",
+                })
+                .unwrap_err(),
+            HunkActionError::NonUtf8File
+        );
+        assert_eq!(repo.read_bytes("latin_del.txt"), b"top\nbottom\n");
+    }
+
+    #[test]
+    fn untracked_partial_stage_fails_atomically_when_competing_client_stages_file() {
+        let repo = ScratchRepo::new();
+        repo.write_bytes("seed.txt", b"seed\n");
+        repo.commit_all("init");
+
+        repo.write_bytes("fresh.txt", b"line1\nline2\nline3\n");
+        let changes = repo.changes();
+        let untracked = changes.file_patch("fresh.txt", None, false, true).unwrap();
+        let built =
+            build_patch(&untracked, 0, Some(&BTreeSet::from([0])), HunkAction::Stage).unwrap();
+        let patch_str = std::str::from_utf8(&built.bytes).unwrap();
+        assert!(patch_str.contains("new file mode 100644\n--- /dev/null\n+++ b/fresh.txt\n"));
+
+        // Another client stages a different version of `fresh.txt` before our
+        // `git apply --cached` runs.
+        repo.write_bytes("fresh.txt", b"competing_client_content\n");
+        repo.git(&["add", "fresh.txt"]);
+
+        // Applying our atomic `new file mode` patch fails closed without
+        // removing the competing client's staged entry.
+        let out = repo
+            .tool
+            .output_with_env_and_stdin(
+                &["apply", "--whitespace=nowarn", "--cached"],
+                repo.dir.path(),
+                &[],
+                &built.bytes,
+            )
+            .unwrap();
+        assert_ne!(out.code, 0, "competing new-file patch must fail");
+        assert_eq!(repo.read_index_bytes("fresh.txt"), b"competing_client_content\n");
+    }
+
+    #[test]
+    fn quoted_unicode_and_tab_paths_do_not_collide() {
+        let repo = ScratchRepo::new();
+        let utf8_name = "caf\u{00e9}\t1.txt";
+        let mojibake_name = "caf\u{00c3}\u{00a9}\t1.txt";
+        repo.write_bytes(utf8_name, b"one\ntwo\n");
+        repo.write_bytes(mojibake_name, b"alpha\nbeta\n");
+        repo.commit_all("init");
+
+        repo.write_bytes(utf8_name, b"one\nTWO\n");
+        repo.write_bytes(mojibake_name, b"alpha\nBETA\n");
+
+        let changes = repo.changes();
+        let patch = changes.file_patch(utf8_name, None, false, false).unwrap();
+        assert_eq!(patch.hunks.len(), 1);
+        changes
+            .apply_hunk_action(&HunkActionRequest {
+                path: utf8_name,
+                old_path: None,
+                staged: false,
+                untracked: false,
+                hunk_index: 0,
+                selected_lines: None,
+                action: HunkAction::Stage,
+                expected_fingerprint: &patch.fingerprint,
+                backup_dir: None,
+                worktree_label: "test",
+            })
+            .unwrap();
+
+        assert_eq!(repo.read_index_bytes(utf8_name), b"one\nTWO\n");
+        assert_eq!(repo.read_index_bytes(mojibake_name), b"alpha\nbeta\n");
+
+        // Unstage cleanly as well.
+        let staged = changes.file_patch(utf8_name, None, true, false).unwrap();
+        changes
+            .apply_hunk_action(&HunkActionRequest {
+                path: utf8_name,
+                old_path: None,
+                staged: true,
+                untracked: false,
+                hunk_index: 0,
+                selected_lines: None,
+                action: HunkAction::Unstage,
+                expected_fingerprint: &staged.fingerprint,
+                backup_dir: None,
+                worktree_label: "test",
+            })
+            .unwrap();
+        assert_eq!(repo.read_index_bytes(utf8_name), b"one\ntwo\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn working_file_replaced_with_symlink_or_fifo_is_refused_at_action_time() {
+        use std::os::unix::fs::symlink;
+
+        let repo = ScratchRepo::new();
+        let secret_dir = tempfile::tempdir().unwrap();
+        let secret = secret_dir.path().join("secret.txt");
+        std::fs::write(&secret, b"TOP_SECRET\n").unwrap();
+
+        // Tracked file modified, then swapped for an external symlink before action.
+        repo.write_bytes("a.txt", b"one\ntwo\n");
+        repo.commit_all("init");
+        repo.write_bytes("a.txt", b"one\nTWO\n");
+
+        let changes = repo.changes();
+        let shown = changes.file_patch("a.txt", None, false, false).unwrap();
+        std::fs::remove_file(repo.dir.path().join("a.txt")).unwrap();
+        symlink(&secret, repo.dir.path().join("a.txt")).unwrap();
+
+        assert!(changes.file_patch("a.txt", None, false, false).is_err());
+        assert!(
+            changes
+                .apply_hunk_action(&HunkActionRequest {
+                    path: "a.txt",
+                    old_path: None,
+                    staged: false,
+                    untracked: false,
+                    hunk_index: 0,
+                    selected_lines: None,
+                    action: HunkAction::Discard,
+                    expected_fingerprint: &shown.fingerprint,
+                    backup_dir: Some(repo.backups.path()),
+                    worktree_label: "test",
+                })
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&secret).unwrap(), b"TOP_SECRET\n");
+
+        // Untracked FIFO must be rejected immediately without blocking.
+        let fifo_path = repo.dir.path().join("pipe.fifo");
+        let fifo_c = std::ffi::CString::new(fifo_path.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+        let fifo_err = changes.file_patch("pipe.fifo", None, false, true).unwrap_err();
+        assert!(fifo_err.0.contains("non-regular"), "err={fifo_err}");
+    }
+
+    #[test]
+    fn oversized_staged_addition_tracked_deletion_and_row_cap_are_rejected() {
+        let repo = ScratchRepo::new();
+        repo.write_bytes("seed.txt", b"seed\n");
+        repo.commit_all("init");
+
+        // (a) > 2 MiB staged addition.
+        let big = vec![b'a'; (MAX_PATCH_BYTES as usize) + 64 * 1024];
+        repo.write_bytes("big.txt", &big);
+        repo.git(&["add", "big.txt"]);
+        let changes = repo.changes();
+        assert!(changes.file_patch("big.txt", None, true, false).is_err());
+
+        // (b) > 2 MiB tracked deletion.
+        repo.commit_all("commit big");
+        std::fs::remove_file(repo.dir.path().join("big.txt")).unwrap();
+        assert!(changes.file_patch("big.txt", None, false, false).is_err());
+
+        // (c) > MAX_PATCH_ROWS lines (< 2 MiB raw bytes) staged addition.
+        let many_lines = "x\n".repeat(MAX_PATCH_ROWS + 500);
+        repo.write_bytes("many.txt", many_lines.as_bytes());
+        repo.git(&["add", "many.txt"]);
+        let err = changes.file_patch("many.txt", None, true, false).unwrap_err();
+        assert!(err.0.contains("too large"), "err={err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discard_backup_dir_symlink_is_refused_without_touching_victim() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let root = tempfile::tempdir().unwrap();
+        let victim = root.path().join("victim");
+        std::fs::create_dir(&victim).unwrap();
+        std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let victim_file = victim.join("1000-victim-deadbeef.patch");
+        std::fs::write(&victim_file, b"precious\n").unwrap();
+
+        let symlink_backups = root.path().join("discard-backups");
+        symlink(&victim, &symlink_backups).unwrap();
+
+        let err = save_discard_backup(&symlink_backups, "/ws", "a.txt", b"patch\n").unwrap_err();
+        assert!(err.0.contains("symbolic link"), "err={err}");
+        let mode = std::fs::metadata(&victim).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755, "victim directory permissions must remain untouched");
+        assert!(victim_file.exists(), "victim file must remain untouched");
+
+        // Pruning on a symlinked backup dir is also a no-op.
+        prune_discard_backups(&symlink_backups, &symlink_backups.join("none.patch"));
+        assert!(victim_file.exists());
+    }
+
+    #[test]
+    fn partial_eof_selection_does_not_emit_invalid_mid_hunk_no_newline() {
+        let repo = ScratchRepo::new();
+        repo.write_bytes("eof.txt", b"a\nb\n");
+        repo.commit_all("init");
+        // Replace both lines with a single line lacking a trailing newline.
+        repo.write_bytes("eof.txt", b"x");
+
+        let changes = repo.changes();
+        let patch = changes.file_patch("eof.txt", None, false, false).unwrap();
+        assert_eq!(patch.hunks.len(), 1);
+        // Lines in hunk: 0: `-a`, 1: `-b`, 2: `+x` (no newline).
+        // Selecting `-a` (0) and `+x` (2), leaving `b` unselected, must emit
+        // `-a`, `+x`, ` b` (all with newlines) and stage cleanly as `"x\nb\n"`.
+        changes
+            .apply_hunk_action(&HunkActionRequest {
+                path: "eof.txt",
+                old_path: None,
+                staged: false,
+                untracked: false,
+                hunk_index: 0,
+                selected_lines: Some(&BTreeSet::from([0, 2])),
+                action: HunkAction::Stage,
+                expected_fingerprint: &patch.fingerprint,
+                backup_dir: None,
+                worktree_label: "test",
+            })
+            .unwrap();
+        assert_eq!(repo.read_index_bytes("eof.txt"), b"x\nb\n");
+        assert_eq!(repo.read_bytes("eof.txt"), b"x");
+
+        // Reverse discard selecting `-a` (0) and `+x` (2) on `"a\nb\n"` -> `"x"`
+        // also produces a valid reverse patch.
+        repo.git(&["reset", "--hard", "HEAD"]);
+        repo.write_bytes("eof.txt", b"x");
+        let patch2 = changes.file_patch("eof.txt", None, false, false).unwrap();
+        changes
+            .apply_hunk_action(&HunkActionRequest {
+                path: "eof.txt",
+                old_path: None,
+                staged: false,
+                untracked: false,
+                hunk_index: 0,
+                selected_lines: Some(&BTreeSet::from([0, 2])),
+                action: HunkAction::Discard,
+                expected_fingerprint: &patch2.fingerprint,
+                backup_dir: Some(repo.backups.path()),
+                worktree_label: "test",
+            })
+            .unwrap();
+        assert_eq!(repo.read_bytes("eof.txt"), b"a\n");
+    }
+
+    #[test]
+    fn merge_conflict_file_is_detected_and_refused_cleanly() {
+        let repo = ScratchRepo::new();
+        repo.write_bytes("c.txt", b"line1\nline2\n");
+        repo.commit_all("base");
+        repo.git(&["checkout", "-b", "other"]);
+        repo.write_bytes("c.txt", b"line1\nfrom_other\n");
+        repo.commit_all("other change");
+        repo.git(&["checkout", "-"]);
+        repo.write_bytes("c.txt", b"line1\nfrom_main\n");
+        repo.commit_all("main change");
+
+        // Trigger a real merge conflict (nonzero exit is expected).
+        let merge_out = repo.tool.output(&["merge", "other"], repo.dir.path()).unwrap();
+        assert_ne!(merge_out.code, 0);
+
+        let changes = repo.changes();
+        let patch = changes.file_patch("c.txt", None, false, false).unwrap();
+        assert!(patch.is_conflict);
+        assert!(patch.hunks.is_empty());
+        let err = changes
+            .apply_hunk_action(&HunkActionRequest {
+                path: "c.txt",
+                old_path: None,
+                staged: false,
+                untracked: false,
+                hunk_index: 0,
+                selected_lines: None,
+                action: HunkAction::Stage,
+                expected_fingerprint: &patch.fingerprint,
+                backup_dir: None,
+                worktree_label: "test",
+            })
+            .unwrap_err();
+        assert_eq!(err, HunkActionError::MergeConflict);
     }
 }

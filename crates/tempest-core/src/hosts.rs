@@ -342,6 +342,73 @@ try:
 finally:
     os.close(cur)";
 
+/// Variant of [`CONTAINED_READ_PYTHON`] that prefixes stdout with a single
+/// ASCII byte (`b'1'` if any execute permission bit is set on the file, else
+/// `b'0'`) followed by the exact raw file bytes.
+pub const CONTAINED_READ_WITH_MODE_PYTHON: &str = "\
+import errno, os, stat, sys
+root, rel, limit = sys.argv[1], sys.argv[2], int(sys.argv[3])
+parts = rel.split('/')
+if not rel or '\\x00' in rel or any(p in ('', '.', '..') for p in parts) or limit < 0:
+    sys.exit(22)
+O_DIR = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | getattr(os, 'O_CLOEXEC', 0)
+O_NOF = getattr(os, 'O_NOFOLLOW', 0)
+O_NB = getattr(os, 'O_NONBLOCK', 0)
+O_CLO = getattr(os, 'O_CLOEXEC', 0)
+def err_exit(e):
+    if e.errno == errno.ENOENT:
+        sys.exit(2)
+    if e.errno in (errno.EACCES, errno.EPERM):
+        sys.exit(13)
+    if e.errno == errno.ELOOP:
+        sys.exit(18)
+    if e.errno == errno.ENOTDIR:
+        sys.exit(21)
+    sys.stderr.write(str(e))
+    sys.exit(1)
+try:
+    cur = os.open(root, O_DIR)
+except OSError as e:
+    err_exit(e)
+try:
+    for part in parts[:-1]:
+        try:
+            nxt = os.open(part, O_DIR | O_NOF, dir_fd=cur)
+        except OSError as e:
+            if e.errno == errno.ENOTDIR:
+                try:
+                    if stat.S_ISLNK(os.lstat(part, dir_fd=cur).st_mode):
+                        sys.exit(18)
+                except OSError:
+                    pass
+            err_exit(e)
+        os.close(cur)
+        cur = nxt
+    try:
+        fd = os.open(parts[-1], os.O_RDONLY | O_NOF | O_NB | O_CLO, dir_fd=cur)
+    except OSError as e:
+        err_exit(e)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            sys.exit(21)
+        if st.st_size > limit:
+            sys.exit(27)
+        out = bytearray()
+        while len(out) <= limit:
+            chunk = os.read(fd, min(65536, limit + 1 - len(out)))
+            if not chunk:
+                break
+            out.extend(chunk)
+        if len(out) > limit:
+            sys.exit(27)
+        sys.stdout.buffer.write(b'1' if (st.st_mode & 0o111) else b'0')
+        sys.stdout.buffer.write(out)
+    finally:
+        os.close(fd)
+finally:
+    os.close(cur)";
+
 /// POSIX `/bin/sh` script (`$1` = file path, `$2` = expected `"<crc> <bytes>"`
 /// or `""` when saving after acknowledging a conflict).
 /// Exit codes:

@@ -86,6 +86,8 @@ pub(crate) struct ShownPatch {
     pub untracked: bool,
     pub old_path: Option<String>,
     pub is_binary: bool,
+    pub is_non_utf8: bool,
+    pub is_conflict: bool,
     pub fingerprint: String,
     pub hunks: Arc<Vec<PatchHunk>>,
     pub row_meta: Arc<Vec<PatchRowMeta>>,
@@ -580,7 +582,8 @@ pub(crate) fn lay_out_patch(patch: ParsedFilePatch, staged: bool, untracked: boo
         .collect();
     let split_meta = split_row_meta(&row_meta, &pair_indices);
     let (added, removed) = diff::totals(&rows);
-    let empty = !patch.is_binary && patch.hunks.is_empty();
+    let empty =
+        !patch.is_binary && !patch.is_non_utf8 && !patch.is_conflict && patch.hunks.is_empty();
     let colours = colour_patch_for_theme(&patch.path, patch.old_path.as_deref(), &rows, is_light);
     let prepared = prepare_rows_and_pairs(&rows, &pairs, &colours, is_light);
     let pair_lines: Vec<(Option<usize>, Option<usize>)> = prepared
@@ -599,6 +602,8 @@ pub(crate) fn lay_out_patch(patch: ParsedFilePatch, staged: bool, untracked: boo
         untracked,
         old_path: patch.old_path,
         is_binary: patch.is_binary,
+        is_non_utf8: patch.is_non_utf8,
+        is_conflict: patch.is_conflict,
         fingerprint: patch.fingerprint,
         hunks: Arc::new(patch.hunks),
         row_meta: Arc::new(row_meta),
@@ -1637,23 +1642,6 @@ impl GitView {
                 .background_executor()
                 .spawn(async move {
                     let parts = if scope == DiffScope::CurrentChange {
-                        if !staged {
-                            if let Some(remote) = &remote_git {
-                                let host_fs =
-                                    crate::host_fs::HostFs::new(remote.client(), remote.machine());
-                                host_fs.read_contained_regular_file(
-                                    remote.worktree(),
-                                    &path,
-                                    crate::diff_comments_ui::MAX_SESSION_DIFF_BYTES,
-                                )?;
-                            } else {
-                                tempest_core::diff_comments::read_contained_regular_file(
-                                    Path::new(&worktree),
-                                    &path,
-                                    crate::diff_comments_ui::MAX_SESSION_DIFF_BYTES,
-                                )?;
-                            }
-                        }
                         let git = GitChanges::on_host(git_host.as_ref());
                         let (old_path, untracked) = match status_entry {
                             Some(found) => found,
@@ -1712,8 +1700,18 @@ impl GitView {
                             Some(pre),
                         );
                         let mut reveal_hunk = false;
+                        let mut keep_selection = false;
                         if let Some(patch) = &shown.patch {
                             let hunk_count = patch.hunks.len();
+                            let prev_identity = this.diff.as_ref().and_then(|prev| {
+                                prev.patch
+                                    .as_ref()
+                                    .map(|p| (prev.path.as_str(), p.staged, p.fingerprint.as_str()))
+                            });
+                            let same_file_and_side = prev_identity
+                                .is_some_and(|(p, s, _)| p == shown.path && s == patch.staged);
+                            let same_fingerprint = same_file_and_side
+                                && prev_identity.is_some_and(|(_, _, fp)| fp == patch.fingerprint);
                             if let Some((p_path, p_staged, target_ix)) =
                                 this.pending_hunk_index.take()
                                 && p_path == shown.path
@@ -1722,15 +1720,30 @@ impl GitView {
                                 this.active_hunk =
                                     if hunk_count == 0 { 0 } else { target_ix.min(hunk_count - 1) };
                                 reveal_hunk = hunk_count > 0;
-                            } else if this.active_hunk >= hunk_count {
+                            } else if same_fingerprint {
+                                if hunk_count == 0 {
+                                    this.active_hunk = 0;
+                                } else {
+                                    this.active_hunk = this.active_hunk.min(hunk_count - 1);
+                                    keep_selection = true;
+                                }
+                            } else if same_file_and_side {
+                                this.active_hunk = if hunk_count == 0 {
+                                    0
+                                } else {
+                                    this.active_hunk.min(hunk_count - 1)
+                                };
+                            } else {
                                 this.active_hunk = 0;
                             }
                         } else {
                             this.active_hunk = 0;
                             this.pending_hunk_index = None;
                         }
-                        this.selected_lines.clear();
-                        this.line_anchor = None;
+                        if !keep_selection {
+                            this.selected_lines.clear();
+                            this.line_anchor = None;
+                        }
                         this.diff = Some(shown);
                         this.diff_error = None;
                         this.baseline_note = None;
@@ -1978,6 +1991,14 @@ impl GitView {
         };
         if patch.is_binary {
             self.show_toast(HunkActionError::BinaryFile.to_string(), true, cx);
+            return;
+        }
+        if patch.is_non_utf8 {
+            self.show_toast(HunkActionError::NonUtf8File.to_string(), true, cx);
+            return;
+        }
+        if patch.is_conflict {
+            self.show_toast(HunkActionError::MergeConflict.to_string(), true, cx);
             return;
         }
         match action {
@@ -3484,6 +3505,8 @@ impl Render for GitView {
                 Some(HunkUiBridge {
                     staged: patch.staged,
                     is_binary: patch.is_binary,
+                    is_non_utf8: patch.is_non_utf8,
+                    is_conflict: patch.is_conflict,
                     busy: self.hunk_busy,
                     hunks: patch.hunks.clone(),
                     row_meta: patch.row_meta.clone(),

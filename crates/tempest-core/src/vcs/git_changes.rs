@@ -7,10 +7,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use super::git_patch::{
-    HunkAction, HunkActionError, ParsedFilePatch, build_patch, parse_file_patch,
-    save_discard_backup, validate_relative_path,
+    HunkAction, HunkActionError, MAX_PATCH_BYTES, ParsedFilePatch, build_patch,
+    build_untracked_file_patch, parse_file_patch_bytes, prune_discard_backups, save_discard_backup,
+    validate_relative_path,
 };
 use super::{Output, Tool, VcsError};
+use crate::diff_comments::{ContainedFileBytes, read_contained_regular_file_bytes};
 use crate::files::infer_language;
 use crate::pane::DiffScope;
 
@@ -300,11 +302,36 @@ pub struct HunkActionResult {
 /// SSH host reached through herdr-core.
 pub trait GitHost: Send + Sync {
     fn run_git(&self, args: &[&str]) -> Result<Output, VcsError>;
+    fn run_git_raw_bounded(
+        &self,
+        args: &[&str],
+        max_bytes: u64,
+    ) -> Result<(i32, Vec<u8>, String), VcsError> {
+        let out = self.run_git(args)?;
+        if out.stdout.len() as u64 > max_bytes {
+            return Err(VcsError::new(format!(
+                "Diff is too large to display (exceeds {} MB).",
+                (max_bytes / (1024 * 1024)).max(1)
+            )));
+        }
+        Ok((out.code, out.stdout.into_bytes(), out.stderr))
+    }
     fn run_git_with_stdin(&self, args: &[&str], stdin: &[u8]) -> Result<Output, VcsError> {
         let _ = (args, stdin);
         Err(VcsError::new("Applying patches is not supported on this Git backend."))
     }
     fn read_file(&self, relative: &str) -> Option<String>;
+    /// Descriptor-relative, symlink-safe raw read of a working-tree file capped
+    /// at `max_bytes`. Rejects ancestor or final symlinks, non-regular files
+    /// (such as FIFOs or directories), and oversized files.
+    fn read_working_file_checked(
+        &self,
+        relative: &str,
+        max_bytes: u64,
+    ) -> Result<ContainedFileBytes, VcsError> {
+        let _ = (relative, max_bytes);
+        Err(VcsError::new("Checked working-tree file reads are not supported on this Git backend."))
+    }
     fn remove_file(&self, relative: &str) -> Result<(), VcsError>;
 }
 
@@ -326,12 +353,29 @@ impl GitHost for LocalGit {
         self.tool.output(args, &self.worktree)
     }
 
+    fn run_git_raw_bounded(
+        &self,
+        args: &[&str],
+        max_bytes: u64,
+    ) -> Result<(i32, Vec<u8>, String), VcsError> {
+        self.tool.output_raw_bounded(args, &self.worktree, max_bytes)
+    }
+
     fn run_git_with_stdin(&self, args: &[&str], stdin: &[u8]) -> Result<Output, VcsError> {
         self.tool.output_with_env_and_stdin(args, &self.worktree, &[], stdin)
     }
 
     fn read_file(&self, relative: &str) -> Option<String> {
         std::fs::read_to_string(self.worktree.join(relative)).ok()
+    }
+
+    fn read_working_file_checked(
+        &self,
+        relative: &str,
+        max_bytes: u64,
+    ) -> Result<ContainedFileBytes, VcsError> {
+        read_contained_regular_file_bytes(&self.worktree, relative, max_bytes)
+            .map_err(VcsError::new)
     }
 
     fn remove_file(&self, relative: &str) -> Result<(), VcsError> {
@@ -371,6 +415,48 @@ impl<'a> GitChanges<'a> {
         match self.backend {
             Backend::Local { tool, worktree } => tool.output(&full, worktree),
             Backend::Host(host) => host.run_git(&full),
+        }
+    }
+
+    fn output_raw_bounded(
+        &self,
+        args: &[&str],
+        max_bytes: u64,
+    ) -> Result<(i32, Vec<u8>, String), VcsError> {
+        let mut full =
+            vec!["--literal-pathspecs", "-c", "color.ui=never", "-c", "core.quotePath=false"];
+        full.extend_from_slice(args);
+        match self.backend {
+            Backend::Local { tool, worktree } => {
+                tool.output_raw_bounded(&full, worktree, max_bytes)
+            }
+            Backend::Host(host) => host.run_git_raw_bounded(&full, max_bytes),
+        }
+    }
+
+    fn run_raw_bounded(&self, args: &[&str], max_bytes: u64) -> Result<Vec<u8>, VcsError> {
+        let (code, stdout, stderr) = self.output_raw_bounded(args, max_bytes)?;
+        if code != 0 {
+            return Err(VcsError::new(format!(
+                "git {} failed (exit {code}): {}",
+                args.join(" "),
+                stderr.trim()
+            )));
+        }
+        Ok(stdout)
+    }
+
+    fn read_working_file_checked(
+        &self,
+        relative: &str,
+        max_bytes: u64,
+    ) -> Result<ContainedFileBytes, VcsError> {
+        match self.backend {
+            Backend::Local { worktree, .. } => {
+                read_contained_regular_file_bytes(worktree, relative, max_bytes)
+                    .map_err(VcsError::new)
+            }
+            Backend::Host(host) => host.read_working_file_checked(relative, max_bytes),
         }
     }
 
@@ -607,46 +693,39 @@ impl<'a> GitChanges<'a> {
         if let Some(old) = old_path {
             validate_relative_path(old)?;
         }
-        let raw = if !staged && untracked {
-            // Confirm the path is still untracked before calling `--no-index`
-            // so a file staged, deleted, or committed externally triggers a
-            // stale-diff mismatch rather than diffing an unintended state.
-            let check = self.run(&[
-                "status",
-                "--porcelain=v2",
-                "--untracked-files=all",
-                "-z",
-                "--",
-                file_path,
-            ])?;
-            let still_untracked = parse_status_z(&check).files.iter().any(|f| {
-                f.path == file_path && f.change_type == ChangeType::Untracked && !f.staged
-            });
-            if !still_untracked {
-                return Ok(parse_file_patch("", file_path));
+        if !staged {
+            // Verify containment, regular-file status (refusing symlinks and
+            // FIFOs without blocking), and byte cap on the live working file
+            // before touching git for either display or partial actions.
+            let checked = self.read_working_file_checked(file_path, MAX_PATCH_BYTES)?;
+            if untracked {
+                // Confirm the path is still untracked so a file staged, deleted,
+                // or committed externally triggers a stale-diff mismatch rather
+                // than diffing an unintended state.
+                let check = self.run(&[
+                    "status",
+                    "--porcelain=v2",
+                    "--untracked-files=all",
+                    "-z",
+                    "--",
+                    file_path,
+                ])?;
+                let still_untracked = parse_status_z(&check).files.iter().any(|f| {
+                    f.path == file_path && f.change_type == ChangeType::Untracked && !f.staged
+                });
+                if !still_untracked {
+                    return parse_file_patch_bytes(b"", file_path);
+                }
+                return match checked {
+                    ContainedFileBytes::NotFound => parse_file_patch_bytes(b"", file_path),
+                    ContainedFileBytes::Contents { bytes, executable } => {
+                        let mode = if executable { "100755" } else { "100644" };
+                        build_untracked_file_patch(file_path, &bytes, mode)
+                    }
+                };
             }
-            let out = self.output(&[
-                "diff",
-                "--no-index",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--src-prefix=a/",
-                "--dst-prefix=b/",
-                "-U3",
-                "--",
-                "/dev/null",
-                file_path,
-            ])?;
-            // `git diff --no-index` exits 1 when differences are found, 0 when identical.
-            if out.code != 0 && out.code != 1 {
-                return Err(VcsError::new(format!(
-                    "git diff failed (exit {}): {}",
-                    out.code,
-                    out.stderr.trim()
-                )));
-            }
-            out.stdout
-        } else if staged {
+        }
+        let raw_bytes = if staged {
             let mut args = vec![
                 "diff",
                 "--cached",
@@ -664,20 +743,23 @@ impl<'a> GitChanges<'a> {
                 args.push(old);
             }
             args.push(file_path);
-            self.run(&args)?
+            self.run_raw_bounded(&args, MAX_PATCH_BYTES)?
         } else {
-            self.run(&[
-                "diff",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--src-prefix=a/",
-                "--dst-prefix=b/",
-                "-U3",
-                "--",
-                file_path,
-            ])?
+            self.run_raw_bounded(
+                &[
+                    "diff",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--src-prefix=a/",
+                    "--dst-prefix=b/",
+                    "-U3",
+                    "--",
+                    file_path,
+                ],
+                MAX_PATCH_BYTES,
+            )?
         };
-        Ok(parse_file_patch(&raw, file_path))
+        parse_file_patch_bytes(&raw_bytes, file_path)
     }
 
     /// Stage, unstage, or discard a single hunk (or selected lines inside it)
@@ -709,20 +791,7 @@ impl<'a> GitChanges<'a> {
 
         match req.action {
             HunkAction::Stage => {
-                let added_intent = req.untracked && built.needs_intent_to_add;
-                if added_intent {
-                    self.run(&["add", "-N", "--", req.path])?;
-                }
-                if let Err(err) =
-                    self.run_with_stdin(&["apply", "--whitespace=nowarn", "--cached"], &built.bytes)
-                {
-                    if added_intent {
-                        // Roll back the intent-to-add entry so a failed stage
-                        // leaves the repository untouched.
-                        let _ = self.output(&["rm", "--cached", "-q", "--", req.path]);
-                    }
-                    return Err(HunkActionError::Vcs(err));
-                }
+                self.run_with_stdin(&["apply", "--whitespace=nowarn", "--cached"], &built.bytes)?;
                 Ok(HunkActionResult {
                     backup_path: None,
                     added: built.added,
@@ -751,9 +820,15 @@ impl<'a> GitChanges<'a> {
                 if let Err(err) = self
                     .run_with_stdin(&["apply", "--whitespace=nowarn", "--reverse"], &built.bytes)
                 {
-                    let _ = std::fs::remove_file(&backup_path);
-                    return Err(HunkActionError::Vcs(err));
+                    // Never delete the backup after an error: on SSH hosts (or
+                    // interrupted local runs) the apply may already have
+                    // modified the working tree before the error was reported.
+                    return Err(HunkActionError::vcs(format!(
+                        "{err} (backup kept at {})",
+                        backup_path.display()
+                    )));
                 }
+                prune_discard_backups(backup_dir, &backup_path);
                 Ok(HunkActionResult {
                     backup_path: Some(backup_path),
                     added: built.added,

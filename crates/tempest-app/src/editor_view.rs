@@ -1208,7 +1208,23 @@ impl EditorView {
                     cx.notify();
                     return;
                 }
-                let (Ok(text), Content::Ready(state)) = (text, &this.content) else {
+                let Content::Ready(state) = &this.content else {
+                    return;
+                };
+                let Ok(text) = text else {
+                    // The file was removed or became unreadable on disk (for
+                    // instance, after discarding an untracked file). Keep the
+                    // buffer visible so no text is silently lost, flag it as
+                    // changed on disk, mark it dirty so saving recreates it,
+                    // and refresh the VCS baseline markers.
+                    this.changed_on_disk = true;
+                    this.disk = None;
+                    if !this.dirty {
+                        this.dirty = true;
+                        cx.emit(EditorViewEvent::DirtyChanged);
+                    }
+                    this.refresh_baseline(cx);
+                    cx.notify();
                     return;
                 };
                 if stamp.is_some() {

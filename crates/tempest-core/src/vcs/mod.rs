@@ -301,6 +301,19 @@ impl Tool {
         cwd: &Path,
         max_bytes: u64,
     ) -> Result<Output, VcsError> {
+        let (code, stdout, stderr) = self.output_raw_bounded(args, cwd, max_bytes)?;
+        Ok(Output { code, stdout: String::from_utf8_lossy(&stdout).into_owned(), stderr })
+    }
+
+    /// Run and capture raw stdout bytes up to `max_bytes` (plus stderr up to
+    /// 64 KiB) without lossy UTF-8 conversion. Kills the child process and
+    /// returns an error if stdout exceeds `max_bytes`.
+    pub fn output_raw_bounded(
+        &self,
+        args: &[&str],
+        cwd: &Path,
+        max_bytes: u64,
+    ) -> Result<(i32, Vec<u8>, String), VcsError> {
         use std::io::Read as _;
         const MAX_STDERR_BYTES: u64 = 64 * 1024;
 
@@ -355,11 +368,11 @@ impl Tool {
             )));
         }
         let stderr_bytes = stderr_res.unwrap_or_default();
-        Ok(Output {
-            code: status.code().unwrap_or(-1),
-            stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
-            stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
-        })
+        Ok((
+            status.code().unwrap_or(-1),
+            stdout_bytes,
+            String::from_utf8_lossy(&stderr_bytes).into_owned(),
+        ))
     }
 
     /// Run and return stdout; a non-zero exit is an error carrying stderr.

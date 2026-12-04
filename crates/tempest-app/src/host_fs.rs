@@ -16,12 +16,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use parking_lot::{Mutex, RwLock};
-use tempest_core::diff_comments::ContainedFileRead;
+use tempest_core::diff_comments::{ContainedFileBytes, ContainedFileRead};
 use tempest_core::file_tree::{self, DirEntry, FsError};
 use tempest_core::files::MAX_FILES;
 use tempest_core::hosts::{
-    self, CONTAINED_DELETE_SCRIPT, CONTAINED_READ_PYTHON, CREATE_DIR_SCRIPT, CREATE_FILE_SCRIPT,
-    GIT_TOPLEVEL_SCRIPT, LIST_DIR_SCRIPT, LIST_FILES_SCRIPT, PRE_SAVE_CHECK_SCRIPT, STAT_SCRIPT,
+    self, CONTAINED_DELETE_SCRIPT, CONTAINED_READ_PYTHON, CONTAINED_READ_WITH_MODE_PYTHON,
+    CREATE_DIR_SCRIPT, CREATE_FILE_SCRIPT, GIT_TOPLEVEL_SCRIPT, LIST_DIR_SCRIPT, LIST_FILES_SCRIPT,
+    PRE_SAVE_CHECK_SCRIPT, STAT_SCRIPT,
 };
 use tempest_core::vcs::git_changes::GitHost;
 use tempest_core::vcs::{self, VcsError};
@@ -627,7 +628,12 @@ impl RemoteGit {
         Ok(())
     }
 
-    fn run_git_inner(&self, args: &[&str], stdin: Option<&[u8]>) -> Result<vcs::Output, VcsError> {
+    fn run_git_raw_inner(
+        &self,
+        args: &[&str],
+        stdin: Option<&[u8]>,
+        max_stdout_bytes: Option<u64>,
+    ) -> Result<(i32, Vec<u8>, String), VcsError> {
         self.ensure_repo_root()?;
         let mut argv = Vec::with_capacity(args.len() + 1);
         argv.push("git");
@@ -657,17 +663,34 @@ impl RemoteGit {
                 self.machine
             )));
         }
-        Ok(vcs::Output {
-            code: out.code.unwrap_or(-1),
-            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-        })
+        if let Some(limit) = max_stdout_bytes
+            && out.stdout.len() as u64 > limit
+        {
+            return Err(VcsError::new(format!(
+                "Diff is too large to display (exceeds {} MB).",
+                (limit / (1024 * 1024)).max(1)
+            )));
+        }
+        Ok((out.code.unwrap_or(-1), out.stdout, String::from_utf8_lossy(&out.stderr).into_owned()))
+    }
+
+    fn run_git_inner(&self, args: &[&str], stdin: Option<&[u8]>) -> Result<vcs::Output, VcsError> {
+        let (code, stdout, stderr) = self.run_git_raw_inner(args, stdin, None)?;
+        Ok(vcs::Output { code, stdout: String::from_utf8_lossy(&stdout).into_owned(), stderr })
     }
 }
 
 impl GitHost for RemoteGit {
     fn run_git(&self, args: &[&str]) -> Result<vcs::Output, VcsError> {
         self.run_git_inner(args, None)
+    }
+
+    fn run_git_raw_bounded(
+        &self,
+        args: &[&str],
+        max_bytes: u64,
+    ) -> Result<(i32, Vec<u8>, String), VcsError> {
+        self.run_git_raw_inner(args, None, Some(max_bytes))
     }
 
     fn run_git_with_stdin(&self, args: &[&str], stdin: &[u8]) -> Result<vcs::Output, VcsError> {
@@ -685,6 +708,69 @@ impl GitHost for RemoteGit {
         let relative = self.safe_relative(relative)?;
         let full = hosts::join_remote_path(&self.worktree, relative);
         read_text_paged(&self.client(), &self.machine, &full).ok()
+    }
+
+    fn read_working_file_checked(
+        &self,
+        relative: &str,
+        max_bytes: u64,
+    ) -> Result<ContainedFileBytes, VcsError> {
+        self.ensure_repo_root()?;
+        let Some(relative) = self.safe_relative(relative) else {
+            return Err(VcsError::new("Path escapes the worktree."));
+        };
+        let cap_str = max_bytes.to_string();
+        let argv =
+            ["python3", "-c", CONTAINED_READ_WITH_MODE_PYTHON, &self.worktree, relative, &cap_str];
+        let out = self
+            .client()
+            .exec_argv(Some(&self.machine), &argv, None, &BTreeMap::new(), None, FS_TIMEOUT)
+            .map_err(|error| VcsError::new(hc_error(&self.machine, error)))?;
+        if out.timed_out {
+            return Err(VcsError::new(format!(
+                "Timed out reading {relative} on {}.",
+                self.machine
+            )));
+        }
+        match out.code {
+            Some(0) => {
+                if out.truncated
+                    || out.stdout.is_empty()
+                    || (out.stdout.len() - 1) as u64 > max_bytes
+                {
+                    return Err(VcsError::new(format!(
+                        "{relative} is too large to diff (exceeds {} MB).",
+                        (max_bytes / (1024 * 1024)).max(1)
+                    )));
+                }
+                let executable = out.stdout[0] == b'1';
+                Ok(ContainedFileBytes::Contents { bytes: out.stdout[1..].to_vec(), executable })
+            }
+            Some(2) => Ok(ContainedFileBytes::NotFound),
+            Some(13) => Err(VcsError::new(format!(
+                "Permission denied reading {relative} on {}.",
+                self.machine
+            ))),
+            Some(18) => Err(VcsError::new("Refusing to read through a symbolic link.")),
+            Some(21) => Err(VcsError::new("Cannot diff a non-regular file.")),
+            Some(22) => Err(VcsError::new("Path escapes the worktree.")),
+            Some(27) => Err(VcsError::new(format!(
+                "{relative} is too large to diff (exceeds {} MB).",
+                (max_bytes / (1024 * 1024)).max(1)
+            ))),
+            Some(127) => Err(VcsError::new(format!(
+                "python3 is required on {} for safe file reads.",
+                self.machine
+            ))),
+            _ => {
+                let reason = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                Err(VcsError::new(if reason.is_empty() {
+                    format!("Could not read {relative} on {}.", self.machine)
+                } else {
+                    reason
+                }))
+            }
+        }
     }
 
     fn remove_file(&self, relative: &str) -> Result<(), VcsError> {
@@ -1821,6 +1907,41 @@ mod tests {
             })
             .unwrap();
         assert!(changes.status().unwrap().files.iter().any(|f| f.path == "notes.txt" && !f.staged));
+
+        // Hunk discard over `RemoteGit` saves a local backup with SSH restore
+        // command and reverts the remote file cleanly.
+        let backups = tempfile::tempdir().unwrap();
+        let host_label = tempest_core::hosts::host_path(&host.machine, &repo_str).unwrap();
+        let pre_discard = changes.file_patch("notes.txt", None, false, false).unwrap();
+        let discard_res = changes
+            .apply_hunk_action(&tempest_core::vcs::git_changes::HunkActionRequest {
+                path: "notes.txt",
+                old_path: None,
+                staged: false,
+                untracked: false,
+                hunk_index: 0,
+                selected_lines: None,
+                action: tempest_core::vcs::git_patch::HunkAction::Discard,
+                expected_fingerprint: &pre_discard.fingerprint,
+                backup_dir: Some(backups.path()),
+                worktree_label: &host_label,
+            })
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(repo.join("notes.txt")).unwrap(), "one\ntwo\n");
+        let backup_path = discard_res.backup_path.unwrap();
+        let backup_contents = std::fs::read_to_string(&backup_path).unwrap();
+        assert!(backup_contents.contains("ssh 'box' 'git -C "));
+        // Re-apply the backup on the remote repo and confirm the edit returns.
+        git(&repo, &["apply", backup_path.to_str().unwrap()]);
+        assert_eq!(std::fs::read_to_string(repo.join("notes.txt")).unwrap(), "one\nTWO\n");
+
+        // Remote `file_patch` refuses an external symlink without reading it.
+        let ext_secret = tempfile::tempdir().unwrap();
+        std::fs::write(ext_secret.path().join("secret.txt"), "top secret\n").unwrap();
+        std::os::unix::fs::symlink(ext_secret.path().join("secret.txt"), repo.join("escape.txt"))
+            .unwrap();
+        assert!(changes.file_patch("escape.txt", None, false, true).is_err());
+        std::fs::remove_file(repo.join("escape.txt")).unwrap();
 
         changes.stage(&["notes.txt".into()]).unwrap();
         let hash = changes.commit("update notes", false).unwrap();

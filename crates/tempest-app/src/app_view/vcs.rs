@@ -647,4 +647,139 @@ mod tests {
             })
         });
     }
+
+    #[gpui_kit::test]
+    fn hunk_selection_resets_on_file_switch_and_preserves_on_identical_refresh(
+        cx: &mut TestAppContext,
+    ) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let base_a: String = (1..=30).map(|i| format!("a{i}\n")).collect();
+        let base_b: String = (1..=30).map(|i| format!("b{i}\n")).collect();
+        std::fs::write(scratch.repo.join("a.txt"), &base_a).unwrap();
+        std::fs::write(scratch.repo.join("b.txt"), &base_b).unwrap();
+        git(&scratch.repo, &["add", "a.txt", "b.txt"]);
+        git(&scratch.repo, &["commit", "-q", "-m", "base"]);
+
+        let mod_a = base_a.replace("a2\n", "A2\n").replace("a28\n", "A28\n");
+        let mod_b = base_b.replace("b2\n", "B2\n").replace("b28\n", "B28\n");
+        std::fs::write(scratch.repo.join("a.txt"), mod_a).unwrap();
+        std::fs::write(scratch.repo.join("b.txt"), mod_b).unwrap();
+
+        let git_view = open_git_view(&view, &scratch.worktree, cx);
+        eventually(cx, "a.txt and b.txt listed", |cx| {
+            git_view.read_with(cx, |gv, _| {
+                gv.has_status_file_for_test("a.txt", false)
+                    && gv.has_status_file_for_test("b.txt", false)
+            })
+        });
+        git_view.update(cx, |gv, cx| gv.select_file_for_test("a.txt", false, cx));
+        eventually(cx, "a.txt 2 hunks loaded", |cx| {
+            git_view.read_with(cx, |gv, _| gv.hunk_count_for_test() == 2)
+        });
+
+        // Advance to hunk 1 and select a line in hunk 1.
+        view.update_in(cx, |app, window, cx| app.run_command("vcs.next-hunk", window, cx));
+        cx.run_until_parked();
+        assert_eq!(git_view.read_with(cx, |gv, _| gv.active_hunk_for_test()), 1);
+        click(cx, "hunk-line-1-3", Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(git_view.read_with(cx, |gv, _| gv.selected_lines_for_test().len()), 1);
+
+        // Identical refresh preserves active_hunk AND selected_lines.
+        git_view.update(cx, |gv, cx| gv.refresh(cx));
+        cx.run_until_parked();
+        assert_eq!(git_view.read_with(cx, |gv, _| gv.active_hunk_for_test()), 1);
+        assert_eq!(git_view.read_with(cx, |gv, _| gv.selected_lines_for_test().len()), 1);
+
+        // Switching to b.txt resets active_hunk to 0 and clears selected_lines.
+        git_view.update(cx, |gv, cx| gv.select_file_for_test("b.txt", false, cx));
+        eventually(cx, "b.txt loaded with reset hunk", |cx| {
+            git_view.read_with(cx, |gv, _| {
+                gv.diff_for_test().is_some_and(|d| d.path == "b.txt")
+                    && gv.hunk_count_for_test() == 2
+            })
+        });
+        assert_eq!(git_view.read_with(cx, |gv, _| gv.active_hunk_for_test()), 0);
+        assert!(git_view.read_with(cx, |gv, _| gv.selected_lines_for_test().is_empty()));
+
+        // Open an untracked file in an editor, discard it wholesale in Git view,
+        // and confirm the clean editor flags `changed_on_disk` + `dirty` instead
+        // of silently showing stale clean text.
+        let unt_path = scratch.repo.join("scratch.txt");
+        std::fs::write(&unt_path, "draft line 1\ndraft line 2\n").unwrap();
+        let unt_str = unt_path.to_string_lossy().into_owned();
+        view.update_in(cx, |app, window, cx| app.open_file(&unt_str, None, None, window, cx));
+        eventually(cx, "editor ready on untracked file", |cx| {
+            view.read_with(cx, |app, cx| {
+                app.editors
+                    .values()
+                    .any(|ed| ed.read(cx).text(cx) == "draft line 1\ndraft line 2\n")
+            })
+        });
+        git_view.update(cx, |gv, cx| gv.refresh(cx));
+        eventually(cx, "scratch.txt listed", |cx| {
+            git_view.read_with(cx, |gv, _| gv.has_status_file_for_test("scratch.txt", false))
+        });
+        git_view.update(cx, |gv, cx| gv.select_file_for_test("scratch.txt", false, cx));
+        eventually(cx, "scratch.txt diff loaded", |cx| {
+            git_view.read_with(cx, |gv, _| {
+                gv.diff_for_test().is_some_and(|d| d.path == "scratch.txt")
+                    && gv.hunk_count_for_test() == 1
+            })
+        });
+        view.update_in(cx, |app, window, cx| app.run_command("vcs.discard-hunk", window, cx));
+        cx.run_until_parked();
+        cx.simulate_prompt_answer("Discard");
+        eventually(cx, "untracked file discarded on disk", |cx| {
+            !unt_path.exists()
+                && view.read_with(cx, |app, cx| {
+                    app.editors.values().any(|ed| {
+                        let e = ed.read(cx);
+                        e.path() == unt_path && e.has_conflict_for_test() && e.is_dirty()
+                    })
+                })
+        });
+
+        // Also cover a dirty editor open on a second untracked file discarded wholesale:
+        // its unsaved edits stay intact and `changed_on_disk` is flagged.
+        let dirty_path = scratch.repo.join("dirty_scratch.txt");
+        std::fs::write(&dirty_path, "initial\n").unwrap();
+        let dirty_str = dirty_path.to_string_lossy().into_owned();
+        view.update_in(cx, |app, window, cx| app.open_file(&dirty_str, None, None, window, cx));
+        eventually(cx, "editor ready on dirty_scratch.txt", |cx| {
+            view.read_with(cx, |app, cx| {
+                app.editors
+                    .values()
+                    .any(|ed| ed.read(cx).path() == dirty_path && ed.read(cx).is_ready())
+            })
+        });
+        let dirty_ed = view.read_with(cx, |app, cx| {
+            app.editors.values().find(|ed| ed.read(cx).path() == dirty_path).cloned().unwrap()
+        });
+        dirty_ed.update_in(cx, |ed, window, cx| {
+            ed.set_text_for_test("unsaved local edits\n", window, cx);
+        });
+        git_view.update(cx, |gv, cx| gv.refresh(cx));
+        eventually(cx, "dirty_scratch.txt listed", |cx| {
+            git_view.read_with(cx, |gv, _| gv.has_status_file_for_test("dirty_scratch.txt", false))
+        });
+        git_view.update(cx, |gv, cx| gv.select_file_for_test("dirty_scratch.txt", false, cx));
+        eventually(cx, "dirty_scratch.txt diff loaded", |cx| {
+            git_view.read_with(cx, |gv, _| {
+                gv.diff_for_test().is_some_and(|d| d.path == "dirty_scratch.txt")
+                    && gv.hunk_count_for_test() == 1
+            })
+        });
+        view.update_in(cx, |app, window, cx| app.run_command("vcs.discard-hunk", window, cx));
+        cx.run_until_parked();
+        cx.simulate_prompt_answer("Discard");
+        eventually(cx, "dirty untracked file discarded while preserving unsaved edits", |cx| {
+            !dirty_path.exists()
+                && dirty_ed.read_with(cx, |ed, cx| {
+                    ed.has_conflict_for_test()
+                        && ed.is_dirty()
+                        && ed.text(cx) == "unsaved local edits\n"
+                })
+        });
+    }
 }

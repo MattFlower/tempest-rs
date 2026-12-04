@@ -13,7 +13,7 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::InputState;
 use gpui_kit::component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
-use gpui_kit::component::setting::{SettingGroup, SettingItem, SettingPage};
+use gpui_kit::component::setting::{NumberFieldOptions, SettingGroup, SettingItem, SettingPage};
 use gpui_kit::component::{Disableable, Icon, Sizable};
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, App, Context, Entity, Hsla, SharedString, WeakEntity, Window, div, px};
@@ -28,6 +28,7 @@ use tempest_core::host_helpers::{
 };
 use tempest_core::hosts::{self, HostFolder};
 use tempest_core::pane::PaneTab;
+use tempest_core::placement::{DEFAULT_MAX_LOAD_PER_CORE, DEFAULT_MAX_WORKING_AGENTS};
 use tempest_core::secrets::MacKeychain;
 use tempest_core::types::PaneTabKind;
 use tempest_hc::Machine;
@@ -273,6 +274,7 @@ impl AppCore {
     /// a line to each. Runs once per process on `AppCore`.
     pub(super) fn watch_machines(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
+            let mut ticks = 0u32;
             loop {
                 // The connection of the moment: after herdr-core has been
                 // reconnected to, the one from before answers nothing.
@@ -284,9 +286,20 @@ impl AppCore {
                         .background_executor()
                         .spawn(async move { host.client().machines() })
                         .await;
+                    ticks = ticks.wrapping_add(1);
                     let alive = this.update(cx, |this, cx| {
                         if let Ok(machines) = machines {
                             this.apply_machines_update(machines, cx);
+                        }
+                        // Worktrees made or removed on a host outside
+                        // Tempest: a window asks its git for them.
+                        if ticks.is_multiple_of(super::host_repos::SYNC_EVERY_TICKS) {
+                            for machine in this.machines.iter().filter(|m| m.is_connected()) {
+                                this.pending_host_syncs
+                                    .entry(machine.name.clone())
+                                    .or_insert(false);
+                            }
+                            cx.notify();
                         }
                     });
                     if alive.is_err() {
@@ -366,6 +379,8 @@ impl AppCore {
             }
         });
         self.pending_editor_retries.insert(machine.to_owned());
+        // If it has repositories, their worktrees are asked for by a window.
+        self.pending_host_syncs.insert(machine.to_owned(), true);
     }
 
     /// Retry failed remote editors for any host whose reconnect was observed
@@ -986,6 +1001,11 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         self.core.update(cx, |core, cx| core.drain_pending_editor_retries(window, cx));
+        // And the hosts whose repositories are to be asked for their worktrees.
+        let syncs = self.core.update(cx, |core, _| std::mem::take(&mut core.pending_host_syncs));
+        for (machine, probe) in syncs {
+            self.sync_host_repos(&machine, probe, window, cx);
+        }
     }
 
     pub(super) fn probe_host_helpers(&mut self, machine: &str, cx: &mut Context<Self>) {
@@ -1266,9 +1286,13 @@ impl AppView {
         let mut rows: Vec<AnyElement> = Vec::new();
         // A folder whose machine herdr-core no longer has is still shown,
         // so that it can be taken out.
-        let (machines, folders) = {
+        let (machines, folders, host_repos) = {
             let core = self.core.read(cx);
-            (core.machines.clone(), core.host_folders.folders.clone())
+            (
+                core.machines.clone(),
+                core.host_folders.folders.clone(),
+                core.host_folders.repos.clone(),
+            )
         };
         let mut names: Vec<String> = machines.iter().map(|machine| machine.name.clone()).collect();
         for folder in &folders {
@@ -1359,15 +1383,47 @@ impl AppView {
                     })
                     .into_any_element(),
             );
-            for folder in folders.iter().filter(|f| f.machine == name) {
-                rows.push(self.render_host_folder(folder, cx));
+            for folder in folders.iter().filter(|f| f.machine == name && f.repo.is_none()) {
+                rows.push(self.render_host_folder(folder, false, px(26.), cx));
+            }
+            // A repository that is also one of this Mac's is listed there.
+            for repo in host_repos.iter().filter(|repo| repo.machine == name) {
+                if !self.is_linked_host_repo(repo, cx) {
+                    rows.extend(self.render_host_repo(repo, cx));
+                }
             }
         }
         rows
     }
 
-    fn render_host_folder(&self, folder: &HostFolder, cx: &mut Context<Self>) -> AnyElement {
+    /// Whether a repository on a host is listed with one of this Mac's.
+    pub(super) fn is_linked_host_repo(&self, repo: &hosts::HostRepo, cx: &App) -> bool {
+        repo.local_repo
+            .as_ref()
+            .is_some_and(|local| self.core.read(cx).repos.iter().any(|ours| ours.path == *local))
+    }
+
+    /// A folder on a host. `tagged` says which machine it is on, for one
+    /// listed among a local repository's worktrees.
+    pub(super) fn render_host_folder(
+        &self,
+        folder: &HostFolder,
+        tagged: bool,
+        indent: gpui_kit::Pixels,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let path = folder.worktree_path();
+        // A worktree says which branch it has out; a plain folder, where it is.
+        let under = match (&folder.repo, &folder.branch) {
+            (Some(_), Some(branch)) => (IconName::GitBranch, branch.clone()),
+            _ => (IconName::Folder, folder.path.clone()),
+        };
+        let remove_tip = match &folder.repo {
+            Some(_) if folder.is_main_checkout() => "Remove this repository from the sidebar",
+            Some(_) => "Delete this worktree",
+            None => "Remove from the sidebar",
+        };
+        let machine_tag = tagged.then(|| folder.machine.clone());
         let selected = self.selected.as_deref() == Some(path.as_str());
         let activity = self
             .core
@@ -1378,9 +1434,13 @@ impl AppView {
         let (select, remove) = (path.clone(), path.clone());
         div()
             .id(SharedString::from(format!("host-folder-{path}")))
+            .debug_selector({
+                let path = path.clone();
+                move || format!("host-folder-{path}")
+            })
             .group(group.clone())
             .relative()
-            .pl(px(26.))
+            .pl(indent)
             .pr_2()
             .py_1()
             .flex()
@@ -1436,17 +1496,36 @@ impl AppView {
                             .flex()
                             .items_center()
                             .text_size(px(13.))
+                            .gap_2()
                             .text_color(if selected { theme::text() } else { theme::subtext1() })
-                            .child(div().flex_1().truncate().child(folder.name.clone())),
+                            .child(div().flex_1().truncate().child(folder.name.clone()))
+                            .children(machine_tag.map(|machine| {
+                                // Which machine it is on, among the local ones.
+                                div()
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .px_1p5()
+                                    .rounded_sm()
+                                    .border_1()
+                                    .border_color(theme::surface1())
+                                    .text_size(px(10.))
+                                    .text_color(theme::subtext())
+                                    .child(Icon::new(IconName::Globe).with_size(px(9.)))
+                                    .child(machine)
+                            })),
                     )
                     .child(
                         div()
                             .h(px(16.))
                             .flex()
                             .items_center()
+                            .gap_1()
                             .text_size(px(11.))
                             .text_color(theme::overlay())
-                            .child(div().truncate().child(folder.path.clone())),
+                            .child(Icon::new(under.0).with_size(px(10.)))
+                            .child(div().truncate().child(under.1)),
                     ),
             )
             .child(
@@ -1462,6 +1541,9 @@ impl AppView {
                     .invisible()
                     .group_hover(group, |style| style.visible())
                     .hover(|style| style.bg(theme::surface1()).text_color(theme::text()))
+                    .tooltip(move |window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(remove_tip).build(window, cx)
+                    })
                     .on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
                         this.remove_host_folder(&remove, window, cx);
@@ -1877,6 +1959,8 @@ impl AppView {
                     };
                     this.close_dialog(window, cx);
                     this.select_worktree(&worktree, window, cx);
+                    // If it is a repository, its worktrees are listed too.
+                    this.sync_host_repos(&machine, true, window, cx);
                 }
                 Ok(_) => this.fail_dialog(format!("{machine} has no folder {path}"), cx),
                 Err(error) => this.fail_dialog(error.to_string(), cx),
@@ -1893,6 +1977,17 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A repository's working copy: the main checkout takes the
+        // repository out of the sidebar, a worktree is deleted there.
+        if let Some(folder) = self.core.read(cx).host_folders.find(path).cloned()
+            && let Some(repo) = folder.repo.clone()
+        {
+            return if folder.is_main_checkout() {
+                self.remove_host_repo(&folder.machine, &repo, window, cx)
+            } else {
+                self.remove_host_worktree(path, window, cx)
+            };
+        }
         let (running, dirty_editors, machine, reachable, known_machine) = {
             let core = self.core.read(cx);
             let mut running = core
@@ -1996,7 +2091,12 @@ impl AppView {
         .detach();
     }
 
-    fn forget_host_folder(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn forget_host_folder(
+        &mut self,
+        path: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let own_id = self.window_id.clone();
         let (other_affected, next) = self.core.update(cx, |core, cx| {
             core.host_folders.remove(path);
@@ -2324,6 +2424,7 @@ impl AppView {
 /// and adding, dialling and removing them.
 pub(super) fn hosts_page(view: &WeakEntity<AppView>) -> SettingPage {
     let view = view.clone();
+    let limits = view.clone();
     SettingPage::new("SSH Hosts")
         .icon(Icon::new(IconName::Globe))
         .description(
@@ -2333,6 +2434,60 @@ pub(super) fn hosts_page(view: &WeakEntity<AppView>) -> SettingPage {
             SettingGroup::new()
                 .title("Hosts")
                 .item(SettingItem::render(move |_, _, cx| hosts_field(&view, cx))),
+        )
+        .group(
+            SettingGroup::new()
+                .title("When this Mac is busy")
+                .description(
+                    "A new worktree is made on a host that takes new worktrees instead of here, when this Mac is over either limit and the host is not. New Worktree says where it will go, and lets you choose.",
+                )
+                .item(
+                    SettingItem::new(
+                        "Load for each core",
+                        super::settings::number(
+                            &limits,
+                            NumberFieldOptions { min: 0.1, max: 64.0, step: 0.1 },
+                            |config| config.placement.clone().unwrap_or_default().limits().max_load_per_core,
+                            |config, value| {
+                                let mut placement = config.placement.clone().unwrap_or_default();
+                                // Kept to one decimal: the field steps in tenths.
+                                placement.max_load_per_core = Some((value * 10.0).round() / 10.0);
+                                config.placement = Some(placement);
+                            },
+                        ),
+                    )
+                    .description(format!(
+                        "Busy when the one-minute load average divided by the number of cores is above this (default {DEFAULT_MAX_LOAD_PER_CORE:.1})."
+                    ))
+                    .keywords(["placement", "load", "busy", "overloaded", "maxLoadPerCore"]),
+                )
+                .item(
+                    SettingItem::new(
+                        "Working agents",
+                        super::settings::number(
+                            &limits,
+                            NumberFieldOptions { min: 0.0, max: 100.0, step: 1.0 },
+                            |config| {
+                                config
+                                    .placement
+                                    .clone()
+                                    .unwrap_or_default()
+                                    .limits()
+                                    .max_working_agents
+                                    .map_or(0.0, f64::from)
+                            },
+                            |config, value| {
+                                let mut placement = config.placement.clone().unwrap_or_default();
+                                placement.max_working_agents = Some(value.clamp(0.0, 100.0) as u32);
+                                config.placement = Some(placement);
+                            },
+                        ),
+                    )
+                    .description(format!(
+                        "Busy when this many agents are working on the machine (default {DEFAULT_MAX_WORKING_AGENTS}; 0 for no limit)."
+                    ))
+                    .keywords(["placement", "agents", "busy", "overloaded", "maxWorkingAgents"]),
+                ),
         )
 }
 
@@ -2543,7 +2698,39 @@ fn hosts_field(view: &WeakEntity<AppView>, cx: &App) -> AnyElement {
                     .text_color(theme::overlay())
                     .child(keys_hint),
             );
-        body = body.child(div().flex().flex_col().gap_1().child(row).child(keys_row));
+        let takes_work = core.host_folders.takes_work(&name);
+        let (work_view, work_machine) = (view.clone(), name.clone());
+        let work_row = div()
+            .pl(px(15.))
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                Checkbox::new(SharedString::from(format!("host-takes-work-{name}")))
+                    .small()
+                    .checked(takes_work)
+                    .label("Take new worktrees when this Mac is busy")
+                    .on_click(move |_, _, cx| {
+                        let _ = work_view.update(cx, |this, cx| {
+                            this.core.update(cx, |core, cx| {
+                                core.host_folders.set_takes_work(&work_machine, !takes_work);
+                                core.save_host_folders(cx);
+                                cx.notify();
+                            });
+                            cx.notify();
+                        });
+                    }),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .truncate()
+                    .text_size(px(11.))
+                    .text_color(theme::overlay())
+                    .child("Off by default · the repository is cloned there with that machine's own access"),
+            );
+        body =
+            body.child(div().flex().flex_col().gap_1().child(row).child(keys_row).child(work_row));
     }
     let add = view.clone();
     body.child(div().mt_1().flex().child(

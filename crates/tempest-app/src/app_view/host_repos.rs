@@ -1,0 +1,1187 @@
+//! Repositories on other machines, and where a new worktree goes.
+//!
+//! A folder on a host that is a Git repository is kept as one
+//! (`tempest_core::hosts::HostRepo`): its worktrees, as that machine's git
+//! lists them, are folders of the sidebar, made and removed there by git
+//! (`tempest_core::host_worktrees`). A repository there that is the same
+//! project as one here (their remotes agree) has its worktrees listed
+//! under the local repository, beside the local ones.
+//!
+//! A new worktree of a local repository can be made on a host instead:
+//! by choice, or because this Mac is busy (`tempest_core::placement`) and
+//! a host that takes work has room.
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::input::InputState;
+use gpui_kit::component::{Disableable, Icon, Sizable};
+use gpui_kit::prelude::*;
+use gpui_kit::{AnyElement, App, Context, SharedString, Window, div, px};
+use tempest_core::host_worktrees::{
+    self, Cloned, HostRunner, RunOutput, StartHostWorktree, StartedHostWorktree,
+};
+use tempest_core::hosts::{self, HostRepo, ListedHostWorktree};
+use tempest_core::placement::{self, Candidate, MachineLoad, Placement};
+use tempest_core::types::VcsType;
+use tempest_core::worktree::SourceRepo;
+use tempest_term::hosted::SessionHost;
+
+use super::AppView;
+use super::dialogs::{Dialog, DialogState, NewWorktreeMode};
+use crate::{host_fs, theme};
+
+/// Runs a program on a machine through herdr-core.
+pub(super) struct HcRunner {
+    pub host: SessionHost,
+    pub machine: String,
+}
+
+impl HostRunner for HcRunner {
+    fn run(&self, argv: &[&str], cwd: Option<&str>, within: Duration) -> Result<RunOutput, String> {
+        let out = self
+            .host
+            .client()
+            .exec_argv(Some(&self.machine), argv, cwd, &BTreeMap::new(), None, within)
+            .map_err(|error| host_fs::hc_error(&self.machine, error))?;
+        Ok(RunOutput {
+            code: if out.timed_out { None } else { out.code },
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        })
+    }
+}
+
+/// Where the New Worktree dialog is to make the worktree.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Place {
+    /// Here, unless this Mac is busy and a host that takes work has room.
+    Auto,
+    Here,
+    Host(String),
+}
+
+/// The choice, and what it is made on.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct PlaceState {
+    pub place: Place,
+    /// This Mac's load, once measured.
+    pub local: Option<MachineLoad>,
+    /// The hosts there is a line to; each one's load once it has answered.
+    pub hosts: Vec<Candidate>,
+}
+
+/// A worktree to make on a host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct HostWorktreeRequest {
+    pub machine: String,
+    /// The repository's main checkout there, when it is one already kept.
+    pub repo: Option<String>,
+    /// The repository here that it is a worktree of, when there is one:
+    /// where the remote and the prepare script come from.
+    pub local_repo: Option<String>,
+    pub name: String,
+    pub branch: Option<String>,
+    pub use_existing_branch: bool,
+    /// Why it goes to the host rather than here, when Tempest chose.
+    pub because: Option<String>,
+}
+
+/// How often the hosts' own git is asked which worktrees there are.
+pub(super) const SYNC_EVERY_TICKS: u32 = 10;
+
+fn last_part(path: &str) -> String {
+    path.rsplit('/').find(|part| !part.is_empty()).unwrap_or("/").to_owned()
+}
+
+fn describe_load(load: &MachineLoad) -> String {
+    format!(
+        "load {:.1} on {} {}",
+        load.load,
+        load.cores,
+        if load.cores == 1 { "core" } else { "cores" }
+    )
+}
+
+/// What the dialog says under the choice of where.
+pub(super) fn place_hint(state: &PlaceState, chosen: &Placement, any_takes_work: bool) -> String {
+    match &state.place {
+        Place::Here => "It is made on this Mac.".to_owned(),
+        Place::Host(machine) => format!(
+            "It is made on {machine}, from the remote's default branch. The repository is cloned there first if it is not there yet."
+        ),
+        Place::Auto => match chosen {
+            Placement::Host { machine, because } => {
+                format!("This Mac is busy ({because}), so it is made on {machine}.")
+            }
+            Placement::Here { busy: Some(because) } if any_takes_work => format!(
+                "This Mac is busy ({because}), but no host that takes new worktrees has room: it is made here."
+            ),
+            Placement::Here { busy: Some(because) } => format!(
+                "This Mac is busy ({because}). No host takes new worktrees (Settings → SSH Hosts), so it is made here."
+            ),
+            Placement::Here { busy: None } => match &state.local {
+                Some(load) => {
+                    format!("This Mac has room ({}): it is made here.", describe_load(load))
+                }
+                None => "It is made here unless this Mac is busy.".to_owned(),
+            },
+        },
+    }
+}
+
+impl AppView {
+    /// Save the folders and repositories kept on hosts, and tell the windows.
+    fn host_folders_changed(&mut self, cx: &mut Context<Self>) {
+        self.core.update(cx, |core, cx| {
+            core.save_host_folders(cx);
+            cx.notify();
+        });
+    }
+
+    fn host_connected(&self, machine: &str, cx: &App) -> bool {
+        self.core
+            .read(cx)
+            .machines
+            .iter()
+            .any(|known| known.name == machine && known.is_connected())
+    }
+
+    pub(super) fn connected_hosts(&self, cx: &App) -> Vec<String> {
+        self.core
+            .read(cx)
+            .machines
+            .iter()
+            .filter(|machine| machine.is_connected())
+            .map(|machine| machine.name.clone())
+            .collect()
+    }
+
+    /// How many agents are working on a machine (`None`: this Mac).
+    pub(super) fn working_agents_on(&self, machine: Option<&str>, cx: &App) -> u32 {
+        self.core
+            .read(cx)
+            .hosted
+            .values()
+            .filter(|hosted| hosted.state.as_deref() == Some("working"))
+            .filter(|hosted| {
+                hosts::parse_host_path(&hosted.worktree).map(|(machine, _)| machine) == machine
+            })
+            .count() as u32
+    }
+
+    /// The choice of where a new worktree of `repo` goes, when there is
+    /// one to make: a Git repository, and a host there is a line to.
+    pub(super) fn initial_place(&self, repo: &SourceRepo, cx: &App) -> Option<PlaceState> {
+        let connected = self.connected_hosts(cx);
+        if repo.vcs_type != VcsType::Git || connected.is_empty() {
+            return None;
+        }
+        Some(PlaceState {
+            place: Place::Auto,
+            local: None,
+            hosts: connected.into_iter().map(|machine| Candidate { machine, load: None }).collect(),
+        })
+    }
+
+    /// What Automatic comes to with what is known now.
+    pub(super) fn chosen_placement(&self, state: &PlaceState, cx: &App) -> Placement {
+        let core = self.core.read(cx);
+        let limits = core.config.placement.clone().unwrap_or_default().limits();
+        let takers: Vec<Candidate> = state
+            .hosts
+            .iter()
+            .filter(|candidate| core.host_folders.takes_work(&candidate.machine))
+            .cloned()
+            .collect();
+        placement::choose(state.local, &takers, &limits)
+    }
+
+    /// Measure this Mac and the hosts for the dialog that is open.
+    pub(super) fn measure_place(&mut self, cx: &mut Context<Self>) {
+        let Some(DialogState { id, dialog: Dialog::New { from, .. }, .. }) = &self.dialog else {
+            return;
+        };
+        let Some(state) = &from.place else {
+            return;
+        };
+        let dialog_id = *id;
+        let local_agents = self.working_agents_on(None, cx);
+        let asked: Vec<(String, u32)> = state
+            .hosts
+            .iter()
+            .map(|candidate| {
+                (candidate.machine.clone(), self.working_agents_on(Some(&candidate.machine), cx))
+            })
+            .collect();
+        let host = self.core.read(cx).host.clone();
+        cx.spawn(async move |this, cx| {
+            let measured = cx
+                .background_executor()
+                .spawn(async move {
+                    let local = placement::local_load(local_agents);
+                    let hosts: Vec<Candidate> = asked
+                        .into_iter()
+                        .map(|(machine, agents)| {
+                            let load = host.as_ref().and_then(|host| {
+                                let out = host
+                                    .client()
+                                    .exec(
+                                        Some(&machine),
+                                        placement::LOAD_SCRIPT,
+                                        None,
+                                        host_worktrees::QUICK,
+                                    )
+                                    .ok()?;
+                                placement::parse_load(&out.text(), agents)
+                            });
+                            Candidate { machine, load }
+                        })
+                        .collect();
+                    (local, hosts)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(DialogState { id, dialog: Dialog::New { from, .. }, .. }) =
+                    &mut this.dialog
+                    && *id == dialog_id
+                    && let Some(state) = &mut from.place
+                {
+                    state.local = measured.0;
+                    state.hosts = measured.1;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn set_new_worktree_place(&mut self, place: Place, cx: &mut Context<Self>) {
+        if let Some(DialogState { busy: false, dialog: Dialog::New { from, .. }, error, .. }) =
+            &mut self.dialog
+            && let Some(state) = &mut from.place
+        {
+            state.place = place;
+            *error = None;
+            cx.notify();
+        }
+    }
+
+    /// The row of the New Worktree dialog that says where.
+    pub(super) fn render_place(
+        &self,
+        state: &PlaceState,
+        busy: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let chip = |id: String, text: String, place: Place, cx: &mut Context<Self>| {
+            let selected = state.place == place;
+            let selector = id.clone();
+            let button = Button::new(SharedString::from(id))
+                .debug_selector(move || selector.clone())
+                .xsmall()
+                .disabled(busy)
+                .label(text)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.set_new_worktree_place(place.clone(), cx);
+                }));
+            if selected { button.primary() } else { button.outline() }
+        };
+        let mut chips = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1p5()
+            .child(chip("new-worktree-place-auto".into(), "Automatic".into(), Place::Auto, cx))
+            .child(chip("new-worktree-place-here".into(), "This Mac".into(), Place::Here, cx));
+        for candidate in &state.hosts {
+            chips = chips.child(chip(
+                format!("new-worktree-place-{}", candidate.machine),
+                candidate.machine.clone(),
+                Place::Host(candidate.machine.clone()),
+                cx,
+            ));
+        }
+        let any_takes_work = {
+            let core = self.core.read(cx);
+            state.hosts.iter().any(|candidate| core.host_folders.takes_work(&candidate.machine))
+        };
+        let hint = place_hint(state, &self.chosen_placement(state, cx), any_takes_work);
+        div()
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .child(div().text_size(px(11.)).text_color(theme::subtext()).child("Where"))
+            .child(chips)
+            .child(
+                div()
+                    .debug_selector(|| "new-worktree-place-hint".to_owned())
+                    .text_size(px(11.))
+                    .text_color(theme::overlay())
+                    .child(hint),
+            )
+            .into_any_element()
+    }
+
+    /// What the open dialog asks to be made on a host, if that is what it
+    /// asks: a new worktree of a repository there, or one of a repository
+    /// here that is to go to a host. `Err` is what is wrong with it.
+    pub(super) fn host_worktree_request(
+        &self,
+        cx: &App,
+    ) -> Option<Result<HostWorktreeRequest, String>> {
+        let state = self.dialog.as_ref()?;
+        let (machine, repo, local_repo, name, branch, existing, because) = match &state.dialog {
+            Dialog::NewHostWorktree { machine, repo, name, branch } => {
+                let branch = branch.read(cx).value().trim().to_owned();
+                (
+                    machine.clone(),
+                    Some(repo.clone()),
+                    self.core
+                        .read(cx)
+                        .host_folders
+                        .repo_at(machine, repo)
+                        .and_then(|r| r.local_repo.clone()),
+                    name.read(cx).value().trim().to_owned(),
+                    branch.clone(),
+                    // On a host the branch is one that exists whenever it
+                    // is named: a new one takes the worktree's name.
+                    !branch.is_empty(),
+                    None,
+                )
+            }
+            Dialog::New { repo, name, branch, branches, from }
+                if from.mode == NewWorktreeMode::Blank =>
+            {
+                let place = from.place.as_ref()?;
+                let (machine, because) = match &place.place {
+                    Place::Here => return None,
+                    Place::Host(machine) => (machine.clone(), None),
+                    Place::Auto => match self.chosen_placement(place, cx) {
+                        Placement::Host { machine, because } => (machine, Some(because)),
+                        Placement::Here { .. } => return None,
+                    },
+                };
+                let branch = branch.read(cx).value().trim().to_owned();
+                let existing = branches.contains(&branch);
+                (
+                    machine,
+                    None,
+                    Some(repo.path.clone()),
+                    name.read(cx).value().trim().to_owned(),
+                    branch,
+                    existing,
+                    because,
+                )
+            }
+            _ => return None,
+        };
+        if !tempest_core::worktree::is_valid_worktree_name(&name) {
+            return Some(Err("Name contains invalid characters".to_owned()));
+        }
+        Some(Ok(HostWorktreeRequest {
+            machine,
+            repo,
+            local_repo,
+            name,
+            branch: (!branch.is_empty()).then_some(branch),
+            use_existing_branch: existing,
+            because,
+        }))
+    }
+
+    /// Make the worktree the dialog asked for on a host: clone the
+    /// repository there if it is not there, make the worktree, run the
+    /// prepare script, and go to it.
+    pub(super) fn start_host_worktree(
+        &mut self,
+        request: HostWorktreeRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(host) = self.core.read(cx).host.clone() else {
+            return self.fail_dialog("herdr-core is not running", cx);
+        };
+        let machine = request.machine.clone();
+        if !self.host_connected(&machine, cx) {
+            return self.fail_dialog(format!("{machine} is out of reach"), cx);
+        }
+        if let Some(state) = &mut self.dialog {
+            state.busy = true;
+            state.error = None;
+        }
+        cx.notify();
+        // The repository there, if one is kept for this one here.
+        let core = self.core.read(cx);
+        let known = request.repo.clone().or_else(|| {
+            let local = request.local_repo.as_deref()?;
+            core.host_folders
+                .repos_linked_to(local)
+                .find(|repo| repo.machine == machine)
+                .map(|repo| repo.path.clone())
+        });
+        // Failing that, one kept there whose remote is this one's.
+        let others: Vec<(String, String)> = core
+            .host_folders
+            .repos
+            .iter()
+            .filter(|repo| repo.machine == machine)
+            .filter_map(|repo| Some((repo.path.clone(), repo.origin.clone()?)))
+            .collect();
+        let manager = core.manager.clone();
+        let asked = request.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let started = cx
+                .background_executor()
+                .spawn(async move {
+                    let (origin, prepare) = match (&asked.local_repo, &manager) {
+                        (Some(local), Some(manager)) => {
+                            let manager = manager.lock();
+                            (manager.origin_url(local), manager.repo_settings(local).prepare_script)
+                        }
+                        _ => (None, String::new()),
+                    };
+                    let repo = known.or_else(|| {
+                        let origin = origin.as_deref()?;
+                        others
+                            .iter()
+                            .find(|(_, theirs)| host_worktrees::same_remote(theirs, origin))
+                            .map(|(path, _)| path.clone())
+                    });
+                    let runner = HcRunner { host, machine: asked.machine.clone() };
+                    host_worktrees::start_worktree(
+                        &runner,
+                        &StartHostWorktree {
+                            repo,
+                            origin,
+                            name: asked.name.clone(),
+                            branch: asked.branch.clone(),
+                            use_existing_branch: asked.use_existing_branch,
+                            prepare_script: Some(prepare),
+                        },
+                    )
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| match started {
+                Ok(started) => this.host_worktree_started(&request, started, window, cx),
+                Err(error) => this.fail_dialog(error, cx),
+            });
+        })
+        .detach();
+    }
+
+    fn host_worktree_started(
+        &mut self,
+        request: &HostWorktreeRequest,
+        started: StartedHostWorktree,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let machine = &request.machine;
+        let kept = HostRepo {
+            machine: machine.clone(),
+            path: started.repo.clone(),
+            name: last_part(&started.repo),
+            local_repo: request.local_repo.clone(),
+            origin: started.origin.clone(),
+            managed: started.cloned == Some(Cloned::New),
+        };
+        self.core.update(cx, |core, _| {
+            core.host_folders.add_repo(kept);
+        });
+        self.apply_listed_worktrees(machine, &started.repo, &started.listed, window, cx);
+        self.host_folders_changed(cx);
+        self.close_dialog(window, cx);
+        if let Some(path) = hosts::host_path(machine, &started.created.path) {
+            self.select_worktree(&path, window, cx);
+        }
+        let mut said = Vec::new();
+        if let Some(because) = &request.because {
+            said.push(format!(
+                "This Mac is busy ({because}), so {} was made on {machine}.",
+                request.name
+            ));
+        }
+        if started.cloned == Some(Cloned::New) {
+            said.push(format!("The repository was cloned to {} on {machine}.", started.repo));
+        }
+        said.extend(started.created.warnings.iter().cloned());
+        said.extend(started.prepare_error.clone());
+        self.notice = (!said.is_empty()).then(|| said.join("\n"));
+        cx.notify();
+    }
+
+    /// Make the folders kept for a repository on a host those its git
+    /// lists, letting go of what was open in any that are gone.
+    fn apply_listed_worktrees(
+        &mut self,
+        machine: &str,
+        repo: &str,
+        listed: &[ListedHostWorktree],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let (gone, changed) =
+            self.core.update(cx, |core, _| core.host_folders.sync_worktrees(machine, repo, listed));
+        for path in gone {
+            self.forget_host_folder(&path, window, cx);
+        }
+        changed
+    }
+
+    /// Ask a host's git which worktrees its repositories have, and with
+    /// `probe` also whether its plain folders are repositories (asked when
+    /// the line comes up, and when a folder is added).
+    pub(super) fn sync_host_repos(
+        &mut self,
+        machine: &str,
+        probe: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let core = self.core.read(cx);
+        let Some(host) = core.host.clone() else {
+            return;
+        };
+        if !self.host_connected(machine, cx) {
+            return;
+        }
+        let repos: Vec<String> = core
+            .host_folders
+            .repos
+            .iter()
+            .filter(|repo| repo.machine == machine)
+            .map(|repo| repo.path.clone())
+            .collect();
+        let plain: Vec<String> = if probe {
+            core.host_folders
+                .of(machine)
+                .filter(|folder| folder.repo.is_none())
+                .map(|folder| folder.path.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if repos.is_empty() && plain.is_empty() {
+            return;
+        }
+        let manager = core.manager.clone();
+        let machine = machine.to_owned();
+        cx.spawn_in(window, async move |this, cx| {
+            let asked = machine.clone();
+            let (listed, found, origins) = cx
+                .background_executor()
+                .spawn(async move {
+                    let runner = HcRunner { host, machine: asked };
+                    let listed: Vec<(String, Vec<ListedHostWorktree>)> = repos
+                        .into_iter()
+                        .filter_map(|repo| {
+                            let listed = host_worktrees::list_worktrees(&runner, &repo).ok()?;
+                            Some((repo, listed))
+                        })
+                        .collect();
+                    // A plain folder that is the top of a working copy.
+                    let mut found = Vec::new();
+                    for dir in plain {
+                        let Ok(Some(probe)) = host_worktrees::probe_repo(&runner, &dir) else {
+                            continue;
+                        };
+                        if probe.toplevel != dir
+                            || found.iter().any(|(main, _, _): &(String, _, _)| *main == probe.main)
+                        {
+                            continue;
+                        }
+                        if let Ok(listed) = host_worktrees::list_worktrees(&runner, &probe.main) {
+                            found.push((probe.main, probe.origin, listed));
+                        }
+                    }
+                    let origins = match (&manager, found.is_empty()) {
+                        (Some(manager), false) => manager.lock().origin_urls(),
+                        _ => Vec::new(),
+                    };
+                    (listed, found, origins)
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let mut changed = false;
+                for (main, origin, listed) in found {
+                    let local_repo = origin.as_deref().and_then(|origin| {
+                        origins
+                            .iter()
+                            .find(|(_, ours)| host_worktrees::same_remote(ours, origin))
+                            .map(|(path, _)| path.clone())
+                    });
+                    let kept = HostRepo {
+                        machine: machine.clone(),
+                        name: last_part(&main),
+                        path: main.clone(),
+                        local_repo,
+                        origin,
+                        managed: false,
+                    };
+                    this.core.update(cx, |core, _| {
+                        core.host_folders.add_repo(kept);
+                    });
+                    this.apply_listed_worktrees(&machine, &main, &listed, window, cx);
+                    changed = true;
+                }
+                for (repo, listed) in listed {
+                    changed |= this.apply_listed_worktrees(&machine, &repo, &listed, window, cx);
+                }
+                if changed {
+                    this.host_folders_changed(cx);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Ask for a new worktree of a repository on a host.
+    pub(super) fn open_new_host_worktree(
+        &mut self,
+        machine: &str,
+        repo: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let name = cx.new(|cx| InputState::new(window, cx).placeholder("my-feature"));
+        let branch = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Existing branch, or blank for a new one")
+        });
+        self.open_dialog(
+            Dialog::NewHostWorktree {
+                machine: machine.to_owned(),
+                repo: repo.to_owned(),
+                name,
+                branch,
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// How many terminals a folder on a host has open.
+    fn host_terminals_open(&self, path: &str, cx: &App) -> usize {
+        let core = self.core.read(cx);
+        core.trees
+            .get(path)
+            .map(|tree| {
+                tree.all_panes()
+                    .iter()
+                    .flat_map(|pane| pane.tabs.iter())
+                    .filter(|tab| tab.terminal_id.is_some())
+                    .count()
+            })
+            .unwrap_or_else(|| {
+                core.hosted.values().filter(|hosted| hosted.worktree == path).count()
+            })
+    }
+
+    /// Delete a worktree on a host, after asking: its folder there, and
+    /// its branch if the user says so.
+    pub(super) fn remove_host_worktree(
+        &mut self,
+        path: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let core = self.core.read(cx);
+        let (Some(folder), Some(host)) = (core.host_folders.find(path).cloned(), core.host.clone())
+        else {
+            return;
+        };
+        let Some(repo) = folder.repo.clone() else {
+            return;
+        };
+        let machine = folder.machine.clone();
+        if !self.host_connected(&machine, cx) {
+            self.notice = Some(format!(
+                "{machine} is out of reach, so this worktree cannot be deleted there. Delete it once the host is connected."
+            ));
+            cx.notify();
+            return;
+        }
+        let open = self.host_terminals_open(path, cx);
+        let path = path.to_owned();
+        cx.spawn_in(window, async move |this, cx| {
+            let runner = HcRunner { host: host.clone(), machine: machine.clone() };
+            let there = folder.path.clone();
+            let dirty = cx
+                .background_executor()
+                .spawn(async move { host_worktrees::uncommitted_count(&runner, &there) })
+                .await;
+            let mut detail = vec![format!("Its folder on {machine} is removed: {}.", folder.path)];
+            match &dirty {
+                Ok(0) => {}
+                Ok(count) => detail.push(format!(
+                    "{count} {} uncommitted changes there, which will be lost.",
+                    if *count == 1 { "file has" } else { "files have" }
+                )),
+                Err(_) => detail.push(
+                    "Whether it has uncommitted changes could not be checked; any there are lost."
+                        .to_owned(),
+                ),
+            }
+            if open > 0 {
+                detail.push(format!(
+                    "{open} of its terminals {} still open, and will be closed.",
+                    if open == 1 { "is" } else { "are" }
+                ));
+            }
+            let with_branch =
+                folder.branch.as_ref().map(|branch| format!("Delete with Branch {branch}"));
+            let mut answers: Vec<&str> = Vec::new();
+            if let Some(with_branch) = &with_branch {
+                answers.push(with_branch);
+            }
+            answers.extend(["Delete Worktree", "Cancel"]);
+            let Ok(answer) = this.update_in(cx, |_, window, cx| {
+                window.prompt(
+                    gpui_kit::PromptLevel::Warning,
+                    &format!("Delete the worktree {} on {machine}?", folder.name),
+                    Some(&detail.join(" ")),
+                    &answers,
+                    cx,
+                )
+            }) else {
+                return;
+            };
+            let Ok(answer) = answer.await else {
+                return;
+            };
+            let delete_branch = match (answer, with_branch.is_some()) {
+                (0, true) => folder.branch.clone(),
+                (0, false) | (1, true) => None,
+                _ => return,
+            };
+            // Its tabs first, which ends what runs in them.
+            let _ =
+                this.update_in(cx, |this, window, cx| this.forget_host_folder(&path, window, cx));
+            let (runner, main, there) =
+                (HcRunner { host, machine: machine.clone() }, repo.clone(), folder.path.clone());
+            let force = !matches!(dirty, Ok(0));
+            let (removed, listed) = cx
+                .background_executor()
+                .spawn(async move {
+                    let removed = host_worktrees::remove_worktree(
+                        &runner,
+                        &main,
+                        &there,
+                        force,
+                        delete_branch.as_deref(),
+                    );
+                    (removed, host_worktrees::list_worktrees(&runner, &main))
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                match removed {
+                    Ok(None) => {}
+                    Ok(Some(branch_error)) => {
+                        this.notice = Some(format!(
+                            "The worktree was deleted, but its branch was not:\n{branch_error}"
+                        ));
+                    }
+                    Err(error) => {
+                        this.notice = Some(format!(
+                            "The worktree could not be deleted on {machine}:\n{error}"
+                        ));
+                    }
+                }
+                // Whatever is still there is shown again.
+                if let Ok(listed) = listed {
+                    this.apply_listed_worktrees(&machine, &repo, &listed, window, cx);
+                }
+                this.host_folders_changed(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Take a repository on a host out of the sidebar, with its
+    /// worktrees, after asking. Nothing on the host is touched.
+    pub(super) fn remove_host_repo(
+        &mut self,
+        machine: &str,
+        repo: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let core = self.core.read(cx);
+        let Some(kept) = core.host_folders.repo_at(machine, repo).cloned() else {
+            return;
+        };
+        let paths: Vec<String> = core
+            .host_folders
+            .worktrees_of(&kept)
+            .iter()
+            .map(|folder| folder.worktree_path())
+            .collect();
+        let open: usize = paths.iter().map(|path| self.host_terminals_open(path, cx)).sum();
+        let out_of_reach = core
+            .machines
+            .iter()
+            .find(|known| known.name == machine)
+            .is_some_and(|known| !known.is_connected());
+        if open > 0 && out_of_reach {
+            self.notice = Some(format!(
+                "{machine} is out of reach, so the terminals of this repository cannot be closed. Remove it once the host is connected."
+            ));
+            cx.notify();
+            return;
+        }
+        let mut detail = format!(
+            "{} and its worktrees leave the sidebar. Nothing on {machine} is deleted.",
+            kept.name
+        );
+        if open > 0 {
+            detail.push_str(&format!(
+                " {open} of their terminals {} still open, and will be closed.",
+                if open == 1 { "is" } else { "are" }
+            ));
+        }
+        let answer = window.prompt(
+            gpui_kit::PromptLevel::Warning,
+            &format!("Remove {} on {machine} from the sidebar?", kept.name),
+            Some(&detail),
+            &["Remove", "Cancel"],
+            cx,
+        );
+        let (machine, repo) = (machine.to_owned(), repo.to_owned());
+        cx.spawn_in(window, async move |this, cx| {
+            if answer.await != Ok(0) {
+                return;
+            }
+            let _ = this.update_in(cx, |this, window, cx| {
+                let gone =
+                    this.core.update(cx, |core, _| core.host_folders.remove_repo(&machine, &repo));
+                for path in gone {
+                    this.forget_host_folder(&path, window, cx);
+                }
+                this.host_folders_changed(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// The rows of a repository on a host that has no counterpart here:
+    /// its name, and under it its worktrees.
+    pub(super) fn render_host_repo(
+        &self,
+        repo: &HostRepo,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let group = SharedString::from(format!("host-repo-{}-{}", repo.machine, repo.path));
+        let (machine, path) = (repo.machine.clone(), repo.path.clone());
+        let mut rows = vec![
+            div()
+                .id(SharedString::from(format!("host-repo-{}-{}", repo.machine, repo.path)))
+                .group(group.clone())
+                .h(px(24.))
+                .pl(px(26.))
+                .pr_2()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .rounded_md()
+                .text_color(theme::subtext())
+                .hover(|style| style.bg(theme::surface0()).text_color(theme::text()))
+                .child(Icon::new(IconName::FolderGit2).with_size(px(13.)))
+                .child(
+                    div()
+                        .flex_1()
+                        .truncate()
+                        .text_size(px(11.))
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .child(repo.name.to_uppercase()),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "host-repo-new-{}-{}",
+                            repo.machine, repo.path
+                        )))
+                        .size(px(20.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_sm()
+                        .text_color(theme::overlay())
+                        .invisible()
+                        .group_hover(group, |style| style.visible())
+                        .hover(|style| style.bg(theme::surface1()).text_color(theme::text()))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.open_new_host_worktree(&machine, &path, window, cx);
+                        }))
+                        .child(Icon::new(IconName::Plus).with_size(px(12.))),
+                )
+                .into_any_element(),
+        ];
+        let folders: Vec<_> =
+            self.core.read(cx).host_folders.worktrees_of(repo).into_iter().cloned().collect();
+        for folder in &folders {
+            rows.push(self.render_host_folder(folder, false, px(38.), cx));
+        }
+        rows
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn load(load: f64, cores: u32) -> MachineLoad {
+        MachineLoad { load, cores, working_agents: 0 }
+    }
+
+    #[test]
+    fn the_dialog_says_where_the_worktree_goes_and_why() {
+        let mut state = PlaceState {
+            place: Place::Auto,
+            local: Some(load(2.0, 8)),
+            hosts: vec![Candidate { machine: "box".into(), load: Some(load(0.1, 4)) }],
+        };
+        let here = Placement::Here { busy: None };
+        assert_eq!(
+            place_hint(&state, &here, true),
+            "This Mac has room (load 2.0 on 8 cores): it is made here."
+        );
+        let there =
+            Placement::Host { machine: "box".into(), because: "load 20.0 on 8 cores".into() };
+        assert_eq!(
+            place_hint(&state, &there, true),
+            "This Mac is busy (load 20.0 on 8 cores), so it is made on box."
+        );
+        let stuck = Placement::Here { busy: Some("7 agents working".into()) };
+        assert!(
+            place_hint(&state, &stuck, true).contains("no host that takes new worktrees has room")
+        );
+        assert!(place_hint(&state, &stuck, false).contains("Settings → SSH Hosts"));
+        state.local = None;
+        assert_eq!(place_hint(&state, &here, true), "It is made here unless this Mac is busy.");
+        state.place = Place::Here;
+        assert_eq!(place_hint(&state, &there, true), "It is made on this Mac.");
+        state.place = Place::Host("box".into());
+        assert!(place_hint(&state, &here, true).starts_with("It is made on box"));
+    }
+
+    /// A new worktree of a local repository is made on a host: by choice
+    /// (cloning the repository there), then because this Mac is busy
+    /// (in the clone that is now there); the host's worktrees are listed
+    /// with the local repository's, follow what git does there, and are
+    /// deleted there.
+    #[gpui_kit::test]
+    fn worktrees_of_a_local_repository_are_made_listed_and_deleted_on_a_host(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use super::super::test_support::{app_on_repo, eventually, git};
+        use crate::host_fs::test_support::ScratchHost;
+        use tempest_term::hosted::SessionHost;
+
+        let Some(host) = ScratchHost::start_with_isolated_home("wt") else {
+            eprintln!("skipped: hc is not installed");
+            return;
+        };
+        let far_home =
+            host.far_home.as_ref().unwrap().path().canonicalize().unwrap().display().to_string();
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        // The remote both machines know the repository by: a bare copy,
+        // which the host's git reaches under the remote's address.
+        let bare = scratch.repo.parent().unwrap().join("remote.git");
+        git(&scratch.repo, &["clone", "-q", "--bare", ".", &bare.display().to_string()]);
+        git(&scratch.repo, &["remote", "add", "origin", "git@example.test:team/app.git"]);
+        std::fs::write(
+            std::path::Path::new(&far_home).join(".gitconfig"),
+            format!("[url \"{}\"]\n\tinsteadOf = git@example.test:team/app.git\n", bare.display()),
+        )
+        .unwrap();
+
+        let machines = host.client.machines().unwrap();
+        let repo = view.update_in(cx, |app, _, cx| {
+            app.core.update(cx, |core, _| {
+                core.host = Some(SessionHost::from_client(host.client.clone()));
+                core.machines = machines;
+                core.repos[0].clone()
+            })
+        });
+
+        // 1. The dialog offers the host, and stays here unless told.
+        view.update_in(cx, |app, window, cx| app.open_new_worktree(&repo.id, window, cx));
+        eventually(cx, "this Mac and the host are measured", |cx| {
+            view.read_with(cx, |app, _| {
+                let Some(DialogState { dialog: Dialog::New { from, .. }, .. }) = &app.dialog else {
+                    return false;
+                };
+                from.place.as_ref().is_some_and(|place| {
+                    place.local.is_some() && place.hosts.iter().all(|host| host.load.is_some())
+                })
+            })
+        });
+        view.read_with(cx, |app, cx| {
+            let Some(DialogState { dialog: Dialog::New { from, .. }, .. }) = &app.dialog else {
+                panic!("the New Worktree dialog is open");
+            };
+            let place = from.place.as_ref().unwrap();
+            assert_eq!(place.place, Place::Auto);
+            assert_eq!(place.hosts.len(), 1);
+            // No host takes work: Automatic is here, whatever the load.
+            assert!(matches!(app.chosen_placement(place, cx), Placement::Here { .. }));
+            assert!(app.host_worktree_request(cx).is_none());
+        });
+
+        // 2. Chosen by hand: the repository is cloned there, the worktree
+        //    made, and it is the one in front.
+        view.update_in(cx, |app, _, cx| {
+            app.set_new_worktree_place(Place::Host("box".into()), cx);
+        });
+        cx.simulate_input("far-one");
+        cx.simulate_keystrokes("enter");
+        let clone = format!("{far_home}/tempest/repos/app");
+        let first = format!("ssh://box{far_home}/tempest/worktrees/repos-app/far-one");
+        eventually(cx, "the worktree is made on the host", |cx| {
+            view.read_with(cx, |app, _| {
+                // What went wrong is said, rather than waited out.
+                if let Some(DialogState { error: Some(error), .. }) = &app.dialog {
+                    panic!("the dialog failed: {error}");
+                }
+                app.selected.as_deref() == Some(first.as_str())
+            })
+        });
+        view.read_with(cx, |app, cx| {
+            assert!(app.dialog.is_none());
+            let kept = &app.core.read(cx).host_folders;
+            let there = kept.repo_at("box", &clone).expect("the clone is kept");
+            assert!(there.managed);
+            assert_eq!(there.local_repo.as_deref(), Some(repo.path.as_str()));
+            assert_eq!(there.origin.as_deref(), Some("git@example.test:team/app.git"));
+            assert!(app.is_linked_host_repo(there, cx));
+            let names: Vec<(String, Option<String>)> = kept
+                .worktrees_of(there)
+                .iter()
+                .map(|folder| (folder.name.clone(), folder.branch.clone()))
+                .collect();
+            assert_eq!(
+                names,
+                vec![
+                    ("app".to_owned(), Some("main".to_owned())),
+                    ("far-one".to_owned(), Some("far-one".to_owned()))
+                ]
+            );
+            assert!(app.notice.as_deref().is_some_and(|said| said.contains("was cloned to")));
+        });
+        assert!(
+            std::path::Path::new(&format!(
+                "{far_home}/tempest/worktrees/repos-app/far-one/notes.txt"
+            ))
+            .exists()
+        );
+
+        // 3. Because this Mac is busy: a host that takes work and has room
+        //    gets it, in the clone that is already there.
+        view.update_in(cx, |app, window, cx| {
+            app.core.update(cx, |core, _| core.host_folders.set_takes_work("box", true));
+            app.open_new_worktree(&repo.id, window, cx);
+        });
+        eventually(cx, "measured again", |cx| {
+            view.read_with(cx, |app, _| {
+                matches!(&app.dialog, Some(DialogState { dialog: Dialog::New { from, .. }, .. })
+                    if from.place.as_ref().is_some_and(|place| place.local.is_some()))
+            })
+        });
+        view.update_in(cx, |app, _, _| {
+            let Some(DialogState { dialog: Dialog::New { from, .. }, .. }) = &mut app.dialog else {
+                panic!("the New Worktree dialog is open");
+            };
+            let place = from.place.as_mut().unwrap();
+            place.local = Some(MachineLoad { load: 40.0, cores: 4, working_agents: 0 });
+            place.hosts = vec![Candidate { machine: "box".into(), load: Some(load(0.1, 4)) }];
+        });
+        cx.simulate_input("far-two");
+        cx.simulate_keystrokes("enter");
+        let second = format!("ssh://box{far_home}/tempest/worktrees/repos-app/far-two");
+        eventually(cx, "the busy Mac sends it to the host", |cx| {
+            view.read_with(cx, |app, _| app.selected.as_deref() == Some(second.as_str()))
+        });
+        view.read_with(cx, |app, cx| {
+            assert_eq!(app.core.read(cx).host_folders.repos.len(), 1);
+            let said = app.notice.clone().unwrap_or_default();
+            assert!(said.contains("This Mac is busy (load 40.0 on 4 cores)"), "{said}");
+            assert!(!said.contains("cloned"), "{said}");
+        });
+
+        // 4. What git does there outside Tempest is followed.
+        git(
+            std::path::Path::new(&clone),
+            &["worktree", "add", "-q", "-b", "by-hand", &format!("{far_home}/by-hand")],
+        );
+        view.update_in(cx, |app, window, cx| app.sync_host_repos("box", false, window, cx));
+        let by_hand = format!("ssh://box{far_home}/by-hand");
+        eventually(cx, "a worktree made by hand is listed", |cx| {
+            view.read_with(cx, |app, cx| app.core.read(cx).host_folders.find(&by_hand).is_some())
+        });
+        git(std::path::Path::new(&clone), &["worktree", "remove", &format!("{far_home}/by-hand")]);
+        view.update_in(cx, |app, window, cx| app.sync_host_repos("box", false, window, cx));
+        eventually(cx, "and leaves when it is removed", |cx| {
+            view.read_with(cx, |app, cx| app.core.read(cx).host_folders.find(&by_hand).is_none())
+        });
+
+        // 5. Deleting a worktree removes it there, with its branch.
+        view.update_in(cx, |app, window, cx| app.remove_host_folder(&second, window, cx));
+        eventually(cx, "the question is asked", |cx| cx.has_pending_prompt());
+        cx.simulate_prompt_answer("Delete with Branch far-two");
+        eventually(cx, "the worktree is gone from the host", |cx| {
+            !std::path::Path::new(&format!("{far_home}/tempest/worktrees/repos-app/far-two"))
+                .exists()
+                && view
+                    .read_with(cx, |app, cx| app.core.read(cx).host_folders.find(&second).is_none())
+        });
+        let branches = std::process::Command::new("git")
+            .args(["branch", "--list", "far-two"])
+            .current_dir(&clone)
+            .output()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&branches.stdout).trim().is_empty());
+
+        // 6. The main checkout's button takes the repository out of the
+        //    sidebar and leaves the host as it is.
+        let main = format!("ssh://box{clone}");
+        view.update_in(cx, |app, window, cx| app.remove_host_folder(&main, window, cx));
+        eventually(cx, "the question is asked", |cx| cx.has_pending_prompt());
+        cx.simulate_prompt_answer("Remove");
+        eventually(cx, "the repository leaves the sidebar", |cx| {
+            view.read_with(cx, |app, cx| app.core.read(cx).host_folders.repos.is_empty())
+        });
+        view.read_with(cx, |app, cx| assert!(app.core.read(cx).host_folders.folders.is_empty()));
+        assert!(std::path::Path::new(&clone).join("notes.txt").exists());
+        assert!(
+            std::path::Path::new(&format!("{far_home}/tempest/worktrees/repos-app/far-one"))
+                .exists()
+        );
+
+        // 7. A folder added on the host that is a repository is kept as
+        //    one, and linked to the repository here by its remote.
+        view.update_in(cx, |app, window, cx| {
+            app.core.update(cx, |core, _| {
+                core.host_folders
+                    .add("box", &format!("{far_home}/tempest/worktrees/repos-app/far-one"));
+            });
+            app.sync_host_repos("box", true, window, cx);
+        });
+        eventually(cx, "the folder is found to be a worktree of the clone", |cx| {
+            view.read_with(cx, |app, cx| {
+                let kept = &app.core.read(cx).host_folders;
+                kept.repo_at("box", &clone).is_some_and(|there| {
+                    there.local_repo.as_deref() == Some(repo.path.as_str())
+                        && !there.managed
+                        && kept.worktrees_of(there).len() == 2
+                })
+            })
+        });
+    }
+}

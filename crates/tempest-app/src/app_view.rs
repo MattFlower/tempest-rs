@@ -22,6 +22,7 @@ mod fan_out;
 mod files;
 mod find;
 mod history;
+mod host_repos;
 mod hosts;
 #[cfg(test)]
 mod language_tests;
@@ -3876,6 +3877,17 @@ impl AppView {
                 worktrees.iter().partition(|worktree| self.is_worktree_hidden(&worktree.path, cx));
             for worktree in shown {
                 list = list.child(self.render_worktree_row(worktree, cx));
+            }
+            // The same project's worktrees on other machines, with its own.
+            let on_hosts: Vec<_> = {
+                let kept = &self.core.read(cx).host_folders;
+                kept.repos_linked_to(&repo.path)
+                    .flat_map(|there| kept.worktrees_of(there))
+                    .cloned()
+                    .collect()
+            };
+            for folder in &on_hosts {
+                list = list.child(self.render_host_folder(folder, true, px(26.), cx));
             }
             if hidden.is_empty() {
                 continue;

@@ -335,7 +335,7 @@ fn choice(
 }
 
 /// A bounded number input.
-fn number(
+pub(super) fn number(
     view: &WeakEntity<AppView>,
     options: NumberFieldOptions,
     get: Get<f64>,

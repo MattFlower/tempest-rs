@@ -36,7 +36,7 @@ const FS_TIMEOUT: Duration = Duration::from_secs(20);
 /// Timeout for Git commands (push, pull, fetch may talk to a remote).
 const GIT_TIMEOUT: Duration = Duration::from_secs(60);
 
-fn hc_error(machine: &str, error: HcError) -> String {
+pub(crate) fn hc_error(machine: &str, error: HcError) -> String {
     match error.kind() {
         Some("unavailable") => format!("{machine} is out of reach."),
         Some("machine_unknown") => format!("{machine} is no longer one of the hosts."),

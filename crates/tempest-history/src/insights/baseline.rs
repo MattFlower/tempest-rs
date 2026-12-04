@@ -22,6 +22,95 @@ pub fn undo_edits(current: &str, ops: &[FileEditOp]) -> Option<String> {
     Some(text)
 }
 
+/// Bounded variant of [`undo_edits`] that checks the exact resulting byte
+/// length before allocating on every replacement step so repeated replace-all
+/// expansions cannot exhaust memory before the caller's size check.
+pub fn undo_edits_bounded(
+    current: &str,
+    ops: &[FileEditOp],
+    max_bytes: usize,
+) -> Result<Option<String>, String> {
+    if current.len() > max_bytes {
+        return Err(format!(
+            "Session baseline is too large to diff (exceeds {} MB).",
+            max_bytes / (1024 * 1024)
+        ));
+    }
+    let mut text = current.to_owned();
+    for op in ops.iter().rev() {
+        match op {
+            FileEditOp::Create => return Ok(Some(String::new())),
+            FileEditOp::Write { created } => {
+                return Ok((*created == Some(true)).then(String::new));
+            }
+            FileEditOp::Opaque => return Ok(None),
+            FileEditOp::Replace(edits) => {
+                for edit in edits.iter().rev() {
+                    match undo_replace_bounded(
+                        &text,
+                        &edit.old_text,
+                        &edit.new_text,
+                        edit.all,
+                        max_bytes,
+                    )? {
+                        Some(next) => text = next,
+                        None => return Ok(None),
+                    }
+                }
+            }
+        }
+    }
+    Ok(Some(text))
+}
+
+fn undo_replace_bounded(
+    text: &str,
+    old_text: &str,
+    new_text: &str,
+    all: bool,
+    max_bytes: usize,
+) -> Result<Option<String>, String> {
+    if old_text == new_text {
+        return Ok(Some(text.to_owned()));
+    }
+    if new_text.is_empty() {
+        return Ok(None);
+    }
+    let Some(first) = text.find(new_text) else {
+        return Ok(None);
+    };
+    let too_large = || {
+        format!(
+            "Session baseline is too large to diff (exceeds {} MB).",
+            (max_bytes / (1024 * 1024)).max(1)
+        )
+    };
+    if all {
+        let count = text.matches(new_text).count();
+        let next_len = if old_text.len() >= new_text.len() {
+            let growth = old_text.len() - new_text.len();
+            let added = count.checked_mul(growth).ok_or_else(too_large)?;
+            text.len().checked_add(added).ok_or_else(too_large)?
+        } else {
+            let shrink = new_text.len() - old_text.len();
+            text.len().saturating_sub(count.saturating_mul(shrink))
+        };
+        if next_len > max_bytes {
+            return Err(too_large());
+        }
+        return Ok(Some(text.replace(new_text, old_text)));
+    }
+    let next = first + text[first..].chars().next().map_or(1, char::len_utf8);
+    if text[next..].contains(new_text) {
+        return Ok(None);
+    }
+    let next_len = text.len() - new_text.len() + old_text.len();
+    if next_len > max_bytes {
+        return Err(too_large());
+    }
+    Ok(Some(format!("{}{old_text}{}", &text[..first], &text[first + new_text.len()..])))
+}
+
 fn undo_replace(text: &str, old_text: &str, new_text: &str, all: bool) -> Option<String> {
     if old_text == new_text {
         return Some(text.to_owned());
@@ -87,5 +176,20 @@ mod tests {
         assert_eq!(undo_edits("text", &[replace("deleted", "", false)]), None);
         // Overlapping matches count as two.
         assert_eq!(undo_edits("aaa", &[replace("b", "aa", false)]), None);
+    }
+
+    #[test]
+    fn bounded_undo_edits_rejects_expanding_replacements_before_allocating() {
+        // 30 doubling reverse-edits would expand 1 byte to 1 GiB if allocated!
+        let mut ops = Vec::new();
+        for _ in 0..30 {
+            ops.push(replace("xx", "x", true));
+        }
+        let err = undo_edits_bounded("x", &ops, 1024).unwrap_err();
+        assert!(err.contains("too large"), "{err}");
+
+        // Within the cap succeeds normally.
+        let small = [replace("xx", "x", true), replace("xx", "x", true)];
+        assert_eq!(undo_edits_bounded("x", &small, 16).unwrap().as_deref(), Some("xxxx"));
     }
 }

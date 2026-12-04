@@ -176,6 +176,7 @@ fn execute(
                 raw,
                 now,
                 enter: Some(enter),
+                ..Default::default()
             })?;
             io.show(json, &sent, format::sent(&sent));
         }

@@ -262,6 +262,86 @@ else
   rm -rf -- \"$target\"
 fi";
 
+/// Python 3 descriptor-relative reader (`argv[1]` = worktree root, `argv[2]` =
+/// relative path inside root, `argv[3]` = max bytes) anchored at an opened
+/// worktree directory descriptor (`O_DIRECTORY | O_CLOEXEC`). Walks every
+/// intermediate directory with `O_DIRECTORY | O_NOFOLLOW` and opens the final
+/// component with `O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, checks
+/// `fstat` (`S_ISREG` and `st_size <= limit`) on the opened descriptor, and
+/// reads at most `limit + 1` bytes.
+///
+/// Exit codes:
+/// - 0: ok (raw file bytes on stdout)
+/// - 2: not found (`ENOENT`)
+/// - 13: permission denied (`EACCES` / `EPERM`)
+/// - 18: symlink encountered (`ELOOP`)
+/// - 21: non-regular file or non-directory ancestor (`ENOTDIR` / `!S_ISREG`)
+/// - 22: invalid or escaping path
+/// - 27: file exceeds `max_bytes` (`EFBIG`)
+pub const CONTAINED_READ_PYTHON: &str = "\
+import errno, os, stat, sys
+root, rel, limit = sys.argv[1], sys.argv[2], int(sys.argv[3])
+parts = rel.split('/')
+if not rel or '\\x00' in rel or any(p in ('', '.', '..') for p in parts) or limit < 0:
+    sys.exit(22)
+O_DIR = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | getattr(os, 'O_CLOEXEC', 0)
+O_NOF = getattr(os, 'O_NOFOLLOW', 0)
+O_NB = getattr(os, 'O_NONBLOCK', 0)
+O_CLO = getattr(os, 'O_CLOEXEC', 0)
+def err_exit(e):
+    if e.errno == errno.ENOENT:
+        sys.exit(2)
+    if e.errno in (errno.EACCES, errno.EPERM):
+        sys.exit(13)
+    if e.errno == errno.ELOOP:
+        sys.exit(18)
+    if e.errno == errno.ENOTDIR:
+        sys.exit(21)
+    sys.stderr.write(str(e))
+    sys.exit(1)
+try:
+    cur = os.open(root, O_DIR)
+except OSError as e:
+    err_exit(e)
+try:
+    for part in parts[:-1]:
+        try:
+            nxt = os.open(part, O_DIR | O_NOF, dir_fd=cur)
+        except OSError as e:
+            if e.errno == errno.ENOTDIR:
+                try:
+                    if stat.S_ISLNK(os.lstat(part, dir_fd=cur).st_mode):
+                        sys.exit(18)
+                except OSError:
+                    pass
+            err_exit(e)
+        os.close(cur)
+        cur = nxt
+        # __AFTER_DIR_OPEN__
+    try:
+        fd = os.open(parts[-1], os.O_RDONLY | O_NOF | O_NB | O_CLO, dir_fd=cur)
+    except OSError as e:
+        err_exit(e)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            sys.exit(21)
+        if st.st_size > limit:
+            sys.exit(27)
+        out = bytearray()
+        while len(out) <= limit:
+            chunk = os.read(fd, min(65536, limit + 1 - len(out)))
+            if not chunk:
+                break
+            out.extend(chunk)
+        if len(out) > limit:
+            sys.exit(27)
+        sys.stdout.buffer.write(out)
+    finally:
+        os.close(fd)
+finally:
+    os.close(cur)";
+
 /// POSIX `/bin/sh` script (`$1` = file path, `$2` = expected `"<crc> <bytes>"`
 /// or `""` when saving after acknowledging a conflict).
 /// Exit codes:
@@ -837,7 +917,26 @@ pub fn agent_command(
     configured: &[String],
     folder: Option<&str>,
 ) -> Option<Vec<String>> {
-    host_agent_command(&HostAgentSpec { kind, resume, configured, folder, ..Default::default() })
+    agent_command_with_prompt(kind, resume, configured, folder, None)
+}
+
+/// Same as [`agent_command`], with an optional initial prompt passed to the
+/// agent on startup (matching [`crate::agents::AgentLauncher`]).
+pub fn agent_command_with_prompt(
+    kind: &str,
+    resume: bool,
+    configured: &[String],
+    folder: Option<&str>,
+    prompt: Option<&str>,
+) -> Option<Vec<String>> {
+    host_agent_command(&HostAgentSpec {
+        kind,
+        resume,
+        configured,
+        folder,
+        prompt,
+        ..Default::default()
+    })
 }
 
 /// POSIX `/bin/sh` script (`$1` = dir, `$2` = filename) that ensures `$1`
@@ -1483,7 +1582,54 @@ mod tests {
         let outside = tempfile::tempdir().unwrap();
         std::fs::write(outside.path().join("victim.txt"), "keep\n").unwrap();
         std::os::unix::fs::symlink(outside.path(), dir.path().join("escape")).unwrap();
+        let run_py = |script: &str, args: &[&str]| {
+            std::process::Command::new("python3").args(["-c", script]).args(args).output().unwrap()
+        };
         assert_eq!(run(CREATE_FILE_SCRIPT, &[&root_str, "escape/pwn.txt"]).status.code(), Some(18));
+        assert_eq!(
+            run_py(CONTAINED_READ_PYTHON, &[&root_str, "escape/victim.txt", "1024"]).status.code(),
+            Some(18)
+        );
+        assert_eq!(
+            run_py(CONTAINED_READ_PYTHON, &[&root_str, "../escape.txt", "1024"]).status.code(),
+            Some(22)
+        );
+        let ok_read = run_py(CONTAINED_READ_PYTHON, &[&root_str, "Alpha.md", "1024"]);
+        assert_eq!(ok_read.status.code(), Some(0));
+        assert_eq!(String::from_utf8_lossy(&ok_read.stdout), "hi\n");
+        let big_file = dir.path().join("big.txt");
+        std::fs::write(&big_file, vec![b'z'; 16384]).unwrap();
+        let big_read = run_py(CONTAINED_READ_PYTHON, &[&root_str, "big.txt", "4096"]);
+        assert_eq!(big_read.status.code(), Some(27));
+        assert!(big_read.stdout.is_empty());
+
+        // Synchronized parent-directory swap right after opening the intermediate
+        // directory descriptor: must still read the original in-worktree file and
+        // never follow the swapped external symlink.
+        let swap_dir = dir.path().join("swap_sub");
+        std::fs::create_dir_all(&swap_dir).unwrap();
+        std::fs::write(swap_dir.join("target.txt"), "inside-original\n").unwrap();
+        std::fs::write(outside.path().join("target.txt"), "outside-secret\n").unwrap();
+        let swapped_script = CONTAINED_READ_PYTHON.replace(
+            "# __AFTER_DIR_OPEN__",
+            &format!(
+                "os.rename({:?}, {:?}); os.symlink({:?}, {:?})",
+                swap_dir.to_string_lossy().as_ref(),
+                dir.path().join("swap_sub_moved").to_string_lossy().as_ref(),
+                outside.path().to_string_lossy().as_ref(),
+                swap_dir.to_string_lossy().as_ref(),
+            ),
+        );
+        let swap_out = run_py(&swapped_script, &[&root_str, "swap_sub/target.txt", "1024"]);
+        assert_eq!(swap_out.status.code(), Some(0));
+        assert_eq!(String::from_utf8_lossy(&swap_out.stdout), "inside-original\n");
+        // Subsequent read after swap sees the symlink and rejects with exit 18.
+        assert_eq!(
+            run_py(CONTAINED_READ_PYTHON, &[&root_str, "swap_sub/target.txt", "1024"])
+                .status
+                .code(),
+            Some(18)
+        );
         assert_eq!(
             run(CONTAINED_DELETE_SCRIPT, &[&root_str, "escape/victim.txt"]).status.code(),
             Some(18)
@@ -1559,6 +1705,28 @@ mod tests {
         let files = parse_remote_file_list(&found.stdout, 100);
         assert!(files.contains(&"Alpha.md".to_owned()), "{files:?}");
         assert!(!files.iter().any(|f| f.contains("node_modules")), "{files:?}");
+    }
+
+    #[test]
+    fn agent_command_with_prompt_passes_prompt_for_every_agent() {
+        for (kind, expected_flag) in [
+            ("claude", r"'\''--'\'' '\''fix bug'\''"),
+            ("codex", r"'\''--'\'' '\''fix bug'\''"),
+            ("pi", r"'\''--'\'' '\''fix bug'\''"),
+            ("antigravity", r"'\''--prompt-interactive'\'' '\''fix bug'\''"),
+        ] {
+            let cmd =
+                agent_command_with_prompt(kind, false, &[], Some("/srv/app"), Some("fix bug"))
+                    .unwrap();
+            assert_eq!(cmd[0], "/bin/sh");
+            assert_eq!(cmd[1], "-c");
+            assert!(
+                cmd[2].contains(expected_flag),
+                "{kind} command missing {expected_flag}: {}",
+                cmd[2]
+            );
+        }
+        assert!(agent_command_with_prompt("unknown", false, &[], None, Some("hi")).is_none());
     }
 
     #[test]

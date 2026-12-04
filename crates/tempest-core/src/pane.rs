@@ -31,6 +31,7 @@ pub enum DiffScope {
     CurrentChange,
     SinceTrunk,
     SingleCommit,
+    SessionChanges,
 }
 
 /// Transient: which coding-agent session's changes an editor tab marks.

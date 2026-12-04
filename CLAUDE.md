@@ -71,3 +71,26 @@ Rust is pinned in `rust-toolchain.toml`; GPUI is pinned through `gpui-kit`.
 Upgrade either deliberately, between phases.
 
 Commits that port a tempest2 change carry a `Tempest2-Sync: <sha>` trailer.
+
+## Changelog
+
+Every change a user could notice adds an entry to the `## Unreleased` section
+of `CHANGELOG.md`, in the same commit or pull request as the change. Releases
+take their notes from it (the `/release` skill), so a change without an entry
+ships unannounced.
+
+- Put it under `### Added` (something new), `### Fixed` (something that was
+  wrong), `### Changed` (something that now behaves differently) or
+  `### Removed`. Leave the empty headings in place.
+- Write for the person using Tempest, not for the reviewer: what they see and
+  can do now, named as the app names it (menu items, buttons, settings pages,
+  shortcuts). Say what was wrong before for a fix. No crate, type or function
+  names, except a config key, file, command or variable the user deals with.
+- A larger change starts with a bold sentence that sums it up, then the
+  details in plain sentences (see the entries already there).
+- If an unreleased entry already covers the feature you are changing, edit
+  that entry rather than adding a second one.
+- Leave out what users cannot notice: refactors, tests, CI, docs in
+  `AI_DOCS/`, the website.
+- Before opening a pull request, check that `git diff main -- CHANGELOG.md`
+  shows your entry.

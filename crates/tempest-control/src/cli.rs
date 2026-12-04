@@ -9,6 +9,11 @@ use serde_json::{Value, json};
 use tempest_hc::labels;
 
 use crate::args::{self, Command, Launch};
+use crate::browser::{
+    BrowserClient, console_to_safe_json, eval_to_safe_json, format_console_quoted,
+    format_eval_quoted, format_snapshot_quoted, quote_page_title, screenshot_metadata_json,
+    snapshot_to_safe_json,
+};
 use crate::format;
 use crate::manual::{HELP_TEXT, SKILL_MANUAL};
 use crate::old_names;
@@ -17,6 +22,8 @@ use crate::time::iso8601;
 use crate::types::{
     ControlError, CreateWorktreeParams, ExitCode, LaunchAgentParams, SendMessageParams,
 };
+use tempest_core::browser::snapshot::UNTRUSTED_CONTENT_NOTICE;
+use tempest_core::config::Paths;
 
 /// Where a command reads and writes.
 pub struct Io<'a> {
@@ -97,6 +104,7 @@ fn execute(
     json: bool,
     io: &mut Io,
     connect: &mut dyn FnMut() -> Result<Control, ControlError>,
+    browser: &BrowserClient,
 ) -> Result<ExitCode, ControlError> {
     match command {
         Command::Help => io.line(HELP_TEXT),
@@ -286,6 +294,196 @@ fn execute(
             }
             return Ok(if stopped { ExitCode::Idle } else { ExitCode::Error });
         }
+        Command::BrowserList => {
+            let resp = browser.tabs()?;
+            if json {
+                let tabs: Vec<Value> = resp
+                    .tabs
+                    .iter()
+                    .map(|t| {
+                        json!({
+                            "tabId": t.tab_id,
+                            "worktreePath": t.worktree_path,
+                            "url": t.url,
+                            "title": quote_page_title(&t.title),
+                            "loading": t.loading,
+                            "controlState": t.control_state,
+                            "visible": t.visible,
+                            "agentLabel": t.agent_label,
+                        })
+                    })
+                    .collect();
+                io.json(&json!({
+                    "worktreePath": resp.worktree_path,
+                    "untrustedPageContent": true,
+                    "untrustedContentNotice": UNTRUSTED_CONTENT_NOTICE,
+                    "tabs": tabs,
+                }));
+            } else {
+                io.line(&format::browser_tabs(&resp));
+            }
+        }
+        Command::BrowserOpen { url, focus, ephemeral } => {
+            let resp = browser.open(url, focus, ephemeral)?;
+            if json {
+                io.json(&json!({
+                    "tabId": resp.tab_id,
+                    "worktreePath": resp.worktree_path,
+                    "url": resp.url,
+                    "title": quote_page_title(&resp.title),
+                    "controlState": resp.control_state,
+                    "untrustedPageContent": true,
+                    "untrustedContentNotice": UNTRUSTED_CONTENT_NOTICE,
+                }));
+            } else {
+                io.line(&format!("Opened browser tab {} ({})", resp.tab_id, resp.url));
+            }
+        }
+        Command::BrowserNavigate { tab_id, target } => {
+            let resp = browser.navigate(tab_id, target)?;
+            if json {
+                io.json(&json!({
+                    "tabId": resp.tab_id,
+                    "url": resp.url,
+                    "title": quote_page_title(&resp.title),
+                    "untrustedPageContent": true,
+                    "untrustedContentNotice": UNTRUSTED_CONTENT_NOTICE,
+                }));
+            } else {
+                io.line(&format!("Navigated {} -> {}", resp.tab_id, resp.url));
+            }
+        }
+        Command::BrowserSnapshot { tab_id, selector, max_depth, interactive_only } => {
+            let resp = browser.snapshot(tab_id, selector, max_depth, interactive_only)?;
+            if json {
+                io.json(&snapshot_to_safe_json(&resp));
+            } else {
+                io.line(&format_snapshot_quoted(&resp));
+            }
+        }
+        Command::BrowserScreenshot { tab_id, element_ref, selector, rect, save_path } => {
+            let mut resp = browser.screenshot(tab_id, element_ref, selector, rect)?;
+            if let Some(dest) = save_path {
+                resp.path = crate::browser::export_screenshot_to_path(&resp.path, &dest)?;
+            }
+            if json {
+                io.json(&screenshot_metadata_json(&resp, false));
+            } else {
+                let paused = if resp.page_paused { " (page paused)" } else { "" };
+                io.line(&format!(
+                    "Saved screenshot {} ({}x{}){paused}",
+                    resp.path, resp.width, resp.height
+                ));
+            }
+        }
+        Command::BrowserConsole { tab_id, level, since, clear } => {
+            let resp = browser.console(tab_id, level, since, clear)?;
+            if json {
+                io.json(&console_to_safe_json(&resp));
+            } else {
+                io.line(&format_console_quoted(&resp));
+            }
+        }
+        Command::BrowserClick { tab_id, element_ref, selector, x, y } => {
+            let resp = browser.click(tab_id, element_ref, selector, x, y)?;
+            if json {
+                io.json(&json!({
+                    "tabId": resp.tab_id,
+                    "url": resp.url,
+                    "title": quote_page_title(&resp.title),
+                    "detail": resp.detail,
+                    "untrustedPageContent": true,
+                    "untrustedContentNotice": UNTRUSTED_CONTENT_NOTICE,
+                }));
+            } else {
+                io.line(&format!("{} ({})", resp.detail.as_deref().unwrap_or("Clicked"), resp.url));
+            }
+        }
+        Command::BrowserType { tab_id, element_ref, selector, text, clear, submit } => {
+            let resp = browser.type_text(tab_id, element_ref, selector, text, clear, submit)?;
+            if json {
+                io.json(&json!({
+                    "tabId": resp.tab_id,
+                    "url": resp.url,
+                    "title": quote_page_title(&resp.title),
+                    "detail": resp.detail,
+                    "untrustedPageContent": true,
+                    "untrustedContentNotice": UNTRUSTED_CONTENT_NOTICE,
+                }));
+            } else {
+                io.line(&format!("{} ({})", resp.detail.as_deref().unwrap_or("Typed"), resp.url));
+            }
+        }
+        Command::BrowserPress { tab_id, key, element_ref } => {
+            let resp = browser.press(tab_id, key, element_ref)?;
+            if json {
+                io.json(&json!({
+                    "tabId": resp.tab_id,
+                    "url": resp.url,
+                    "title": quote_page_title(&resp.title),
+                    "detail": resp.detail,
+                    "untrustedPageContent": true,
+                    "untrustedContentNotice": UNTRUSTED_CONTENT_NOTICE,
+                }));
+            } else {
+                io.line(&format!(
+                    "{} ({})",
+                    resp.detail.as_deref().unwrap_or("Pressed key"),
+                    resp.url
+                ));
+            }
+        }
+        Command::BrowserWait { tab_id, selector, text, load, network_idle, timeout_ms } => {
+            let resp = browser.wait(tab_id, selector, text, load, network_idle, timeout_ms)?;
+            if json {
+                io.json(&json!({
+                    "tabId": resp.tab_id,
+                    "url": resp.url,
+                    "title": quote_page_title(&resp.title),
+                    "matched": resp.matched,
+                    "elapsedMs": resp.elapsed_ms,
+                    "untrustedPageContent": true,
+                    "untrustedContentNotice": UNTRUSTED_CONTENT_NOTICE,
+                }));
+            } else {
+                io.line(&format!(
+                    "Matched {} after {} ms ({})",
+                    resp.matched, resp.elapsed_ms, resp.url
+                ));
+            }
+        }
+        Command::BrowserAskUser { tab_id, reason, url, timeout_secs } => {
+            let resp = browser.request_user(tab_id, reason, url, timeout_secs)?;
+            if json {
+                io.json(&json!({
+                    "outcome": resp.outcome,
+                    "tabId": resp.tab_id,
+                    "url": resp.url,
+                    "title": quote_page_title(&resp.title),
+                    "allowedOriginsAdded": resp.allowed_origins_added,
+                    "untrustedPageContent": true,
+                    "untrustedContentNotice": UNTRUSTED_CONTENT_NOTICE,
+                }));
+            } else {
+                io.line(&format!("Handoff {:?} on {} ({})", resp.outcome, resp.tab_id, resp.url));
+            }
+        }
+        Command::BrowserEval { tab_id, expression } => {
+            let resp = browser.eval(tab_id, expression)?;
+            if json {
+                io.json(&eval_to_safe_json(&resp));
+            } else {
+                io.line(&format_eval_quoted(&resp));
+            }
+        }
+        Command::BrowserClose { tab_id } => {
+            let resp = browser.close(tab_id)?;
+            if json {
+                io.json(&resp);
+            } else {
+                io.line(&format!("Closed browser tab {}.", resp.tab_id));
+            }
+        }
     }
     Ok(ExitCode::Idle)
 }
@@ -298,8 +496,24 @@ pub fn run(
     io: &mut Io,
     connect: &mut dyn FnMut() -> Result<Control, ControlError>,
 ) -> i32 {
+    run_with_browser(args, io, connect, None)
+}
+
+/// Like [`run`], passing an explicit [`BrowserClient`] for `tempest browser` commands.
+pub fn run_with_browser(
+    args: &[String],
+    io: &mut Io,
+    connect: &mut dyn FnMut() -> Result<Control, ControlError>,
+    browser: Option<BrowserClient>,
+) -> i32 {
+    let browser = browser.unwrap_or_else(|| {
+        let on_host = std::env::var(tempest_core::agents::HOST_MACHINE_ENV)
+            .ok()
+            .is_some_and(|m| !m.trim().is_empty());
+        BrowserClient::from_env(&Paths::from_env(), on_host, false)
+    });
     let (json, outcome) = match args::parse(args) {
-        Ok(parsed) => (parsed.json, execute(parsed.command, parsed.json, io, connect)),
+        Ok(parsed) => (parsed.json, execute(parsed.command, parsed.json, io, connect, &browser)),
         Err(error) => (error.json, Err(ControlError::new(400, "invalid_args", error.message))),
     };
     match outcome {
@@ -313,7 +527,8 @@ pub fn run(
                     "exitCode": error.exit_code,
                 }));
             } else {
-                let _ = writeln!(io.err, "Error: {}", error.message);
+                let safe = tempest_core::browser::snapshot::strip_terminal_escapes(&error.message);
+                let _ = writeln!(io.err, "Error: {safe}");
             }
             error.exit_code as i32
         }

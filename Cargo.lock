@@ -7606,6 +7606,7 @@ dependencies = [
  "futures",
  "gpui-kit",
  "image",
+ "libc",
  "lsp-types",
  "objc2 0.6.5",
  "objc2-foundation 0.3.2",
@@ -7666,6 +7667,7 @@ dependencies = [
 name = "tempest-control"
 version = "0.30.0"
 dependencies = [
+ "libc",
  "serde",
  "serde_json",
  "tempest-core",

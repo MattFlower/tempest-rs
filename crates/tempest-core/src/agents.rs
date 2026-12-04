@@ -112,6 +112,11 @@ pub fn terminal_context_env(
         ("TEMPEST_AGENT_ID", if agent { terminal_id } else { "" }),
         ("TEMPEST_AGENT_KIND", if agent { kind } else { "" }),
         ("TEMPEST_PARENT_AGENT_ID", ""),
+        // Never let a child terminal in another worktree inherit its parent's
+        // browser capability token or any global external CLI token; `AppView`
+        // injects a fresh scoped token per local terminal.
+        ("TEMPEST_BROWSER_TOKEN", ""),
+        ("TEMPEST_BROWSER_CLI_TOKEN", ""),
     ]
     .into_iter()
     .map(|(name, value)| (name.to_owned(), value.to_owned()))
@@ -1464,12 +1469,7 @@ mod tests {
         let codex = launcher.codex(&LaunchParams::default()).unwrap();
         assert!(!codex.mcp_active && !shell_line(&codex).contains("mcp_servers"));
 
-        fixture.config.mcp_tools = Some(McpToolConfig {
-            show_webpage: Some(false),
-            show_mermaid_diagram: Some(false),
-            show_markdown: Some(false),
-            agent_control: Some(false),
-        });
+        fixture.config.mcp_tools = Some(McpToolConfig::all_disabled());
         let launcher = AgentLauncher { mcp_binary: Some(Path::new(TEMPEST)), ..fixture.launcher() };
         let claude = launcher.claude(&LaunchParams::default()).unwrap();
         assert!(!claude.mcp_active && !shell_line(&claude).contains("--mcp-config"));

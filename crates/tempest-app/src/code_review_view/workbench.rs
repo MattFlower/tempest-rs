@@ -19,16 +19,18 @@ use gpui_kit::{AnyElement, App, Context, SharedString, Task, Window, div, px};
 use tempest_core::config::{PathResolver, Paths};
 use tempest_core::diff::{Row, RowKind};
 use tempest_core::pr::blast_radius::{self, PrBlastRadius};
-use tempest_core::pr::review::{self, DiffSide};
+use tempest_core::pr::review::{self, DetailState, DiffSide};
+use tempest_core::pr::review_sessions;
 use tempest_core::pr::review_state::{self, PrReviewState, ReviewTelemetryEvent};
 use tempest_core::pr::signals;
 use tempest_core::pr::understanding::{
-    self, AgentContext, AnchoredNote, AskRequest, GuideChapter, GuideRequest, ReviewAgentKind,
-    ReviewGuideV1,
+    self, AgentContext, AnchoredNote, AskRequest, CritiqueFinding, GuideChapter, GuideRequest,
+    ReviewAgentKind, ReviewGuideV1,
 };
 use tempest_core::pr::unified_diff::{DiffFile, parse_unified_diff_raw};
 use tempest_core::secrets::{MacKeychain, SecretStore};
 use tempest_core::time::now_ms;
+use tempest_core::types::PaneTabKind;
 
 use super::{CodeReviewEvent, CodeReviewView, InlineComposer, Page, PreparedDiff};
 use crate::code_review_guide::{
@@ -307,6 +309,17 @@ impl CodeReviewView {
             .or_else(|| self.local_repo_path())
             .or_else(|| self.paths.as_ref().map(|paths| paths.root().to_path_buf()))
             .unwrap_or_else(std::env::temp_dir)
+    }
+
+    /// Whether review comments can be left: the pull request is open and
+    /// the diff shown is of its head commit.
+    pub(super) fn can_comment_on_pr(&self) -> bool {
+        let (Some(Ok(shown)), Some(Ok(detail))) = (&self.diff, &self.detail) else {
+            return false;
+        };
+        matches!(detail.state, DetailState::Open | DetailState::Draft)
+            && review::is_commit_oid(&shown.head_oid)
+            && (detail.head_ref_oid.is_empty() || detail.head_ref_oid == shown.head_oid)
     }
 
     /// The head commit the shown diff (or else the details) is at.
@@ -1297,13 +1310,29 @@ impl CodeReviewView {
             return self.show_toast("Pick a line to comment on.", true, cx);
         };
         let side = self.workbench.ask_side;
-        let Some(index) = self.file_index(&target.file_path) else {
+        self.open_comment_draft(&target.file_path, side, line, body, window, cx);
+    }
+
+    /// Open the inline comment box on a line of the diff with `body` in it.
+    fn open_comment_draft(
+        &mut self,
+        path: &str,
+        side: DiffSide,
+        line: usize,
+        body: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self.file_index(path) else {
             return;
         };
         let commit_id = match &self.diff {
             Some(Ok(shown)) => shown.head_oid.clone(),
             _ => return,
         };
+        if self.page != Page::Changes {
+            self.show_page(Page::Changes, cx);
+        }
         if !matches!(&self.diff, Some(Ok(shown)) if shown.selected == index)
             || self.showing_orphaned
         {
@@ -1312,7 +1341,7 @@ impl CodeReviewView {
         self.ensure_thread_cache();
         let item = self.item_for_line_anchor(side, line).unwrap_or(0);
         let composer =
-            InlineComposer::NewLine { path: target.file_path, side, line: line as u64, commit_id };
+            InlineComposer::NewLine { path: path.to_owned(), side, line: line as u64, commit_id };
         if self.composer.as_ref() != Some(&composer) {
             self.open_composer(composer, item, window, cx);
         }
@@ -1325,6 +1354,78 @@ impl CodeReviewView {
                 .scroll_to(gpui_kit::ListOffset { item_ix: item, offset_in_item: px(0.) });
         }
         cx.notify();
+    }
+
+    // --- Critique ---
+
+    /// Leave a critique finding on the pull request: in a comment on its
+    /// line, opened for the reviewer to edit and add to the review, or,
+    /// when the diff does not show that line, in the review's summary.
+    pub(super) fn add_critique_to_review(
+        &mut self,
+        finding: CritiqueFinding,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let line = match &self.diff {
+            Some(Ok(shown)) => shown
+                .files
+                .iter()
+                .find(|file| file.path == finding.path)
+                .and_then(|file| review::critique_comment_line(file, finding.line)),
+            _ => None,
+        };
+        if let Some(line) = line {
+            let path = finding.path.clone();
+            return self.open_comment_draft(
+                &path,
+                DiffSide::Right,
+                line as usize,
+                finding.comment_body(),
+                window,
+                cx,
+            );
+        }
+        let mut body = finding.comment_body();
+        if let Some(place) = finding.place() {
+            body = format!("{body}\n\n(`{place}`)");
+        }
+        let summary = self.comment.read(cx).value().trim_end().to_string();
+        let text = if summary.is_empty() { body } else { format!("{summary}\n\n{body}") };
+        self.comment.update(cx, |input, cx| {
+            input.set_value(text, window, cx);
+            input.focus(window, cx);
+        });
+        self.review_bar_open = true;
+        self.feedback_open = false;
+        self.show_toast(
+            "That line is not in the diff, so the finding was added to the review's summary.",
+            false,
+            cx,
+        );
+    }
+
+    /// Start a new agent session in the pull request's worktree, with the
+    /// guide's agent, to check a critique finding and fix it.
+    pub(super) fn address_critique(&mut self, finding: CritiqueFinding, cx: &mut Context<Self>) {
+        let (Some(worktree), Some(Ok(detail))) = (self.local_worktree_path(), &self.detail) else {
+            return self.show_toast("Check out the pull request first.", true, cx);
+        };
+        let prompt = review::critique_fix_prompt(detail, &finding);
+        let kind = match self.workbench.agent() {
+            ReviewAgentKind::Claude => PaneTabKind::Claude,
+            ReviewAgentKind::Codex => PaneTabKind::Codex,
+            ReviewAgentKind::Antigravity => PaneTabKind::Antigravity,
+        };
+        cx.emit(CodeReviewEvent::AskAgent {
+            worktree,
+            kind,
+            label: format!("PR #{} fix", detail.number),
+            pr: review_sessions::pr_key(&detail.owner, &detail.repo, detail.number),
+            follow_up: review::agent_follow_up(&prompt),
+            prompt,
+            fresh: true,
+        });
     }
 
     // --- Blast radius ---
@@ -1907,6 +2008,20 @@ impl CodeReviewView {
                     cx.notify();
                 });
             }),
+            on_add_to_review: self.can_comment_on_pr().then(|| {
+                let view = self.weak_self.clone();
+                Rc::new(move |finding, window: &mut Window, cx: &mut App| {
+                    let _ = view
+                        .update(cx, |this, cx| this.add_critique_to_review(finding, window, cx));
+                }) as guide_ui::CritiqueAction
+            }),
+            on_address: self.local_worktree_path().is_some().then(|| {
+                let view = self.weak_self.clone();
+                Rc::new(move |finding, _: &mut Window, cx: &mut App| {
+                    let _ = view.update(cx, |this, cx| this.address_critique(finding, cx));
+                }) as guide_ui::CritiqueAction
+            }),
+            address_agent: self.workbench.agent().display_name().into(),
         };
         Some(
             div()

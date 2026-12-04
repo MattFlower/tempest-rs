@@ -10,9 +10,12 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui_kit::component::Sizable;
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants as _, DropdownButton};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::menu::PopupMenuItem;
+use gpui_kit::component::{Disableable as _, Icon, Selectable as _, Sizable};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, AnyWindowHandle, App, ClickEvent, Context, Entity, EventEmitter, FocusHandle,
@@ -53,6 +56,7 @@ use crate::vcs_view::{
     split_row, unified_row, wrap_diff_h_scroll,
 };
 
+mod chrome;
 mod workbench;
 
 pub(crate) use workbench::write_mermaid_page;
@@ -496,7 +500,8 @@ impl CodeReviewView {
         };
         view.load_lists(cx);
         // Development aid, for screenshots: TEMPEST_REVIEW_SELECT=owner/repo#12
-        // opens a pull request, and TEMPEST_REVIEW_PAGE=changes its diff.
+        // opens a pull request, TEMPEST_REVIEW_PAGE=changes its diff, and
+        // TEMPEST_REVIEW_BAR=1 the Submit Review bar.
         if let Some(named) = std::env::var("TEMPEST_REVIEW_SELECT")
             .ok()
             .and_then(|text| review::parse_pr_reference(&text))
@@ -505,6 +510,7 @@ impl CodeReviewView {
             if std::env::var("TEMPEST_REVIEW_PAGE").as_deref() == Ok("changes") {
                 view.show_page(Page::Changes, cx);
             }
+            view.review_bar_open = std::env::var_os("TEMPEST_REVIEW_BAR").is_some();
         }
         view
     }
@@ -2731,39 +2737,24 @@ impl CodeReviewView {
                 }
             }
         }
-        let queue_pill = |id: &'static str, label: &'static str, active: bool| {
-            let selector = id.to_owned();
-            div()
-                .id(id)
-                .debug_selector(move || selector)
-                .px_1p5()
-                .py_0p5()
-                .rounded_sm()
-                .cursor_pointer()
-                .text_size(px(10.))
-                .when(active, |el| el.bg(theme::surface1()).text_color(theme::text()))
-                .when(!active, |el| el.text_color(theme::overlay()))
-                .hover(|el| el.bg(theme::surface0()))
-                .child(label)
-        };
+        let queue_pill = chrome::seg_pill;
         let prebuild_on = self.config.pr_guide_prebuild == Some(true);
         let prebuild_label = match self.workbench.prebuild_progress {
             Some((done, total)) if self.workbench.prebuild_running => {
                 format!("Pre-build {done}/{total}")
             }
-            _ if prebuild_on => "Pre-build ✓".to_owned(),
-            _ => "Pre-build".to_owned(),
+            _ => "Pre-build Guides".to_owned(),
         };
         let queue_controls = div()
             .flex_none()
             .px_2()
-            .pb_1p5()
+            .pb_2()
             .border_b_1()
             .border_color(theme::surface0())
             .flex()
             .flex_wrap()
             .items_center()
-            .gap_1()
+            .gap_0p5()
             .child(
                 queue_pill("review-queue-ready-only", "Ready only", self.queue_ready_only)
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -2779,17 +2770,13 @@ impl CodeReviewView {
                     })),
             )
             .child(
-                div()
-                    .id("review-prebuild-toggle")
-                    .debug_selector(|| "review-prebuild-toggle".to_owned())
-                    .px_1p5()
-                    .py_0p5()
-                    .rounded_sm()
-                    .cursor_pointer()
-                    .text_size(px(10.))
-                    .when(prebuild_on, |el| el.bg(theme::surface1()).text_color(theme::blue()))
-                    .when(!prebuild_on, |el| el.text_color(theme::overlay()))
-                    .hover(|el| el.bg(theme::surface0()))
+                chrome::seg_pill("review-prebuild-toggle", prebuild_label, prebuild_on)
+                    .tooltip(|window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(
+                            "Build reading guides ahead of time for the pull requests waiting on you",
+                        )
+                        .build(window, cx)
+                    })
                     .on_click(cx.listener(|this, _, _, cx| {
                         let next = this.config.pr_guide_prebuild != Some(true);
                         this.config.pr_guide_prebuild = Some(next);
@@ -2802,8 +2789,7 @@ impl CodeReviewView {
                         }
                         cx.emit(CodeReviewEvent::SetGuidePrebuild(next));
                         cx.notify();
-                    }))
-                    .child(prebuild_label),
+                    })),
             )
             .when(
                 (self.queue_ready_only || self.queue_hide_drafts) && total_all > total_shown,
@@ -2841,8 +2827,14 @@ impl CodeReviewView {
                             .child(Input::new(&self.filter).appearance(false)),
                     )
                     .child(
-                        button("review-refresh", if self.loading_lists { "…" } else { "Refresh" })
-                            .on_click(cx.listener(|this, _, _, cx| this.load_lists(cx))),
+                        chrome::tool_button(
+                            "review-refresh",
+                            IconName::RefreshCw,
+                            None,
+                            "Look for pull requests again",
+                        )
+                        .loading(self.loading_lists)
+                        .on_click(cx.listener(|this, _, _, cx| this.load_lists(cx))),
                     ),
             )
             .child(queue_controls)
@@ -2954,7 +2946,6 @@ impl CodeReviewView {
     }
 
     fn render_summary(&self, detail: &Detail, cx: &mut Context<Self>) -> AnyElement {
-        let mine = detail.viewer_login.as_deref() == Some(detail.author.as_str());
         let open = matches!(detail.state, DetailState::Open | DetailState::Draft);
         let mut body = div().w_full().flex().flex_col().gap_3().p_4();
 
@@ -3190,46 +3181,7 @@ impl CodeReviewView {
         // Review, and for the author, what to do with it. Hidden here while the
         // top Submit Review bar is open so `self.comment` is only mounted once.
         if open && !self.review_bar_open {
-            let review = |id: &'static str, label: &'static str, event: ReviewEvent| {
-                button(id, label)
-                    .on_click(cx.listener(move |this, _, _, cx| this.submit_review(event, cx)))
-            };
-            let mut actions = div().flex().flex_wrap().items_center().gap_1();
-            if !mine {
-                actions = actions
-                    .child(review("review-approve", "Approve", ReviewEvent::Approve))
-                    .child(review(
-                        "review-request-changes",
-                        "Request Changes",
-                        ReviewEvent::RequestChanges,
-                    ));
-            }
-            actions = actions.child(review("review-comment", "Comment", ReviewEvent::Comment));
-            if detail.state == DetailState::Draft && mine {
-                actions = actions.child(button("review-ready", "Ready for Review").on_click(
-                    cx.listener(|this, _, _, cx| {
-                        this.act(
-                            "Marking ready…",
-                            "Ready for review",
-                            cx,
-                            |tools, owner, repo, number| {
-                                review::mark_ready(tools, owner, repo, number)
-                            },
-                        )
-                    }),
-                ));
-            }
-            if detail.state == DetailState::Open && detail.mergeable != Mergeable::Conflicting {
-                for (id, label, method) in [
-                    ("review-squash", "Squash and Merge", MergeMethod::Squash),
-                    ("review-merge", "Merge", MergeMethod::Merge),
-                    ("review-rebase", "Rebase and Merge", MergeMethod::Rebase),
-                ] {
-                    actions = actions.child(button(id, label).on_click(cx.listener(
-                        move |this, _, window, cx| this.confirm_merge(method, window, cx),
-                    )));
-                }
-            }
+            let actions = self.render_review_actions(detail, "review", false, cx);
             body = body.child(
                 div()
                     .flex()
@@ -3477,89 +3429,62 @@ impl CodeReviewView {
 
         let total_files = shown.files.len();
         let viewed_files = self.interdiff.viewed_files;
-        let active_count = self.signals.breakdown.for_category(self.diff_scope);
-        let active_scope_label = self.diff_scope.map_or("total", FileCategory::short_label);
 
         let filter_pill = |id: &'static str, label: String, kind: FileFilter| {
-            let active = self.file_filter == kind;
-            div()
-                .id(id)
-                .px_1p5()
-                .py_0p5()
-                .rounded_sm()
-                .cursor_pointer()
-                .text_size(px(10.))
-                .when(active, |el| el.bg(theme::surface1()).text_color(theme::text()))
-                .when(!active, |el| el.text_color(theme::overlay()))
-                .hover(|el| el.bg(theme::surface0()))
-                .on_click(cx.listener(move |this, _, _, cx| {
+            chrome::seg_pill(id, label, self.file_filter == kind).on_click(cx.listener(
+                move |this, _, _, cx| {
                     this.file_filter = kind;
                     cx.notify();
-                }))
-                .child(label)
+                },
+            ))
         };
 
+        let progress = if total_files == 0 { 0. } else { viewed_files as f32 / total_files as f32 };
         let mut files_header = div()
             .flex_none()
             .px_2()
-            .py_1p5()
+            .pt_2()
+            .pb_1p5()
             .border_b_1()
             .border_color(theme::surface0())
             .flex()
             .flex_col()
-            .gap_1()
+            .gap_1p5()
             .child(
                 div()
+                    .px_1()
                     .flex()
                     .items_center()
-                    .justify_between()
+                    .gap_2()
                     .text_size(px(11.))
+                    .text_color(theme::subtext())
+                    .child(format!("{viewed_files} of {total_files} viewed"))
                     .child(
-                        div()
-                            .text_color(theme::subtext())
-                            .child(format!("{viewed_files}/{total_files} viewed")),
-                    )
-                    .child(
-                        div()
-                            .id("review-sidebar-scope-toggle")
-                            .px_1p5()
-                            .py_0p5()
-                            .rounded_sm()
-                            .cursor_pointer()
-                            .hover(|s| s.bg(theme::surface0()))
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .text_size(px(10.))
-                            .on_click(cx.listener(|this, _, _, cx| this.toggle_diff_scope(cx)))
-                            .child(
-                                div()
-                                    .text_color(theme::green())
-                                    .child(format!("+{}", active_count.additions)),
-                            )
-                            .child(
-                                div()
-                                    .text_color(theme::red())
-                                    .child(format!("−{}", active_count.deletions)),
-                            )
-                            .child(div().text_color(theme::overlay()).child(active_scope_label)),
+                        div().flex_1().h(px(3.)).rounded_full().bg(theme::surface0()).child(
+                            div()
+                                .h_full()
+                                .rounded_full()
+                                .bg(theme::green())
+                                .w(gpui_kit::relative(progress)),
+                        ),
                     ),
             )
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
-                    .gap_1()
+                    .gap_0p5()
                     .child(filter_pill("review-filter-all", "All".into(), FileFilter::All))
                     .child(filter_pill(
                         "review-filter-unviewed",
-                        format!("Unviewed ({})", total_files.saturating_sub(viewed_files)),
+                        format!("Unviewed {}", total_files.saturating_sub(viewed_files)),
                         FileFilter::Unviewed,
                     ))
                     .when(self.interdiff.changed_files > 0, |row| {
                         row.child(filter_pill(
                             "review-filter-changed",
-                            format!("Changed ({})", self.interdiff.changed_files),
+                            format!("Changed {}", self.interdiff.changed_files),
                             FileFilter::Changed,
                         ))
                     }),
@@ -3572,31 +3497,19 @@ impl CodeReviewView {
             .count();
         if non_empty_categories > 1 || self.category_filter.is_some() {
             let cat_pill = |id: &'static str, label: String, cat: Option<FileCategory>| {
-                let active = self.category_filter == cat;
-                let selector = id.to_owned();
-                div()
-                    .id(id)
-                    .debug_selector(move || selector)
-                    .px_1p5()
-                    .py_0p5()
-                    .rounded_sm()
-                    .cursor_pointer()
-                    .text_size(px(10.))
-                    .when(active, |el| el.bg(theme::surface1()).text_color(theme::text()))
-                    .when(!active, |el| el.text_color(theme::overlay()))
-                    .hover(|el| el.bg(theme::surface0()))
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                chrome::seg_pill(id, label, self.category_filter == cat).on_click(cx.listener(
+                    move |this, _, _, cx| {
                         this.category_filter = cat;
                         if let Some(c) = cat {
                             this.diff_scope = Some(c);
                         }
                         cx.notify();
-                    }))
-                    .child(label)
+                    },
+                ))
             };
-            let mut row = div().flex().flex_wrap().items_center().gap_1().child(cat_pill(
+            let mut row = div().flex().flex_wrap().items_center().gap_0p5().child(cat_pill(
                 "review-cat-all",
-                "All".into(),
+                "All Kinds".into(),
                 None,
             ));
             for (id, label, cat) in [
@@ -3607,7 +3520,7 @@ impl CodeReviewView {
             ] {
                 let count = breakdown.for_category(Some(cat)).files;
                 if count > 0 || self.category_filter == Some(cat) {
-                    row = row.child(cat_pill(id, format!("{label} ({count})"), Some(cat)));
+                    row = row.child(cat_pill(id, format!("{label} {count}"), Some(cat)));
                 }
             }
             files_header = files_header.child(row);
@@ -3620,31 +3533,27 @@ impl CodeReviewView {
         if self.interdiff.head_moved && self.interdiff.changed_files > 0 {
             files_header = files_header.child(
                 div()
-                    .rounded_sm()
-                    .bg(theme::surface0())
+                    .rounded_md()
+                    .bg(theme::blue().opacity(0.1))
                     .px_2()
                     .py_1()
                     .flex()
                     .items_center()
                     .justify_between()
                     .gap_1()
-                    .text_size(px(10.))
+                    .text_size(px(11.))
                     .child(div().text_color(theme::blue()).truncate().child(format!(
                         "Since last look: {} changed",
                         self.interdiff.changed_files
                     )))
                     .child(
-                        div()
-                            .id("review-ack-interdiff")
-                            .px_1()
-                            .rounded_sm()
-                            .cursor_pointer()
-                            .text_color(theme::text())
-                            .bg(theme::surface1())
+                        Button::new("review-ack-interdiff")
+                            .xsmall()
+                            .label("Catch Up")
+                            .tooltip("Mark the changes since your last look as seen")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.acknowledge_interdiff(cx);
-                            }))
-                            .child("Catch up"),
+                            })),
                     ),
             );
         }
@@ -4229,21 +4138,33 @@ impl CodeReviewView {
                 )
                 .child(div().text_size(px(11.)).text_color(theme::overlay()).child(count))
                 .child(
-                    button("review-search-prev", "Prev")
-                        .on_click(cx.listener(|this, _, _, cx| this.step_diff_search(-1, cx))),
+                    chrome::tool_button(
+                        "review-search-prev",
+                        IconName::ChevronUp,
+                        None,
+                        "Previous match",
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.step_diff_search(-1, cx))),
                 )
                 .child(
-                    button("review-search-next", "Next")
-                        .on_click(cx.listener(|this, _, _, cx| this.step_diff_search(1, cx))),
+                    chrome::tool_button(
+                        "review-search-next",
+                        IconName::ChevronDown,
+                        None,
+                        "Next match",
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.step_diff_search(1, cx))),
                 )
-                .child(button("review-search-close", "×").on_click(cx.listener(
-                    |this, _, window, cx| {
-                        this.diff_search_open = false;
-                        this.diff_search_matches.clear();
-                        this.focus.focus(window, cx);
-                        cx.notify();
-                    },
-                )))
+                .child(div().flex_1())
+                .child(
+                    chrome::tool_button("review-search-close", IconName::X, None, "Close (Esc)")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.diff_search_open = false;
+                            this.diff_search_matches.clear();
+                            this.focus.focus(window, cx);
+                            cx.notify();
+                        })),
+                )
         });
 
         div()
@@ -4261,32 +4182,41 @@ impl CodeReviewView {
                     .overflow_hidden()
                     .child(
                         div()
-                            .h(px(30.))
+                            .h(px(chrome::BAR_HEIGHT))
                             .flex_none()
-                            .px_3()
+                            .pl_3()
+                            .pr_2()
                             .flex()
                             .items_center()
                             .gap_2()
                             .border_b_1()
                             .border_color(theme::surface0())
                             .text_size(px(12.))
-                            .child(div().truncate().child(title))
+                            .child(div().min_w_0().truncate().font_family("Menlo").child(title))
                             .child(
                                 div()
-                                    .text_color(theme::green())
-                                    .child(format!("+{}", file.additions)),
-                            )
-                            .child(
-                                div()
-                                    .text_color(theme::red())
-                                    .child(format!("−{}", file.deletions)),
+                                    .flex_none()
+                                    .flex()
+                                    .gap_1()
+                                    .text_size(px(11.5))
+                                    .child(
+                                        div()
+                                            .text_color(theme::green())
+                                            .child(format!("+{}", file.additions)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(theme::red())
+                                            .child(format!("−{}", file.deletions)),
+                                    ),
                             )
                             .when_some(
                                 file_fam.filter(|f| !f.familiar && !f.owners.is_empty()),
                                 |row, fam| {
                                     row.child(
                                         div()
-                                            .text_size(px(10.))
+                                            .min_w_0()
+                                            .text_size(px(11.))
                                             .text_color(theme::overlay())
                                             .truncate()
                                             .child(format!(
@@ -4298,57 +4228,52 @@ impl CodeReviewView {
                             )
                             .children(thread_summary.map(|(text, color, retry)| {
                                 div()
+                                    .flex_none()
                                     .flex()
                                     .items_center()
-                                    .gap_2()
+                                    .gap_1()
                                     .text_size(px(11.))
                                     .text_color(color)
+                                    .child(Icon::new(IconName::MessageSquare).with_size(px(12.)))
                                     .child(text)
                                     .when(retry, |row| {
-                                        row.child(button("review-threads-retry", "Retry").on_click(
-                                            cx.listener(|this, _, _, cx| {
-                                                this.load_threads(cx);
-                                            }),
-                                        ))
+                                        row.child(
+                                            Button::new("review-threads-retry")
+                                                .xsmall()
+                                                .label("Retry")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.load_threads(cx);
+                                                })),
+                                        )
                                     })
                             }))
                             .child(div().flex_1())
-                            .child(
-                                button(
-                                    "review-toggle-viewed",
-                                    if is_viewed { "✓ Viewed" } else { "Mark Viewed" },
-                                )
-                                .when(is_viewed, |b| b.text_color(theme::green()))
-                                .on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        this.toggle_viewed(selected, cx);
-                                    },
-                                )),
-                            )
+                            // How the diff is shown.
                             .when(has_notes, |row| {
                                 row.child(
-                                    button(
+                                    chrome::tool_button(
                                         "review-toggle-notes",
-                                        if self.workbench.show_notes {
-                                            "Notes ✓"
-                                        } else {
-                                            "Notes"
-                                        },
+                                        IconName::StickyNote,
+                                        Some("Notes"),
+                                        "Show the guide's notes in the diff",
                                     )
-                                    .when(self.workbench.show_notes, |b| b.bg(theme::surface1()))
+                                    .selected(self.workbench.show_notes)
                                     .on_click(cx.listener(|this, _, _, cx| this.toggle_notes(cx))),
                                 )
                             })
                             .when(moved_lines > 0 && !self.show_full_context, |row| {
                                 row.child(
-                                    button(
+                                    chrome::tool_button(
                                         "review-toggle-moves",
-                                        if self.fold_moves {
-                                            format!("Moves folded ({moved_lines})")
+                                        IconName::FoldVertical,
+                                        Some(&if self.fold_moves {
+                                            format!("Moves Folded ({moved_lines})")
                                         } else {
-                                            "Fold moves".to_owned()
-                                        },
+                                            "Fold Moves".to_owned()
+                                        }),
+                                        "Fold lines that were moved without being changed",
                                     )
+                                    .selected(self.fold_moves)
                                     .on_click(cx.listener(
                                         |this, _, _, cx| {
                                             this.toggle_fold_moves(cx);
@@ -4359,28 +4284,33 @@ impl CodeReviewView {
                             .when(has_local_repo && !file.binary && !file.rows.is_empty(), |row| {
                                 let label = if self.loading_context == Some(selected) {
                                     "Loading…"
-                                } else if self.show_full_context {
-                                    "Hunks"
                                 } else {
-                                    "Full Context"
+                                    "Full File"
                                 };
-                                row.child(button("review-toggle-context", label).on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        this.toggle_full_context(cx);
-                                    }),
-                                ))
+                                row.child(
+                                    chrome::tool_button(
+                                        "review-toggle-context",
+                                        IconName::UnfoldVertical,
+                                        Some(label),
+                                        "Show the whole file around the changes",
+                                    )
+                                    .selected(self.show_full_context)
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.toggle_full_context(cx);
+                                        },
+                                    )),
+                                )
                             })
                             .when(selected_has_ai, |row| {
                                 row.child(
-                                    button(
+                                    chrome::tool_button(
                                         "review-toggle-ai-context",
-                                        if self.show_ai_context {
-                                            "Hide Agent History"
-                                        } else {
-                                            "Agent History"
-                                        },
+                                        IconName::Bot,
+                                        Some("Agent History"),
+                                        "What the agent that wrote this file said about it",
                                     )
-                                    .when(self.show_ai_context, |b| b.bg(theme::surface1()))
+                                    .selected(self.show_ai_context)
                                     .on_click(cx.listener(
                                         |this, _, _, cx| {
                                             this.toggle_ai_context(cx);
@@ -4388,39 +4318,200 @@ impl CodeReviewView {
                                     )),
                                 )
                             })
-                            .when(has_worktree, |row| {
-                                row.child(button("review-open-editor", "Editor").on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        this.open_current_file_in_editor(cx);
-                                    }),
-                                ))
-                            })
-                            .child(button("review-find-in-diff", "Find").on_click(cx.listener(
-                                |this, _, window, cx| {
-                                    this.diff_search_open = !this.diff_search_open;
-                                    if this.diff_search_open {
-                                        this.diff_search
-                                            .update(cx, |input, cx| input.focus(window, cx));
-                                    }
-                                    cx.notify();
-                                },
-                            )))
                             .child(
-                                button(
+                                chrome::tool_button(
                                     "review-diff-layout",
-                                    if self.side_by_side { "Unified" } else { "Split" },
+                                    if self.side_by_side {
+                                        IconName::Rows2
+                                    } else {
+                                        IconName::Columns2
+                                    },
+                                    None,
+                                    if self.side_by_side {
+                                        "Show the diff in one column"
+                                    } else {
+                                        "Show the diff in two columns"
+                                    },
                                 )
                                 .on_click(cx.listener(
                                     |this, _, _, cx| {
                                         this.toggle_diff_layout(cx);
                                     },
                                 )),
+                            )
+                            .child(
+                                chrome::tool_button(
+                                    "review-find-in-diff",
+                                    IconName::Search,
+                                    None,
+                                    "Find in this file (⌘F)",
+                                )
+                                .selected(self.diff_search_open)
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.diff_search_open = !this.diff_search_open;
+                                        if this.diff_search_open {
+                                            this.diff_search
+                                                .update(cx, |input, cx| input.focus(window, cx));
+                                        }
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                            .when(has_worktree, |row| {
+                                row.child(
+                                    chrome::tool_button(
+                                        "review-open-editor",
+                                        IconName::FileCode,
+                                        None,
+                                        "Open in the editor",
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.open_current_file_in_editor(cx);
+                                        },
+                                    )),
+                                )
+                            })
+                            // What you have done with it.
+                            .child(chrome::divider())
+                            .child(
+                                Button::new("review-toggle-viewed")
+                                    .small()
+                                    .when(is_viewed, |b| b.success())
+                                    .when(!is_viewed, |b| b.outline())
+                                    .icon(IconName::Check)
+                                    .label("Viewed")
+                                    .tooltip(if is_viewed {
+                                        "Viewed. Click to mark it unviewed"
+                                    } else {
+                                        "Mark this file viewed"
+                                    })
+                                    .debug_selector(|| "review-toggle-viewed".to_owned())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.toggle_viewed(selected, cx);
+                                    })),
                             ),
                     )
                     .children(search_bar)
                     .child(diff_area),
             )
             .into_any_element()
+    }
+
+    /// What can be done with a review: comment, approve or ask for changes,
+    /// and for the author of a draft, mark it ready. The Submit Review bar and
+    /// the Summary page lay them out the same; `prefix` keeps their ids apart.
+    /// Merging is not part of a review: it sits beside Submit Review in the
+    /// header (`render_merge_button`).
+    fn render_review_actions(
+        &self,
+        detail: &Detail,
+        prefix: &'static str,
+        cancel: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mine = detail.viewer_login.as_deref() == Some(detail.author.as_str());
+        let id = |name: &str| SharedString::from(format!("{prefix}-{name}"));
+        let review = |name: &str, label: &'static str, event: ReviewEvent| {
+            let selector = format!("{prefix}-{name}");
+            Button::new(id(name))
+                .small()
+                .label(label)
+                .debug_selector(move || selector)
+                .on_click(cx.listener(move |this, _, _, cx| this.submit_review(event, cx)))
+        };
+        let mut actions = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1p5()
+            .child(review("comment", "Comment", ReviewEvent::Comment).outline());
+        if !mine {
+            actions =
+                actions.child(review("approve", "Approve", ReviewEvent::Approve).success()).child(
+                    review("request-changes", "Request Changes", ReviewEvent::RequestChanges)
+                        .danger()
+                        .outline(),
+                );
+        }
+        if detail.state == DetailState::Draft && mine {
+            actions = actions.child(
+                Button::new(id("ready")).small().outline().label("Ready for Review").on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.act(
+                            "Marking ready…",
+                            "Ready for review",
+                            cx,
+                            |tools, owner, repo, number| {
+                                review::mark_ready(tools, owner, repo, number)
+                            },
+                        )
+                    }),
+                ),
+            );
+        }
+        actions = actions.child(div().flex_1());
+        if cancel {
+            actions =
+                actions.child(Button::new(id("close")).small().ghost().label("Cancel").on_click(
+                    cx.listener(|this, _, window, cx| {
+                        this.review_bar_open = false;
+                        this.focus.focus(window, cx);
+                        cx.notify();
+                    }),
+                ));
+        }
+        actions.into_any_element()
+    }
+
+    /// Merge, beside Submit Review in the header: squash by default, the other
+    /// ways in its menu. Shown for an open pull request; while it conflicts
+    /// with its base it is there but disabled, saying why.
+    fn render_merge_button(&self, detail: &Detail, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if detail.state != DetailState::Open {
+            return None;
+        }
+        let conflicting = detail.mergeable == Mergeable::Conflicting;
+        let view = cx.weak_entity();
+        let tooltip = if conflicting {
+            format!("Conflicts with {}: rebase it first", detail.base_ref_name)
+        } else {
+            format!("Squash into one commit on {}", detail.base_ref_name)
+        };
+        Some(
+            DropdownButton::new("review-merge-methods")
+                .small()
+                .outline()
+                .disabled(conflicting)
+                .menu_accessibility_label("Other ways to merge")
+                .button(
+                    Button::new("review-merge")
+                        .icon(IconName::GitMerge)
+                        .label("Squash and Merge")
+                        .tooltip(tooltip)
+                        .debug_selector(|| "review-merge".to_owned())
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.confirm_merge(MergeMethod::Squash, window, cx)
+                        })),
+                )
+                .dropdown_menu(move |mut menu, _, _| {
+                    for (label, method) in [
+                        ("Squash and Merge", MergeMethod::Squash),
+                        ("Create a Merge Commit", MergeMethod::Merge),
+                        ("Rebase and Merge", MergeMethod::Rebase),
+                    ] {
+                        let view = view.clone();
+                        menu =
+                            menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                                let _ = view
+                                    .update(cx, |this, cx| this.confirm_merge(method, window, cx));
+                            }));
+                    }
+                    menu
+                })
+                .into_any_element(),
+        )
     }
 
     fn render_detail(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -4443,123 +4534,64 @@ impl CodeReviewView {
         };
         let (state, color) = state_label(detail.state);
         let url = detail.url.clone();
-        let mine = detail.viewer_login.as_deref() == Some(detail.author.as_str());
         let open = matches!(detail.state, DetailState::Open | DetailState::Draft);
-        let page = |id: &'static str, label: String, page: Page| {
-            let on = self.page == page;
-            button(id, label)
-                .when(on, |button| button.bg(theme::surface1()).text_color(theme::text()))
-                .on_click(cx.listener(move |this, _, _, cx| this.show_page(page, cx)))
-        };
         let pending_comments =
             self.review_state.as_ref().map(|s| s.pending_comments.clone()).unwrap_or_default();
         let pending_count = pending_comments.len();
         let review_bar = (self.review_bar_open && open).then(|| {
-            let review = |id: &'static str, label: &'static str, event: ReviewEvent| {
-                button(id, label)
-                    .debug_selector(move || id.to_owned())
-                    .on_click(cx.listener(move |this, _, _, cx| this.submit_review(event, cx)))
-            };
-            let pending_strip =
-                (!pending_comments.is_empty()).then(|| {
-                    let mut chips = div().flex().flex_wrap().items_center().gap_1();
-                    for (i, draft) in pending_comments.iter().enumerate() {
-                        let path = draft.path.clone();
-                        let line = draft.line as usize;
-                        let label = format!("{}:{line}", path.rsplit('/').next().unwrap_or(&path));
-                        chips = chips.child(
-                            div()
-                                .id(SharedString::from(format!("review-bar-pending-{i}")))
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded_sm()
-                                .bg(theme::yellow().opacity(0.14))
-                                .border_1()
-                                .border_color(theme::yellow().opacity(0.4))
-                                .cursor_pointer()
-                                .text_size(px(10.5))
-                                .text_color(theme::yellow())
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.jump_to_path_line(&path, Some(line), cx);
-                                }))
-                                .child(label),
-                        );
-                    }
-                    div()
-                        .id("review-bar-pending-summary")
-                        .debug_selector(|| "review-bar-pending-summary".to_owned())
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_2()
-                        .child(div().text_size(px(11.)).text_color(theme::yellow()).child(format!(
-                            "{} pending inline {} will submit with this review:",
-                            pending_comments.len(),
-                            if pending_comments.len() == 1 { "comment" } else { "comments" }
-                        )))
-                        .child(chips)
-                        .child(div().flex_1())
-                        .child(button("review-bar-clear-pending", "Clear drafts").on_click(
-                            cx.listener(|this, _, _, cx| this.clear_pending_comments(cx)),
-                        ))
-                });
-            let mut actions = div().flex().flex_wrap().items_center().gap_1p5();
-            if !mine {
-                actions = actions
-                    .child(
-                        review("review-bar-approve", "Approve", ReviewEvent::Approve)
-                            .text_color(theme::green()),
-                    )
-                    .child(
-                        review(
-                            "review-bar-request-changes",
-                            "Request Changes",
-                            ReviewEvent::RequestChanges,
-                        )
-                        .text_color(theme::red()),
+            let pending_strip = (!pending_comments.is_empty()).then(|| {
+                let mut chips = div().flex().flex_wrap().items_center().gap_1();
+                for (i, draft) in pending_comments.iter().enumerate() {
+                    let path = draft.path.clone();
+                    let line = draft.line as usize;
+                    let label = format!("{}:{line}", path.rsplit('/').next().unwrap_or(&path));
+                    chips = chips.child(
+                        div()
+                            .id(SharedString::from(format!("review-bar-pending-{i}")))
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded_md()
+                            .bg(theme::yellow().opacity(0.14))
+                            .cursor_pointer()
+                            .text_size(px(10.5))
+                            .text_color(theme::yellow())
+                            .hover(|s| s.bg(theme::yellow().opacity(0.24)))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.jump_to_path_line(&path, Some(line), cx);
+                            }))
+                            .child(label),
                     );
-            }
-            actions = actions.child(review("review-bar-comment", "Comment", ReviewEvent::Comment));
-            if detail.state == DetailState::Draft && mine {
-                actions = actions.child(button("review-bar-ready", "Ready for Review").on_click(
-                    cx.listener(|this, _, _, cx| {
-                        this.act(
-                            "Marking ready…",
-                            "Ready for review",
-                            cx,
-                            |tools, owner, repo, number| {
-                                review::mark_ready(tools, owner, repo, number)
-                            },
-                        )
-                    }),
-                ));
-            }
-            if detail.state == DetailState::Open && detail.mergeable != Mergeable::Conflicting {
-                actions = actions.child(div().w(px(8.)));
-                for (id, label, method) in [
-                    ("review-bar-squash", "Squash and Merge", MergeMethod::Squash),
-                    ("review-bar-merge", "Merge", MergeMethod::Merge),
-                    ("review-bar-rebase", "Rebase and Merge", MergeMethod::Rebase),
-                ] {
-                    actions = actions.child(button(id, label).on_click(cx.listener(
-                        move |this, _, window, cx| this.confirm_merge(method, window, cx),
-                    )));
                 }
-            }
-            actions =
-                actions.child(div().flex_1()).child(button("review-bar-close", "Cancel").on_click(
-                    cx.listener(|this, _, window, cx| {
-                        this.review_bar_open = false;
-                        this.focus.focus(window, cx);
-                        cx.notify();
-                    }),
-                ));
+                div()
+                    .id("review-bar-pending-summary")
+                    .debug_selector(|| "review-bar-pending-summary".to_owned())
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(div().text_size(px(11.5)).text_color(theme::subtext()).child(format!(
+                        "{} pending inline {} will be sent with this review",
+                        pending_comments.len(),
+                        if pending_comments.len() == 1 { "comment" } else { "comments" }
+                    )))
+                    .child(chips)
+                    .child(div().flex_1())
+                    .child(
+                        chrome::tool_button(
+                            "review-bar-clear-pending",
+                            IconName::Trash,
+                            Some("Clear Drafts"),
+                            "Discard the pending inline comments",
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.clear_pending_comments(cx))),
+                    )
+            });
             div()
                 .id("review-submit-bar")
                 .debug_selector(|| "review-submit-bar".to_owned())
                 .flex_none()
                 .px_4()
-                .py_2()
+                .py_3()
                 .border_b_1()
                 .border_color(theme::surface0())
                 .bg(theme::mantle())
@@ -4573,10 +4605,11 @@ impl CodeReviewView {
                         .rounded_md()
                         .border_1()
                         .border_color(theme::surface1())
+                        .bg(theme::base())
                         .overflow_hidden()
                         .child(Textarea::new(&self.comment).appearance(false).h(px(76.))),
                 )
-                .child(actions)
+                .child(self.render_review_actions(detail, "review-bar", true, cx))
         });
         let feedback_bar = self.feedback_open.then(|| {
             div()
@@ -4598,133 +4631,146 @@ impl CodeReviewView {
                         .child(Input::new(&self.feedback_note).appearance(false)),
                 )
                 .child(
-                    button("review-beta-save", "Save Note")
+                    Button::new("review-beta-save")
+                        .small()
+                        .primary()
+                        .label("Save Note")
                         .on_click(cx.listener(|this, _, _, cx| this.save_beta_feedback(cx))),
                 )
                 .child(
-                    button("review-beta-copy", "Copy Redacted Debrief")
-                        .on_click(cx.listener(|this, _, _, cx| this.copy_beta_debrief(true, cx))),
+                    chrome::tool_button(
+                        "review-beta-copy",
+                        IconName::Copy,
+                        Some("Copy Redacted Debrief"),
+                        "Copy a debrief of this review with names and paths removed",
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.copy_beta_debrief(true, cx))),
                 )
         });
         let checks_summary = review::summarize_checks(&detail.checks);
-        let checks_bar =
-            (self.checks_bar_open && !detail.checks.is_empty()).then(|| {
-                let mut list = div()
-                    .id("review-checks-bar")
-                    .debug_selector(|| "review-checks-bar".to_owned())
-                    .flex_none()
-                    .max_h(px(220.))
-                    .overflow_y_scroll()
-                    .px_4()
-                    .py_2()
-                    .border_b_1()
-                    .border_color(theme::surface0())
-                    .bg(theme::mantle())
+        let checks_bar = (self.checks_bar_open && !detail.checks.is_empty()).then(|| {
+            let mut list = div()
+                .id("review-checks-bar")
+                .debug_selector(|| "review-checks-bar".to_owned())
+                .flex_none()
+                .max_h(px(220.))
+                .overflow_y_scroll()
+                .px_4()
+                .py_2()
+                .border_b_1()
+                .border_color(theme::surface0())
+                .bg(theme::mantle())
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(section(format!("CHECKS  {}", detail.checks.len())).px_0())
+                        .child(
+                            chrome::tool_button(
+                                "review-checks-close",
+                                IconName::X,
+                                None,
+                                "Hide checks",
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.checks_bar_open = false;
+                                cx.notify();
+                            })),
+                        ),
+                );
+            for (index, check) in detail.checks.iter().enumerate() {
+                let (mark, color) = check_mark(check.state);
+                let mut row = div()
+                    .id(SharedString::from(format!("review-header-check-{index}")))
                     .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(section(format!("CHECKS  {}", detail.checks.len())).px_0())
-                            .child(button("review-checks-close", "Hide").on_click(cx.listener(
-                                |this, _, _, cx| {
-                                    this.checks_bar_open = false;
-                                    cx.notify();
-                                },
-                            ))),
+                    .items_center()
+                    .gap_2()
+                    .text_size(px(12.))
+                    .child(div().w(px(12.)).flex_none().text_color(color).child(mark))
+                    .child(div().truncate().child(check.name.clone()))
+                    .children(
+                        check
+                            .workflow
+                            .clone()
+                            .map(|workflow| div().text_color(theme::overlay()).child(workflow)),
                     );
-                for (index, check) in detail.checks.iter().enumerate() {
-                    let (mark, color) = check_mark(check.state);
-                    let mut row =
-                        div()
-                            .id(SharedString::from(format!("review-header-check-{index}")))
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .text_size(px(12.))
-                            .child(div().w(px(12.)).flex_none().text_color(color).child(mark))
-                            .child(div().truncate().child(check.name.clone()))
-                            .children(check.workflow.clone().map(|workflow| {
-                                div().text_color(theme::overlay()).child(workflow)
-                            }));
-                    if let Some(url) = check.url.clone() {
-                        row = row.cursor_pointer().hover(|s| s.underline()).on_click(cx.listener(
-                            move |_, _, _, cx| cx.emit(CodeReviewEvent::OpenUrl(url.clone())),
-                        ));
-                    }
-                    list = list.child(row);
+                if let Some(url) = check.url.clone() {
+                    row = row.cursor_pointer().hover(|s| s.underline()).on_click(cx.listener(
+                        move |_, _, _, cx| cx.emit(CodeReviewEvent::OpenUrl(url.clone())),
+                    ));
                 }
-                list
-            });
+                list = list.child(row);
+            }
+            list
+        });
+        // One line of status under the title: how long it has waited, its
+        // checks, whether it merges, and where its reviewers stand.
         let triage_strip = {
-            let pill = |id: &'static str, text: String, color: Hsla, tint: bool| {
-                div()
-                    .id(id)
-                    .debug_selector(move || id.to_owned())
-                    .px_2()
-                    .py_0p5()
-                    .rounded_sm()
-                    .border_1()
-                    .border_color(if tint { color.opacity(0.45) } else { theme::surface0() })
-                    .bg(if tint { color.opacity(0.12) } else { theme::mantle() })
-                    .text_size(px(11.))
-                    .text_color(color)
-                    .child(text)
-            };
-            let (checks_text, checks_color, checks_tint) = match checks_summary.rollup {
+            let (checks_text, checks_icon, checks_color) = match checks_summary.rollup {
                 Some(ChecksRollup::Failing) => (
-                    format!("✗ {}/{} checks failing", checks_summary.failing, checks_summary.total),
+                    format!("{}/{} checks failing", checks_summary.failing, checks_summary.total),
+                    IconName::CircleX,
                     theme::red(),
-                    true,
                 ),
                 Some(ChecksRollup::Pending) => (
                     format!(
-                        "• {} pending · {}/{} checks",
+                        "{} pending · {}/{} checks",
                         checks_summary.pending, checks_summary.passing, checks_summary.total
                     ),
+                    IconName::CircleDot,
                     theme::yellow(),
-                    true,
                 ),
                 Some(ChecksRollup::Passing) => (
-                    format!("✓ {}/{} checks passing", checks_summary.passing, checks_summary.total),
+                    format!("{}/{} checks passing", checks_summary.passing, checks_summary.total),
+                    IconName::CircleCheck,
                     theme::green(),
-                    true,
                 ),
                 Some(ChecksRollup::None) | None => {
-                    ("No checks".to_owned(), theme::overlay(), false)
+                    ("No checks".to_owned(), IconName::CircleDot, theme::overlay())
                 }
             };
-            let checks_pill = pill("review-triage-checks", checks_text, checks_color, checks_tint)
-                .when(!detail.checks.is_empty(), |el| {
-                    el.cursor_pointer().hover(|s| s.bg(theme::surface0())).on_click(cx.listener(
-                        |this, _, _, cx| {
-                            this.checks_bar_open = !this.checks_bar_open;
-                            cx.notify();
-                        },
-                    ))
-                });
+            let checks_pill =
+                chrome::status_item("review-triage-checks", checks_icon, checks_text, checks_color)
+                    .when(!detail.checks.is_empty(), |el| {
+                        el.cursor_pointer()
+                            .hover(|s| s.text_color(theme::text()))
+                            .child(
+                                Icon::new(if self.checks_bar_open {
+                                    IconName::ChevronUp
+                                } else {
+                                    IconName::ChevronDown
+                                })
+                                .with_size(px(11.))
+                                .text_color(theme::overlay()),
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.checks_bar_open = !this.checks_bar_open;
+                                cx.notify();
+                            }))
+                    });
 
             let merge_pill = open.then(|| match detail.mergeable {
-                Mergeable::Mergeable => pill(
+                Mergeable::Mergeable => chrome::status_item(
                     "review-triage-mergeable",
-                    format!("✓ Mergeable with {}", detail.base_ref_name),
+                    IconName::GitMerge,
+                    format!("Mergeable with {}", detail.base_ref_name),
                     theme::green(),
-                    true,
                 ),
-                Mergeable::Conflicting => pill(
+                Mergeable::Conflicting => chrome::status_item(
                     "review-triage-mergeable",
-                    format!("✗ Conflicts with {} · needs rebase", detail.base_ref_name),
+                    IconName::GitMerge,
+                    format!("Conflicts with {} · needs rebase", detail.base_ref_name),
                     theme::red(),
-                    true,
                 ),
-                Mergeable::Unknown => pill(
+                Mergeable::Unknown => chrome::status_item(
                     "review-triage-mergeable",
-                    "• Mergeability checking…".to_owned(),
+                    IconName::GitMerge,
+                    "Checking mergeability…".to_owned(),
                     theme::overlay(),
-                    false,
                 ),
             });
 
@@ -4754,57 +4800,55 @@ impl CodeReviewView {
                 }
             };
             let mut reviewer_pills: Vec<AnyElement> = Vec::new();
-            if !approved.is_empty() {
-                reviewer_pills.push(
-                    pill(
-                        "review-triage-approved",
-                        format!("✓ Approved: {}", format_names(&approved)),
-                        theme::green(),
-                        true,
-                    )
-                    .into_any_element(),
-                );
-            }
-            if !changes_req.is_empty() {
-                reviewer_pills.push(
-                    pill(
-                        "review-triage-changes-req",
-                        format!("✗ Changes: {}", format_names(&changes_req)),
-                        theme::red(),
-                        true,
-                    )
-                    .into_any_element(),
-                );
-            }
-            if !commented.is_empty() {
-                reviewer_pills.push(
-                    pill(
-                        "review-triage-commented",
-                        format!("Commented: {}", format_names(&commented)),
-                        theme::subtext(),
-                        false,
-                    )
-                    .into_any_element(),
-                );
-            }
-            if !awaiting.is_empty() {
-                reviewer_pills.push(
-                    pill(
-                        "review-triage-awaiting",
-                        format!("Awaiting: {}", format_names(&awaiting)),
-                        theme::overlay(),
-                        false,
-                    )
-                    .into_any_element(),
-                );
+            for (id, icon, prefix, names, color) in [
+                (
+                    "review-triage-approved",
+                    IconName::CircleCheck,
+                    "Approved by",
+                    &approved,
+                    theme::green(),
+                ),
+                (
+                    "review-triage-changes-req",
+                    IconName::CircleX,
+                    "Changes requested by",
+                    &changes_req,
+                    theme::red(),
+                ),
+                (
+                    "review-triage-commented",
+                    IconName::MessageSquare,
+                    "Commented:",
+                    &commented,
+                    theme::subtext(),
+                ),
+                (
+                    "review-triage-awaiting",
+                    IconName::Users,
+                    "Awaiting",
+                    &awaiting,
+                    theme::overlay(),
+                ),
+            ] {
+                if !names.is_empty() {
+                    reviewer_pills.push(
+                        chrome::status_item(
+                            id,
+                            icon,
+                            format!("{prefix} {}", format_names(names)),
+                            color,
+                        )
+                        .into_any_element(),
+                    );
+                }
             }
             if reviewer_pills.is_empty() {
                 reviewer_pills.push(
-                    pill(
+                    chrome::status_item(
                         "review-triage-no-reviewers",
+                        IconName::Users,
                         "No reviewers".to_owned(),
                         theme::overlay(),
-                        false,
                     )
                     .into_any_element(),
                 );
@@ -4820,181 +4864,246 @@ impl CodeReviewView {
                         now_ms(),
                     )?;
                     let dur = review::format_waiting_duration(wait_ms);
-                    let (color, tint) = match review::aging_tier(wait_ms) {
-                        AgingTier::Stale => (theme::red(), true),
-                        AgingTier::Aging => (theme::yellow(), true),
-                        AgingTier::Fresh => (theme::subtext(), false),
+                    let color = match review::aging_tier(wait_ms) {
+                        AgingTier::Stale => theme::red(),
+                        AgingTier::Aging => theme::yellow(),
+                        AgingTier::Fresh => theme::overlay(),
                     };
-                    Some(pill("review-triage-age", format!("⏱ Waiting {dur}"), color, tint))
+                    Some(chrome::status_item(
+                        "review-triage-age",
+                        IconName::Timer,
+                        format!("Waiting {dur}"),
+                        color,
+                    ))
                 })
                 .flatten();
 
             div()
                 .id("review-triage-strip")
                 .debug_selector(|| "review-triage-strip".to_owned())
-                .pt_0p5()
                 .flex()
                 .flex_wrap()
                 .items_center()
-                .gap_1p5()
+                .gap_x_4()
+                .gap_y_1()
                 .children(age_pill)
                 .child(checks_pill)
                 .children(merge_pill)
                 .children(reviewer_pills)
         };
-        let header = div()
-            .flex_none()
-            .px_4()
-            .pt_3()
-            .pb_2()
+        let branch = |name: String| {
+            div()
+                .px_1()
+                .rounded_sm()
+                .bg(theme::surface0())
+                .font_family("Menlo")
+                .text_size(px(11.))
+                .text_color(theme::subtext1())
+                .child(name)
+        };
+        let title_row = div()
             .flex()
-            .flex_col()
-            .gap_1()
-            .border_b_1()
-            .border_color(theme::surface0())
+            .items_center()
+            .gap_2()
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        button(
-                            "review-toggle-list",
-                            if self.list_collapsed { "» PRs" } else { "«" },
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.list_collapsed = !this.list_collapsed;
-                            cx.notify();
-                        })),
-                    )
-                    .child(div().flex_1().truncate().text_size(px(15.)).child(detail.title.clone()))
-                    .children(self.busy.map(|busy| {
-                        div().text_size(px(12.)).text_color(theme::overlay()).child(busy)
-                    }))
-                    .when(open, |row| {
-                        let label = if pending_count > 0 {
-                            format!("Submit Review ({pending_count})")
-                        } else {
-                            "Submit Review".to_owned()
-                        };
-                        row.child(
-                            button("review-submit-toggle", label)
-                                .debug_selector(|| "review-submit-toggle".to_owned())
-                                .text_color(if pending_count > 0 {
-                                    theme::yellow()
-                                } else {
-                                    theme::green()
-                                })
-                                .when(self.review_bar_open, |b| b.bg(theme::surface1()))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.review_bar_open = !this.review_bar_open;
-                                    if this.review_bar_open {
-                                        this.feedback_open = false;
-                                        this.comment
-                                            .update(cx, |input, cx| input.focus(window, cx));
-                                    } else {
-                                        this.focus.focus(window, cx);
-                                    }
-                                    cx.notify();
-                                })),
-                        )
-                    })
-                    .child(
-                        button("review-beta-feedback", "Beta Feedback")
-                            .when(self.feedback_open, |b| b.bg(theme::surface1()))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.feedback_open = !this.feedback_open;
-                                if this.feedback_open {
-                                    this.review_bar_open = false;
-                                    this.feedback_note
-                                        .update(cx, |input, cx| input.focus(window, cx));
-                                }
-                                cx.notify();
-                            })),
-                    )
-                    .child(button("review-open", "Open in Browser").on_click(cx.listener(
-                        move |_, _, _, cx| cx.emit(CodeReviewEvent::OpenUrl(url.clone())),
-                    ))),
+                chrome::tool_button(
+                    "review-toggle-list",
+                    if self.list_collapsed {
+                        IconName::PanelLeftOpen
+                    } else {
+                        IconName::PanelLeftClose
+                    },
+                    None,
+                    if self.list_collapsed { "Show pull requests" } else { "Hide pull requests" },
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.list_collapsed = !this.list_collapsed;
+                    cx.notify();
+                })),
             )
             .child(
                 div()
+                    .flex_none()
+                    .px_2()
+                    .py_0p5()
+                    .rounded_full()
+                    .bg(color.opacity(0.16))
+                    .text_size(px(11.))
+                    .text_color(color)
+                    .child(state),
+            )
+            .child(
+                div()
+                    .min_w_0()
                     .flex()
-                    .flex_wrap()
-                    .items_center()
+                    .items_baseline()
                     .gap_2()
-                    .text_size(px(12.))
-                    .child(div().text_color(color).child(state))
-                    .child(div().text_color(theme::subtext()).child(format!(
-                        "{}/{}#{} · {} wants to merge {} into {}",
-                        detail.owner,
-                        detail.repo,
-                        detail.number,
-                        detail.author,
-                        detail.head_ref_name,
-                        detail.base_ref_name
-                    )))
-                    .children(detail.labels.iter().map(|(name, _)| {
+                    .child(div().truncate().text_size(px(16.)).child(detail.title.clone()))
+                    .child(
                         div()
-                            .px_1()
-                            .rounded_sm()
-                            .bg(theme::surface0())
-                            .text_size(px(11.))
-                            .text_color(theme::subtext())
-                            .child(name.clone())
+                            .flex_none()
+                            .text_size(px(14.))
+                            .text_color(theme::overlay())
+                            .child(format!("#{}", detail.number)),
+                    ),
+            )
+            .child(div().flex_1())
+            .children(
+                self.busy
+                    .map(|busy| div().text_size(px(12.)).text_color(theme::overlay()).child(busy)),
+            )
+            .child(
+                chrome::tool_button(
+                    "review-beta-feedback",
+                    IconName::MessageSquare,
+                    None,
+                    "Beta feedback about Code Review",
+                )
+                .selected(self.feedback_open)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.feedback_open = !this.feedback_open;
+                    if this.feedback_open {
+                        this.review_bar_open = false;
+                        this.feedback_note.update(cx, |input, cx| input.focus(window, cx));
+                    }
+                    cx.notify();
+                })),
+            )
+            .child(
+                chrome::tool_button("review-open", IconName::ExternalLink, None, "Open in browser")
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        cx.emit(CodeReviewEvent::OpenUrl(url.clone()))
                     })),
             )
-            .child(triage_strip)
-            .child(
-                div()
-                    .pt_1()
-                    .flex()
-                    .gap_1()
-                    .items_center()
-                    .child(page("review-page-summary", "Summary".into(), Page::Summary))
-                    .child(page(
-                        "review-page-changes",
-                        format!("Changes  {} files", detail.changed_files),
-                        Page::Changes,
-                    ))
-                    .child({
-                        let has_diff = matches!(self.diff, Some(Ok(_)));
-                        let (additions, deletions, scope_label) = if has_diff {
-                            let count = self.signals.breakdown.for_category(self.diff_scope);
-                            (
-                                count.additions as u64,
-                                count.deletions as u64,
-                                self.diff_scope.map_or("total", FileCategory::short_label),
-                            )
-                        } else {
-                            (detail.additions, detail.deletions, "total")
-                        };
-                        div()
-                            .id("review-diff-scope-toggle")
-                            .debug_selector(|| "review-diff-scope-toggle".to_owned())
-                            .px_2()
-                            .py_0p5()
-                            .rounded_sm()
-                            .border_1()
-                            .border_color(theme::surface0())
-                            .bg(theme::mantle())
-                            .cursor_pointer()
-                            .hover(|s| s.bg(theme::surface0()))
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .text_size(px(11.))
-                            .on_click(cx.listener(|this, _, _, cx| this.toggle_diff_scope(cx)))
-                            .child(div().text_color(theme::green()).child(format!("+{additions}")))
-                            .child(div().text_color(theme::red()).child(format!("−{deletions}")))
-                            .child(div().text_color(theme::subtext()).child(if has_diff {
-                                format!("{scope_label} ⇄")
+            .children(self.render_merge_button(detail, cx))
+            .when(open, |row| {
+                let label = if pending_count > 0 {
+                    format!("Submit Review ({pending_count})")
+                } else {
+                    "Submit Review".to_owned()
+                };
+                row.child(
+                    Button::new("review-submit-toggle")
+                        .small()
+                        .when(pending_count > 0, |b| b.warning())
+                        .when(pending_count == 0, |b| b.primary())
+                        .label(label)
+                        .selected(self.review_bar_open)
+                        .debug_selector(|| "review-submit-toggle".to_owned())
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.review_bar_open = !this.review_bar_open;
+                            if this.review_bar_open {
+                                this.feedback_open = false;
+                                this.comment.update(cx, |input, cx| input.focus(window, cx));
                             } else {
-                                scope_label.to_owned()
-                            }))
+                                this.focus.focus(window, cx);
+                            }
+                            cx.notify();
+                        })),
+                )
+            });
+        let meta_row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1p5()
+            .text_size(px(12.))
+            .text_color(theme::subtext())
+            .child(format!("{}/{}", detail.owner, detail.repo))
+            .child(div().text_color(theme::overlay()).child("·"))
+            .child(div().text_color(theme::subtext1()).child(detail.author.clone()))
+            .child("wants to merge")
+            .child(branch(detail.head_ref_name.clone()))
+            .child(Icon::new(IconName::ArrowRight).with_size(px(11.)).text_color(theme::overlay()))
+            .child(branch(detail.base_ref_name.clone()))
+            .children(detail.labels.iter().map(|(name, _)| {
+                div()
+                    .ml_1()
+                    .px_1p5()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(theme::surface1())
+                    .text_size(px(10.5))
+                    .text_color(theme::subtext())
+                    .child(name.clone())
+            }));
+        let scope_toggle = {
+            let has_diff = matches!(self.diff, Some(Ok(_)));
+            let (additions, deletions, scope_label) = if has_diff {
+                let count = self.signals.breakdown.for_category(self.diff_scope);
+                (
+                    count.additions as u64,
+                    count.deletions as u64,
+                    self.diff_scope.map_or("total", FileCategory::short_label),
+                )
+            } else {
+                (detail.additions, detail.deletions, "total")
+            };
+            div()
+                .id("review-diff-scope-toggle")
+                .debug_selector(|| "review-diff-scope-toggle".to_owned())
+                .h(px(22.))
+                .px_2()
+                .rounded_md()
+                .cursor_pointer()
+                .hover(|s| s.bg(theme::surface0()))
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .text_size(px(11.5))
+                .tooltip(move |window, cx| {
+                    gpui_kit::component::tooltip::Tooltip::new(if has_diff {
+                        "Lines changed. Click to switch between implementation and all files"
+                    } else {
+                        "Lines changed"
                     })
-                    .child(div().flex_1())
-                    .child(self.render_guide_controls(cx)),
-            );
+                    .build(window, cx)
+                })
+                .when(has_diff, |el| {
+                    el.on_click(cx.listener(|this, _, _, cx| this.toggle_diff_scope(cx)))
+                })
+                .child(div().text_color(theme::green()).child(format!("+{additions}")))
+                .child(div().text_color(theme::red()).child(format!("−{deletions}")))
+                .child(div().text_color(theme::overlay()).child(scope_label))
+        };
+        let tab_row = div()
+            .h(px(chrome::BAR_HEIGHT))
+            .px_3()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(
+                chrome::page_tab(
+                    "review-page-summary",
+                    "Summary",
+                    None,
+                    self.page == Page::Summary,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.show_page(Page::Summary, cx))),
+            )
+            .child(
+                chrome::page_tab(
+                    "review-page-changes",
+                    "Changes",
+                    Some(detail.changed_files.to_string()),
+                    self.page == Page::Changes,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.show_page(Page::Changes, cx))),
+            )
+            .child(div().w(px(6.)))
+            .child(scope_toggle)
+            .child(div().flex_1())
+            .child(self.render_guide_controls(cx));
+        let header = div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .border_b_1()
+            .border_color(theme::surface0())
+            .child(div().px_4().pt_2p5().flex().flex_col().gap_1p5().child(title_row).child(
+                div().pl(px(30.)).flex().flex_col().gap_1p5().child(meta_row).child(triage_strip),
+            ))
+            .child(tab_row);
         let body = match self.page {
             Page::Summary => self.render_summary(detail, cx),
             Page::Changes => self.render_changes(cx),

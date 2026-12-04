@@ -117,24 +117,28 @@ impl VcsProvider for JjProvider {
         base: &BaseSpec,
         current_worktree: Option<&Path>,
     ) -> Result<ResolvedBase, VcsError> {
-        let query_commit = |revset: &str, cwd: &Path| -> Result<String, VcsError> {
+        let query_commit = |revset: &str, label: &str, cwd: &Path| -> Result<String, VcsError> {
             let out = self
                 .jj
                 .run(&["log", "-r", revset, "--no-graph", "-T", r#"commit_id ++ "\n""#], cwd)?;
-            let commit = out.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default();
-            if !is_commit_id(commit) {
-                return Err(VcsError::new(format!("Could not resolve '{revset}' to a commit")));
+            let commits: Vec<&str> = out.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+            match commits.as_slice() {
+                [] => Err(VcsError::new(format!("Could not resolve '{label}' to a commit"))),
+                [only] if is_commit_id(only) => Ok((*only).to_owned()),
+                [only] => Err(VcsError::new(format!("Invalid commit id '{only}' for '{label}'"))),
+                _ => Err(VcsError::new(format!(
+                    "Base reference '{label}' resolves to multiple commits (conflicted bookmark); resolve the conflict or specify a commit id"
+                ))),
             }
-            Ok(commit.to_owned())
         };
         match base {
             BaseSpec::Trunk => {
-                let commit = query_commit("trunk()", &self.repo_path)?;
+                let commit = query_commit("trunk()", "trunk", &self.repo_path)?;
                 Ok(ResolvedBase { label: "trunk".to_owned(), commit })
             }
             BaseSpec::CurrentHead => {
                 let cwd = current_worktree.unwrap_or(self.repo_path.as_path());
-                let commit = query_commit("@", cwd)?;
+                let commit = query_commit("@", "@", cwd)?;
                 let label =
                     self.bookmark_name(cwd).ok().flatten().unwrap_or_else(|| "@".to_owned());
                 Ok(ResolvedBase { label, commit })
@@ -150,13 +154,18 @@ impl VcsProvider for JjProvider {
                     return Err(VcsError::new(format!("Invalid base reference: {reference}")));
                 }
                 let exact_bookmark = format!(r#"bookmarks(exact:"{reference}")"#);
-                let commit = query_commit(&exact_bookmark, &self.repo_path).or_else(|_| {
-                    if reference.chars().all(|c| c.is_ascii_alphanumeric()) {
-                        query_commit(reference, &self.repo_path)
-                    } else {
-                        Err(VcsError::new(format!("Base reference not found: {reference}")))
+                let commit = match query_commit(&exact_bookmark, reference, &self.repo_path) {
+                    Ok(c) => c,
+                    Err(err) if err.0.contains("multiple commits") => return Err(err),
+                    Err(_) if reference.chars().all(|c| c.is_ascii_alphanumeric()) => {
+                        query_commit(reference, reference, &self.repo_path)?
                     }
-                })?;
+                    Err(_) => {
+                        return Err(VcsError::new(format!(
+                            "Base reference not found: {reference}"
+                        )));
+                    }
+                };
                 Ok(ResolvedBase { label: reference.to_owned(), commit })
             }
         }
@@ -179,8 +188,15 @@ impl VcsProvider for JjProvider {
             &["workspace", "add", path_str(at_path), "--name", name, "-r", start_point],
             &self.repo_path,
         )?;
-        // Best-effort local bookmark on the new working copy so Open PR has a bookmark ready.
-        let _ = self.jj.run(&["bookmark", "create", branch, "-r", "@"], at_path);
+        self.jj.run(&["bookmark", "create", branch, "-r", "@"], at_path).map_err(|err| {
+            VcsError::new(format!(
+                "Created workspace '{}' at {}, but failed to create bookmark '{}': {}",
+                name,
+                at_path.display(),
+                branch,
+                err.0.trim()
+            ))
+        })?;
         Ok(())
     }
 
@@ -205,17 +221,23 @@ impl VcsProvider for JjProvider {
         if !is_commit_id(base_commit) {
             return Err(VcsError::new(format!("Invalid base commit: {base_commit}")));
         }
-        let out = self
-            .jj
-            .run(&["diff", "--summary", "--from", base_commit, "--to", "@"], workspace_path)?;
+        let out = self.jj.run(
+            &[
+                "diff",
+                "--color=never",
+                "--from",
+                base_commit,
+                "--to",
+                "@",
+                "-T",
+                super::jj_changes::CHANGED_FILES_TEMPLATE,
+            ],
+            workspace_path,
+        )?;
         let mut files = std::collections::BTreeSet::new();
-        for line in out.lines().map(str::trim).filter(|l| !l.is_empty()) {
-            // Lines look like `M path/to/file`, `A new.rs`, `D old.rs`, `R {old => new}`.
-            if let Some((_, path)) = line.split_once(' ') {
-                let path = path.trim();
-                if !path.is_empty() {
-                    files.insert(path.to_owned());
-                }
+        for changed in super::jj_changes::parse_changed_files_template(&out) {
+            if !changed.path.is_empty() {
+                files.insert(changed.path);
             }
         }
         Ok(files.into_iter().collect())
@@ -523,5 +545,59 @@ mod tests {
         // Adding a second eligible bookmark makes automatic forgetting ambiguous.
         sh(&ws, "jj --quiet bookmark create feat-b -r @");
         assert_eq!(jj.deletable_branch(&ws), None);
+    }
+
+    #[test]
+    fn fan_out_jj_resolve_base_create_worktree_at_and_changed_files() {
+        if !has("jj") {
+            eprintln!("skipped: jj is not installed");
+            return;
+        }
+        let (_guard, root) = scratch();
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        sh(
+            &repo,
+            "jj --quiet git init --colocate && echo one > notes.txt && jj --quiet describe -m initial && jj --quiet bookmark create main -r @ && jj --quiet new",
+        );
+
+        let jj = JjProvider::new(&repo, tool("jj"));
+        let workspaces = root.join("workspaces");
+        std::fs::create_dir_all(&workspaces).unwrap();
+
+        let base = jj.resolve_base(&BaseSpec::Ref("main".into()), None).unwrap();
+        assert_eq!(base.label, "main");
+        assert!(!base.commit.is_empty());
+
+        let ws1 = workspaces.join("fan-1");
+        jj.create_worktree_at("fan-1", &ws1, "fan-out/run-1", &base.commit).unwrap();
+
+        // Duplicate bookmark name must surface an error rather than being swallowed.
+        let ws2 = workspaces.join("fan-2");
+        assert!(
+            jj.create_worktree_at("fan-2", &ws2, "fan-out/run-1", &base.commit).is_err(),
+            "duplicate bookmark creation must fail"
+        );
+
+        // Edit an existing file and add a file with spaces in its name.
+        std::fs::write(ws1.join("notes.txt"), "one\ntwo\nthree\n").unwrap();
+        std::fs::write(ws1.join("new file.txt"), "hello\n").unwrap();
+
+        let files = jj.changed_files_from(&ws1, &base.commit).unwrap();
+        assert!(files.contains(&"notes.txt".to_owned()), "got: {files:?}");
+        assert!(files.contains(&"new file.txt".to_owned()), "got: {files:?}");
+
+        let stats = jj.diff_stats_from(&ws1, &base.commit).unwrap();
+        assert_eq!(stats.files_changed, 2);
+        assert!(stats.additions >= 3);
+
+        // Clean-only archive refuses dirty jj workspace.
+        let err = jj.archive_worktree_checked("fan-1", &ws1, false).unwrap_err();
+        assert_eq!(err.0, crate::vcs::DIRTY_WORKTREE_ERROR);
+        assert!(ws1.exists());
+
+        // Dirty-confirmed archive removes it.
+        jj.archive_worktree_checked("fan-1", &ws1, true).unwrap();
+        assert!(!ws1.exists());
     }
 }

@@ -20,6 +20,10 @@ use serde::{Deserialize, Serialize};
 use crate::config::{AppConfig, PathResolver};
 use crate::types::VcsType;
 
+/// Error message marker returned when a clean-only removal encounters
+/// uncommitted changes, so the UI can re-prompt with explicit confirmation.
+pub const DIRTY_WORKTREE_ERROR: &str = "Worktree has uncommitted changes";
+
 /// A failed VCS or worktree operation, with a message fit to show the user.
 #[derive(Clone, Debug, thiserror::Error, PartialEq, Eq)]
 #[error("{0}")]
@@ -195,6 +199,21 @@ pub trait VcsProvider: Send + Sync {
     fn list_worktrees(&self, worktree_root: &Path) -> Result<Vec<WorktreeEntry>, VcsError>;
 
     fn archive_worktree(&self, name: &str, path: &Path) -> Result<(), VcsError>;
+
+    /// Like [`Self::archive_worktree`], but when `allow_dirty` is `false`,
+    /// refuses with [`DIRTY_WORKTREE_ERROR`] if the worktree has uncommitted
+    /// changes and avoids forced removal.
+    fn archive_worktree_checked(
+        &self,
+        name: &str,
+        path: &Path,
+        allow_dirty: bool,
+    ) -> Result<(), VcsError> {
+        if !allow_dirty && self.has_uncommitted_changes(path)? {
+            return Err(VcsError::new(DIRTY_WORKTREE_ERROR));
+        }
+        self.archive_worktree(name, path)
+    }
 
     fn rename_worktree(&self, path: &Path, new_name: &str, new_path: &Path)
     -> Result<(), VcsError>;

@@ -640,7 +640,7 @@ impl WorktreeManager {
         delete_branch: bool,
     ) -> Result<ArchivedWorktree, VcsError> {
         let policy = if delete_branch { ArchiveBranch::Current } else { ArchiveBranch::Keep };
-        self.archive_worktree_with_policy(worktree_id, policy)
+        self.archive_worktree_with_policy(worktree_id, policy, true, None)
     }
 
     /// Like [`Self::archive_worktree`], but deletes `expected_branch` only if
@@ -657,13 +657,35 @@ impl WorktreeManager {
             Some(branch) => ArchiveBranch::Expected(branch.to_owned()),
             None => ArchiveBranch::Keep,
         };
-        self.archive_worktree_with_policy(worktree_id, policy)
+        self.archive_worktree_with_policy(worktree_id, policy, true, None)
+    }
+
+    /// Checked archive used by multi-agent fan-out cleanup ("Keep this one"):
+    /// verifies `expected_identity` (preventing deletion of a replacement
+    /// worktree that reused the same path) before running the archive script
+    /// and again before removal, and when `allow_dirty` is `false` refuses
+    /// with [`crate::vcs::DIRTY_WORKTREE_ERROR`] if the tree has uncommitted
+    /// changes after the archive script runs.
+    pub fn archive_worktree_checked(
+        &mut self,
+        worktree_id: &str,
+        expected_branch: Option<&str>,
+        allow_dirty: bool,
+        expected_identity: Option<&crate::fan_out::WorktreeIdentity>,
+    ) -> Result<ArchivedWorktree, VcsError> {
+        let policy = match expected_branch {
+            Some(branch) => ArchiveBranch::Expected(branch.to_owned()),
+            None => ArchiveBranch::Keep,
+        };
+        self.archive_worktree_with_policy(worktree_id, policy, allow_dirty, expected_identity)
     }
 
     fn archive_worktree_with_policy(
         &mut self,
         worktree_id: &str,
         policy: ArchiveBranch,
+        allow_dirty: bool,
+        expected_identity: Option<&crate::fan_out::WorktreeIdentity>,
     ) -> Result<ArchivedWorktree, VcsError> {
         let (repo_index, index) =
             self.locate(worktree_id).ok_or_else(|| VcsError::new("Worktree not found"))?;
@@ -675,6 +697,14 @@ impl WorktreeManager {
             VcsType::Git => "branch",
             VcsType::Jj => "bookmark",
         };
+        if let Some(expected) = expected_identity
+            && !expected.matches(path)
+        {
+            return Err(VcsError::new(format!(
+                "Refused to remove {}: a different directory now exists at that path.",
+                worktree.name
+            )));
+        }
 
         let archive = self.repo_settings.get(&worktree.repo_path).archive_script;
         if !archive.trim().is_empty() {
@@ -682,6 +712,17 @@ impl WorktreeManager {
             if result.exit_code != 0 {
                 return Err(VcsError::new(script_failure("Archive", &result)));
             }
+        }
+        if let Some(expected) = expected_identity
+            && !expected.matches(path)
+        {
+            return Err(VcsError::new(format!(
+                "Refused to remove {}: directory identity changed before removal.",
+                worktree.name
+            )));
+        }
+        if !allow_dirty && provider.has_uncommitted_changes(path)? {
+            return Err(VcsError::new(crate::vcs::DIRTY_WORKTREE_ERROR));
         }
         // Re-check the branch right before removing the worktree, since its
         // directory will no longer exist afterwards and the archive script or
@@ -709,7 +750,7 @@ impl WorktreeManager {
                 }
             }
         };
-        provider.archive_worktree(&worktree.name, path)?;
+        provider.archive_worktree_checked(&worktree.name, path, allow_dirty)?;
         let _ = std::fs::remove_dir_all(self.paths.webpage_previews_dir().join(&worktree.id));
         self.repos[repo_index].worktrees.remove(index);
 

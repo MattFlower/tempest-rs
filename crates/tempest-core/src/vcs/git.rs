@@ -4,8 +4,8 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use super::{
-    BaseSpec, BranchHealth, DiffStats, ResolvedBase, Tool, VcsError, VcsProvider, WorktreeEntry,
-    is_commit_id, parse_diff_stat_summary,
+    BaseSpec, BranchHealth, DIRTY_WORKTREE_ERROR, DiffStats, ResolvedBase, Tool, VcsError,
+    VcsProvider, WorktreeEntry, is_commit_id, parse_diff_stat_summary,
 };
 use crate::types::VcsType;
 
@@ -162,25 +162,45 @@ impl VcsProvider for GitProvider {
         base: &BaseSpec,
         current_worktree: Option<&Path>,
     ) -> Result<ResolvedBase, VcsError> {
-        let (cwd, target, label) = match base {
+        match base {
             BaseSpec::Trunk => {
                 let default = self.default_branch()?;
                 let local = format!("refs/heads/{default}");
                 let remote = format!("refs/remotes/origin/{default}");
-                let ref_name = if self.ref_exists(&local)? {
-                    local
+                let (target, label) = if self.ref_exists(&local)? {
+                    (local, default)
                 } else if self.ref_exists(&remote)? {
-                    remote
+                    (remote, format!("origin/{default}"))
                 } else {
-                    "HEAD".to_owned()
+                    let head_label = self
+                        .exact_head_branch(&self.repo_path)?
+                        .unwrap_or_else(|| "HEAD".to_owned());
+                    ("HEAD".to_owned(), head_label)
                 };
-                (self.repo_path.as_path(), ref_name, default)
+                let rev = format!("{target}^{{commit}}");
+                let commit = self
+                    .run(&["rev-parse", "--verify", "--end-of-options", &rev], &self.repo_path)?;
+                let commit = commit.trim().to_owned();
+                if !is_commit_id(&commit) {
+                    return Err(VcsError::new(format!(
+                        "Could not resolve base '{label}' to a commit"
+                    )));
+                }
+                Ok(ResolvedBase { label, commit })
             }
             BaseSpec::CurrentHead => {
                 let cwd = current_worktree.unwrap_or(self.repo_path.as_path());
                 let label =
                     self.bookmark_name(cwd).ok().flatten().unwrap_or_else(|| "HEAD".to_owned());
-                (cwd, "HEAD".to_owned(), label)
+                let commit =
+                    self.run(&["rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"], cwd)?;
+                let commit = commit.trim().to_owned();
+                if !is_commit_id(&commit) {
+                    return Err(VcsError::new(format!(
+                        "Could not resolve base '{label}' to a commit"
+                    )));
+                }
+                Ok(ResolvedBase { label, commit })
             }
             BaseSpec::Ref(reference) => {
                 let reference = reference.trim();
@@ -190,16 +210,28 @@ impl VcsProvider for GitProvider {
                 {
                     return Err(VcsError::new(format!("Invalid base reference: {reference}")));
                 }
-                (self.repo_path.as_path(), reference.to_owned(), reference.to_owned())
+                let direct = format!("{reference}^{{commit}}");
+                let resolved = self
+                    .run(&["rev-parse", "--verify", "--end-of-options", &direct], &self.repo_path)
+                    .or_else(|direct_err| {
+                        // `list_branches` offers origin-only branches by bare name
+                        // (stripping `refs/remotes/origin/`), so resolve them here too.
+                        let origin = format!("refs/remotes/origin/{reference}^{{commit}}");
+                        self.run(
+                            &["rev-parse", "--verify", "--end-of-options", &origin],
+                            &self.repo_path,
+                        )
+                        .map_err(|_| direct_err)
+                    })?;
+                let commit = resolved.trim().to_owned();
+                if !is_commit_id(&commit) {
+                    return Err(VcsError::new(format!(
+                        "Could not resolve base '{reference}' to a commit"
+                    )));
+                }
+                Ok(ResolvedBase { label: reference.to_owned(), commit })
             }
-        };
-        let rev = format!("{target}^{{commit}}");
-        let commit = self.run(&["rev-parse", "--verify", "--end-of-options", &rev], cwd)?;
-        let commit = commit.trim().to_owned();
-        if !is_commit_id(&commit) {
-            return Err(VcsError::new(format!("Could not resolve base '{label}' to a commit")));
         }
-        Ok(ResolvedBase { label, commit })
     }
 
     fn create_worktree_at(
@@ -238,18 +270,17 @@ impl VcsProvider for GitProvider {
         if let Ok((0, raw, _)) =
             self.run_raw(&["ls-files", "--others", "--exclude-standard", "-z"], worktree_path)
         {
-            const MAX_UNTRACKED_COUNT_BYTES: u64 = 512 * 1024;
+            const MAX_UNTRACKED_COUNT_BYTES: usize = 512 * 1024;
             for entry in raw.split(|&b| b == 0).filter(|s| !s.is_empty()) {
                 let Ok(rel) = std::str::from_utf8(entry) else {
                     continue;
                 };
                 stats.files_changed = stats.files_changed.saturating_add(1);
-                let full = worktree_path.join(rel);
-                if let Ok(meta) = std::fs::symlink_metadata(&full)
-                    && meta.file_type().is_file()
-                    && meta.len() <= MAX_UNTRACKED_COUNT_BYTES
-                    && let Ok(bytes) = std::fs::read(&full)
-                    && !bytes.contains(&0)
+                if let Ok(Some(bytes)) = crate::fan_out::read_worktree_bytes_nofollow(
+                    worktree_path,
+                    rel,
+                    MAX_UNTRACKED_COUNT_BYTES,
+                ) && !bytes.contains(&0)
                 {
                     let lines = bytes.iter().filter(|&&b| b == b'\n').count()
                         + usize::from(!bytes.is_empty() && *bytes.last().unwrap() != b'\n');
@@ -295,7 +326,7 @@ impl VcsProvider for GitProvider {
     }
 
     fn has_uncommitted_changes(&self, worktree_path: &Path) -> Result<bool, VcsError> {
-        let out = self.run(&["status", "--porcelain"], worktree_path)?;
+        let out = self.run(&["status", "--porcelain", "--untracked-files=all"], worktree_path)?;
         Ok(!out.trim().is_empty())
     }
 
@@ -309,6 +340,27 @@ impl VcsProvider for GitProvider {
             return Err(VcsError::new("Cannot archive main worktree"));
         }
         self.run(&["worktree", "remove", "--force", path_str(path)], &self.repo_path).map(drop)
+    }
+
+    fn archive_worktree_checked(
+        &self,
+        _name: &str,
+        path: &Path,
+        allow_dirty: bool,
+    ) -> Result<(), VcsError> {
+        if path == self.repo_path {
+            return Err(VcsError::new("Cannot archive main worktree"));
+        }
+        if allow_dirty {
+            return self
+                .run(&["worktree", "remove", "--force", path_str(path)], &self.repo_path)
+                .map(drop);
+        }
+        if self.has_uncommitted_changes(path)? {
+            return Err(VcsError::new(DIRTY_WORKTREE_ERROR));
+        }
+        // Clean-only approval: omit `--force` so Git itself refuses if the tree became dirty.
+        self.run(&["worktree", "remove", "--", path_str(path)], &self.repo_path).map(drop)
     }
 
     fn rename_worktree(

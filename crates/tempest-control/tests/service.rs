@@ -1235,4 +1235,23 @@ sleep 30
         })
         .unwrap_err();
     assert_eq!(code(host_err), "unsupported_on_host");
+    assert_eq!(code(host_ctrl.fan_out_runs(None).unwrap_err()), "unsupported_on_host");
+    assert_eq!(code(host_ctrl.fan_out_run(&run_id).unwrap_err()), "unsupported_on_host");
+
+    // Legacy SSH path-only caller (worktree_path starts with ssh://, host: None)
+    // must also be refused across fan_out, run list, and run show.
+    let path_only_host = Caller {
+        agent_id: None,
+        worktree_path: Some("ssh://buildbox/srv/app".into()),
+        cwd: "/srv/app".into(),
+        hc_terminal: None,
+        host: None,
+    };
+    let mut path_host_ctrl = Control::new(
+        HcClient::connect_socket(&scratch.socket).unwrap(),
+        Paths::new(scratch.dir.path().join("data")),
+        path_only_host,
+    );
+    assert_eq!(code(path_host_ctrl.fan_out_runs(None).unwrap_err()), "unsupported_on_host");
+    assert_eq!(code(path_host_ctrl.fan_out_run(&run_id).unwrap_err()), "unsupported_on_host");
 }

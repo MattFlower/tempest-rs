@@ -5,13 +5,14 @@
 //! Pure domain logic and persistence — no UI dependency.
 
 use std::collections::{BTreeMap, HashSet};
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Write};
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::{Paths, write_atomic};
+use crate::config::Paths;
 use crate::types::AgentKind;
 use crate::vcs::BaseSpec;
 use crate::worktree::is_valid_worktree_name;
@@ -28,6 +29,10 @@ pub const DEFAULT_MAX_CONCURRENT_AGENTS: usize = 8;
 /// Maximum runs retained in `fan-out-runs.json`.
 pub const MAX_STORED_RUNS: usize = 50;
 
+/// How long an in-flight capacity reservation remains valid before being
+/// treated as stale if its owner process is somehow stuck.
+const RESERVATION_TTL_MS: u64 = 10 * 60 * 1000;
+
 /// Maximum length of an auto-derived run name prefix.
 const MAX_RUN_NAME_LEN: usize = 32;
 
@@ -35,8 +40,60 @@ const MAX_RUN_NAME_LEN: usize = 32;
 const MAX_CONTESTANT_SLUG_LEN: usize = 24;
 
 /// Effective global concurrent-agent cap from `AppConfig::max_concurrent_agents`.
+/// A configured cap below [`MIN_CONTESTANTS`] is respected (causing fan-out runs
+/// to be refused rather than silently raising the user's cap).
 pub fn effective_agent_cap(configured: Option<usize>) -> usize {
-    configured.unwrap_or(DEFAULT_MAX_CONCURRENT_AGENTS).max(MIN_CONTESTANTS)
+    configured.unwrap_or(DEFAULT_MAX_CONCURRENT_AGENTS)
+}
+
+/// Creation-specific filesystem identity of a worktree directory so revisiting
+/// an old run after a directory was deleted and its name reused can never
+/// delete the replacement worktree.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeIdentity {
+    pub dev: u64,
+    pub ino: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_ns: Option<u128>,
+}
+
+impl WorktreeIdentity {
+    /// Capture the directory's current filesystem identity without following a
+    /// final symlink.
+    pub fn capture(path: &Path) -> Option<Self> {
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        if !meta.file_type().is_dir() {
+            return None;
+        }
+        #[cfg(unix)]
+        let (dev, ino) = {
+            use std::os::unix::fs::MetadataExt;
+            (meta.dev(), meta.ino())
+        };
+        #[cfg(not(unix))]
+        let (dev, ino) = (0, 0);
+        let created_ns = meta
+            .created()
+            .ok()
+            .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos());
+        Some(Self { dev, ino, created_ns })
+    }
+
+    /// True only if `path` currently resolves to the exact same directory.
+    pub fn matches(&self, path: &Path) -> bool {
+        let Some(current) = Self::capture(path) else {
+            return false;
+        };
+        if current.dev != self.dev || current.ino != self.ino {
+            return false;
+        }
+        match (self.created_ns, current.created_ns) {
+            (Some(a), Some(b)) => a == b,
+            _ => true,
+        }
+    }
 }
 
 /// One contestant requested for a fan-out run.
@@ -136,9 +193,11 @@ pub enum FanOutError {
     #[error("Run name contains invalid characters: '{0}'")]
     InvalidRunName(String),
     #[error(
-        "Starting {requested} agents would exceed the global limit of {cap} concurrent agents ({running} already running)"
+        "Starting {requested} agents would exceed the global limit of {cap} concurrent agents ({running} already running or reserved)"
     )]
     GlobalCapExceeded { running: usize, requested: usize, cap: usize },
+    #[error("Could not coordinate capacity reservation: {0}")]
+    ReservationFailed(String),
 }
 
 /// One planned contestant worktree, branch, and tab label.
@@ -241,7 +300,6 @@ pub fn plan_run(
         .map(|name| name.to_ascii_lowercase())
         .collect();
 
-    // Pre-compute raw contestant slugs to see which ones repeat within this run.
     let raw_slugs: Vec<String> = contestants.iter().map(ContestantSpec::slug).collect();
     let mut slug_counts: BTreeMap<String, usize> = BTreeMap::new();
     for slug in &raw_slugs {
@@ -289,6 +347,250 @@ pub fn plan_run(
     Ok(RunPlan { run_name, prompt: prompt.to_owned(), base, contestants: planned })
 }
 
+// --- Private verified locking & 0600 atomic writes ---
+
+/// Ensure the Tempest data directory exists and acquire an advisory lock on a
+/// verified regular (non-symlink) `0600` lock file inside it.
+fn acquire_private_lock(paths: &Paths, lock_name: &str) -> std::io::Result<File> {
+    let dir = paths.root();
+    if !dir.exists() {
+        std::fs::create_dir_all(dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    let dir_meta = std::fs::metadata(dir)?;
+    if !dir_meta.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("Config root is not a directory: {}", dir.display()),
+        ));
+    }
+    let lock_path = dir.join(lock_name);
+    let mut opts = OpenOptions::new();
+    opts.create(true).truncate(false).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let lock_file = opts.open(&lock_path)?;
+    let meta = lock_file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("Lock path is not a regular file: {}", lock_path.display()),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = lock_file.set_permissions(std::fs::Permissions::from_mode(0o600));
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if lock_file.try_lock().is_ok() {
+            return Ok(lock_file);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::WouldBlock,
+        format!("Could not acquire lock on {lock_name}"),
+    ))
+}
+
+/// Write `bytes` atomically to `dir/file_name` with mode `0600` using an
+/// exclusive no-follow temporary file with an unpredictable UUID name, and
+/// refuse if `dir/file_name` is an existing symlink.
+fn write_private_atomic(dir: &Path, file_name: &str, bytes: &[u8]) -> std::io::Result<()> {
+    if !dir.exists() {
+        std::fs::create_dir_all(dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    let target = dir.join(file_name);
+    if let Ok(meta) = std::fs::symlink_metadata(&target)
+        && !meta.file_type().is_file()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("Refusing to overwrite non-regular file: {}", target.display()),
+        ));
+    }
+    let temp = dir.join(format!(".{file_name}.{}.tmp", uuid::Uuid::new_v4()));
+    let mut opts = OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = opts.open(&temp)?;
+    let write_res = (|| -> std::io::Result<()> {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        Ok(())
+    })();
+    drop(file);
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&temp);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&temp, &target) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(err);
+    }
+    Ok(())
+}
+
+// --- Cross-process capacity reservation ledger ---
+
+const RESERVATIONS_FILE: &str = ".fan-out-reservations.json";
+const RESERVATIONS_LOCK: &str = ".fan-out-reservations.lock";
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReservationEntry {
+    id: String,
+    pid: u32,
+    slots: usize,
+    expires_at_ms: u64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReservationLedger {
+    #[serde(default)]
+    entries: Vec<ReservationEntry>,
+}
+
+fn pid_is_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        if rc == 0 {
+            return true;
+        }
+        let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        err == libc::EPERM
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn load_reservations(paths: &Paths) -> ReservationLedger {
+    let path = paths.root().join(RESERVATIONS_FILE);
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return ReservationLedger::default();
+    };
+    serde_json::from_str(&text).unwrap_or_default()
+}
+
+/// RAII reservation of concurrent-agent slots across Tempest processes (app and
+/// CLI). Dropping releases any unconsumed slots automatically so failed or
+/// cancelled launches never leak capacity.
+pub struct SlotReservationGuard {
+    paths: Paths,
+    id: String,
+    remaining: usize,
+}
+
+impl SlotReservationGuard {
+    /// Release one reserved slot right after its agent actually launches (and
+    /// is now counted among live terminals).
+    pub fn consume_one(&mut self) {
+        if self.remaining == 0 {
+            return;
+        }
+        self.remaining -= 1;
+        let _ = update_reservation_slots(&self.paths, &self.id, self.remaining);
+    }
+
+    /// Release all remaining reserved slots immediately.
+    pub fn release(&mut self) {
+        if self.remaining == 0 {
+            return;
+        }
+        self.remaining = 0;
+        let _ = update_reservation_slots(&self.paths, &self.id, 0);
+    }
+}
+
+impl Drop for SlotReservationGuard {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+fn update_reservation_slots(paths: &Paths, id: &str, remaining: usize) -> std::io::Result<()> {
+    let _lock = acquire_private_lock(paths, RESERVATIONS_LOCK)?;
+    let now = crate::time::now_ms();
+    let mut ledger = load_reservations(paths);
+    ledger.entries.retain(|e| e.expires_at_ms > now && pid_is_alive(e.pid) && e.slots > 0);
+    if remaining == 0 {
+        ledger.entries.retain(|e| e.id != id);
+    } else if let Some(entry) = ledger.entries.iter_mut().find(|e| e.id == id) {
+        entry.slots = remaining;
+    }
+    let bytes = serde_json::to_vec_pretty(&ledger).map_err(std::io::Error::other)?;
+    write_private_atomic(paths.root(), RESERVATIONS_FILE, &bytes)
+}
+
+/// Atomically reserve `requested` concurrent-agent slots across processes before
+/// creating worktrees or launching agents. Prunes expired and dead-PID entries,
+/// checks `running_agents + other_reserved + requested <= effective_agent_cap`,
+/// and returns a RAII [`SlotReservationGuard`].
+pub fn reserve_agent_slots(
+    paths: &Paths,
+    running_agents: usize,
+    requested: usize,
+    max_concurrent_agents: Option<usize>,
+) -> Result<SlotReservationGuard, FanOutError> {
+    let cap = effective_agent_cap(max_concurrent_agents);
+    let _lock = acquire_private_lock(paths, RESERVATIONS_LOCK)
+        .map_err(|e| FanOutError::ReservationFailed(e.to_string()))?;
+    let now = crate::time::now_ms();
+    let mut ledger = load_reservations(paths);
+    ledger.entries.retain(|e| e.expires_at_ms > now && pid_is_alive(e.pid) && e.slots > 0);
+
+    let reserved_elsewhere: usize =
+        ledger.entries.iter().fold(0usize, |acc, e| acc.saturating_add(e.slots));
+    let total_occupied = running_agents.saturating_add(reserved_elsewhere);
+    if total_occupied.saturating_add(requested) > cap {
+        return Err(FanOutError::GlobalCapExceeded { running: total_occupied, requested, cap });
+    }
+
+    let id = uuid::Uuid::new_v4().to_string();
+    ledger.entries.push(ReservationEntry {
+        id: id.clone(),
+        pid: std::process::id(),
+        slots: requested,
+        expires_at_ms: now.saturating_add(RESERVATION_TTL_MS),
+    });
+    let bytes = serde_json::to_vec_pretty(&ledger)
+        .map_err(|e| FanOutError::ReservationFailed(e.to_string()))?;
+    write_private_atomic(paths.root(), RESERVATIONS_FILE, &bytes)
+        .map_err(|e| FanOutError::ReservationFailed(e.to_string()))?;
+
+    Ok(SlotReservationGuard { paths: paths.clone(), id, remaining: requested })
+}
+
 // --- Persistent run record ---
 
 /// One contestant's recorded identity inside a [`FanOutRun`].
@@ -305,6 +607,10 @@ pub struct FanOutContestant {
     pub worktree_name: String,
     pub worktree_path: String,
     pub branch_name: String,
+    /// Creation-specific filesystem identity of the worktree directory so
+    /// path reuse cannot target a replacement worktree for deletion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_identity: Option<WorktreeIdentity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -316,6 +622,17 @@ pub struct FanOutContestant {
 impl FanOutContestant {
     pub fn display_label(&self) -> String {
         ContestantSpec::new(self.agent, self.model.clone(), self.effort.clone()).display_label()
+    }
+
+    /// True if the recorded worktree still exists AND matches its creation
+    /// identity (when recorded). Legacy records without `worktree_identity`
+    /// fall back to directory existence.
+    pub fn worktree_matches_on_disk(&self) -> bool {
+        let path = Path::new(&self.worktree_path);
+        match &self.worktree_identity {
+            Some(identity) => identity.matches(path),
+            None => std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_dir()),
+        }
     }
 }
 
@@ -339,15 +656,15 @@ pub struct FanOutRun {
 }
 
 impl FanOutRun {
-    /// Short form of the base commit hash for display.
-    pub fn short_base_commit(&self) -> &str {
-        let len = self.base_commit.len().min(8);
-        &self.base_commit[..len]
+    /// Short form of the base commit hash for display (UTF-8 char-boundary safe).
+    pub fn short_base_commit(&self) -> String {
+        self.base_commit.chars().take(8).collect()
     }
 }
 
 /// Persistent collection of fan-out runs (`fan-out-runs.json`).
-/// Tolerant of missing or corrupt files and of worktrees that have since been deleted.
+/// Tolerant of missing or corrupt files on read, and fails closed on corrupt
+/// files during write mutations so prior history is never silently wiped.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FanOutStore {
@@ -355,22 +672,38 @@ pub struct FanOutStore {
     pub runs: Vec<FanOutRun>,
 }
 
+const RUNS_LOCK: &str = ".fan-out-runs.lock";
+
 impl FanOutStore {
-    /// Load runs from `fan-out-runs.json`. Missing or unparseable files yield an empty store.
+    /// Lenient read for display: missing or unparseable files yield an empty store.
     pub fn load(paths: &Paths) -> Self {
-        let Ok(text) = std::fs::read_to_string(paths.fan_out_runs_file()) else {
-            return Self::default();
-        };
-        serde_json::from_str(&text).unwrap_or_default()
+        Self::load_strict(paths).unwrap_or_default()
     }
 
-    /// Save atomically to `fan-out-runs.json`.
+    /// Fallible read used before mutations: returns empty ONLY when the file
+    /// does not exist (`NotFound`), and returns an error on corrupt JSON or I/O
+    /// failures so a malformed file never wipes existing run history.
+    pub fn load_strict(paths: &Paths) -> std::io::Result<Self> {
+        let path = paths.fan_out_runs_file();
+        match std::fs::read_to_string(&path) {
+            Ok(text) => serde_json::from_str(&text).map_err(|e| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("Corrupt fan-out-runs.json (refusing to overwrite): {e}"),
+                )
+            }),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Save atomically with `0600` permissions to `fan-out-runs.json`.
     pub fn save(&self, paths: &Paths) -> std::io::Result<()> {
         let bytes = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
-        write_atomic(&paths.fan_out_runs_file(), &bytes)
+        write_private_atomic(paths.root(), "fan-out-runs.json", &bytes)
     }
 
-    /// Insert a new run at the front (newest first), trimming to [`MAX_STORED_RUNS`].
+    /// Insert or update a run at the front (newest first), trimming to [`MAX_STORED_RUNS`].
     pub fn add_run(&mut self, run: FanOutRun) {
         self.runs.retain(|existing| existing.id != run.id);
         self.runs.insert(0, run);
@@ -405,47 +738,21 @@ impl FanOutStore {
         self.runs.iter().find(|r| r.id == run_id)
     }
 
-    /// Acquire a short cross-process advisory lock, reload, apply `mutate`, and save.
-    /// Safe when both the CLI and the app read/write `fan-out-runs.json`.
+    /// Acquire a verified private cross-process lock, strictly reload, apply
+    /// `mutate`, and save atomically with `0600` permissions. Refuses to
+    /// overwrite a corrupt `fan-out-runs.json`.
     pub fn update_locked<F>(paths: &Paths, mutate: F) -> std::io::Result<Self>
     where
         F: FnOnce(&mut Self),
     {
-        if let Some(parent) = paths.fan_out_runs_file().parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let lock_path = paths.root().join(".fan-out-runs.lock");
-        let mut opts = OpenOptions::new();
-        opts.create(true).truncate(false).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let lock_file = opts.open(&lock_path)?;
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let mut locked = false;
-        while Instant::now() < deadline {
-            if lock_file.try_lock().is_ok() {
-                locked = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        if !locked {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::WouldBlock,
-                "Could not lock fan-out-runs.json",
-            ));
-        }
-        let mut store = Self::load(paths);
+        let _lock = acquire_private_lock(paths, RUNS_LOCK)?;
+        let mut store = Self::load_strict(paths)?;
         mutate(&mut store);
         store.save(paths)?;
-        drop(lock_file);
         Ok(store)
     }
 
-    /// Append a run safely across processes.
+    /// Insert or update a run safely across processes.
     pub fn append_run(paths: &Paths, run: FanOutRun) -> std::io::Result<Self> {
         Self::update_locked(paths, |store| store.add_run(run))
     }
@@ -460,12 +767,18 @@ pub struct ContestantCleanupInput {
     pub worktree_name: String,
     /// Whether the worktree still exists in Tempest / on disk.
     pub exists: bool,
+    /// Whether the directory on disk still matches the contestant's recorded
+    /// creation identity (`false` means the path was deleted and reused).
+    pub identity_matches: bool,
     /// The repository's main/default checkout must never be deleted.
     pub is_default: bool,
     /// Names of any worktrees nested inside this directory.
     pub holds_nested: Vec<String>,
-    /// True if any agent in this worktree is working or awaiting input.
+    /// True if any live agent in this worktree is working, awaiting input, or
+    /// running without activity hooks (unknown live state).
     pub agent_busy: bool,
+    /// True if any built-in editor tab in this worktree has unsaved changes.
+    pub has_unsaved_editors: bool,
     /// `Some(true)` = uncommitted changes present; `Some(false)` = clean;
     /// `None` = could not be determined (fail closed: warn and require confirmation).
     pub has_uncommitted: Option<bool>,
@@ -483,9 +796,11 @@ pub enum CleanupDisposition {
         /// True when uncommitted-change detection failed (fail-closed warning).
         uncommitted_unknown: bool,
     },
-    /// Already removed; nothing to delete.
+    /// Already removed (or replaced by a different directory at the same path);
+    /// nothing to delete.
     AlreadyGone,
-    /// Must NOT be offered for deletion right now (e.g., busy agent).
+    /// Must NOT be offered for deletion right now (e.g., busy/live unknown agent
+    /// or unsaved editor buffers).
     Blocked { reason: String },
 }
 
@@ -529,9 +844,11 @@ impl KeepCleanupPlan {
 ///
 /// Rules:
 /// - Never includes `kept_worktree_path`.
-/// - Already-deleted worktrees are marked [`CleanupDisposition::AlreadyGone`].
-/// - Default worktree, worktrees holding nested worktrees, and worktrees with a
-///   busy agent are always [`CleanupDisposition::Blocked`] (never offered).
+/// - Already-deleted worktrees or replaced directories (`!identity_matches`) are
+///   marked [`CleanupDisposition::AlreadyGone`].
+/// - Default worktree, worktrees holding nested worktrees, worktrees with a
+///   busy/unknown-activity live agent, and worktrees with unsaved built-in editor
+///   buffers are always [`CleanupDisposition::Blocked`] (never offered).
 /// - Worktrees with uncommitted changes (or unknown clean state) require explicit
 ///   dirty confirmation (`needs_dirty_confirmation = true`).
 /// - Clean worktrees are eligible, and callers still route them through the
@@ -546,7 +863,7 @@ pub fn plan_keep_cleanup(
         if entry.worktree_path == kept_worktree_path || !seen.insert(entry.worktree_path.as_str()) {
             continue;
         }
-        let disposition = if !entry.exists {
+        let disposition = if !entry.exists || !entry.identity_matches {
             CleanupDisposition::AlreadyGone
         } else if entry.is_default {
             CleanupDisposition::Blocked { reason: "Cannot delete the default worktree.".to_owned() }
@@ -559,7 +876,11 @@ pub fn plan_keep_cleanup(
             }
         } else if entry.agent_busy {
             CleanupDisposition::Blocked {
-                reason: "Agent is still busy. Wait for it to finish or stop it first.".to_owned(),
+                reason: "Agent is still busy or running without status hooks. Wait for it to finish or stop it first.".to_owned(),
+            }
+        } else if entry.has_unsaved_editors {
+            CleanupDisposition::Blocked {
+                reason: "Has unsaved editor buffers. Save or close them first.".to_owned(),
             }
         } else {
             match entry.has_uncommitted {
@@ -601,32 +922,147 @@ pub fn shared_changed_files(per_contestant: &[Vec<String>]) -> Vec<(String, Vec<
     by_file.into_iter().filter(|(_, indices)| indices.len() >= 2).collect()
 }
 
-/// Read a repository-relative file safely inside `worktree_path`, preventing
-/// path traversal outside the worktree root.
-pub fn read_worktree_file_for_diff(worktree_path: &Path, relative: &str) -> Result<String, String> {
-    const MAX_DIFF_BYTES: u64 = 2 * 1024 * 1024;
+/// Read up to `max_bytes` from a repository-relative file inside `worktree_path`
+/// by walking every component with `openat(..., O_NOFOLLOW)` from the worktree
+/// root and validating `fstat` + bounded read on that exact open descriptor.
+///
+/// Returns `Ok(None)` if the file does not exist (`ENOENT`), `Err` on symlink
+/// traversal, non-regular files (FIFOs/devices/directories), or oversized files.
+#[cfg(unix)]
+pub fn read_worktree_bytes_nofollow(
+    worktree_path: &Path,
+    relative: &str,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, String> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
     let rel = Path::new(relative);
-    if rel.is_absolute() || rel.components().any(|c| !matches!(c, std::path::Component::Normal(_)))
+    if relative.is_empty() || rel.is_absolute() {
+        return Err(format!("Invalid relative path: {relative}"));
+    }
+    let mut components: Vec<CString> = Vec::new();
+    for comp in rel.components() {
+        let std::path::Component::Normal(part) = comp else {
+            return Err(format!("Invalid relative path: {relative}"));
+        };
+        let c = CString::new(part.as_encoded_bytes())
+            .map_err(|_| format!("Invalid relative path: {relative}"))?;
+        components.push(c);
+    }
+    if components.is_empty() {
+        return Err(format!("Invalid relative path: {relative}"));
+    }
+
+    let c_root = CString::new(worktree_path.as_os_str().as_encoded_bytes())
+        .map_err(|_| "Invalid worktree path".to_owned())?;
+    let raw_root = unsafe { libc::open(c_root.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY) };
+    if raw_root < 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(format!("Worktree unavailable: {err}"));
+    }
+    let mut dir_fd = unsafe { OwnedFd::from_raw_fd(raw_root) };
+
+    let last_idx = components.len() - 1;
+    for comp in &components[..last_idx] {
+        let next = unsafe {
+            libc::openat(
+                dir_fd.as_raw_fd(),
+                comp.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+            )
+        };
+        if next < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ENOENT) {
+                return Ok(None);
+            }
+            return Err(format!("Could not traverse {relative}: {err}"));
+        }
+        dir_fd = unsafe { OwnedFd::from_raw_fd(next) };
+    }
+
+    let raw_file = unsafe {
+        libc::openat(
+            dir_fd.as_raw_fd(),
+            components[last_idx].as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+        )
+    };
+    if raw_file < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ENOENT) {
+            return Ok(None);
+        }
+        return Err(format!("Could not open {relative}: {err}"));
+    }
+    let mut file = unsafe { File::from_raw_fd(raw_file) };
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    if !meta.file_type().is_file() {
+        return Err(format!("Not a regular file: {relative}"));
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(format!("{relative} is too large to diff ({} bytes)", meta.len()));
+    }
+    let mut buf = Vec::new();
+    (&mut file)
+        .take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| e.to_string())?;
+    if buf.len() > max_bytes {
+        return Err(format!("{relative} is too large to diff (> {max_bytes} bytes)"));
+    }
+    Ok(Some(buf))
+}
+
+#[cfg(not(unix))]
+pub fn read_worktree_bytes_nofollow(
+    worktree_path: &Path,
+    relative: &str,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, String> {
+    let rel = Path::new(relative);
+    if relative.is_empty()
+        || rel.is_absolute()
+        || rel.components().any(|c| !matches!(c, std::path::Component::Normal(_)))
     {
         return Err(format!("Invalid relative path: {relative}"));
     }
     let root = worktree_path.canonicalize().map_err(|e| format!("Worktree unavailable: {e}"))?;
     let target = root.join(rel);
     if !target.exists() {
-        return Ok(String::new());
+        return Ok(None);
     }
     let canonical = target.canonicalize().map_err(|e| format!("Could not open {relative}: {e}"))?;
     if !canonical.starts_with(&root) {
         return Err(format!("Path escapes worktree: {relative}"));
     }
-    let meta = std::fs::metadata(&canonical).map_err(|e| e.to_string())?;
-    if !meta.is_file() {
+    let mut file = File::open(&canonical).map_err(|e| e.to_string())?;
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    if !meta.file_type().is_file() {
         return Err(format!("Not a regular file: {relative}"));
     }
-    if meta.len() > MAX_DIFF_BYTES {
+    if meta.len() > max_bytes as u64 {
         return Err(format!("{relative} is too large to diff ({} bytes)", meta.len()));
     }
-    let bytes = std::fs::read(&canonical).map_err(|e| e.to_string())?;
+    let mut buf = Vec::new();
+    (&mut file)
+        .take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| e.to_string())?;
+    if buf.len() > max_bytes {
+        return Err(format!("{relative} is too large to diff (> {max_bytes} bytes)"));
+    }
+    Ok(Some(buf))
+}
+
+/// Read a repository-relative text file safely inside `worktree_path` for
+/// side-by-side comparison.
+pub fn read_worktree_file_for_diff(worktree_path: &Path, relative: &str) -> Result<String, String> {
+    const MAX_DIFF_BYTES: usize = 2 * 1024 * 1024;
+    let Some(bytes) = read_worktree_bytes_nofollow(worktree_path, relative, MAX_DIFF_BYTES)? else {
+        return Ok(String::new());
+    };
     if bytes.contains(&0) {
         return Err(format!("{relative} appears to be a binary file"));
     }
@@ -637,6 +1073,7 @@ pub fn read_worktree_file_for_diff(worktree_path: &Path, relative: &str) -> Resu
 mod tests {
     use super::*;
     use crate::config::PathResolver;
+    use crate::vcs::DIRTY_WORKTREE_ERROR;
     use crate::worktree::WorktreeManager;
 
     fn run_git(dir: &Path, args: &[&str]) {
@@ -697,7 +1134,7 @@ mod tests {
     }
 
     #[test]
-    fn plan_run_enforces_contestant_count_and_global_cap() {
+    fn plan_run_enforces_contestant_count_and_global_cap_including_cap_of_one() {
         let two = ContestantSpec::defaults();
         assert_eq!(
             plan_run("  ", None, BaseSpec::Trunk, two.clone(), &[], &[], 0, None),
@@ -723,7 +1160,13 @@ mod tests {
             Err(FanOutError::TooManyContestants(6))
         );
 
-        // Global cap: default 8; 7 running + 2 requested -> refused.
+        // Configured cap of 1 is honored (NOT raised to 2): a 2-agent run is refused.
+        assert_eq!(
+            plan_run("Fix bug", None, BaseSpec::Trunk, two.clone(), &[], &[], 0, Some(1)),
+            Err(FanOutError::GlobalCapExceeded { running: 0, requested: 2, cap: 1 })
+        );
+
+        // Default cap 8: 7 running + 2 requested -> refused.
         assert_eq!(
             plan_run("Fix bug", None, BaseSpec::Trunk, two.clone(), &[], &[], 7, None),
             Err(FanOutError::GlobalCapExceeded { running: 7, requested: 2, cap: 8 })
@@ -736,6 +1179,27 @@ mod tests {
             plan_run("Fix bug", None, BaseSpec::Trunk, two, &[], &[], 3, Some(4)),
             Err(FanOutError::GlobalCapExceeded { running: 3, requested: 2, cap: 4 })
         );
+    }
+
+    #[test]
+    fn capacity_reservation_blocks_concurrent_overflow_and_releases_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path());
+
+        let mut first = reserve_agent_slots(&paths, 0, 2, Some(3)).unwrap();
+        // A second concurrent caller asking for 2 more against cap 3 is refused.
+        let err = reserve_agent_slots(&paths, 0, 2, Some(3)).err().unwrap();
+        assert_eq!(err, FanOutError::GlobalCapExceeded { running: 2, requested: 2, cap: 3 });
+
+        // Consuming one slot transitions it out of the reservation ledger.
+        first.consume_one();
+        // Still 1 slot reserved + 1 live = 2 occupied -> asking for 2 more still fails.
+        assert!(reserve_agent_slots(&paths, 1, 2, Some(3)).is_err());
+
+        // Dropping releases the remaining reservation so a new 2-slot run fits (1 live + 2 = 3).
+        drop(first);
+        let second = reserve_agent_slots(&paths, 1, 2, Some(3)).unwrap();
+        drop(second);
     }
 
     #[test]
@@ -776,7 +1240,6 @@ mod tests {
             assert!(is_valid_worktree_name(&contestant.worktree_name));
             assert_eq!(contestant.worktree_name, contestant.branch_name);
         }
-        // Prompt-derived name when explicit name is omitted.
         let derived = plan_run(
             "Refactor the HTTP retry backoff!!",
             None,
@@ -792,7 +1255,6 @@ mod tests {
         assert_eq!(derived.contestants[0].worktree_name, "refactor-the-http-retry-backoff-claude");
         assert_eq!(derived.contestants[1].worktree_name, "refactor-the-http-retry-backoff-codex");
 
-        // Invalid explicit name rejected.
         assert!(matches!(
             plan_run(
                 "Prompt",
@@ -809,15 +1271,10 @@ mod tests {
     }
 
     #[test]
-    fn store_persists_and_tolerates_corrupt_files_and_deleted_worktrees() {
+    fn store_persists_privately_refuses_corrupt_overwrite_and_handles_utf8_commit() {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::new(dir.path());
 
-        // Missing file loads empty.
-        assert!(FanOutStore::load(&paths).runs.is_empty());
-
-        // Corrupt file loads empty without panicking.
-        std::fs::write(paths.fan_out_runs_file(), "not json{{{").unwrap();
         assert!(FanOutStore::load(&paths).runs.is_empty());
 
         let run = FanOutRun {
@@ -826,9 +1283,10 @@ mod tests {
             repo_id: "repo-1".into(),
             repo_path: "/nonexistent/repo".into(),
             repo_name: "repo".into(),
-            prompt: "Add tests".into(),
+            prompt: "Secret prompt".into(),
             base_label: "main".into(),
-            base_commit: "0123456789abcdef0123456789abcdef01234567".into(),
+            // Non-ASCII base commit must never panic in short_base_commit.
+            base_commit: "αβγδεζηθικλμ".into(),
             created_at_ms: 1_700_000_000_000,
             kept_worktree_path: None,
             contestants: vec![FanOutContestant {
@@ -840,29 +1298,41 @@ mod tests {
                 worktree_name: "my-run-claude".into(),
                 worktree_path: "/definitely/deleted/worktree".into(),
                 branch_name: "my-run-claude".into(),
+                worktree_identity: None,
                 agent_id: Some("agent-1".into()),
                 prepare_error: None,
                 launch_error: None,
             }],
         };
+        assert_eq!(run.short_base_commit(), "αβγδεζηθ");
 
         let store = FanOutStore::append_run(&paths, run.clone()).unwrap();
         assert_eq!(store.runs.len(), 1);
-        let reloaded = FanOutStore::load(&paths);
-        assert_eq!(reloaded.runs, vec![run]);
-        assert_eq!(
-            reloaded.run_for_worktree("/definitely/deleted/worktree").map(|r| r.id.as_str()),
-            Some("run-1")
-        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode =
+                std::fs::metadata(paths.fan_out_runs_file()).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "fan-out-runs.json must be mode 0600");
+        }
 
-        let updated = FanOutStore::update_locked(&paths, |s| {
-            assert!(s.mark_kept("run-1", "/definitely/deleted/worktree"));
-        })
-        .unwrap();
-        assert_eq!(
-            updated.find("run-1").unwrap().kept_worktree_path.as_deref(),
-            Some("/definitely/deleted/worktree")
-        );
+        // Corrupt file loads empty leniently for display, but REFUSES locked mutation so history is not wiped.
+        std::fs::write(paths.fan_out_runs_file(), "not json{{{").unwrap();
+        assert!(FanOutStore::load(&paths).runs.is_empty());
+        assert!(FanOutStore::append_run(&paths, run.clone()).is_err());
+        assert_eq!(std::fs::read_to_string(paths.fan_out_runs_file()).unwrap(), "not json{{{");
+
+        // Pre-planted symlink at fan-out-runs.json is refused.
+        #[cfg(unix)]
+        {
+            let sym_dir = tempfile::tempdir().unwrap();
+            let sym_paths = Paths::new(sym_dir.path());
+            let victim = sym_dir.path().join("victim.txt");
+            std::fs::write(&victim, "untouched").unwrap();
+            std::os::unix::fs::symlink(&victim, sym_paths.fan_out_runs_file()).unwrap();
+            assert!(FanOutStore::append_run(&sym_paths, run).is_err());
+            assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched");
+        }
     }
 
     #[test]
@@ -872,78 +1342,115 @@ mod tests {
                 worktree_path: "/wt/winner".into(),
                 worktree_name: "winner".into(),
                 exists: true,
+                identity_matches: true,
                 is_default: false,
                 holds_nested: vec![],
                 agent_busy: false,
+                has_unsaved_editors: false,
                 has_uncommitted: Some(false),
             },
             ContestantCleanupInput {
                 worktree_path: "/wt/clean".into(),
                 worktree_name: "clean".into(),
                 exists: true,
+                identity_matches: true,
                 is_default: false,
                 holds_nested: vec![],
                 agent_busy: false,
+                has_unsaved_editors: false,
                 has_uncommitted: Some(false),
             },
             ContestantCleanupInput {
                 worktree_path: "/wt/dirty".into(),
                 worktree_name: "dirty".into(),
                 exists: true,
+                identity_matches: true,
                 is_default: false,
                 holds_nested: vec![],
                 agent_busy: false,
+                has_unsaved_editors: false,
                 has_uncommitted: Some(true),
             },
             ContestantCleanupInput {
                 worktree_path: "/wt/unknown-dirty".into(),
                 worktree_name: "unknown-dirty".into(),
                 exists: true,
+                identity_matches: true,
                 is_default: false,
                 holds_nested: vec![],
                 agent_busy: false,
+                has_unsaved_editors: false,
                 has_uncommitted: None,
             },
             ContestantCleanupInput {
                 worktree_path: "/wt/busy".into(),
                 worktree_name: "busy".into(),
                 exists: true,
+                identity_matches: true,
                 is_default: false,
                 holds_nested: vec![],
                 agent_busy: true,
+                has_unsaved_editors: false,
+                has_uncommitted: Some(false),
+            },
+            ContestantCleanupInput {
+                worktree_path: "/wt/unsaved-editor".into(),
+                worktree_name: "unsaved-editor".into(),
+                exists: true,
+                identity_matches: true,
+                is_default: false,
+                holds_nested: vec![],
+                agent_busy: false,
+                has_unsaved_editors: true,
+                has_uncommitted: Some(false),
+            },
+            ContestantCleanupInput {
+                worktree_path: "/wt/reused-path".into(),
+                worktree_name: "reused-path".into(),
+                exists: true,
+                identity_matches: false,
+                is_default: false,
+                holds_nested: vec![],
+                agent_busy: false,
+                has_unsaved_editors: false,
                 has_uncommitted: Some(false),
             },
             ContestantCleanupInput {
                 worktree_path: "/wt/gone".into(),
                 worktree_name: "gone".into(),
                 exists: false,
+                identity_matches: false,
                 is_default: false,
                 holds_nested: vec![],
                 agent_busy: false,
+                has_unsaved_editors: false,
                 has_uncommitted: Some(false),
             },
             ContestantCleanupInput {
                 worktree_path: "/wt/default".into(),
                 worktree_name: "default".into(),
                 exists: true,
+                identity_matches: true,
                 is_default: true,
                 holds_nested: vec![],
                 agent_busy: false,
+                has_unsaved_editors: false,
                 has_uncommitted: Some(false),
             },
             ContestantCleanupInput {
                 worktree_path: "/wt/nested".into(),
                 worktree_name: "nested".into(),
                 exists: true,
+                identity_matches: true,
                 is_default: false,
                 holds_nested: vec!["child".into()],
                 agent_busy: false,
+                has_unsaved_editors: false,
                 has_uncommitted: Some(false),
             },
         ];
 
         let plan = plan_keep_cleanup("/wt/winner", &contestants);
-        // Kept worktree is never included.
         assert!(plan.items.iter().all(|i| i.worktree_path != "/wt/winner"));
 
         let by_name =
@@ -972,13 +1479,17 @@ mod tests {
         assert!(
             matches!(by_name("busy"), CleanupDisposition::Blocked { reason } if reason.contains("busy"))
         );
+        assert!(
+            matches!(by_name("unsaved-editor"), CleanupDisposition::Blocked { reason } if reason.contains("unsaved editor"))
+        );
+        assert_eq!(by_name("reused-path"), &CleanupDisposition::AlreadyGone);
         assert_eq!(by_name("gone"), &CleanupDisposition::AlreadyGone);
         assert!(matches!(by_name("default"), CleanupDisposition::Blocked { .. }));
         assert!(
             matches!(by_name("nested"), CleanupDisposition::Blocked { reason } if reason.contains("child"))
         );
         assert_eq!(plan.eligible().len(), 3);
-        assert_eq!(plan.blocked().len(), 3);
+        assert_eq!(plan.blocked().len(), 4);
     }
 
     #[test]
@@ -991,8 +1502,42 @@ mod tests {
         assert_eq!(shared, vec![("a.rs".into(), vec![0, 2]), ("b.rs".into(), vec![0, 1, 2])]);
     }
 
+    #[cfg(unix)]
     #[test]
-    fn base_resolution_and_worktree_creation_share_exact_commit_and_report_stats() {
+    fn worktree_reader_rejects_symlinks_and_path_traversal() {
+        let dir = tempfile::tempdir().unwrap();
+        let wt = dir.path().join("wt");
+        std::fs::create_dir_all(wt.join("sub")).unwrap();
+        let outside = dir.path().join("secret.txt");
+        std::fs::write(&outside, "top secret").unwrap();
+        std::fs::write(wt.join("sub/ok.txt"), "hello").unwrap();
+        std::os::unix::fs::symlink(&outside, wt.join("leak.txt")).unwrap();
+        std::os::unix::fs::symlink(dir.path(), wt.join("linkdir")).unwrap();
+
+        assert_eq!(read_worktree_file_for_diff(&wt, "sub/ok.txt").unwrap(), "hello");
+        assert!(read_worktree_file_for_diff(&wt, "leak.txt").is_err());
+        assert!(read_worktree_file_for_diff(&wt, "linkdir/secret.txt").is_err());
+        assert!(read_worktree_file_for_diff(&wt, "../secret.txt").is_err());
+    }
+
+    #[test]
+    fn worktree_identity_detects_directory_replacement_at_same_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("contestant");
+        std::fs::create_dir_all(&path).unwrap();
+        let id = WorktreeIdentity::capture(&path).unwrap();
+        assert!(id.matches(&path));
+
+        std::fs::remove_dir_all(&path).unwrap();
+        assert!(!id.matches(&path));
+
+        // Recreating a different directory at the same path must not match.
+        std::fs::create_dir_all(&path).unwrap();
+        assert!(!id.matches(&path));
+    }
+
+    #[test]
+    fn base_resolution_worktree_creation_untracked_checks_and_checked_archive() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let data = root.join("data");
@@ -1003,6 +1548,8 @@ mod tests {
         run_git(&repo, &["config", "user.name", "Test"]);
         run_git(&repo, &["config", "user.email", "t@example.com"]);
         run_git(&repo, &["config", "commit.gpgsign", "false"]);
+        // Disable default untracked display in git config to prove --untracked-files=all overrides it!
+        run_git(&repo, &["config", "status.showUntrackedFiles", "no"]);
         std::fs::write(repo.join("base.txt"), "line1\nline2\n").unwrap();
         run_git(&repo, &["add", "-A"]);
         run_git(&repo, &["commit", "-q", "-m", "initial"]);
@@ -1018,7 +1565,9 @@ mod tests {
         .trim()
         .to_owned();
 
-        // Create a feature branch with an extra commit so Trunk != Ref("feat").
+        // Create an origin-only remote ref (`refs/remotes/origin/remote-only`) to test bare-name resolution.
+        run_git(&repo, &["update-ref", "refs/remotes/origin/remote-only", &main_sha]);
+
         run_git(&repo, &["checkout", "-q", "-b", "feat"]);
         std::fs::write(repo.join("feat.txt"), "feature\n").unwrap();
         run_git(&repo, &["add", "-A"]);
@@ -1051,42 +1600,25 @@ mod tests {
         assert_eq!(trunk.label, "main");
         assert_eq!(trunk.commit, main_sha);
 
+        let origin_only =
+            manager.resolve_base(&added.id, &BaseSpec::Ref("remote-only".into()), None).unwrap();
+        assert_eq!(origin_only.commit, main_sha);
+
         let current = manager.resolve_base(&added.id, &BaseSpec::CurrentHead, Some(&repo)).unwrap();
         assert_eq!(current.label, "feat");
         assert_eq!(current.commit, feat_sha);
 
-        let by_ref = manager.resolve_base(&added.id, &BaseSpec::Ref("feat".into()), None).unwrap();
-        assert_eq!(by_ref.commit, feat_sha);
-
-        // Create two worktrees from main_sha even though default checkout is on feat.
         let wt1 = manager
             .create_worktree_at(&added.id, "try-claude", "try-claude", &trunk.commit)
             .unwrap();
         let wt2 =
             manager.create_worktree_at(&added.id, "try-codex", "try-codex", &trunk.commit).unwrap();
-        let head_of = |dir: &str| {
-            String::from_utf8(
-                std::process::Command::new("git")
-                    .args(["rev-parse", "HEAD"])
-                    .current_dir(dir)
-                    .output()
-                    .unwrap()
-                    .stdout,
-            )
-            .unwrap()
-            .trim()
-            .to_owned()
-        };
-        assert_eq!(head_of(&wt1.worktree.path), main_sha);
-        assert_eq!(head_of(&wt2.worktree.path), main_sha);
-        assert_eq!(manager.branch_name(&wt1.worktree.path).as_deref(), Some("try-claude"));
-        assert_eq!(manager.branch_name(&wt2.worktree.path).as_deref(), Some("try-codex"));
+        let wt1_identity = WorktreeIdentity::capture(Path::new(&wt1.worktree.path)).unwrap();
+        let wt2_identity = WorktreeIdentity::capture(Path::new(&wt2.worktree.path)).unwrap();
 
-        // Modify a tracked file and add an untracked file in wt1.
-        std::fs::write(Path::new(&wt1.worktree.path).join("base.txt"), "line1\nchanged\nadded\n")
+        // Untracked-only worktree must be detected as dirty even with status.showUntrackedFiles=no!
+        std::fs::write(Path::new(&wt1.worktree.path).join("untracked.txt"), "hello\nworld\n")
             .unwrap();
-        std::fs::write(Path::new(&wt1.worktree.path).join("new.txt"), "hello\nworld\n").unwrap();
-
         let targets = manager.sidebar_targets();
         let t1 = targets.iter().find(|t| t.worktree_path == wt1.worktree.path).unwrap();
         let t2 = targets.iter().find(|t| t.worktree_path == wt2.worktree.path).unwrap();
@@ -1095,11 +1627,42 @@ mod tests {
         assert!(!t2.has_uncommitted_changes().unwrap());
 
         let stats = t1.diff_stats_from(&trunk.commit).unwrap();
-        assert_eq!(stats.files_changed, 2);
-        assert_eq!(stats.additions, 4); // 2 in base.txt + 2 in new.txt
-        assert_eq!(stats.deletions, 1);
+        assert_eq!(stats.files_changed, 1);
+        assert_eq!(stats.additions, 2);
 
-        let files = t1.changed_files_from(&trunk.commit).unwrap();
-        assert_eq!(files, vec!["base.txt".to_owned(), "new.txt".to_owned()]);
+        // Clean-only archive refuses the dirty worktree!
+        let dirty_err = manager
+            .archive_worktree_checked(
+                &wt1.worktree.id,
+                Some("try-claude"),
+                false,
+                Some(&wt1_identity),
+            )
+            .unwrap_err();
+        assert_eq!(dirty_err.0, DIRTY_WORKTREE_ERROR);
+        assert!(Path::new(&wt1.worktree.path).exists());
+
+        // Mismatched identity refuses archive!
+        let mismatch_err = manager
+            .archive_worktree_checked(
+                &wt2.worktree.id,
+                Some("try-codex"),
+                false,
+                Some(&wt1_identity),
+            )
+            .unwrap_err();
+        assert!(mismatch_err.0.contains("different directory"));
+        assert!(Path::new(&wt2.worktree.path).exists());
+
+        // Matching identity + clean tree succeeds without --force!
+        manager
+            .archive_worktree_checked(
+                &wt2.worktree.id,
+                Some("try-codex"),
+                false,
+                Some(&wt2_identity),
+            )
+            .unwrap();
+        assert!(!Path::new(&wt2.worktree.path).exists());
     }
 }

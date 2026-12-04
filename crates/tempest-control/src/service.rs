@@ -20,7 +20,10 @@ use tempest_core::agents::{
     HostAgentArgs, LaunchParams, MCP_TOOLS_ENV, probe_codex_hook_trust, terminal_context_env,
 };
 use tempest_core::config::{AppConfig, McpToolConfig, PathResolver, Paths};
-use tempest_core::fan_out::{FanOutContestant, FanOutError, FanOutRun, FanOutStore, plan_run};
+use tempest_core::fan_out::{
+    FanOutContestant, FanOutError, FanOutRun, FanOutStore, WorktreeIdentity, plan_run,
+    reserve_agent_slots,
+};
 use tempest_core::host_helpers::format_remote_show_label;
 use tempest_core::hosts;
 use tempest_core::secrets::MacKeychain;
@@ -330,6 +333,11 @@ impl Control {
         (!terminal.is_live(), terminal.address.contains('/'), terminal.created_ms)
     }
 
+    /// Number of currently live coding-agent terminals across this core.
+    pub fn live_agent_count(&self) -> Result<usize, ControlError> {
+        Ok(self.all_agents()?.iter().filter(|agent| agent.terminal.is_live()).count())
+    }
+
     /// Every agent terminal, live local ones first where an id appears twice.
     fn all_agents(&self) -> Result<Vec<Agent>, ControlError> {
         let ours = BTreeMap::from([(labels::OWNER.to_owned(), "1".to_owned())]);
@@ -612,31 +620,48 @@ impl Control {
 
     // --- Multi-agent fan-out runs ---
 
-    /// Start one prompt across two to five coding agents in sibling worktrees
-    /// branched from the exact same base commit, and record the run.
-    pub fn fan_out(&mut self, params: FanOutParams) -> Result<FanOutRun, ControlError> {
+    fn ensure_not_on_host(&self, action: &str) -> Result<(), ControlError> {
         if let Some(host) = &self.caller.host {
             return Err(ControlError::new(
                 400,
                 "unsupported_on_host",
-                format!("Fan-out runs are not supported on SSH host '{}' folders.", host.machine),
+                format!("{action} is not supported on SSH host '{}' folders.", host.machine),
             ));
         }
         if self.caller.worktree_path.as_deref().is_some_and(hosts::is_host_path) {
             return Err(ControlError::new(
                 400,
                 "unsupported_on_host",
-                "Fan-out runs are not supported on SSH host folders.",
+                format!("{action} is not supported on SSH host folders."),
             ));
         }
+        Ok(())
+    }
+
+    fn map_fan_out_error(error: FanOutError) -> ControlError {
+        let code = match &error {
+            FanOutError::EmptyPrompt => "invalid_request",
+            FanOutError::TooFewContestants(_) => "too_few_contestants",
+            FanOutError::TooManyContestants(_) => "too_many_contestants",
+            FanOutError::InvalidContestant(_) => "invalid_contestant",
+            FanOutError::InvalidRunName(_) => "invalid_run_name",
+            FanOutError::GlobalCapExceeded { .. } => "agent_cap_exceeded",
+            FanOutError::ReservationFailed(_) => "reservation_failed",
+        };
+        ControlError::new(400, code, error.to_string())
+    }
+
+    /// Start one prompt across two to five coding agents in sibling worktrees
+    /// branched from the exact same base commit, and record the run.
+    pub fn fan_out(&mut self, params: FanOutParams) -> Result<FanOutRun, ControlError> {
+        self.ensure_not_on_host("Fan-out runs")?;
 
         let (repos, all_worktrees) = self.repos_and_worktrees();
         let context = self.caller.context_path().to_owned();
         let repo =
             resolve::repo(&repos, &all_worktrees, params.repo.as_deref(), Some(&context))?.clone();
 
-        let running_agents =
-            self.all_agents()?.iter().filter(|agent| agent.terminal.is_live()).count();
+        let running_agents = self.live_agent_count()?;
         let max_concurrent_agents = self.manager().config().max_concurrent_agents;
         let existing_worktrees: Vec<String> =
             self.manager().worktrees(&repo.id).into_iter().map(|wt| wt.name).collect();
@@ -652,16 +677,23 @@ impl Control {
             running_agents,
             max_concurrent_agents,
         )
-        .map_err(|error| {
-            let code = match &error {
-                FanOutError::EmptyPrompt => "invalid_request",
-                FanOutError::TooFewContestants(_) => "too_few_contestants",
-                FanOutError::TooManyContestants(_) => "too_many_contestants",
-                FanOutError::InvalidContestant(_) => "invalid_contestant",
-                FanOutError::InvalidRunName(_) => "invalid_run_name",
-                FanOutError::GlobalCapExceeded { .. } => "agent_cap_exceeded",
-            };
-            ControlError::new(400, code, error.to_string())
+        .map_err(Self::map_fan_out_error)?;
+
+        let mut reservation = reserve_agent_slots(
+            &self.paths,
+            running_agents,
+            plan.contestants.len(),
+            max_concurrent_agents,
+        )
+        .map_err(Self::map_fan_out_error)?;
+
+        // Fail before side effects if `fan-out-runs.json` is corrupt.
+        FanOutStore::load_strict(&self.paths).map_err(|error| {
+            ControlError::new(
+                500,
+                "run_store_corrupt",
+                format!("Cannot start fan-out run: {error}"),
+            )
         })?;
 
         let current_worktree = resolve::worktree_for_path(&all_worktrees, &context)
@@ -674,7 +706,19 @@ impl Control {
 
         let run_id = uuid::Uuid::new_v4().to_string();
         let created_at_ms = now_ms();
-        let mut contestants = Vec::with_capacity(plan.contestants.len());
+        let mut run = FanOutRun {
+            id: run_id,
+            name: plan.run_name,
+            repo_id: repo.id.clone(),
+            repo_path: repo.path.clone(),
+            repo_name: repo.name.clone(),
+            prompt: plan.prompt.clone(),
+            base_label: resolved_base.label,
+            base_commit: resolved_base.commit.clone(),
+            created_at_ms,
+            kept_worktree_path: None,
+            contestants: Vec::with_capacity(plan.contestants.len()),
+        };
 
         for planned in plan.contestants {
             let created = match self.manager().create_worktree_at(
@@ -685,25 +729,30 @@ impl Control {
             ) {
                 Ok(created) => created,
                 Err(error) => {
-                    if !contestants.is_empty() {
-                        let partial = FanOutRun {
-                            id: run_id.clone(),
-                            name: plan.run_name.clone(),
-                            repo_id: repo.id.clone(),
-                            repo_path: repo.path.clone(),
-                            repo_name: repo.name.clone(),
-                            prompt: plan.prompt.clone(),
-                            base_label: resolved_base.label.clone(),
-                            base_commit: resolved_base.commit.clone(),
-                            created_at_ms,
-                            kept_worktree_path: None,
-                            contestants,
-                        };
-                        let _ = FanOutStore::append_run(&self.paths, partial);
-                    }
-                    return Err(ControlError::new(400, "workspace_create_failed", error.0));
+                    let note = if !run.contestants.is_empty() {
+                        match FanOutStore::append_run(&self.paths, run.clone()) {
+                            Ok(_) => format!(
+                                " (run {} saved with {} earlier contestant(s))",
+                                run.id,
+                                run.contestants.len()
+                            ),
+                            Err(save_err) => format!(
+                                " ({} earlier contestant(s) were created, and saving run {} failed: {save_err})",
+                                run.contestants.len(),
+                                run.id
+                            ),
+                        }
+                    } else {
+                        String::new()
+                    };
+                    return Err(ControlError::new(
+                        400,
+                        "workspace_create_failed",
+                        format!("{}{note}", error.0),
+                    ));
                 }
             };
+            let identity = WorktreeIdentity::capture(Path::new(&created.worktree.path));
 
             let launched = self.launch(LaunchAgentParams {
                 agent: Some(planned.spec.agent),
@@ -718,13 +767,14 @@ impl Control {
                 from_agent_id: params.from_agent_id.clone(),
                 no_header: params.no_header,
             });
+            reservation.consume_one();
 
             let (agent_id, launch_error) = match launched {
                 Ok(result) => (Some(result.id), None),
                 Err(error) => (None, Some(error.message)),
             };
 
-            contestants.push(FanOutContestant {
+            run.contestants.push(FanOutContestant {
                 id: uuid::Uuid::new_v4().to_string(),
                 agent: planned.spec.agent,
                 model: planned.spec.model,
@@ -733,44 +783,31 @@ impl Control {
                 worktree_name: created.worktree.name,
                 worktree_path: created.worktree.path,
                 branch_name: planned.branch_name,
+                worktree_identity: identity,
                 agent_id,
                 prepare_error: created.prepare_error,
                 launch_error,
             });
+            if let Err(save_err) = FanOutStore::append_run(&self.paths, run.clone()) {
+                return Err(ControlError::new(
+                    500,
+                    "run_persist_failed",
+                    format!(
+                        "Launched {} contestant(s) for run {}, but failed to save run record: {save_err}",
+                        run.contestants.len(),
+                        run.id
+                    ),
+                ));
+            }
         }
 
-        let run = FanOutRun {
-            id: run_id,
-            name: plan.run_name,
-            repo_id: repo.id,
-            repo_path: repo.path,
-            repo_name: repo.name,
-            prompt: plan.prompt,
-            base_label: resolved_base.label,
-            base_commit: resolved_base.commit,
-            created_at_ms,
-            kept_worktree_path: None,
-            contestants,
-        };
-        FanOutStore::append_run(&self.paths, run.clone()).map_err(|error| {
-            ControlError::new(
-                500,
-                "run_persist_failed",
-                format!("Failed to record fan-out run: {error}"),
-            )
-        })?;
+        reservation.release();
         Ok(run)
     }
 
     /// List recorded fan-out runs, optionally filtered by repository.
     pub fn fan_out_runs(&mut self, repo: Option<&str>) -> Result<Vec<FanOutRun>, ControlError> {
-        if let Some(host) = &self.caller.host {
-            return Err(ControlError::new(
-                400,
-                "unsupported_on_host",
-                format!("Fan-out runs are not supported on SSH host '{}'.", host.machine),
-            ));
-        }
+        self.ensure_not_on_host("Listing fan-out runs")?;
         let only = match repo.map(str::trim).filter(|r| !r.is_empty()) {
             Some(spec) => {
                 let (repos, all) = self.repos_and_worktrees();
@@ -788,13 +825,7 @@ impl Control {
 
     /// Look up one recorded fan-out run by id.
     pub fn fan_out_run(&mut self, id: &str) -> Result<FanOutRun, ControlError> {
-        if let Some(host) = &self.caller.host {
-            return Err(ControlError::new(
-                400,
-                "unsupported_on_host",
-                format!("Fan-out runs are not supported on SSH host '{}'.", host.machine),
-            ));
-        }
+        self.ensure_not_on_host("Viewing fan-out runs")?;
         let id = id.trim();
         let store = FanOutStore::load(&self.paths);
         store.find(id).cloned().ok_or_else(|| {

@@ -60,12 +60,27 @@ pub enum FanOutViewEvent {
 }
 
 /// VCS metrics loaded off the main thread for one contestant's worktree.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct ContestantMetrics {
     stats: Option<DiffStats>,
     changed_files: Vec<String>,
     has_uncommitted: Option<bool>,
+    /// False if the directory at `worktree_path` no longer matches the
+    /// contestant's recorded filesystem identity (deleted or replaced).
+    identity_matches: bool,
     error: Option<String>,
+}
+
+impl Default for ContestantMetrics {
+    fn default() -> Self {
+        Self {
+            stats: None,
+            changed_files: Vec::new(),
+            has_uncommitted: None,
+            identity_matches: true,
+            error: None,
+        }
+    }
 }
 
 type SideBySideRows = Vec<(Option<Row>, Option<Row>)>;
@@ -160,6 +175,7 @@ impl FanOutView {
         }
         if self.runs.iter().any(|r| r.id == run_id) {
             self.selected_run_id = Some(run_id.to_owned());
+            self.diff_request += 1;
             self.shared_diff = None;
             self.load_selected_run_metrics(cx);
             cx.notify();
@@ -187,6 +203,7 @@ impl FanOutView {
                 .is_some_and(|id| self.runs.iter().any(|r| r.id == id));
             if !valid_selected {
                 self.selected_run_id = self.runs.first().map(|r| r.id.clone());
+                self.diff_request += 1;
                 self.shared_diff = None;
             }
             let known_ids: HashSet<&str> = self.runs.iter().map(|r| r.id.as_str()).collect();
@@ -206,6 +223,7 @@ impl FanOutView {
     /// Re-read diff stats and changed files for the selected run.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         self.generation += 1;
+        self.diff_request += 1;
         if let Some(run_id) = self.selected_run_id.clone() {
             self.metrics.retain(|(rid, _), _| *rid != run_id);
         }
@@ -227,16 +245,16 @@ impl FanOutView {
         let manager = self.manager.clone();
         let run_id = run.id.clone();
         let base_commit = run.base_commit.clone();
-        let paths: Vec<String> = run
+        let contestants_to_load: Vec<FanOutContestant> = run
             .contestants
             .iter()
             .filter(|c| {
                 self.live.get(&c.worktree_path).is_none_or(|l| l.worktree_exists)
                     && !self.metrics.contains_key(&(run_id.clone(), c.worktree_path.clone()))
             })
-            .map(|c| c.worktree_path.clone())
+            .cloned()
             .collect();
-        if paths.is_empty() {
+        if contestants_to_load.is_empty() {
             return;
         }
         cx.spawn(async move |this, cx| {
@@ -245,7 +263,15 @@ impl FanOutView {
                 .spawn(async move {
                     let targets = manager.lock().sidebar_targets();
                     let mut out = Vec::new();
-                    for wt_path in paths {
+                    for contestant in contestants_to_load {
+                        let wt_path = contestant.worktree_path.clone();
+                        if !contestant.worktree_matches_on_disk() {
+                            out.push((
+                                wt_path,
+                                ContestantMetrics { identity_matches: false, ..Default::default() },
+                            ));
+                            continue;
+                        }
                         let Some(target) = targets.iter().find(|t| t.worktree_path == wt_path)
                         else {
                             continue;
@@ -258,12 +284,14 @@ impl FanOutView {
                                 stats: Some(stats),
                                 changed_files,
                                 has_uncommitted: uncommitted,
+                                identity_matches: true,
                                 error: None,
                             },
                             (Err(err), _) | (_, Err(err)) => ContestantMetrics {
                                 stats: None,
                                 changed_files: Vec::new(),
                                 has_uncommitted: uncommitted,
+                                identity_matches: true,
                                 error: Some(err.0),
                             },
                         };
@@ -301,6 +329,7 @@ impl FanOutView {
         else {
             return;
         };
+        let run_id = run.id.clone();
         let left_path = PathBuf::from(&left.worktree_path);
         let right_path = PathBuf::from(&right.worktree_path);
         let left_label = left.display_label();
@@ -320,7 +349,9 @@ impl FanOutView {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if this.diff_request != request {
+                if this.diff_request != request
+                    || this.selected_run_id.as_deref() != Some(run_id.as_str())
+                {
                     return;
                 }
                 this.shared_diff = Some(SharedFileDiff {
@@ -338,6 +369,7 @@ impl FanOutView {
     }
 
     pub fn close_shared_diff(&mut self, cx: &mut Context<Self>) -> bool {
+        self.diff_request += 1;
         if self.shared_diff.take().is_some() {
             cx.notify();
             return true;
@@ -464,10 +496,11 @@ impl FanOutView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let live = self.live.get(&contestant.worktree_path);
-        let exists = live.is_none_or(|l| l.worktree_exists);
+        let metrics = self.metrics.get(&(run.id.clone(), contestant.worktree_path.clone()));
+        let exists =
+            live.is_none_or(|l| l.worktree_exists) && metrics.is_none_or(|m| m.identity_matches);
         let status = live.map(|l| l.status.clone()).unwrap_or_default();
         let checks = live.and_then(|l| l.checks_summary.clone());
-        let metrics = self.metrics.get(&(run.id.clone(), contestant.worktree_path.clone()));
         let kept = run.kept_worktree_path.as_deref() == Some(contestant.worktree_path.as_str());
 
         let (status_label, status_color) = status_badge_style(&status);
@@ -739,14 +772,13 @@ impl FanOutView {
             .contestants
             .iter()
             .map(|c| {
-                let exists = self.live.get(&c.worktree_path).is_none_or(|l| l.worktree_exists);
+                let metrics = self.metrics.get(&(run.id.clone(), c.worktree_path.clone()));
+                let exists = self.live.get(&c.worktree_path).is_none_or(|l| l.worktree_exists)
+                    && metrics.is_none_or(|m| m.identity_matches);
                 if !exists {
                     return Vec::new();
                 }
-                self.metrics
-                    .get(&(run.id.clone(), c.worktree_path.clone()))
-                    .map(|m| m.changed_files.clone())
-                    .unwrap_or_default()
+                metrics.map(|m| m.changed_files.clone()).unwrap_or_default()
             })
             .collect();
         let shared = shared_changed_files(&per_contestant);

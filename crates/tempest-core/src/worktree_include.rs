@@ -465,17 +465,7 @@ fn fstat_fd(fd: RawFd) -> io::Result<libc::stat> {
     Ok(stat_buf)
 }
 
-fn lstat_path(path: &Path) -> io::Result<libc::stat> {
-    let cpath = CString::new(path.as_os_str().as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"))?;
-    let mut stat_buf: libc::stat = unsafe { std::mem::zeroed() };
-    let rc = unsafe { libc::lstat(cpath.as_ptr(), &mut stat_buf) };
-    if rc < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(stat_buf)
-}
-
+#[cfg(test)]
 fn open_dir_fd(path: &Path) -> io::Result<OwnedFd> {
     let cpath = CString::new(path.as_os_str().as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"))?;
@@ -487,58 +477,73 @@ fn open_dir_fd(path: &Path) -> io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
-/// Open a worktree root directory without following a symlink at the leaf
-/// directory itself, pinning its `(st_dev, st_ino)` identity and mode so
-/// subsequent VCS subprocess calls can be verified against the exact same
-/// checkout directory.
-fn open_pinned_dir(path: &Path) -> Result<(OwnedFd, PathBuf, DirIdentity, u32), String> {
-    let abs = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir().map_err(|e| e.to_string())?.join(path)
-    };
-    let (fd, canon) = match (abs.parent(), abs.file_name()) {
-        (Some(parent), Some(leaf)) => {
-            let parent_canon = fs::canonicalize(parent).map_err(|e| e.to_string())?;
-            let parent_fd = open_dir_fd(&parent_canon).map_err(|e| e.to_string())?;
-            let fd = match openat_dir_nofollow(parent_fd.as_raw_fd(), leaf) {
-                Ok(fd) => fd,
-                Err(err)
-                    if err.raw_os_error() == Some(libc::ELOOP)
-                        || (err.raw_os_error() == Some(libc::ENOTDIR)
-                            && is_symlink_at(parent_fd.as_raw_fd(), leaf)) =>
-                {
-                    return Err("worktree root is a symlink".to_owned());
-                }
-                Err(err) => return Err(err.to_string()),
-            };
-            (fd, parent_canon.join(leaf))
+struct PinnedDir {
+    fd: OwnedFd,
+    /// Validated handle to the parent directory of `fd`, used to create a
+    /// VCS-invisible sibling staging directory on the same filesystem without
+    /// reopening any pathname.
+    parent_fd: Option<OwnedFd>,
+    canon_path: PathBuf,
+    id: DirIdentity,
+    mode: u32,
+}
+
+/// Resolve the canonical path of an already-opened directory FD directly from
+/// the kernel (`F_GETPATH` on macOS, `/proc/self/fd` on Linux) without ever
+/// reopening a pathname.
+fn fd_real_path(fd: RawFd) -> io::Result<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut buf = vec![0u8; libc::PATH_MAX as usize];
+        let rc = unsafe { libc::fcntl(fd, libc::F_GETPATH, buf.as_mut_ptr()) };
+        if rc < 0 {
+            return Err(io::Error::last_os_error());
         }
-        _ => {
-            let canon = fs::canonicalize(&abs).map_err(|e| e.to_string())?;
-            let fd = open_dir_fd(&canon).map_err(|e| e.to_string())?;
-            (fd, canon)
-        }
+        let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        Ok(PathBuf::from(OsStr::from_bytes(&buf[..len])))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        fs::read_link(format!("/proc/self/fd/{fd}"))
+    }
+}
+
+/// Open a worktree root directory directly with `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`
+/// (refusing any symlink at the root leaf), query its canonical path from the
+/// kernel via `fd_real_path` (no pathname reopen), and open its exact parent
+/// directory via `openat(fd, "..", ...)` for VCS-invisible sibling staging.
+fn open_pinned_dir(path: &Path) -> Result<PinnedDir, String> {
+    let cpath = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| "path contains NUL byte".to_owned())?;
+    let raw_fd = unsafe {
+        libc::open(
+            cpath.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
     };
+    if raw_fd < 0 {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ELOOP)
+            || (err.raw_os_error() == Some(libc::ENOTDIR)
+                && fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()))
+        {
+            return Err("worktree root is a symlink".to_owned());
+        }
+        return Err(err.to_string());
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    let canon_path = fd_real_path(fd.as_raw_fd()).map_err(|e| e.to_string())?;
     let st = fstat_fd(fd.as_raw_fd()).map_err(|e| e.to_string())?;
     let id = DirIdentity { dev: st.st_dev, ino: st.st_ino };
     let mode = (st.st_mode as u32) & 0o777;
-    verify_dir_identity(&canon, id)?;
-    Ok((fd, canon, id, mode))
-}
-
-/// Verify via `lstat` (without following symlinks) that `canon_path` still
-/// refers to the exact `(st_dev, st_ino)` directory opened earlier.
-fn verify_dir_identity(canon_path: &Path, expected: DirIdentity) -> Result<(), String> {
-    let st = lstat_path(canon_path)
-        .map_err(|e| format!("worktree root disappeared or cannot be inspected: {e}"))?;
-    if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
-        return Err("worktree root was replaced with a non-directory or symlink".to_owned());
-    }
-    if st.st_dev != expected.dev || st.st_ino != expected.ino {
-        return Err("worktree root directory was replaced during copy".to_owned());
-    }
-    Ok(())
+    // Open the exact parent directory via `openat(fd, "..", ...)` without
+    // re-traversing any pathname (unavailable only if `fd` is `/`).
+    let parent_fd = if canon_path == Path::new("/") {
+        None
+    } else {
+        openat_dir_nofollow(fd.as_raw_fd(), OsStr::new("..")).ok()
+    };
+    Ok(PinnedDir { fd, parent_fd, canon_path, id, mode })
 }
 
 fn openat_dir_nofollow(parent_fd: RawFd, name: &OsStr) -> io::Result<OwnedFd> {
@@ -888,13 +893,18 @@ fn open_or_create_dest_parent(
         dst_current = Some(next_fd);
     }
 
-    // Refuse if destination directory permissions would expose group/other bits
-    // of the file that were masked off by a restrictive source directory
+    // Refuse if destination directory traversal (`x` bit) would let a permission
+    // class reach the file that was blocked by a restrictive source directory
     // (for example, a 0644 credential inside a 0700 source folder copied into
-    // a pre-existing 0755 destination folder).
-    let src_effective = (src_root_mode & src_parents_mask & src_file_mode) & 0o077;
-    let dst_effective = (dst_root_mode & dst_parents_mask & src_file_mode) & 0o077;
-    if (dst_effective & !src_effective) != 0 {
+    // a pre-existing 0755 or 0711 destination folder). POSIX checks directory
+    // search/execute (`0o010` group, `0o001` other) separately from file access.
+    let src_group_traverse = (src_root_mode & src_parents_mask & 0o010) != 0;
+    let dst_group_traverse = (dst_root_mode & dst_parents_mask & 0o010) != 0;
+    let src_other_traverse = (src_root_mode & src_parents_mask & 0o001) != 0;
+    let dst_other_traverse = (dst_root_mode & dst_parents_mask & 0o001) != 0;
+    let group_broadened = dst_group_traverse && !src_group_traverse && (src_file_mode & 0o070) != 0;
+    let other_broadened = dst_other_traverse && !src_other_traverse && (src_file_mode & 0o007) != 0;
+    if group_broadened || other_broadened {
         return Err(
             "destination directory permissions are broader than source directory".to_owned()
         );
@@ -913,17 +923,57 @@ fn open_or_create_dest_parent(
     }
 }
 
-/// Create a private staging file strictly inside `parent_fd` with restrictive
+/// Private `0700` staging directory created beside the destination worktree
+/// (anchored to `dst_parent_fd`, on the same filesystem, completely outside
+/// the worktree so Git/Jujutsu can never snapshot or stage an in-flight secret
+/// even on interruption). Removed automatically on drop.
+struct StagingDir {
+    parent_fd: RawFd,
+    name: CString,
+    fd: OwnedFd,
+}
+
+impl StagingDir {
+    fn create_in(parent_fd: RawFd) -> Result<Self, String> {
+        let pid = std::process::id();
+        let ts = crate::time::now_ms();
+        for attempt in 0u32..64 {
+            let raw_name = format!(".tempest-inc-stage-{pid}-{ts}-{attempt}");
+            let cname = CString::new(raw_name.as_str()).expect("ascii staging dir name");
+            let rc = unsafe { libc::mkdirat(parent_fd, cname.as_ptr(), 0o700) };
+            if rc == 0 {
+                let fd = openat_dir_nofollow(parent_fd, OsStr::new(&raw_name))
+                    .map_err(|e| format!("could not open staging directory: {e}"))?;
+                return Ok(Self { parent_fd, name: cname, fd });
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::AlreadyExists {
+                return Err(format!("could not create staging directory: {err}"));
+            }
+        }
+        Err("could not allocate unique staging directory".to_owned())
+    }
+}
+
+impl Drop for StagingDir {
+    fn drop(&mut self) {
+        unsafe {
+            libc::unlinkat(self.parent_fd, self.name.as_ptr(), libc::AT_REMOVEDIR);
+        }
+    }
+}
+
+/// Create a private staging file strictly inside `stage_dir_fd` with restrictive
 /// mode `0600` and `O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC`.
-fn create_staging_file_at(parent_fd: RawFd, seq: &mut u64) -> io::Result<(File, CString)> {
+fn create_staging_file_at(stage_dir_fd: RawFd, seq: &mut u64) -> io::Result<(File, CString)> {
     let pid = std::process::id();
     for _ in 0..64 {
         let n = *seq;
         *seq = seq.wrapping_add(1);
-        let name = CString::new(format!(".tempest-inc-{pid}-{n}.tmp")).expect("ascii temp name");
+        let name = CString::new(format!("f-{pid}-{n}.tmp")).expect("ascii temp name");
         let fd = unsafe {
             libc::openat(
-                parent_fd,
+                stage_dir_fd,
                 name.as_ptr(),
                 libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
                 0o600 as libc::c_uint,
@@ -940,14 +990,79 @@ fn create_staging_file_at(parent_fd: RawFd, seq: &mut u64) -> io::Result<(File, 
     Err(io::Error::new(io::ErrorKind::AlreadyExists, "could not allocate staging file"))
 }
 
-/// Atomically publish `staging_name` to `leaf` strictly inside `parent_fd`
-/// using `linkat` (fails with `EEXIST` without overwriting if `leaf` exists).
-fn link_at_exclusive(parent_fd: RawFd, staging: &CString, leaf: &CString) -> io::Result<()> {
-    let rc = unsafe { libc::linkat(parent_fd, staging.as_ptr(), parent_fd, leaf.as_ptr(), 0) };
+/// Atomically publish `staging_name` from `stage_dir_fd` to `leaf` inside
+/// `dst_parent_fd` using `linkat` (fails with `EEXIST` without overwriting if
+/// `leaf` exists).
+fn link_at_exclusive(
+    stage_dir_fd: RawFd,
+    staging: &CString,
+    dst_parent_fd: RawFd,
+    leaf: &CString,
+) -> io::Result<()> {
+    let rc =
+        unsafe { libc::linkat(stage_dir_fd, staging.as_ptr(), dst_parent_fd, leaf.as_ptr(), 0) };
     if rc < 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+enum StagePublishOutcome {
+    Published(u64),
+    ExceededLimit,
+    AlreadyExists,
+    Failed(String),
+}
+
+/// Stage `src_file` into `stage_dir_fd` (outside the worktree) with initial
+/// mode `0600`, apply `final_mode` via `fchmod`, publish atomically into
+/// `dst_parent_fd/leaf` via exclusive `linkat`, and unconditionally unlink the
+/// staging entry so neither a competing destination file nor an unignored temp
+/// file can ever be left inside the worktree.
+fn stage_and_publish_file(
+    stage_dir_fd: RawFd,
+    dst_parent_fd: RawFd,
+    leaf: &CString,
+    src_file: File,
+    max_bytes: u64,
+    final_mode: u32,
+    seq: &mut u64,
+) -> StagePublishOutcome {
+    let (mut staging_file, staging_name) = match create_staging_file_at(stage_dir_fd, seq) {
+        Ok(pair) => pair,
+        Err(error) => return StagePublishOutcome::Failed(error.to_string()),
+    };
+
+    let copied = match copy_bounded(src_file, &mut staging_file, max_bytes) {
+        Ok(CopyOutcome::Copied(bytes)) => bytes,
+        Ok(CopyOutcome::ExceededLimit) => {
+            drop(staging_file);
+            unlink_at(stage_dir_fd, &staging_name);
+            return StagePublishOutcome::ExceededLimit;
+        }
+        Err(error) => {
+            drop(staging_file);
+            unlink_at(stage_dir_fd, &staging_name);
+            return StagePublishOutcome::Failed(error.to_string());
+        }
+    };
+
+    if let Err(error) = fchmod_file(&staging_file, final_mode) {
+        drop(staging_file);
+        unlink_at(stage_dir_fd, &staging_name);
+        return StagePublishOutcome::Failed(format!("could not set permissions: {error}"));
+    }
+    drop(staging_file);
+
+    let publish = link_at_exclusive(stage_dir_fd, &staging_name, dst_parent_fd, leaf);
+    unlink_at(stage_dir_fd, &staging_name);
+    match publish {
+        Ok(()) => StagePublishOutcome::Published(copied),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            StagePublishOutcome::AlreadyExists
+        }
+        Err(error) => StagePublishOutcome::Failed(error.to_string()),
+    }
 }
 
 fn unlink_at(parent_fd: RawFd, name: &CString) {
@@ -978,14 +1093,12 @@ pub fn copy_worktree_includes(
     vcs_tool: &Tool,
     limits: CopyLimits,
 ) -> Option<WorktreeIncludeReport> {
-    // Open both worktree roots via parent FD + `openat(..., O_DIRECTORY | O_NOFOLLOW)`
-    // so a symlinked or swapped root leaf is refused immediately and pinned to
-    // its `(st_dev, st_ino)` identity.
-    let (src_root_fd, src_canon, src_id, src_root_mode) = match open_pinned_dir(source_root) {
+    // Open both worktree roots component-wise via `openat(..., O_DIRECTORY | O_NOFOLLOW)`
+    // so neither ancestor swaps nor a symlinked root leaf can redirect any
+    // subsequent FD-anchored operation or VCS subprocess (`fchdir`).
+    let src_pinned = match open_pinned_dir(source_root) {
         Ok(pinned) => pinned,
         Err(reason) => {
-            // Report root symlink/replacement errors unconditionally; only stay
-            // quiet if `.worktreeinclude` clearly isn't present and root was missing.
             if !reason.contains("symlink") && !source_root.join(WORKTREE_INCLUDE_FILE).exists() {
                 return None;
             }
@@ -997,7 +1110,7 @@ pub fn copy_worktree_includes(
             return Some(report);
         }
     };
-    let (dst_root_fd, dst_canon, dst_id, dst_root_mode) = match open_pinned_dir(dest_root) {
+    let dst_pinned = match open_pinned_dir(dest_root) {
         Ok(pinned) => pinned,
         Err(reason) => {
             let mut report = WorktreeIncludeReport::default();
@@ -1009,14 +1122,14 @@ pub fn copy_worktree_includes(
         }
     };
 
-    if src_id == dst_id || src_canon == dst_canon {
+    if src_pinned.id == dst_pinned.id || src_pinned.canon_path == dst_pinned.canon_path {
         return None;
     }
 
     let mut report = WorktreeIncludeReport::default();
 
-    // Open `.worktreeinclude` anchored to `src_root_fd` (no pathname TOCTOU).
-    let contents = match read_safe_include_file(src_root_fd.as_raw_fd(), &src_canon) {
+    // Open `.worktreeinclude` anchored to `src_pinned.fd` (no pathname TOCTOU).
+    let contents = match read_safe_include_file(src_pinned.fd.as_raw_fd(), &src_pinned.canon_path) {
         Ok(Some(contents)) => contents,
         Ok(None) => return None,
         Err(reason) => {
@@ -1025,7 +1138,7 @@ pub fn copy_worktree_includes(
         }
     };
 
-    let matcher = IncludeMatcher::parse(&src_canon, &contents, &mut report.skipped);
+    let matcher = IncludeMatcher::parse(&src_pinned.canon_path, &contents, &mut report.skipped);
     if !matcher.has_positive_rules {
         return (!report.is_empty()).then_some(report);
     }
@@ -1033,21 +1146,22 @@ pub fn copy_worktree_includes(
     // If the new worktree sits inside an ignored directory of the source
     // checkout (e.g. `.claude/worktrees/…`), prune it from source discovery so
     // it can never be copied into itself.
-    let dst_rel_in_src = dst_canon.strip_prefix(&src_canon).ok().map(Path::to_path_buf);
+    let dst_rel_in_src =
+        dst_pinned.canon_path.strip_prefix(&src_pinned.canon_path).ok().map(Path::to_path_buf);
 
     let mut copier = Copier {
-        src_canon: &src_canon,
-        dst_canon: &dst_canon,
-        src_id,
-        dst_id,
-        src_root_fd: src_root_fd.as_raw_fd(),
-        dst_root_fd: dst_root_fd.as_raw_fd(),
-        src_root_mode,
-        dst_root_mode,
+        src_canon: &src_pinned.canon_path,
+        dst_canon: &dst_pinned.canon_path,
+        src_root_fd: src_pinned.fd.as_raw_fd(),
+        dst_root_fd: dst_pinned.fd.as_raw_fd(),
+        dst_parent_fd: dst_pinned.parent_fd.as_ref().map(AsRawFd::as_raw_fd),
+        src_root_mode: src_pinned.mode,
+        dst_root_mode: dst_pinned.mode,
         dst_rel_in_src: dst_rel_in_src.as_deref(),
         matcher: &matcher,
         limits,
         copied_bytes: 0,
+        staging_dir: None,
         staging_seq: 0,
         report: &mut report,
     };
@@ -1057,6 +1171,7 @@ pub fn copy_worktree_includes(
         VcsType::Jj => copier.run_jj(vcs_tool),
     }
 
+    drop(copier);
     (!report.is_empty()).then_some(report)
 }
 
@@ -1104,17 +1219,24 @@ enum IgnoreAuthority<'a> {
 }
 
 impl IgnoreAuthority<'_> {
-    /// True if `rel` is ignored and untracked in `root` (source or dest).
-    fn is_ignored_in(&self, root: &Path, is_dest: bool, rel: &Path) -> Result<bool, String> {
+    /// True if `rel` is ignored and untracked in the pinned checkout `root_fd`
+    /// (`root_canon` is used only for matching relative `.gitignore` paths in JJ).
+    fn is_ignored_in(
+        &self,
+        root_fd: RawFd,
+        root_canon: &Path,
+        is_dest: bool,
+        rel: &Path,
+    ) -> Result<bool, String> {
         match self {
-            IgnoreAuthority::Git { git } => git_is_path_ignored(git, root, rel),
+            IgnoreAuthority::Git { git } => git_is_path_ignored_fd(git, root_fd, rel),
             IgnoreAuthority::Jj { src_tracked, dst_tracked, src_base, dst_base } => {
                 let tracked = if is_dest { dst_tracked } else { src_tracked };
                 if tracked.contains(rel) {
                     return Ok(false);
                 }
                 let base = if is_dest { dst_base } else { src_base };
-                Ok(is_gitignored_in_tree(root, base, rel))
+                Ok(is_gitignored_in_tree(root_canon, base, rel))
             }
         }
     }
@@ -1123,16 +1245,16 @@ impl IgnoreAuthority<'_> {
 struct Copier<'a> {
     src_canon: &'a Path,
     dst_canon: &'a Path,
-    src_id: DirIdentity,
-    dst_id: DirIdentity,
     src_root_fd: RawFd,
     dst_root_fd: RawFd,
+    dst_parent_fd: Option<RawFd>,
     src_root_mode: u32,
     dst_root_mode: u32,
     dst_rel_in_src: Option<&'a Path>,
     matcher: &'a IncludeMatcher,
     limits: CopyLimits,
     copied_bytes: u64,
+    staging_dir: Option<StagingDir>,
     staging_seq: u64,
     report: &'a mut WorktreeIncludeReport,
 }
@@ -1146,35 +1268,73 @@ impl Copier<'_> {
         self.dst_rel_in_src.is_some_and(|dst_rel| rel == dst_rel || rel.starts_with(dst_rel))
     }
 
-    fn verify_roots(&self) -> Result<(), String> {
-        verify_dir_identity(self.src_canon, self.src_id)?;
-        verify_dir_identity(self.dst_canon, self.dst_id)?;
-        Ok(())
+    fn ensure_staging_dir_fd(&mut self) -> Result<RawFd, String> {
+        if let Some(dir) = &self.staging_dir {
+            return Ok(dir.fd.as_raw_fd());
+        }
+        let parent_fd = self.dst_parent_fd.ok_or_else(|| {
+            "cannot create sibling staging directory at filesystem root".to_owned()
+        })?;
+        let dir = StagingDir::create_in(parent_fd)?;
+        let raw = dir.fd.as_raw_fd();
+        self.staging_dir = Some(dir);
+        Ok(raw)
+    }
+
+    fn flush_git_batch(&mut self, git: &Tool, pending: &mut Vec<PathBuf>) {
+        if pending.is_empty() || self.stopped() {
+            pending.clear();
+            return;
+        }
+        let batch = std::mem::take(pending);
+        let authority = IgnoreAuthority::Git { git };
+        match git_check_ignored_batch_fd(git, self.dst_root_fd, &batch) {
+            Ok(ignored_set) => {
+                for rel in &batch {
+                    if self.stopped() {
+                        break;
+                    }
+                    if ignored_set.contains(rel) {
+                        self.copy_candidate(rel, &authority, true);
+                    } else {
+                        self.report.record_skip(
+                            rel.to_string_lossy(),
+                            "not ignored in destination worktree",
+                        );
+                    }
+                }
+            }
+            Err(_) => {
+                // Fall back to per-path check for this chunk (for example,
+                // when one candidate sits behind a destination symlink and
+                // caused `git check-ignore` to exit 128 for the batch).
+                for rel in &batch {
+                    if self.stopped() {
+                        break;
+                    }
+                    self.copy_candidate(rel, &authority, false);
+                }
+            }
+        }
     }
 
     /// Discover ignored untracked entries in a Git repository via
-    /// `git ls-files --others --ignored --exclude-standard --directory -z`,
-    /// batch-verify destination ignore rules, then copy.
+    /// `git ls-files --others --ignored --exclude-standard --directory -z`
+    /// bound directly to `src_root_fd` (`fchdir`), streaming candidates in
+    /// bounded batches and stopping immediately once copy caps are reached.
     fn run_git(&mut self, git: &Tool) {
-        if let Err(reason) = self.verify_roots() {
-            self.report.record_skip(WORKTREE_INCLUDE_FILE, reason);
-            return;
-        }
         let args = ["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"];
-        let (code, stdout, stderr) = match git.output_raw(&args, self.src_canon) {
-            Ok(result) => result,
-            Err(error) => {
-                self.report.record_skip(
-                    WORKTREE_INCLUDE_FILE,
-                    format!("could not list ignored files: {error}"),
-                );
-                return;
-            }
-        };
-        if let Err(reason) = self.verify_roots() {
-            self.report.record_skip(WORKTREE_INCLUDE_FILE, reason);
-            return;
-        }
+        let (code, stdout, stderr) =
+            match git.output_raw_in_dir_fd(&args, self.src_root_fd, &[], None) {
+                Ok(result) => result,
+                Err(error) => {
+                    self.report.record_skip(
+                        WORKTREE_INCLUDE_FILE,
+                        format!("could not list ignored files: {error}"),
+                    );
+                    return;
+                }
+            };
         if code != 0 {
             let detail = stderr.trim();
             self.report.record_skip(
@@ -1207,11 +1367,14 @@ impl Copier<'_> {
         entries.sort();
         entries.dedup();
 
-        // Collect matched candidates before batching `git check-ignore` against
-        // the destination worktree (avoids spawning one git process per file).
-        let mut candidates: Vec<PathBuf> = Vec::new();
+        // Stream matched candidates in bounded chunks of `GIT_CHECK_IGNORE_CHUNK`
+        // so hitting the file/byte cap stops directory walking immediately.
+        let mut pending: Vec<PathBuf> = Vec::with_capacity(GIT_CHECK_IGNORE_CHUNK);
         let mut covered_dirs: HashSet<PathBuf> = HashSet::new();
         for (rel, is_dir) in entries {
+            if self.stopped() {
+                break;
+            }
             if !is_safe_relative_path(&rel) || self.is_inside_dest(&rel) {
                 continue;
             }
@@ -1221,67 +1384,72 @@ impl Copier<'_> {
             if is_dir {
                 covered_dirs.insert(rel.clone());
                 if self.matcher.could_match_inside(&rel) {
-                    self.collect_ignored_dir(&rel, &mut candidates);
+                    self.stream_ignored_dir_git(&rel, git, &mut pending);
                 }
             } else if self.matcher.is_file_included(&rel) {
-                candidates.push(rel);
+                pending.push(rel);
+                if pending.len() >= GIT_CHECK_IGNORE_CHUNK {
+                    self.flush_git_batch(git, &mut pending);
+                }
             }
         }
+        self.flush_git_batch(git, &mut pending);
+    }
 
-        let authority = IgnoreAuthority::Git { git };
-        for chunk in candidates.chunks(GIT_CHECK_IGNORE_CHUNK) {
+    fn stream_ignored_dir_git(&mut self, root_rel: &Path, git: &Tool, pending: &mut Vec<PathBuf>) {
+        let mut stack: Vec<PathBuf> = vec![root_rel.to_path_buf()];
+        while let Some(rel_dir) = stack.pop() {
             if self.stopped() {
                 break;
             }
-            if let Err(reason) = self.verify_roots() {
-                self.report.record_skip(WORKTREE_INCLUDE_FILE, reason);
-                return;
+            if self.is_inside_dest(&rel_dir) {
+                continue;
             }
-            let batch_result = git_check_ignored_batch(git, self.dst_canon, chunk);
-            if let Err(reason) = self.verify_roots() {
-                self.report.record_skip(WORKTREE_INCLUDE_FILE, reason);
-                return;
+            let abs_dir = self.src_canon.join(&rel_dir);
+            let Ok(dir_meta) = fs::symlink_metadata(&abs_dir) else {
+                continue;
+            };
+            if !dir_meta.file_type().is_dir() {
+                continue;
             }
-            match batch_result {
-                Ok(ignored_set) => {
-                    for rel in chunk {
-                        if self.stopped() {
-                            break;
-                        }
-                        if ignored_set.contains(rel) {
-                            self.copy_candidate(rel, &authority, true);
-                        } else {
-                            self.report.record_skip(
-                                rel.to_string_lossy(),
-                                "not ignored in destination worktree",
-                            );
-                        }
+            let Ok(entries) = sorted_dir_entries(&abs_dir) else {
+                continue;
+            };
+            let mut subdirs = Vec::new();
+            for (name, file_type) in entries {
+                if self.stopped() {
+                    break;
+                }
+                if name == ".git" || name == ".jj" {
+                    continue;
+                }
+                let rel = rel_dir.join(&name);
+                if !is_safe_relative_path(&rel) || self.is_inside_dest(&rel) {
+                    continue;
+                }
+                if file_type.is_dir() {
+                    if self.matcher.could_match_inside(&rel) {
+                        subdirs.push(rel);
+                    }
+                } else if self.matcher.is_file_included(&rel) {
+                    pending.push(rel);
+                    if pending.len() >= GIT_CHECK_IGNORE_CHUNK {
+                        self.flush_git_batch(git, pending);
                     }
                 }
-                Err(_) => {
-                    // Fall back to per-path check for this chunk (for example,
-                    // when one candidate sits behind a destination symlink and
-                    // caused `git check-ignore` to exit 128 for the batch).
-                    for rel in chunk {
-                        if self.stopped() {
-                            break;
-                        }
-                        self.copy_candidate(rel, &authority, false);
-                    }
-                }
+            }
+            for sub in subdirs.into_iter().rev() {
+                stack.push(sub);
             }
         }
     }
 
     /// Discover ignored untracked files in a Jujutsu repository (colocated or
-    /// non-colocated) by reading tracked files from `jj file list` (failing
-    /// closed on error) and walking with `.gitignore` rules.
+    /// non-colocated) by reading tracked files from `jj file list` bound to the
+    /// pinned directory FDs (failing closed on error) and walking with
+    /// `.gitignore` rules.
     fn run_jj(&mut self, jj: &Tool) {
-        if let Err(reason) = self.verify_roots() {
-            self.report.record_skip(WORKTREE_INCLUDE_FILE, reason);
-            return;
-        }
-        let src_tracked = match jj_tracked_files(jj, self.src_canon) {
+        let src_tracked = match jj_tracked_files_fd(jj, self.src_root_fd) {
             Ok(tracked) => tracked,
             Err(error) => {
                 self.report.record_skip(
@@ -1291,7 +1459,7 @@ impl Copier<'_> {
                 return;
             }
         };
-        let dst_tracked = match jj_tracked_files(jj, self.dst_canon) {
+        let dst_tracked = match jj_tracked_files_fd(jj, self.dst_root_fd) {
             Ok(tracked) => tracked,
             Err(error) => {
                 self.report.record_skip(
@@ -1301,10 +1469,6 @@ impl Copier<'_> {
                 return;
             }
         };
-        if let Err(reason) = self.verify_roots() {
-            self.report.record_skip(WORKTREE_INCLUDE_FILE, reason);
-            return;
-        }
         let tracked_dirs: HashSet<PathBuf> = src_tracked
             .iter()
             .flat_map(|path| path.ancestors().skip(1).map(Path::to_path_buf))
@@ -1391,14 +1555,7 @@ impl Copier<'_> {
             if is_dir {
                 if ignored && !tracked_dirs.contains(&rel) {
                     if self.matcher.could_match_inside(&rel) {
-                        let mut found = Vec::new();
-                        self.collect_ignored_dir(&rel, &mut found);
-                        for candidate in found {
-                            if self.stopped() {
-                                break;
-                            }
-                            self.copy_candidate(&candidate, authority, false);
-                        }
+                        self.walk_ignored_dir_direct(&rel, authority);
                     }
                 } else {
                     self.walk_jj_dir(&rel, ignored, tracked_dirs, ignore_stack, authority);
@@ -1414,12 +1571,15 @@ impl Copier<'_> {
         }
     }
 
-    /// Recursively collect matched files inside a directory known to be
-    /// entirely ignored and untracked, without following symlinks and skipping
-    /// `.git` / `.jj` and any nested destination worktree.
-    fn collect_ignored_dir(&self, root_rel: &Path, out: &mut Vec<PathBuf>) {
+    /// Recursively walk and copy matched files inside a directory known to be
+    /// entirely ignored and untracked, stopping immediately once copy caps are
+    /// reached.
+    fn walk_ignored_dir_direct(&mut self, root_rel: &Path, authority: &IgnoreAuthority) {
         let mut stack: Vec<PathBuf> = vec![root_rel.to_path_buf()];
         while let Some(rel_dir) = stack.pop() {
+            if self.stopped() {
+                break;
+            }
             if self.is_inside_dest(&rel_dir) {
                 continue;
             }
@@ -1435,6 +1595,9 @@ impl Copier<'_> {
             };
             let mut subdirs = Vec::new();
             for (name, file_type) in entries {
+                if self.stopped() {
+                    break;
+                }
                 if name == ".git" || name == ".jj" {
                     continue;
                 }
@@ -1447,7 +1610,7 @@ impl Copier<'_> {
                         subdirs.push(rel);
                     }
                 } else if self.matcher.is_file_included(&rel) {
-                    out.push(rel);
+                    self.copy_candidate(&rel, authority, false);
                 }
             }
             for sub in subdirs.into_iter().rev() {
@@ -1458,9 +1621,9 @@ impl Copier<'_> {
 
     /// Validate and copy one matched, ignored candidate file from `src_root_fd`
     /// into `dst_root_fd`, anchored to directory file descriptors throughout.
-    /// Writes into a private `0600` staging file, sets its final mode via
-    /// `fchmod`, and publishes atomically via exclusive `linkat` so a competing
-    /// destination file is never overwritten or unlinked.
+    /// Stages into a VCS-invisible `0700` sibling staging directory on the same
+    /// filesystem, sets final mode via `fchmod`, and publishes atomically via
+    /// exclusive `linkat`.
     fn copy_candidate(
         &mut self,
         rel: &Path,
@@ -1491,16 +1654,7 @@ impl Copier<'_> {
                 self.report.record_skip(rel_display, "symlink points into VCS metadata");
                 return;
             }
-            if let Err(reason) = self.verify_roots() {
-                self.report.record_skip(rel_display, reason);
-                return;
-            }
-            let ignored = authority.is_ignored_in(self.src_canon, false, &resolved_rel);
-            if let Err(reason) = self.verify_roots() {
-                self.report.record_skip(rel_display, reason);
-                return;
-            }
-            match ignored {
+            match authority.is_ignored_in(self.src_root_fd, self.src_canon, false, &resolved_rel) {
                 Ok(true) => {}
                 Ok(false) => {
                     self.report.record_skip(rel_display, "symlink target is not ignored");
@@ -1517,16 +1671,7 @@ impl Copier<'_> {
         // the destination worktree's revision (a branch that removed `.env`
         // from `.gitignore` must not receive a stageable secret).
         if !dst_already_verified {
-            if let Err(reason) = self.verify_roots() {
-                self.report.record_skip(rel_display, reason);
-                return;
-            }
-            let ignored = authority.is_ignored_in(self.dst_canon, true, rel);
-            if let Err(reason) = self.verify_roots() {
-                self.report.record_skip(rel_display, reason);
-                return;
-            }
-            match ignored {
+            match authority.is_ignored_in(self.dst_root_fd, self.dst_canon, true, rel) {
                 Ok(true) => {}
                 Ok(false) => {
                     self.report.record_skip(rel_display, "not ignored in destination worktree");
@@ -1543,7 +1688,7 @@ impl Copier<'_> {
 
         // Anchor parent directory traversal/creation strictly to `dst_root_fd`,
         // preserving restrictive source parent directory modes and rejecting
-        // pre-existing destination parents that would broaden file access.
+        // pre-existing destination parents that would broaden traversal access.
         let rel_parent = rel.parent().unwrap_or_else(|| Path::new(""));
         let dst_parent_fd = match open_or_create_dest_parent(
             self.dst_root_fd,
@@ -1601,56 +1746,36 @@ impl Copier<'_> {
             return;
         }
 
-        // Write into a private `0600` staging file inside `dst_parent_fd`,
-        // apply final rwx permissions via `fchmod`, then publish exclusively
-        // via `linkat` so any competing file at `leaf_cstr` is never overwritten
-        // or deleted on error.
-        let (mut staging_file, staging_name) =
-            match create_staging_file_at(dst_parent_fd.as_raw_fd(), &mut self.staging_seq) {
-                Ok(pair) => pair,
-                Err(error) => {
-                    self.report.record_skip(rel_display, error.to_string());
-                    return;
-                }
-            };
-
-        let copied = match copy_bounded(src_file, &mut staging_file, remaining_bytes) {
-            Ok(CopyOutcome::Copied(bytes)) => bytes,
-            Ok(CopyOutcome::ExceededLimit) => {
-                drop(staging_file);
-                unlink_at(dst_parent_fd.as_raw_fd(), &staging_name);
-                self.report.limit_reached =
-                    Some(format!("size limit ({}) reached", format_bytes(self.limits.max_bytes)));
-                return;
-            }
-            Err(error) => {
-                drop(staging_file);
-                unlink_at(dst_parent_fd.as_raw_fd(), &staging_name);
-                self.report.record_skip(rel_display, error.to_string());
+        let stage_dir_fd = match self.ensure_staging_dir_fd() {
+            Ok(fd) => fd,
+            Err(reason) => {
+                self.report.record_skip(rel_display, reason);
                 return;
             }
         };
 
-        if let Err(error) = fchmod_file(&staging_file, final_mode) {
-            drop(staging_file);
-            unlink_at(dst_parent_fd.as_raw_fd(), &staging_name);
-            self.report.record_skip(rel_display, format!("could not set permissions: {error}"));
-            return;
-        }
-        drop(staging_file);
-
-        let publish = link_at_exclusive(dst_parent_fd.as_raw_fd(), &staging_name, &leaf_cstr);
-        unlink_at(dst_parent_fd.as_raw_fd(), &staging_name);
-        match publish {
-            Ok(()) => {
+        match stage_and_publish_file(
+            stage_dir_fd,
+            dst_parent_fd.as_raw_fd(),
+            &leaf_cstr,
+            src_file,
+            remaining_bytes,
+            final_mode,
+            &mut self.staging_seq,
+        ) {
+            StagePublishOutcome::Published(copied) => {
                 self.copied_bytes = self.copied_bytes.saturating_add(copied);
                 self.report.copied.push(rel_display);
             }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            StagePublishOutcome::ExceededLimit => {
+                self.report.limit_reached =
+                    Some(format!("size limit ({}) reached", format_bytes(self.limits.max_bytes)));
+            }
+            StagePublishOutcome::AlreadyExists => {
                 self.report.record_skip(rel_display, "already exists");
             }
-            Err(error) => {
-                self.report.record_skip(rel_display, error.to_string());
+            StagePublishOutcome::Failed(reason) => {
+                self.report.record_skip(rel_display, reason);
             }
         }
     }
@@ -1695,10 +1820,11 @@ fn sorted_dir_entries(dir: &Path) -> io::Result<Vec<(OsString, fs::FileType)>> {
 }
 
 /// Ask Git in one batch which paths in `rels` are both ignored and untracked
-/// in `repo_dir`.
-fn git_check_ignored_batch(
+/// in the pinned directory `dir_fd`, comparing exact raw stdout bytes without
+/// lossy UTF-8 conversion.
+fn git_check_ignored_batch_fd(
     git: &Tool,
-    repo_dir: &Path,
+    dir_fd: RawFd,
     rels: &[PathBuf],
 ) -> Result<HashSet<PathBuf>, String> {
     if rels.is_empty() {
@@ -1709,13 +1835,13 @@ fn git_check_ignored_batch(
         stdin.extend_from_slice(rel.as_os_str().as_bytes());
         stdin.push(0);
     }
-    let output = git
-        .output_with_env_and_stdin(&["check-ignore", "-z", "--stdin"], repo_dir, &[], &stdin)
+    let (code, stdout, stderr) = git
+        .output_raw_in_dir_fd(&["check-ignore", "-z", "--stdin"], dir_fd, &[], Some(&stdin))
         .map_err(|error| format!("git check-ignore failed: {error}"))?;
-    match output.code {
+    match code {
         0 => {
             let mut ignored = HashSet::new();
-            for raw in output.stdout.as_bytes().split(|&b| b == 0) {
+            for raw in stdout.split(|&b| b == 0) {
                 if !raw.is_empty() {
                     ignored.insert(PathBuf::from(OsStr::from_bytes(raw)));
                 }
@@ -1724,7 +1850,7 @@ fn git_check_ignored_batch(
         }
         1 => Ok(HashSet::new()),
         code => {
-            let detail = output.stderr.trim();
+            let detail = stderr.trim();
             Err(if detail.is_empty() {
                 format!("git check-ignore failed (exit {code})")
             } else {
@@ -1734,18 +1860,19 @@ fn git_check_ignored_batch(
     }
 }
 
-/// Ask Git whether `rel` is both ignored and untracked in `repo_dir`.
-fn git_is_path_ignored(git: &Tool, repo_dir: &Path, rel: &Path) -> Result<bool, String> {
+/// Ask Git whether `rel` is both ignored and untracked in the pinned directory
+/// `dir_fd`, verifying exact raw stdout bytes.
+fn git_is_path_ignored_fd(git: &Tool, dir_fd: RawFd, rel: &Path) -> Result<bool, String> {
     let mut stdin = rel.as_os_str().as_bytes().to_vec();
     stdin.push(0);
-    let output = git
-        .output_with_env_and_stdin(&["check-ignore", "-z", "--stdin"], repo_dir, &[], &stdin)
+    let (code, stdout, stderr) = git
+        .output_raw_in_dir_fd(&["check-ignore", "-z", "--stdin"], dir_fd, &[], Some(&stdin))
         .map_err(|error| format!("git check-ignore failed: {error}"))?;
-    match output.code {
-        0 => Ok(!output.stdout.is_empty()),
+    match code {
+        0 => Ok(stdout.split(|&b| b == 0).any(|raw| raw == rel.as_os_str().as_bytes())),
         1 => Ok(false),
         code => {
-            let detail = output.stderr.trim();
+            let detail = stderr.trim();
             Err(if detail.is_empty() {
                 format!("git check-ignore failed (exit {code})")
             } else {
@@ -1832,9 +1959,10 @@ fn is_gitignored(stack: &[Gitignore], abs_path: &Path, is_dir: bool) -> bool {
 }
 
 /// Files currently tracked in Jujutsu's working copy (`@`), without snapshotting,
-/// using a NUL-delimited template so filenames with leading/trailing spaces are
-/// preserved verbatim. Fails closed on error.
-fn jj_tracked_files(jj: &Tool, repo_root: &Path) -> Result<HashSet<PathBuf>, String> {
+/// bound directly to `dir_fd` (`fchdir`) and using a NUL-delimited template so
+/// filenames with leading/trailing spaces are preserved verbatim. Fails closed
+/// on error.
+fn jj_tracked_files_fd(jj: &Tool, dir_fd: RawFd) -> Result<HashSet<PathBuf>, String> {
     let args = [
         "--no-pager",
         "--color=never",
@@ -1844,7 +1972,8 @@ fn jj_tracked_files(jj: &Tool, repo_root: &Path) -> Result<HashSet<PathBuf>, Str
         "-T",
         r#"path ++ "\0""#,
     ];
-    let (code, stdout, stderr) = jj.output_raw(&args, repo_root).map_err(|error| error.0)?;
+    let (code, stdout, stderr) =
+        jj.output_raw_in_dir_fd(&args, dir_fd, &[], None).map_err(|error| error.0)?;
     if code != 0 {
         let detail = stderr.trim();
         return Err(if detail.is_empty() {
@@ -2350,8 +2479,9 @@ mod tests {
     fn preserves_private_parent_dir_mode_and_refuses_permission_broadening() {
         let (_guard, root) = scratch();
         let repo = git_repo(&root, "app");
-        fs::write(repo.join(".gitignore"), "private/\npreexisting/\n").unwrap();
-        fs::write(repo.join(".worktreeinclude"), "private/**\npreexisting/**\n").unwrap();
+        fs::write(repo.join(".gitignore"), "private/\npreexisting/\ntraverse-only/\n").unwrap();
+        fs::write(repo.join(".worktreeinclude"), "private/**\npreexisting/**\ntraverse-only/**\n")
+            .unwrap();
         sh(&repo, "git add .gitignore .worktreeinclude && git commit -q -m setup");
 
         // 0700 source directory holding a 0644 secret file.
@@ -2369,10 +2499,20 @@ mod tests {
         fs::write(pre_dir.join("leak.env"), "LEAK=1\n").unwrap();
         fs::set_permissions(pre_dir.join("leak.env"), fs::Permissions::from_mode(0o644)).unwrap();
 
+        // Third 0700 source directory where destination already has a 0711 (search-only)
+        // dir: POSIX still allows opening a known 0644 filename by name!
+        let trav_dir = repo.join("traverse-only");
+        fs::create_dir_all(&trav_dir).unwrap();
+        fs::set_permissions(&trav_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(trav_dir.join("leak2.env"), "LEAK2=1\n").unwrap();
+        fs::set_permissions(trav_dir.join("leak2.env"), fs::Permissions::from_mode(0o644)).unwrap();
+
         let dst = root.join("wt");
         make_worktree(&repo, &dst);
         fs::create_dir_all(dst.join("preexisting")).unwrap();
         fs::set_permissions(dst.join("preexisting"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::create_dir_all(dst.join("traverse-only")).unwrap();
+        fs::set_permissions(dst.join("traverse-only"), fs::Permissions::from_mode(0o711)).unwrap();
 
         let report =
             copy_worktree_includes(&repo, &dst, VcsType::Git, &tool("git"), CopyLimits::default())
@@ -2383,14 +2523,23 @@ mod tests {
         let dst_priv_mode = fs::metadata(dst.join("private")).unwrap().permissions().mode() & 0o777;
         assert_eq!(dst_priv_mode, 0o700, "private parent dir must not widen to 0755");
 
-        // Pre-existing 0755 `preexisting/` must refuse copying the 0644 file from 0700 source.
+        // Pre-existing 0755 AND 0711 dirs must both refuse copying 0644 files from 0700 source.
         assert!(!dst.join("preexisting/leak.env").exists());
+        assert!(!dst.join("traverse-only/leak2.env").exists());
         assert!(
             report
                 .skipped
                 .iter()
                 .any(|s| s.path == "preexisting/leak.env" && s.reason.contains("broader")),
             "unexpected skipped: {:?}",
+            report.skipped
+        );
+        assert!(
+            report
+                .skipped
+                .iter()
+                .any(|s| s.path == "traverse-only/leak2.env" && s.reason.contains("broader")),
+            "0711 destination dir must also be refused as broader traversal: {:?}",
             report.skipped
         );
     }
@@ -2422,17 +2571,117 @@ mod tests {
         assert!(!dst.join(".env").exists());
         assert!(report.skipped[0].reason.contains("symlink"), "{:?}", report.skipped);
 
-        // Replacing a pinned directory with another directory is detected by verify_dir_identity.
-        let dir_a = root.join("dir-a");
-        let dir_b = root.join("dir-b");
-        fs::create_dir_all(&dir_a).unwrap();
-        fs::create_dir_all(&dir_b).unwrap();
-        let (_fd, canon, id, _mode) = open_pinned_dir(&dir_a).unwrap();
-        assert!(verify_dir_identity(&canon, id).is_ok());
-        fs::rename(&dir_a, root.join("dir-a-old")).unwrap();
-        fs::rename(&dir_b, &dir_a).unwrap();
-        let err = verify_dir_identity(&canon, id).expect_err("root swap must be detected");
-        assert!(err.contains("replaced"), "unexpected error: {err}");
+        // Replacing a pinned directory at its pathname cannot redirect a VCS
+        // subprocess bound to the pinned FD via `fchdir`.
+        let repo_a = git_repo(&root, "repo-a");
+        fs::write(repo_a.join(".gitignore"), "only-in-a.env\n").unwrap();
+        sh(&repo_a, "git add .gitignore && git commit -q -m a");
+
+        let repo_b = git_repo(&root, "repo-b");
+        fs::write(repo_b.join(".gitignore"), "only-in-b.env\n").unwrap();
+        sh(&repo_b, "git add .gitignore && git commit -q -m b");
+
+        let pinned_a = open_pinned_dir(&repo_a).unwrap();
+
+        // Swap `repo-b` into `repo-a`'s pathname!
+        fs::rename(&repo_a, root.join("repo-a-moved")).unwrap();
+        fs::rename(&repo_b, &repo_a).unwrap();
+        // `git_check_ignored_batch_fd` runs via `fchdir(pinned_a.fd)` and MUST
+        // still see `repo_a`'s ignore rules, NOT `repo_b`'s!
+        let ignored = git_check_ignored_batch_fd(
+            &tool("git"),
+            pinned_a.fd.as_raw_fd(),
+            &[PathBuf::from("only-in-a.env"), PathBuf::from("only-in-b.env")],
+        )
+        .unwrap();
+        assert!(ignored.contains(&PathBuf::from("only-in-a.env")));
+        assert!(!ignored.contains(&PathBuf::from("only-in-b.env")));
+    }
+
+    #[test]
+    fn staging_occurs_outside_worktree_linkat_preserves_competing_leaf_and_check_ignore_uses_raw_bytes()
+     {
+        let (_guard, root) = scratch();
+        let repo = git_repo(&root, "app");
+        // Exact leaf ignore rule for `.env` only — any temp file placed inside
+        // the worktree would show up as untracked in `git status`.
+        fs::write(repo.join(".gitignore"), ".env\n").unwrap();
+        sh(&repo, "git add .gitignore && git commit -q -m setup");
+        fs::write(repo.join(".env"), "TOP_SECRET=1\n").unwrap();
+
+        let dst = root.join("wt");
+        make_worktree(&repo, &dst);
+        let dst_pinned = open_pinned_dir(&dst).unwrap();
+        let stage_dir =
+            StagingDir::create_in(dst_pinned.parent_fd.as_ref().unwrap().as_raw_fd()).unwrap();
+
+        // 1. While a secret is staged in `stage_dir`, the worktree itself has
+        //    ZERO untracked files (invisible to Git/JJ snapshots even on crash).
+        let mut seq = 0u64;
+        let (mut staged, staged_name) =
+            create_staging_file_at(stage_dir.fd.as_raw_fd(), &mut seq).unwrap();
+        staged.write_all(b"IN_FLIGHT_SECRET=1\n").unwrap();
+        let status = String::from_utf8(
+            std::process::Command::new("git")
+                .args(["status", "--porcelain"])
+                .current_dir(&dst)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        assert!(status.trim().is_empty(), "staging file must stay outside worktree: {status:?}");
+        drop(staged);
+        unlink_at(stage_dir.fd.as_raw_fd(), &staged_name);
+
+        // 2. Directly exercise `stage_and_publish_file` when a competing final
+        //    `.env` already exists (bypassing any early existence check) -> must
+        //    return `AlreadyExists`, preserve the competing file, and clean up staging.
+        fs::write(dst.join(".env"), "COMPETING_USER_EDIT\n").unwrap();
+        let src_file = File::open(repo.join(".env")).unwrap();
+        let leaf = CString::new(".env").unwrap();
+        let outcome = stage_and_publish_file(
+            stage_dir.fd.as_raw_fd(),
+            dst_pinned.fd.as_raw_fd(),
+            &leaf,
+            src_file,
+            1024,
+            0o600,
+            &mut seq,
+        );
+        assert!(matches!(outcome, StagePublishOutcome::AlreadyExists));
+        assert_eq!(
+            fs::read_to_string(dst.join(".env")).unwrap(),
+            "COMPETING_USER_EDIT\n",
+            "exclusive linkat must leave competing final file untouched"
+        );
+        // Drop `stage_dir` and confirm no sibling staging dir remains on disk.
+        let stage_dir_name = stage_dir.name.to_string_lossy().into_owned();
+        drop(stage_dir);
+        assert!(
+            !root.join(&stage_dir_name).exists(),
+            "empty sibling staging directory should be cleaned up on drop"
+        );
+
+        // 3. Raw-byte `git_check_ignored_batch_fd` does NOT collapse invalid
+        //    UTF-8 bytes (`0xff`) onto a valid `U+FFFD` sibling filename.
+        let raw_git = root.join("raw-git-mock");
+        fs::write(&raw_git, "#!/bin/sh\nprintf 'bad-\\377.env\\0'\nexit 0\n").unwrap();
+        fs::set_permissions(&raw_git, fs::Permissions::from_mode(0o755)).unwrap();
+        let mock_tool = Tool::new("git", Some(raw_git.to_string_lossy().into_owned()), resolver());
+        let bad_bytes = PathBuf::from(OsStr::from_bytes(b"bad-\xff.env"));
+        let replacement_char = PathBuf::from("bad-\u{FFFD}.env");
+        let ignored = git_check_ignored_batch_fd(
+            &mock_tool,
+            dst_pinned.fd.as_raw_fd(),
+            &[bad_bytes.clone(), replacement_char.clone()],
+        )
+        .unwrap();
+        assert!(ignored.contains(&bad_bytes), "raw non-UTF-8 path must match exact bytes");
+        assert!(
+            !ignored.contains(&replacement_char),
+            "valid U+FFFD sibling must NEVER collide with raw 0xff bytes"
+        );
     }
 
     #[test]

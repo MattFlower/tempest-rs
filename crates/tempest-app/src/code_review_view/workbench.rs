@@ -1405,13 +1405,40 @@ impl CodeReviewView {
         );
     }
 
+    /// Why "Address in New Session" is disabled, or `None` when the pull
+    /// request is checked out locally and not known to be behind its head.
+    pub(super) fn address_critique_disabled_reason(
+        &self,
+    ) -> Option<guide_ui::AddressDisabledReason> {
+        let local = match &self.detail {
+            Some(Ok(detail)) => detail.local.as_ref(),
+            _ => None,
+        };
+        match local.and_then(|local| local.worktree_path.as_ref().map(|_| local.up_to_date)) {
+            None => Some(guide_ui::AddressDisabledReason::NotCheckedOut),
+            Some(Some(false)) => Some(guide_ui::AddressDisabledReason::CheckoutBehind),
+            Some(Some(true) | None) => None,
+        }
+    }
+
     /// Start a new agent session in the pull request's worktree, with the
     /// guide's agent, to check a critique finding and fix it.
     pub(super) fn address_critique(&mut self, finding: CritiqueFinding, cx: &mut Context<Self>) {
         let (Some(worktree), Some(Ok(detail))) = (self.local_worktree_path(), &self.detail) else {
             return self.show_toast("Check out the pull request first.", true, cx);
         };
-        let prompt = review::critique_fix_prompt(detail, &finding);
+        if detail.local.as_ref().and_then(|local| local.up_to_date) == Some(false) {
+            return self.show_toast(
+                "Update this checkout to the pull request's latest commit first.",
+                true,
+                cx,
+            );
+        }
+        let stale_guide = self
+            .workbench
+            .loaded_guide()
+            .is_some_and(|guide| guide_ui::is_stale(guide, &self.current_head_oid()));
+        let prompt = review::critique_fix_prompt(detail, &finding, stale_guide);
         let kind = match self.workbench.agent() {
             ReviewAgentKind::Claude => PaneTabKind::Claude,
             ReviewAgentKind::Codex => PaneTabKind::Codex,
@@ -1422,9 +1449,10 @@ impl CodeReviewView {
             kind,
             label: format!("PR #{} fix", detail.number),
             pr: review_sessions::pr_key(&detail.owner, &detail.repo, detail.number),
-            follow_up: review::agent_follow_up(&prompt),
+            follow_up: String::new(),
             prompt,
             fresh: true,
+            link_session: false,
         });
     }
 
@@ -1987,6 +2015,7 @@ impl CodeReviewView {
         let view = self.weak_self.clone();
         let (tab_view, answer_view, interdiff_view, close_view) =
             (view.clone(), view.clone(), view.clone(), view);
+        let address_disabled = self.address_critique_disabled_reason();
         let callbacks = PostPassCallbacks {
             on_select_tab: Rc::new(move |tab, _, cx: &mut App| {
                 let _ = tab_view.update(cx, |this, cx| this.reveal_post_pass(tab, cx));
@@ -2015,12 +2044,13 @@ impl CodeReviewView {
                         .update(cx, |this, cx| this.add_critique_to_review(finding, window, cx));
                 }) as guide_ui::CritiqueAction
             }),
-            on_address: self.local_worktree_path().is_some().then(|| {
+            on_address: address_disabled.is_none().then(|| {
                 let view = self.weak_self.clone();
                 Rc::new(move |finding, _: &mut Window, cx: &mut App| {
                     let _ = view.update(cx, |this, cx| this.address_critique(finding, cx));
                 }) as guide_ui::CritiqueAction
             }),
+            address_disabled,
             address_agent: self.workbench.agent().display_name().into(),
         };
         Some(

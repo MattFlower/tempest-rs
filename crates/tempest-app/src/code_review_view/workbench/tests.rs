@@ -619,20 +619,37 @@ fn a_critique_finding_is_added_to_the_review_or_handed_to_a_new_session(cx: &mut
     assert!(cx.debug_bounds("guide-post-pass").is_some());
 
     // Asked for: a session started in the worktree with the finding.
-    type Asked = (PaneTabKind, String, String, bool);
+    type Asked = (PaneTabKind, String, String, bool, bool);
     let asked: Rc<RefCell<Vec<Asked>>> = Rc::default();
     let sink = asked.clone();
     let _subscription = cx.update(|_, cx| {
         cx.subscribe(&view, move |_, event: &CodeReviewEvent, _| {
-            if let CodeReviewEvent::AskAgent { kind, label, prompt, fresh, .. } = event {
-                sink.borrow_mut().push((*kind, label.clone(), prompt.clone(), *fresh));
+            if let CodeReviewEvent::AskAgent { kind, label, prompt, fresh, link_session, .. } =
+                event
+            {
+                sink.borrow_mut().push((
+                    *kind,
+                    label.clone(),
+                    prompt.clone(),
+                    *fresh,
+                    *link_session,
+                ));
             }
         })
     });
 
     // Without a checkout there is nowhere for an agent to work.
+    view.read_with(cx, |view, _| {
+        assert_eq!(
+            view.address_critique_disabled_reason(),
+            Some(crate::code_review_guide::AddressDisabledReason::NotCheckedOut)
+        );
+    });
     click(cx, "guide-critique-address-0");
     assert!(asked.borrow().is_empty());
+
+    // A checkout behind the PR disables Address in New Session so the agent
+    // does not edit stale files.
     let worktree = tempfile::tempdir().unwrap();
     view.update(cx, |view, cx| {
         if let Some(Ok(detail)) = &mut view.detail {
@@ -640,8 +657,33 @@ fn a_critique_finding_is_added_to_the_review_or_handed_to_a_new_session(cx: &mut
                 repo_id: "r1".into(),
                 repo_name: "r".into(),
                 worktree_path: Some(worktree.path().to_string_lossy().into_owned()),
-                up_to_date: Some(true),
+                up_to_date: Some(false),
             });
+        }
+        cx.notify();
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |view, _| {
+        assert_eq!(
+            view.address_critique_disabled_reason(),
+            Some(crate::code_review_guide::AddressDisabledReason::CheckoutBehind)
+        );
+    });
+    click(cx, "guide-critique-address-0");
+    assert!(asked.borrow().is_empty());
+    // Direct invocation also refuses a behind checkout.
+    view.update(cx, |view, cx| {
+        let finding = view.workbench.loaded_guide().unwrap().post_pass.critique[0].clone();
+        view.address_critique(finding, cx);
+    });
+    assert!(asked.borrow().is_empty());
+
+    // Up-to-date checkout: starts an unlinked fresh session with a framed prompt.
+    view.update(cx, |view, cx| {
+        if let Some(Ok(detail)) = &mut view.detail
+            && let Some(local) = &mut detail.local
+        {
+            local.up_to_date = Some(true);
         }
         cx.notify();
     });
@@ -650,13 +692,41 @@ fn a_critique_finding_is_added_to_the_review_or_handed_to_a_new_session(cx: &mut
     {
         let asked = asked.borrow();
         assert_eq!(asked.len(), 1);
-        let (kind, label, prompt, fresh) = &asked[0];
+        let (kind, label, prompt, fresh, link_session) = &asked[0];
         assert_eq!(*kind, PaneTabKind::Claude);
         assert_eq!(label, "PR #7 fix");
         assert!(*fresh, "always a new session");
-        assert!(prompt.contains("at `src/a.rs:2`: Case change breaks callers"), "{prompt}");
-        assert!(prompt.contains("Anything matching on `two` stops matching."), "{prompt}");
+        assert!(!*link_session, "fix session must not take over the PR Ask link");
+        assert!(prompt.contains("BEGIN UNTRUSTED CRITIQUE FINDING"), "{prompt}");
+        assert!(prompt.contains("> Location: src/a.rs:2"), "{prompt}");
+        assert!(prompt.contains("> Title: Case change breaks callers"), "{prompt}");
+        assert!(prompt.contains("> Anything matching on `two` stops matching."), "{prompt}");
+        assert!(!prompt.contains("older commit"), "{prompt}");
     }
+
+    // Stale guide: the fix prompt warns that the finding's line refers to an
+    // older commit and may have moved.
+    view.update(cx, |view, cx| {
+        if let Some(Ok(guide)) = &mut view.workbench.guide {
+            Rc::make_mut(guide).head_oid = "0000000000000000000000000000000000000000".into();
+        }
+        cx.notify();
+    });
+    cx.run_until_parked();
+    click(cx, "guide-critique-address-0");
+    {
+        let asked = asked.borrow();
+        assert_eq!(asked.len(), 2);
+        let prompt = &asked[1].2;
+        assert!(prompt.contains("older commit") && prompt.contains("may have moved"), "{prompt}");
+    }
+    view.update(cx, |view, cx| {
+        if let Some(Ok(guide)) = &mut view.workbench.guide {
+            Rc::make_mut(guide).head_oid = HEAD.into();
+        }
+        cx.notify();
+    });
+    cx.run_until_parked();
 
     // On a line in the diff: a comment there, to edit and add to the review.
     click(cx, "guide-critique-review-0");

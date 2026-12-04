@@ -15,6 +15,8 @@ here. `PORTING.md` has the full account of what was carried over and how.
 
 ### Fixed
 
+- **Address in New Session** in Code Review's **AI Critique** used to replace the pull request's Ask session, so later Ask questions went to the fix agent instead; fix sessions are now kept separate from the pull request's linked session in `review-sessions.json`. The button is now disabled with a tooltip while the local checkout is behind the pull request's latest commit, and the prompt it sends frames the critique finding as untrusted material to check against the code rather than instructions and warns when the guide was built for an older commit whose lines may have moved.
+
 ### Changed
 
 ### Removed

@@ -156,6 +156,20 @@ impl VcsProvider for GitProvider {
         self.run(args, &self.repo_path).map(drop)
     }
 
+    fn create_worktree_from_base(
+        &self,
+        name: &str,
+        at_path: &Path,
+        base_branch: Option<&str>,
+    ) -> Result<(), VcsError> {
+        let at_path = path_str(at_path);
+        let args: Vec<&str> = match base_branch {
+            Some(base) => vec!["worktree", "add", at_path, "-b", name, base],
+            None => vec!["worktree", "add", at_path, "-b", name],
+        };
+        self.run(&args, &self.repo_path).map(drop)
+    }
+
     fn create_worktree_at_ref(
         &self,
         _name: &str,

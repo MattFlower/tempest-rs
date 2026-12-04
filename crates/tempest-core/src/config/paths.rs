@@ -127,6 +127,13 @@ paths! {
     review_cache_dir => "review-cache";
     /// Local-only beta telemetry for Code Review comprehension work.
     review_telemetry_file => "review-telemetry.jsonl";
+    /// Scheduled Work definitions (Tempest 3's own file, separate from tempest2).
+    schedules_file => "schedules.json";
+    /// Scheduled Work runtime directory (history, locks, launchd logs).
+    schedules_dir => "schedules";
+    schedule_history_file => "schedules", "history.jsonl";
+    schedule_locks_dir => "schedules", "locks";
+    schedule_logs_dir => "schedules", "logs";
 }
 
 /// The user's home directory.

@@ -385,8 +385,9 @@ impl AppView {
         }
         self.code_review_open = open;
         if open {
-            // The two cover the same place: one at a time.
+            // These cover the same place: one at a time.
             self.worktree_manager = None;
+            self.scheduled_work = None;
             // Out of the tab behind, which would go on taking the keys.
             self.focus.focus(window, cx);
         } else {
@@ -1212,6 +1213,7 @@ mod tests {
                     address: "t-review".to_owned(),
                     worktree: worktree.clone(),
                     kind: "claude".to_owned(),
+                    pid: None,
                     state: Some("idle".to_owned()),
                     labelled_at: 0,
                     turn: 1,

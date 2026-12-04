@@ -931,6 +931,84 @@ impl WorktreeManager {
         Ok(created)
     }
 
+    /// Create a new worktree with a fresh branch named `name`, starting from
+    /// `base_branch` (or the repository's current HEAD when `None`), copy any
+    /// `.worktreeinclude` files, and run the repository's prepare script.
+    pub fn create_worktree_from_base(
+        &mut self,
+        repo_id: &str,
+        name: &str,
+        base_branch: Option<&str>,
+    ) -> Result<CreatedWorktree, VcsError> {
+        if !is_valid_worktree_name(name) {
+            return Err(VcsError::new("Name contains invalid characters"));
+        }
+        if base_branch.is_some_and(|branch| branch.starts_with('-') || branch.is_empty()) {
+            return Err(VcsError::new("That is not a branch's name"));
+        }
+        let entry = self.entry(repo_id).ok_or_else(|| VcsError::new("Repository not found"))?;
+        let repo_path = entry.repo.path.clone();
+        let provider = entry.provider.clone();
+        let root = self.worktree_root(&repo_path).join(name);
+        if let Some(parent) = root.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| VcsError::new(error.to_string()))?;
+        }
+        let src_pinned = open_pinned_dir(Path::new(&repo_path));
+        let pre_existing_gitdirs = src_pinned
+            .as_ref()
+            .ok()
+            .filter(|_| provider.vcs_type() == VcsType::Git)
+            .and_then(snapshot_git_worktree_dirs);
+        let parent_pinned = root
+            .parent()
+            .ok_or_else(|| "missing worktree parent".to_owned())
+            .and_then(open_pinned_dir);
+        let reserved_dst: Result<PinnedDir, String> = match &parent_pinned {
+            Ok(parent) => match parent.reserve_empty_child(OsStr::new(name)) {
+                Ok(Some(reserved)) => Ok(reserved),
+                Ok(None) => Err(
+                    "destination directory already existed before creation; skipped .worktreeinclude for safety"
+                        .to_owned(),
+                ),
+                Err(err) => {
+                    Err(format!("could not reserve destination directory before creation: {err}"))
+                }
+            },
+            Err(err) => Err(err.clone()),
+        };
+        let expected_dir_id: Result<DirIdentity, String> =
+            reserved_dst.as_ref().map(PinnedDir::id).map_err(Clone::clone);
+        if let Err(err) = provider.create_worktree_from_base(name, &root, base_branch) {
+            drop(reserved_dst);
+            if expected_dir_id.is_ok()
+                && let Ok(parent) = &parent_pinned
+            {
+                parent.remove_empty_child(OsStr::new(name));
+            }
+            return Err(err);
+        }
+        let dst_pinned = parent_pinned.and_then(|parent| {
+            parent
+                .open_child(OsStr::new(name))
+                .map_err(|e| format!("destination worktree not found inside pinned root: {e}"))
+        });
+        let created = self.finish_created_worktree(
+            repo_id,
+            &repo_path,
+            provider,
+            name,
+            &root,
+            src_pinned,
+            dst_pinned,
+            None,
+            expected_dir_id,
+            pre_existing_gitdirs,
+            CreateWorktreeOptions::default(),
+        );
+        drop(reserved_dst);
+        Ok(created)
+    }
+
     /// Give a worktree a title to be shown by in place of its name, or with
     /// `None` take it away. Nothing about the worktree itself changes. An
     /// agent's title does not replace one a person chose.

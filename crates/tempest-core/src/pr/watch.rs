@@ -16,7 +16,7 @@ use serde_json::Value;
 
 use super::Tools;
 use super::review::{self, CheckState, Detail, DetailState, MergeMethod, Mergeable};
-use crate::config::{Paths, read_json, to_pretty_json, write_atomic};
+use crate::config::{Paths, PrDefaultsConfig, read_json, to_pretty_json, write_atomic};
 use crate::time::parse_iso8601;
 use crate::types::VcsType;
 
@@ -103,6 +103,26 @@ impl Watch {
         }
     }
 
+    /// A watch for a pull request first seen, as Settings has it, when
+    /// [`takes_defaults`] says so.
+    pub fn from_defaults(
+        defaults: &PrDefaultsConfig,
+        agent_id: Option<String>,
+        worktree_path: Option<String>,
+        now_iso: String,
+    ) -> Watch {
+        let mut watch = Watch {
+            merge_when_ready: defaults.merge_when_ready == Some(true),
+            auto_archive: defaults.auto_archive == Some(true),
+            worktree_path,
+            ..Watch::default()
+        };
+        if defaults.auto_fix == Some(true) {
+            watch.enable_auto_fix(agent_id, now_iso);
+        }
+        watch
+    }
+
     /// Nothing more is to be done about it.
     pub fn finish(&mut self) {
         self.finished = true;
@@ -146,6 +166,25 @@ impl WatchStore {
     pub fn entry(&mut self, url: &str) -> &mut Watch {
         self.prs.entry(url.to_owned()).or_default()
     }
+}
+
+/// Whether a pull request Tempest has not watched before is to be watched
+/// as Settings says from the start: it is open (or a draft), it is the signed-in
+/// user's own, and it was opened after the defaults were turned on, so
+/// that turning them on does not reach back to pull requests already
+/// open.
+pub fn takes_defaults(defaults: &PrDefaultsConfig, detail: &Detail, viewer: Option<&str>) -> bool {
+    let opened_since = match (
+        defaults.since.as_deref().and_then(parse_iso8601),
+        parse_iso8601(&detail.created_at),
+    ) {
+        (Some(since), Some(created)) => created >= since,
+        _ => false,
+    };
+    defaults.any_on()
+        && opened_since
+        && matches!(detail.state, DetailState::Open | DetailState::Draft)
+        && viewer.is_some_and(|viewer| viewer.eq_ignore_ascii_case(&detail.author))
 }
 
 /// One comment in a review thread.
@@ -1327,5 +1366,69 @@ mod tests {
         assert_eq!(again.get(url), store.get(url));
         assert!(again.get(url).is_active());
         assert_eq!(again.get("https://github.com/o/r/pull/2"), Watch::default());
+    }
+
+    fn defaults(since: &str) -> PrDefaultsConfig {
+        PrDefaultsConfig {
+            auto_fix: Some(true),
+            merge_when_ready: Some(true),
+            auto_archive: None,
+            since: Some(since.into()),
+        }
+    }
+
+    #[test]
+    fn only_new_open_pull_requests_of_ones_own_take_the_defaults() {
+        let on = defaults("2026-12-04T10:00:00.000Z");
+        let mut pr = detail(DetailState::Open, &[]);
+        pr.created_at = "2026-12-04T10:05:00Z".into();
+        assert!(takes_defaults(&on, &pr, Some("me")));
+        assert!(takes_defaults(&on, &pr, Some("ME")));
+        // Someone else's, or nobody known to be signed in.
+        assert!(!takes_defaults(&on, &pr, Some("someone")));
+        assert!(!takes_defaults(&on, &pr, None));
+        // Opened before the defaults were turned on.
+        let mut old = pr.clone();
+        old.created_at = "2026-12-04T09:59:59Z".into();
+        assert!(!takes_defaults(&on, &old, Some("me")));
+        let mut draft = pr.clone();
+        draft.state = DetailState::Draft;
+        assert!(takes_defaults(&on, &draft, Some("me")));
+        // Already merged.
+        let mut merged = pr.clone();
+        merged.state = DetailState::Merged;
+        assert!(!takes_defaults(&on, &merged, Some("me")));
+        // Nothing on, or no time to go by.
+        assert!(!takes_defaults(&PrDefaultsConfig::default(), &pr, Some("me")));
+        let unstamped = PrDefaultsConfig { since: None, ..on.clone() };
+        assert!(!takes_defaults(&unstamped, &pr, Some("me")));
+    }
+
+    #[test]
+    fn a_watch_from_defaults_has_what_settings_turned_on() {
+        let watch = Watch::from_defaults(
+            &defaults("2026-12-04T10:00:00.000Z"),
+            Some("agent-1".into()),
+            Some("/w".into()),
+            "2026-12-04T10:06:00.000Z".into(),
+        );
+        assert!(watch.auto_fix && watch.merge_when_ready && !watch.auto_archive);
+        assert_eq!(watch.agent_id.as_deref(), Some("agent-1"));
+        assert_eq!(watch.worktree_path.as_deref(), Some("/w"));
+        assert_eq!(watch.fix_since.as_deref(), Some("2026-12-04T10:06:00.000Z"));
+        assert!(watch.is_active());
+    }
+
+    #[test]
+    fn the_defaults_clock_starts_with_the_first_one_on_and_stops_with_the_last_off() {
+        let mut defaults = PrDefaultsConfig::default();
+        defaults.set(|d| &mut d.auto_fix, true, "t1".into());
+        assert_eq!(defaults.since.as_deref(), Some("t1"));
+        defaults.set(|d| &mut d.merge_when_ready, true, "t2".into());
+        assert_eq!(defaults.since.as_deref(), Some("t1"));
+        defaults.set(|d| &mut d.auto_fix, false, "t3".into());
+        assert_eq!(defaults.since.as_deref(), Some("t1"));
+        defaults.set(|d| &mut d.merge_when_ready, false, "t4".into());
+        assert_eq!(defaults, PrDefaultsConfig::default());
     }
 }

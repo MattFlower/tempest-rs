@@ -14,6 +14,8 @@
 //! callers run it off the main thread. No GPUI.
 
 pub mod decide;
+pub mod eval;
+pub mod page;
 pub mod prompt;
 pub mod scope;
 

@@ -51,6 +51,13 @@ results worse, and deletion costs recall).
 - `tempest-control/src/review.rs`: what agents are offered. `run` (the
   installed agents, the user's settings and Keychain), `report_json`, the two
   MCP tools and the instruction text.
+- `tempest-app/src/app_view/change_review.rs`: the commands Review Changes
+  and Show Last Change Review. The review runs on a background thread; the
+  report is written as Markdown (`change_review/page.rs`) beside the saved
+  report and opened in the Markdown viewer if its worktree is still the one in
+  front. One review per worktree at a time, across windows. No request is
+  passed (the app does not know what the change was for), so missing
+  requirements are not looked for from here.
 
 ## Reviewers
 
@@ -110,9 +117,42 @@ TEMPEST_CONFIG_DIR=<scratch> TEMPEST_KEYCHAIN_SERVICE=tempest3-review-scratch \
   ./target/debug/tempest review --request-file request.txt
 ```
 
+## Measuring it
+
+`crates/tempest-core/examples/review_eval.rs` runs Change Review on changes
+whose defects are known and prints what the author would have been shown
+(grading is `change_review/eval.rs`). Run it before and after any change to
+the prompt, the severity table, the cap or the tiers, and decide by the
+numbers:
+
+```sh
+cargo run --release -p tempest-core --example review_eval -- \
+    --cases ~/code/limitless/evals/review/cases.json --repo ~/code/limitless \
+    --out <scratch dir> --split dev --jobs 2
+```
+
+- **Cases** are Limitless's review cases: a base and head commit, the request,
+  and for `real` cases the adjudicated defects (file and line range). A finding
+  is a defect when it names the same file and a line within five of the
+  defect's. `evals/change-review/tempest-cases.json` holds a few merged
+  Tempest pull requests, unaudited: use them to see how much is shown, not to
+  count false blocks.
+- **Held-out cases are never loaded.** They exist to check a decision once,
+  and anything tuned on them stops being a check. Decide on `--split dev`.
+- **What it reports:** required defects under Must fix, shown at all, and
+  reported at all (the gaps are what pairing and the filter cost); on clean
+  changes, reviews with a Must fix (false blocks) and findings shown per
+  review; with `--repeats N`, how often the same defect got the same severity.
+- **Each case runs in a scratch repository** made from its two commits alone,
+  with `evals/` removed, so reviewers cannot read the answers or the commits
+  that later fixed the defects.
+- **Cost:** every review is two real agent runs of several minutes. `--limit`
+  and `--ids` keep a run small; reports are saved as they finish, so a stopped
+  run resumes, and `--grade-only` regrades what is saved without running
+  anything. The whole dev split is 49 cases.
+
 ## Not built yet
 
-Re-review of only the fix, a pane that shows findings in the app, a
-measurement harness (recall on known escapes, findings on clean changes,
-severity agreement across repeats), SSH hosts, Jujutsu workspaces without a
-colocated git repository.
+Re-review of only the fix, actions on a finding in the app (open its line,
+send it to an agent), a request for reviews started in the app, SSH hosts,
+Jujutsu workspaces without a colocated git repository.

@@ -176,6 +176,45 @@ fn antigravity_reviews_only_when_named() {
 }
 
 #[test]
+fn a_review_has_a_page_and_a_worktree_has_a_latest_review() {
+    let agents = Agents::new();
+    let found = review(json!([
+        finding("Number <b>lost</b> in `total`", 20, "wrong_result", "normal_use"),
+        finding("Odd spacing", 20, "style", "normal_use"),
+    ]));
+    agents.install("claude", &found, &json!({ "pairs": [{ "a": "A1", "b": "B1" }] }), 0);
+    let repo = repository();
+    let paths = Paths::new(agents.dir.path().join("data"));
+    let worktree = repo.path().to_string_lossy().into_owned();
+    assert!(page::latest_report(&paths, &worktree).is_none());
+
+    let first = agents.review(repo.path(), &ReviewRequest::default()).unwrap();
+    let text = page::report_markdown(&first);
+    assert!(text.contains("## Must fix (1)"), "{text}");
+    // Reviewers' words are text, not markup.
+    assert!(text.contains(r"Number &lt;b>lost&lt;/b> in \`total\`"), "{text}");
+    assert!(text.contains("`src/lib.rs:20`"));
+    assert!(text.contains("~~~~~~\nline twenty\n~~~~~~"), "{text}");
+    // What was withheld is counted and not listed.
+    assert!(text.contains("## Not shown\n\n2 style."), "{text}");
+    assert!(!text.contains("Odd spacing"));
+    let saved = page::save_page(&paths, &first).unwrap();
+    assert_eq!(std::fs::metadata(&saved).unwrap().permissions().mode() & 0o777, 0o600);
+    assert!(saved.ends_with(format!("change-reviews/{}.md", first.id)));
+
+    // The newest review of this worktree, and of no other.
+    let later = ReviewRequest { id: Some("cr-later"), ..Default::default() };
+    let mut second = agents.review(repo.path(), &later).unwrap();
+    second.created_at_ms = first.created_at_ms + 1;
+    save_report(&paths, &second).unwrap();
+    assert_eq!(page::latest_report(&paths, &worktree).unwrap().id, "cr-later");
+    assert!(page::latest_report(&paths, "/somewhere/else").is_none());
+
+    let clean = ReviewReport { findings: Vec::new(), ..first };
+    assert!(page::report_markdown(&clean).contains("**No findings.**"));
+}
+
+#[test]
 fn a_clean_change_gets_an_empty_report() {
     let agents = Agents::new();
     agents.install("claude", &review(json!([])), &NO_PAIRS(), 0);

@@ -1032,8 +1032,15 @@ impl AppCore {
     }
 
     pub(super) fn is_path_in_deleting_worktree(&self, path: &str) -> bool {
+        if self.keep_deleting_worktrees.is_empty() {
+            return false;
+        }
         let p = std::path::Path::new(path);
-        self.keep_deleting_worktrees.iter().any(|wt| wt == path || p.starts_with(wt))
+        let canon = Self::canonicalize_or_ancestor(p);
+        self.keep_deleting_worktrees.iter().any(|wt| {
+            wt == path
+                || Self::path_inside_worktree(p, canon.as_deref(), wt, &self.worktree_canon_cache)
+        })
     }
 
     pub(super) fn worktree_editor_epoch(
@@ -1044,6 +1051,106 @@ impl AppCore {
             .entry(worktree_path.to_owned())
             .or_insert_with(|| Arc::new(std::sync::atomic::AtomicU64::new(0)))
             .clone()
+    }
+
+    /// Canonicalize `path`, falling back to canonicalizing the nearest existing
+    /// ancestor and re-attaching the remaining components (for new/unsaved files
+    /// inside a symlinked directory such as `/var` vs `/private/var` on macOS).
+    fn canonicalize_or_ancestor(path: &std::path::Path) -> Option<std::path::PathBuf> {
+        if let Ok(c) = std::fs::canonicalize(path) {
+            return Some(c);
+        }
+        let mut tail = Vec::new();
+        let mut cur = path;
+        while let Some(parent) = cur.parent() {
+            if let Some(name) = cur.file_name() {
+                tail.push(name.to_os_string());
+            }
+            if let Ok(mut canon) = std::fs::canonicalize(parent) {
+                for comp in tail.into_iter().rev() {
+                    canon.push(comp);
+                }
+                return Some(canon);
+            }
+            cur = parent;
+        }
+        None
+    }
+
+    fn path_inside_worktree(
+        target_path: &std::path::Path,
+        canon_target: Option<&std::path::Path>,
+        wt_path: &str,
+        canon_cache: &HashMap<String, std::path::PathBuf>,
+    ) -> bool {
+        if tempest_core::hosts::is_host_path(wt_path) {
+            return false;
+        }
+        let wt_root = std::path::Path::new(wt_path);
+        if target_path.starts_with(wt_root) {
+            return true;
+        }
+        if let Some(canon_file) = canon_target {
+            if let Some(canon_wt) = canon_cache.get(wt_path) {
+                return canon_file.starts_with(canon_wt);
+            }
+            if let Ok(canon_wt) = std::fs::canonicalize(wt_root) {
+                return canon_file.starts_with(&canon_wt);
+            }
+        }
+        false
+    }
+
+    /// Return `(worktree_epoch, (paths, worktree_path))` guards for BOTH the
+    /// tab's owning worktree and any known local worktree whose directory
+    /// contains `file_path` (sorted and deduped for canonical lock order).
+    pub(super) fn worktree_guards_for_local_file(
+        &mut self,
+        owner_worktree: Option<&str>,
+        file_path: &str,
+    ) -> Vec<(Arc<std::sync::atomic::AtomicU64>, (Paths, String))> {
+        let mut targets: Vec<String> = Vec::new();
+        if let Some(wt) = owner_worktree
+            && !tempest_core::hosts::is_host_path(wt)
+        {
+            targets.push(wt.to_owned());
+        }
+        let target_path = std::path::Path::new(file_path);
+        let canon_target = Self::canonicalize_or_ancestor(target_path);
+        let candidates = self
+            .worktrees
+            .values()
+            .flatten()
+            .map(|wt| wt.path.as_str())
+            .chain(
+                self.fan_out_runs
+                    .iter()
+                    .flat_map(|run| run.contestants.iter().map(|c| c.worktree_path.as_str())),
+            )
+            .chain(self.worktree_editor_epochs.keys().map(|s| s.as_str()))
+            .chain(self.keep_deleting_worktrees.iter().map(|s| s.as_str()));
+        let matching_wts: Vec<String> = candidates
+            .filter(|wt_path| {
+                Self::path_inside_worktree(
+                    target_path,
+                    canon_target.as_deref(),
+                    wt_path,
+                    &self.worktree_canon_cache,
+                )
+            })
+            .map(str::to_owned)
+            .collect();
+        targets.extend(matching_wts);
+        targets.sort();
+        targets.dedup();
+        let paths = self.paths.clone();
+        targets
+            .into_iter()
+            .map(|wt| {
+                let epoch = self.worktree_editor_epoch(&wt);
+                (epoch, (paths.clone(), wt))
+            })
+            .collect()
     }
 
     /// Snapshot cross-thread dirty + change-epoch watches (plus per-tab baseline
@@ -1074,11 +1181,16 @@ impl AppCore {
                 }
             }
         }
-        let wt_root = std::path::Path::new(worktree_path);
         for (tab_id, ed) in &self.editors {
             if !seen.contains(tab_id) {
                 let editor = ed.read(cx);
-                if editor.path().starts_with(wt_root) {
+                let canon_file = Self::canonicalize_or_ancestor(editor.path());
+                if Self::path_inside_worktree(
+                    editor.path(),
+                    canon_file.as_deref(),
+                    worktree_path,
+                    &self.worktree_canon_cache,
+                ) {
                     let (dirty, epoch_atom, epoch) = editor.change_watch();
                     baseline_epochs.insert(tab_id.clone(), epoch);
                     watches.push((dirty, epoch_atom, epoch));

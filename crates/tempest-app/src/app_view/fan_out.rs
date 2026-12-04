@@ -4171,8 +4171,9 @@ mod tests {
         std::fs::write(Path::new(&wt_a).join("wip.txt"), "existing dirty file\n").unwrap();
         let file_path = Path::new(&wt_a).join("notes.txt").to_string_lossy().into_owned();
 
-        // Open a detached window on `wt_a` with a selected shell tab AND an
-        // UNSELECTED, UNMATERIALIZED built-in editor tab for `notes.txt`!
+        // Open a detached window owned by `wt_b` (a DIFFERENT worktree!) holding
+        // a selected shell tab AND an UNSELECTED, UNMATERIALIZED built-in editor
+        // tab whose file path points inside `wt_a` (`wt_a/notes.txt`).
         let shell_tab = PaneTab::new(PaneTabKind::Shell, "Shell".to_owned());
         let mut bg_editor_tab = PaneTab::new(PaneTabKind::Editor, "notes.txt".to_owned());
         bg_editor_tab.editor_file_path = Some(file_path.clone());
@@ -4188,7 +4189,7 @@ mod tests {
             c.terminals.clear();
             c.hosted.clear();
             c.open_new_window(
-                super::super::core::WindowInit::detached_with(wt_a.clone(), det_tree),
+                super::super::core::WindowInit::detached_with(wt_b.clone(), det_tree),
                 None,
                 cx,
             );

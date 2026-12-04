@@ -314,14 +314,12 @@ pub struct EditorView {
     /// Monotonic cross-thread counter bumped on every buffer change and save so
     /// Keep Phase-2 and teardown detect an edit+save sequence that cleared `dirty`.
     change_epoch: Arc<AtomicU64>,
-    /// Optional worktree-level edit/save epoch shared with `AppCore` so Keep
-    /// Phase 2 detects edits/saves across ALL editors in the worktree (including
-    /// tabs materialized after Phase 2 started or closed right after saving).
-    worktree_epoch: Option<Arc<AtomicU64>>,
-    /// `(paths, worktree_path)` for local worktrees so `save()` acquires the
-    /// shared per-worktree lock around the write + `worktree_epoch` bump,
-    /// interlocking strictly with Keep Phase 2's exclusive archive lock.
-    worktree_save_lock: Option<(tempest_core::config::Paths, String)>,
+    /// Worktree-level `(epoch, (paths, worktree_path))` guards for BOTH the
+    /// tab's owning worktree and any known local worktree containing this file,
+    /// sorted by worktree path. Every edit bumps every guard's epoch, and
+    /// `save()` holds the shared per-worktree lock around the local disk write
+    /// + epoch bump, strictly interlocking with Keep Phase 2's exclusive lock.
+    worktree_guards: Vec<(Arc<AtomicU64>, (tempest_core::config::Paths, String))>,
     /// Why the last save or format failed, shown until the next one works.
     notice: Option<String>,
     /// The settings that decide how the file is formatted.
@@ -651,8 +649,7 @@ impl EditorView {
             dirty: false,
             dirty_atom: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             change_epoch: Arc::new(AtomicU64::new(0)),
-            worktree_epoch: None,
-            worktree_save_lock: None,
+            worktree_guards: Vec::new(),
             notice: None,
             vim: None,
             format: None,
@@ -830,8 +827,7 @@ impl EditorView {
             dirty: false,
             dirty_atom: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             change_epoch: Arc::new(AtomicU64::new(0)),
-            worktree_epoch: None,
-            worktree_save_lock: None,
+            worktree_guards: Vec::new(),
             notice: None,
             vim: format
                 .as_ref()
@@ -936,7 +932,7 @@ impl EditorView {
             }
             this.text_revision = this.text_revision.wrapping_add(1);
             this.change_epoch.fetch_add(1, Ordering::AcqRel);
-            if let Some(wt_epoch) = &this.worktree_epoch {
+            for (wt_epoch, _) in &this.worktree_guards {
                 wt_epoch.fetch_add(1, Ordering::AcqRel);
             }
             this.said = None;
@@ -1401,15 +1397,14 @@ impl EditorView {
         (self.dirty_atom.clone(), self.change_epoch.clone(), epoch)
     }
 
-    /// Attach a worktree-level edit/save epoch and optional local save lock so
-    /// edits and saves interlock strictly with Keep Phase-2 worktree deletion.
-    pub fn set_worktree_guard(
+    /// Attach worktree-level edit/save epoch and lock guards for the tab's
+    /// owning worktree and any local worktree containing this file so edits and
+    /// saves interlock strictly with Keep Phase-2 worktree deletion.
+    pub fn set_worktree_guards(
         &mut self,
-        worktree_epoch: Arc<AtomicU64>,
-        worktree_save_lock: Option<(tempest_core::config::Paths, String)>,
+        worktree_guards: Vec<(Arc<AtomicU64>, (tempest_core::config::Paths, String))>,
     ) {
-        self.worktree_epoch = Some(worktree_epoch);
-        self.worktree_save_lock = worktree_save_lock;
+        self.worktree_guards = worktree_guards;
     }
 
     /// Current monotonic change/save epoch for this editor.
@@ -1462,7 +1457,7 @@ impl EditorView {
             self.dirty = true;
             self.dirty_atom.store(true, Ordering::Release);
             self.change_epoch.fetch_add(1, Ordering::AcqRel);
-            if let Some(wt_epoch) = &self.worktree_epoch {
+            for (wt_epoch, _) in &self.worktree_guards {
                 wt_epoch.fetch_add(1, Ordering::AcqRel);
             }
             cx.notify();
@@ -1718,8 +1713,7 @@ impl EditorView {
         let saving = self.saving.clone();
         let conflicts = self.conflicts;
         let initial_window = window.window_handle();
-        let worktree_epoch = self.worktree_epoch.clone();
-        let worktree_save_lock = self.worktree_save_lock.clone();
+        let worktree_guards = self.worktree_guards.clone();
         cx.spawn(async move |this, cx| {
             // One save of a file at a time, in the order they were asked
             // for: a slow one must not land on top of a later one.
@@ -1757,13 +1751,16 @@ impl EditorView {
                             Self::prepared(original, &path, settings.as_ref(), lsp.as_ref(), true);
                         (text, note)
                     };
-                    // Hold the shared per-worktree lock around local disk writes
-                    // + `worktree_epoch` increment so a concurrent Keep Phase-2
-                    // exclusive archive lock either observes the bumped epoch
-                    // and aborts, or blocks this save cleanly keeping `dirty = true`.
-                    let _save_lock = if let Some((paths, wt)) = &worktree_save_lock {
+                    // Hold the shared per-worktree lock for every guarded local
+                    // worktree (both the tab's owner and any worktree containing
+                    // this file) around disk write + epoch increment so a
+                    // concurrent Keep Phase-2 exclusive archive lock either
+                    // observes the bumped epoch and aborts, or blocks this save
+                    // cleanly keeping `dirty = true`.
+                    let mut _save_locks = Vec::with_capacity(worktree_guards.len());
+                    for (_, (paths, wt)) in &worktree_guards {
                         match tempest_core::fan_out::try_acquire_worktree_launch_lock(paths, wt) {
-                            Ok(guard) => Some(guard),
+                            Ok(guard) => _save_locks.push(guard),
                             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                                 return (
                                     text,
@@ -1784,14 +1781,12 @@ impl EditorView {
                                 );
                             }
                         }
-                    } else {
-                        None
-                    };
+                    }
                     let written = store.save_bytes(text.as_bytes(), known.as_ref());
-                    if written.is_ok()
-                        && let Some(wt_epoch) = &worktree_epoch
-                    {
-                        wt_epoch.fetch_add(1, Ordering::AcqRel);
+                    if written.is_ok() {
+                        for (wt_epoch, _) in &worktree_guards {
+                            wt_epoch.fetch_add(1, Ordering::AcqRel);
+                        }
                     }
                     (text, note, written)
                 })

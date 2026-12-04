@@ -3038,10 +3038,8 @@ impl AppView {
                         service: insights_service,
                     })
                 });
-                let worktree_guard = self.selected.clone().map(|wt| {
-                    self.core.update(cx, |core, _| {
-                        (core.worktree_editor_epoch(&wt), core.paths.clone(), wt)
-                    })
+                let worktree_guards = self.core.update(cx, |core, _| {
+                    core.worktree_guards_for_local_file(self.selected.as_deref(), &path)
                 });
                 let ed = cx.new(|cx| {
                     EditorView::open(
@@ -3055,8 +3053,8 @@ impl AppView {
                         cx,
                     )
                 });
-                if let Some((wt_epoch, paths, wt)) = worktree_guard {
-                    ed.update(cx, |ed, _| ed.set_worktree_guard(wt_epoch, Some((paths, wt))));
+                if !worktree_guards.is_empty() {
+                    ed.update(cx, |ed, _| ed.set_worktree_guards(worktree_guards));
                 }
                 ed
             };

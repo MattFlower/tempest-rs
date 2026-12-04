@@ -13,5 +13,8 @@ tempest-hc = { path = "../tempest-hc" }
 thiserror = "2.0.21"
 uuid = { version = "1.29.3", features = ["v4"] }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
+
 [dev-dependencies]
 tempfile = "3.27.0"

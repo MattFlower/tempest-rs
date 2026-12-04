@@ -1742,6 +1742,7 @@ mod tests {
                     session: None,
                     instance: None,
                     created_ms: 0,
+                    pid: None,
                 },
             );
             app.hosted.insert(
@@ -1757,6 +1758,7 @@ mod tests {
                     session: None,
                     instance: None,
                     created_ms: 0,
+                    pid: None,
                 },
             );
             if let Some(fv) = app.fan_out_view.clone() {
@@ -1885,6 +1887,7 @@ mod tests {
                     session: None,
                     instance: None,
                     created_ms: 0,
+                    pid: None,
                 },
             );
         });
@@ -2016,6 +2019,7 @@ mod tests {
                     session: None,
                     instance: None,
                     created_ms: 0,
+                    pid: None,
                 },
             );
         });
@@ -2072,6 +2076,7 @@ mod tests {
                     session: None,
                     instance: None,
                     created_ms: 0,
+                    pid: None,
                 },
             );
             app.submit_dialog(window, cx);
@@ -2628,6 +2633,7 @@ mod tests {
                     session: None,
                     instance: None,
                     created_ms: 0,
+                    pid: None,
                 },
             );
         });

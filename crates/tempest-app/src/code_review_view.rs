@@ -10,6 +10,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use gpui_kit::component::Sizable;
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -26,6 +28,7 @@ use tempest_core::pr::review::{
     FileThreadCounts, FileThreads, ListedPr, Lists, LocalRepo, MergeMethod, Mergeable,
     NewLineComment, PendingReviewComment, PrTriage, ReviewEvent, ReviewThread, ReviewerState,
 };
+use tempest_core::pr::review_sessions::{self, ReviewSessions};
 use tempest_core::pr::review_state::{
     self, FileDigest, FileReviewStatus, InterdiffSummary, PrReviewState, ReviewTelemetryEvent,
 };
@@ -71,8 +74,19 @@ pub enum CodeReviewEvent {
     ShowWorktree(String),
     /// Make a worktree for reviewing a pull request of this repository.
     CheckOut { repo_id: String, slug: String, number: u64 },
-    /// Start an agent in the pull request's worktree with this prompt.
-    AskAgent { worktree: String, kind: PaneTabKind, label: String, prompt: String },
+    /// Ask an agent in the pull request's worktree. The session already
+    /// started for this pull request (`pr`, as `review_sessions::pr_key`
+    /// makes it) is sent `follow_up`, or resumed with it; a new one, or
+    /// any when `fresh`, is started with `prompt`.
+    AskAgent {
+        worktree: String,
+        kind: PaneTabKind,
+        label: String,
+        pr: String,
+        prompt: String,
+        follow_up: String,
+        fresh: bool,
+    },
     /// Open a file from the PR's local worktree in Tempest's editor.
     OpenFile { worktree: String, path: String, line: Option<usize> },
     /// Show a Mermaid diagram (the guide's) in a browser tab.
@@ -203,6 +217,11 @@ pub struct CodeReviewView {
     reviewer: Entity<InputState>,
     /// What to ask an agent about the pull request; empty asks for a review.
     question: Entity<InputState>,
+    /// Which agents already have a session for a pull request, so asking
+    /// again continues it.
+    review_sessions: ReviewSessions,
+    /// Ask in a new session even where one has been started already.
+    ask_fresh: bool,
     busy: Option<&'static str>,
     toast: Option<(String, bool)>,
     toast_count: u64,
@@ -428,6 +447,8 @@ impl CodeReviewView {
             expanded_resolved: Rc::default(),
             reviewer,
             question,
+            review_sessions: ReviewSessions::default(),
+            ask_fresh: false,
             busy: None,
             toast: None,
             toast_count: 0,
@@ -506,6 +527,14 @@ impl CodeReviewView {
         self.config = config;
         self.workbench.agents_resolved = false;
         self
+    }
+
+    /// The sessions started from Code Review, as they now are.
+    pub fn set_review_sessions(&mut self, sessions: ReviewSessions, cx: &mut Context<Self>) {
+        if self.review_sessions != sessions {
+            self.review_sessions = sessions;
+            cx.notify();
+        }
     }
 
     /// Attach the language servers, which make the blast radius exact.
@@ -2973,20 +3002,52 @@ impl CodeReviewView {
                     ("review-ask-pi", "Ask Pi", PaneTabKind::Pi),
                     ("review-ask-antigravity", "Ask Antigravity", PaneTabKind::Antigravity),
                 ];
+                let pr = review_sessions::pr_key(&detail.owner, &detail.repo, detail.number);
+                let linked = self.review_sessions.kinds_for(&pr, &path);
                 for (id, label, kind) in agents {
-                    let (worktree, detail) = (path.clone(), detail.clone());
-                    ask = ask.child(button(id, label).on_click(cx.listener(
-                        move |this, _, window, cx| {
-                            let question = this.question.read(cx).value().to_string();
-                            this.question.update(cx, |input, cx| input.set_value("", window, cx));
-                            cx.emit(CodeReviewEvent::AskAgent {
-                                worktree: worktree.clone(),
-                                kind,
-                                label: format!("PR #{}", detail.number),
-                                prompt: review::agent_prompt(&detail, &question),
-                            });
-                        },
-                    )));
+                    let (worktree, detail, pr) = (path.clone(), detail.clone(), pr.clone());
+                    let name = label.trim_start_matches("Ask ");
+                    let tip = if linked.contains(&kind) && !self.ask_fresh {
+                        format!("Asks the {name} session already started for this pull request")
+                    } else {
+                        format!("Starts {name} in the worktree with the question")
+                    };
+                    ask = ask.child(
+                        button(id, label)
+                            .tooltip(move |window, cx| {
+                                gpui_kit::component::tooltip::Tooltip::new(tip.clone())
+                                    .build(window, cx)
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                let question = this.question.read(cx).value().to_string();
+                                this.question
+                                    .update(cx, |input, cx| input.set_value("", window, cx));
+                                let prompt = review::agent_prompt(&detail, &question);
+                                let follow_up = review::agent_follow_up(&question);
+                                cx.emit(CodeReviewEvent::AskAgent {
+                                    worktree: worktree.clone(),
+                                    kind,
+                                    label: format!("PR #{}", detail.number),
+                                    pr: pr.clone(),
+                                    prompt,
+                                    follow_up,
+                                    fresh: this.ask_fresh,
+                                });
+                            })),
+                    );
+                }
+                // Offered once there is a session that asking would continue.
+                if !linked.is_empty() {
+                    ask = ask.child(
+                        Checkbox::new("review-ask-fresh")
+                            .small()
+                            .checked(self.ask_fresh)
+                            .label("New session")
+                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                this.ask_fresh = *checked;
+                                cx.notify();
+                            })),
+                    );
                 }
                 asking = Some(ask);
             } else {

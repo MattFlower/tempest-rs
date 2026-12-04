@@ -1212,6 +1212,7 @@ mod tests {
                     address: "t-review".to_owned(),
                     worktree: worktree.clone(),
                     kind: "claude".to_owned(),
+                    pid: None,
                     state: Some("idle".to_owned()),
                     labelled_at: 0,
                     turn: 1,

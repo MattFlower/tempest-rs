@@ -28,8 +28,9 @@ use tempest_core::browser::{
     page_may_go_to_confined, path_for_display,
 };
 use tempest_core::markdown::{
-    CLEAR_MARKDOWN_SELECTION_SCRIPT, MARKDOWN_SELECTION_SCRIPT, MarkdownSelection,
-    SelectionMessage, format_selection_prompt, is_same_document_url, selection_summary,
+    CLEAR_MARKDOWN_SELECTION_SCRIPT, MARKDOWN_SCROLL_SCRIPT, MARKDOWN_SELECTION_SCRIPT,
+    MarkdownSelection, ScrollAnchor, SelectionMessage, format_selection_prompt,
+    is_same_document_url, restore_scroll_script, selection_summary,
 };
 use tempest_core::url_utils::{host_of, is_navigable, resolve_omnibox_input};
 
@@ -133,6 +134,12 @@ pub(crate) enum PageEvent {
     /// with WebKit's own frame provenance.
     MarkdownSelection {
         message: SelectionMessage,
+        url: String,
+        is_main_frame: bool,
+    },
+    /// A rendered markdown viewer was scrolled, and this is where to.
+    MarkdownScroll {
+        anchor: ScrollAnchor,
         url: String,
         is_main_frame: bool,
     },
@@ -381,6 +388,9 @@ struct Viewer {
     stamp: Option<(u64, u64)>,
     /// A look at the file is under way.
     checking: bool,
+    /// Where the rendered markdown was last scrolled to, to go back to
+    /// when the file changes and the page is loaded again.
+    scroll: Option<ScrollAnchor>,
 }
 
 impl EventEmitter<BrowserViewEvent> for BrowserView {}
@@ -495,7 +505,8 @@ impl BrowserView {
             *view.markdown_preview_url.borrow_mut() =
                 Some(tempest_core::url_utils::file_url(&preview.to_string_lossy()));
         }
-        view.viewer = Some(Viewer { file, markdown, preview, stamp: None, checking: false });
+        view.viewer =
+            Some(Viewer { file, markdown, preview, stamp: None, checking: false, scroll: None });
         view.check_viewer(window, cx);
         view
     }
@@ -793,6 +804,12 @@ impl BrowserView {
                     && let Some(page) = &self.page
                 {
                     page.run_tempest_script(MARKDOWN_SELECTION_SCRIPT);
+                    page.run_tempest_script(MARKDOWN_SCROLL_SCRIPT);
+                    // A page loaded again after its file changed goes back
+                    // to where it was read.
+                    if let Some(anchor) = self.viewer.as_ref().and_then(|v| v.scroll.as_ref()) {
+                        page.run_tempest_script(&restore_scroll_script(anchor));
+                    }
                     // Development aid for smoke runs: TEMPEST_MARKDOWN_SELECT=<css-selector>
                     // selects that element's text inside the isolated content world and
                     // reports it through the real selection watcher.
@@ -822,6 +839,14 @@ impl BrowserView {
             PageEvent::MarkdownSelection { message, url, is_main_frame } => {
                 if is_main_frame && self.is_expected_markdown_preview(&url) {
                     self.on_markdown_selection(message, window, cx);
+                }
+            }
+            PageEvent::MarkdownScroll { anchor, url, is_main_frame } => {
+                if is_main_frame
+                    && self.is_expected_markdown_preview(&url)
+                    && let Some(viewer) = &mut self.viewer
+                {
+                    viewer.scroll = Some(anchor);
                 }
             }
             PageEvent::Escape => {
@@ -2574,6 +2599,11 @@ impl BrowserView {
             .map(|bar| (bar.selection.clone(), bar.agents.clone(), bar.target.clone()))
     }
 
+    /// Where a markdown viewer will put its page back to when it is loaded again.
+    pub(crate) fn markdown_scroll(&self) -> Option<ScrollAnchor> {
+        self.viewer.as_ref().and_then(|viewer| viewer.scroll.clone())
+    }
+
     pub(crate) fn markdown_ask_notice(&self) -> Option<String> {
         self.markdown_ask.as_ref().and_then(|bar| bar.notice.clone())
     }
@@ -2720,7 +2750,7 @@ mod native {
         WK_OPEN_LINK, WK_OPEN_LINK_NEW_WINDOW, is_download, page_may_go_to,
         page_may_go_to_confined, plan_context_menu,
     };
-    use tempest_core::markdown::{SelectionMessage, is_same_document_url};
+    use tempest_core::markdown::{ScrollAnchor, SelectionMessage, is_same_document_url};
 
     use super::{DownloadReply, PageEvent, PageState};
     use crate::theme;
@@ -3252,6 +3282,12 @@ mod native {
                             if let Some(selection) = SelectionMessage::parse(&text) {
                                 self.tell(PageEvent::MarkdownSelection {
                                     message: selection,
+                                    url: frame_url,
+                                    is_main_frame,
+                                });
+                            } else if let Some(anchor) = ScrollAnchor::parse(&text) {
+                                self.tell(PageEvent::MarkdownScroll {
+                                    anchor,
                                     url: frame_url,
                                     is_main_frame,
                                 });

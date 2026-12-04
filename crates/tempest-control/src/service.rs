@@ -638,7 +638,9 @@ impl Control {
                     &repo.id,
                     (!name.is_empty()).then_some(name.as_str()),
                     &review,
-                    tempest_core::worktree::CreateWorktreeOptions { run_prepare: false },
+                    tempest_core::worktree::CreateWorktreeOptions {
+                        prepare: tempest_core::worktree::PreparePolicy::Skip,
+                    },
                 )
                 .map_err(|error| ControlError::new(400, "workspace_create_failed", error.0))?
         } else if let Some(issue_spec) = from_issue {

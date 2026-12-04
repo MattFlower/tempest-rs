@@ -161,11 +161,17 @@ impl VcsProvider for GitProvider {
         _name: &str,
         at_path: &Path,
         branch: &str,
-        start_point: &str,
+        _start_point: &str,
         head_oid: &str,
     ) -> Result<(), VcsError> {
+        if !crate::pr::review::is_commit_oid(head_oid) {
+            return Err(VcsError::new("Invalid target commit OID for pull request checkout."));
+        }
         let full_branch = format!("refs/heads/{branch}");
         let at_path_str = path_str(at_path);
+        // Disable hooks (`core.hooksPath=/dev/null`) when materializing a PR
+        // checkout so a worktree-relative `core.hooksPath` (e.g. `.githooks`)
+        // can never execute PR-author `post-checkout` code during creation.
         if self.ref_exists(&full_branch)? {
             let rev = format!("{full_branch}^{{commit}}");
             let existing = self.run(&["rev-parse", "--verify", &rev], &self.repo_path)?;
@@ -176,10 +182,67 @@ impl VcsProvider for GitProvider {
                     &existing_oid[..existing_oid.len().min(12)]
                 )));
             }
-            self.run(&["worktree", "add", at_path_str, branch], &self.repo_path).map(drop)
+            self.run(
+                &["-c", "core.hooksPath=/dev/null", "worktree", "add", at_path_str, branch],
+                &self.repo_path,
+            )?;
         } else {
-            self.run(&["worktree", "add", at_path_str, "-b", branch, start_point], &self.repo_path)
-                .map(drop)
+            // Create the new branch directly from the verified immutable
+            // `head_oid` rather than a mutable fetch ref.
+            self.run(
+                &[
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "worktree",
+                    "add",
+                    at_path_str,
+                    "-b",
+                    branch,
+                    head_oid,
+                ],
+                &self.repo_path,
+            )?;
+        }
+        // Verify the materialized worktree HEAD matches `head_oid` before any
+        // `.worktreeinclude` copy or prepare script runs (guards against a
+        // concurrent update to an existing local branch).
+        let checked_out = self
+            .run(&["rev-parse", "--verify", "HEAD^{commit}"], at_path)
+            .map(|out| out.trim().to_owned());
+        match checked_out {
+            Ok(actual) if actual.eq_ignore_ascii_case(head_oid) => Ok(()),
+            Ok(actual) => {
+                let _ = self.run(
+                    &[
+                        "-c",
+                        "core.hooksPath=/dev/null",
+                        "worktree",
+                        "remove",
+                        "--force",
+                        at_path_str,
+                    ],
+                    &self.repo_path,
+                );
+                Err(VcsError::new(format!(
+                    "Checked-out commit {} does not match verified PR head {}; worktree removed.",
+                    &actual[..actual.len().min(12)],
+                    &head_oid[..head_oid.len().min(12)],
+                )))
+            }
+            Err(error) => {
+                let _ = self.run(
+                    &[
+                        "-c",
+                        "core.hooksPath=/dev/null",
+                        "worktree",
+                        "remove",
+                        "--force",
+                        at_path_str,
+                    ],
+                    &self.repo_path,
+                );
+                Err(error)
+            }
         }
     }
 

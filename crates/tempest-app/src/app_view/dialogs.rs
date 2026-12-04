@@ -937,6 +937,9 @@ impl AppView {
                         Ok((renamed, worktrees)) => {
                             this.worktrees.insert(renamed.repo_id.clone(), worktrees);
                             this.worktree_moved(&renamed.old_path, &renamed.new_path, cx);
+                            if let Some(warning) = renamed.issue_link_error {
+                                this.notice = Some(warning);
+                            }
                             this.close_dialog(window, cx);
                         }
                         Err(error) => this.fail_dialog(error.0, cx),
@@ -1368,8 +1371,13 @@ impl AppView {
                             this.worktree_manager = managing;
                         }
                     }
-                    if let Some(error) = archived.branch_delete_error {
-                        this.notice = Some(error);
+                    let warnings: Vec<String> =
+                        [archived.branch_delete_error, archived.issue_link_error]
+                            .into_iter()
+                            .flatten()
+                            .collect();
+                    if !warnings.is_empty() {
+                        this.notice = Some(warnings.join("\n"));
                     }
                     if same_dialog {
                         this.focus_current_tab(window, cx);
@@ -5866,8 +5874,9 @@ exit 1
             let path = app.selected.clone().unwrap();
             assert_eq!(app.notice.as_deref(), Some("Copied 1 file from .worktreeinclude"));
             assert_eq!(
-                app.session.as_ref().and_then(|s| s.pr_state(&path)).map(|p| p.pr_url.as_str()),
-                Some("https://github.com/owner/repo/pull/7")
+                app.session.as_ref().and_then(|s| s.pr_state(&path)),
+                None,
+                "review PR checkout must not be stored as a pushable OpenPrState"
             );
             path
         });

@@ -1316,25 +1316,27 @@ pub fn fetch_review_branch(
         format!("tempest/pr-{safe_remote}-{number}")
     };
     // Use a private ref for Git (`refs/tempest/pr/...`) so we never pollute
-    // `refs/heads/` or `refs/remotes/`, and a remote-tracking ref for Jujutsu
-    // (`refs/remotes/<remote>/tempest/pr-<n>`) so `jj git import` imports the
-    // commit without ever modifying any local branch or local bookmark.
+    // `refs/heads/` or `refs/remotes/`, and a Tempest-owned synthetic remote
+    // namespace for Jujutsu (`refs/remotes/__tempest_pr__/<remote>-<n>`) so
+    // `jj git import` imports the commit without ever modifying any real
+    // remote tracking ref or local bookmark.
     let is_jj = crate::vcs::detect_vcs_type(repo_path) == Ok(VcsType::Jj);
     let private_ref = if is_jj {
-        format!("refs/remotes/{remote_name}/tempest/pr-{number}")
+        format!("refs/remotes/__tempest_pr__/{safe_remote}-{number}")
     } else {
         format!("refs/tempest/pr/{safe_remote}/{number}")
     };
     let git_dir = super::repo_git_dir(tools, repo_path)?;
 
-    // Fetch into a private Tempest ref so we never overwrite or force-move a
-    // user's local `refs/heads/tempest/pr-<number>` branch. GitHub keeps every
-    // pull request's head under `refs/pull/<n>/head` (forks included). Only
-    // fall back to `refs/heads/<headRefName>` on the same remote when GitHub
-    // explicitly confirms the PR is NOT cross-repository (`isCrossRepository == false`).
+    // Fetch into our private ref so we never overwrite or force-move a user's
+    // local `refs/heads/tempest/pr-<number>` branch or real remote tracking
+    // refs. Delimit options with `--` so a dash-prefixed remote name cannot be
+    // parsed as a git option. Only fall back to `refs/heads/<headRefName>` on
+    // the same remote when GitHub explicitly confirms the PR is NOT
+    // cross-repository (`isCrossRepository == false`).
     let from_pull = format!("+refs/pull/{number}/head:{private_ref}");
     if let Err(pull_err) =
-        run_pr_git(tools, repo_path, git_dir.as_deref(), &["fetch", &remote_name, &from_pull])
+        run_pr_git(tools, repo_path, git_dir.as_deref(), &["fetch", "--", &remote_name, &from_pull])
     {
         if is_cross_repo != Some(false) {
             return Err(format!(
@@ -1349,19 +1351,46 @@ pub fn fetch_review_branch(
             return Err(format!("Failed to fetch PR #{number} head: {pull_err}"));
         }
         let from_branch = format!("+refs/heads/{head_ref_name}:{private_ref}");
-        run_pr_git(tools, repo_path, git_dir.as_deref(), &["fetch", &remote_name, &from_branch])
-            .map_err(|error| format!("Failed to fetch PR #{number} head: {error}"))?;
+        run_pr_git(
+            tools,
+            repo_path,
+            git_dir.as_deref(),
+            &["fetch", "--", &remote_name, &from_branch],
+        )
+        .map_err(|error| format!("Failed to fetch PR #{number} head: {error}"))?;
     }
 
+    let cleanup_jj_ref = || {
+        if is_jj {
+            let _ = run_pr_git(
+                tools,
+                repo_path,
+                git_dir.as_deref(),
+                &["update-ref", "-d", &private_ref],
+            );
+        }
+    };
+
     let rev_spec = format!("{private_ref}^{{commit}}");
-    let fetched_oid =
-        run_pr_git(tools, repo_path, git_dir.as_deref(), &["rev-parse", "--verify", &rev_spec])
-            .map_err(|error| format!("Failed to verify fetched PR #{number} commit: {error}"))?;
+    let fetched_oid = match run_pr_git(
+        tools,
+        repo_path,
+        git_dir.as_deref(),
+        &["rev-parse", "--verify", &rev_spec],
+    ) {
+        Ok(oid) => oid,
+        Err(error) => {
+            cleanup_jj_ref();
+            return Err(format!("Failed to verify fetched PR #{number} commit: {error}"));
+        }
+    };
 
     if !is_commit_oid(&expected_oid) {
+        cleanup_jj_ref();
         return Err(format!("Missing or invalid head commit OID for PR #{number}."));
     }
     if !fetched_oid.eq_ignore_ascii_case(&expected_oid) {
+        cleanup_jj_ref();
         return Err(format!(
             "Fetched commit {} does not match PR #{number} head commit {}.",
             &fetched_oid[..fetched_oid.len().min(12)],

@@ -1166,27 +1166,45 @@ exit 1
         )
         .unwrap();
 
-    // 1a. CLI path: Create from PR #7 without naming the worktree explicitly.
-    let pr_created = ctrl
-        .create_worktree(tempest_control::types::CreateWorktreeParams {
-            from_pr: Some("7".into()),
-            ..Default::default()
-        })
-        .unwrap();
-    assert_eq!(pr_created.worktree.name, "pr-7-add-health-check");
-    assert_eq!(pr_created.pr_url.as_deref(), Some("https://github.com/owner/repo/pull/7"));
-    assert!(pr_created.prepare_script_skipped, "CLI --from-pr must skip prepare_script");
-    assert!(!prepare_sentinel.exists(), "CLI --from-pr must not run prepare_script");
-    assert!(Path::new(&pr_created.worktree.path).join("pr-file.txt").exists());
+    // 1a. End-to-end CLI dispatch (`tempest worktree create --from-pr 7 --json`).
+    let mut cli_out = Vec::new();
+    let mut cli_err = Vec::new();
+    let mut cli_in: &[u8] = &[];
+    let mut cli_io =
+        tempest_control::cli::Io { out: &mut cli_out, err: &mut cli_err, stdin: &mut cli_in };
+    let mut cli_connect = || Ok(scratch.control(None));
+    let cli_args: Vec<String> =
+        ["worktree", "create", "--from-pr", "7", "--json"].into_iter().map(str::to_owned).collect();
+    let exit_code = tempest_control::cli::run(&cli_args, &mut cli_io, &mut cli_connect);
     assert_eq!(
-        std::fs::read_to_string(Path::new(&pr_created.worktree.path).join(".env")).unwrap(),
+        exit_code,
+        0,
+        "CLI worktree create --from-pr failed: {}",
+        String::from_utf8_lossy(&cli_err)
+    );
+    let cli_json: serde_json::Value = serde_json::from_slice(&cli_out).unwrap();
+    assert_eq!(cli_json["worktree"]["name"], "pr-7-add-health-check");
+    assert_eq!(cli_json["prUrl"], "https://github.com/owner/repo/pull/7");
+    assert_eq!(cli_json["prepareScriptSkipped"], serde_json::Value::Bool(true));
+    assert!(!prepare_sentinel.exists(), "CLI --from-pr must not run prepare_script");
+    let pr_wt_path = cli_json["worktree"]["path"].as_str().unwrap();
+    assert!(Path::new(pr_wt_path).join("pr-file.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(Path::new(pr_wt_path).join(".env")).unwrap(),
         "SECRET=demo\n"
     );
-    assert_eq!(pr_created.worktree_include.as_ref().unwrap().copied, [".env"]);
+    assert_eq!(cli_json["worktreeInclude"]["copied"], serde_json::json!([".env"]));
 
-    // 1b. MCP path: archive the first PR worktree (keeping local branch) or use a
-    //     fresh repo/name — archive it so `tempest/pr-7` is free, then create via MCP.
-    let pr_wt_id = pr_created.worktree.id.clone();
+    // 1b. MCP path: archive the first PR worktree (and its local branch), then
+    //     create via MCP `create_worktree` and verify prepare sentinel stays untouched.
+    let repo_id = ctrl.manager().repos()[0].id.clone();
+    let pr_wt_id = ctrl
+        .manager()
+        .refresh_worktrees(&repo_id)
+        .into_iter()
+        .find(|w| w.name == "pr-7-add-health-check")
+        .unwrap()
+        .id;
     ctrl.manager().archive_worktree(&pr_wt_id, true).unwrap();
     let pages = root.join("mcp-pages");
     let mut mcp_out = Vec::new();
@@ -1218,11 +1236,6 @@ exit 1
         mcp_json["prepareScriptSkipped"],
         serde_json::Value::Bool(true),
         "MCP reply should report prepareScriptSkipped: {mcp_text}"
-    );
-    assert!(
-        tempest_control::format::created_worktree(&pr_created)
-            .contains("skipped repository prepare script"),
-        "CLI formatted output should report skipped prepare script"
     );
     assert!(!prepare_sentinel.exists(), "MCP create_worktree from_pr must not run prepare_script");
 

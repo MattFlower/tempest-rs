@@ -91,19 +91,26 @@ impl SidebarTarget {
     }
 }
 
-/// Options controlling post-creation behavior when creating a worktree.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CreateWorktreeOptions {
-    /// Run the repository's configured prepare script after creation.
-    /// Set to `false` for noninteractive pull-request checkouts so untrusted
-    /// PR code is never executed without explicit approval.
-    pub run_prepare: bool,
+/// Policy controlling whether and how a repository's prepare script runs
+/// after worktree creation.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum PreparePolicy {
+    /// Run whatever prepare script is configured (standard trusted branch creation).
+    #[default]
+    RunConfigured,
+    /// Never run the prepare script (noninteractive pull-request checkout).
+    Skip,
+    /// Run the prepare script only if the repository's currently configured
+    /// script still matches `expected` verbatim (interactive PR checkout after
+    /// the user approved that exact script snapshot). If it changed in the
+    /// meantime, skip execution and report a warning.
+    RunIfExact(String),
 }
 
-impl Default for CreateWorktreeOptions {
-    fn default() -> Self {
-        Self { run_prepare: true }
-    }
+/// Options controlling post-creation behavior when creating a worktree.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CreateWorktreeOptions {
+    pub prepare: PreparePolicy,
 }
 
 /// A created worktree, and what happened afterwards (`.worktreeinclude`
@@ -153,6 +160,8 @@ pub struct ArchivedWorktree {
     /// Deleting the branch or bookmark failed. The worktree is archived all
     /// the same.
     pub branch_delete_error: Option<String>,
+    /// Updating `issue-links.json` failed. The worktree is archived all the same.
+    pub issue_link_error: Option<String>,
 }
 
 enum ArchiveBranch {
@@ -167,6 +176,8 @@ pub struct RenamedWorktree {
     pub worktree: Worktree,
     pub old_path: String,
     pub new_path: String,
+    /// Updating `issue-links.json` failed. The worktree is renamed all the same.
+    pub issue_link_error: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -641,23 +652,41 @@ impl WorktreeManager {
 
         let prepare = settings.prepare_script;
         let has_prepare = !prepare.trim().is_empty();
-        let (prepare_error, prepare_skipped) = if !has_prepare {
-            (None, false)
-        } else if options.run_prepare {
-            let err = Some(run_script(&prepare, root))
-                .filter(|result| result.exit_code != 0)
-                .map(|result| script_failure("Prepare", &result));
-            (err, false)
-        } else {
-            (None, true)
+        let mut warnings = Vec::new();
+        let (prepare_error, prepare_skipped) = match &options.prepare {
+            PreparePolicy::Skip => (None, has_prepare),
+            PreparePolicy::RunConfigured => {
+                if !has_prepare {
+                    (None, false)
+                } else {
+                    let err = Some(run_script(&prepare, root))
+                        .filter(|result| result.exit_code != 0)
+                        .map(|result| script_failure("Prepare", &result));
+                    (err, false)
+                }
+            }
+            PreparePolicy::RunIfExact(expected) => {
+                if prepare != *expected {
+                    if has_prepare {
+                        warnings.push(
+                            "Skipped repository prepare script because it changed while checking out the pull request."
+                                .to_owned(),
+                        );
+                        (None, true)
+                    } else {
+                        (None, false)
+                    }
+                } else if !has_prepare {
+                    (None, false)
+                } else {
+                    let err = Some(run_script(expected, root))
+                        .filter(|result| result.exit_code != 0)
+                        .map(|result| script_failure("Prepare", &result));
+                    (err, false)
+                }
+            }
         };
-        CreatedWorktree {
-            worktree,
-            include_report,
-            prepare_error,
-            prepare_skipped,
-            warnings: Vec::new(),
-        }
+        CreatedWorktree { worktree, include_report, prepare_error, prepare_skipped, warnings }
     }
 
     /// Create a worktree for a tracked issue on a new branch named from the
@@ -751,9 +780,17 @@ impl WorktreeManager {
         // Page previews are filed under the worktree id.
         let previews = self.paths.webpage_previews_dir();
         let _ = std::fs::rename(previews.join(&worktree.id), previews.join(&renamed.id));
-        let _ = crate::issue::IssueLinkStore::update_if_changed(&self.paths, |links| {
-            links.migrate(&worktree.path, &new_path)
-        });
+        let issue_link_error =
+            crate::issue::IssueLinkStore::update_if_changed(&self.paths, |links| {
+                links.migrate(&worktree.path, &new_path)
+            })
+            .err()
+            .map(|error| {
+                format!(
+                    "Renamed worktree to {}, but could not migrate its issue link from {}: {error}",
+                    new_path, worktree.path
+                )
+            });
 
         let entry = &mut self.repos[repo_index];
         entry.worktrees[index] = renamed.clone();
@@ -762,6 +799,7 @@ impl WorktreeManager {
             worktree: renamed,
             old_path: worktree.path,
             new_path,
+            issue_link_error,
         })
     }
 
@@ -847,9 +885,17 @@ impl WorktreeManager {
         };
         provider.archive_worktree(&worktree.name, path)?;
         let _ = std::fs::remove_dir_all(self.paths.webpage_previews_dir().join(&worktree.id));
-        let _ = crate::issue::IssueLinkStore::update_if_changed(&self.paths, |links| {
-            links.remove(&worktree.path)
-        });
+        let issue_link_error =
+            crate::issue::IssueLinkStore::update_if_changed(&self.paths, |links| {
+                links.remove(&worktree.path)
+            })
+            .err()
+            .map(|error| {
+                format!(
+                    "Archived {}, but could not remove its issue link for {}: {error}",
+                    worktree.name, worktree.path
+                )
+            });
         self.repos[repo_index].worktrees.remove(index);
 
         let branch_delete_error = match branch_to_delete {
@@ -862,7 +908,7 @@ impl WorktreeManager {
             }),
             None => stale_notice,
         };
-        Ok(ArchivedWorktree { branch_delete_error })
+        Ok(ArchivedWorktree { branch_delete_error, issue_link_error })
     }
 
     /// Ask the VCS again which worktrees a repository has.
@@ -1200,7 +1246,7 @@ mod tests {
         std::fs::remove_file(&keep).unwrap();
         assert_eq!(
             manager.archive_worktree(&renamed.worktree.id, false).unwrap(),
-            ArchivedWorktree { branch_delete_error: None }
+            ArchivedWorktree { branch_delete_error: None, issue_link_error: None }
         );
         assert!(!Path::new(&renamed.new_path).exists());
         assert!(!previews.join(&renamed.worktree.id).exists());
@@ -1565,6 +1611,25 @@ mod tests {
         manager.archive_worktree(&renamed.worktree.id, true).unwrap();
         let links = crate::issue::IssueLinkStore::load(&fixture.paths);
         assert_eq!(links.get(&renamed.new_path), None);
+
+        // Persistence failures on rename and archive surface a non-fatal warning
+        // while keeping the worktree operation successful.
+        let created2 = manager
+            .create_worktree_from_issue(&repo.id, Some("issue-42-b"), Some("issue-42-b"), &detail)
+            .unwrap();
+        std::fs::write(fixture.paths.issue_links_file(), "{corrupt").unwrap();
+        let renamed2 = manager.rename_worktree(&created2.worktree.id, "issue-42-b2").unwrap();
+        assert!(
+            renamed2.issue_link_error.as_deref().is_some_and(|e| e.contains("corrupt")),
+            "rename must surface issue-link persistence failure: {:?}",
+            renamed2.issue_link_error
+        );
+        let archived2 = manager.archive_worktree(&renamed2.worktree.id, true).unwrap();
+        assert!(
+            archived2.issue_link_error.as_deref().is_some_and(|e| e.contains("corrupt")),
+            "archive must surface issue-link persistence failure: {:?}",
+            archived2.issue_link_error
+        );
     }
 
     fn git_rev_parse(repo: &Path, rev: &str) -> String {
@@ -1633,15 +1698,24 @@ mod tests {
         sh(&repo_path, &format!("git remote add origin '{}'", bare.display()));
         sh(&repo_path, "git push -q -u origin main");
 
-        // Create a PR commit on refs/pull/7/head and a different commit on refs/heads/feat.
+        // Create a PR commit on refs/pull/7/head (including a `.githooks/post-checkout`
+        // hook that would touch `hook_sentinel` if hooks were not disabled) and a
+        // different commit on `refs/heads/feat`.
+        let hook_sentinel = fixture.root.join("post-checkout-hook-ran");
+        sh(&repo_path, "git config core.hooksPath .githooks");
         sh(&repo_path, "git checkout -q -b feat");
         std::fs::write(repo_path.join("feat.txt"), "base-repo-branch\n").unwrap();
         sh(&repo_path, "git add feat.txt && git commit -q -m 'base feat'");
         sh(&repo_path, "git push -q origin feat");
         let base_feat_oid = git_rev_parse(&repo_path, "HEAD");
 
+        std::fs::create_dir_all(repo_path.join(".githooks")).unwrap();
+        let hook_path = repo_path.join(".githooks/post-checkout");
+        std::fs::write(&hook_path, format!("#!/bin/sh\ntouch '{}'\n", hook_sentinel.display()))
+            .unwrap();
+        std::fs::set_permissions(&hook_path, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::write(repo_path.join("pr.txt"), "from-pr-7\n").unwrap();
-        sh(&repo_path, "git add pr.txt && git commit -q -m 'pr 7'");
+        sh(&repo_path, "git add .githooks/post-checkout pr.txt && git commit -q -m 'pr 7'");
         let pr_oid = git_rev_parse(&repo_path, "HEAD");
         sh(&repo_path, "git push -q origin HEAD:refs/pull/7/head");
         sh(&repo_path, "git checkout -q main && git branch -D feat");
@@ -1739,7 +1813,10 @@ mod tests {
             "failed create must not leave refs/heads/tempest/pr-7 behind"
         );
 
-        // 5. Creating with `run_prepare: false` skips prepare_script and reports it.
+        // 5. Advance the private fetch ref after `fetch_review_branch` returns
+        //    and verify creation still uses the verified `head_oid`, disables
+        //    worktree-relative `core.hooksPath`, and skips prepare when `Skip`.
+        sh(&repo_path, &format!("git update-ref '{}' '{main_oid}'", review.start_point));
         let sentinel = fixture.root.join("prepare-sentinel");
         manager
             .save_repo_settings(
@@ -1755,13 +1832,66 @@ mod tests {
                 &repo.id,
                 None,
                 &review,
-                CreateWorktreeOptions { run_prepare: false },
+                CreateWorktreeOptions { prepare: PreparePolicy::Skip },
             )
             .unwrap();
         assert!(created.prepare_skipped);
-        assert!(!sentinel.exists(), "prepare script must NOT run when run_prepare is false");
+        assert!(!sentinel.exists(), "prepare script must NOT run when PreparePolicy::Skip");
+        assert!(
+            !hook_sentinel.exists(),
+            "worktree-relative core.hooksPath post-checkout hook must NOT run on PR checkout"
+        );
         assert!(Path::new(&created.worktree.path).join("pr.txt").exists());
-        assert_eq!(git_rev_parse(Path::new(&created.worktree.path), "HEAD"), pr_oid);
+        assert_eq!(
+            git_rev_parse(Path::new(&created.worktree.path), "HEAD"),
+            pr_oid,
+            "worktree must start at verified head_oid even if private ref moved"
+        );
+
+        // 6. PreparePolicy::RunIfExact refuses to run if repo settings changed after approval.
+        manager.archive_worktree(&created.worktree.id, true).unwrap();
+        let created_mismatch = manager
+            .create_worktree_from_pr(
+                &repo.id,
+                None,
+                &review,
+                CreateWorktreeOptions { prepare: PreparePolicy::RunIfExact(String::new()) },
+            )
+            .unwrap();
+        assert!(created_mismatch.prepare_skipped);
+        assert!(
+            !sentinel.exists(),
+            "RunIfExact must not run a prepare script added/changed after approval"
+        );
+        assert!(
+            created_mismatch.warnings.iter().any(|w| w.contains("changed")),
+            "expected changed-script warning, got {:?}",
+            created_mismatch.warnings
+        );
+
+        // 7. Dash-prefixed remote mapped to an explicit slug fetches safely via `--`.
+        sh(&repo_path, "git remote add -- -dashremote https://github.com/dashorg/dashrepo.git");
+        let git_shim2 = fixture.root.join("git-shim-dash");
+        std::fs::write(
+            &git_shim2,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = \"fetch\" ]; then\n  exec git -c 'url.{}/.insteadOf=https://github.com/dashorg/dashrepo.git' \"$@\"\nfi\nexec git \"$@\"\n",
+                bare.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&git_shim2, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut cfg2 = manager.config().clone();
+        cfg2.git_path = Some(git_shim2.to_string_lossy().into_owned());
+        let tools_dash = crate::pr::Tools::new(&cfg2, manager.resolver());
+        let dash_review = crate::pr::review::fetch_review_branch(
+            &tools_dash,
+            &repo_path,
+            Some("dashorg/dashrepo"),
+            7,
+        )
+        .unwrap();
+        assert_eq!(dash_review.head_oid, pr_oid);
     }
 
     #[test]
@@ -1778,6 +1908,10 @@ mod tests {
         let seed = git_repo(&fixture.root, "seed");
         sh(&seed, &format!("git remote add origin '{}'", bare.display()));
         sh(&seed, "git push -q -u origin main");
+        // Also push an unrelated remote branch named `tempest/pr-8` on `origin`
+        // to prove PR checkout never overwrites real remote tracking refs.
+        let main_oid = git_rev_parse(&seed, "main");
+        sh(&seed, "git push -q origin main:refs/heads/tempest/pr-8");
         sh(&seed, "git checkout -q -b pr-branch");
         std::fs::write(seed.join("jj-pr.txt"), "hello-jj-pr\n").unwrap();
         sh(&seed, "git add jj-pr.txt && git commit -q -m 'jj pr commit'");
@@ -1833,6 +1967,44 @@ mod tests {
         assert!(
             Path::new(&created.worktree.path).join("jj-pr.txt").exists(),
             "non-colocated jj PR workspace must check out the PR commit"
+        );
+        // Verify `tempest/pr-8@origin` still points at `main_oid` (untouched!)
+        // and no synthetic `__tempest_pr__` remote bookmark remains.
+        let origin_pr8 = String::from_utf8(
+            Command::new("jj")
+                .args([
+                    "--no-pager",
+                    "--color=never",
+                    "log",
+                    "-r",
+                    "tempest/pr-8@origin",
+                    "--no-graph",
+                    "-T",
+                    "commit_id",
+                ])
+                .current_dir(&jj_path)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        assert_eq!(
+            origin_pr8.trim(),
+            main_oid,
+            "existing origin remote branch tempest/pr-8 must not be overwritten"
+        );
+        let all_bookmarks = String::from_utf8(
+            Command::new("jj")
+                .args(["--no-pager", "--color=never", "bookmark", "list", "--all"])
+                .current_dir(&jj_path)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        assert!(
+            !all_bookmarks.contains("__tempest_pr__"),
+            "synthetic __tempest_pr__ ref should be cleaned up: {all_bookmarks}"
         );
     }
 }

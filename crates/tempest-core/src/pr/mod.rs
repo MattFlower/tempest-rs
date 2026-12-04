@@ -215,9 +215,7 @@ pub fn origin_slug(tools: &Tools, repo_path: &Path) -> Option<String> {
 
 /// `owner/repo` of a repository's `origin`.
 fn origin(tools: &Tools, repo_path: &Path) -> Result<String, VcsError> {
-    let remote = run(&tools.git, &["remote", "get-url", "origin"], repo_path)?;
-    parse_github_remote(&remote)
-        .ok_or_else(|| VcsError::new(format!("Could not parse GitHub remote from '{remote}'")))
+    origin_slug_result(tools, repo_path).map_err(VcsError::new)
 }
 
 /// The `gh` arguments that show a branch's pull request as JSON. Most
@@ -265,10 +263,7 @@ pub(crate) fn view_by_branch<'a>(
 /// The address of the pull request a branch has, or why there is none
 /// to give, in words for the user.
 pub fn lookup_pr_url(tools: &Tools, repo_path: &Path, branch: &str) -> Result<String, String> {
-    let remote = run(&tools.git, &["remote", "get-url", "origin"], repo_path)
-        .map_err(|error| format!("Could not get git remote: {error}"))?;
-    let owner_repo = parse_github_remote(&remote)
-        .ok_or_else(|| format!("Could not parse GitHub remote from '{remote}'"))?;
+    let owner_repo = origin_slug_result(tools, repo_path)?;
     let output = tools
         .gh
         .output(
@@ -405,12 +400,16 @@ pub fn open_pr(
     new: &NewPr,
 ) -> Result<String, VcsError> {
     let bookmark = new.bookmark_name.as_deref().filter(|_| vcs == VcsType::Jj);
-    push(tools, worktree, vcs, bookmark)?;
+    // Resolve the target GitHub repository before pushing so a missing or
+    // non-GitHub origin fails before mutating the remote, and non-colocated
+    // Jujutsu repos resolve through `jj git remote list` rather than climbing
+    // into an enclosing Git repository.
     let owner_repo = origin(tools, repo_path)?;
     let head = match bookmark {
         Some(bookmark) => bookmark.to_owned(),
         None => run(&tools.git, &["rev-parse", "--abbrev-ref", "HEAD"], worktree)?,
     };
+    push(tools, worktree, vcs, bookmark)?;
     let mut args = vec!["pr", "create"];
     if new.draft {
         args.push("--draft");

@@ -116,7 +116,7 @@ impl VcsProvider for JjProvider {
         name: &str,
         at_path: &Path,
         _branch: &str,
-        _start_point: &str,
+        start_point: &str,
         head_oid: &str,
     ) -> Result<(), VcsError> {
         self.jj.run(&["workspace", "add", path_str(at_path), "--name", name], &self.repo_path)?;
@@ -125,6 +125,22 @@ impl VcsProvider for JjProvider {
             self.jj.run(&["new", head_oid], at_path)?;
             Ok(())
         })();
+        // Remove the temporary synthetic remote ref (`refs/remotes/__tempest_pr__/...`)
+        // once imported (or on failure) so `jj` does not keep synthetic remote bookmarks.
+        if start_point.starts_with("refs/remotes/__tempest_pr__/")
+            && let Ok(git_root) =
+                self.jj.run(&["--no-pager", "--color=never", "git", "root"], &self.repo_path)
+        {
+            let git_root = git_root.trim();
+            if !git_root.is_empty() {
+                let git = Tool::new("git", None, self.jj.resolver.clone());
+                let _ = git.output(
+                    &["--git-dir", git_root, "update-ref", "-d", start_point],
+                    &self.repo_path,
+                );
+                let _ = self.jj.run(&["git", "import"], &self.repo_path);
+            }
+        }
         if result.is_err() {
             let _ = self.archive_worktree(name, at_path);
         }

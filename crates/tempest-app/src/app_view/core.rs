@@ -59,6 +59,9 @@ pub(crate) struct WindowInit {
     pub(crate) session_panel_visible: Option<bool>,
     pub(crate) session_panel_width: Option<f32>,
     pub(crate) extra: BTreeMap<String, serde_json::Value>,
+    /// Optional `(pane_id, tab_id, line)` to focus and jump to once opened
+    /// (e.g. when reopening a parked primary tree for an already-open file).
+    pub(crate) pending_tab_focus: Option<(String, String, Option<u32>)>,
 }
 
 impl WindowInit {
@@ -73,6 +76,7 @@ impl WindowInit {
             session_panel_visible: None,
             session_panel_width: None,
             extra: BTreeMap::new(),
+            pending_tab_focus: None,
         }
     }
 
@@ -87,6 +91,7 @@ impl WindowInit {
             session_panel_visible: None,
             session_panel_width: None,
             extra: BTreeMap::new(),
+            pending_tab_focus: None,
         }
     }
 
@@ -101,8 +106,17 @@ impl WindowInit {
             session_panel_visible: Some(false),
             session_panel_width: None,
             extra: BTreeMap::new(),
+            pending_tab_focus: None,
         }
     }
+}
+
+/// In-flight detached tab move waiting for its new window to register.
+pub(super) struct PendingDetachedMove {
+    pub(super) source_window_id: String,
+    pub(super) source_pane_id: String,
+    pub(super) worktree: String,
+    pub(super) tree: PaneNode,
 }
 
 /// Live metadata for one open Tempest window, tracked by [`AppCore`].
@@ -371,7 +385,12 @@ pub(crate) struct AppCore {
     /// Detached trees for windows that have been requested via `open_new_window`
     /// but have not finished registering yet, so `drop_closed_terminals` never
     /// tears down an in-flight tab and failed window creation can roll back.
-    pub(super) pending_detached_trees: HashMap<String, (String, PaneNode)>,
+    pub(super) pending_detached_trees: HashMap<String, PendingDetachedMove>,
+    /// Restored windows whose `open_window` failed on startup, preserved in
+    /// `session-state.json` so a failed restore does not erase saved layouts.
+    pub(super) unopened_restored_windows: Vec<WindowSessionState>,
+    /// System notification click received before Window 1 finished opening.
+    pub(super) pending_notification_terminal: Option<Option<String>>,
     pub(super) active_seq: u64,
     /// Singleton Settings overlay owner window.
     pub(super) settings_window: Option<AnyWindowHandle>,
@@ -600,6 +619,8 @@ impl AppCore {
             notice: None,
             windows: Vec::new(),
             pending_detached_trees: HashMap::new(),
+            unopened_restored_windows: Vec::new(),
+            pending_notification_terminal: None,
             active_seq: 0,
             settings_window: None,
             cross_window_drag_target: None,
@@ -630,6 +651,17 @@ impl AppCore {
 
     pub(super) fn register_window(&mut self, mut record: WindowRecord, cx: &mut Context<Self>) {
         self.pending_detached_trees.remove(&record.id);
+        // Track any restored detached terminals in `tab_terminals` immediately so
+        // closing the detached window before any tree mutation still closes them in hc.
+        if let (Some(wt), Some(tree)) = (record.worktree.as_ref(), record.detached_tree.as_ref()) {
+            for term_id in tree
+                .all_panes()
+                .into_iter()
+                .flat_map(|pane| pane.tabs.iter().filter_map(|t| t.terminal_id.as_ref()))
+            {
+                self.tab_terminals.insert((wt.clone(), term_id.clone()));
+            }
+        }
         if record.is_active {
             self.active_seq += 1;
             record.last_active_seq = self.active_seq;
@@ -728,19 +760,61 @@ impl AppCore {
         })
     }
 
-    /// Names of all built-in editors currently holding unsaved changes across
-    /// every open window and parked primary tree.
-    pub(super) fn dirty_editor_names(&self, cx: &App) -> Vec<String> {
-        let mut names: Vec<String> = self
+    /// Snapshot `(entity_id, file_name, revision)` for every built-in editor
+    /// currently holding unsaved changes across open windows and parked trees.
+    pub(super) fn dirty_editor_snapshots(
+        &self,
+        cx: &App,
+    ) -> Vec<(gpui_kit::EntityId, String, u64)> {
+        let mut items: Vec<_> = self
             .editors
             .values()
             .filter_map(|ed| {
                 let view = ed.read(cx);
-                view.is_dirty().then(|| view.file_name())
+                Some((ed.entity_id(), view.file_name(), view.dirty_revision()?))
             })
             .collect();
-        names.sort();
-        names
+        items.sort_by(|a, b| a.1.cmp(&b.1));
+        items
+    }
+
+    /// Snapshot dirty editors belonging to `worktree_path` (primary tree and all
+    /// detached windows on `worktree_path`).
+    pub(super) fn dirty_editors_for_worktree(
+        &self,
+        worktree_path: &str,
+        cx: &App,
+    ) -> Vec<(gpui_kit::EntityId, String, u64)> {
+        let mut tab_ids = HashSet::new();
+        if let Some(tree) = self.trees.get(worktree_path) {
+            for pane in tree.all_panes() {
+                for tab in &pane.tabs {
+                    tab_ids.insert(tab.id.as_str());
+                }
+            }
+        }
+        for w in &self.windows {
+            if w.detached
+                && w.worktree.as_deref() == Some(worktree_path)
+                && let Some(tree) = &w.detached_tree
+            {
+                for pane in tree.all_panes() {
+                    for tab in &pane.tabs {
+                        tab_ids.insert(tab.id.as_str());
+                    }
+                }
+            }
+        }
+        let mut items: Vec<_> = tab_ids
+            .into_iter()
+            .filter_map(|tab_id| {
+                let ed = self.editors.get(tab_id)?;
+                let view = ed.read(cx);
+                Some((ed.entity_id(), view.file_name(), view.dirty_revision()?))
+            })
+            .collect();
+        items.sort_by(|a, b| a.1.cmp(&b.1));
+        items
     }
 
     /// Focus an existing tab in `worktree_path`'s primary tree — activating the
@@ -779,7 +853,8 @@ impl AppCore {
         }
         // Primary tree is parked in `self.trees` with no primary window open.
         // Select the tab in the parked tree, apply any baseline, and open a
-        // primary window on `worktree_path` so the existing editor is shown once.
+        // primary window carrying `(pane_id, tab_id, line)` so it focuses the
+        // exact pane/tab and jumps to `line` even on an already-live editor.
         if let Some(tree) = self.trees.get(worktree_path).cloned() {
             let updated = tree.updating_pane(&pane_id, &|pane| {
                 let mut pane = pane.clone();
@@ -799,7 +874,9 @@ impl AppCore {
         {
             editor.update(cx, |ed, cx| ed.set_session_baseline(baseline, cx));
         }
-        self.open_new_window(WindowInit::blank(Some(worktree_path.to_owned())), None, cx);
+        let mut init = WindowInit::blank(Some(worktree_path.to_owned()));
+        init.pending_tab_focus = Some((pane_id, tab_id, line));
+        self.open_new_window(init, None, cx);
     }
 
     /// The window currently displaying `terminal_id`, checking detached windows
@@ -1000,8 +1077,8 @@ impl AppCore {
                 result.push((wt, tree));
             }
         }
-        for (wt, tree) in self.pending_detached_trees.values() {
-            result.push((wt.as_str(), tree));
+        for pending in self.pending_detached_trees.values() {
+            result.push((pending.worktree.as_str(), &pending.tree));
         }
         result
     }
@@ -1072,10 +1149,55 @@ impl AppCore {
             }
     }
 
+    /// If `worktree` is not hydrated in `self.trees` yet, check whether its
+    /// persisted primary tree in `SessionStateStore` contains an open editor
+    /// for `path` (matching `builtin`) and hydrate it so one-owner lookup finds it.
+    pub(super) fn hydrate_primary_if_persisted_file(
+        &mut self,
+        worktree: &str,
+        path: &str,
+        builtin: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.trees.contains_key(worktree) {
+            return;
+        }
+        let default_builtin = self.builtin_editor_is_default();
+        let persisted_has_file =
+            self.session.as_ref().and_then(|s| s.pane_state(worktree)).is_some_and(|state| {
+                state.tabs().iter().any(|tab| {
+                    let is_builtin = match tab.editor_type {
+                        Some(kind) => kind == EditorType::BuiltIn,
+                        None => default_builtin,
+                    };
+                    tab.kind == "editor"
+                        && is_builtin == builtin
+                        && tab.editor_file_path.as_deref() == Some(path)
+                })
+            });
+        if persisted_has_file {
+            self.ensure_worktree_tree(worktree, cx);
+        }
+    }
+
+    /// Build the window snapshot to persist into `SessionStateStore`, returning
+    /// `None` while `pending_windows_restore` is waiting on previous-daemon
+    /// cutover so the placeholder Window 1 never overwrites saved layouts.
+    pub(super) fn snapshot_windows_for_persistence(&self) -> Option<Vec<WindowSessionState>> {
+        if self.pending_windows_restore.is_some() {
+            return None;
+        }
+        let mut states: Vec<WindowSessionState> =
+            self.windows.iter().map(WindowRecord::to_session_state).collect();
+        states.extend(self.unopened_restored_windows.iter().cloned());
+        Some(states)
+    }
+
     /// Snapshot all open windows into `SessionStateStore` and schedule a save.
     pub(super) fn sync_session_windows(&mut self, cx: &mut Context<Self>) {
-        let states: Vec<WindowSessionState> =
-            self.windows.iter().map(WindowRecord::to_session_state).collect();
+        let Some(states) = self.snapshot_windows_for_persistence() else {
+            return;
+        };
         let selected = self
             .active_or_first_window()
             .and_then(|w| w.worktree.clone())
@@ -1120,22 +1242,8 @@ impl AppCore {
             if let Err(error) = opened {
                 eprintln!("tempest: could not open window: {error}");
                 core.update(cx, |core, cx| {
-                    if let Some((wt, tree)) = core.pending_detached_trees.remove(&pending_id) {
-                        for tab in tree.all_panes().into_iter().flat_map(|p| p.tabs.iter().cloned())
-                        {
-                            if let Some(existing) = core.trees.get(&wt).cloned()
-                                && let Some(pane) = existing.all_panes().first()
-                            {
-                                let restored = existing.updating_pane(&pane.id, &|p| {
-                                    let mut p = p.clone();
-                                    p.selected_tab_id = Some(tab.id.clone());
-                                    p.tabs.push(tab.clone());
-                                    p
-                                });
-                                core.trees.insert(wt.clone(), restored);
-                                core.save_tree(&wt, cx);
-                            }
-                        }
+                    if let Some(pending) = core.pending_detached_trees.remove(&pending_id) {
+                        core.rollback_pending_detached_move(pending, cx);
                     }
                     core.show_notice(format!("Could not open window: {error}"), cx);
                 });
@@ -1203,6 +1311,9 @@ impl AppCore {
             .or_else(|| self.active_or_first_window())
             .map(|w| (w.handle, w.view.clone()));
         let Some((handle, view)) = target else {
+            // Arrived before Window 1 opened (e.g. notification launched Tempest);
+            // queue and replay once startup loading registers restored windows.
+            self.pending_notification_terminal = Some(terminal_id);
             return;
         };
         cx.defer(move |cx| {
@@ -1261,15 +1372,84 @@ impl AppCore {
             self.save_tree(&worktree, cx);
         }
         // Keep the moved tab owned in `pending_detached_trees` until the new window
-        // finishes registering so `drop_closed_terminals` never kills it in transit.
+        // finishes registering so `drop_closed_terminals` never kills it in transit
+        // and a failed open rolls it cleanly back to its source window/pane.
         if let Some(term_id) = &tab.terminal_id {
             self.tab_terminals.insert((worktree.clone(), term_id.clone()));
         }
         let init = WindowInit::detached_with(worktree.clone(), new_tree.clone());
-        self.pending_detached_trees.insert(init.id.clone(), (worktree, new_tree));
+        self.pending_detached_trees.insert(
+            init.id.clone(),
+            PendingDetachedMove {
+                source_window_id: source_window_id.to_owned(),
+                source_pane_id: pane_id.to_owned(),
+                worktree,
+                tree: new_tree,
+            },
+        );
         self.open_new_window(init, options, cx);
         cx.notify();
         true
+    }
+
+    /// Restore tabs from a failed `move_tab_to_new_window` back into the source
+    /// window/pane (detached or primary), falling back to hydrating the primary
+    /// tree so a dirty tab is never discarded.
+    pub(super) fn rollback_pending_detached_move(
+        &mut self,
+        pending: PendingDetachedMove,
+        cx: &mut Context<Self>,
+    ) {
+        let tabs: Vec<PaneTab> =
+            pending.tree.all_panes().into_iter().flat_map(|p| p.tabs.iter().cloned()).collect();
+        if tabs.is_empty() {
+            return;
+        }
+        if let Some(src_win) = self.window_by_id_mut(&pending.source_window_id)
+            && src_win.detached
+            && let Some(src_tree) = src_win.detached_tree.clone()
+        {
+            let target_pane = src_tree
+                .find_pane(&pending.source_pane_id)
+                .map(|p| p.id.clone())
+                .or_else(|| src_tree.all_panes().first().map(|p| p.id.clone()));
+            if let Some(target_pane) = target_pane {
+                let mut updated = src_tree;
+                for tab in tabs {
+                    updated = updated.updating_pane(&target_pane, &|p| {
+                        let mut p = p.clone();
+                        p.selected_tab_id = Some(tab.id.clone());
+                        p.tabs.push(tab.clone());
+                        p
+                    });
+                }
+                src_win.detached_tree = Some(updated);
+                self.sync_session_windows(cx);
+                cx.notify();
+                return;
+            }
+        }
+        if !self.trees.contains_key(&pending.worktree) {
+            self.ensure_worktree_tree(&pending.worktree, cx);
+        }
+        if let Some(mut existing) = self.trees.get(&pending.worktree).cloned()
+            && let Some(target_pane) = existing
+                .find_pane(&pending.source_pane_id)
+                .map(|p| p.id.clone())
+                .or_else(|| existing.all_panes().first().map(|p| p.id.clone()))
+        {
+            for tab in tabs {
+                existing = existing.updating_pane(&target_pane, &|p| {
+                    let mut p = p.clone();
+                    p.selected_tab_id = Some(tab.id.clone());
+                    p.tabs.push(tab.clone());
+                    p
+                });
+            }
+            self.trees.insert(pending.worktree.clone(), existing);
+            self.save_tree(&pending.worktree, cx);
+            cx.notify();
+        }
     }
 
     /// Move `tab_id` from `source_window_id` into `target_window_id` (optionally
@@ -1825,13 +2005,37 @@ impl AppCore {
                         });
                     });
                     for (init, frame, display_uuid) in rest_specs {
+                        let fallback_state = WindowSessionState {
+                            id: init.id.clone(),
+                            worktree_path: init.worktree.clone(),
+                            detached: init.detached,
+                            pane_tree: init.detached_tree.as_ref().map(PaneNode::to_state),
+                            frame: frame.clone(),
+                            display_uuid: display_uuid.clone(),
+                            sidebar_visible: init.sidebar_visible,
+                            sidebar_width: init.sidebar_width,
+                            session_panel_visible: init.session_panel_visible,
+                            session_panel_width: init.session_panel_width,
+                            extra: init.extra.clone(),
+                        };
                         let opts =
                             window_options_for_saved(frame.as_ref(), display_uuid.as_deref(), cx);
-                        let _ = gpui_kit::open_window(opts, cx, |window, cx| {
+                        let opened = gpui_kit::open_window(opts, cx, |window, cx| {
                             window.set_window_title("Tempest");
                             cx.new(|cx| AppView::with_core(core_entity.clone(), init, window, cx))
                         });
+                        if let Err(error) = opened {
+                            eprintln!("tempest: could not restore window: {error}");
+                            core_entity.update(cx, |core, _| {
+                                core.unopened_restored_windows.push(fallback_state);
+                            });
+                        }
                     }
+                    core_entity.update(cx, |core, cx| {
+                        if let Some(pending) = core.pending_notification_terminal.take() {
+                            core.focus_terminal_from_notification(pending, cx);
+                        }
+                    });
                 });
             }
         }
@@ -1906,11 +2110,11 @@ impl AppCore {
         // ONE app-quit handler for the whole process.
         cx.on_app_quit(|this, cx| {
             let lsp = this.lsp.clone();
-            // Ensure the latest window snapshot is captured into SessionStateStore.
-            let states: Vec<WindowSessionState> =
-                this.windows.iter().map(WindowRecord::to_session_state).collect();
-            if let Some(session) = &mut this.session
+            // Ensure the latest window snapshot is captured into SessionStateStore
+            // (preserving pending startup restores and any unopened restored windows).
+            if let Some(states) = this.snapshot_windows_for_persistence()
                 && !states.is_empty()
+                && let Some(session) = &mut this.session
             {
                 session.save_windows(states);
             }
@@ -2004,6 +2208,7 @@ impl AppCore {
                     session_panel_visible: saved.session_panel_visible,
                     session_panel_width: saved.session_panel_width,
                     extra: saved.extra.clone(),
+                    pending_tab_focus: None,
                 };
                 hydrated.push((init, saved.frame.clone(), saved.display_uuid.clone()));
             }

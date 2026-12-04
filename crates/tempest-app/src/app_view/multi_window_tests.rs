@@ -956,3 +956,385 @@ fn offset_side_by_side_monitors_hit_test_and_tear_off_without_overlap(cx: &mut T
     );
     assert!((detached_frame.y - 276.0).abs() < 1.0);
 }
+
+#[gpui_kit::test]
+fn edits_made_during_quit_prompt_trigger_revalidation_before_quitting(cx: &mut TestAppContext) {
+    let (scratch, view1, cx) = app_on_repo(cx);
+    let wt_b = add_second_worktree(&scratch, "feature-b", &view1, cx);
+    let core = view1.read_with(cx, |app, _| app.core.clone());
+
+    let file_a = format!("{}/notes.txt", scratch.worktree);
+    let file_b = format!("{wt_b}/notes.txt");
+
+    view1.update_in(cx, |app, window, cx| app.open_file(&file_a, None, None, window, cx));
+    view1.update_in(cx, |app, window, cx| app.run_command("window.new", window, cx));
+    let windows = wait_for_window_count(&core, 2, cx);
+    let (_, handle2, view2) = windows[1].clone();
+    let _ = cx.update_window(handle2, |_, window, cx| {
+        view2.update(cx, |app, cx| app.open_file(&file_b, None, None, window, cx));
+    });
+    eventually(cx, "both editors are ready", |cx| {
+        core.read_with(cx, |c, cx| {
+            c.editors.len() == 2 && c.editors.values().all(|e| e.read(cx).is_ready())
+        })
+    });
+
+    let ed_a = core.read_with(cx, |c, cx| {
+        c.editors.values().find(|e| e.read(cx).path().to_string_lossy() == file_a).unwrap().clone()
+    });
+    let ed_b = core.read_with(cx, |c, cx| {
+        c.editors.values().find(|e| e.read(cx).path().to_string_lossy() == file_b).unwrap().clone()
+    });
+
+    // Make editor A dirty and start quit from Window 1.
+    view1.update_in(cx, |app, window, cx| {
+        ed_a.update(cx, |ed, cx| ed.set_text_for_test("dirty a\n", window, cx));
+        app.request_quit(window, cx);
+    });
+    cx.run_until_parked();
+
+    // While Window 1's quit prompt is open, edit editor B in Window 2!
+    let _ = cx.update_window(handle2, |_, window, cx| {
+        ed_b.update(cx, |ed, cx| ed.set_text_for_test("dirty b during quit\n", window, cx));
+    });
+
+    // Approve discarding editor A: revalidation must detect newly-dirty editor B
+    // and prompt again rather than quitting immediately.
+    cx.simulate_prompt_answer("Discard Changes and Quit");
+    cx.run_until_parked();
+    assert!(core.read_with(cx, |c, _| c.quitting), "still in quit prompt loop for editor B");
+
+    // Cancel the second prompt: abort quit and keep editor B's unsaved edit intact.
+    cx.simulate_prompt_answer("Cancel");
+    cx.run_until_parked();
+    assert!(!core.read_with(cx, |c, _| c.quitting));
+    assert_eq!(
+        ed_b.read_with(cx, |e, cx| e.text_for_test(cx)).as_deref(),
+        Some("dirty b during quit\n")
+    );
+}
+
+#[gpui_kit::test]
+fn restored_detached_hosted_terminal_is_closed_in_hc_when_window_closes(cx: &mut TestAppContext) {
+    use crate::host_fs::test_support::ScratchHost;
+    use tempest_term::hosted::SessionHost;
+
+    let Some(host) = ScratchHost::start("mwrc") else {
+        eprintln!("skipped: hc is not installed");
+        return;
+    };
+
+    let (scratch, view1, cx) = app_on_repo(cx);
+    let core = view1.read_with(cx, |app, _| app.core.clone());
+
+    let script_file = scratch._dir.path().canonicalize().unwrap().join("hold_open.sh");
+    std::fs::write(&script_file, "#!/bin/sh\nread _line\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script_file, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let session_host = SessionHost::from_client(host.client.clone());
+    core.update(cx, |c, _| {
+        c.host = Some(session_host.clone());
+        c.config.claude_path = Some(script_file.to_string_lossy().into_owned());
+    });
+
+    // Spawn a hosted terminal, pop it into detached Window 2, and flush session-state.json.
+    let (pane_id, tab_id, term_id) = view1.update_in(cx, |app, window, cx| {
+        let pane_id = app.current_pane(cx).unwrap().id.clone();
+        let mut tab = PaneTab::new(PaneTabKind::Claude, "Restored Hosted");
+        let term_id = uuid::Uuid::new_v4().to_string();
+        tab.terminal_id = Some(term_id.clone());
+        let tab_id = tab.id.clone();
+        app.add_tab(&pane_id, tab, window, cx);
+        (pane_id, tab_id, term_id)
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    eventually(cx, "hosted terminal running in hc", |_| {
+        session_host.hosted().ok().is_some_and(|m| m.contains_key(&term_id))
+    });
+
+    assert!(core.update(cx, |c, cx| {
+        let wid1 = c.windows[0].id.clone();
+        c.move_tab_to_new_window(&wid1, &pane_id, &tab_id, None, cx)
+    }));
+    wait_for_window_count(&core, 2, cx);
+    core.update(cx, |c, cx| {
+        c.sync_session_windows(cx);
+        if let Some(session) = &mut c.session {
+            session.flush().unwrap();
+        }
+    });
+
+    // Fresh AppCore restoring primary Window 1 + detached Window 2 against the SAME hc,
+    // exercising the exact live-restart path (`loaded.host` + `loaded.running` populated).
+    let paths = Paths::new(&scratch.config);
+    let mut loaded = super::load(paths.clone(), false);
+    loaded.running = session_host.hosted().ok();
+    loaded.host = Some(session_host.clone());
+    let fresh_core = cx.update(|_, cx| cx.new(|cx| AppCore::new_unloaded(paths, false, cx)));
+    let _fresh_w1 = cx.update(|_, cx| {
+        gpui_kit::open_window(Default::default(), cx, |window, cx| {
+            cx.new(|cx| AppView::with_core(fresh_core.clone(), WindowInit::initial(), window, cx))
+        })
+        .unwrap()
+    });
+    fresh_core.update(cx, |c, cx| c.finish_loading(loaded, cx));
+    eventually(cx, "fresh launch restored primary + detached windows", |cx| {
+        fresh_core.read_with(cx, |c, _| c.loaded && c.windows.len() == 2)
+    });
+
+    // Immediately close the restored detached window without mutating any tree first.
+    let (_, det_handle, det_view) = fresh_core.read_with(cx, |c, _| {
+        let w = c.windows.iter().find(|w| w.detached).unwrap();
+        (w.id.clone(), w.handle, w.view.upgrade().unwrap())
+    });
+    let _ = cx.update_window(det_handle, |_, window, cx| {
+        let allow = det_view.update(cx, |app, cx| app.handle_window_should_close(window, cx));
+        if allow {
+            window.remove_window();
+        }
+    });
+    cx.run_until_parked();
+    // If prompt appeared (because hosted terminal is running), confirm closing it.
+    if fresh_core.read_with(cx, |c, _| c.windows.len() > 1) {
+        cx.simulate_prompt_answer("Close Window");
+    }
+    wait_for_window_count(&fresh_core, 1, cx);
+
+    // `drop_closed_terminals` must have seen `term_id` in `tab_terminals` and closed it in hc!
+    eventually(cx, "restored detached terminal closed in hc", |_| {
+        session_host.hosted().ok().is_some_and(|m| !m.contains_key(&term_id))
+    });
+}
+
+#[gpui_kit::test]
+fn opening_file_from_restored_detached_window_hydrates_persisted_primary(cx: &mut TestAppContext) {
+    let (scratch, view1, cx) = app_on_repo(cx);
+    let wt_a = scratch.worktree.clone();
+    let core = view1.read_with(cx, |app, _| app.core.clone());
+    let file = format!("{wt_a}/notes.txt");
+
+    // Open notes.txt in primary Window 1, detach the shell tab, close primary, flush session.
+    let (pane_id, shell_tab_id) = view1.update_in(cx, |app, window, cx| {
+        let pane_id = app.current_pane(cx).unwrap().id.clone();
+        let shell_tab_id = app.current_pane(cx).unwrap().tabs[0].id.clone();
+        app.open_file(&file, None, None, window, cx);
+        (pane_id, shell_tab_id)
+    });
+    cx.run_until_parked();
+    assert!(core.update(cx, |c, cx| {
+        let wid1 = c.windows[0].id.clone();
+        c.move_tab_to_new_window(&wid1, &pane_id, &shell_tab_id, None, cx)
+    }));
+    let windows = wait_for_window_count(&core, 2, cx);
+    let (_, handle1, _) = windows[0].clone();
+    let _ = cx.update_window(handle1, |_, window, cx| {
+        if view1.update(cx, |app, cx| app.handle_window_should_close(window, cx)) {
+            window.remove_window();
+        }
+    });
+    wait_for_window_count(&core, 1, cx);
+    core.update(cx, |c, cx| {
+        c.sync_session_windows(cx);
+        if let Some(session) = &mut c.session {
+            session.flush().unwrap();
+        }
+    });
+
+    // Fresh launch restores ONLY the detached window (primary tree for wt_a is persisted, not hydrated).
+    let paths = Paths::new(&scratch.config);
+    let app_cx: &mut TestAppContext = cx;
+    let fresh_core = app_cx.update(|cx| cx.new(|cx| AppCore::new(paths, false, cx)));
+    let _fresh_win = app_cx.update(|cx| {
+        gpui_kit::open_window(Default::default(), cx, |window, cx| {
+            cx.new(|cx| AppView::with_core(fresh_core.clone(), WindowInit::initial(), window, cx))
+        })
+        .unwrap()
+    });
+    eventually(cx, "detached-only restore finished", |cx| {
+        fresh_core.read_with(cx, |c, _| c.loaded && c.windows.len() == 1 && c.windows[0].detached)
+    });
+    assert!(
+        !fresh_core.read_with(cx, |c, _| c.trees.contains_key(&wt_a)),
+        "primary tree starts unhydrated after detached-only restart"
+    );
+
+    // Opening notes.txt from the restored detached window must hydrate and open the primary
+    // window rather than creating a duplicate editor inside the detached window.
+    let (_, det_handle, det_view) = fresh_core.read_with(cx, |c, _| {
+        let w = &c.windows[0];
+        (w.id.clone(), w.handle, w.view.upgrade().unwrap())
+    });
+    let _ = cx.update_window(det_handle, |_, window, cx| {
+        det_view.update(cx, |app, cx| app.open_file(&file, None, None, window, cx));
+    });
+    wait_for_window_count(&fresh_core, 2, cx);
+    let det_has_file = det_view.read_with(cx, |app, cx| {
+        app.current_tree(cx).is_some_and(|(_, t)| {
+            t.all_panes()
+                .iter()
+                .flat_map(|p| p.tabs.iter())
+                .any(|tab| tab.editor_file_path.as_deref() == Some(file.as_str()))
+        })
+    });
+    assert!(!det_has_file, "detached window must not duplicate file already in persisted primary");
+    assert!(fresh_core.read_with(cx, |c, _| c.primary_window_for(&wt_a).is_some()));
+}
+
+#[gpui_kit::test]
+fn failed_detached_move_rollback_restores_tab_to_detached_source_window(cx: &mut TestAppContext) {
+    use super::core::PendingDetachedMove;
+    use tempest_core::pane::{Pane, PaneNode};
+
+    let (scratch, view1, cx) = app_on_repo(cx);
+    let wt_a = scratch.worktree.clone();
+    let core = view1.read_with(cx, |app, _| app.core.clone());
+
+    let (pane_id, tab_id) = view1.update_in(cx, |app, window, cx| {
+        let pane_id = app.current_pane(cx).unwrap().id.clone();
+        let tab = PaneTab::new(PaneTabKind::Shell, "Detached A");
+        let tab_id = tab.id.clone();
+        app.add_tab(&pane_id, tab, window, cx);
+        (pane_id, tab_id)
+    });
+    assert!(core.update(cx, |c, cx| {
+        let wid1 = c.windows[0].id.clone();
+        c.move_tab_to_new_window(&wid1, &pane_id, &tab_id, None, cx)
+    }));
+    let windows = wait_for_window_count(&core, 2, cx);
+    let (wid2, _, _) = windows[1].clone();
+    let det_pane_id = core.read_with(cx, |c, _| {
+        c.window_by_id(&wid2).unwrap().detached_tree.as_ref().unwrap().all_panes()[0].id.clone()
+    });
+
+    // Evict primary tree so rollback MUST target the detached source window.
+    core.update(cx, |c, cx| {
+        c.trees.remove(&wt_a);
+        let orphan_tab = PaneTab::new(PaneTabKind::Editor, "unsaved.txt");
+        let pending = PendingDetachedMove {
+            source_window_id: wid2.clone(),
+            source_pane_id: det_pane_id.clone(),
+            worktree: wt_a.clone(),
+            tree: PaneNode::Leaf(Pane::new(Some(orphan_tab))),
+        };
+        c.rollback_pending_detached_move(pending, cx);
+    });
+    core.read_with(cx, |c, _| {
+        let det_tree = c.window_by_id(&wid2).unwrap().detached_tree.as_ref().unwrap();
+        assert!(
+            det_tree
+                .all_panes()
+                .iter()
+                .flat_map(|p| p.tabs.iter())
+                .any(|t| t.label == "unsaved.txt"),
+            "failed tear-off must roll back into detached source window even when primary is unhydrated"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn pending_windows_restore_is_preserved_across_window_sync(cx: &mut TestAppContext) {
+    use tempest_core::session_state::WindowSessionState;
+
+    let (scratch, view1, cx) = app_on_repo(cx);
+    let core = view1.read_with(cx, |app, _| app.core.clone());
+
+    let saved_spec = WindowSessionState {
+        id: "saved-detached".to_owned(),
+        worktree_path: Some(scratch.worktree.clone()),
+        detached: true,
+        pane_tree: None,
+        frame: None,
+        display_uuid: None,
+        sidebar_visible: Some(false),
+        sidebar_width: None,
+        session_panel_visible: None,
+        session_panel_width: None,
+        extra: Default::default(),
+    };
+    core.update(cx, |c, cx| {
+        if let Some(session) = &mut c.session {
+            session.save_windows(vec![saved_spec.clone()]);
+        }
+        c.pending_windows_restore = Some(vec![saved_spec.clone()]);
+        // Frame/resize sync while cutover prompt is still open must NOT clobber saved windows.
+        c.sync_session_windows(cx);
+    });
+
+    core.read_with(cx, |c, _| {
+        assert!(c.snapshot_windows_for_persistence().is_none());
+        let persisted = c.session.as_ref().unwrap().windows();
+        assert_eq!(persisted.len(), 1);
+        assert_eq!(persisted[0].id, "saved-detached");
+    });
+}
+
+#[gpui_kit::test]
+fn closing_moved_tab_after_async_save_does_not_close_other_tab_in_detached_window(
+    cx: &mut TestAppContext,
+) {
+    let (scratch, view1, cx) = app_on_repo(cx);
+    let core = view1.read_with(cx, |app, _| app.core.clone());
+    let file = format!("{}/notes.txt", scratch.worktree);
+
+    // Add an extra shell tab FIRST, then open notes.txt so the editor tab is selected and ready.
+    let (pane_id, editor_tab_id, shell_tab_id) = view1.update_in(cx, |app, window, cx| {
+        let pane_id = app.current_pane(cx).unwrap().id.clone();
+        let shell = PaneTab::new(PaneTabKind::Shell, "Keep Me");
+        let shell_tab_id = shell.id.clone();
+        app.add_tab(&pane_id, shell, window, cx);
+        app.open_file(&file, None, None, window, cx);
+        let editor_tab_id = app.current_pane(cx).unwrap().selected_tab_id.clone().unwrap();
+        (pane_id, editor_tab_id, shell_tab_id)
+    });
+    eventually(cx, "editor ready", |cx| {
+        core.read_with(cx, |c, cx| {
+            c.editors.get(&editor_tab_id).is_some_and(|e| e.read(cx).is_ready())
+        })
+    });
+    let editor = core.read_with(cx, |c, _| c.editors.get(&editor_tab_id).unwrap().clone());
+    view1.update_in(cx, |_app, window, cx| {
+        editor.update(cx, |ed, cx| ed.set_text_for_test("edited\n", window, cx));
+    });
+
+    let wid1 = core.read_with(cx, |c, _| c.windows[0].id.clone());
+    assert!(core.update(cx, |c, cx| {
+        c.move_tab_to_new_window(&wid1, &pane_id, &editor_tab_id, None, cx)
+    }));
+    let windows = wait_for_window_count(&core, 2, cx);
+    let (wid2, handle2, view2) = windows[1].clone();
+    assert!(core.update(cx, |c, cx| {
+        c.move_tab_between_windows(&wid1, &pane_id, &shell_tab_id, &wid2, None, None, None, cx)
+    }));
+    cx.run_until_parked();
+
+    // Start closing the dirty editor tab inside detached Window 2 -> opens confirmation prompt.
+    let det_pane_id = core.read_with(cx, |c, _| {
+        c.window_by_id(&wid2).unwrap().detached_tree.as_ref().unwrap().all_panes()[0].id.clone()
+    });
+    let _ = cx.update_window(handle2, |_, window, cx| {
+        view2.update(cx, |app, cx| app.close_tab(&det_pane_id, &editor_tab_id, window, cx));
+    });
+    cx.run_until_parked();
+
+    // While the prompt is open, move the dirty editor back to Window 1 so Window 2 has ONLY "Keep Me".
+    assert!(core.update(cx, |c, cx| {
+        c.move_tab_between_windows(&wid2, &det_pane_id, &editor_tab_id, &wid1, None, None, None, cx)
+    }));
+    cx.run_until_parked();
+
+    // Confirming "Don't Save" on the stale prompt must NOT close Window 2 or "Keep Me".
+    cx.simulate_prompt_answer("Don't Save");
+    cx.run_until_parked();
+    assert_eq!(core.read_with(cx, |c, _| c.window_count()), 2);
+    core.read_with(cx, |c, _| {
+        let det_tree = c.window_by_id(&wid2).unwrap().detached_tree.as_ref().unwrap();
+        assert!(
+            det_tree.find_pane_by_tab_id(&shell_tab_id).is_some(),
+            "other tab in detached window must remain untouched"
+        );
+    });
+}

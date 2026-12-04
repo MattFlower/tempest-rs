@@ -700,7 +700,11 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         self.set_code_review_open(false, window, cx);
-        self.select_worktree(worktree, window, cx);
+        // Only switch worktrees if this window is not already showing `worktree`,
+        // so an elected detached window stays detached rather than collapsing into primary.
+        if self.selected.as_deref() != Some(worktree) {
+            self.select_worktree(worktree, window, cx);
+        }
         let (visibility_changed, focus_view) = self.core.update(cx, |core, cx| {
             let mut visibility_changed = false;
             let mut focus_view = None;

@@ -1891,7 +1891,7 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (running, machine, reachable, known_machine) = {
+        let (running, dirty_editors, machine, reachable, known_machine) = {
             let core = self.core.read(cx);
             let mut running = core
                 .trees
@@ -1919,6 +1919,7 @@ impl AppView {
                         .count();
                 }
             }
+            let dirty_editors = core.dirty_editors_for_worktree(path, cx);
             let machine = hosts::parse_host_path(path).map(|(machine, _)| machine.to_owned());
             let reachable = core
                 .machines
@@ -1926,15 +1927,15 @@ impl AppView {
                 .any(|known| Some(&known.name) == machine.as_ref() && known.is_connected());
             let known_machine =
                 core.machines.iter().any(|known| Some(&known.name) == machine.as_ref());
-            (running, machine, reachable, known_machine)
+            (running, dirty_editors, machine, reachable, known_machine)
         };
         let path = path.to_owned();
-        if running == 0 {
+        if running == 0 && dirty_editors.is_empty() {
             return self.forget_host_folder(&path, window, cx);
         }
         // Its terminals can be ended only while there is a line to the
         // host: taken out now, they would run on there with no tab.
-        if !reachable && known_machine {
+        if running > 0 && !reachable && known_machine {
             self.notice = Some(format!(
                 "{} is out of reach, so the terminals of this folder cannot be closed. Remove it once the host is connected.",
                 machine.unwrap_or_default()
@@ -1942,20 +1943,52 @@ impl AppView {
             cx.notify();
             return;
         }
+        let mut details = Vec::new();
+        if running > 0 {
+            details.push(format!(
+                "{running} of its terminals {} still open, and will be closed",
+                if running == 1 { "is" } else { "are" }
+            ));
+        }
+        if !dirty_editors.is_empty() {
+            details.push(format!(
+                "{} editor{} {} unsaved changes that will be discarded",
+                dirty_editors.len(),
+                if dirty_editors.len() == 1 { "" } else { "s" },
+                if dirty_editors.len() == 1 { "has" } else { "have" }
+            ));
+        }
+        let detail = format!("{}. The folder itself is not touched.", details.join("; "));
+        let approved_dirty: std::collections::HashMap<gpui_kit::EntityId, u64> =
+            dirty_editors.into_iter().map(|(id, _, rev)| (id, rev)).collect();
         let answer = window.prompt(
             gpui_kit::PromptLevel::Warning,
             "Remove this folder from the sidebar?",
-            Some(&format!(
-                "{running} of its terminals {} still open, and will be closed. The folder itself is not touched.",
-                if running == 1 { "is" } else { "are" }
-            )),
+            Some(&detail),
             &["Remove", "Cancel"],
             cx,
         );
         cx.spawn_in(window, async move |this, cx| {
             if answer.await == Ok(0) {
-                let _ = this
-                    .update_in(cx, |this, window, cx| this.forget_host_folder(&path, window, cx));
+                let _ = this.update_in(cx, |this, window, cx| {
+                    // Revalidate before teardown in case new unsaved edits arrived
+                    // while the confirmation sheet was open.
+                    let unapproved = this
+                        .core
+                        .read(cx)
+                        .dirty_editors_for_worktree(&path, cx)
+                        .into_iter()
+                        .any(|(id, _, rev)| approved_dirty.get(&id) != Some(&rev));
+                    if unapproved {
+                        this.notice = Some(
+                            "Folder not removed: unsaved changes were made while confirming."
+                                .to_owned(),
+                        );
+                        cx.notify();
+                        return;
+                    }
+                    this.forget_host_folder(&path, window, cx);
+                });
             }
         })
         .detach();
@@ -2083,15 +2116,57 @@ impl AppView {
             return;
         };
         let machine = machine.to_owned();
+        let (dirty_editors, host_paths): (Vec<(gpui_kit::EntityId, String, u64)>, Vec<String>) = {
+            let core = self.core.read(cx);
+            let paths: Vec<String> =
+                core.host_folders.of(&machine).map(HostFolder::worktree_path).collect();
+            let mut dirty = Vec::new();
+            for p in &paths {
+                dirty.extend(core.dirty_editors_for_worktree(p, cx));
+            }
+            (dirty, paths)
+        };
+        let approved_dirty: std::collections::HashMap<gpui_kit::EntityId, u64> =
+            dirty_editors.iter().map(|(id, _, rev)| (*id, *rev)).collect();
+        let detail = if dirty_editors.is_empty() {
+            "Its folders leave the sidebar. What is running there keeps running, and is shown again if the host is added again.".to_owned()
+        } else {
+            format!(
+                "Its folders leave the sidebar, and {} editor{} with unsaved changes will be discarded. What is running there keeps running, and is shown again if the host is added again.",
+                dirty_editors.len(),
+                if dirty_editors.len() == 1 { "" } else { "s" }
+            )
+        };
         let answer = window.prompt(
             gpui_kit::PromptLevel::Warning,
             &format!("Remove {machine} from the hosts?"),
-            Some("Its folders leave the sidebar. What is running there keeps running, and is shown again if the host is added again."),
+            Some(&detail),
             &["Remove", "Cancel"],
             cx,
         );
         cx.spawn_in(window, async move |this, cx| {
             if answer.await != Ok(0) {
+                return;
+            }
+            // Revalidate before disconnecting the host so any new unsaved edit
+            // can still be saved while the remote is reachable.
+            let unapproved = this
+                .read_with(cx, |this, cx| {
+                    let core = this.core.read(cx);
+                    host_paths.iter().any(|p| {
+                        core.dirty_editors_for_worktree(p, cx)
+                            .into_iter()
+                            .any(|(id, _, rev)| approved_dirty.get(&id) != Some(&rev))
+                    })
+                })
+                .unwrap_or(true);
+            if unapproved {
+                let _ = this.update(cx, |this, cx| {
+                    this.notice = Some(
+                        "Host not removed: unsaved changes were made while confirming.".to_owned(),
+                    );
+                    cx.notify();
+                });
                 return;
             }
             let asked = machine.clone();

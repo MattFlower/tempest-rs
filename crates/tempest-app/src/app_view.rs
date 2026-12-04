@@ -613,6 +613,18 @@ impl AppView {
 
         let selected = init.worktree;
         let refocus = selected.is_some();
+        let pending_tab_focus = init.pending_tab_focus;
+        let mut focused_panes = HashMap::new();
+        if let (Some(wt), Some((pane_id, tab_id, line))) = (&selected, pending_tab_focus) {
+            focused_panes.insert(wt.clone(), pane_id.clone());
+            let editor = core.read(cx).editors.get(&tab_id).cloned();
+            if let (Some(line), Some(editor)) = (line, editor) {
+                editor.update(cx, |ed, cx| {
+                    ed.rebind_window(window, cx);
+                    ed.go_to_line(line, window, cx);
+                });
+            }
+        }
 
         Self {
             core,
@@ -624,7 +636,7 @@ impl AppView {
             managing: None,
             scheduled_work: None,
             selected,
-            focused_panes: HashMap::new(),
+            focused_panes,
             chord_generation: 0,
             palette: None,
             sidebar_visible,
@@ -719,6 +731,15 @@ impl AppView {
                 record.session_panel_visible = self.session_panel_visible;
                 record.session_panel_width = self.session_panel_width;
                 record.extra = spec.extra;
+            }
+            if let (Some(wt), Some(tree)) = (spec.worktree.as_ref(), spec.detached_tree.as_ref()) {
+                for term_id in tree
+                    .all_panes()
+                    .into_iter()
+                    .flat_map(|pane| pane.tabs.iter().filter_map(|t| t.terminal_id.as_ref()))
+                {
+                    core.tab_terminals.insert((wt.clone(), term_id.clone()));
+                }
             }
         });
         if spec.detached {
@@ -904,15 +925,43 @@ impl AppView {
                 self.select_worktree(&path, window, cx);
             }
             for (init, frame, display_uuid) in rest_specs {
+                let fallback_state = tempest_core::session_state::WindowSessionState {
+                    id: init.id.clone(),
+                    worktree_path: init.worktree.clone(),
+                    detached: init.detached,
+                    pane_tree: init.detached_tree.as_ref().map(PaneNode::to_state),
+                    frame: frame.clone(),
+                    display_uuid: display_uuid.clone(),
+                    sidebar_visible: init.sidebar_visible,
+                    sidebar_width: init.sidebar_width,
+                    session_panel_visible: init.session_panel_visible,
+                    session_panel_width: init.session_panel_width,
+                    extra: init.extra.clone(),
+                };
                 let opts =
                     core::window_options_for_saved(frame.as_ref(), display_uuid.as_deref(), cx);
-                self.core.update(cx, |core, cx| {
-                    core.open_new_window(init, Some(opts), cx);
+                let core_entity = self.core.clone();
+                cx.defer(move |cx| {
+                    let opened = gpui_kit::open_window(opts, cx, |window, cx| {
+                        window.set_window_title("Tempest");
+                        cx.new(|cx| AppView::with_core(core_entity.clone(), init, window, cx))
+                    });
+                    if let Err(error) = opened {
+                        eprintln!("tempest: could not restore window: {error}");
+                        core_entity.update(cx, |core, _| {
+                            core.unopened_restored_windows.push(fallback_state);
+                        });
+                    }
                 });
             }
         } else if let Some(path) = fallback {
             self.select_worktree(&path, window, cx);
         }
+        self.core.update(cx, |core, cx| {
+            if let Some(pending) = core.pending_notification_terminal.take() {
+                core.focus_terminal_from_notification(pending, cx);
+            }
+        });
     }
 
     fn request_close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1362,15 +1411,24 @@ impl AppView {
                 cx,
             );
             let (pane_id, tab_id) = (pane_id.to_owned(), tab_id.to_owned());
+            let prompt_rev = editor.read(cx).dirty_revision();
             cx.spawn_in(window, async move |this, cx| {
                 let close = match answer.await {
                     Ok(0) => {
-                        match editor.update_in(cx, |editor, window, cx| editor.save(window, cx)) {
+                        let saved = match editor
+                            .update_in(cx, |editor, window, cx| editor.save(window, cx))
+                        {
                             Ok(saving) => saving.await,
                             Err(_) => false,
-                        }
+                        };
+                        // Do not close if the user typed new unsaved edits while saving.
+                        saved && !editor.read_with(cx, |ed, _| ed.is_dirty())
                     }
-                    Ok(1) => true,
+                    Ok(1) => {
+                        // Honor "Don't Save" only if no newer unsaved edit arrived
+                        // after the confirmation dialog opened.
+                        editor.read_with(cx, |ed, _| ed.dirty_revision()) == prompt_rev
+                    }
                     _ => false,
                 };
                 if close {
@@ -1395,6 +1453,13 @@ impl AppView {
         let Some(tree) = self.current_tree(cx).map(|(_, t)| t.clone()) else {
             return;
         };
+        // Revalidate that `(pane_id, tab_id)` still belongs to this window before
+        // closing anything (e.g. if the tab moved to another window during an async save).
+        let still_here =
+            tree.find_pane(pane_id).is_some_and(|p| p.tabs.iter().any(|t| t.id == tab_id));
+        if !still_here {
+            return;
+        }
         if self.detached {
             let total_tabs: usize = tree.all_panes().iter().map(|p| p.tabs.len()).sum();
             if total_tabs <= 1 {
@@ -2347,8 +2412,14 @@ impl AppView {
             return;
         }
         // One-owner rule: if this file is already open in ANOTHER window or in
-        // the worktree's primary tree (open or parked), bring that owner forward
-        // and jump to the requested line rather than opening a duplicate editor.
+        // the worktree's primary tree (open, parked, or persisted in SessionState),
+        // bring that owner forward and jump to the requested line rather than
+        // opening a duplicate editor.
+        if self.detached {
+            self.core.update(cx, |core, cx| {
+                core.hydrate_primary_if_persisted_file(&worktree_path, path, builtin, cx);
+            });
+        }
         let other_existing = self
             .core
             .read(cx)
@@ -2501,8 +2572,13 @@ impl AppView {
             }
             return;
         }
-        // Check if another window (detached or primary, open or parked) already
-        // holds this built-in editor.
+        // Check if another window (detached or primary, open, parked, or persisted)
+        // already holds this built-in editor.
+        if self.detached {
+            self.core.update(cx, |core, cx| {
+                core.hydrate_primary_if_persisted_file(&worktree_path, path, true, cx);
+            });
+        }
         let other_existing = self
             .core
             .read(cx)

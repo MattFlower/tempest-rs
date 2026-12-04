@@ -402,6 +402,10 @@ pub struct EditorView {
     import_click_gen: u64,
     focus: FocusHandle,
     attached_window: Option<gpui_kit::AnyWindowHandle>,
+    /// Result of initial file load if the original window closed before it landed.
+    pending_initial_load: Option<PendingInitialLoad>,
+    /// Formatted text saved while windowless, waiting to sync into the buffer on rebind.
+    pending_saved_text: Option<(u64, String)>,
     _changes: Option<Subscription>,
     _edits: Option<Subscription>,
     _moves: Option<Subscription>,
@@ -444,6 +448,15 @@ const DISK_CHECK: Duration = Duration::from_secs(1);
 const REMOTE_DISK_CHECK: Duration = Duration::from_secs(3);
 
 /// Why a save did not happen.
+#[derive(Clone)]
+struct PendingInitialLoad {
+    text: Result<String, String>,
+    written: Option<FileStamp>,
+    canonical: Option<PathBuf>,
+    line: Option<u32>,
+    restored: Option<EditorViewState>,
+}
+
 #[derive(Clone)]
 enum SaveError {
     /// The file is not as we last saw it; it was changed at this stamp.
@@ -664,6 +677,8 @@ impl EditorView {
             import_click_gen: 0,
             focus: cx.focus_handle(),
             attached_window: None,
+            pending_initial_load: None,
+            pending_saved_text: None,
             _changes: None,
             _edits: None,
             _moves: None,
@@ -674,11 +689,19 @@ impl EditorView {
     /// editor tab moves to another window, preserving buffer and dirty state.
     pub fn rebind_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let handle = window.window_handle();
-        if self.attached_window == Some(handle) {
-            return;
-        }
+        let changed = self.attached_window != Some(handle);
         self.attached_window = Some(handle);
-        if let Content::Ready(state) = &self.content {
+        if let Some(pending) = self.pending_initial_load.take() {
+            self.disk = pending.written;
+            self.canonical = pending.canonical;
+            self.loaded(pending.text, pending.line, pending.restored, window, cx);
+        }
+        if let Some((rev, text)) = self.pending_saved_text.take()
+            && self.current_revision() == rev
+        {
+            self.replace_text(&text, window, cx);
+        }
+        if changed && let Content::Ready(state) = &self.content {
             let state = state.clone();
             self._edits = Some(cx.subscribe_in(
                 &state,
@@ -726,13 +749,27 @@ impl EditorView {
                 .unwrap_or(initial_window);
             let opened = target.update(cx, |_, window, cx| {
                 this.update(cx, |this, cx| {
-                    this.disk = written;
-                    this.canonical = canonical;
-                    this.loaded(text, line, restored, window, cx)
+                    this.disk = written.clone();
+                    this.canonical = canonical.clone();
+                    this.loaded(text.clone(), line, restored.clone(), window, cx)
                 })
             });
-            if !matches!(opened, Ok(Ok(()))) {
-                return;
+            match opened {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => return,
+                // Original window closed while the initial read was in flight:
+                // stash the result so `rebind_window` hydrates it on reopen,
+                // and keep the disk watcher alive.
+                Err(_) => {
+                    let stored = this.update(cx, |this, cx| {
+                        this.pending_initial_load =
+                            Some(PendingInitialLoad { text, written, canonical, line, restored });
+                        cx.notify();
+                    });
+                    if stored.is_err() {
+                        return;
+                    }
+                }
             }
             let interval = backing.poll_interval();
             // Then watch for changes made elsewhere, for as long as the tab lives.
@@ -817,6 +854,8 @@ impl EditorView {
             import_click_gen: 0,
             focus: cx.focus_handle(),
             attached_window: Some(initial_window),
+            pending_initial_load: None,
+            pending_saved_text: None,
             _changes: None,
             _edits: None,
             _moves: None,
@@ -1318,6 +1357,12 @@ impl EditorView {
         self.dirty
     }
 
+    /// Current edit revision if the editor has unsaved changes (used to detect
+    /// edits made while an async close/quit confirmation sheet is open).
+    pub fn dirty_revision(&self) -> Option<u64> {
+        self.dirty.then(|| self.current_revision())
+    }
+
     /// The path of the file shown in this editor.
     pub fn path(&self) -> &Path {
         &self.path
@@ -1669,6 +1714,11 @@ impl EditorView {
                             if this.current_revision() == revision {
                                 if let Some(window) = window {
                                     this.replace_text(&text, window, cx);
+                                    this.pending_saved_text = None;
+                                } else {
+                                    // Window closed mid-save (editor parked): defer syncing
+                                    // formatted text into the buffer until `rebind_window`.
+                                    this.pending_saved_text = Some((revision, text.clone()));
                                 }
                                 this.dirty = false;
                             } else {

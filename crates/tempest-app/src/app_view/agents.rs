@@ -1917,185 +1917,244 @@ impl AppView {
         if already {
             return;
         }
-        let (host, stopping, dirty_names) = {
+        let (host, stopping, dirty_snapshots) = {
             let core = self.core.read(cx);
             (
                 core.host.clone(),
                 core.sessions_on_quit == SessionsOnQuit::Stop,
-                core.dirty_editor_names(cx),
+                core.dirty_editor_snapshots(cx),
             )
         };
-        if host.is_none() && dirty_names.is_empty() {
+        if host.is_none() && dirty_snapshots.is_empty() {
             // Without herdr-core and with no unsaved editors, quit immediately.
             cx.quit();
             return;
         }
         let core_entity = self.core.clone();
         cx.spawn_in(window, async move |_this, cx| {
-            // Protect unsaved built-in editors across all open windows and parked
-            // primary trees before quitting or stopping any hosted sessions.
-            if !dirty_names.is_empty() {
-                let detail = if dirty_names.len() == 1 {
-                    format!("{} has unsaved changes. Quitting now will discard them.", dirty_names[0])
-                } else {
-                    let preview: Vec<&str> =
-                        dirty_names.iter().take(4).map(String::as_str).collect();
-                    let extra = dirty_names.len().saturating_sub(preview.len());
-                    let list = if extra > 0 {
-                        format!("{}, and {extra} more", preview.join(", "))
+            // Revisions explicitly approved for discard by the user in this quit flow.
+            let mut approved_discard: HashMap<gpui_kit::EntityId, u64> = HashMap::new();
+            let mut hosted_decided: Option<(SessionsOnQuit, usize)> = None;
+
+            loop {
+                // 1. Check for any dirty editors not yet approved for discard at
+                //    their current revision (including edits made while an async
+                //    prompt or hosted-session query was running).
+                let unapproved: Vec<(gpui_kit::EntityId, String, u64)> = core_entity
+                    .read_with(cx, |core, cx| {
+                        core.dirty_editor_snapshots(cx)
+                            .into_iter()
+                            .filter(|(id, _, rev)| approved_discard.get(id) != Some(rev))
+                            .collect()
+                    });
+                if !unapproved.is_empty() {
+                    let dirty_names: Vec<&str> =
+                        unapproved.iter().map(|(_, name, _)| name.as_str()).collect();
+                    let detail = if dirty_names.len() == 1 {
+                        format!(
+                            "{} has unsaved changes. Quitting now will discard them.",
+                            dirty_names[0]
+                        )
                     } else {
-                        preview.join(", ")
+                        let preview: Vec<&str> = dirty_names.iter().take(4).copied().collect();
+                        let extra = dirty_names.len().saturating_sub(preview.len());
+                        let list = if extra > 0 {
+                            format!("{}, and {extra} more", preview.join(", "))
+                        } else {
+                            preview.join(", ")
+                        };
+                        format!(
+                            "{} editors have unsaved changes ({list}). Quitting now will discard them.",
+                            dirty_names.len()
+                        )
                     };
-                    format!(
-                        "{} editors have unsaved changes ({list}). Quitting now will discard them.",
-                        dirty_names.len()
-                    )
-                };
-                let answer = cx.update(|window, cx| {
-                    window.prompt(
-                        gpui_kit::PromptLevel::Warning,
-                        "Quit with unsaved changes?",
-                        Some(&detail),
-                        &["Save All and Quit", "Discard Changes and Quit", "Cancel"],
-                        cx,
-                    )
-                });
-                let answer = match answer {
-                    Ok(answer) => answer.await.ok(),
-                    Err(_) => None,
-                };
-                match answer {
-                    Some(0) => {
-                        let dirty_editors: Vec<gpui_kit::Entity<crate::editor_view::EditorView>> =
-                            core_entity.read_with(cx, |core, cx| {
+                    let answer = cx.update(|window, cx| {
+                        window.prompt(
+                            gpui_kit::PromptLevel::Warning,
+                            "Quit with unsaved changes?",
+                            Some(&detail),
+                            &["Save All and Quit", "Discard Changes and Quit", "Cancel"],
+                            cx,
+                        )
+                    });
+                    let answer = match answer {
+                        Ok(answer) => answer.await.ok(),
+                        Err(_) => None,
+                    };
+                    match answer {
+                        Some(0) => {
+                            let dirty_editors: Vec<
+                                gpui_kit::Entity<crate::editor_view::EditorView>,
+                            > = core_entity.read_with(cx, |core, cx| {
                                 core.editors
                                     .values()
                                     .filter(|ed| ed.read(cx).is_dirty())
                                     .cloned()
                                     .collect()
                             });
-                        let mut save_tasks = Vec::with_capacity(dirty_editors.len());
-                        for ed in dirty_editors {
-                            if let Ok(task) = cx
-                                .update(|window, cx| ed.update(cx, |ed, cx| ed.save(window, cx)))
-                            {
-                                save_tasks.push(task);
+                            let mut save_tasks = Vec::with_capacity(dirty_editors.len());
+                            for ed in dirty_editors {
+                                if let Ok(task) = cx.update(|window, cx| {
+                                    ed.update(cx, |ed, cx| ed.save(window, cx))
+                                }) {
+                                    save_tasks.push(task);
+                                }
+                            }
+                            for task in save_tasks {
+                                let _ = task.await;
+                            }
+                            let still_dirty = core_entity.read_with(cx, |core, cx| {
+                                !core.dirty_editor_snapshots(cx).is_empty()
+                            });
+                            if still_dirty {
+                                core_entity.update(cx, |core, cx| {
+                                    core.quitting = false;
+                                    core.updates.quit_cancelled();
+                                    core.show_notice(
+                                        "Quit cancelled: some unsaved changes could not be saved."
+                                            .to_owned(),
+                                        cx,
+                                    );
+                                });
+                                return;
                             }
                         }
-                        for task in save_tasks {
-                            let _ = task.await;
+                        Some(1) => {
+                            for (id, _, rev) in &unapproved {
+                                approved_discard.insert(*id, *rev);
+                            }
                         }
-                        let still_dirty = core_entity.read_with(cx, |core, cx| {
-                            !core.dirty_editor_names(cx).is_empty()
-                        });
-                        if still_dirty {
-                            core_entity.update(cx, |core, cx| {
+                        _ => {
+                            core_entity.update(cx, |core, _| {
                                 core.quitting = false;
                                 core.updates.quit_cancelled();
-                                core.show_notice(
-                                    "Quit cancelled: some unsaved changes could not be saved."
-                                        .to_owned(),
-                                    cx,
-                                );
                             });
                             return;
                         }
                     }
-                    Some(1) => {}
-                    _ => {
-                        core_entity.update(cx, |core, _| {
-                            core.quitting = false;
-                            core.updates.quit_cancelled();
-                        });
-                        return;
-                    }
                 }
-            }
-            let Some(host) = host else {
+
+                // 2. Ask about running hosted sessions once, if applicable.
+                if hosted_decided.is_none()
+                    && let Some(host) = host.clone()
+                {
+                    let hosted = cx
+                        .background_executor()
+                        .spawn(async move { host.hosted().unwrap_or_default() })
+                        .await;
+                    // Stopping is for what runs on this machine. What runs on a
+                    // host stays, whatever the setting: it is ended by closing its tab.
+                    let hosted: BTreeMap<String, HcTerminal> = hosted
+                        .into_iter()
+                        .filter(|(_, terminal)| {
+                            !stopping || !tempest_term::hosted::is_remote(&terminal.address)
+                        })
+                        .collect();
+                    let is_agent = |terminal: &HcTerminal| {
+                        matches!(
+                            terminal.labels.get(LABEL_KIND).map(String::as_str),
+                            Some("claude" | "codex" | "pi" | "antigravity")
+                        )
+                    };
+                    let agents = hosted
+                        .values()
+                        .filter(|terminal| is_agent(terminal))
+                        .filter(|terminal| terminal.reported_state() == Some("working"))
+                        .count();
+                    let commands = hosted
+                        .values()
+                        .filter(|terminal| !is_agent(terminal))
+                        .filter(|terminal| {
+                            terminal
+                                .foreground
+                                .as_ref()
+                                .is_some_and(|program| !is_shell_name(&program.name))
+                        })
+                        .count();
+
+                    let mut choice =
+                        if stopping { SessionsOnQuit::Stop } else { SessionsOnQuit::Keep };
+                    if stopping && agents + commands > 0 {
+                        let detail = format!(
+                            "{}. Quitting now will stop them.",
+                            describe_busy(agents, commands)
+                        );
+                        let answer = cx.update(|window, cx| {
+                            window.prompt(
+                                gpui_kit::PromptLevel::Warning,
+                                "Stop sessions that are still running?",
+                                Some(&detail),
+                                &["Stop and Quit", "Keep Running and Quit", "Cancel"],
+                                cx,
+                            )
+                        });
+                        let answer = match answer {
+                            Ok(answer) => answer.await.ok(),
+                            // Never stop busy sessions on a question that could not be asked.
+                            Err(_) => Some(1),
+                        };
+                        choice = match answer {
+                            Some(0) => SessionsOnQuit::Stop,
+                            Some(1) => SessionsOnQuit::Keep,
+                            _ => {
+                                core_entity.update(cx, |core, _| {
+                                    core.quitting = false;
+                                    core.updates.quit_cancelled();
+                                });
+                                return;
+                            }
+                        };
+                    }
+                    hosted_decided = Some((choice, hosted.len()));
+                }
+
+                // 3. Final UI-thread revalidation before quitting: if any editor
+                //    was dirtied (or further edited past an approved discard
+                //    revision) while prompts or queries ran, loop back and ask!
+                let new_unapproved = core_entity.read_with(cx, |core, cx| {
+                    core.dirty_editor_snapshots(cx)
+                        .into_iter()
+                        .any(|(id, _, rev)| approved_discard.get(&id) != Some(&rev))
+                });
+                if new_unapproved {
+                    continue;
+                }
+
+                let keep_notice = matches!(
+                    hosted_decided,
+                    Some((SessionsOnQuit::Keep, count)) if count > 0
+                );
+                if let Some((choice, count)) = hosted_decided {
+                    core_entity.update(cx, |core, cx| {
+                        core.sessions_on_quit = choice;
+                        if keep_notice {
+                            native::post_notification(
+                                native::SESSIONS_KEPT_NOTIFICATION,
+                                "Tempest",
+                                &format!(
+                                    "{count} {} still running in the background. Reopen Tempest to pick up where you left off, or run `tempest sessions stop --all`.",
+                                    if count == 1 { "session is" } else { "sessions are" }
+                                ),
+                                cx,
+                            );
+                        }
+                    });
+                }
+                if keep_notice {
+                    native::notifications_posted(cx, Duration::from_secs(1)).await;
+                }
+                // Re-check once more after the notification wait before final quit.
+                let edited_during_notify = core_entity.read_with(cx, |core, cx| {
+                    core.dirty_editor_snapshots(cx)
+                        .into_iter()
+                        .any(|(id, _, rev)| approved_discard.get(&id) != Some(&rev))
+                });
+                if edited_during_notify {
+                    continue;
+                }
                 core_entity.update(cx, |_, cx| cx.quit());
                 return;
-            };
-            let hosted = cx
-                .background_executor()
-                .spawn(async move { host.hosted().unwrap_or_default() })
-                .await;
-            // Stopping is for what runs on this machine. What runs on a
-            // host stays, whatever the setting: it is ended by closing its tab.
-            let hosted: BTreeMap<String, HcTerminal> = hosted
-                .into_iter()
-                .filter(|(_, terminal)| {
-                    !stopping || !tempest_term::hosted::is_remote(&terminal.address)
-                })
-                .collect();
-            let is_agent = |terminal: &HcTerminal| {
-                matches!(
-                    terminal.labels.get(LABEL_KIND).map(String::as_str),
-                    Some("claude" | "codex" | "pi" | "antigravity")
-                )
-            };
-            let agents = hosted
-                .values()
-                .filter(|terminal| is_agent(terminal))
-                .filter(|terminal| terminal.reported_state() == Some("working"))
-                .count();
-            let commands = hosted
-                .values()
-                .filter(|terminal| !is_agent(terminal))
-                .filter(|terminal| {
-                    terminal.foreground.as_ref().is_some_and(|program| !is_shell_name(&program.name))
-                })
-                .count();
-
-            let mut choice = if stopping { SessionsOnQuit::Stop } else { SessionsOnQuit::Keep };
-            if stopping && agents + commands > 0 {
-                let detail =
-                    format!("{}. Quitting now will stop them.", describe_busy(agents, commands));
-                let answer = cx.update(|window, cx| {
-                    window.prompt(
-                        gpui_kit::PromptLevel::Warning,
-                        "Stop sessions that are still running?",
-                        Some(&detail),
-                        &["Stop and Quit", "Keep Running and Quit", "Cancel"],
-                        cx,
-                    )
-                });
-                let answer = match answer {
-                    Ok(answer) => answer.await.ok(),
-                    // Never stop busy sessions on a question that could not be asked.
-                    Err(_) => Some(1),
-                };
-                choice = match answer {
-                    Some(0) => SessionsOnQuit::Stop,
-                    Some(1) => SessionsOnQuit::Keep,
-                    _ => {
-                        core_entity.update(cx, |core, _| {
-                            core.quitting = false;
-                            core.updates.quit_cancelled();
-                        });
-                        return;
-                    }
-                };
             }
-            let keep_notice = choice == SessionsOnQuit::Keep && !hosted.is_empty();
-            core_entity.update(cx, |core, cx| {
-                core.sessions_on_quit = choice;
-                if keep_notice {
-                    let count = hosted.len();
-                    native::post_notification(
-                        native::SESSIONS_KEPT_NOTIFICATION,
-                        "Tempest",
-                        &format!(
-                            "{count} {} still running in the background. Reopen Tempest to pick up where you left off, or run `tempest sessions stop --all`.",
-                            if count == 1 { "session is" } else { "sessions are" }
-                        ),
-                        cx,
-                    );
-                }
-            });
-            if keep_notice {
-                native::notifications_posted(cx, Duration::from_secs(1)).await;
-            }
-            core_entity.update(cx, |_, cx| cx.quit());
         })
         .detach();
     }

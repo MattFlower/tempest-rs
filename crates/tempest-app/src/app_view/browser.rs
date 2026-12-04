@@ -19,6 +19,7 @@ use tempest_core::pr;
 use tempest_core::types::PaneTabKind;
 use tempest_term::hosted::SessionHost;
 
+use super::core::AppCore;
 use super::{AppView, agents};
 use crate::browser_view::{
     BrowserView, BrowserViewEvent, MarkdownAskDelivery, PickAgent, PickDelivery, pick_text,
@@ -186,7 +187,26 @@ pub(super) fn pick_candidates(
     found
 }
 
-impl AppView {
+fn route_browser_event_to_owner(
+    core: &AppCore,
+    tab_id: &str,
+    cx: &mut Context<AppCore>,
+    action: impl FnOnce(&mut AppView, &mut Window, &mut Context<AppView>) + 'static,
+) {
+    let target = core
+        .window_owning_tab(tab_id)
+        .or_else(|| core.active_or_first_window())
+        .map(|w| (w.handle, w.view.clone()));
+    if let Some((handle, owner_view)) = target {
+        cx.defer(move |cx| {
+            let _ = handle.update(cx, |_, window, cx| {
+                let _ = owner_view.update(cx, |app, cx| action(app, window, cx));
+            });
+        });
+    }
+}
+
+impl AppCore {
     /// Build the [`AgentPost`] transport for sending text into a live agent's
     /// terminal: a test stand-in if configured, else `tempest-control` over herdr-core.
     pub(super) fn agent_post(&self) -> Option<Arc<dyn AgentPost>> {
@@ -196,53 +216,83 @@ impl AppView {
         })
     }
 
-    /// Open an address in a new browser tab of the pane in front. An
-    /// empty address opens a tab waiting for one.
-    pub(super) fn open_in_browser_tab(
+    /// Subscribe to a [`BrowserView`]'s events on [`AppCore`] so the subscription
+    /// survives moving the tab between windows and closing the original window.
+    pub(super) fn subscribe_browser(
         &mut self,
-        url: &str,
-        window: &mut Window,
+        view: &Entity<BrowserView>,
+        tab_id: String,
+        is_browser: bool,
         cx: &mut Context<Self>,
     ) {
-        let Some(pane_id) = self.current_pane().map(|pane| pane.id.clone()) else {
-            // No worktree to put a tab in: the default browser will do.
-            if !url.is_empty() {
-                cx.open_url(url);
+        cx.subscribe(view, move |core, view, event: &BrowserViewEvent, cx| {
+            match event {
+                // A viewer's tab is named after its file, not its page.
+                BrowserViewEvent::Changed if is_browser => {
+                    let (url, label) = {
+                        let view = view.read(cx);
+                        (view.url().to_owned(), view.label())
+                    };
+                    core.browser_moved(&tab_id, url, label, cx);
+                }
+                BrowserViewEvent::Changed => {}
+                BrowserViewEvent::Notice(text) => {
+                    core.notice = Some(text.clone());
+                    cx.notify();
+                }
+                BrowserViewEvent::OpenExternally(url) => cx.open_url(url),
+                BrowserViewEvent::OpenInTab(url) => {
+                    let url = url.clone();
+                    route_browser_event_to_owner(core, &tab_id, cx, move |app, window, cx| {
+                        app.open_in_browser_tab(&url, window, cx);
+                    });
+                }
+                BrowserViewEvent::OpenInNewTab(url) => {
+                    let (tid, url) = (tab_id.clone(), url.clone());
+                    route_browser_event_to_owner(core, &tab_id, cx, move |app, window, cx| {
+                        app.open_url_in_pane_of(&tid, &url, window, cx);
+                    });
+                }
+                BrowserViewEvent::OpenDownloadedFile { root, name, reveal } => {
+                    core.open_downloaded_file(root.clone(), name.clone(), *reveal, cx);
+                }
+                BrowserViewEvent::PickOpened => core.offer_pick_agents(&tab_id, &view, cx),
+                BrowserViewEvent::SendPick(delivery) => {
+                    let (view, delivery) = (view.clone(), delivery.clone());
+                    route_browser_event_to_owner(core, &tab_id, cx, move |app, window, cx| {
+                        app.deliver_pick(view, delivery, window, cx);
+                    });
+                }
+                BrowserViewEvent::MarkdownAskOpened => {
+                    core.offer_markdown_ask_agents(&tab_id, &view, cx);
+                }
+                BrowserViewEvent::AskAboutMarkdown(delivery) => {
+                    let (tid, view, delivery) = (tab_id.clone(), view.clone(), delivery.clone());
+                    route_browser_event_to_owner(core, &tab_id, cx, move |app, window, cx| {
+                        app.deliver_markdown_ask(&tid, view, delivery, window, cx);
+                    });
+                }
+                BrowserViewEvent::EditFile(file) => {
+                    let file = file.clone();
+                    route_browser_event_to_owner(core, &tab_id, cx, move |app, window, cx| {
+                        let kind = if app.core.read(cx).builtin_editor_is_default() {
+                            EditorType::BuiltIn
+                        } else {
+                            EditorType::Neovim
+                        };
+                        app.open_file(&file, None, Some(kind), window, cx);
+                    });
+                }
+                BrowserViewEvent::ControlStateChanged => cx.notify(),
+                BrowserViewEvent::ForgetAgentLogins(wt) => {
+                    let wt = wt.clone();
+                    route_browser_event_to_owner(core, &tab_id, cx, move |app, window, cx| {
+                        app.forget_agent_logins_for_worktree(&wt, window, cx);
+                    });
+                }
             }
-            return;
-        };
-        let mut tab = PaneTab::new(PaneTabKind::Browser, "Browser");
-        tab.browser_url = Some(url.to_owned());
-        self.add_tab(&pane_id, tab, window, cx);
-    }
-
-    /// Open an address in a new browser tab beside `tab_id` (in its pane,
-    /// falling back to the pane in front).
-    fn open_url_in_pane_of(
-        &mut self,
-        tab_id: &str,
-        url: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let pane_id = self
-            .current_tree()
-            .and_then(|(_, tree)| {
-                tree.all_panes()
-                    .into_iter()
-                    .find(|pane| pane.tabs.iter().any(|tab| tab.id == tab_id))
-                    .map(|pane| pane.id.clone())
-            })
-            .or_else(|| self.current_pane().map(|pane| pane.id.clone()));
-        let Some(pane_id) = pane_id else {
-            if !url.is_empty() {
-                cx.open_url(url);
-            }
-            return;
-        };
-        let mut tab = PaneTab::new(PaneTabKind::Browser, "Browser");
-        tab.browser_url = Some(url.to_owned());
-        self.add_tab(&pane_id, tab, window, cx);
+        })
+        .detach();
     }
 
     /// Open a downloaded file (or reveal it in Finder) off the main thread,
@@ -252,12 +302,11 @@ impl AppView {
         root: PathBuf,
         name: String,
         reveal: bool,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let opener: Arc<dyn DownloadOpener> =
             self.download_opener.clone().unwrap_or_else(|| Arc::new(SystemDownloadOpener));
-        cx.spawn_in(window, async move |this, cx| {
+        cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move { opener.open(&root, &name, reveal) })
@@ -272,196 +321,40 @@ impl AppView {
         .detach();
     }
 
-    /// Show the selected worktree's repository on GitHub.
-    pub(super) fn open_repo_in_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let repo_path = self.selected.as_deref().and_then(|path| {
-            let worktree =
-                self.worktrees.values().flatten().find(|worktree| worktree.path == path)?;
-            Some(PathBuf::from(&worktree.repo_path))
-        });
-        let Some(repo_path) = repo_path else {
-            return;
-        };
-        let tools = pr::Tools::new(&self.config, &PathResolver::default());
-        cx.spawn_in(window, async move |this, cx| {
-            let slug = cx
-                .background_executor()
-                .spawn(async move { pr::review::repo_slugs(&tools, &repo_path).into_iter().next() })
-                .await;
-            let _ = this.update_in(cx, |this, window, cx| match slug {
-                Some(slug) => {
-                    this.open_in_browser_tab(&format!("https://github.com/{slug}"), window, cx)
-                }
-                None => {
-                    this.notice = Some("This repository has no GitHub remote.".to_owned());
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-    }
-
-    /// Make the page of each browser tab that is in front, and drop the
-    /// pages of tabs that are gone.
-    pub(super) fn sync_browsers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        for (worktree, terminal, url) in std::mem::take(&mut self.pages_to_show) {
-            self.show_page(&worktree, &terminal, &url, window, cx);
-        }
-        let open: HashSet<String> = self
+    /// Find the worktree and all pane trees (primary + any detached windows)
+    /// associated with `tab_id`.
+    fn trees_for_tab(&self, tab_id: &str) -> Option<(String, Vec<&PaneNode>)> {
+        let worktree = self
             .trees
-            .values()
-            .flat_map(PaneNode::all_panes)
-            .flat_map(|pane| pane.tabs.iter())
-            .filter(|tab| is_page_tab(tab.kind))
-            .map(|tab| tab.id.clone())
-            .collect();
-        let closed: Vec<Entity<BrowserView>> = self
-            .browsers
             .iter()
-            .filter(|(tab_id, _)| !open.contains(*tab_id))
-            .map(|(_, view)| view.clone())
-            .collect();
-        for view in closed {
-            view.update(cx, |view, cx| view.on_tab_closed(cx));
+            .find_map(|(wt, tree)| {
+                tree.all_panes()
+                    .iter()
+                    .any(|p| p.tabs.iter().any(|t| t.id == tab_id))
+                    .then(|| wt.clone())
+            })
+            .or_else(|| {
+                self.windows.iter().find_map(|w| {
+                    let tree = w.detached_tree.as_ref()?;
+                    tree.all_panes()
+                        .iter()
+                        .any(|p| p.tabs.iter().any(|t| t.id == tab_id))
+                        .then(|| w.worktree.clone())
+                        .flatten()
+                })
+            })?;
+        let mut trees: Vec<&PaneNode> = Vec::new();
+        if let Some(primary) = self.trees.get(&worktree) {
+            trees.push(primary);
         }
-        self.browsers.retain(|tab_id, _| open.contains(tab_id));
-        let in_front: Vec<PaneTab> = match self.current_tree() {
-            Some((_, tree)) => tree
-                .all_panes()
-                .into_iter()
-                .filter_map(|pane| pane.selected_tab())
-                .filter(|tab| is_page_tab(tab.kind) && !self.browsers.contains_key(&tab.id))
-                .cloned()
-                .collect(),
-            None => Vec::new(),
-        };
-        for tab in in_front {
-            let previews = self.paths.markdown_previews_dir();
-            let view = match (tab.kind, &tab.markdown_file_path, &tab.image_file_path) {
-                (PaneTabKind::MarkdownViewer, Some(file), _) => {
-                    let file = PathBuf::from(file);
-                    cx.new(|cx| BrowserView::viewer(file, true, &previews, window, cx))
-                }
-                (PaneTabKind::ImageViewer, _, Some(file)) => {
-                    let file = PathBuf::from(file);
-                    cx.new(|cx| BrowserView::viewer(file, false, &previews, window, cx))
-                }
-                _ => {
-                    let url = tab.browser_url.clone().unwrap_or_default();
-                    let remote_root = self.paths.root().join("mcp-pages").join("remote");
-                    let remote_file =
-                        tempest_core::url_utils::file_url_to_path(&url).filter(|path| {
-                            path.starts_with(&remote_root)
-                                && !path
-                                    .components()
-                                    .any(|c| matches!(c, std::path::Component::ParentDir))
-                        });
-                    match remote_file {
-                        Some(file) => {
-                            cx.new(|cx| BrowserView::new_confined_remote(&url, file, window, cx))
-                        }
-                        None if tab.browser_isolated == Some(true) => {
-                            // Persisted isolated agent tab: restore in the worktree's
-                            // isolated `WKWebsiteDataStore` with agent control revoked so
-                            // restart NEVER falls back to the user's personal `defaultDataStore`.
-                            let wt = self.selected.clone().unwrap_or_default();
-                            let control = tempest_core::browser::control::ControlState::Revoked {
-                                worktree: wt.clone(),
-                            };
-                            let automation = self.config.browser_automation.clone();
-                            cx.new(|cx| {
-                                BrowserView::new_agent(&url, control, automation, wt, window, cx)
-                            })
-                        }
-                        None => cx.new(|cx| BrowserView::new(&url, window, cx)),
-                    }
-                }
-            };
-            let is_browser = tab.kind == PaneTabKind::Browser;
-            // A browser keeps bookmarks for the repository it is opened in.
-            let repo_path = self.selected.as_ref().and_then(|path| {
-                let worktree =
-                    self.worktrees.values().flatten().find(|worktree| &worktree.path == path)?;
-                Some(worktree.repo_path.clone())
-            });
-            if let (true, Some(repo_path)) = (is_browser, repo_path) {
-                let dir = self.paths.bookmarks_dir();
-                view.update(cx, |view, cx| view.set_bookmark_store(dir, repo_path, cx));
+        for w in &self.windows {
+            if w.worktree.as_deref() == Some(worktree.as_str())
+                && let Some(tree) = w.detached_tree.as_ref()
+            {
+                trees.push(tree);
             }
-            // Every page view (browser tabs and viewers alike) shares the session downloads list.
-            let downloads = self.browser_downloads.clone();
-            view.update(cx, |view, cx| view.set_downloads(downloads, cx));
-            if is_browser {
-                let dir = self.paths.browser_captures_dir();
-                view.update(cx, |view, _| view.set_captures_dir(dir));
-            }
-            let tab_id = tab.id.clone();
-            cx.subscribe_in(
-                &view,
-                window,
-                move |this, view, event: &BrowserViewEvent, window, cx| {
-                    match event {
-                        // A viewer's tab is named after its file, not its page.
-                        BrowserViewEvent::Changed if is_browser => {
-                            let (url, label) = {
-                                let view = view.read(cx);
-                                (view.url().to_owned(), view.label())
-                            };
-                            this.browser_moved(&tab_id, url, label, cx);
-                        }
-                        BrowserViewEvent::Changed => {}
-                        BrowserViewEvent::Notice(text) => {
-                            this.notice = Some(text.clone());
-                            cx.notify();
-                        }
-                        BrowserViewEvent::OpenExternally(url) => cx.open_url(url),
-                        BrowserViewEvent::OpenInTab(url) => {
-                            this.open_in_browser_tab(url, window, cx)
-                        }
-                        BrowserViewEvent::OpenInNewTab(url) => {
-                            this.open_url_in_pane_of(&tab_id, url, window, cx)
-                        }
-                        BrowserViewEvent::OpenDownloadedFile { root, name, reveal } => this
-                            .open_downloaded_file(root.clone(), name.clone(), *reveal, window, cx),
-                        BrowserViewEvent::PickOpened => this.offer_pick_agents(&tab_id, view, cx),
-                        BrowserViewEvent::SendPick(delivery) => {
-                            this.deliver_pick(view.clone(), delivery.clone(), window, cx)
-                        }
-                        BrowserViewEvent::MarkdownAskOpened => {
-                            this.offer_markdown_ask_agents(&tab_id, view, cx)
-                        }
-                        BrowserViewEvent::AskAboutMarkdown(delivery) => this.deliver_markdown_ask(
-                            &tab_id,
-                            view.clone(),
-                            delivery.clone(),
-                            window,
-                            cx,
-                        ),
-                        BrowserViewEvent::EditFile(file) => {
-                            let kind = if this.builtin_editor_is_default() {
-                                EditorType::BuiltIn
-                            } else {
-                                EditorType::Neovim
-                            };
-                            this.open_file(&file.clone(), None, Some(kind), window, cx);
-                        }
-                        BrowserViewEvent::ControlStateChanged => cx.notify(),
-                        BrowserViewEvent::ForgetAgentLogins(wt) => {
-                            this.forget_agent_logins_for_worktree(wt, window, cx);
-                        }
-                    }
-                },
-            )
-            .detach();
-            // A page made for the tab the user is on takes the keyboard,
-            // as the tab's content does when it is chosen. A page made
-            // elsewhere (an agent's, in the pane beside) leaves it alone.
-            let current = self.current_pane().and_then(|pane| pane.selected_tab());
-            if current.is_some_and(|current| current.id == tab.id) {
-                self.refocus = true;
-            }
-            self.browsers.insert(tab.id, view);
         }
+        Some((worktree, trees))
     }
 
     /// Find the live agents in the worktree holding `tab_id`, plus the
@@ -471,11 +364,13 @@ impl AppView {
         tab_id: &str,
         last: Option<&str>,
     ) -> (Vec<PickAgent>, Option<String>) {
-        let tree = self.trees.values().find(|tree| {
-            tree.all_panes().iter().any(|pane| pane.tabs.iter().any(|tab| tab.id == tab_id))
-        });
-        let found =
-            tree.map(|tree| pick_candidates(tree, tab_id, &self.hosted)).unwrap_or_default();
+        let Some((_, trees)) = self.trees_for_tab(tab_id) else {
+            return (Vec::new(), None);
+        };
+        let mut found = Vec::new();
+        for tree in trees {
+            found.extend(pick_candidates(tree, tab_id, &self.hosted));
+        }
         let candidates: Vec<Candidate> = found.iter().map(|(_, c)| c.clone()).collect();
         let default = default_target(&candidates, last).map(str::to_owned);
         let agents = found.into_iter().map(|(agent, _)| agent).collect();
@@ -505,55 +400,60 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         let last = view.read(cx).last_pick_target().map(str::to_owned);
-        let tree = self.trees.iter().find(|(_, tree)| {
-            tree.all_panes().iter().any(|pane| pane.tabs.iter().any(|tab| tab.id == tab_id))
-        });
-        let mut found =
-            tree.map(|(_, tree)| pick_candidates(tree, tab_id, &self.hosted)).unwrap_or_default();
+        let located = self.trees_for_tab(tab_id);
+        let mut found = Vec::new();
+        if let Some((_, trees)) = &located {
+            for tree in trees {
+                found.extend(pick_candidates(tree, tab_id, &self.hosted));
+            }
+        }
         // When running without herdr-core (TEMPEST_NO_DAEMON=1), also detect
         // live local agent tabs so Ask does not spawn a duplicate Claude.
         if self.host.is_none()
-            && let Some((worktree_path, tree)) = tree
+            && let Some((worktree_path, trees)) = &located
         {
-            let panes = tree.all_panes();
-            let here = panes.iter().position(|pane| pane.tabs.iter().any(|tab| tab.id == tab_id));
             let known: HashSet<String> = found.iter().map(|(a, _)| a.id.clone()).collect();
-            for (index, pane) in panes.iter().enumerate() {
-                let shown = pane.selected_tab().map(|tab| tab.id.as_str());
-                for tab in pane.tabs.iter().filter(|tab| tab.kind.is_agent()) {
-                    let Some(terminal) = tab.terminal_id.as_deref() else {
-                        continue;
-                    };
-                    if known.contains(terminal) {
-                        continue;
-                    }
-                    let alive = self
-                        .terminals
-                        .get(&(worktree_path.clone(), terminal.to_owned()))
-                        .is_some_and(|tv| tv.read(cx).exit_code().is_none());
-                    if !alive {
-                        continue;
-                    }
-                    let beside = match here {
-                        Some(here) if here != index && shown == Some(tab.id.as_str()) => {
-                            Some(here.abs_diff(index))
+            for tree in trees {
+                let panes = tree.all_panes();
+                let here =
+                    panes.iter().position(|pane| pane.tabs.iter().any(|tab| tab.id == tab_id));
+                for (index, pane) in panes.iter().enumerate() {
+                    let shown = pane.selected_tab().map(|tab| tab.id.as_str());
+                    for tab in pane.tabs.iter().filter(|tab| tab.kind.is_agent()) {
+                        let Some(terminal) = tab.terminal_id.as_deref() else {
+                            continue;
+                        };
+                        if known.contains(terminal) {
+                            continue;
                         }
-                        _ => None,
-                    };
-                    let mut label = tab.label.trim().to_owned();
-                    if label.is_empty() {
-                        label = format!("{:?}", tab.kind);
+                        let alive = self
+                            .terminals
+                            .get(&(worktree_path.clone(), terminal.to_owned()))
+                            .is_some_and(|tv| tv.read(cx).exit_code().is_none());
+                        if !alive {
+                            continue;
+                        }
+                        let beside = match here {
+                            Some(here) if here != index && shown == Some(tab.id.as_str()) => {
+                                Some(here.abs_diff(index))
+                            }
+                            _ => None,
+                        };
+                        let mut label = tab.label.trim().to_owned();
+                        if label.is_empty() {
+                            label = format!("{:?}", tab.kind);
+                        }
+                        found.push((
+                            PickAgent {
+                                id: terminal.to_owned(),
+                                label,
+                                remote: false,
+                                worktree: Some(worktree_path.clone()),
+                                ..Default::default()
+                            },
+                            Candidate { id: terminal.to_owned(), beside },
+                        ));
                     }
-                    found.push((
-                        PickAgent {
-                            id: terminal.to_owned(),
-                            label,
-                            remote: false,
-                            worktree: Some(worktree_path.clone()),
-                            ..Default::default()
-                        },
-                        Candidate { id: terminal.to_owned(), beside },
-                    ));
                 }
             }
         }
@@ -565,9 +465,10 @@ impl AppView {
         } else {
             // Prefer a live Claude tab as initial default (matching tempest2)
             // when no agent is visibly beside the viewer.
-            let first_claude = tree.and_then(|(_, tree)| {
-                tree.all_panes()
-                    .into_iter()
+            let first_claude = located.as_ref().and_then(|(_, trees)| {
+                trees
+                    .iter()
+                    .flat_map(|tree| tree.all_panes())
                     .flat_map(|pane| pane.tabs.iter())
                     .filter(|tab| tab.kind == PaneTabKind::Claude)
                     .filter_map(|tab| tab.terminal_id.as_deref())
@@ -580,212 +481,9 @@ impl AppView {
         view.update(cx, |view, cx| view.set_markdown_ask_agents(agents, default, cx));
     }
 
-    /// Bring a live agent's tab forward in the current worktree.
-    pub(super) fn select_agent_tab(
-        &mut self,
-        terminal_id: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let found = self.current_tree().and_then(|(_, tree)| {
-            tree.all_panes().into_iter().find_map(|pane| {
-                let tab =
-                    pane.tabs.iter().find(|tab| tab.terminal_id.as_deref() == Some(terminal_id))?;
-                Some((pane.id.clone(), tab.id.clone()))
-            })
-        });
-        if let Some((pane_id, tab_id)) = found {
-            self.select_tab(&pane_id, &tab_id, window, cx);
-        }
-    }
-
-    /// Send a selected markdown passage to an agent (or start a new Claude
-    /// tab in continue mode when none is running, matching tempest2).
-    fn deliver_markdown_ask(
-        &mut self,
-        tab_id: &str,
-        view: Entity<BrowserView>,
-        delivery: MarkdownAskDelivery,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let MarkdownAskDelivery { request_id, agent, file, selection, question, submit } = delivery;
-        let prompt = format_selection_prompt(&file.to_string_lossy(), &selection, Some(&question));
-        let Some(agent) = agent else {
-            let tab_id = tab_id.to_owned();
-            let claude_path = self.config.claude_path.clone();
-            cx.spawn_in(window, async move |this, cx| {
-                let resolved = cx
-                    .background_executor()
-                    .spawn(async move {
-                        PathResolver::default()
-                            .resolve("claude", claude_path.as_deref())
-                            .map_err(|error| error.to_string())
-                    })
-                    .await;
-                let _ = this.update_in(cx, |this, window, cx| {
-                    if !view.read(cx).is_markdown_ask_in_flight(request_id) {
-                        return;
-                    }
-                    if let Err(why) = resolved {
-                        view.update(cx, |view, cx| {
-                            view.markdown_ask_sent(request_id, None, Err(why), cx)
-                        });
-                        return;
-                    }
-                    let pane_id = this
-                        .current_tree()
-                        .and_then(|(_, tree)| {
-                            tree.all_panes()
-                                .into_iter()
-                                .find(|pane| pane.tabs.iter().any(|tab| tab.id == tab_id))
-                                .map(|pane| pane.id.clone())
-                        })
-                        .or_else(|| this.current_pane().map(|pane| pane.id.clone()));
-                    let Some(pane_id) = pane_id else {
-                        view.update(cx, |view, cx| {
-                            view.markdown_ask_sent(
-                                request_id,
-                                None,
-                                Err("No pane is open to start Claude in.".into()),
-                                cx,
-                            )
-                        });
-                        return;
-                    };
-                    let mut tab = PaneTab::new(PaneTabKind::Claude, "Claude");
-                    tab.terminal_id = default_worktree_tab(Some(PaneTabKind::Claude)).terminal_id;
-                    tab.resume = true;
-                    if let (Some(worktree), Some(terminal)) =
-                        (this.selected.clone(), tab.terminal_id.clone())
-                    {
-                        this.first_prompts.insert((worktree, terminal), prompt);
-                    }
-                    view.update(cx, |view, cx| {
-                        view.markdown_ask_sent(request_id, None, Ok(()), cx)
-                    });
-                    this.add_tab(&pane_id, tab, window, cx);
-                    this.notice = Some("Started Claude with the passage.".to_owned());
-                    cx.notify();
-                });
-            })
-            .detach();
-            return;
-        };
-        let post: Option<Arc<dyn AgentPost>> = self.pick_post.clone().or_else(|| {
-            let host = self.host.clone()?;
-            Some(Arc::new(HerdrPost { host, paths: self.paths.clone() }) as Arc<dyn AgentPost>)
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            let (id, label) = (agent.id.clone(), agent.label.clone());
-            let posted = cx
-                .background_executor()
-                .spawn(async move {
-                    match post {
-                        Some(post) => {
-                            post.post(&agent.id, &agent.label, &prompt, submit).map(|_| None)
-                        }
-                        None => Ok(Some(prompt)),
-                    }
-                })
-                .await;
-            let _ = this.update_in(cx, |this, window, cx| {
-                let still_current = view.read(cx).is_markdown_ask_in_flight(request_id);
-                let mut focus_agent = false;
-                let result = match posted {
-                    Ok(Some(text)) => {
-                        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text));
-                        this.notice = Some(
-                            "Terminals are not hosted by herdr-core here, so the passage was copied to the clipboard instead."
-                                .to_owned(),
-                        );
-                        Ok(())
-                    }
-                    Ok(None) => {
-                        focus_agent = true;
-                        this.notice = Some(if submit {
-                            format!("Sent passage to {label}.")
-                        } else {
-                            format!("Pasted passage into {label}'s prompt.")
-                        });
-                        Ok(())
-                    }
-                    Err(why) => Err(why),
-                };
-                if still_current {
-                    view.update(cx, |view, cx| {
-                        view.markdown_ask_sent(request_id, Some(&id), result, cx)
-                    });
-                }
-                if focus_agent {
-                    this.select_agent_tab(&id, window, cx);
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    /// Send a pick to an agent, off the main thread, and tell the browser
-    /// how it went. Without herdr-core there is no way into an agent's
-    /// terminal from here: the text is copied instead.
-    fn deliver_pick(
-        &mut self,
-        view: Entity<BrowserView>,
-        delivery: PickDelivery,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let PickDelivery { agent, pick, screenshot, full_capture, submit } = delivery;
-        // A path here means nothing on another machine.
-        let (screenshot, full_capture) =
-            if agent.remote { (None, None) } else { (screenshot, full_capture) };
-        let post: Option<Arc<dyn AgentPost>> = self.pick_post.clone().or_else(|| {
-            let host = self.host.clone()?;
-            Some(Arc::new(HerdrPost { host, paths: self.paths.clone() }) as Arc<dyn AgentPost>)
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            let (id, label) = (agent.id.clone(), agent.label.clone());
-            let posted = cx
-                .background_executor()
-                .spawn(async move {
-                    let text = pick_text(&pick, screenshot.as_deref(), full_capture.as_deref());
-                    match post {
-                        Some(post) => post.post(&agent.id, &agent.label, &text, submit).map(|_| None),
-                        None => Ok(Some(text)),
-                    }
-                })
-                .await;
-            let _ = this.update_in(cx, |this, window, cx| {
-                let result = match posted {
-                    Ok(Some(text)) => {
-                        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text));
-                        this.notice = Some(
-                            "Terminals are not hosted by herdr-core here, so the pick was copied to the clipboard instead."
-                                .to_owned(),
-                        );
-                        Ok(())
-                    }
-                    Ok(None) => {
-                        this.notice = Some(if submit {
-                            format!("Sent the pick to {label}.")
-                        } else {
-                            format!("Pasted the pick into {label}'s prompt.")
-                        });
-                        Ok(())
-                    }
-                    Err(why) => Err(why),
-                };
-                view.update(cx, |view, cx| view.pick_sent(&id, result, window, cx));
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
     /// A page went somewhere: its tab remembers where, and is named after it.
     fn browser_moved(&mut self, tab_id: &str, url: String, label: String, cx: &mut Context<Self>) {
-        let found = self.trees.iter().find_map(|(path, tree)| {
+        if let Some((path, pane_id)) = self.trees.iter().find_map(|(path, tree)| {
             let pane = tree.all_panes().into_iter().find(|pane| {
                 pane.tabs.iter().any(|tab| {
                     tab.id == tab_id
@@ -793,161 +491,55 @@ impl AppView {
                 })
             })?;
             Some((path.clone(), pane.id.clone()))
-        });
-        let Some((path, pane_id)) = found else {
-            return;
-        };
-        let Some(tree) = self.trees.get(&path) else {
-            return;
-        };
-        let tree = tree.updating_pane(&pane_id, &|pane| {
-            let mut pane = pane.clone();
-            if let Some(tab) = pane.tabs.iter_mut().find(|tab| tab.id == tab_id) {
-                tab.browser_url = Some(url.clone());
-                tab.label = label.clone();
-            }
-            pane
-        });
-        self.trees.insert(path.clone(), tree);
-        self.save_tree(&path, cx);
-        cx.notify();
-    }
-
-    /// An agent asked for a page to be shown: reload the tab that has it,
-    /// or give it a tab. The tab goes in front only in a pane other than
-    /// the agent's own, so the agent's terminal is never covered.
-    fn show_page(
-        &mut self,
-        worktree: &str,
-        terminal: &str,
-        url: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.trees.contains_key(worktree) && tempest_core::hosts::is_host_path(worktree) {
-            self.ensure_worktree_tree(worktree, cx);
-        }
-        let Some(tree) = self.trees.get(worktree) else {
-            return;
-        };
-        let panes = tree.all_panes();
-        let remote_root = self.paths.root().join("mcp-pages").join("remote");
-        let remote_mirror_key = |candidate: &str| -> Option<(String, String)> {
-            let path = tempest_core::url_utils::file_url_to_path(candidate)?;
-            let rel = path.strip_prefix(&remote_root).ok()?;
-            let mut comps = rel.components();
-            let machine = comps.next()?.as_os_str().to_str()?.to_owned();
-            let file_name = comps.next()?.as_os_str().to_str()?;
-            if comps.next().is_some() {
-                return None;
-            }
-            let stem = file_name.strip_suffix(".html")?;
-            let uuid = stem.split("-g").next()?;
-            tempest_core::host_helpers::is_strict_uuid(uuid).then(|| (machine, uuid.to_owned()))
-        };
-        let incoming_remote_key = remote_mirror_key(url);
-        let existing = panes.iter().find_map(|pane| {
-            let tab = pane.tabs.iter().find(|tab| {
-                tab.kind == PaneTabKind::Browser
-                    && tab.browser_url.as_deref().is_some_and(|existing_url| {
-                        existing_url == url
-                            || (incoming_remote_key.is_some()
-                                && remote_mirror_key(existing_url) == incoming_remote_key)
-                    })
-            })?;
-            Some((pane.id.clone(), tab.id.clone()))
-        });
-        if let Some((pane_id, tab_id)) = existing {
-            if incoming_remote_key.is_some() {
-                let updated = tree.updating_pane(&pane_id, &|pane| {
-                    let mut pane = pane.clone();
-                    if let Some(tab) = pane.tabs.iter_mut().find(|tab| tab.id == tab_id) {
-                        tab.browser_url = Some(url.to_owned());
-                    }
-                    pane
-                });
-                self.trees.insert(worktree.to_owned(), updated);
-                self.save_tree(worktree, cx);
-            }
-            // A tab whose page has not been made yet loads the new contents when it is.
-            if let Some(view) = self.browsers.get(&tab_id).cloned() {
-                if incoming_remote_key.is_some()
-                    && let Some(file) = tempest_core::url_utils::file_url_to_path(url)
-                {
-                    view.update(cx, |view, cx| view.update_confined_remote(url, file, window, cx));
-                } else {
-                    view.update(cx, |view, cx| view.navigate(url, window, cx));
+        }) && let Some(tree) = self.trees.get(&path)
+        {
+            let tree = tree.updating_pane(&pane_id, &|pane| {
+                let mut pane = pane.clone();
+                if let Some(tab) = pane.tabs.iter_mut().find(|tab| tab.id == tab_id) {
+                    tab.browser_url = Some(url.clone());
+                    tab.label = label.clone();
                 }
-            }
+                pane
+            });
+            self.trees.insert(path.clone(), tree);
+            self.save_tree(&path, cx);
             cx.notify();
             return;
         }
-        let holds_agent = |pane: &&&tempest_core::pane::Pane| {
-            pane.tabs.iter().any(|tab| tab.terminal_id.as_deref() == Some(terminal))
-        };
-        let beside = panes.iter().find(|pane| !holds_agent(pane)).map(|pane| pane.id.clone());
-        let Some(pane_id) = beside.clone().or_else(|| panes.first().map(|pane| pane.id.clone()))
-        else {
-            return;
-        };
-        let mut tab = PaneTab::new(PaneTabKind::Browser, "Page");
-        tab.browser_url = Some(url.to_owned());
-        let in_front = beside.is_some();
-        let tree = tree.updating_pane(&pane_id, &|pane| {
-            let mut pane = pane.clone();
-            if in_front {
-                pane.selected_tab_id = Some(tab.id.clone());
-            }
-            pane.tabs.push(tab.clone());
-            pane
-        });
-        self.trees.insert(worktree.to_owned(), tree);
-        self.save_tree(worktree, cx);
-        if !in_front {
-            self.notice = Some("The agent's page is in a new “Page” tab.".to_owned());
+        // Check detached windows too.
+        let mut updated = false;
+        for record in &mut self.windows {
+            let Some(tree) = record.detached_tree.as_ref() else {
+                continue;
+            };
+            let Some(pane_id) = tree.all_panes().into_iter().find_map(|pane| {
+                pane.tabs
+                    .iter()
+                    .any(|tab| {
+                        tab.id == tab_id
+                            && (tab.browser_url.as_deref() != Some(&url) || tab.label != label)
+                    })
+                    .then(|| pane.id.clone())
+            }) else {
+                continue;
+            };
+            let next = tree.updating_pane(&pane_id, &|pane| {
+                let mut pane = pane.clone();
+                if let Some(tab) = pane.tabs.iter_mut().find(|tab| tab.id == tab_id) {
+                    tab.browser_url = Some(url.clone());
+                    tab.label = label.clone();
+                }
+                pane
+            });
+            record.detached_tree = Some(next);
+            updated = true;
+            break;
         }
-        cx.notify();
-    }
-
-    /// Show a markdown file or an image in its viewer, in the tab that
-    /// already has it or in a new one.
-    pub(super) fn open_in_viewer(
-        &mut self,
-        path: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some((_, tree)) = self.current_tree() else {
-            return;
-        };
-        let shows = |tab: &PaneTab| {
-            tab.markdown_file_path.as_deref() == Some(path)
-                || tab.image_file_path.as_deref() == Some(path)
-        };
-        let existing = tree.all_panes().into_iter().find_map(|pane| {
-            let tab = pane.tabs.iter().find(|tab| is_page_tab(tab.kind) && shows(tab))?;
-            Some((pane.id.clone(), tab.id.clone()))
-        });
-        if let Some((pane_id, tab_id)) = existing {
-            return self.select_tab(&pane_id, &tab_id, window, cx);
+        if updated {
+            self.save_windows_state(cx);
+            cx.notify();
         }
-        let Some(pane_id) = self.current_pane().map(|pane| pane.id.clone()) else {
-            return;
-        };
-        let name = path.rsplit('/').next().unwrap_or(path).to_owned();
-        let tab = if tempest_core::files::is_markdown_file(path) {
-            let mut tab = PaneTab::new(PaneTabKind::MarkdownViewer, name);
-            tab.markdown_file_path = Some(path.to_owned());
-            tab
-        } else {
-            let mut tab = PaneTab::new(PaneTabKind::ImageViewer, name);
-            tab.image_file_path = Some(path.to_owned());
-            tab
-        };
-        self.add_tab(&pane_id, tab, window, cx);
     }
-
-    // ---- Agent → Browser RPC dispatcher (browser.sock) ----------------------
 
     /// Record positive GUI-launch provenance (`gui_launched_terminal = true`) on
     /// the local tab whose terminal Tempest GUI just launched, persisting it to
@@ -959,29 +551,59 @@ impl AppView {
         terminal_id: &str,
         cx: &mut Context<Self>,
     ) {
-        let Some(tree) = self.trees.get(worktree_path).cloned() else {
-            return;
-        };
-        let target_pane = tree.all_panes().into_iter().find_map(|pane| {
-            pane.tabs
-                .iter()
-                .find(|t| t.terminal_id.as_deref() == Some(terminal_id) && !t.gui_launched_terminal)
-                .map(|_| pane.id.clone())
-        });
-        let Some(pane_id) = target_pane else {
-            return;
-        };
-        let updated = tree.updating_pane(&pane_id, &|pane| {
-            let mut pane = pane.clone();
-            for tab in &mut pane.tabs {
-                if tab.terminal_id.as_deref() == Some(terminal_id) {
-                    tab.gui_launched_terminal = true;
+        if let Some(tree) = self.trees.get(worktree_path).cloned()
+            && let Some(pane_id) = tree.all_panes().into_iter().find_map(|pane| {
+                pane.tabs
+                    .iter()
+                    .find(|t| {
+                        t.terminal_id.as_deref() == Some(terminal_id) && !t.gui_launched_terminal
+                    })
+                    .map(|_| pane.id.clone())
+            })
+        {
+            let updated = tree.updating_pane(&pane_id, &|pane| {
+                let mut pane = pane.clone();
+                for tab in &mut pane.tabs {
+                    if tab.terminal_id.as_deref() == Some(terminal_id) {
+                        tab.gui_launched_terminal = true;
+                    }
                 }
+                pane
+            });
+            self.trees.insert(worktree_path.to_owned(), updated);
+            self.save_tree(worktree_path, cx);
+            return;
+        }
+        for record in &mut self.windows {
+            if record.worktree.as_deref() != Some(worktree_path) {
+                continue;
             }
-            pane
-        });
-        self.trees.insert(worktree_path.to_owned(), updated);
-        self.save_tree(worktree_path, cx);
+            let Some(tree) = record.detached_tree.as_ref() else {
+                continue;
+            };
+            let Some(pane_id) = tree.all_panes().into_iter().find_map(|pane| {
+                pane.tabs
+                    .iter()
+                    .find(|t| {
+                        t.terminal_id.as_deref() == Some(terminal_id) && !t.gui_launched_terminal
+                    })
+                    .map(|_| pane.id.clone())
+            }) else {
+                continue;
+            };
+            let updated = tree.updating_pane(&pane_id, &|pane| {
+                let mut pane = pane.clone();
+                for tab in &mut pane.tabs {
+                    if tab.terminal_id.as_deref() == Some(terminal_id) {
+                        tab.gui_launched_terminal = true;
+                    }
+                }
+                pane
+            });
+            record.detached_tree = Some(updated);
+            self.save_windows_state(cx);
+            break;
+        }
     }
 
     /// Seed trusted `(terminal_id -> worktree)` bindings strictly from Tempest's
@@ -1008,11 +630,31 @@ impl AppView {
                 }
             }
         }
+        for saved_win in session.windows() {
+            let (Some(wt), Some(state)) =
+                (saved_win.worktree_path.as_deref(), saved_win.pane_tree.as_ref())
+            else {
+                continue;
+            };
+            if tempest_core::hosts::is_host_path(wt) {
+                continue;
+            }
+            for tab in state.tabs() {
+                if tab.gui_launched_terminal != Some(true) {
+                    continue;
+                }
+                if let Some(tid) = tab.terminal_id.as_deref() {
+                    self.trusted_terminal_worktrees
+                        .entry(tid.to_owned())
+                        .or_insert_with(|| wt.to_owned());
+                }
+            }
+        }
     }
 
     /// Mint (or reuse for the same live terminal) a random 256-bit capability token
     /// (`TEMPEST_BROWSER_TOKEN`) bound to one local terminal and worktree, stored
-    /// strictly in memory on `AppView`. Also pins the terminal's trusted worktree.
+    /// strictly in memory on `AppCore`. Also pins the terminal's trusted worktree.
     pub(super) fn mint_browser_token(
         &mut self,
         worktree: String,
@@ -1055,15 +697,24 @@ impl AppView {
     }
 
     /// Canonicalize known local worktree paths off the main thread so
-    /// `browser.sock` caller matching never blocks the GUI thread.
+    /// `browser.sock` caller matching and editor worktree-guard matching never
+    /// block the GUI thread.
     pub(super) fn refresh_worktree_canon_cache(&mut self, cx: &mut Context<Self>) {
+        self.sync_known_worktree_guards();
         let local_paths: Vec<String> = self
             .trees
             .keys()
-            .chain(self.worktrees.values().flatten().map(|w| &w.path))
+            .map(String::as_str)
+            .chain(self.worktrees.values().flatten().map(|w| w.path.as_str()))
+            .chain(
+                self.fan_out_runs
+                    .iter()
+                    .flat_map(|run| run.contestants.iter().map(|c| c.worktree_path.as_str())),
+            )
+            .chain(self.keep_deleting_worktrees.iter().map(String::as_str))
             .filter(|p| !tempest_core::hosts::is_host_path(p))
             .filter(|p| !self.worktree_canon_cache.contains_key(*p))
-            .cloned()
+            .map(str::to_owned)
             .collect();
         if local_paths.is_empty() {
             return;
@@ -1078,539 +729,16 @@ impl AppView {
                         .collect()
                 })
                 .await;
-            let _ = this.update(cx, |app, _| {
+            let _ = this.update(cx, |core, _| {
+                let mut reg =
+                    core.worktree_guard_registry.lock().unwrap_or_else(|e| e.into_inner());
                 for (raw, canon) in resolved {
-                    app.worktree_canon_cache.insert(raw, canon);
+                    reg.insert_canon_root(raw.clone(), canon.clone());
+                    core.worktree_canon_cache.insert(raw, canon);
                 }
             });
         })
         .detach();
-    }
-
-    /// Wipe isolated agent cookies/storage for `worktree_path` (both persistent
-    /// and active ephemeral agent stores), awaiting WebKit completion BEFORE
-    /// reloading open agent tabs and announcing success.
-    pub(super) fn forget_agent_logins_for_worktree(
-        &mut self,
-        worktree_path: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let tab_ids: Vec<String> = self
-            .trees
-            .get(worktree_path)
-            .map(|tree| {
-                tree.all_panes()
-                    .into_iter()
-                    .flat_map(|p| p.tabs.iter())
-                    .filter(|t| t.kind == PaneTabKind::Browser)
-                    .map(|t| t.id.clone())
-                    .collect()
-            })
-            .unwrap_or_default();
-        let mut isolated_views: Vec<Entity<BrowserView>> = Vec::new();
-        let mut ephemeral_waiters = Vec::new();
-        for tab_id in tab_ids {
-            if let Some(view) = self.browsers.get(&tab_id).cloned()
-                && view.read(cx).control_state().is_isolated_agent_tab()
-            {
-                if view.read(cx).is_ephemeral_store() {
-                    let (tx, rx) = futures::channel::oneshot::channel();
-                    view.read(cx).clear_own_data_store(move |res| {
-                        let _ = tx.send(res);
-                    });
-                    ephemeral_waiters.push(rx);
-                }
-                isolated_views.push(view);
-            }
-        }
-        let (store_tx, store_rx) = futures::channel::oneshot::channel();
-        // Keep the data store identifier intact because open tabs are reloaded in place;
-        // identifier deletion is reserved for `forget_worktree` after views are dropped.
-        crate::browser_view::clear_worktree_agent_logins(worktree_path, false, move |res| {
-            let _ = store_tx.send(res);
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            let mut first_err: Option<String> = None;
-            if let Ok(Err(err)) = store_rx.await {
-                first_err = Some(err);
-            }
-            for rx in ephemeral_waiters {
-                if let Ok(Err(err)) = rx.await
-                    && first_err.is_none()
-                {
-                    first_err = Some(err);
-                }
-            }
-            let _ = this.update_in(cx, |app, window, cx| {
-                for view in isolated_views {
-                    view.update(cx, |b, cx| b.reload(window, cx));
-                }
-                app.notice = Some(match first_err {
-                    Some(err) => format!("Failed to clear some agent browser logins: {err}"),
-                    None => "Cleared agent browser logins for this worktree.".into(),
-                });
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    /// Dispatch one incoming `browser.sock` RPC request with strict worktree
-    /// scoping, authenticated caller binding, `mcpTools` gating, and tab ownership checks.
-    pub(crate) fn handle_browser_rpc(
-        &mut self,
-        rpc: crate::browser_server::IncomingBrowserRpc,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        use tempest_core::browser::control::ControlStateKind;
-        use tempest_core::browser::policy::check_agent_origin;
-        use tempest_core::browser::protocol::{
-            BrowserError, BrowserRequest, CloseResponse, OpenResponse, TabSummary, TabsResponse,
-        };
-
-        let crate::browser_server::IncomingBrowserRpc {
-            caller,
-            caller_canon_path,
-            peer_ancestry,
-            request,
-            reply,
-            cancelled,
-        } = rpc;
-
-        // Enforce `mcpTools.browserControl` unconditionally so an agent cannot
-        // bypass the disabled-tool gate by omitting `TEMPEST_AGENT_ID` or calling CLI.
-        if self.config.mcp_tools.as_ref().and_then(|c| c.browser_control) == Some(false) {
-            let _ = reply.send(Err(BrowserError::forbidden(
-                "tool_disabled",
-                "Browser driving tools are disabled in Settings (mcpTools.browserControl).",
-            )));
-            return;
-        }
-
-        let resolved = match self.resolve_browser_caller(
-            &caller,
-            caller_canon_path.as_deref(),
-            &peer_ancestry,
-        ) {
-            Ok(r) => r,
-            Err(err) => {
-                let _ = reply.send(Err(err));
-                return;
-            }
-        };
-
-        match request {
-            BrowserRequest::Tabs {} => {
-                let mut tabs = Vec::new();
-                if let Some(tree) = self.trees.get(&resolved.worktree) {
-                    let is_selected_worktree =
-                        self.selected.as_deref() == Some(resolved.worktree.as_str());
-                    for pane in tree.all_panes() {
-                        let selected_id = pane.selected_tab().map(|t| t.id.as_str());
-                        for tab in &pane.tabs {
-                            if tab.kind != PaneTabKind::Browser {
-                                continue;
-                            }
-                            let Some(view) = self.browsers.get(&tab.id) else {
-                                // Unloaded or UserOwned tabs are never exposed to agents.
-                                continue;
-                            };
-                            let v = view.read(cx);
-                            if !v.control_state().is_isolated_agent_tab() {
-                                // Never expose the user's personal browser tabs.
-                                continue;
-                            }
-                            let control_state = v.control_state().kind();
-                            // Protect private URLs/titles (e.g. OAuth callback params)
-                            // while UserDriving or after Stop/Revoked!
-                            let (url, title) = if control_state == ControlStateKind::AgentDriving {
-                                (v.committed_url().to_owned(), v.current_title().to_owned())
-                            } else {
-                                (String::new(), String::new())
-                            };
-                            tabs.push(TabSummary {
-                                tab_id: tab.id.clone(),
-                                worktree_path: resolved.worktree.clone(),
-                                url,
-                                title,
-                                loading: v.is_loading(),
-                                control_state,
-                                visible: is_selected_worktree
-                                    && selected_id == Some(tab.id.as_str()),
-                                agent_label: v.control_state().agent_label().map(str::to_owned),
-                            });
-                        }
-                    }
-                }
-                let resp = TabsResponse { worktree_path: resolved.worktree, tabs };
-                let _ = reply.send(Ok(serde_json::to_value(resp).unwrap_or_default()));
-            }
-
-            BrowserRequest::Open { url, focus, ephemeral } => {
-                let empty_grants = std::collections::BTreeSet::new();
-                if let tempest_core::browser::policy::OriginDecision::Denied { reason } =
-                    check_agent_origin(&url, &empty_grants, self.config.browser_automation.as_ref())
-                {
-                    let _ = reply.send(Err(BrowserError::forbidden("origin_not_allowed", reason)));
-                    return;
-                }
-                let opened = match self
-                    .open_agent_browser_tab(&resolved, &url, focus, ephemeral, window, cx)
-                {
-                    Ok(v) => v,
-                    Err(err) => {
-                        let _ = reply.send(Err(err));
-                        return;
-                    }
-                };
-                let OpenedAgentTab { tab_id, view, load_rx } = opened;
-                let worktree_path = resolved.worktree;
-                cx.spawn_in(window, async move |_, cx| {
-                    if let Some(rx) = load_rx
-                        && let Err(err) = crate::browser_view::await_load_or_cancel(
-                            cx,
-                            std::time::Duration::from_secs(30),
-                            rx,
-                            &cancelled,
-                        )
-                        .await
-                    {
-                        let _ = reply.send(Err(err));
-                        return;
-                    }
-                    let resp = view.read_with(cx, |b, _| OpenResponse {
-                        tab_id: tab_id.clone(),
-                        worktree_path: worktree_path.clone(),
-                        url: b.current_url().to_owned(),
-                        title: b.current_title().to_owned(),
-                        control_state: b.control_state().kind(),
-                    });
-                    let _ = reply.send(Ok(serde_json::to_value(resp).unwrap_or_default()));
-                })
-                .detach();
-            }
-
-            BrowserRequest::Navigate { tab_id, target } => {
-                let view = match self.authorize_agent_tab(&resolved.worktree, &tab_id, cx) {
-                    Ok(v) => v,
-                    Err(err) => {
-                        let _ = reply.send(Err(err));
-                        return;
-                    }
-                };
-                let dispatch_epoch = view.read(cx).control_epoch();
-                cx.spawn_in(window, async move |_, cx| {
-                    let res = crate::browser_view::run_agent_navigate(
-                        view,
-                        tab_id,
-                        target,
-                        dispatch_epoch,
-                        cancelled,
-                        cx,
-                    )
-                    .await
-                    .map(|r| serde_json::to_value(r).unwrap_or_default());
-                    let _ = reply.send(res);
-                })
-                .detach();
-            }
-
-            BrowserRequest::Snapshot { tab_id, selector, max_depth, interactive_only } => {
-                let view = match self.authorize_agent_tab(&resolved.worktree, &tab_id, cx) {
-                    Ok(v) => v,
-                    Err(err) => {
-                        let _ = reply.send(Err(err));
-                        return;
-                    }
-                };
-                let dispatch_epoch = view.read(cx).control_epoch();
-                cx.spawn_in(window, async move |_, cx| {
-                    let res = crate::browser_view::run_agent_snapshot(
-                        view,
-                        tab_id,
-                        selector,
-                        max_depth,
-                        interactive_only,
-                        dispatch_epoch,
-                        cancelled,
-                        cx,
-                    )
-                    .await
-                    .map(|r| serde_json::to_value(r).unwrap_or_default());
-                    let _ = reply.send(res);
-                })
-                .detach();
-            }
-
-            BrowserRequest::Screenshot { tab_id, element_ref, selector, rect } => {
-                let view = match self.authorize_agent_tab(&resolved.worktree, &tab_id, cx) {
-                    Ok(v) => v,
-                    Err(err) => {
-                        let _ = reply.send(Err(err));
-                        return;
-                    }
-                };
-                let dispatch_epoch = view.read(cx).control_epoch();
-                let config_root = self.paths.root().to_path_buf();
-                cx.spawn_in(window, async move |_, cx| {
-                    let res = crate::browser_view::run_agent_screenshot(
-                        view,
-                        tab_id,
-                        crate::browser_view::AgentScreenshotOptions { element_ref, selector, rect },
-                        config_root,
-                        dispatch_epoch,
-                        cancelled,
-                        cx,
-                    )
-                    .await
-                    .map(|r| serde_json::to_value(r).unwrap_or_default());
-                    let _ = reply.send(res);
-                })
-                .detach();
-            }
-
-            BrowserRequest::Console { tab_id, level, since, clear } => {
-                let view = match self.authorize_agent_tab(&resolved.worktree, &tab_id, cx) {
-                    Ok(v) => v,
-                    Err(err) => {
-                        let _ = reply.send(Err(err));
-                        return;
-                    }
-                };
-                let resp = view.update(cx, |b, _| b.query_console(tab_id, level, since, clear));
-                let _ = reply.send(Ok(serde_json::to_value(resp).unwrap_or_default()));
-            }
-
-            BrowserRequest::Click { tab_id, element_ref, selector, x, y } => {
-                let view = match self.authorize_agent_tab(&resolved.worktree, &tab_id, cx) {
-                    Ok(v) => v,
-                    Err(err) => {
-                        let _ = reply.send(Err(err));
-                        return;
-                    }
-                };
-                let dispatch_epoch = view.read(cx).control_epoch();
-                let verb = match (&element_ref, &selector) {
-                    (Some(r), _) => format!("Clicking {r}…"),
-                    (None, Some(s)) => format!("Clicking {s}…"),
-                    _ => "Clicking page…".into(),
-                };
-                let args = serde_json::json!({
-                    "ref": element_ref,
-                    "selector": selector,
-                    "x": x,
-                    "y": y,
-                });
-                cx.spawn_in(window, async move |_, cx| {
-                    let res = crate::browser_view::run_agent_action(
-                        view,
-                        tab_id,
-                        "click",
-                        args,
-                        verb,
-                        dispatch_epoch,
-                        cancelled,
-                        cx,
-                    )
-                    .await
-                    .map(|r| serde_json::to_value(r).unwrap_or_default());
-                    let _ = reply.send(res);
-                })
-                .detach();
-            }
-
-            BrowserRequest::Type { tab_id, element_ref, selector, text, clear, submit } => {
-                let view = match self.authorize_agent_tab(&resolved.worktree, &tab_id, cx) {
-                    Ok(v) => v,
-                    Err(err) => {
-                        let _ = reply.send(Err(err));
-                        return;
-                    }
-                };
-                let dispatch_epoch = view.read(cx).control_epoch();
-                let verb = match (&element_ref, &selector) {
-                    (Some(r), _) => format!("Typing into {r}…"),
-                    (None, Some(s)) => format!("Typing into {s}…"),
-                    _ => "Typing…".into(),
-                };
-                let args = serde_json::json!({
-                    "ref": element_ref,
-                    "selector": selector,
-                    "text": text,
-                    "clear": clear,
-                    "submit": submit,
-                });
-                cx.spawn_in(window, async move |_, cx| {
-                    let res = crate::browser_view::run_agent_action(
-                        view,
-                        tab_id,
-                        "type",
-                        args,
-                        verb,
-                        dispatch_epoch,
-                        cancelled,
-                        cx,
-                    )
-                    .await
-                    .map(|r| serde_json::to_value(r).unwrap_or_default());
-                    let _ = reply.send(res);
-                })
-                .detach();
-            }
-
-            BrowserRequest::Press { tab_id, key, element_ref } => {
-                let view = match self.authorize_agent_tab(&resolved.worktree, &tab_id, cx) {
-                    Ok(v) => v,
-                    Err(err) => {
-                        let _ = reply.send(Err(err));
-                        return;
-                    }
-                };
-                let dispatch_epoch = view.read(cx).control_epoch();
-                let verb = format!("Pressing {key}…");
-                let args = serde_json::json!({ "key": key, "ref": element_ref });
-                cx.spawn_in(window, async move |_, cx| {
-                    let res = crate::browser_view::run_agent_action(
-                        view,
-                        tab_id,
-                        "press",
-                        args,
-                        verb,
-                        dispatch_epoch,
-                        cancelled,
-                        cx,
-                    )
-                    .await
-                    .map(|r| serde_json::to_value(r).unwrap_or_default());
-                    let _ = reply.send(res);
-                })
-                .detach();
-            }
-
-            BrowserRequest::Wait { tab_id, selector, text, load, network_idle, timeout_ms } => {
-                let view = match self.authorize_agent_tab(&resolved.worktree, &tab_id, cx) {
-                    Ok(v) => v,
-                    Err(err) => {
-                        let _ = reply.send(Err(err));
-                        return;
-                    }
-                };
-                let dispatch_epoch = view.read(cx).control_epoch();
-                cx.spawn_in(window, async move |_, cx| {
-                    let res = crate::browser_view::run_agent_wait(
-                        view,
-                        tab_id,
-                        crate::browser_view::AgentWaitOptions {
-                            selector,
-                            text,
-                            load,
-                            network_idle,
-                            timeout_ms,
-                        },
-                        dispatch_epoch,
-                        cancelled,
-                        cx,
-                    )
-                    .await
-                    .map(|r| serde_json::to_value(r).unwrap_or_default());
-                    let _ = reply.send(res);
-                })
-                .detach();
-            }
-
-            BrowserRequest::RequestUser { tab_id, reason, url, timeout_secs } => {
-                let view = match self.authorize_agent_tab(&resolved.worktree, &tab_id, cx) {
-                    Ok(v) => v,
-                    Err(err) => {
-                        let _ = reply.send(Err(err));
-                        return;
-                    }
-                };
-                // Surface an app notice so the user notices immediately even if on another tab.
-                let label =
-                    view.read(cx).control_state().agent_label().unwrap_or("Agent").to_owned();
-                self.notice = Some(format!("{label} needs you in the browser: {reason}"));
-                cx.notify();
-                cx.spawn_in(window, async move |_, cx| {
-                    let res = crate::browser_view::run_agent_request_user(
-                        view,
-                        tab_id,
-                        reason,
-                        url,
-                        timeout_secs,
-                        cancelled,
-                        cx,
-                    )
-                    .await
-                    .map(|r| serde_json::to_value(r).unwrap_or_default());
-                    let _ = reply.send(res);
-                })
-                .detach();
-            }
-
-            BrowserRequest::Eval { tab_id, expression } => {
-                let view = match self.authorize_agent_tab(&resolved.worktree, &tab_id, cx) {
-                    Ok(v) => v,
-                    Err(err) => {
-                        let _ = reply.send(Err(err));
-                        return;
-                    }
-                };
-                let dispatch_epoch = view.read(cx).control_epoch();
-                let mcp_config = self.config.mcp_tools.clone();
-                cx.spawn_in(window, async move |_, cx| {
-                    let res = crate::browser_view::run_agent_eval(
-                        view,
-                        tab_id,
-                        expression,
-                        mcp_config,
-                        dispatch_epoch,
-                        cancelled,
-                        cx,
-                    )
-                    .await
-                    .map(|r| serde_json::to_value(r).unwrap_or_default());
-                    let _ = reply.send(res);
-                })
-                .detach();
-            }
-
-            BrowserRequest::Close { tab_id } => {
-                let view = match self.authorize_agent_tab(&resolved.worktree, &tab_id, cx) {
-                    Ok(v) => v,
-                    Err(err) => {
-                        let _ = reply.send(Err(err));
-                        return;
-                    }
-                };
-                let pane_id = self.trees.get(&resolved.worktree).and_then(|tree| {
-                    tree.all_panes()
-                        .into_iter()
-                        .find(|p| p.tabs.iter().any(|t| t.id == tab_id))
-                        .map(|p| p.id.clone())
-                });
-                let Some(pane_id) = pane_id else {
-                    let _ = reply.send(Err(BrowserError::not_found(
-                        "tab_not_found",
-                        format!("Browser tab '{tab_id}' not found."),
-                    )));
-                    return;
-                };
-                view.update(cx, |b, cx| b.on_tab_closed(cx));
-                if let Some(tree) = self.trees.get(&resolved.worktree).cloned() {
-                    let updated = super::tree_without_tab(&tree, &pane_id, &tab_id);
-                    self.trees.insert(resolved.worktree.clone(), updated);
-                    self.drop_closed_terminals(cx);
-                    self.save_tree(&resolved.worktree, cx);
-                    cx.notify();
-                }
-                self.browsers.remove(&tab_id);
-                let resp = CloseResponse { tab_id, closed: true };
-                let _ = reply.send(Ok(serde_json::to_value(resp).unwrap_or_default()));
-            }
-        }
     }
 
     fn resolve_browser_caller(
@@ -1621,11 +749,6 @@ impl AppView {
     ) -> Result<ResolvedBrowserCaller, tempest_core::browser::protocol::BrowserError> {
         use tempest_core::browser::protocol::BrowserError;
 
-        // 1. Kernel-verified `LOCAL_PEERPID` ancestry against live local `herdr-core`
-        // terminals: runs FIRST so a process inside a Tempest terminal can NEVER
-        // escape its own worktree by dropping env vars or passing an external token.
-        // Uses `trusted_terminal_worktrees` (immutable launch/adoption pin) rather
-        // than mutable `herdr-core` labels so label mutation can never hijack another worktree.
         if !peer_ancestry.is_empty()
             && let Some((tid, hosted)) = self.hosted.iter().find(|(_, h)| {
                 !tempest_term::hosted::is_remote(&h.address)
@@ -1690,8 +813,6 @@ impl AppView {
             });
         }
 
-        // 2. Cryptographically bound per-terminal capability token minted by `AppView`
-        // (`TEMPEST_BROWSER_TOKEN`, held strictly in memory and revoked on terminal close).
         if let Some(token) = caller.auth_token.as_deref().filter(|t| !t.is_empty()) {
             if let Some(grant) = self.browser_tokens.get(token) {
                 if let Some(pinned_wt) = self.trusted_terminal_worktrees.get(&grant.terminal_id)
@@ -1734,8 +855,6 @@ impl AppView {
                 });
             }
 
-            // 3. Explicit external interactive CLI authority (`TEMPEST_BROWSER_CLI_TOKEN`),
-            // ONLY accepted for non-MCP CLI callers outside any Tempest terminal.
             if !caller.via_mcp
                 && let Some(cli_secret) = self.browser_cli_token.as_deref()
                 && constant_time_eq(token.as_bytes(), cli_secret.as_bytes())
@@ -1772,14 +891,17 @@ impl AppView {
     }
 
     fn tab_label_for_terminal(&self, terminal_id: &str) -> Option<String> {
-        self.trees.values().find_map(|tree| {
-            tree.all_panes().into_iter().find_map(|pane| {
-                pane.tabs
-                    .iter()
-                    .find(|tab| tab.terminal_id.as_deref() == Some(terminal_id))
-                    .map(|tab| tab.label.clone())
+        self.trees
+            .values()
+            .chain(self.windows.iter().filter_map(|w| w.detached_tree.as_ref()))
+            .find_map(|tree| {
+                tree.all_panes().into_iter().find_map(|pane| {
+                    pane.tabs
+                        .iter()
+                        .find(|tab| tab.terminal_id.as_deref() == Some(terminal_id))
+                        .map(|tab| tab.label.clone())
+                })
             })
-        })
     }
 
     fn worktree_matches(&self, candidate: &str, worktree: &str, canon: Option<&Path>) -> bool {
@@ -1823,17 +945,31 @@ impl AppView {
         &self,
         caller_worktree: &str,
         tab_id: &str,
-        cx: &Context<Self>,
+        cx: &gpui_kit::App,
     ) -> Result<Entity<BrowserView>, tempest_core::browser::protocol::BrowserError> {
         use tempest_core::browser::protocol::BrowserError;
 
-        let owner_worktree = self.trees.iter().find_map(|(wt, tree)| {
-            tree.all_panes()
-                .into_iter()
-                .flat_map(|p| p.tabs.iter())
-                .any(|t| t.id == tab_id && t.kind == PaneTabKind::Browser)
-                .then_some(wt.as_str())
-        });
+        let owner_worktree = self
+            .trees
+            .iter()
+            .find_map(|(wt, tree)| {
+                tree.all_panes()
+                    .into_iter()
+                    .flat_map(|p| p.tabs.iter())
+                    .any(|t| t.id == tab_id && t.kind == PaneTabKind::Browser)
+                    .then_some(wt.as_str())
+            })
+            .or_else(|| {
+                self.windows.iter().find_map(|w| {
+                    let wt = w.worktree.as_deref()?;
+                    let tree = w.detached_tree.as_ref()?;
+                    tree.all_panes()
+                        .into_iter()
+                        .flat_map(|p| p.tabs.iter())
+                        .any(|t| t.id == tab_id && t.kind == PaneTabKind::Browser)
+                        .then_some(wt)
+                })
+            });
         let Some(owner_worktree) = owner_worktree else {
             return Err(BrowserError::not_found(
                 "tab_not_found",
@@ -1857,6 +993,1328 @@ impl AppView {
         })?;
         Ok(view)
     }
+}
+
+impl AppView {
+    /// Open an address in a new browser tab of the pane in front. An
+    /// empty address opens a tab waiting for one.
+    pub(super) fn open_in_browser_tab(
+        &mut self,
+        url: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pane_id) = self.current_pane(cx).map(|pane| pane.id.clone()) else {
+            // No worktree to put a tab in: the default browser will do.
+            if !url.is_empty() {
+                cx.open_url(url);
+            }
+            return;
+        };
+        let mut tab = PaneTab::new(PaneTabKind::Browser, "Browser");
+        tab.browser_url = Some(url.to_owned());
+        self.add_tab(&pane_id, tab, window, cx);
+    }
+
+    /// Open an address in a new browser tab beside `tab_id` (in its pane,
+    /// falling back to the pane in front).
+    fn open_url_in_pane_of(
+        &mut self,
+        tab_id: &str,
+        url: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pane_id = self
+            .current_tree(cx)
+            .and_then(|(_, tree)| {
+                tree.all_panes()
+                    .into_iter()
+                    .find(|pane| pane.tabs.iter().any(|tab| tab.id == tab_id))
+                    .map(|pane| pane.id.clone())
+            })
+            .or_else(|| self.current_pane(cx).map(|pane| pane.id.clone()));
+        let Some(pane_id) = pane_id else {
+            if !url.is_empty() {
+                cx.open_url(url);
+            }
+            return;
+        };
+        let mut tab = PaneTab::new(PaneTabKind::Browser, "Browser");
+        tab.browser_url = Some(url.to_owned());
+        self.add_tab(&pane_id, tab, window, cx);
+    }
+
+    /// Show the selected worktree's repository on GitHub.
+    pub(super) fn open_repo_in_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (repo_path, tools) = {
+            let core = self.core.read(cx);
+            let repo_path = self.selected.as_deref().and_then(|path| {
+                let worktree =
+                    core.worktrees.values().flatten().find(|worktree| worktree.path == path)?;
+                Some(PathBuf::from(&worktree.repo_path))
+            });
+            (repo_path, pr::Tools::new(&core.config, &PathResolver::default()))
+        };
+        let Some(repo_path) = repo_path else {
+            return;
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            let slug = cx
+                .background_executor()
+                .spawn(async move { pr::review::repo_slugs(&tools, &repo_path).into_iter().next() })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| match slug {
+                Some(slug) => {
+                    this.open_in_browser_tab(&format!("https://github.com/{slug}"), window, cx)
+                }
+                None => {
+                    this.core.update(cx, |core, cx| {
+                        core.notice = Some("This repository has no GitHub remote.".to_owned());
+                        cx.notify();
+                    });
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Make the page of each browser tab that is in front, and drop the
+    /// pages of tabs that are gone.
+    pub(super) fn sync_browsers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let pages = self.core.update(cx, |core, _| std::mem::take(&mut core.pages_to_show));
+        for (worktree, terminal, url) in pages {
+            self.show_page(&worktree, &terminal, &url, window, cx);
+        }
+        let closed: Vec<Entity<BrowserView>> = self.core.update(cx, |core, _| {
+            let open: HashSet<String> = core
+                .trees
+                .values()
+                .chain(core.windows.iter().filter_map(|w| w.detached_tree.as_ref()))
+                .flat_map(PaneNode::all_panes)
+                .flat_map(|pane| pane.tabs.iter())
+                .filter(|tab| is_page_tab(tab.kind))
+                .map(|tab| tab.id.clone())
+                .collect();
+            let closed: Vec<Entity<BrowserView>> = core
+                .browsers
+                .iter()
+                .filter(|(tab_id, _)| !open.contains(*tab_id))
+                .map(|(_, view)| view.clone())
+                .collect();
+            core.browsers.retain(|tab_id, _| open.contains(tab_id));
+            closed
+        });
+        for view in closed {
+            view.update(cx, |view, cx| view.on_tab_closed(cx));
+        }
+        let in_front: Vec<PaneTab> = match self.current_tree(cx) {
+            Some((_, tree)) => {
+                let core = self.core.read(cx);
+                tree.all_panes()
+                    .into_iter()
+                    .filter_map(|pane| pane.selected_tab())
+                    .filter(|tab| is_page_tab(tab.kind) && !core.browsers.contains_key(&tab.id))
+                    .cloned()
+                    .collect()
+            }
+            None => Vec::new(),
+        };
+        for tab in in_front {
+            let (
+                previews,
+                remote_root,
+                automation,
+                repo_path,
+                bookmarks_dir,
+                downloads,
+                captures_dir,
+            ) = {
+                let core = self.core.read(cx);
+                let repo_path = self.selected.as_ref().and_then(|path| {
+                    let worktree = core
+                        .worktrees
+                        .values()
+                        .flatten()
+                        .find(|worktree| &worktree.path == path)?;
+                    Some(worktree.repo_path.clone())
+                });
+                (
+                    core.paths.markdown_previews_dir(),
+                    core.paths.root().join("mcp-pages").join("remote"),
+                    core.config.browser_automation.clone(),
+                    repo_path,
+                    core.paths.bookmarks_dir(),
+                    core.browser_downloads.clone(),
+                    core.paths.browser_captures_dir(),
+                )
+            };
+            let view = match (tab.kind, &tab.markdown_file_path, &tab.image_file_path) {
+                (PaneTabKind::MarkdownViewer, Some(file), _) => {
+                    let file = PathBuf::from(file);
+                    cx.new(|cx| BrowserView::viewer(file, true, &previews, window, cx))
+                }
+                (PaneTabKind::ImageViewer, _, Some(file)) => {
+                    let file = PathBuf::from(file);
+                    cx.new(|cx| BrowserView::viewer(file, false, &previews, window, cx))
+                }
+                _ => {
+                    let url = tab.browser_url.clone().unwrap_or_default();
+                    let remote_file =
+                        tempest_core::url_utils::file_url_to_path(&url).filter(|path| {
+                            path.starts_with(&remote_root)
+                                && !path
+                                    .components()
+                                    .any(|c| matches!(c, std::path::Component::ParentDir))
+                        });
+                    match remote_file {
+                        Some(file) => {
+                            cx.new(|cx| BrowserView::new_confined_remote(&url, file, window, cx))
+                        }
+                        None if tab.browser_isolated == Some(true) => {
+                            let wt = self.selected.clone().unwrap_or_default();
+                            let control = tempest_core::browser::control::ControlState::Revoked {
+                                worktree: wt.clone(),
+                            };
+                            cx.new(|cx| {
+                                BrowserView::new_agent(&url, control, automation, wt, window, cx)
+                            })
+                        }
+                        None => cx.new(|cx| BrowserView::new(&url, window, cx)),
+                    }
+                }
+            };
+            let is_browser = tab.kind == PaneTabKind::Browser;
+            if let (true, Some(repo_path)) = (is_browser, repo_path) {
+                view.update(cx, |view, cx| view.set_bookmark_store(bookmarks_dir, repo_path, cx));
+            }
+            view.update(cx, |view, cx| view.set_downloads(downloads, cx));
+            if is_browser {
+                view.update(cx, |view, _| view.set_captures_dir(captures_dir));
+            }
+            let tab_id = tab.id.clone();
+            self.core.update(cx, |core, cx| {
+                core.subscribe_browser(&view, tab_id.clone(), is_browser, cx);
+                core.browsers.insert(tab_id, view);
+            });
+            // A page made for the tab the user is on takes the keyboard,
+            // as the tab's content does when it is chosen. A page made
+            // elsewhere (an agent's, in the pane beside) leaves it alone.
+            let current = self.current_pane(cx).and_then(|pane| pane.selected_tab());
+            if current.is_some_and(|current| current.id == tab.id) {
+                self.refocus = true;
+            }
+        }
+    }
+
+    /// Bring a live agent's tab forward in the current worktree.
+    pub(super) fn select_agent_tab(
+        &mut self,
+        terminal_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let found = self.current_tree(cx).and_then(|(_, tree)| {
+            tree.all_panes().into_iter().find_map(|pane| {
+                let tab =
+                    pane.tabs.iter().find(|tab| tab.terminal_id.as_deref() == Some(terminal_id))?;
+                Some((pane.id.clone(), tab.id.clone()))
+            })
+        });
+        if let Some((pane_id, tab_id)) = found {
+            self.select_tab(&pane_id, &tab_id, window, cx);
+        }
+    }
+
+    /// Send a selected markdown passage to an agent (or start a new Claude
+    /// tab in continue mode when none is running, matching tempest2).
+    fn deliver_markdown_ask(
+        &mut self,
+        tab_id: &str,
+        view: Entity<BrowserView>,
+        delivery: MarkdownAskDelivery,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let MarkdownAskDelivery { request_id, agent, file, selection, question, submit } = delivery;
+        let prompt = format_selection_prompt(&file.to_string_lossy(), &selection, Some(&question));
+        let Some(agent) = agent else {
+            let tab_id = tab_id.to_owned();
+            let claude_path = self.core.read(cx).config.claude_path.clone();
+            cx.spawn_in(window, async move |this, cx| {
+                let resolved = cx
+                    .background_executor()
+                    .spawn(async move {
+                        PathResolver::default()
+                            .resolve("claude", claude_path.as_deref())
+                            .map_err(|error| error.to_string())
+                    })
+                    .await;
+                let _ = this.update_in(cx, |this, window, cx| {
+                    if !view.read(cx).is_markdown_ask_in_flight(request_id) {
+                        return;
+                    }
+                    if let Err(why) = resolved {
+                        view.update(cx, |view, cx| {
+                            view.markdown_ask_sent(request_id, None, Err(why), cx)
+                        });
+                        return;
+                    }
+                    let pane_id = this
+                        .current_tree(cx)
+                        .and_then(|(_, tree)| {
+                            tree.all_panes()
+                                .into_iter()
+                                .find(|pane| pane.tabs.iter().any(|tab| tab.id == tab_id))
+                                .map(|pane| pane.id.clone())
+                        })
+                        .or_else(|| this.current_pane(cx).map(|pane| pane.id.clone()));
+                    let Some(pane_id) = pane_id else {
+                        view.update(cx, |view, cx| {
+                            view.markdown_ask_sent(
+                                request_id,
+                                None,
+                                Err("No pane is open to start Claude in.".into()),
+                                cx,
+                            )
+                        });
+                        return;
+                    };
+                    let mut tab = PaneTab::new(PaneTabKind::Claude, "Claude");
+                    tab.terminal_id = default_worktree_tab(Some(PaneTabKind::Claude)).terminal_id;
+                    tab.resume = true;
+                    if let (Some(worktree), Some(terminal)) =
+                        (this.selected.clone(), tab.terminal_id.clone())
+                    {
+                        this.core.update(cx, |core, _| {
+                            core.first_prompts.insert((worktree, terminal), prompt);
+                        });
+                    }
+                    view.update(cx, |view, cx| {
+                        view.markdown_ask_sent(request_id, None, Ok(()), cx)
+                    });
+                    this.add_tab(&pane_id, tab, window, cx);
+                    this.core.update(cx, |core, cx| {
+                        core.notice = Some("Started Claude with the passage.".to_owned());
+                        cx.notify();
+                    });
+                });
+            })
+            .detach();
+            return;
+        };
+        let post = self.core.read(cx).agent_post();
+        cx.spawn_in(window, async move |this, cx| {
+            let (id, label) = (agent.id.clone(), agent.label.clone());
+            let posted = cx
+                .background_executor()
+                .spawn(async move {
+                    match post {
+                        Some(post) => {
+                            post.post(&agent.id, &agent.label, &prompt, submit).map(|_| None)
+                        }
+                        None => Ok(Some(prompt)),
+                    }
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let still_current = view.read(cx).is_markdown_ask_in_flight(request_id);
+                let mut focus_agent = false;
+                let result = match posted {
+                    Ok(Some(text)) => {
+                        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text));
+                        this.core.update(cx, |core, cx| {
+                            core.notice = Some(
+                                "Terminals are not hosted by herdr-core here, so the passage was copied to the clipboard instead."
+                                    .to_owned(),
+                            );
+                            cx.notify();
+                        });
+                        Ok(())
+                    }
+                    Ok(None) => {
+                        focus_agent = true;
+                        this.core.update(cx, |core, cx| {
+                            core.notice = Some(if submit {
+                                format!("Sent passage to {label}.")
+                            } else {
+                                format!("Pasted passage into {label}'s prompt.")
+                            });
+                            cx.notify();
+                        });
+                        Ok(())
+                    }
+                    Err(why) => Err(why),
+                };
+                if still_current {
+                    view.update(cx, |view, cx| {
+                        view.markdown_ask_sent(request_id, Some(&id), result, cx)
+                    });
+                }
+                if focus_agent {
+                    this.select_agent_tab(&id, window, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Send a pick to an agent, off the main thread, and tell the browser
+    /// how it went. Without herdr-core there is no way into an agent's
+    /// terminal from here: the text is copied instead.
+    fn deliver_pick(
+        &mut self,
+        view: Entity<BrowserView>,
+        delivery: PickDelivery,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let PickDelivery { agent, pick, screenshot, full_capture, submit } = delivery;
+        // A path here means nothing on another machine.
+        let (screenshot, full_capture) =
+            if agent.remote { (None, None) } else { (screenshot, full_capture) };
+        let post = self.core.read(cx).agent_post();
+        cx.spawn_in(window, async move |this, cx| {
+            let (id, label) = (agent.id.clone(), agent.label.clone());
+            let posted = cx
+                .background_executor()
+                .spawn(async move {
+                    let text = pick_text(&pick, screenshot.as_deref(), full_capture.as_deref());
+                    match post {
+                        Some(post) => post.post(&agent.id, &agent.label, &text, submit).map(|_| None),
+                        None => Ok(Some(text)),
+                    }
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let result = match posted {
+                    Ok(Some(text)) => {
+                        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text));
+                        this.core.update(cx, |core, cx| {
+                            core.notice = Some(
+                                "Terminals are not hosted by herdr-core here, so the pick was copied to the clipboard instead."
+                                    .to_owned(),
+                            );
+                            cx.notify();
+                        });
+                        Ok(())
+                    }
+                    Ok(None) => {
+                        this.core.update(cx, |core, cx| {
+                            core.notice = Some(if submit {
+                                format!("Sent the pick to {label}.")
+                            } else {
+                                format!("Pasted the pick into {label}'s prompt.")
+                            });
+                            cx.notify();
+                        });
+                        Ok(())
+                    }
+                    Err(why) => Err(why),
+                };
+                view.update(cx, |view, cx| view.pick_sent(&id, result, window, cx));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// An agent asked for a page to be shown: reload the tab that has it,
+    /// or give it a tab. The tab goes in front only in a pane other than
+    /// the agent's own, so the agent's terminal is never covered.
+    fn show_page(
+        &mut self,
+        worktree: &str,
+        terminal: &str,
+        url: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let remote_root = self.core.read(cx).paths.root().join("mcp-pages").join("remote");
+        let remote_mirror_key = |candidate: &str| -> Option<(String, String)> {
+            let path = tempest_core::url_utils::file_url_to_path(candidate)?;
+            let rel = path.strip_prefix(&remote_root).ok()?;
+            let mut comps = rel.components();
+            let machine = comps.next()?.as_os_str().to_str()?.to_owned();
+            let file_name = comps.next()?.as_os_str().to_str()?;
+            if comps.next().is_some() {
+                return None;
+            }
+            let stem = file_name.strip_suffix(".html")?;
+            let uuid = stem.split("-g").next()?;
+            tempest_core::host_helpers::is_strict_uuid(uuid).then(|| (machine, uuid.to_owned()))
+        };
+        let incoming_remote_key = remote_mirror_key(url);
+
+        enum Action {
+            ReloadExisting {
+                view: Option<Entity<BrowserView>>,
+                owner_handle: Option<gpui_kit::AnyWindowHandle>,
+            },
+            Added,
+            None,
+        }
+        let action = self.core.update(cx, |core, cx| {
+            // Check detached windows first for an already-open tab matching `url`.
+            for record in &mut core.windows {
+                if record.worktree.as_deref() != Some(worktree) {
+                    continue;
+                }
+                let Some(tree) = record.detached_tree.as_ref() else {
+                    continue;
+                };
+                if let Some((pane_id, tab_id)) = tree.all_panes().into_iter().find_map(|pane| {
+                    let tab = pane.tabs.iter().find(|tab| {
+                        tab.kind == PaneTabKind::Browser
+                            && tab.browser_url.as_deref().is_some_and(|existing_url| {
+                                existing_url == url
+                                    || (incoming_remote_key.is_some()
+                                        && remote_mirror_key(existing_url) == incoming_remote_key)
+                            })
+                    })?;
+                    Some((pane.id.clone(), tab.id.clone()))
+                }) {
+                    let owner_handle = Some(record.handle);
+                    if incoming_remote_key.is_some() {
+                        let updated = tree.updating_pane(&pane_id, &|pane| {
+                            let mut pane = pane.clone();
+                            if let Some(tab) = pane.tabs.iter_mut().find(|tab| tab.id == tab_id) {
+                                tab.browser_url = Some(url.to_owned());
+                            }
+                            pane
+                        });
+                        record.detached_tree = Some(updated);
+                        core.save_windows_state(cx);
+                    }
+                    let view = core.browsers.get(&tab_id).cloned();
+                    cx.notify();
+                    return Action::ReloadExisting { view, owner_handle };
+                }
+            }
+            // Also check primary tree for an already-open tab matching `url`.
+            if let Some(tree) = core.trees.get(worktree).cloned() {
+                let existing = tree.all_panes().into_iter().find_map(|pane| {
+                    let tab = pane.tabs.iter().find(|tab| {
+                        tab.kind == PaneTabKind::Browser
+                            && tab.browser_url.as_deref().is_some_and(|existing_url| {
+                                existing_url == url
+                                    || (incoming_remote_key.is_some()
+                                        && remote_mirror_key(existing_url) == incoming_remote_key)
+                            })
+                    })?;
+                    Some((pane.id.clone(), tab.id.clone()))
+                });
+                if let Some((pane_id, tab_id)) = existing {
+                    if incoming_remote_key.is_some() {
+                        let updated = tree.updating_pane(&pane_id, &|pane| {
+                            let mut pane = pane.clone();
+                            if let Some(tab) = pane.tabs.iter_mut().find(|tab| tab.id == tab_id) {
+                                tab.browser_url = Some(url.to_owned());
+                            }
+                            pane
+                        });
+                        core.trees.insert(worktree.to_owned(), updated);
+                        core.save_tree(worktree, cx);
+                    }
+                    let view = core.browsers.get(&tab_id).cloned();
+                    let owner_handle = core.primary_window_for(worktree).map(|w| w.handle);
+                    cx.notify();
+                    return Action::ReloadExisting { view, owner_handle };
+                }
+            }
+            // Resolve where the sending terminal lives: if it is in a detached
+            // window and no primary window is showing `worktree`, add the new
+            // page tab into that detached window's tree rather than dropping it
+            // or inserting into a parked/unhydrated primary tree.
+            let sender_detached_win = core
+                .locate_terminal_in_any(worktree, terminal)
+                .and_then(|(detached_id, _, _)| detached_id);
+            if let Some(detached_id) = sender_detached_win
+                && core.primary_window_for(worktree).is_none()
+                && let Some(record) = core.window_by_id_mut(&detached_id)
+                && let Some(tree) = record.detached_tree.clone()
+            {
+                let panes = tree.all_panes();
+                let holds_agent = |pane: &&&tempest_core::pane::Pane| {
+                    pane.tabs.iter().any(|tab| tab.terminal_id.as_deref() == Some(terminal))
+                };
+                let beside =
+                    panes.iter().find(|pane| !holds_agent(pane)).map(|pane| pane.id.clone());
+                let Some(pane_id) =
+                    beside.clone().or_else(|| panes.first().map(|pane| pane.id.clone()))
+                else {
+                    return Action::None;
+                };
+                let mut tab = PaneTab::new(PaneTabKind::Browser, "Page");
+                tab.browser_url = Some(url.to_owned());
+                let in_front = beside.is_some();
+                let updated = tree.updating_pane(&pane_id, &|pane| {
+                    let mut pane = pane.clone();
+                    if in_front {
+                        pane.selected_tab_id = Some(tab.id.clone());
+                    }
+                    pane.tabs.push(tab.clone());
+                    pane
+                });
+                record.detached_tree = Some(updated);
+                core.save_windows_state(cx);
+                if !in_front {
+                    core.notice = Some("The agent's page is in a new “Page” tab.".to_owned());
+                }
+                cx.notify();
+                return Action::Added;
+            }
+            if !core.trees.contains_key(worktree) {
+                core.ensure_worktree_tree(worktree, cx);
+            }
+            let Some(tree) = core.trees.get(worktree).cloned() else {
+                return Action::None;
+            };
+            let panes = tree.all_panes();
+            let holds_agent = |pane: &&&tempest_core::pane::Pane| {
+                pane.tabs.iter().any(|tab| tab.terminal_id.as_deref() == Some(terminal))
+            };
+            let beside = panes.iter().find(|pane| !holds_agent(pane)).map(|pane| pane.id.clone());
+            let Some(pane_id) =
+                beside.clone().or_else(|| panes.first().map(|pane| pane.id.clone()))
+            else {
+                return Action::None;
+            };
+            let mut tab = PaneTab::new(PaneTabKind::Browser, "Page");
+            tab.browser_url = Some(url.to_owned());
+            let in_front = beside.is_some();
+            let tree = tree.updating_pane(&pane_id, &|pane| {
+                let mut pane = pane.clone();
+                if in_front {
+                    pane.selected_tab_id = Some(tab.id.clone());
+                }
+                pane.tabs.push(tab.clone());
+                pane
+            });
+            core.trees.insert(worktree.to_owned(), tree);
+            core.save_tree(worktree, cx);
+            if !in_front {
+                core.notice = Some("The agent's page is in a new “Page” tab.".to_owned());
+            }
+            cx.notify();
+            Action::Added
+        });
+        match action {
+            Action::ReloadExisting { view: Some(view), owner_handle } => {
+                let url_owned = url.to_owned();
+                let is_remote = incoming_remote_key.is_some();
+                if let Some(handle) = owner_handle
+                    && handle != self.window_handle
+                {
+                    cx.defer(move |cx| {
+                        let _ = handle.update(cx, |_, owner_window, cx| {
+                            if is_remote
+                                && let Some(file) =
+                                    tempest_core::url_utils::file_url_to_path(&url_owned)
+                            {
+                                view.update(cx, |view, cx| {
+                                    view.update_confined_remote(&url_owned, file, owner_window, cx)
+                                });
+                            } else {
+                                view.update(cx, |view, cx| {
+                                    view.navigate(&url_owned, owner_window, cx)
+                                });
+                            }
+                        });
+                    });
+                } else if is_remote
+                    && let Some(file) = tempest_core::url_utils::file_url_to_path(url)
+                {
+                    view.update(cx, |view, cx| view.update_confined_remote(url, file, window, cx));
+                } else {
+                    view.update(cx, |view, cx| view.navigate(url, window, cx));
+                }
+                cx.notify();
+            }
+            Action::ReloadExisting { view: None, .. } | Action::Added => {
+                cx.notify();
+            }
+            Action::None => {}
+        }
+    }
+
+    /// Show a markdown file or an image in its viewer, in the tab that
+    /// already has it or in a new one.
+    pub(super) fn open_in_viewer(
+        &mut self,
+        path: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((_, tree)) = self.current_tree(cx) else {
+            return;
+        };
+        let shows = |tab: &PaneTab| {
+            tab.markdown_file_path.as_deref() == Some(path)
+                || tab.image_file_path.as_deref() == Some(path)
+        };
+        let existing = tree.all_panes().into_iter().find_map(|pane| {
+            let tab = pane.tabs.iter().find(|tab| is_page_tab(tab.kind) && shows(tab))?;
+            Some((pane.id.clone(), tab.id.clone()))
+        });
+        if let Some((pane_id, tab_id)) = existing {
+            return self.select_tab(&pane_id, &tab_id, window, cx);
+        }
+        // Check if another window (e.g. a detached window) already owns this viewer tab.
+        let other_owner = {
+            let core = self.core.read(cx);
+            core.windows.iter().find_map(|w| {
+                if w.handle == self.window_handle {
+                    return None;
+                }
+                let tree = if w.detached {
+                    w.detached_tree.as_ref()?
+                } else {
+                    core.trees.get(w.worktree.as_deref()?)?
+                };
+                tree.all_panes().into_iter().find_map(|pane| {
+                    let tab = pane.tabs.iter().find(|tab| is_page_tab(tab.kind) && shows(tab))?;
+                    Some((w.handle, w.view.clone(), pane.id.clone(), tab.id.clone()))
+                })
+            })
+        };
+        if let Some((handle, view, pane_id, tab_id)) = other_owner {
+            cx.defer(move |cx| {
+                let _ = handle.update(cx, |_, window, cx| {
+                    window.activate_window();
+                    let _ =
+                        view.update(cx, |app, cx| app.select_tab(&pane_id, &tab_id, window, cx));
+                });
+            });
+            return;
+        }
+        let Some(pane_id) = self.current_pane(cx).map(|pane| pane.id.clone()) else {
+            return;
+        };
+        let name = path.rsplit('/').next().unwrap_or(path).to_owned();
+        let tab = if tempest_core::files::is_markdown_file(path) {
+            let mut tab = PaneTab::new(PaneTabKind::MarkdownViewer, name);
+            tab.markdown_file_path = Some(path.to_owned());
+            tab
+        } else {
+            let mut tab = PaneTab::new(PaneTabKind::ImageViewer, name);
+            tab.image_file_path = Some(path.to_owned());
+            tab
+        };
+        self.add_tab(&pane_id, tab, window, cx);
+    }
+
+    // ---- Agent → Browser RPC dispatcher (browser.sock) ----------------------
+
+    /// Wipe isolated agent cookies/storage for `worktree_path` (both persistent
+    /// and active ephemeral agent stores), awaiting WebKit completion BEFORE
+    /// reloading open agent tabs and announcing success.
+    pub(super) fn forget_agent_logins_for_worktree(
+        &mut self,
+        worktree_path: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tab_ids: Vec<String> = {
+            let core = self.core.read(cx);
+            let mut ids: Vec<String> = core
+                .trees
+                .get(worktree_path)
+                .map(|tree| {
+                    tree.all_panes()
+                        .into_iter()
+                        .flat_map(|p| p.tabs.iter())
+                        .filter(|t| t.kind == PaneTabKind::Browser)
+                        .map(|t| t.id.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+            for w in &core.windows {
+                if w.worktree.as_deref() == Some(worktree_path)
+                    && let Some(tree) = w.detached_tree.as_ref()
+                {
+                    ids.extend(
+                        tree.all_panes()
+                            .into_iter()
+                            .flat_map(|p| p.tabs.iter())
+                            .filter(|t| t.kind == PaneTabKind::Browser)
+                            .map(|t| t.id.clone()),
+                    );
+                }
+            }
+            ids
+        };
+        let mut isolated_views: Vec<Entity<BrowserView>> = Vec::new();
+        let mut ephemeral_waiters = Vec::new();
+        for tab_id in tab_ids {
+            if let Some(view) = self.core.read(cx).browsers.get(&tab_id).cloned()
+                && view.read(cx).control_state().is_isolated_agent_tab()
+            {
+                if view.read(cx).is_ephemeral_store() {
+                    let (tx, rx) = futures::channel::oneshot::channel();
+                    view.read(cx).clear_own_data_store(move |res| {
+                        let _ = tx.send(res);
+                    });
+                    ephemeral_waiters.push(rx);
+                }
+                isolated_views.push(view);
+            }
+        }
+        let (store_tx, store_rx) = futures::channel::oneshot::channel();
+        // Keep the data store identifier intact because open tabs are reloaded in place;
+        // identifier deletion is reserved for `forget_worktree` after views are dropped.
+        crate::browser_view::clear_worktree_agent_logins(worktree_path, false, move |res| {
+            let _ = store_tx.send(res);
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let mut first_err: Option<String> = None;
+            if let Ok(Err(err)) = store_rx.await {
+                first_err = Some(err);
+            }
+            for rx in ephemeral_waiters {
+                if let Ok(Err(err)) = rx.await
+                    && first_err.is_none()
+                {
+                    first_err = Some(err);
+                }
+            }
+            let _ = this.update_in(cx, |app, window, cx| {
+                for view in isolated_views {
+                    view.update(cx, |b, cx| b.reload(window, cx));
+                }
+                app.core.update(cx, |core, cx| {
+                    core.notice = Some(match first_err {
+                        Some(err) => format!("Failed to clear some agent browser logins: {err}"),
+                        None => "Cleared agent browser logins for this worktree.".into(),
+                    });
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+    }
+
+    /// Dispatch one incoming `browser.sock` RPC request with strict worktree
+    /// scoping, authenticated caller binding, `mcpTools` gating, and tab ownership checks.
+    pub(crate) fn handle_browser_rpc(
+        &mut self,
+        rpc: crate::browser_server::IncomingBrowserRpc,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use tempest_core::browser::control::ControlStateKind;
+        use tempest_core::browser::policy::check_agent_origin;
+        use tempest_core::browser::protocol::{
+            BrowserError, BrowserRequest, CloseResponse, OpenResponse, TabSummary, TabsResponse,
+        };
+
+        let crate::browser_server::IncomingBrowserRpc {
+            caller,
+            caller_canon_path,
+            peer_ancestry,
+            request,
+            reply,
+            cancelled,
+        } = rpc;
+
+        // Enforce `mcpTools.browserControl` unconditionally so an agent cannot
+        // bypass the disabled-tool gate by omitting `TEMPEST_AGENT_ID` or calling CLI.
+        if self.core.read(cx).config.mcp_tools.as_ref().and_then(|c| c.browser_control)
+            == Some(false)
+        {
+            let _ = reply.send(Err(BrowserError::forbidden(
+                "tool_disabled",
+                "Browser driving tools are disabled in Settings (mcpTools.browserControl).",
+            )));
+            return;
+        }
+
+        let resolved = match self.core.read(cx).resolve_browser_caller(
+            &caller,
+            caller_canon_path.as_deref(),
+            &peer_ancestry,
+        ) {
+            Ok(r) => r,
+            Err(err) => {
+                let _ = reply.send(Err(err));
+                return;
+            }
+        };
+
+        match request {
+            BrowserRequest::Tabs {} => {
+                let mut tabs = Vec::new();
+                let core = self.core.read(cx);
+                let mut push_from_tree = |tree: &PaneNode, tree_visible: bool| {
+                    for pane in tree.all_panes() {
+                        let selected_id = pane.selected_tab().map(|t| t.id.as_str());
+                        for tab in &pane.tabs {
+                            if tab.kind != PaneTabKind::Browser {
+                                continue;
+                            }
+                            let Some(view) = core.browsers.get(&tab.id) else {
+                                continue;
+                            };
+                            let v = view.read(cx);
+                            if !v.control_state().is_isolated_agent_tab() {
+                                continue;
+                            }
+                            let control_state = v.control_state().kind();
+                            let (url, title) = if control_state == ControlStateKind::AgentDriving {
+                                (v.committed_url().to_owned(), v.current_title().to_owned())
+                            } else {
+                                (String::new(), String::new())
+                            };
+                            tabs.push(TabSummary {
+                                tab_id: tab.id.clone(),
+                                worktree_path: resolved.worktree.clone(),
+                                url,
+                                title,
+                                loading: v.is_loading(),
+                                control_state,
+                                visible: tree_visible && selected_id == Some(tab.id.as_str()),
+                                agent_label: v.control_state().agent_label().map(str::to_owned),
+                            });
+                        }
+                    }
+                };
+                if let Some(tree) = core.trees.get(&resolved.worktree) {
+                    let is_shown = core.primary_window_for_worktree(&resolved.worktree).is_some();
+                    push_from_tree(tree, is_shown);
+                }
+                for w in &core.windows {
+                    if w.worktree.as_deref() == Some(resolved.worktree.as_str())
+                        && let Some(tree) = w.detached_tree.as_ref()
+                    {
+                        push_from_tree(tree, true);
+                    }
+                }
+                let resp = TabsResponse { worktree_path: resolved.worktree, tabs };
+                let _ = reply.send(Ok(serde_json::to_value(resp).unwrap_or_default()));
+            }
+
+            BrowserRequest::Open { url, focus, ephemeral } => {
+                let empty_grants = std::collections::BTreeSet::new();
+                if let tempest_core::browser::policy::OriginDecision::Denied { reason } =
+                    check_agent_origin(
+                        &url,
+                        &empty_grants,
+                        self.core.read(cx).config.browser_automation.as_ref(),
+                    )
+                {
+                    let _ = reply.send(Err(BrowserError::forbidden("origin_not_allowed", reason)));
+                    return;
+                }
+                let opened = match self
+                    .open_agent_browser_tab(&resolved, &url, focus, ephemeral, window, cx)
+                {
+                    Ok(v) => v,
+                    Err(err) => {
+                        let _ = reply.send(Err(err));
+                        return;
+                    }
+                };
+                let OpenedAgentTab { tab_id, view, load_rx } = opened;
+                let worktree_path = resolved.worktree;
+                cx.spawn_in(window, async move |_, cx| {
+                    if let Some(rx) = load_rx
+                        && let Err(err) = crate::browser_view::await_load_or_cancel(
+                            cx,
+                            std::time::Duration::from_secs(30),
+                            rx,
+                            &cancelled,
+                        )
+                        .await
+                    {
+                        let _ = reply.send(Err(err));
+                        return;
+                    }
+                    let resp = view.read_with(cx, |b, _| OpenResponse {
+                        tab_id: tab_id.clone(),
+                        worktree_path: worktree_path.clone(),
+                        url: b.current_url().to_owned(),
+                        title: b.current_title().to_owned(),
+                        control_state: b.control_state().kind(),
+                    });
+                    let _ = reply.send(Ok(serde_json::to_value(resp).unwrap_or_default()));
+                })
+                .detach();
+            }
+
+            BrowserRequest::Navigate { tab_id, target } => {
+                let view =
+                    match self.core.read(cx).authorize_agent_tab(&resolved.worktree, &tab_id, cx) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            let _ = reply.send(Err(err));
+                            return;
+                        }
+                    };
+                let dispatch_epoch = view.read(cx).control_epoch();
+                cx.spawn_in(window, async move |_, cx| {
+                    let res = crate::browser_view::run_agent_navigate(
+                        view,
+                        tab_id,
+                        target,
+                        dispatch_epoch,
+                        cancelled,
+                        cx,
+                    )
+                    .await
+                    .map(|r| serde_json::to_value(r).unwrap_or_default());
+                    let _ = reply.send(res);
+                })
+                .detach();
+            }
+
+            BrowserRequest::Snapshot { tab_id, selector, max_depth, interactive_only } => {
+                let view =
+                    match self.core.read(cx).authorize_agent_tab(&resolved.worktree, &tab_id, cx) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            let _ = reply.send(Err(err));
+                            return;
+                        }
+                    };
+                let dispatch_epoch = view.read(cx).control_epoch();
+                cx.spawn_in(window, async move |_, cx| {
+                    let res = crate::browser_view::run_agent_snapshot(
+                        view,
+                        tab_id,
+                        selector,
+                        max_depth,
+                        interactive_only,
+                        dispatch_epoch,
+                        cancelled,
+                        cx,
+                    )
+                    .await
+                    .map(|r| serde_json::to_value(r).unwrap_or_default());
+                    let _ = reply.send(res);
+                })
+                .detach();
+            }
+
+            BrowserRequest::Screenshot { tab_id, element_ref, selector, rect } => {
+                let view =
+                    match self.core.read(cx).authorize_agent_tab(&resolved.worktree, &tab_id, cx) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            let _ = reply.send(Err(err));
+                            return;
+                        }
+                    };
+                let dispatch_epoch = view.read(cx).control_epoch();
+                let config_root = self.core.read(cx).paths.root().to_path_buf();
+                cx.spawn_in(window, async move |_, cx| {
+                    let res = crate::browser_view::run_agent_screenshot(
+                        view,
+                        tab_id,
+                        crate::browser_view::AgentScreenshotOptions { element_ref, selector, rect },
+                        config_root,
+                        dispatch_epoch,
+                        cancelled,
+                        cx,
+                    )
+                    .await
+                    .map(|r| serde_json::to_value(r).unwrap_or_default());
+                    let _ = reply.send(res);
+                })
+                .detach();
+            }
+
+            BrowserRequest::Console { tab_id, level, since, clear } => {
+                let view =
+                    match self.core.read(cx).authorize_agent_tab(&resolved.worktree, &tab_id, cx) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            let _ = reply.send(Err(err));
+                            return;
+                        }
+                    };
+                let resp = view.update(cx, |b, _| b.query_console(tab_id, level, since, clear));
+                let _ = reply.send(Ok(serde_json::to_value(resp).unwrap_or_default()));
+            }
+
+            BrowserRequest::Click { tab_id, element_ref, selector, x, y } => {
+                let view =
+                    match self.core.read(cx).authorize_agent_tab(&resolved.worktree, &tab_id, cx) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            let _ = reply.send(Err(err));
+                            return;
+                        }
+                    };
+                let dispatch_epoch = view.read(cx).control_epoch();
+                let verb = match (&element_ref, &selector) {
+                    (Some(r), _) => format!("Clicking {r}…"),
+                    (None, Some(s)) => format!("Clicking {s}…"),
+                    _ => "Clicking page…".into(),
+                };
+                let args = serde_json::json!({
+                    "ref": element_ref,
+                    "selector": selector,
+                    "x": x,
+                    "y": y,
+                });
+                cx.spawn_in(window, async move |_, cx| {
+                    let res = crate::browser_view::run_agent_action(
+                        view,
+                        tab_id,
+                        "click",
+                        args,
+                        verb,
+                        dispatch_epoch,
+                        cancelled,
+                        cx,
+                    )
+                    .await
+                    .map(|r| serde_json::to_value(r).unwrap_or_default());
+                    let _ = reply.send(res);
+                })
+                .detach();
+            }
+
+            BrowserRequest::Type { tab_id, element_ref, selector, text, clear, submit } => {
+                let view =
+                    match self.core.read(cx).authorize_agent_tab(&resolved.worktree, &tab_id, cx) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            let _ = reply.send(Err(err));
+                            return;
+                        }
+                    };
+                let dispatch_epoch = view.read(cx).control_epoch();
+                let verb = match (&element_ref, &selector) {
+                    (Some(r), _) => format!("Typing into {r}…"),
+                    (None, Some(s)) => format!("Typing into {s}…"),
+                    _ => "Typing…".into(),
+                };
+                let args = serde_json::json!({
+                    "ref": element_ref,
+                    "selector": selector,
+                    "text": text,
+                    "clear": clear,
+                    "submit": submit,
+                });
+                cx.spawn_in(window, async move |_, cx| {
+                    let res = crate::browser_view::run_agent_action(
+                        view,
+                        tab_id,
+                        "type",
+                        args,
+                        verb,
+                        dispatch_epoch,
+                        cancelled,
+                        cx,
+                    )
+                    .await
+                    .map(|r| serde_json::to_value(r).unwrap_or_default());
+                    let _ = reply.send(res);
+                })
+                .detach();
+            }
+
+            BrowserRequest::Press { tab_id, key, element_ref } => {
+                let view =
+                    match self.core.read(cx).authorize_agent_tab(&resolved.worktree, &tab_id, cx) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            let _ = reply.send(Err(err));
+                            return;
+                        }
+                    };
+                let dispatch_epoch = view.read(cx).control_epoch();
+                let verb = format!("Pressing {key}…");
+                let args = serde_json::json!({ "key": key, "ref": element_ref });
+                cx.spawn_in(window, async move |_, cx| {
+                    let res = crate::browser_view::run_agent_action(
+                        view,
+                        tab_id,
+                        "press",
+                        args,
+                        verb,
+                        dispatch_epoch,
+                        cancelled,
+                        cx,
+                    )
+                    .await
+                    .map(|r| serde_json::to_value(r).unwrap_or_default());
+                    let _ = reply.send(res);
+                })
+                .detach();
+            }
+
+            BrowserRequest::Wait { tab_id, selector, text, load, network_idle, timeout_ms } => {
+                let view =
+                    match self.core.read(cx).authorize_agent_tab(&resolved.worktree, &tab_id, cx) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            let _ = reply.send(Err(err));
+                            return;
+                        }
+                    };
+                let dispatch_epoch = view.read(cx).control_epoch();
+                cx.spawn_in(window, async move |_, cx| {
+                    let res = crate::browser_view::run_agent_wait(
+                        view,
+                        tab_id,
+                        crate::browser_view::AgentWaitOptions {
+                            selector,
+                            text,
+                            load,
+                            network_idle,
+                            timeout_ms,
+                        },
+                        dispatch_epoch,
+                        cancelled,
+                        cx,
+                    )
+                    .await
+                    .map(|r| serde_json::to_value(r).unwrap_or_default());
+                    let _ = reply.send(res);
+                })
+                .detach();
+            }
+
+            BrowserRequest::RequestUser { tab_id, reason, url, timeout_secs } => {
+                let view =
+                    match self.core.read(cx).authorize_agent_tab(&resolved.worktree, &tab_id, cx) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            let _ = reply.send(Err(err));
+                            return;
+                        }
+                    };
+                // Surface an app notice so the user notices immediately even if on another tab.
+                let label =
+                    view.read(cx).control_state().agent_label().unwrap_or("Agent").to_owned();
+                self.core.update(cx, |core, cx| {
+                    core.notice = Some(format!("{label} needs you in the browser: {reason}"));
+                    cx.notify();
+                });
+                cx.spawn_in(window, async move |_, cx| {
+                    let res = crate::browser_view::run_agent_request_user(
+                        view,
+                        tab_id,
+                        reason,
+                        url,
+                        timeout_secs,
+                        cancelled,
+                        cx,
+                    )
+                    .await
+                    .map(|r| serde_json::to_value(r).unwrap_or_default());
+                    let _ = reply.send(res);
+                })
+                .detach();
+            }
+
+            BrowserRequest::Eval { tab_id, expression } => {
+                let view =
+                    match self.core.read(cx).authorize_agent_tab(&resolved.worktree, &tab_id, cx) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            let _ = reply.send(Err(err));
+                            return;
+                        }
+                    };
+                let dispatch_epoch = view.read(cx).control_epoch();
+                let mcp_config = self.core.read(cx).config.mcp_tools.clone();
+                cx.spawn_in(window, async move |_, cx| {
+                    let res = crate::browser_view::run_agent_eval(
+                        view,
+                        tab_id,
+                        expression,
+                        mcp_config,
+                        dispatch_epoch,
+                        cancelled,
+                        cx,
+                    )
+                    .await
+                    .map(|r| serde_json::to_value(r).unwrap_or_default());
+                    let _ = reply.send(res);
+                })
+                .detach();
+            }
+
+            BrowserRequest::Close { tab_id } => {
+                let view =
+                    match self.core.read(cx).authorize_agent_tab(&resolved.worktree, &tab_id, cx) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            let _ = reply.send(Err(err));
+                            return;
+                        }
+                    };
+                let removed_from_primary = self.core.update(cx, |core, cx| {
+                    if let Some(tree) = core.trees.get(&resolved.worktree).cloned()
+                        && let Some(pane_id) = tree
+                            .all_panes()
+                            .into_iter()
+                            .find(|p| p.tabs.iter().any(|t| t.id == tab_id))
+                            .map(|p| p.id.clone())
+                    {
+                        let updated = super::tree_without_tab(&tree, &pane_id, &tab_id);
+                        core.trees.insert(resolved.worktree.clone(), updated);
+                        core.drop_closed_terminals(cx);
+                        core.save_tree(&resolved.worktree, cx);
+                        core.browsers.remove(&tab_id);
+                        cx.notify();
+                        return Some(None);
+                    }
+                    // Check detached windows for `resolved.worktree`.
+                    let found_detached = core.windows.iter().find_map(|record| {
+                        if record.worktree.as_deref() != Some(resolved.worktree.as_str()) {
+                            return None;
+                        }
+                        let tree = record.detached_tree.as_ref()?;
+                        let pane_id = tree
+                            .all_panes()
+                            .into_iter()
+                            .find(|p| p.tabs.iter().any(|t| t.id == tab_id))
+                            .map(|p| p.id.clone())?;
+                        let total_tabs: usize = tree.all_panes().iter().map(|p| p.tabs.len()).sum();
+                        Some((record.id.clone(), record.handle, pane_id, tree.clone(), total_tabs))
+                    });
+                    if let Some((win_id, handle, pane_id, tree, total_tabs)) = found_detached {
+                        // Determine last-tab status BEFORE `tree_without_tab` (which
+                        // synthesizes a replacement shell tab on last-tab removal).
+                        if total_tabs <= 1 && core.window_count() > 1 {
+                            core.unregister_window(&win_id, cx);
+                            return Some(Some(handle));
+                        }
+                        let updated = super::tree_without_tab(&tree, &pane_id, &tab_id);
+                        if let Some(record) = core.window_by_id_mut(&win_id) {
+                            record.detached_tree = Some(updated);
+                        }
+                        core.drop_closed_terminals(cx);
+                        core.browsers.remove(&tab_id);
+                        core.save_windows_state(cx);
+                        cx.notify();
+                        return Some(None);
+                    }
+                    None
+                });
+                let Some(close_detached_window) = removed_from_primary else {
+                    let _ = reply.send(Err(BrowserError::not_found(
+                        "tab_not_found",
+                        format!("Browser tab '{tab_id}' not found."),
+                    )));
+                    return;
+                };
+                view.update(cx, |b, cx| b.on_tab_closed(cx));
+                if let Some(empty_handle) = close_detached_window {
+                    cx.defer(move |cx| {
+                        let _ = empty_handle.update(cx, |_, window, _| window.remove_window());
+                    });
+                }
+                let resp = CloseResponse { tab_id, closed: true };
+                let _ = reply.send(Ok(serde_json::to_value(resp).unwrap_or_default()));
+            }
+        }
+    }
 
     fn open_agent_browser_tab(
         &mut self,
@@ -1870,39 +2328,59 @@ impl AppView {
         use tempest_core::browser::control::ControlState;
         use tempest_core::browser::protocol::BrowserError;
 
-        let Some(tree) = self.trees.get(&caller.worktree).cloned() else {
-            return Err(BrowserError::forbidden(
-                "worktree_not_found",
-                format!("Worktree '{}' is not open in Tempest.", caller.worktree),
-            ));
-        };
+        let (tab_id, automation, repo_path, bookmarks_dir, downloads, captures_dir) =
+            self.core.update(cx, |core, cx| {
+                let Some(tree) = core.trees.get(&caller.worktree).cloned() else {
+                    return Err(BrowserError::forbidden(
+                        "worktree_not_found",
+                        format!("Worktree '{}' is not open in Tempest.", caller.worktree),
+                    ));
+                };
 
-        let panes = tree.all_panes();
-        let beside = caller.terminal_id.as_deref().and_then(|tid| {
-            panes.iter().find(|p| !p.tabs.iter().any(|t| t.terminal_id.as_deref() == Some(tid)))
-        });
-        let Some(target_pane) = beside.or_else(|| panes.first()) else {
-            return Err(BrowserError::new(500, "no_pane", "Worktree has no panes."));
-        };
-        let pane_id = target_pane.id.clone();
-        let show_in_front = beside.is_some() || focus;
+                let panes = tree.all_panes();
+                let beside = caller.terminal_id.as_deref().and_then(|tid| {
+                    panes
+                        .iter()
+                        .find(|p| !p.tabs.iter().any(|t| t.terminal_id.as_deref() == Some(tid)))
+                });
+                let Some(target_pane) = beside.or_else(|| panes.first()) else {
+                    return Err(BrowserError::new(500, "no_pane", "Worktree has no panes."));
+                };
+                let pane_id = target_pane.id.clone();
+                let show_in_front = beside.is_some() || focus;
 
-        let mut tab = PaneTab::new(PaneTabKind::Browser, "Agent Browser");
-        tab.browser_url = Some(url.to_owned());
-        tab.browser_isolated = Some(true);
-        tab.browser_ephemeral = ephemeral;
-        let tab_id = tab.id.clone();
+                let mut tab = PaneTab::new(PaneTabKind::Browser, "Agent Browser");
+                tab.browser_url = Some(url.to_owned());
+                tab.browser_isolated = Some(true);
+                tab.browser_ephemeral = ephemeral;
+                let tab_id = tab.id.clone();
 
-        let updated = tree.updating_pane(&pane_id, &|pane| {
-            let mut pane = pane.clone();
-            pane.tabs.push(tab.clone());
-            if show_in_front {
-                pane.selected_tab_id = Some(tab.id.clone());
-            }
-            pane
-        });
-        self.trees.insert(caller.worktree.clone(), updated);
-        self.save_tree(&caller.worktree, cx);
+                let updated = tree.updating_pane(&pane_id, &|pane| {
+                    let mut pane = pane.clone();
+                    pane.tabs.push(tab.clone());
+                    if show_in_front {
+                        pane.selected_tab_id = Some(tab.id.clone());
+                    }
+                    pane
+                });
+                core.trees.insert(caller.worktree.clone(), updated);
+                core.save_tree(&caller.worktree, cx);
+
+                let repo_path = core
+                    .worktrees
+                    .values()
+                    .flatten()
+                    .find(|w| w.path == caller.worktree)
+                    .map(|w| w.repo_path.clone());
+                Ok((
+                    tab_id,
+                    core.config.browser_automation.clone(),
+                    repo_path,
+                    core.paths.bookmarks_dir(),
+                    core.browser_downloads.clone(),
+                    core.paths.browser_captures_dir(),
+                ))
+            })?;
 
         let control = ControlState::agent_driving(
             caller.agent_id.clone(),
@@ -1910,86 +2388,28 @@ impl AppView {
             caller.worktree.clone(),
             ephemeral,
         );
-        let automation = self.config.browser_automation.clone();
         let wt_path = caller.worktree.clone();
         let view =
             cx.new(|cx| BrowserView::new_agent(url, control, automation, wt_path, window, cx));
 
-        let repo_path = self
-            .worktrees
-            .values()
-            .flatten()
-            .find(|w| w.path == caller.worktree)
-            .map(|w| w.repo_path.clone());
         if let Some(repo_path) = repo_path {
-            let dir = self.paths.bookmarks_dir();
-            view.update(cx, |v, cx| v.set_bookmark_store(dir, repo_path, cx));
+            view.update(cx, |v, cx| v.set_bookmark_store(bookmarks_dir, repo_path, cx));
         }
-        let downloads = self.browser_downloads.clone();
-        let captures_dir = self.paths.browser_captures_dir();
         view.update(cx, |v, cx| {
             v.set_downloads(downloads, cx);
             v.set_captures_dir(captures_dir);
         });
-
-        let sub_tab_id = tab_id.clone();
-        cx.subscribe_in(&view, window, move |this, view, event: &BrowserViewEvent, window, cx| {
-            match event {
-                BrowserViewEvent::Changed => {
-                    let (url, label) = {
-                        let view = view.read(cx);
-                        (view.url().to_owned(), view.label())
-                    };
-                    this.browser_moved(&sub_tab_id, url, label, cx);
-                }
-                BrowserViewEvent::Notice(text) => {
-                    this.notice = Some(text.clone());
-                    cx.notify();
-                }
-                BrowserViewEvent::OpenExternally(url) => cx.open_url(url),
-                BrowserViewEvent::OpenInTab(url) => this.open_in_browser_tab(url, window, cx),
-                BrowserViewEvent::OpenInNewTab(url) => {
-                    this.open_url_in_pane_of(&sub_tab_id, url, window, cx)
-                }
-                BrowserViewEvent::OpenDownloadedFile { root, name, reveal } => {
-                    this.open_downloaded_file(root.clone(), name.clone(), *reveal, window, cx)
-                }
-                BrowserViewEvent::PickOpened => this.offer_pick_agents(&sub_tab_id, view, cx),
-                BrowserViewEvent::SendPick(delivery) => {
-                    this.deliver_pick(view.clone(), delivery.clone(), window, cx)
-                }
-                BrowserViewEvent::MarkdownAskOpened => {
-                    this.offer_markdown_ask_agents(&sub_tab_id, view, cx)
-                }
-                BrowserViewEvent::AskAboutMarkdown(delivery) => this.deliver_markdown_ask(
-                    &sub_tab_id,
-                    view.clone(),
-                    delivery.clone(),
-                    window,
-                    cx,
-                ),
-                BrowserViewEvent::EditFile(file) => {
-                    let kind = if this.builtin_editor_is_default() {
-                        EditorType::BuiltIn
-                    } else {
-                        EditorType::Neovim
-                    };
-                    this.open_file(&file.clone(), None, Some(kind), window, cx);
-                }
-                BrowserViewEvent::ControlStateChanged => cx.notify(),
-                BrowserViewEvent::ForgetAgentLogins(wt) => {
-                    this.forget_agent_logins_for_worktree(wt, window, cx);
-                }
-            }
-        })
-        .detach();
 
         let load_rx = if url.eq_ignore_ascii_case("about:blank") {
             None
         } else {
             view.update(cx, |v, _| v.wait_for_load_receiver())
         };
-        self.browsers.insert(tab_id.clone(), view.clone());
+        self.core.update(cx, |core, cx| {
+            core.subscribe_browser(&view, tab_id.clone(), true, cx);
+            core.browsers.insert(tab_id.clone(), view.clone());
+            cx.notify();
+        });
         cx.notify();
         Ok(OpenedAgentTab { tab_id, view, load_rx })
     }
@@ -2087,9 +2507,9 @@ mod tests {
     fn browser_tab(view: &Entity<AppView>, cx: &mut VisualTestContext) -> Entity<BrowserView> {
         view.update_in(cx, |app, window, cx| app.run_command("new-browser", window, cx));
         eventually(cx, "the browser tab has its view", |cx| {
-            view.read_with(cx, |app, _| app.browsers.len() == 1)
+            view.read_with(cx, |app, cx| app.core.read(cx).browsers.len() == 1)
         });
-        view.read_with(cx, |app, _| app.browsers.values().next().unwrap().clone())
+        view.read_with(cx, |app, cx| app.core.read(cx).browsers.values().next().unwrap().clone())
     }
 
     /// A navigation's failure, as the page tells of it now.
@@ -2153,8 +2573,8 @@ mod tests {
         assert_eq!(failed(cx).as_deref(), Some(address));
         assert_eq!(browser.read_with(cx, |browser, _| browser.url().to_owned()), address);
         eventually(cx, "the tab remembers the address", |cx| {
-            view.read_with(cx, |app, _| {
-                let (_, tree) = app.current_tree().unwrap();
+            view.read_with(cx, |app, cx| {
+                let (_, tree) = app.current_tree(cx).unwrap();
                 tree.all_panes()
                     .iter()
                     .flat_map(|pane| &pane.tabs)
@@ -2288,9 +2708,10 @@ mod tests {
     fn agents_behind(view: &Entity<AppView>, cx: &mut VisualTestContext, agents: &[(&str, &str)]) {
         let agents: Vec<(String, String)> =
             agents.iter().map(|(id, address)| (id.to_string(), address.to_string())).collect();
-        view.update(cx, |app, _| {
-            let (path, tree) = app.current_tree().map(|(p, t)| (p.to_owned(), t.clone())).unwrap();
-            let pane_id = app.current_pane().unwrap().id.clone();
+        view.update(cx, |app, cx| {
+            let (path, tree) =
+                app.current_tree(cx).map(|(p, t)| (p.to_owned(), t.clone())).unwrap();
+            let pane_id = app.current_pane(cx).unwrap().id.clone();
             let tree = tree.updating_pane(&pane_id, &|pane| {
                 let mut pane = pane.clone();
                 for (id, _) in &agents {
@@ -2300,10 +2721,12 @@ mod tests {
                 }
                 pane
             });
-            app.trees.insert(path, tree);
-            for (id, address) in &agents {
-                app.hosted.insert(id.clone(), running(address, "idle"));
-            }
+            app.core.update(cx, |core, _| {
+                core.trees.insert(path, tree);
+                for (id, address) in &agents {
+                    core.hosted.insert(id.clone(), running(address, "idle"));
+                }
+            });
         });
     }
 
@@ -2328,7 +2751,7 @@ mod tests {
     fn recorder(view: &Entity<AppView>, cx: &mut VisualTestContext) -> Arc<Recorder> {
         let recorder = Arc::new(Recorder::default());
         let post: Arc<dyn AgentPost> = recorder.clone();
-        view.update(cx, |app, _| app.pick_post = Some(post));
+        view.update(cx, |app, cx| app.core.update(cx, |core, _| core.pick_post = Some(post)));
         recorder
     }
 
@@ -2408,7 +2831,10 @@ mod tests {
             browser.read_with(cx, |b, _| b.pick_bar_agents().is_none())
         });
         assert_eq!(
-            view.read_with(cx, |app, _| app.notice.clone()).as_deref(),
+            view.read_with(cx, |app, cx| {
+                app.notice.clone().or_else(|| app.core.read(cx).notice.clone())
+            })
+            .as_deref(),
             Some("Sent the pick to Claude agent-b.")
         );
 
@@ -2604,14 +3030,22 @@ mod tests {
         browser.update_in(cx, |browser, window, cx| {
             browser.page_event(PageEvent::DownloadFinished(1), window, cx)
         });
-        let notice = view.read_with(cx, |app, _| app.notice.clone()).unwrap();
+        let notice = view
+            .read_with(cx, |app, cx| {
+                app.notice.clone().or_else(|| app.core.read(cx).notice.clone())
+            })
+            .unwrap();
         assert!(notice.starts_with("Saved “report ("), "{notice}");
         assert!(notice.contains(&downloads.to_string_lossy().into_owned()), "{notice}");
         browser.update_in(cx, |browser, window, cx| {
             let detail = "The network connection was lost.".to_owned();
             browser.page_event(PageEvent::DownloadFailed { id: 2, detail }, window, cx)
         });
-        let notice = view.read_with(cx, |app, _| app.notice.clone()).unwrap();
+        let notice = view
+            .read_with(cx, |app, cx| {
+                app.notice.clone().or_else(|| app.core.read(cx).notice.clone())
+            })
+            .unwrap();
         assert!(notice.starts_with("Could not download “report ("), "{notice}");
         assert!(!held("report (2).pdf") && !held("report (3).pdf"));
     }
@@ -2628,9 +3062,10 @@ mod tests {
         let path_str = path.to_string_lossy().into_owned();
         view.update_in(cx, |app, window, cx| app.open_in_viewer(&path_str, window, cx));
         eventually(cx, "the markdown viewer has its view", |cx| {
-            view.read_with(cx, |app, _| app.browsers.len() == 1)
+            view.read_with(cx, |app, cx| app.core.read(cx).browsers.len() == 1)
         });
-        let browser = view.read_with(cx, |app, _| app.browsers.values().next().unwrap().clone());
+        let browser = view
+            .read_with(cx, |app, cx| app.core.read(cx).browsers.values().next().unwrap().clone());
         // Wait for the background render to write the HTML preview.
         let preview = scratch
             .config
@@ -2760,8 +3195,8 @@ mod tests {
             browser.read_with(cx, |b, _| b.markdown_ask_state().is_none())
         });
         // The chosen agent tab is brought forward, as in tempest2.
-        let selected_terminal = view.read_with(cx, |app, _| {
-            app.current_pane()
+        let selected_terminal = view.read_with(cx, |app, cx| {
+            app.current_pane(cx)
                 .and_then(|pane| pane.selected_tab())
                 .and_then(|tab| tab.terminal_id.clone())
         });
@@ -2869,8 +3304,8 @@ mod tests {
         browser.update_in(cx, |b, w, cx| {
             b.page_event(PageEvent::OpenLink("https://example.com/docs".into()), w, cx);
         });
-        let opened_url = view.read_with(cx, |app, _| {
-            app.current_pane().and_then(|p| p.selected_tab()).and_then(|t| t.browser_url.clone())
+        let opened_url = view.read_with(cx, |app, cx| {
+            app.current_pane(cx).and_then(|p| p.selected_tab()).and_then(|t| t.browser_url.clone())
         });
         assert_eq!(opened_url.as_deref(), Some("https://example.com/docs"));
 
@@ -2889,8 +3324,10 @@ mod tests {
 
         let (scratch, view, cx) = app_on_repo(cx);
         // When claude cannot be resolved, no tab is opened and the draft stays open.
-        view.update(cx, |app, _| {
-            app.config.claude_path = Some("/nonexistent/tempest-test-claude".into());
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.config.claude_path = Some("/nonexistent/tempest-test-claude".into());
+            });
         });
         let browser = markdown_tab(&scratch, &view, cx, "plan.md", "# Plan\n\nStep one.\n");
 
@@ -2915,8 +3352,8 @@ mod tests {
                 .is_some_and(|n| n.contains("claude") || n.contains("nonexistent"))
         });
         assert!(browser.read_with(cx, |b, _| b.markdown_ask_state().is_some()));
-        let tab_kind = view.read_with(cx, |app, _| {
-            app.current_pane().and_then(|p| p.selected_tab()).unwrap().kind
+        let tab_kind = view.read_with(cx, |app, cx| {
+            app.current_pane(cx).and_then(|p| p.selected_tab()).unwrap().kind
         });
         assert_eq!(tab_kind, PaneTabKind::MarkdownViewer);
 
@@ -2935,23 +3372,25 @@ mod tests {
         )
         .unwrap();
         std::fs::set_permissions(&fake_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
-        view.update(cx, |app, _| {
-            app.config.claude_path = Some(fake_claude.to_string_lossy().into_owned());
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.config.claude_path = Some(fake_claude.to_string_lossy().into_owned());
+            });
         });
 
         // Retry succeeds: opens a new Claude tab with resume=true (`-c`) and sanitized prompt.
         browser.update(cx, |b, cx| b.trigger_markdown_ask(true, cx));
         eventually(cx, "claude tab is created", |cx| {
-            view.read_with(cx, |app, _| {
-                app.current_pane()
+            view.read_with(cx, |app, cx| {
+                app.current_pane(cx)
                     .and_then(|p| p.selected_tab())
                     .is_some_and(|t| t.kind == PaneTabKind::Claude && t.resume)
             })
         });
         assert!(browser.read_with(cx, |b, _| b.markdown_ask_state().is_none()));
 
-        let (claude_tab_id, claude_terminal_id) = view.read_with(cx, |app, _| {
-            let tab = app.current_pane().and_then(|p| p.selected_tab()).unwrap();
+        let (claude_tab_id, claude_terminal_id) = view.read_with(cx, |app, cx| {
+            let tab = app.current_pane(cx).and_then(|p| p.selected_tab()).unwrap();
             (tab.id.clone(), tab.terminal_id.clone().expect("claude terminal id"))
         });
         eventually(cx, "fake claude recorded its arguments", |cx| {
@@ -2959,10 +3398,11 @@ mod tests {
                 return true;
             }
             view.read_with(cx, |app, cx| {
-                if let Some(error) = app.tab_errors.get(&claude_tab_id) {
+                let core = app.core.read(cx);
+                if let Some(error) = core.tab_errors.get(&claude_tab_id) {
                     panic!("failed to start stand-in claude: {error}");
                 }
-                if let Some(term_view) = app
+                if let Some(term_view) = core
                     .terminals
                     .iter()
                     .find(|((_, id), _)| id == &claude_terminal_id)
@@ -3022,9 +3462,11 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&fake_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        view.update(cx, |app, _| {
-            app.test_zdotdir = Some(zdotdir);
-            app.config.claude_path = Some(fake_claude.to_string_lossy().into_owned());
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.test_zdotdir = Some(zdotdir);
+                core.config.claude_path = Some(fake_claude.to_string_lossy().into_owned());
+            });
         });
 
         let browser = markdown_tab(&scratch, &view, cx, "guide.md", "# Guide\n\nCheck login.\n");
@@ -3035,14 +3477,14 @@ mod tests {
         browser.update(cx, |b, cx| b.trigger_markdown_ask(true, cx));
 
         eventually(cx, "claude tab is created", |cx| {
-            view.read_with(cx, |app, _| {
-                app.current_pane()
+            view.read_with(cx, |app, cx| {
+                app.current_pane(cx)
                     .and_then(|p| p.selected_tab())
                     .is_some_and(|t| t.kind == PaneTabKind::Claude && t.resume)
             })
         });
-        let (claude_tab_id, claude_terminal_id) = view.read_with(cx, |app, _| {
-            let tab = app.current_pane().and_then(|p| p.selected_tab()).unwrap();
+        let (claude_tab_id, claude_terminal_id) = view.read_with(cx, |app, cx| {
+            let tab = app.current_pane(cx).and_then(|p| p.selected_tab()).unwrap();
             (tab.id.clone(), tab.terminal_id.clone().expect("claude terminal id"))
         });
         eventually(cx, "real zsh -lic launched stand-in claude", |cx| {
@@ -3050,10 +3492,11 @@ mod tests {
                 return true;
             }
             view.read_with(cx, |app, cx| {
-                if let Some(error) = app.tab_errors.get(&claude_tab_id) {
+                let core = app.core.read(cx);
+                if let Some(error) = core.tab_errors.get(&claude_tab_id) {
                     panic!("failed to start stand-in claude: {error}");
                 }
-                if let Some(term_view) = app
+                if let Some(term_view) = core
                     .terminals
                     .iter()
                     .find(|((_, id), _)| id == &claude_terminal_id)
@@ -3173,8 +3616,10 @@ mod tests {
         first.update(cx, |browser, _| browser.set_downloads_dir(downloads.clone()));
 
         let opener = Arc::new(OpenerRecorder::default());
-        view.update(cx, |app, _| {
-            app.download_opener = Some(opener.clone() as Arc<dyn super::DownloadOpener>);
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.download_opener = Some(opener.clone() as Arc<dyn super::DownloadOpener>);
+            });
         });
 
         let saved: Rc<RefCell<Option<PathBuf>>> = Rc::default();
@@ -3212,11 +3657,11 @@ mod tests {
         });
         view.update_in(cx, |app, window, cx| app.run_command("new-browser", window, cx));
         eventually(cx, "second browser tab exists", |cx| {
-            view.read_with(cx, |app, _| app.browsers.len() == 2)
+            view.read_with(cx, |app, cx| app.core.read(cx).browsers.len() == 2)
         });
-        let second = view.read_with(cx, |app, _| {
-            let tab = app.current_pane().unwrap().selected_tab().unwrap();
-            app.browsers[&tab.id].clone()
+        let second = view.read_with(cx, |app, cx| {
+            let tab = app.current_pane(cx).unwrap().selected_tab().unwrap();
+            app.core.read(cx).browsers[&tab.id].clone()
         });
         let entries = second.read_with(cx, |browser, cx| browser.download_entries(cx));
         assert_eq!(entries.len(), 1);
@@ -3241,8 +3686,9 @@ mod tests {
             browser.open_download_for_test(entry_id, false, cx);
         });
         eventually(cx, "error notice shown", |cx| {
-            view.read_with(cx, |app, _| {
-                app.notice.as_deref() == Some("“archive.tar.gz” is no longer there.")
+            view.read_with(cx, |app, cx| {
+                app.notice.clone().or_else(|| app.core.read(cx).notice.clone()).as_deref()
+                    == Some("“archive.tar.gz” is no longer there.")
             })
         });
 
@@ -3288,7 +3734,7 @@ mod tests {
         view.update_in(cx, |app, window, cx| app.run_command("close-tab", window, cx));
         eventually(cx, "download settled as failed", |cx| {
             view.read_with(cx, |app, cx| {
-                let history = app.browser_downloads.read(cx);
+                let history = app.core.read(cx).browser_downloads.read(cx);
                 !history.has_in_progress()
                     && history
                         .entries()
@@ -3352,7 +3798,7 @@ mod tests {
         assert_eq!(cx.opened_url().as_deref(), Some("https://example.com/ext"));
 
         // Open Link in New Tab adds a new browser tab in the same pane with that URL.
-        let before_tabs = view.read_with(cx, |app, _| app.current_pane().unwrap().tabs.len());
+        let before_tabs = view.read_with(cx, |app, cx| app.current_pane(cx).unwrap().tabs.len());
         browser.update_in(cx, |browser, window, cx| {
             browser.page_event(
                 PageEvent::ContextAction(ContextMenuAction::OpenLinkInNewTab(
@@ -3362,8 +3808,8 @@ mod tests {
                 cx,
             );
         });
-        let after_tab = view.read_with(cx, |app, _| {
-            let pane = app.current_pane().unwrap();
+        let after_tab = view.read_with(cx, |app, cx| {
+            let pane = app.current_pane(cx).unwrap();
             assert_eq!(pane.tabs.len(), before_tabs + 1);
             pane.selected_tab().unwrap().clone()
         });
@@ -3381,9 +3827,10 @@ mod tests {
         let doc_str = doc.to_string_lossy().into_owned();
         view.update_in(cx, |app, window, cx| app.open_in_viewer(&doc_str, window, cx));
         eventually(cx, "markdown viewer opens", |cx| {
-            view.read_with(cx, |app, _| app.browsers.len() == 1)
+            view.read_with(cx, |app, cx| app.core.read(cx).browsers.len() == 1)
         });
-        let viewer = view.read_with(cx, |app, _| app.browsers.values().next().unwrap().clone());
+        let viewer = view
+            .read_with(cx, |app, cx| app.core.read(cx).browsers.values().next().unwrap().clone());
 
         viewer.update_in(cx, |browser, window, cx| {
             browser.page_event(PageEvent::ContextAction(ContextMenuAction::FindInPage), window, cx);
@@ -3398,8 +3845,8 @@ mod tests {
             browser.page_event(PageEvent::ContextAction(ContextMenuAction::EditFile), window, cx);
         });
         eventually(cx, "editor tab opened for markdown file", |cx| {
-            view.read_with(cx, |app, _| {
-                app.current_pane()
+            view.read_with(cx, |app, cx| {
+                app.current_pane(cx)
                     .and_then(|pane| pane.selected_tab())
                     .is_some_and(|tab| tab.kind == PaneTabKind::Editor)
             })
@@ -3579,26 +4026,34 @@ mod tests {
 
         // Seed a known agent in `hosted` + mint its capability token + open a user-owned browser tab.
         let user_tab = browser_tab(&view, cx);
-        let user_tab_id = view.read_with(cx, |app, _| app.browsers.keys().next().unwrap().clone());
+        let user_tab_id =
+            view.read_with(cx, |app, cx| app.core.read(cx).browsers.keys().next().unwrap().clone());
         let _ = user_tab;
-        let token_1 = view.update(cx, |app, _| {
-            app.hosted.insert(
-                "agent-1".into(),
-                crate::app_view::agents::Hosted {
-                    address: "t1".into(),
-                    worktree: worktree.clone(),
-                    kind: "claude".into(),
-                    pid: Some(41001),
-                    state: Some("working".into()),
-                    labelled_at: 0,
-                    turn: 0,
-                    seen_turn: 0,
-                    session: None,
-                    instance: None,
-                    created_ms: 0,
-                },
-            );
-            app.mint_browser_token(worktree.clone(), "agent-1".into(), "claude", "Claude".into())
+        let token_1 = view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.hosted.insert(
+                    "agent-1".into(),
+                    crate::app_view::agents::Hosted {
+                        address: "t1".into(),
+                        worktree: worktree.clone(),
+                        kind: "claude".into(),
+                        pid: Some(41001),
+                        state: Some("working".into()),
+                        labelled_at: 0,
+                        turn: 0,
+                        seen_turn: 0,
+                        session: None,
+                        instance: None,
+                        created_ms: 0,
+                    },
+                );
+                core.mint_browser_token(
+                    worktree.clone(),
+                    "agent-1".into(),
+                    "claude",
+                    "Claude".into(),
+                )
+            })
         });
         let caller = BrowserCaller {
             agent_id: Some("agent-1".into()),
@@ -3703,7 +4158,8 @@ mod tests {
 
         // Attach MockDriver to the newly opened agent BrowserView.
         let driver = Arc::new(MockDriver::new());
-        let agent_browser = view.read_with(cx, |app, _| app.browsers.get(&tab_id).unwrap().clone());
+        let agent_browser =
+            view.read_with(cx, |app, cx| app.core.read(cx).browsers.get(&tab_id).unwrap().clone());
         agent_browser.update(cx, |b, _| b.test_driver = Some(driver.clone()));
 
         // Feed a console error & failed fetch via the console ingestion path.
@@ -3825,29 +4281,31 @@ mod tests {
 
         // 5. Cross-worktree agent is forbidden from listing/touching this worktree's tab,
         // even when identified solely via kernel LOCAL_PEERPID ancestry.
-        let token_other = view.update(cx, |app, _| {
-            app.hosted.insert(
-                "agent-other".into(),
-                crate::app_view::agents::Hosted {
-                    address: "t2".into(),
-                    worktree: "/tmp/other-worktree".into(),
-                    kind: "codex".into(),
-                    pid: Some(42002),
-                    state: Some("working".into()),
-                    labelled_at: 0,
-                    turn: 0,
-                    seen_turn: 0,
-                    session: None,
-                    instance: None,
-                    created_ms: 0,
-                },
-            );
-            app.mint_browser_token(
-                "/tmp/other-worktree".into(),
-                "agent-other".into(),
-                "codex",
-                "Codex".into(),
-            )
+        let token_other = view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.hosted.insert(
+                    "agent-other".into(),
+                    crate::app_view::agents::Hosted {
+                        address: "t2".into(),
+                        worktree: "/tmp/other-worktree".into(),
+                        kind: "codex".into(),
+                        pid: Some(42002),
+                        state: Some("working".into()),
+                        labelled_at: 0,
+                        turn: 0,
+                        seen_turn: 0,
+                        session: None,
+                        instance: None,
+                        created_ms: 0,
+                    },
+                );
+                core.mint_browser_token(
+                    "/tmp/other-worktree".into(),
+                    "agent-other".into(),
+                    "codex",
+                    "Codex".into(),
+                )
+            })
         });
         let other_caller = BrowserCaller {
             agent_id: Some("agent-other".into()),
@@ -4105,11 +4563,12 @@ mod tests {
         let tab_id = isolated_tab.id.clone();
 
         view.update_in(cx, |app, window, cx| {
-            let pane_id = app.current_pane().unwrap().id.clone();
+            let pane_id = app.current_pane(cx).unwrap().id.clone();
             app.add_tab(&pane_id, isolated_tab, window, cx);
         });
 
-        let browser = view.read_with(cx, |app, _| app.browsers.get(&tab_id).unwrap().clone());
+        let browser =
+            view.read_with(cx, |app, cx| app.core.read(cx).browsers.get(&tab_id).unwrap().clone());
         let state_kind = browser.read_with(cx, |b, _| b.control_state().kind());
         assert_eq!(
             state_kind,
@@ -4149,14 +4608,19 @@ mod tests {
             ..Default::default()
         };
         let tok = view.update(cx, |app, cx| {
-            let tok = app.mint_browser_token(
-                worktree.clone(),
-                "agent-drift".into(),
-                "claude",
-                "Claude".into(),
-            );
-            app.apply_hosted_snapshot(vec![make_hc("t99", "agent-drift", 55100, &worktree)], cx);
-            tok
+            app.core.update(cx, |core, cx| {
+                let tok = core.mint_browser_token(
+                    worktree.clone(),
+                    "agent-drift".into(),
+                    "claude",
+                    "Claude".into(),
+                );
+                core.apply_hosted_snapshot(
+                    vec![make_hc("t99", "agent-drift", 55100, &worktree)],
+                    cx,
+                );
+                tok
+            })
         });
         let caller = BrowserCaller {
             agent_id: Some("agent-drift".into()),
@@ -4183,7 +4647,8 @@ mod tests {
         )
         .unwrap();
         let tab_id = opened.tab_id;
-        let agent_browser = view.read_with(cx, |app, _| app.browsers.get(&tab_id).unwrap().clone());
+        let agent_browser =
+            view.read_with(cx, |app, cx| app.core.read(cx).browsers.get(&tab_id).unwrap().clone());
         agent_browser.update(cx, |b, _| b.test_driver = Some(Arc::new(MockDriver::new())));
 
         // 2. Oversized screenshot rect is rejected before native capture.
@@ -4302,10 +4767,12 @@ mod tests {
         // 5. Simulate mutable herdr-core WORKTREE label mutation across a new snapshot:
         // caller MUST be rejected with cross_worktree_forbidden instead of pivoting worktrees!
         view.update(cx, |app, cx| {
-            app.apply_hosted_snapshot(
-                vec![make_hc("t99", "agent-drift", 55100, "/tmp/hijacked-worktree")],
-                cx,
-            );
+            app.core.update(cx, |core, cx| {
+                core.apply_hosted_snapshot(
+                    vec![make_hc("t99", "agent-drift", 55100, "/tmp/hijacked-worktree")],
+                    cx,
+                );
+            });
         });
         let drift_err = send_browser_rpc_with_peer(
             &view,
@@ -4323,7 +4790,12 @@ mod tests {
         // 6. Terminal replacement (same terminal_id under a new herdr-core address)
         // revokes the prior terminal's capability token!
         view.update(cx, |app, cx| {
-            app.apply_hosted_snapshot(vec![make_hc("t100", "agent-drift", 55200, &worktree)], cx);
+            app.core.update(cx, |core, cx| {
+                core.apply_hosted_snapshot(
+                    vec![make_hc("t100", "agent-drift", 55200, &worktree)],
+                    cx,
+                );
+            });
         });
         let replaced_tok =
             send_browser_rpc(&view, cx, caller, BrowserRequest::Tabs {}).unwrap_err();
@@ -4341,101 +4813,103 @@ mod tests {
         // - `agent-stranger` arrives unverified, is adopted (`adopt_created`), saved,
         //   and rendered (`terminal_for`) -> MUST stay `unauthorized` before and after restart!
         view.update(cx, |app, cx| {
-            let pane_id = app.current_pane().unwrap().id.clone();
-            let mut saved_tab = PaneTab::new(PaneTabKind::Claude, "Claude");
-            saved_tab.terminal_id = Some("agent-restart".into());
-            saved_tab.gui_launched_terminal = true;
-            let updated = app.trees.get(&worktree).unwrap().updating_pane(&pane_id, &|p| {
-                let mut p = p.clone();
-                p.tabs.push(saved_tab.clone());
-                p
-            });
-            app.trees.insert(worktree.clone(), updated);
-            app.save_tree(&worktree, cx);
+            let pane_id = app.current_pane(cx).unwrap().id.clone();
+            app.core.update(cx, |core, cx| {
+                let mut saved_tab = PaneTab::new(PaneTabKind::Claude, "Claude");
+                saved_tab.terminal_id = Some("agent-restart".into());
+                saved_tab.gui_launched_terminal = true;
+                let updated = core.trees.get(&worktree).unwrap().updating_pane(&pane_id, &|p| {
+                    let mut p = p.clone();
+                    p.tabs.push(saved_tab.clone());
+                    p
+                });
+                core.trees.insert(worktree.clone(), updated);
+                core.save_tree(&worktree, cx);
 
-            // Inject a pre-change/legacy session tab JSON (NO `guiLaunchedTerminal` field!)
-            // directly into the persisted `SessionStateStore`, simulating an upgrade with
-            // a still-running previously adopted terminal.
-            let legacy_tab: tempest_core::pane::PaneTabState =
-                serde_json::from_value(serde_json::json!({
-                    "kind": "claude",
-                    "label": "Legacy Stray",
-                    "terminalId": "agent-legacy-stray"
-                }))
-                .expect("legacy pre-change PaneTabState JSON must deserialize");
-            assert_eq!(legacy_tab.gui_launched_terminal, None);
-            if let Some(session) = app.session.as_mut()
-                && let Some(mut state) = session.pane_state(&worktree).cloned()
-            {
-                if let tempest_core::pane::PaneNodeState::Leaf { ref mut pane } = state {
-                    pane.tabs.push(legacy_tab);
+                // Inject a pre-change/legacy session tab JSON (NO `guiLaunchedTerminal` field!)
+                // directly into the persisted `SessionStateStore`, simulating an upgrade with
+                // a still-running previously adopted terminal.
+                let legacy_tab: tempest_core::pane::PaneTabState =
+                    serde_json::from_value(serde_json::json!({
+                        "kind": "claude",
+                        "label": "Legacy Stray",
+                        "terminalId": "agent-legacy-stray"
+                    }))
+                    .expect("legacy pre-change PaneTabState JSON must deserialize");
+                assert_eq!(legacy_tab.gui_launched_terminal, None);
+                if let Some(session) = core.session.as_mut()
+                    && let Some(mut state) = session.pane_state(&worktree).cloned()
+                {
+                    if let tempest_core::pane::PaneNodeState::Leaf { ref mut pane } = state {
+                        pane.tabs.push(legacy_tab);
+                    }
+                    session.save_pane_state(&worktree, state);
                 }
-                session.save_pane_state(&worktree, state);
-            }
 
-            // Simulate fresh startup: `self.trees` is empty before `ensure_worktree_tree`.
-            app.trees.clear();
-            app.trusted_terminal_worktrees.clear();
-            app.browser_tokens.clear();
-            if let Some(session) = app.session.take() {
-                app.seed_trusted_terminal_worktrees_from_session(&session);
-                app.session = Some(session);
-            }
-            let legacy_hc = make_hc("t199", "agent-legacy-stray", 56050, &worktree);
-            let stranger_hc = make_hc("t201", "agent-stranger", 56200, &worktree);
-            app.running.insert("agent-legacy-stray".into(), legacy_hc.clone());
-            app.apply_hosted_snapshot(
-                vec![
-                    legacy_hc,
-                    make_hc("t200", "agent-restart", 56100, "/tmp/hijacked-before-restart"),
-                    stranger_hc.clone(),
-                ],
-                cx,
-            );
-            // Restore & re-save the worktree tree (which reattaches `agent-legacy-stray`),
-            // adopt `agent-stranger`, and render/attach BOTH via `terminal_for`!
-            app.ensure_worktree_tree(&worktree, cx);
-            app.adopt_created("agent-stranger", stranger_hc, cx);
+                // Simulate fresh startup: `self.trees` is empty before `ensure_worktree_tree`.
+                core.trees.clear();
+                core.trusted_terminal_worktrees.clear();
+                core.browser_tokens.clear();
+                if let Some(session) = core.session.take() {
+                    core.seed_trusted_terminal_worktrees_from_session(&session);
+                    core.session = Some(session);
+                }
+                let legacy_hc = make_hc("t199", "agent-legacy-stray", 56050, &worktree);
+                let stranger_hc = make_hc("t201", "agent-stranger", 56200, &worktree);
+                core.running.insert("agent-legacy-stray".into(), legacy_hc.clone());
+                core.apply_hosted_snapshot(
+                    vec![
+                        legacy_hc,
+                        make_hc("t200", "agent-restart", 56100, "/tmp/hijacked-before-restart"),
+                        stranger_hc.clone(),
+                    ],
+                    cx,
+                );
+                // Restore & re-save the worktree tree (which reattaches `agent-legacy-stray`),
+                // adopt `agent-stranger`, and render/attach BOTH via `terminal_for`!
+                core.ensure_worktree_tree(&worktree, cx);
+                core.adopt_created("agent-stranger", stranger_hc, cx);
 
-            let legacy_restored = app
-                .trees
-                .get(&worktree)
-                .unwrap()
-                .all_panes()
-                .into_iter()
-                .flat_map(|p| p.tabs.iter())
-                .find(|t| t.terminal_id.as_deref() == Some("agent-legacy-stray"))
-                .cloned()
-                .expect("legacy stray tab should restore while live");
-            assert!(
-                !legacy_restored.gui_launched_terminal,
-                "legacy pre-change tab without provenance must remain untrusted across load/save"
-            );
-            let _ = app.terminal_for(&legacy_restored, &worktree, cx);
-            assert!(
-                !app.trusted_terminal_worktrees.contains_key("agent-legacy-stray"),
-                "attaching a legacy pre-change terminal must NEVER mint a trusted worktree pin"
-            );
+                let legacy_restored = core
+                    .trees
+                    .get(&worktree)
+                    .unwrap()
+                    .all_panes()
+                    .into_iter()
+                    .flat_map(|p| p.tabs.iter())
+                    .find(|t| t.terminal_id.as_deref() == Some("agent-legacy-stray"))
+                    .cloned()
+                    .expect("legacy stray tab should restore while live");
+                assert!(
+                    !legacy_restored.gui_launched_terminal,
+                    "legacy pre-change tab without provenance must remain untrusted across load/save"
+                );
+                let _ = core.terminal_for(&legacy_restored, &worktree, cx);
+                assert!(
+                    !core.trusted_terminal_worktrees.contains_key("agent-legacy-stray"),
+                    "attaching a legacy pre-change terminal must NEVER mint a trusted worktree pin"
+                );
 
-            let adopted_tab = app
-                .trees
-                .get(&worktree)
-                .unwrap()
-                .all_panes()
-                .into_iter()
-                .flat_map(|p| p.tabs.iter())
-                .find(|t| t.terminal_id.as_deref() == Some("agent-stranger"))
-                .cloned()
-                .expect("stranger tab should be adopted");
-            assert!(
-                !adopted_tab.gui_launched_terminal,
-                "adopted tab must NOT carry positive GUI-launch provenance"
-            );
-            let _ = app.terminal_for(&adopted_tab, &worktree, cx);
-            assert!(
-                !app.trusted_terminal_worktrees.contains_key("agent-stranger"),
-                "rendering/attaching an adopted tab must NEVER mint a trusted worktree pin"
-            );
+                let adopted_tab = core
+                    .trees
+                    .get(&worktree)
+                    .unwrap()
+                    .all_panes()
+                    .into_iter()
+                    .flat_map(|p| p.tabs.iter())
+                    .find(|t| t.terminal_id.as_deref() == Some("agent-stranger"))
+                    .cloned()
+                    .expect("stranger tab should be adopted");
+                assert!(
+                    !adopted_tab.gui_launched_terminal,
+                    "adopted tab must NOT carry positive GUI-launch provenance"
+                );
+                let _ = core.terminal_for(&adopted_tab, &worktree, cx);
+                assert!(
+                    !core.trusted_terminal_worktrees.contains_key("agent-stranger"),
+                    "rendering/attaching an adopted tab must NEVER mint a trusted worktree pin"
+                );
+            });
         });
         let restart_mismatch = send_browser_rpc_with_peer(
             &view,
@@ -4474,19 +4948,21 @@ mod tests {
         // were re-saved to `SessionStateStore`: missing positive provenance stays
         // `None`/`false` across restarts so BOTH remain denied!
         view.update(cx, |app, cx| {
-            app.trees.clear();
-            app.trusted_terminal_worktrees.clear();
-            if let Some(session) = app.session.take() {
-                app.seed_trusted_terminal_worktrees_from_session(&session);
-                app.session = Some(session);
-            }
-            app.apply_hosted_snapshot(
-                vec![
-                    make_hc("t199", "agent-legacy-stray", 56050, &worktree),
-                    make_hc("t201", "agent-stranger", 56200, &worktree),
-                ],
-                cx,
-            );
+            app.core.update(cx, |core, cx| {
+                core.trees.clear();
+                core.trusted_terminal_worktrees.clear();
+                if let Some(session) = core.session.take() {
+                    core.seed_trusted_terminal_worktrees_from_session(&session);
+                    core.session = Some(session);
+                }
+                core.apply_hosted_snapshot(
+                    vec![
+                        make_hc("t199", "agent-legacy-stray", 56050, &worktree),
+                        make_hc("t201", "agent-stranger", 56200, &worktree),
+                    ],
+                    cx,
+                );
+            });
         });
         let legacy_second_restart = send_browser_rpc_with_peer(
             &view,

@@ -1247,6 +1247,16 @@ impl FanOutStore {
         self.runs.iter().find(|r| r.id == run_id)
     }
 
+    /// Acquire a verified private cross-process lock and strictly reload the
+    /// store, returning the held lock guard alongside the reloaded store.
+    /// Holding the guard serializes final Keep verification and teardown
+    /// against any concurrent `mark_kept` from another window or CLI process.
+    pub fn read_locked(paths: &Paths) -> std::io::Result<(File, Self)> {
+        let lock = acquire_private_lock(paths, RUNS_LOCK)?;
+        let store = Self::load_strict(paths)?;
+        Ok((lock, store))
+    }
+
     /// Acquire a verified private cross-process lock, strictly reload, apply
     /// `mutate`, and save atomically with `0600` permissions. Refuses to
     /// overwrite a corrupt `fan-out-runs.json`. The returned store reflects the

@@ -11,12 +11,13 @@ use tempest_core::types::VcsType;
 use tempest_core::vcs::Tool;
 
 use super::AppView;
+use super::core::AppCore;
 use crate::diff_comments_ui::SessionScopeSource;
 use crate::host_fs::RemoteGit;
 use crate::jj_view::{JjView, JjViewEvent};
 use crate::vcs_view::{GitView, GitViewEvent};
 
-impl AppView {
+impl AppCore {
     /// Which tool keeps a worktree's history.
     pub(super) fn worktree_vcs(&self, worktree_path: &str) -> VcsType {
         self.worktrees
@@ -26,14 +27,21 @@ impl AppView {
             .and_then(|worktree| self.repos.iter().find(|repo| repo.path == worktree.repo_path))
             .map_or(VcsType::Git, |repo| repo.vcs_type)
     }
+}
+
+impl AppView {
+    /// Which tool keeps a worktree's history.
+    pub(super) fn worktree_vcs(&self, worktree_path: &str, cx: &gpui_kit::App) -> VcsType {
+        self.core.read(cx).worktree_vcs(worktree_path)
+    }
 
     pub(super) fn toggle_vcs_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(path) = self.selected.clone() else {
             return;
         };
         if self.vcs_mode.remove(&path) {
-            if self.file_trees.contains_key(&path) {
-                self.read_file_badges(&path, cx);
+            if self.core.read(cx).file_trees.contains_key(&path) {
+                self.core.update(cx, |core, cx| core.read_file_badges(&path, cx));
             }
             self.focus_current_tab(window, cx);
             cx.notify();
@@ -57,7 +65,11 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         if let Some((machine, remote_path)) = hosts::parse_host_path(path) {
-            let Some(host) = self.host.clone() else {
+            let (host, width) = {
+                let core = self.core.read(cx);
+                (core.host.clone(), core.git_list_width)
+            };
+            let Some(host) = host else {
                 self.notice = Some(
                     "Git on another machine needs herdr-core (hc), which is not running here."
                         .to_owned(),
@@ -69,14 +81,13 @@ impl AppView {
             match self.git_views.get(path) {
                 Some(view) => view.update(cx, |view, cx| view.refresh(cx)),
                 None => {
-                    let width = self.git_list_width;
                     let remote_git = Arc::new(RemoteGit::new(
                         host.client().clone(),
                         machine.to_owned(),
                         remote_path.to_owned(),
                     ));
                     let worktree = path.to_owned();
-                    let backups_dir = self.paths.discard_backups_dir();
+                    let backups_dir = self.core.read(cx).paths.discard_backups_dir();
                     let view = cx.new(|cx| {
                         let mut view = GitView::new_on_host(worktree, remote_git, window, cx);
                         view.set_discard_backups_dir(backups_dir);
@@ -92,12 +103,18 @@ impl AppView {
                         move |this, _, event: &GitViewEvent, window, cx| match event {
                             GitViewEvent::OpenFile(file) => this.open_from_vcs(file, window, cx),
                             GitViewEvent::ListWidth(width) => {
-                                this.git_list_width = Some(*width);
-                                this.save_layout(cx);
+                                let w = *width;
+                                this.core.update(cx, |core, cx| {
+                                    core.git_list_width = Some(w);
+                                    core.save_layout(cx);
+                                });
                             }
                             GitViewEvent::AiPanelRatio(ratio) => {
-                                this.ai_panel_ratio = Some(*ratio);
-                                this.save_layout(cx);
+                                let r = *ratio;
+                                this.core.update(cx, |core, cx| {
+                                    core.ai_panel_ratio = Some(r);
+                                    core.save_layout(cx);
+                                });
                             }
                             GitViewEvent::Comment(action) => this.handle_diff_comment_action(
                                 wt_for_events.clone(),
@@ -127,27 +144,37 @@ impl AppView {
         self.vcs_mode.insert(path.to_owned());
         let worktree = PathBuf::from(path);
         let resolver = PathResolver::default();
-        let history = self.history.clone();
-        let ratio = self.ai_panel_ratio;
+        let (history, ratio, config, git_list_width, jj_list_width, insights_service, vcs_type) = {
+            let core = self.core.read(cx);
+            (
+                core.history.clone(),
+                core.ai_panel_ratio,
+                core.config.clone(),
+                core.git_list_width,
+                core.jj_list_width,
+                core.insights_service.clone(),
+                core.worktree_vcs(path),
+            )
+        };
         // A directory that changed hands between git and jj keeps no view
         // of what it was.
-        match self.worktree_vcs(path) {
+        match vcs_type {
             VcsType::Git => self.jj_views.remove(path).map(drop),
             VcsType::Jj => self.git_views.remove(path).map(drop),
         };
         // Coming back to a view, what it shows may be stale.
-        match self.worktree_vcs(path) {
+        match vcs_type {
             VcsType::Git => match self.git_views.get(path) {
                 Some(view) => view.update(cx, |view, cx| view.refresh(cx)),
                 None => {
-                    let tool = Tool::new("git", self.config.git_path.clone(), resolver);
-                    let width = self.git_list_width;
+                    let tool = Tool::new("git", config.git_path.clone(), resolver);
+                    let width = git_list_width;
                     let session_source = SessionScopeSource {
                         history: history.clone(),
-                        service: self.insights_service.clone(),
-                        config: self.config.clone(),
+                        service: insights_service,
+                        config,
                     };
-                    let backups_dir = self.paths.discard_backups_dir();
+                    let backups_dir = self.core.read(cx).paths.discard_backups_dir();
                     let view = cx.new(|cx| {
                         let mut view = GitView::new(worktree, tool, Some(history), window, cx);
                         view.set_session_source(session_source);
@@ -167,12 +194,18 @@ impl AppView {
                         move |this, _, event: &GitViewEvent, window, cx| match event {
                             GitViewEvent::OpenFile(file) => this.open_from_vcs(file, window, cx),
                             GitViewEvent::ListWidth(width) => {
-                                this.git_list_width = Some(*width);
-                                this.save_layout(cx);
+                                let w = *width;
+                                this.core.update(cx, |core, cx| {
+                                    core.git_list_width = Some(w);
+                                    core.save_layout(cx);
+                                });
                             }
                             GitViewEvent::AiPanelRatio(ratio) => {
-                                this.ai_panel_ratio = Some(*ratio);
-                                this.save_layout(cx);
+                                let r = *ratio;
+                                this.core.update(cx, |core, cx| {
+                                    core.ai_panel_ratio = Some(r);
+                                    core.save_layout(cx);
+                                });
                             }
                             GitViewEvent::Comment(action) => this.handle_diff_comment_action(
                                 wt_for_events.clone(),
@@ -198,12 +231,12 @@ impl AppView {
             VcsType::Jj => match self.jj_views.get(path) {
                 Some(view) => view.update(cx, |view, cx| view.refresh(cx)),
                 None => {
-                    let tool = Tool::new("jj", self.config.jj_path.clone(), resolver);
-                    let width = self.jj_list_width;
+                    let tool = Tool::new("jj", config.jj_path.clone(), resolver);
+                    let width = jj_list_width;
                     let session_source = SessionScopeSource {
                         history: history.clone(),
-                        service: self.insights_service.clone(),
-                        config: self.config.clone(),
+                        service: insights_service,
+                        config,
                     };
                     let view = cx.new(|cx| {
                         let mut view = JjView::new(worktree, tool, Some(history), window, cx);
@@ -223,12 +256,18 @@ impl AppView {
                         move |this, _, event: &JjViewEvent, window, cx| match event {
                             JjViewEvent::OpenFile(file) => this.open_from_vcs(file, window, cx),
                             JjViewEvent::ListWidth(width) => {
-                                this.jj_list_width = Some(*width);
-                                this.save_layout(cx);
+                                let w = *width;
+                                this.core.update(cx, |core, cx| {
+                                    core.jj_list_width = Some(w);
+                                    core.save_layout(cx);
+                                });
                             }
                             JjViewEvent::AiPanelRatio(ratio) => {
-                                this.ai_panel_ratio = Some(*ratio);
-                                this.save_layout(cx);
+                                let r = *ratio;
+                                this.core.update(cx, |core, cx| {
+                                    core.ai_panel_ratio = Some(r);
+                                    core.save_layout(cx);
+                                });
                             }
                             JjViewEvent::Comment(action) => this.handle_diff_comment_action(
                                 wt_for_events.clone(),
@@ -275,8 +314,8 @@ impl AppView {
         }
     }
 
-    pub(super) fn render_vcs_view(&self, path: &str) -> AnyElement {
-        match self.worktree_vcs(path) {
+    pub(super) fn render_vcs_view(&self, path: &str, cx: &gpui_kit::App) -> AnyElement {
+        match self.worktree_vcs(path, cx) {
             VcsType::Git => self.git_views.get(path).cloned().map(IntoElement::into_any_element),
             VcsType::Jj => self.jj_views.get(path).cloned().map(IntoElement::into_any_element),
         }
@@ -291,8 +330,8 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.file_trees.contains_key(worktree) {
-            self.read_file_badges(worktree, cx);
+        if self.core.read(cx).file_trees.contains_key(worktree) {
+            self.core.update(cx, |core, cx| core.read_file_badges(worktree, cx));
         }
         let is_host = hosts::is_host_path(worktree);
         let full_targets: Vec<String> = rel_paths
@@ -306,7 +345,7 @@ impl AppView {
             })
             .collect();
         let wt_prefix = format!("{}/", worktree.trim_end_matches('/'));
-        let editors: Vec<_> = self.editors.values().cloned().collect();
+        let editors: Vec<_> = self.core.read(cx).editors.values().cloned().collect();
         for editor in editors {
             let editor_path = editor.read(cx).path().to_string_lossy().into_owned();
             let matches = if full_targets.is_empty() {
@@ -331,7 +370,7 @@ impl AppView {
         let Some(path) = self.selected.clone() else {
             return;
         };
-        if !hosts::is_host_path(&path) && self.worktree_vcs(&path) == VcsType::Jj {
+        if !hosts::is_host_path(&path) && self.worktree_vcs(&path, cx) == VcsType::Jj {
             self.notice =
                 Some("Per-hunk staging is only available in Git repositories.".to_owned());
             cx.notify();
@@ -514,7 +553,9 @@ mod tests {
         });
         eventually(cx, "editor loaded with line-change markers", |cx| {
             view.read_with(cx, |app, cx| {
-                app.editors
+                app.core
+                    .read(cx)
+                    .editors
                     .values()
                     .any(|ed| ed.read(cx).is_ready() && !ed.read(cx).line_changes().is_empty())
             })
@@ -574,7 +615,7 @@ mod tests {
         // Verify the open editor picked up the discarded text and refreshed markers!
         eventually(cx, "open editor reloaded discarded content", |cx| {
             view.read_with(cx, |app, cx| {
-                app.editors.values().any(|ed| {
+                app.core.read(cx).editors.values().any(|ed| {
                     ed.read(cx).text(cx) == "ctx1\nold1\nnew2\nctx2\n"
                         && ed.read(cx).line_changes().len() == 1
                 })
@@ -734,7 +775,9 @@ mod tests {
         view.update_in(cx, |app, window, cx| app.open_file(&unt_str, None, None, window, cx));
         eventually(cx, "editor ready on untracked file", |cx| {
             view.read_with(cx, |app, cx| {
-                app.editors
+                app.core
+                    .read(cx)
+                    .editors
                     .values()
                     .any(|ed| ed.read(cx).text(cx) == "draft line 1\ndraft line 2\n")
             })
@@ -756,7 +799,7 @@ mod tests {
         eventually(cx, "untracked file discarded on disk", |cx| {
             !unt_path.exists()
                 && view.read_with(cx, |app, cx| {
-                    app.editors.values().any(|ed| {
+                    app.core.read(cx).editors.values().any(|ed| {
                         let e = ed.read(cx);
                         e.path() == unt_path && e.has_conflict_for_test() && e.is_dirty()
                     })
@@ -771,13 +814,21 @@ mod tests {
         view.update_in(cx, |app, window, cx| app.open_file(&dirty_str, None, None, window, cx));
         eventually(cx, "editor ready on dirty_scratch.txt", |cx| {
             view.read_with(cx, |app, cx| {
-                app.editors
+                app.core
+                    .read(cx)
+                    .editors
                     .values()
                     .any(|ed| ed.read(cx).path() == dirty_path && ed.read(cx).is_ready())
             })
         });
         let dirty_ed = view.read_with(cx, |app, cx| {
-            app.editors.values().find(|ed| ed.read(cx).path() == dirty_path).cloned().unwrap()
+            app.core
+                .read(cx)
+                .editors
+                .values()
+                .find(|ed| ed.read(cx).path() == dirty_path)
+                .cloned()
+                .unwrap()
         });
         dirty_ed.update_in(cx, |ed, window, cx| {
             ed.set_text_for_test("unsaved local edits\n", window, cx);

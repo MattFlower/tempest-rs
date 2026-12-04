@@ -128,7 +128,7 @@ impl AppView {
         if split {
             return self.split_pane_with(tab, window, cx);
         }
-        if let Some(pane_id) = self.current_pane().map(|pane| pane.id.clone()) {
+        if let Some(pane_id) = self.current_pane(cx).map(|pane| pane.id.clone()) {
             self.add_tab(&pane_id, tab, window, cx);
         }
     }
@@ -136,11 +136,17 @@ impl AppView {
     /// The title bar: the window's buttons, the sidebar's switch and the
     /// app's name. It is also what the window is dragged by.
     pub(super) fn render_title_bar(&self, cx: &mut Context<Self>) -> AnyElement {
-        let repo = self.selected.as_ref().and_then(|path| {
-            let worktree =
-                self.worktrees.values().flatten().find(|worktree| &worktree.path == path)?;
-            self.repos.iter().find(|repo| repo.path == worktree.repo_path)
-        });
+        let repo_name = {
+            let core = self.core.read(cx);
+            self.selected.as_ref().and_then(|path| {
+                let worktree =
+                    core.worktrees.values().flatten().find(|worktree| &worktree.path == path)?;
+                core.repos
+                    .iter()
+                    .find(|repo| repo.path == worktree.repo_path)
+                    .map(|r| r.name.clone())
+            })
+        };
         let left = div().flex().items_center().gap_2().child(
             Button::new("title-sidebar")
                 .ghost()
@@ -161,8 +167,8 @@ impl AppView {
             .justify_center()
             .text_size(px(12.))
             .text_color(theme::overlay())
-            .child(match repo {
-                Some(repo) => format!("{} — Tempest", repo.name),
+            .child(match repo_name {
+                Some(name) => format!("{name} — Tempest"),
                 None => "Tempest".to_owned(),
             });
         // As wide as the left side and the window's buttons, so that the
@@ -175,8 +181,17 @@ impl AppView {
     /// agents are doing; then what can be opened or run in it.
     pub(super) fn render_worktree_toolbar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let path = self.selected.clone()?;
-        let worktree = self.worktrees.values().flatten().find(|worktree| worktree.path == path)?;
-        let repo = self.repos.iter().find(|repo| repo.path == worktree.repo_path).cloned();
+        let (worktree_label, worktree_path, repo, apps, scripts, activity) = {
+            let core = self.core.read(cx);
+            let worktree =
+                core.worktrees.values().flatten().find(|worktree| worktree.path == path)?;
+            let repo = core.repos.iter().find(|repo| repo.path == worktree.repo_path).cloned();
+            let apps = core.installed_apps.clone();
+            let scripts = core.scripts.get(&path).cloned().unwrap_or_default();
+            let activity = core.worktree_activity(&worktree.path).unwrap_or(Activity::Idle);
+            (worktree.label().to_owned(), worktree.path.clone(), repo, apps, scripts, activity)
+        };
+        let _ = worktree_path;
         let view = cx.entity().downgrade();
 
         let mut left = div().flex().items_center().gap_2().min_w_0().child(
@@ -184,11 +199,12 @@ impl AppView {
                 .text_size(px(12.))
                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                 .truncate()
-                .child(worktree.label().to_owned()),
+                .child(worktree_label),
         );
-        left = left
-            .child(status_badge(self.worktree_activity(&worktree.path).unwrap_or(Activity::Idle)));
-        if let Some((run_id, run_name)) = self.fan_out_run_for_worktree(&worktree.path) {
+        left = left.child(status_badge(activity));
+        if let Some((run_id, run_name)) =
+            self.core.read(cx).fan_out_run_for_worktree(&worktree_path)
+        {
             left = left.child(
                 Button::new("toolbar-compare-run")
                     .ghost()
@@ -248,9 +264,7 @@ impl AppView {
             Button::new(id).ghost().xsmall().icon(icon).label(label).dropdown_caret(true)
         };
 
-        let apps = self.installed_apps.clone();
         let (open_in_view, open_in_path) = (view.clone(), path.clone());
-        let scripts = self.scripts.get(&path).cloned().unwrap_or_default();
         let (scripts_view, scripts_path) = (view.clone(), path.clone());
         let refresh_view = view.clone();
 
@@ -390,10 +404,11 @@ impl AppView {
         let has_worktree = self.selected.is_some();
         let vcs =
             !covered && self.selected.as_ref().is_some_and(|path| self.vcs_mode.contains(path));
+        let core = self.core.read(cx);
         let run =
-            !covered && self.selected.as_ref().is_some_and(|path| self.run_pane_visible(path));
+            !covered && self.selected.as_ref().is_some_and(|path| core.run_pane_visible(path));
         // Who is waiting: the badge is red when someone needs an answer.
-        let waiting: Vec<Activity> = self
+        let waiting: Vec<Activity> = core
             .attention
             .active()
             .into_iter()
@@ -492,7 +507,7 @@ impl AppView {
                 "worktree-manager",
                 managing,
                 // Lit with nothing left to manage, it still closes.
-                managing || !self.repos.is_empty(),
+                managing || !self.core.read(cx).repos.is_empty(),
                 theme::blue(),
                 cx,
             ))
@@ -501,7 +516,7 @@ impl AppView {
                 "Agent Runs",
                 "fan-out.compare",
                 comparing,
-                comparing || !self.repos.is_empty(),
+                comparing || !self.core.read(cx).repos.is_empty(),
                 theme::blue(),
                 cx,
             ))

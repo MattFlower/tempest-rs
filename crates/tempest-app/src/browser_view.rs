@@ -437,7 +437,10 @@ struct PageState {
 
 pub struct BrowserView {
     page: Option<native::Page>,
+    attached_window: gpui_kit::AnyWindowHandle,
+    pending_reattach: bool,
     address: Entity<InputState>,
+    _address_sub: Subscription,
     state: PageState,
     /// An address that was refused, to say so.
     refused: Option<String>,
@@ -593,21 +596,28 @@ impl BrowserView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let attached_window = window.window_handle();
         let address = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Enter URL…").default_value(url.to_owned())
         });
-        cx.subscribe_in(&address, window, |this, input, event: &InputEvent, window, cx| {
-            if let InputEvent::PressEnter { .. } = event {
-                let typed = input.read(cx).value().to_string();
-                this.navigate(&resolve_omnibox_input(&typed), window, cx);
-            }
-        })
-        .detach();
-        // The page says nothing when it moves; it is asked.
-        cx.spawn_in(window, async move |this, cx| {
+        let address_sub =
+            cx.subscribe_in(&address, window, |this, input, event: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { .. } = event {
+                    let typed = input.read(cx).value().to_string();
+                    this.navigate(&resolve_omnibox_input(&typed), window, cx);
+                }
+            });
+        // The page says nothing when it moves; it is asked. Dispatch through
+        // `attached_window` so moving a tab survives the original window closing.
+        cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(POLL).await;
-                if this.update_in(cx, |this, window, cx| this.poll(window, cx)).is_err() {
+                let Ok(target) = this.read_with(cx, |this, _| this.attached_window) else {
+                    break;
+                };
+                let alive = target
+                    .update(cx, |_, window, cx| this.update(cx, |this, cx| this.poll(window, cx)));
+                if matches!(alive, Ok(Err(_))) {
                     break;
                 }
             }
@@ -634,7 +644,10 @@ impl BrowserView {
         let downloads_observer = Some(cx.observe(&download_history, |_, _, cx| cx.notify()));
         let mut view = Self {
             page: None,
+            attached_window,
+            pending_reattach: false,
             address,
+            _address_sub: address_sub,
             state: PageState::default(),
             refused: None,
             failure: None,
@@ -723,12 +736,17 @@ impl BrowserView {
             cx,
         )
         .map(|(page, mut events, console_rx)| {
-            // What the page tells of is acted on as it comes.
-            cx.spawn_in(window, async move |this, cx| {
+            // What the page tells of is acted on as it comes, routed to
+            // whichever window currently owns this tab.
+            cx.spawn(async move |this, cx| {
                 while let Some(event) = events.next().await {
-                    let acted =
-                        this.update_in(cx, |this, window, cx| this.page_event(event, window, cx));
-                    if acted.is_err() {
+                    let Ok(target) = this.read_with(cx, |this, _| this.attached_window) else {
+                        break;
+                    };
+                    let acted = target.update(cx, |_, window, cx| {
+                        this.update(cx, |this, cx| this.page_event(event, window, cx))
+                    });
+                    if matches!(acted, Ok(Err(_))) {
                         break;
                     }
                 }
@@ -737,7 +755,7 @@ impl BrowserView {
             // Separate bounded channel for passive console messages so floods
             // can never starve navigation, pick, or download events.
             if let Some(mut console_rx) = console_rx {
-                cx.spawn_in(window, async move |this, cx| {
+                cx.spawn(async move |this, cx| {
                     while let Some(raw) = console_rx.next().await {
                         let acted = this.update(cx, |this, _| {
                             this.console.ingest_json(&raw);
@@ -751,6 +769,38 @@ impl BrowserView {
             }
             page
         })
+    }
+
+    /// Reparent this browser tab's live `WKWebView` and window-scoped
+    /// subscriptions onto `window` without reloading or losing page state.
+    pub fn rebind_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let handle = window.window_handle();
+        let window_changed = self.attached_window != handle;
+        if !window_changed && !self.pending_reattach {
+            return;
+        }
+        self.attached_window = handle;
+        if window_changed {
+            let address = self.address.clone();
+            self._address_sub =
+                cx.subscribe_in(&address, window, |this, input, event: &InputEvent, window, cx| {
+                    if let InputEvent::PressEnter { .. } = event {
+                        let typed = input.read(cx).value().to_string();
+                        this.navigate(&resolve_omnibox_input(&typed), window, cx);
+                    }
+                });
+        }
+        if self.capture_in_flight {
+            self.pending_reattach = true;
+            return;
+        }
+        if let Some(page) = &mut self.page {
+            // Keep `pending_reattach` set if reattaching to the destination window
+            // fails so the next render retries rather than leaving the view blank.
+            self.pending_reattach = !page.reattach(window, cx);
+        } else {
+            self.pending_reattach = false;
+        }
     }
 
     /// A viewer of a markdown file (rendered) or an image, which follows
@@ -2122,6 +2172,11 @@ pub(crate) fn pick_text(
 
 impl Render for BrowserView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.attached_window != window.window_handle()
+            || (self.pending_reattach && !self.capture_in_flight)
+        {
+            self.rebind_window(window, cx);
+        }
         if self.page.is_none()
             && let Some(dest) = self.pending_disposed_reload.take()
         {
@@ -5054,7 +5109,7 @@ mod native {
     }
 
     pub(super) struct Page {
-        view: NativeView,
+        view: Option<NativeView>,
         web_view: Retained<AnyObject>,
         /// The web view holds its delegates weakly; this keeps the one
         /// object that is all three of them.
@@ -6675,18 +6730,7 @@ mod native {
             // for as long as the `NativeView` made from it.
             let view =
                 unsafe { NativeView::new(NonNull::from(&*web_view).cast(), window, cx).ok()? };
-            view.set_background(theme::base(), cx);
-            // The pane's own keys never reach the page, so that no page
-            // can keep them; see `key_bindings`.
-            view.reserve_action::<super::FindInPage>();
-            view.reserve_action::<super::FindNext>();
-            view.reserve_action::<super::FindPrevious>();
-            view.reserve_action::<super::ZoomIn>();
-            view.reserve_action::<super::ZoomOut>();
-            view.reserve_action::<super::ActualSize>();
-            view.reserve_action::<super::Reload>();
-            view.reserve_action::<super::FocusAddress>();
-            view.reserve_action::<super::TogglePick>();
+            Self::configure_native_view(&view, cx);
             delegate.ivars().web_view_id.set(Retained::as_ptr(&web_view));
             if let Some(ref c_del) = console_delegate {
                 c_del.ivars().web_view_id.set(Retained::as_ptr(&web_view));
@@ -6701,7 +6745,46 @@ mod native {
                 let _: () =
                     msg_send![&*web_view, setAllowsBackForwardNavigationGestures: Bool::YES];
             }
-            Some((Self { view, web_view, delegate, console_delegate, world }, heard, console_rx))
+            Some((
+                Self { view: Some(view), web_view, delegate, console_delegate, world },
+                heard,
+                console_rx,
+            ))
+        }
+
+        fn configure_native_view(view: &NativeView, cx: &mut App) {
+            view.set_background(theme::base(), cx);
+            // The pane's own keys never reach the page, so that no page
+            // can keep them; see `key_bindings`.
+            view.reserve_action::<super::FindInPage>();
+            view.reserve_action::<super::FindNext>();
+            view.reserve_action::<super::FindPrevious>();
+            view.reserve_action::<super::ZoomIn>();
+            view.reserve_action::<super::ZoomOut>();
+            view.reserve_action::<super::ActualSize>();
+            view.reserve_action::<super::Reload>();
+            view.reserve_action::<super::FocusAddress>();
+            view.reserve_action::<super::TogglePick>();
+        }
+
+        /// Detach the `WKWebView` from its previous window's `NativeView` and
+        /// attach the same live `WKWebView` to `window`, preserving all web state.
+        pub fn reattach(&mut self, window: &mut Window, cx: &mut App) -> bool {
+            // Drop the old NativeView first so GPUI synchronously detaches the
+            // NSView from its previous container/superview while `self.web_view`
+            // keeps it alive.
+            self.view = None;
+            // SAFETY: `self.web_view` is a live `WKWebView` (`NSView`) retained
+            // by `self`, and dropping `self.view` just removed it from its old
+            // view hierarchy on the main thread.
+            let Some(view) = (unsafe {
+                NativeView::new(NonNull::from(&*self.web_view).cast(), window, cx).ok()
+            }) else {
+                return false;
+            };
+            Self::configure_native_view(&view, cx);
+            self.view = Some(view);
+            true
         }
 
         /// Wipe all website data in this page's own `WKWebsiteDataStore` (used to
@@ -6742,7 +6825,10 @@ mod native {
         }
 
         pub fn element(&self) -> AnyElement {
-            self.view.clone().into_any_element()
+            match &self.view {
+                Some(view) => view.clone().into_any_element(),
+                None => gpui_kit::div().into_any_element(),
+            }
         }
 
         pub fn set_pane_kind(&self, kind: PaneKind) {
@@ -6751,7 +6837,9 @@ mod native {
 
         /// Give the page the keyboard.
         pub fn focus(&self, window: &mut Window, cx: &mut App) {
-            self.view.focus_handle(cx).focus(window, cx);
+            if let Some(view) = &self.view {
+                view.focus_handle(cx).focus(window, cx);
+            }
         }
 
         pub fn load(&self, url: &str) {
@@ -7268,6 +7356,9 @@ mod native {
         }
         pub fn clear_own_data_store(&self, on_done: impl FnOnce(Result<(), String>) + 'static) {
             on_done(Ok(()));
+        }
+        pub fn reattach(&mut self, _: &mut Window, _: &mut App) -> bool {
+            false
         }
         pub fn load_request(&self, _: &Request) {}
         pub fn element(&self) -> AnyElement {

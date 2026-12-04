@@ -24,6 +24,7 @@ use tempest_core::companion::store::{self, Decision, Offer, Settings};
 use tempest_core::companion::{self, DaemonState, Files, Hello, LaunchdJob, Registration, Status};
 
 use super::AppView;
+use super::core::AppCore;
 use crate::native::login_item;
 use crate::theme;
 
@@ -96,7 +97,7 @@ fn look(plist: &str, files: &Files) -> Seen {
     }
 }
 
-impl AppView {
+impl AppCore {
     /// Look at the daemon every few seconds while Settings is open; and,
     /// once at startup, restart it if it runs an older build than this
     /// one (an update replaced the bundle it was started from).
@@ -107,7 +108,7 @@ impl AppView {
                 eprintln!("tempest: {why}");
             }
             loop {
-                let Ok(open) = this.update(cx, |this, _| this.settings_open) else {
+                let Ok(open) = this.update(cx, |this, _| this.settings_window.is_some()) else {
                     return;
                 };
                 if open {
@@ -389,6 +390,12 @@ impl AppView {
     }
 }
 
+impl AppView {
+    pub(super) fn set_phone_on(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.core.update(cx, |core, cx| core.set_phone_on(on, cx));
+    }
+}
+
 /// If the registered daemon answers with another version than this
 /// Tempest's, or its binary was replaced after it started, restart it so
 /// that it runs the binary in the bundle now. Only this channel's daemon
@@ -417,8 +424,8 @@ pub(super) fn phone_page(view: &WeakEntity<AppView>) -> SettingPage {
     let switch = SettingField::switch(
         move |cx| {
             reader.upgrade().is_some_and(|app| {
-                let app = app.read(cx);
-                app.phone.seen.as_ref().is_some_and(|seen| {
+                let core = app.read(cx).core.read(cx);
+                core.phone.seen.as_ref().is_some_and(|seen| {
                     matches!(
                         seen.registration,
                         Registration::Enabled | Registration::RequiresApproval
@@ -525,23 +532,25 @@ fn network_switch(view: &WeakEntity<AppView>, local: bool) -> SettingField<bool>
     SettingField::switch(
         move |cx| {
             reader.upgrade().is_some_and(|app| {
-                app.read(cx).phone.seen.as_ref().is_some_and(|seen| {
+                app.read(cx).core.read(cx).phone.seen.as_ref().is_some_and(|seen| {
                     if local { seen.settings.local_network } else { seen.settings.tailscale }
                 })
             })
         },
         move |on, cx| {
             let _ = writer.update(cx, |this, cx| {
-                this.set_phone_settings(
-                    |settings| {
-                        if local {
-                            settings.local_network = on;
-                        } else {
-                            settings.tailscale = on;
-                        }
-                    },
-                    cx,
-                );
+                this.core.update(cx, |core, cx| {
+                    core.set_phone_settings(
+                        |settings| {
+                            if local {
+                                settings.local_network = on;
+                            } else {
+                                settings.tailscale = on;
+                            }
+                        },
+                        cx,
+                    );
+                });
             });
         },
     )
@@ -553,14 +562,16 @@ fn port_field(view: &WeakEntity<AppView>) -> SettingField<f64> {
         NumberFieldOptions { min: f64::from(store::MIN_PORT), max: 65535.0, step: 1.0 },
         move |cx| {
             let port = reader.upgrade().and_then(|app| {
-                let phone = &app.read(cx).phone;
+                let phone = &app.read(cx).core.read(cx).phone;
                 phone.port_typed.or(phone.seen.as_ref().map(|seen| seen.settings.port))
             });
             f64::from(port.unwrap_or_else(companion::default_port))
         },
         move |value, cx| {
             let port = value.round().clamp(0.0, 65535.0) as u16;
-            let _ = writer.update(cx, |this, cx| this.phone_port_typed(port, cx));
+            let _ = writer.update(cx, |this, cx| {
+                this.core.update(cx, |core, cx| core.phone_port_typed(port, cx));
+            });
         },
     )
 }
@@ -618,8 +629,8 @@ fn listening_field(view: &WeakEntity<AppView>, cx: &App) -> AnyElement {
     let Some(app) = view.upgrade() else {
         return body.into_any_element();
     };
-    let app = app.read(cx);
-    let Some(seen) = app.phone.seen.as_ref() else {
+    let core = app.read(cx).core.read(cx);
+    let Some(seen) = core.phone.seen.as_ref() else {
         return body.into_any_element();
     };
     let state = seen.state.as_ref().filter(|_| seen.hello.is_ok());
@@ -695,28 +706,30 @@ fn pairing_field(view: &WeakEntity<AppView>, cx: &App) -> AnyElement {
     let Some(app) = view.upgrade() else {
         return body.into_any_element();
     };
-    let app = app.read(cx);
+    let core = app.read(cx).core.read(cx);
     let start = view.clone();
-    let Some(shown) = app.phone.shown.as_ref() else {
+    let Some(shown) = core.phone.shown.as_ref() else {
         body = body.child(note(
             "Shows a QR code for the Tempest phone app to scan. It works once, for five minutes, and the phone is let in only when you allow it here.",
         ));
         let button = div().child(
             Button::new("phone-pair").outline().small().label("Show pairing code").on_click(
                 move |_, _, cx| {
-                    let _ = start.update(cx, |this, cx| this.start_pairing(cx));
+                    let _ = start.update(cx, |this, cx| {
+                        this.core.update(cx, |core, cx| core.start_pairing(cx));
+                    });
                 },
             ),
         );
         #[cfg(test)]
         let button = button.debug_selector(|| "phone-pair".into());
         body = body.child(div().flex().child(button));
-        if let Some((color, words)) = &app.phone.pairing_note {
+        if let Some((color, words)) = &core.phone.pairing_note {
             body = body.child(div().text_size(px(12.)).text_color(*color).child(words.clone()));
         }
         return body.into_any_element();
     };
-    let pairing = app
+    let pairing = core
         .phone
         .seen
         .as_ref()
@@ -725,7 +738,9 @@ fn pairing_field(view: &WeakEntity<AppView>, cx: &App) -> AnyElement {
     let cancel = view.clone();
     let cancel_button = Button::new("phone-pair-cancel").ghost().small().label("Cancel").on_click(
         move |_, _, cx| {
-            let _ = cancel.update(cx, |this, cx| this.cancel_pairing(cx));
+            let _ = cancel.update(cx, |this, cx| {
+                this.core.update(cx, |core, cx| core.cancel_pairing(cx));
+            });
         },
     );
     // A phone has the code and waits for the answer.
@@ -761,12 +776,16 @@ fn pairing_field(view: &WeakEntity<AppView>, cx: &App) -> AnyElement {
                     .gap_2()
                     .child(Button::new("phone-pair-allow").primary().small().label("Allow").on_click(
                         move |_, _, cx| {
-                            let _ = allow.update(cx, |this, cx| this.decide_pairing(true, cx));
+                            let _ = allow.update(cx, |this, cx| {
+                                this.core.update(cx, |core, cx| core.decide_pairing(true, cx));
+                            });
                         },
                     ))
                     .child(Button::new("phone-pair-deny").outline().small().label("Deny").on_click(
                         move |_, _, cx| {
-                            let _ = deny.update(cx, |this, cx| this.decide_pairing(false, cx));
+                            let _ = deny.update(cx, |this, cx| {
+                                this.core.update(cx, |core, cx| core.decide_pairing(false, cx));
+                            });
                         },
                     )),
             )
@@ -814,8 +833,8 @@ fn phones_field(view: &WeakEntity<AppView>, cx: &App) -> AnyElement {
     let Some(app) = view.upgrade() else {
         return body.into_any_element();
     };
-    let app = app.read(cx);
-    let Some(seen) = app.phone.seen.as_ref() else {
+    let core = app.read(cx).core.read(cx);
+    let Some(seen) = core.phone.seen.as_ref() else {
         return body.child(note("No phone is paired.")).into_any_element();
     };
     let phones = match &seen.phones {
@@ -862,7 +881,9 @@ fn phones_field(view: &WeakEntity<AppView>, cx: &App) -> AnyElement {
                         .tooltip("Unpair this phone and cut its connections now")
                         .on_click(move |_, _, cx| {
                             let id = id.clone();
-                            let _ = remove.update(cx, |this, cx| this.remove_phone(id, cx));
+                            let _ = remove.update(cx, |this, cx| {
+                                this.core.update(cx, |core, cx| core.remove_phone(id, cx));
+                            });
                         }),
                 ),
         );
@@ -893,10 +914,10 @@ fn status_field(view: &WeakEntity<AppView>, cx: &App) -> AnyElement {
     let Some(app) = view.upgrade() else {
         return div().into_any_element();
     };
-    let app = app.read(cx);
+    let core = app.read(cx).core.read(cx);
     let mut body = div().w_full().flex().flex_col().gap_2();
-    let Some(seen) = app.phone.seen.as_ref() else {
-        let words = if app.live { "Looking…" } else { "Not looked at in a test." };
+    let Some(seen) = core.phone.seen.as_ref() else {
+        let words = if core.live { "Looking…" } else { "Not looked at in a test." };
         return body.child(note(words)).into_any_element();
     };
     if seen.registration == Registration::NotFound {
@@ -911,9 +932,9 @@ fn status_field(view: &WeakEntity<AppView>, cx: &App) -> AnyElement {
             .into_any_element();
     }
     let status =
-        if app.phone.busy { Status::Starting } else { app.phone_status().unwrap_or(Status::Off) };
+        if core.phone.busy { Status::Starting } else { core.phone_status().unwrap_or(Status::Off) };
     let (color, words) = status_words(&status);
-    let words = if app.phone.busy { "Working…".to_owned() } else { words };
+    let words = if core.phone.busy { "Working…".to_owned() } else { words };
     body = body.child(
         div()
             .flex()
@@ -938,13 +959,13 @@ fn status_field(view: &WeakEntity<AppView>, cx: &App) -> AnyElement {
                 ),
         );
     }
-    if let Some(error) = &app.phone.error {
+    if let Some(error) = &core.phone.error {
         body = body.child(div().text_size(px(12.)).text_color(theme::red()).child(error.clone()));
     }
-    if app.paths.root() != companion::launchd_paths().root() {
+    if core.paths.root() != companion::launchd_paths().root() {
         body = body.child(note(format!(
             "This Tempest uses the data folder {}, but the daemon, which launchd starts, always uses {} and the hc session {}.",
-            app.paths.root().display(),
+            core.paths.root().display(),
             companion::launchd_paths().root().display(),
             tempest_hc::default_session(),
         )));
@@ -991,9 +1012,9 @@ fn copyable(id: &'static str, label: &str, value: String, tooltip: &'static str)
 }
 
 fn details_field(view: &WeakEntity<AppView>, cx: &App) -> AnyElement {
-    let fingerprint = view
-        .upgrade()
-        .and_then(|app| app.read(cx).phone.seen.as_ref()?.state.as_ref()?.fingerprint.clone());
+    let fingerprint = view.upgrade().and_then(|app| {
+        app.read(cx).core.read(cx).phone.seen.as_ref()?.state.as_ref()?.fingerprint.clone()
+    });
     let files = Files::of(&companion::launchd_paths());
     let mut body = div().w_full().flex().flex_col().gap_2();
     body = match fingerprint {
@@ -1071,21 +1092,25 @@ mod tests {
         // nothing is written to the daemon's folder, which is the user's.
         view.update(cx, |app, cx| app.set_phone_on(true, cx));
         cx.run_until_parked();
-        view.read_with(cx, |app, _| {
-            assert!(app.phone.seen.is_none());
-            assert!(!app.phone.busy);
-            assert_eq!(app.phone.error.as_deref(), Some("Not in a test."));
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            assert!(core.phone.seen.is_none());
+            assert!(!core.phone.busy);
+            assert_eq!(core.phone.error.as_deref(), Some("Not in a test."));
         });
         view.update(cx, |app, cx| {
-            app.phone.error = None;
-            app.set_phone_settings(|settings| settings.local_network = true, cx);
-            app.start_pairing(cx);
-            app.remove_phone("someone".into(), cx);
+            app.core.update(cx, |core, cx| {
+                core.phone.error = None;
+                core.set_phone_settings(|settings| settings.local_network = true, cx);
+                core.start_pairing(cx);
+                core.remove_phone("someone".into(), cx);
+            });
         });
         cx.run_until_parked();
-        view.read_with(cx, |app, _| {
-            assert!(app.phone.shown.is_none());
-            assert_eq!(app.phone.error.as_deref(), Some("Not in a test."));
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            assert!(core.phone.shown.is_none());
+            assert_eq!(core.phone.error.as_deref(), Some("Not in a test."));
         });
     }
 
@@ -1128,15 +1153,17 @@ mod tests {
         );
         let qr = qrcode::QrCode::new(content.to_string().as_bytes()).unwrap();
         view.update(cx, |app, cx| {
-            app.phone.shown = Some(Shown {
-                offer: offer.clone(),
-                side: qr.width(),
-                squares: std::sync::Arc::new(
-                    qr.to_colors().into_iter().map(|c| c == qrcode::Color::Dark).collect(),
-                ),
-                addresses: vec!["127.0.0.1".into()],
+            app.core.update(cx, |core, cx| {
+                core.phone.shown = Some(Shown {
+                    offer: offer.clone(),
+                    side: qr.width(),
+                    squares: std::sync::Arc::new(
+                        qr.to_colors().into_iter().map(|c| c == qrcode::Color::Dark).collect(),
+                    ),
+                    addresses: vec!["127.0.0.1".into()],
+                });
+                core.phone_seen(seen(None), cx);
             });
-            app.phone_seen(seen(None), cx);
         });
         cx.run_until_parked();
         assert!(cx.debug_bounds("phone-qr").is_some(), "the QR code is drawn");
@@ -1155,22 +1182,30 @@ mod tests {
             }),
             ..Default::default()
         };
-        view.update(cx, |app, cx| app.phone_seen(seen(Some(waiting.clone())), cx));
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| core.phone_seen(seen(Some(waiting.clone())), cx));
+        });
         cx.run_until_parked();
         assert!(cx.debug_bounds("phone-qr").is_none(), "the question replaces the code");
-        view.update(cx, |app, cx| app.decide_pairing(true, cx));
-        view.read_with(cx, |app, _| {
-            assert_eq!(app.phone.error.as_deref(), Some("Not in a test."));
-            assert!(app.phone.shown.is_some());
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| core.decide_pairing(true, cx));
+        });
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            assert_eq!(core.phone.error.as_deref(), Some("Not in a test."));
+            assert!(core.phone.shown.is_some());
         });
 
         // The daemon says it is paired: the code leaves the screen.
         let paired = PairingState { waiting: None, outcome: Some("paired".into()), ..waiting };
-        view.update(cx, |app, cx| app.phone_seen(seen(Some(paired)), cx));
-        view.read_with(cx, |app, _| {
-            assert!(app.phone.shown.is_none());
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| core.phone_seen(seen(Some(paired)), cx));
+        });
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            assert!(core.phone.shown.is_none());
             assert_eq!(
-                app.phone.pairing_note.as_ref().map(|note| note.1.as_str()),
+                core.phone.pairing_note.as_ref().map(|note| note.1.as_str()),
                 Some("Paired.")
             );
         });

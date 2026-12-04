@@ -19,7 +19,7 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let existing = self.current_tree().and_then(|(_, tree)| {
+        let existing = self.current_tree(cx).and_then(|(_, tree)| {
             tree.all_panes().into_iter().find_map(|pane| {
                 let tab = pane.tabs.iter().find(|tab| tab.kind == kind)?;
                 Some((pane.id.clone(), tab.id.clone()))
@@ -28,7 +28,7 @@ impl AppView {
         match existing {
             Some((pane_id, tab_id)) => self.select_tab(&pane_id, &tab_id, window, cx),
             None => {
-                if let Some(pane_id) = self.current_pane().map(|pane| pane.id.clone()) {
+                if let Some(pane_id) = self.current_pane(cx).map(|pane| pane.id.clone()) {
                     self.add_tab(&pane_id, default_worktree_tab(Some(kind)), window, cx);
                 }
             }
@@ -38,17 +38,19 @@ impl AppView {
     /// Make a history view for each open history tab, drop closed ones, and
     /// keep every open view on the selected worktree.
     pub(super) fn sync_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let open_ids: Vec<String> = self
-            .trees
-            .values()
-            .flat_map(|tree| tree.all_panes())
-            .flat_map(|pane| pane.tabs.iter())
-            .filter(|tab| tab.kind == PaneTabKind::HistoryViewer)
-            .map(|tab| tab.id.clone())
-            .collect();
-        self.history_views.retain(|id, _| open_ids.iter().any(|open| open == id));
+        self.core.update(cx, |core, _| {
+            let open_ids: Vec<String> = core
+                .all_trees()
+                .into_iter()
+                .flat_map(|(_, tree)| tree.all_panes())
+                .flat_map(|pane| pane.tabs.iter())
+                .filter(|tab| tab.kind == PaneTabKind::HistoryViewer)
+                .map(|tab| tab.id.clone())
+                .collect();
+            core.history_views.retain(|id, _| open_ids.iter().any(|open| open == id));
+        });
         let visible_ids: Vec<String> = self
-            .current_tree()
+            .current_tree(cx)
             .into_iter()
             .flat_map(|(_, tree)| tree.all_panes())
             .flat_map(|pane| pane.tabs.iter())
@@ -57,17 +59,35 @@ impl AppView {
             .collect();
         let worktree = self.selected.clone();
         for tab_id in visible_ids {
-            if let Some(view) = self.history_views.get(&tab_id) {
+            let existing = self.core.read(cx).history_views.get(&tab_id).cloned();
+            if let Some(view) = existing {
                 view.update(cx, |view, cx| view.set_worktree(worktree.clone(), cx));
             } else {
-                let history = self.history.clone();
+                let history = self.core.read(cx).history.clone();
                 let view = cx.new(|cx| HistoryView::new(history, worktree.clone(), window, cx));
-                cx.subscribe_in(&view, window, |this, _, event: &HistoryViewEvent, window, cx| {
-                    let HistoryViewEvent::Resume(provider, id) = event;
-                    this.resume_session(*provider, id.clone(), window, cx);
-                })
-                .detach();
-                self.history_views.insert(tab_id, view);
+                let tab_for_resume = tab_id.clone();
+                self.core.update(cx, |core, core_cx| {
+                    core_cx
+                        .subscribe(&view, move |core, _, event: &HistoryViewEvent, cx| {
+                            let HistoryViewEvent::Resume(provider, id) = event;
+                            let target = core
+                                .window_for_tab(&tab_for_resume)
+                                .or_else(|| core.active_or_first_window())
+                                .map(|w| (w.handle, w.view.clone()));
+                            let (provider, id) = (*provider, id.clone());
+                            if let Some((handle, view)) = target {
+                                cx.defer(move |cx| {
+                                    let _ = handle.update(cx, |_, window, cx| {
+                                        let _ = view.update(cx, |app, cx| {
+                                            app.resume_session(provider, id, window, cx)
+                                        });
+                                    });
+                                });
+                            }
+                        })
+                        .detach();
+                    core.history_views.insert(tab_id, view);
+                });
             }
         }
     }
@@ -80,7 +100,7 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(pane_id) = self.current_pane().map(|pane| pane.id.clone()) else {
+        let Some(pane_id) = self.current_pane(cx).map(|pane| pane.id.clone()) else {
             return;
         };
         let (kind, label) = match provider {
@@ -98,7 +118,7 @@ impl AppView {
 
     /// The agent tab the Session panel is about: the one in front if it
     /// is an agent's, else the one it was last about, else the first.
-    fn session_panel_target(&mut self) -> Option<Target> {
+    fn session_panel_target(&mut self, cx: &gpui_kit::App) -> Option<Target> {
         let agent_kind = |kind: PaneTabKind| match kind {
             PaneTabKind::Claude => Some(AgentKind::Claude),
             PaneTabKind::Codex => Some(AgentKind::Codex),
@@ -106,24 +126,32 @@ impl AppView {
             PaneTabKind::Antigravity => Some(AgentKind::Antigravity),
             _ => None,
         };
-        let (path, tree) = self.current_tree()?;
-        let path = path.to_owned();
-        let browser_urls = tree.browser_urls();
-        let agents: Vec<&PaneTab> = tree
-            .all_panes()
-            .into_iter()
-            .flat_map(|pane| &pane.tabs)
-            .filter(|tab| agent_kind(tab.kind).is_some())
-            .collect();
-        let in_front =
-            self.current_pane().and_then(|pane| pane.selected_tab()).map(|tab| tab.id.as_str());
-        let last = self.session_panel_tabs.get(&path).map(String::as_str);
-        let tab = agents
-            .iter()
-            .find(|tab| Some(tab.id.as_str()) == in_front)
-            .or_else(|| agents.iter().find(|tab| Some(tab.id.as_str()) == last))
-            .or(agents.first())
-            .copied();
+        let (path, browser_urls, chosen_tab) = {
+            let (path, tree) = self.current_tree(cx)?;
+            let path = path.to_owned();
+            let browser_urls = tree.browser_urls();
+            let agents: Vec<&PaneTab> = tree
+                .all_panes()
+                .into_iter()
+                .flat_map(|pane| &pane.tabs)
+                .filter(|tab| agent_kind(tab.kind).is_some())
+                .collect();
+            let in_front = self
+                .current_pane(cx)
+                .and_then(|pane| pane.selected_tab())
+                .map(|tab| tab.id.as_str());
+            let last = self.session_panel_tabs.get(&path).map(String::as_str);
+            let tab = agents
+                .iter()
+                .find(|tab| Some(tab.id.as_str()) == in_front)
+                .or_else(|| agents.iter().find(|tab| Some(tab.id.as_str()) == last))
+                .or(agents.first())
+                .copied()
+                .cloned();
+            (path, browser_urls, tab)
+        };
+        let core = self.core.read(cx);
+        let tab = chosen_tab.as_ref();
         // Without an agent the panel is about the worktree alone.
         let target = Target {
             request: Request {
@@ -135,20 +163,20 @@ impl AppView {
                 Some(tab) => tab.label.clone(),
                 None => path.rsplit('/').next().unwrap_or(&path).to_owned(),
             },
-            pr_url: self
+            pr_url: core
                 .session
                 .as_ref()
                 .and_then(|session| session.pr_state(&path))
                 .map(|pr| super::pr_watch::pr_key(&pr.pr_url)),
-            issue: self.issue_links.get(&path).cloned(),
-            branch: self.sidebar_info.get(&path).and_then(|info| info.bookmark_name.clone()),
-            diff: self.sidebar_info.get(&path).and_then(|info| info.diff_stats),
-            statuses: self
+            issue: core.issue_links.get(&path).cloned(),
+            branch: core.sidebar_info.get(&path).and_then(|info| info.bookmark_name.clone()),
+            diff: core.sidebar_info.get(&path).and_then(|info| info.diff_stats),
+            statuses: core
                 .pr_statuses
                 .iter()
                 .filter_map(|(url, (_, detail))| Some((url.clone(), detail.clone()?)))
                 .collect(),
-            watches: self.pr_watch.prs.clone(),
+            watches: core.pr_watch.prs.clone(),
             browser_urls,
         };
         if let Some(tab_id) = tab.map(|tab| tab.id.clone()) {
@@ -158,8 +186,8 @@ impl AppView {
     }
 
     /// The terminal of the agent tab the Session panel is about, if any.
-    pub(super) fn session_panel_agent_terminal(&self) -> Option<String> {
-        let (path, tree) = self.current_tree()?;
+    pub(super) fn session_panel_agent_terminal(&self, cx: &gpui_kit::App) -> Option<String> {
+        let (path, tree) = self.current_tree(cx)?;
         let tab_id = self.session_panel_tabs.get(path)?;
         tree.all_panes()
             .into_iter()
@@ -178,12 +206,14 @@ impl AppView {
             return;
         }
         self.refresh_pr_detail(cx);
-        let target = self.session_panel_target();
+        let target = self.session_panel_target(cx);
         let panel = match &self.session_panel {
             Some(panel) => panel.clone(),
             None => {
-                let history = self.history.clone();
-                let service = self.insights_service.clone();
+                let (history, service) = {
+                    let core = self.core.read(cx);
+                    (core.history.clone(), core.insights_service.clone())
+                };
                 let panel = cx.new(|cx| SessionPanel::new(history, service, cx));
                 cx.subscribe_in(
                     &panel,
@@ -212,7 +242,9 @@ impl AppView {
                         }
                         SessionPanelEvent::Dismiss(url) => this.dismiss_pr(&url.clone(), cx),
                         SessionPanelEvent::Listed { worktree_path, urls } => {
-                            this.panel_prs.insert(worktree_path.clone(), urls.clone());
+                            this.core.update(cx, |core, _| {
+                                core.panel_prs.insert(worktree_path.clone(), urls.clone());
+                            });
                         }
                     },
                 )
@@ -273,9 +305,12 @@ mod tests {
             scratch._dir.path().join("codex"),
             scratch._dir.path().join("brain"),
         );
-        view.update(cx, |app, _| {
-            app.config.editor = Some("nvim".to_owned());
-            app.insights_service = std::sync::Arc::new(parking_lot::Mutex::new(scratch_service));
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.config.editor = Some("nvim".to_owned());
+                core.insights_service =
+                    std::sync::Arc::new(parking_lot::Mutex::new(scratch_service));
+            });
         });
 
         let request = Request {
@@ -290,8 +325,8 @@ mod tests {
         cx.run_until_parked();
 
         // Tab was opened as a built-in editor with session_changes attached.
-        let tab_id = view.read_with(cx, |app, _| {
-            let (_, tree) = app.current_tree().unwrap();
+        let tab_id = view.read_with(cx, |app, cx| {
+            let (_, tree) = app.current_tree(cx).unwrap();
             let tabs: Vec<_> = tree
                 .all_panes()
                 .into_iter()
@@ -306,7 +341,7 @@ mod tests {
 
         eventually(cx, "editor computes session-start baseline", |cx| {
             view.read_with(cx, |app, cx| {
-                app.editors.get(&tab_id).is_some_and(|ed| {
+                app.core.read(cx).editors.get(&tab_id).is_some_and(|ed| {
                     let ed = ed.read(cx);
                     ed.baseline_source() == Some(BaselineSource::SessionStart)
                         && ed.change_summary() == (1, 1)
@@ -319,8 +354,8 @@ mod tests {
             app.open_changed_file(&path_str, request, window, cx);
         });
         cx.run_until_parked();
-        view.read_with(cx, |app, _| {
-            let (_, tree) = app.current_tree().unwrap();
+        view.read_with(cx, |app, cx| {
+            let (_, tree) = app.current_tree(cx).unwrap();
             let count = tree
                 .all_panes()
                 .into_iter()
@@ -366,16 +401,19 @@ mod tests {
             scratch._dir.path().join("codex"),
             scratch._dir.path().join("brain"),
         );
-        view.update(cx, |app, _| {
-            app.insights_service = std::sync::Arc::new(parking_lot::Mutex::new(scratch_service));
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.insights_service =
+                    std::sync::Arc::new(parking_lot::Mutex::new(scratch_service));
+            });
         });
 
         // First open the file as an ordinary built-in editor tab and wait for it to load.
         view.update_in(cx, |app, window, cx| {
             app.open_file(&path_str, None, Some(EditorType::BuiltIn), window, cx);
         });
-        let tab_id = view.read_with(cx, |app, _| {
-            let (_, tree) = app.current_tree().unwrap();
+        let tab_id = view.read_with(cx, |app, cx| {
+            let (_, tree) = app.current_tree(cx).unwrap();
             tree.all_panes()
                 .into_iter()
                 .flat_map(|p| p.tabs.iter())
@@ -386,12 +424,17 @@ mod tests {
         });
         eventually(cx, "ordinary editor loaded", |cx| {
             view.read_with(cx, |app, cx| {
-                app.editors.get(&tab_id).is_some_and(|ed| !ed.read(cx).text(cx).is_empty())
+                app.core
+                    .read(cx)
+                    .editors
+                    .get(&tab_id)
+                    .is_some_and(|ed| !ed.read(cx).text(cx).is_empty())
             })
         });
 
         // Make an unsaved edit in that ordinary buffer.
-        let editor = view.read_with(cx, |app, _| app.editors.get(&tab_id).unwrap().clone());
+        let editor =
+            view.read_with(cx, |app, cx| app.core.read(cx).editors.get(&tab_id).unwrap().clone());
         editor.update_in(cx, |ed, window, cx| ed.focus(window, cx));
         cx.run_until_parked();
         cx.simulate_input("unsaved ");
@@ -410,8 +453,8 @@ mod tests {
         });
         cx.run_until_parked();
 
-        view.read_with(cx, |app, _| {
-            let (_, tree) = app.current_tree().unwrap();
+        view.read_with(cx, |app, cx| {
+            let (_, tree) = app.current_tree(cx).unwrap();
             let tabs: Vec<_> = tree
                 .all_panes()
                 .into_iter()

@@ -21,6 +21,7 @@ use tempest_core::pr::watch::{self, Action, Delivery, Feedback, Watch, WatchStor
 use tempest_core::time::{iso8601, now_ms};
 
 use super::AppView;
+use super::core::AppCore;
 use crate::session_panel::{PRS_SHOWN, WatchOption};
 
 /// How often the loop looks at what is due.
@@ -128,11 +129,11 @@ pub(super) fn pr_key(url: &str) -> String {
     review::canonical_pr_url(url).unwrap_or_else(|| url.to_owned())
 }
 
-impl AppView {
-    pub(super) fn start_pr_watch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+impl AppCore {
+    pub(super) fn start_pr_watch(&mut self, cx: &mut Context<Self>) {
         let path = WatchStore::file(&self.paths);
         self.pr_watch = WatchStore::empty(path.clone());
-        let task = cx.spawn_in(window, async move |this, cx| {
+        let task = cx.spawn(async move |this, cx| {
             let mut store =
                 cx.background_executor().spawn(async move { WatchStore::load(path) }).await;
             let loaded = this.update(cx, |this, cx| {
@@ -173,7 +174,7 @@ impl AppView {
             }
             loop {
                 cx.background_executor().timer(TICK).await;
-                if this.update_in(cx, |this, window, cx| this.poll_prs(window, cx)).is_err() {
+                if this.update(cx, |this, cx| this.poll_prs(cx)).is_err() {
                     break;
                 }
             }
@@ -181,31 +182,49 @@ impl AppView {
         self._tasks.push(task);
     }
 
-    /// The pull requests the panel lists for the selected worktree, as
-    /// it orders them: those it shows, then those behind "Show more".
-    fn selected_prs(&self) -> (Vec<String>, Vec<String>) {
-        let Some(path) = self.selected.as_deref() else {
-            return Default::default();
-        };
-        let known = self.session.as_ref().and_then(|session| session.pr_state(path));
-        let mut urls: Vec<String> = Vec::new();
-        let listed = self.panel_prs.get(path).into_iter().flatten();
-        for url in known.map(|known| &known.pr_url).into_iter().chain(listed) {
-            let url = pr_key(url);
-            if !urls.contains(&url) && !self.pr_watch.get(&url).dismissed {
-                urls.push(url);
+    /// The pull requests the Session panel lists for every visible window
+    /// that currently shows its panel: those shown, then those behind
+    /// "Show more".
+    fn visible_panel_prs(&self, cx: &gpui_kit::App) -> (Vec<String>, Vec<String>) {
+        let mut shown = Vec::new();
+        let mut rest = Vec::new();
+        for record in &self.windows {
+            let Some(view) = record.view.upgrade() else {
+                continue;
+            };
+            let v = view.read(cx);
+            if !v.session_panel_visible || v.is_window_covered() {
+                continue;
+            }
+            let Some(path) = v.selected.as_deref() else {
+                continue;
+            };
+            let known = self.session.as_ref().and_then(|session| session.pr_state(path));
+            let mut urls: Vec<String> = Vec::new();
+            let listed = self.panel_prs.get(path).into_iter().flatten();
+            for url in known.map(|known| &known.pr_url).into_iter().chain(listed) {
+                let url = pr_key(url);
+                if !urls.contains(&url) && !self.pr_watch.get(&url).dismissed {
+                    urls.push(url);
+                }
+            }
+            let tail = urls.split_off(urls.len().min(PRS_SHOWN));
+            for url in urls {
+                if !shown.contains(&url) {
+                    shown.push(url);
+                }
+            }
+            for url in tail {
+                if !shown.contains(&url) && !rest.contains(&url) {
+                    rest.push(url);
+                }
             }
         }
-        let rest = urls.split_off(urls.len().min(PRS_SHOWN));
-        (urls, rest)
+        (shown, rest)
     }
 
-    fn poll_prs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (shown, rest) = if self.session_panel_visible && !self.is_window_covered() {
-            self.selected_prs()
-        } else {
-            Default::default()
-        };
+    fn poll_prs(&mut self, cx: &mut Context<Self>) {
+        let (shown, rest) = self.visible_panel_prs(cx);
         let watched: Vec<String> = self
             .pr_watch
             .prs
@@ -242,12 +261,12 @@ impl AppView {
             }
         }
         for url in due {
-            self.poll_pr(url, window, cx);
+            self.poll_pr(url, cx);
         }
     }
 
     /// Ask GitHub about one pull request now, and act on the answer.
-    pub(super) fn poll_pr(&mut self, url: String, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn poll_pr(&mut self, url: String, cx: &mut Context<Self>) {
         let Some((owner, repo, number)) = review::parse_pr_reference(&url) else {
             return;
         };
@@ -258,7 +277,7 @@ impl AppView {
         let with_feedback = self.pr_watch.get(&url).auto_fix;
         let viewer = self.pr_viewer.clone();
         let tools = self.pr_tools();
-        cx.spawn_in(window, async move |this, cx| {
+        cx.spawn(async move |this, cx| {
             let fetched = cx
                 .background_executor()
                 .spawn(async move {
@@ -268,7 +287,7 @@ impl AppView {
                     (viewer, fetched)
                 })
                 .await;
-            let _ = this.update_in(cx, |this, window, cx| {
+            let _ = this.update(cx, |this, cx| {
                 let (viewer, fetched) = fetched;
                 if viewer.is_some() {
                     this.pr_viewer = viewer;
@@ -283,7 +302,7 @@ impl AppView {
                         this.pr_work.unreadable.remove(&url);
                         this.pr_statuses
                             .insert(url.clone(), (Instant::now(), Some(detail.clone())));
-                        this.act_on_pr(&url, &detail, feedback.as_ref(), window, cx);
+                        this.act_on_pr(&url, &detail, feedback.as_ref(), cx);
                     }
                     Err(_) => {
                         this.pr_work.unreadable.insert(url.clone());
@@ -303,7 +322,6 @@ impl AppView {
         url: &str,
         detail: &Detail,
         feedback: Option<&Feedback>,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if !self.pr_watch.prs.get(url).is_some_and(Watch::is_active) {
@@ -321,12 +339,10 @@ impl AppView {
         for action in actions {
             match action {
                 Action::Tell { message, delivery } => tells.push((message, delivery)),
-                Action::Merge { head_oid } => {
-                    self.merge_when_ready(url, detail, head_oid, window, cx)
-                }
+                Action::Merge { head_oid } => self.merge_when_ready(url, detail, head_oid, cx),
                 Action::Archive { delete_branch } => {
                     if self.pr_work.archiving.insert(url.to_owned()) {
-                        self.auto_archive(url, &watch, detail, delete_branch, window, cx)
+                        self.auto_archive(url, &watch, detail, delete_branch, cx)
                     }
                 }
             }
@@ -463,14 +479,13 @@ impl AppView {
         url: &str,
         detail: &Detail,
         head_oid: String,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let tools = self.pr_tools();
         let (owner, repo, number) = (detail.owner.clone(), detail.repo.clone(), detail.number);
         let url = url.to_owned();
         self.notice = Some(format!("Merging #{number}: its checks pass…"));
-        cx.spawn_in(window, async move |this, cx| {
+        cx.spawn(async move |this, cx| {
             let merged = {
                 let head_oid = head_oid.clone();
                 cx.background_executor()
@@ -480,7 +495,7 @@ impl AppView {
                     })
                     .await
             };
-            let _ = this.update_in(cx, |this, window, cx| {
+            let _ = this.update(cx, |this, cx| {
                 match merged {
                     Ok(()) => {
                         this.pr_work.merge_failures.remove(&url);
@@ -511,7 +526,7 @@ impl AppView {
                     }
                 }
                 // Seen merged, or as it is now, at once.
-                this.poll_pr(url, window, cx);
+                this.poll_pr(url, cx);
                 cx.notify();
             });
         })
@@ -535,7 +550,6 @@ impl AppView {
         watch: &Watch,
         detail: &Detail,
         delete_branch: bool,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let url = url.to_owned();
@@ -569,7 +583,7 @@ impl AppView {
         let vcs = self.worktree_vcs(&path);
         let head_oid = detail.head_ref_oid.clone();
         let head_branch = detail.head_ref_name.clone();
-        cx.spawn_in(window, async move |this, cx| {
+        cx.spawn(async move |this, cx| {
             let (blocker, current, deletable) = {
                 let folder = PathBuf::from(&path);
                 cx.background_executor()
@@ -581,7 +595,7 @@ impl AppView {
                     })
                     .await
             };
-            let _ = this.update_in(cx, |this, window, cx| {
+            let _ = this.update(cx, |this, cx| {
                 // Only the worktree whose branch the pull request is.
                 let Some(current) = current else {
                     let why = "its branch could not be read";
@@ -599,7 +613,7 @@ impl AppView {
                 this.pr_work.archiving.remove(&url);
                 this.finish_pr(&url, cx);
                 this.notice = Some(format!("#{number} is done: archiving {}.", worktree.name));
-                this.archive_worktree_now(worktree, branch, None, window, cx);
+                this.archive_worktree_now(worktree, branch, None, cx);
             });
         })
         .detach();
@@ -636,6 +650,16 @@ impl AppView {
         }
     }
 
+    /// Whether a pull request is known to be merged or closed.
+    pub(super) fn pr_is_done(&self, url: &str) -> bool {
+        self.pr_statuses
+            .get(&pr_key(url))
+            .and_then(|(_, detail)| detail.as_ref())
+            .is_some_and(|detail| matches!(detail.state, DetailState::Merged | DetailState::Closed))
+    }
+}
+
+impl AppView {
     // --- What the panel's menus do ---
 
     pub(super) fn set_pr_watch_option(
@@ -643,56 +667,60 @@ impl AppView {
         url: &str,
         option: WatchOption,
         on: bool,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let url = &pr_key(url);
+        let url = pr_key(url);
         // Who auto-fix tells, and which worktree is archived: the panel's.
-        let agent = self.session_panel_agent_terminal();
+        let agent = self.session_panel_agent_terminal(cx);
         let worktree = self.selected.clone();
-        let watch = self.pr_watch.entry(url);
-        match option {
-            WatchOption::AutoFix => {
-                self.pr_work.bump_fix_generation(url);
-                if on {
-                    watch.enable_auto_fix(agent, iso8601(now_ms()));
-                    self.pr_work.fix_trouble.remove(url);
-                } else {
-                    watch.auto_fix = false;
+        self.core.update(cx, |core, cx| {
+            let watch = core.pr_watch.entry(&url);
+            match option {
+                WatchOption::AutoFix => {
+                    core.pr_work.bump_fix_generation(&url);
+                    if on {
+                        watch.enable_auto_fix(agent, iso8601(now_ms()));
+                        core.pr_work.fix_trouble.remove(&url);
+                    } else {
+                        watch.auto_fix = false;
+                    }
                 }
+                WatchOption::MergeWhenReady => {
+                    watch.merge_when_ready = on;
+                    watch.merge_tried = None;
+                }
+                WatchOption::AutoArchive => watch.auto_archive = on,
             }
-            WatchOption::MergeWhenReady => {
-                watch.merge_when_ready = on;
-                watch.merge_tried = None;
+            if watch.worktree_path.is_none() {
+                watch.worktree_path = worktree;
             }
-            WatchOption::AutoArchive => watch.auto_archive = on,
-        }
-        if watch.worktree_path.is_none() {
-            watch.worktree_path = worktree;
-        }
-        if on {
-            watch.finished = false;
-            self.pr_work.archive_put_off.remove(url);
-            self.pr_work.merge_failures.remove(url);
-        }
-        self.save_pr_watch(cx);
-        if on {
-            self.poll_pr(url.to_owned(), window, cx);
-        }
-        cx.notify();
+            if on {
+                watch.finished = false;
+                core.pr_work.archive_put_off.remove(&url);
+                core.pr_work.merge_failures.remove(&url);
+            }
+            core.save_pr_watch(cx);
+            if on {
+                core.poll_pr(url, cx);
+            }
+            cx.notify();
+        });
     }
 
     pub(super) fn dismiss_pr(&mut self, url: &str, cx: &mut Context<Self>) {
         let url = pr_key(url);
-        self.pr_work.bump_fix_generation(&url);
-        let watch = self.pr_watch.entry(&url);
-        watch.dismissed = true;
-        // A dismissed pull request is no longer acted on either.
-        watch.auto_fix = false;
-        watch.merge_when_ready = false;
-        watch.auto_archive = false;
-        self.save_pr_watch(cx);
-        cx.notify();
+        self.core.update(cx, |core, cx| {
+            core.pr_work.bump_fix_generation(&url);
+            let watch = core.pr_watch.entry(&url);
+            watch.dismissed = true;
+            // A dismissed pull request is no longer acted on either.
+            watch.auto_fix = false;
+            watch.merge_when_ready = false;
+            watch.auto_archive = false;
+            core.save_pr_watch(cx);
+            cx.notify();
+        });
     }
 
     /// Convert to draft, or mark ready for review.
@@ -700,15 +728,16 @@ impl AppView {
         &mut self,
         url: &str,
         draft: bool,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some((owner, repo, number)) = review::parse_pr_reference(url) else {
             return;
         };
-        let tools = self.pr_tools();
+        let tools = self.core.read(cx).pr_tools();
         let url = url.to_owned();
-        cx.spawn_in(window, async move |this, cx| {
+        let core = self.core.clone();
+        cx.spawn(async move |_this, cx| {
             let done = cx
                 .background_executor()
                 .spawn(async move {
@@ -719,13 +748,14 @@ impl AppView {
                     }
                 })
                 .await;
-            let _ = this.update_in(cx, |this, window, cx| {
-                this.notice = Some(match done {
+            core.update(cx, |core, cx| {
+                core.notice = Some(match done {
                     Ok(()) if draft => format!("#{number} is a draft."),
                     Ok(()) => format!("#{number} is ready for review."),
                     Err(error) => error,
                 });
-                this.poll_pr(url, window, cx);
+                core.poll_pr(url, cx);
+                cx.notify();
             });
         })
         .detach();
@@ -743,14 +773,6 @@ impl AppView {
         };
         self.pending_review = Some(pr);
         self.set_code_review_open(true, window, cx);
-    }
-
-    /// Whether a pull request is known to be merged or closed.
-    pub(super) fn pr_is_done(&self, url: &str) -> bool {
-        self.pr_statuses
-            .get(&pr_key(url))
-            .and_then(|(_, detail)| detail.as_ref())
-            .is_some_and(|detail| matches!(detail.state, DetailState::Merged | DetailState::Closed))
     }
 }
 

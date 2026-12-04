@@ -10,13 +10,17 @@
 //! it off the main thread.
 
 use std::collections::{BTreeMap, HashMap};
+use std::fs::{self, OpenOptions};
+use std::io;
+#[cfg(unix)]
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::config::{Paths, home_dir, read_json, to_pretty_json, write_atomic};
-use crate::pr::{Tools, parse_github_remote};
+use crate::config::{Paths, home_dir, to_pretty_json, write_atomic};
+use crate::pr::Tools;
 use crate::vcs::{Output, VcsError};
 
 /// Maximum length of a generated worktree or branch name for an issue.
@@ -318,27 +322,30 @@ pub fn issue_agent_prompt(issue: &IssueDetail) -> String {
     )
 }
 
-/// Prefill a pull-request description with `Closes #n` (or `Closes owner/repo#n`
-/// for a cross-repository issue) unless `existing_body` already contains a
-/// closing keyword referencing that issue.
+/// Prefill a pull-request description with `Closes #n` (when the issue is known
+/// to belong to `repo_origin_slug`) or `Closes owner/repo#n` (for cross-repo
+/// issues or when the repository's origin slug is unknown) unless
+/// `existing_body` already contains a closing keyword referencing that issue.
 pub fn prefill_pr_body(
     existing_body: &str,
     issue: &LinkedIssue,
     repo_origin_slug: Option<&str>,
 ) -> String {
-    let cross_repo = match (&issue.repo_slug, repo_origin_slug) {
-        (Some(issue_slug), Some(origin_slug))
-            if !issue_slug.is_empty() && !issue_slug.eq_ignore_ascii_case(origin_slug) =>
-        {
-            Some(issue_slug.as_str())
-        }
-        _ => None,
+    let issue_slug = issue.repo_slug.as_deref().filter(|s| !s.is_empty());
+    let qualified = match (issue_slug, repo_origin_slug) {
+        (Some(slug), Some(origin_slug)) if slug.eq_ignore_ascii_case(origin_slug) => None,
+        (Some(slug), _) => Some(slug),
+        (None, _) => None,
     };
-    let target = match cross_repo {
+    let target = match qualified {
         Some(slug) => format!("{slug}#{}", issue.number),
         None => format!("#{}", issue.number),
     };
-    if body_already_closes(existing_body, issue.number, cross_repo) {
+    if body_already_closes(existing_body, issue.number, qualified)
+        || (qualified.is_none()
+            && issue_slug
+                .is_some_and(|slug| body_already_closes(existing_body, issue.number, Some(slug))))
+    {
         return existing_body.to_owned();
     }
     let closing = format!("Closes {target}");
@@ -428,22 +435,7 @@ impl GithubIssueProvider {
     }
 
     fn origin_slug(&self, repo_path: &Path) -> Result<String, String> {
-        let output = self
-            .tools
-            .git
-            .output(&["remote", "get-url", "origin"], repo_path)
-            .map_err(|error| format!("Could not get git remote: {error}"))?;
-        if output.code != 0 {
-            let said = output.stderr.trim();
-            return Err(if said.is_empty() {
-                "Could not get git remote 'origin'.".to_owned()
-            } else {
-                format!("Could not get git remote: {said}")
-            });
-        }
-        let remote = output.stdout.trim();
-        parse_github_remote(remote)
-            .ok_or_else(|| format!("Could not parse GitHub remote from '{remote}'"))
+        crate::pr::origin_slug_result(&self.tools, repo_path)
     }
 
     fn run_gh(&self, args: &[&str]) -> Result<Output, String> {
@@ -639,21 +631,120 @@ pub struct IssueLinkStore {
     links: BTreeMap<String, LinkedIssue>,
 }
 
+/// Exclusive advisory lock on `issue-links.json.lock` so concurrent writers
+/// (CLI, MCP, app) serialize read-modify-write updates without losing entries.
+struct LinkFileLock {
+    _file: fs::File,
+}
+
+impl LinkFileLock {
+    fn acquire(target_file: &Path) -> io::Result<Self> {
+        if let Some(parent) = target_file.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut lock_name = target_file.as_os_str().to_os_string();
+        lock_name.push(".lock");
+        let lock_path = PathBuf::from(lock_name);
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)?;
+        #[cfg(unix)]
+        {
+            loop {
+                let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+                if rc == 0 {
+                    break;
+                }
+                let err = io::Error::last_os_error();
+                if err.kind() != io::ErrorKind::Interrupted {
+                    return Err(err);
+                }
+            }
+        }
+        Ok(Self { _file: file })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for LinkFileLock {
+    fn drop(&mut self) {
+        unsafe {
+            libc::flock(self._file.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
 impl IssueLinkStore {
+    /// Load for read-only display. Returns an empty map if the file is missing
+    /// or unreadable; mutations must use [`Self::update`] / [`Self::try_load_from`]
+    /// so a corrupt or unreadable file is never overwritten with an empty map.
     pub fn load(paths: &Paths) -> Self {
         Self::load_from(paths.issue_links_file())
     }
 
     pub fn load_from(file: PathBuf) -> Self {
-        let mut links = BTreeMap::new();
-        if let Some(Value::Object(map)) = read_json(&file) {
-            for (path, value) in map {
-                if let Ok(issue) = serde_json::from_value::<LinkedIssue>(value) {
-                    links.insert(path, issue);
-                }
+        Self::try_load_from(file.clone()).unwrap_or_else(|_| Self { file, links: BTreeMap::new() })
+    }
+
+    /// Load strictly: returns an empty map only when the file does not exist
+    /// (`NotFound`). I/O errors or corrupt JSON return `Err` so callers fail
+    /// closed instead of overwriting existing links.
+    pub fn try_load_from(file: PathBuf) -> Result<Self, String> {
+        let raw = match fs::read_to_string(&file) {
+            Ok(text) => text,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(Self { file, links: BTreeMap::new() });
             }
+            Err(error) => return Err(format!("could not read {}: {error}", file.display())),
+        };
+        let parsed: Value = serde_json::from_str(&raw)
+            .map_err(|error| format!("corrupt {}: {error}", file.display()))?;
+        let Some(map) = parsed.as_object() else {
+            return Err(format!("corrupt {}: expected JSON object", file.display()));
+        };
+        let mut links = BTreeMap::new();
+        for (path, value) in map {
+            let issue = serde_json::from_value::<LinkedIssue>(value.clone()).map_err(|error| {
+                format!("corrupt entry for {path:?} in {}: {error}", file.display())
+            })?;
+            links.insert(path.clone(), issue);
         }
-        Self { file, links }
+        Ok(Self { file, links })
+    }
+
+    /// Perform a locked, fail-closed read-modify-write update on
+    /// `issue-links.json`. Saves only when `f` returns `true`.
+    pub fn update_if_changed(
+        paths: &Paths,
+        f: impl FnOnce(&mut Self) -> bool,
+    ) -> Result<bool, String> {
+        let file = paths.issue_links_file();
+        let _lock = LinkFileLock::acquire(&file)
+            .map_err(|error| format!("could not lock {}: {error}", file.display()))?;
+        let mut store = Self::try_load_from(file)?;
+        let changed = f(&mut store);
+        if changed {
+            store
+                .save()
+                .map_err(|error| format!("could not write {}: {error}", store.file.display()))?;
+        }
+        Ok(changed)
+    }
+
+    /// Perform a locked, fail-closed read-modify-write update on `issue-links.json`.
+    pub fn update<R>(paths: &Paths, f: impl FnOnce(&mut Self) -> R) -> Result<R, String> {
+        let file = paths.issue_links_file();
+        let _lock = LinkFileLock::acquire(&file)
+            .map_err(|error| format!("could not lock {}: {error}", file.display()))?;
+        let mut store = Self::try_load_from(file)?;
+        let out = f(&mut store);
+        store
+            .save()
+            .map_err(|error| format!("could not write {}: {error}", store.file.display()))?;
+        Ok(out)
     }
 
     pub fn get(&self, worktree_path: &str) -> Option<&LinkedIssue> {
@@ -828,8 +919,18 @@ mod tests {
             prefill_pr_body("Summary of changes.\n", &issue, Some("owner/repo")),
             "Summary of changes.\n\nCloses #42"
         );
-        // Cross-repo issue uses owner/repo#n.
+        // Cross-repo / fork issue uses owner/repo#n.
         assert_eq!(prefill_pr_body("", &issue, Some("other/repo")), "Closes owner/repo#42");
+        // Unknown repository origin keeps qualified owner/repo#n rather than
+        // dropping to bare #n (which could close the wrong issue in a fork).
+        assert_eq!(prefill_pr_body("", &issue, None), "Closes owner/repo#42");
+        assert_eq!(
+            prefill_pr_body("Closes owner/repo#42", &issue, Some("owner/repo")),
+            "Closes owner/repo#42"
+        );
+        // Issue without repo_slug uses bare #n.
+        let bare_issue = LinkedIssue { repo_slug: None, ..issue.clone() };
+        assert_eq!(prefill_pr_body("", &bare_issue, None), "Closes #42");
         // Existing closing keywords are not duplicated.
         for existing in ["Fixes #42", "This resolves #42.", "closed: #42", "Details\n\nCloses #42"]
         {
@@ -921,5 +1022,95 @@ exit 1
         assert!(reloaded.remove("/wt/new"));
         reloaded.save().unwrap();
         assert_eq!(IssueLinkStore::load(&paths).get("/wt/new"), None);
+    }
+
+    #[test]
+    fn issue_link_store_serializes_concurrent_updates_and_preserves_corrupt_file() {
+        let (_guard, root) = scratch();
+        let paths = Paths::new(&root);
+
+        // Concurrent overlapping writers must never lose each other's entries.
+        std::thread::scope(|scope| {
+            for idx in 1u64..=12 {
+                let paths = paths.clone();
+                scope.spawn(move || {
+                    IssueLinkStore::update(&paths, |store| {
+                        store.set(
+                            &format!("/wt/issue-{idx}"),
+                            LinkedIssue {
+                                source: IssueSource::Github,
+                                number: idx,
+                                title: format!("Issue {idx}"),
+                                url: format!("https://github.com/o/r/issues/{idx}"),
+                                repo_slug: Some("o/r".into()),
+                            },
+                        );
+                    })
+                    .unwrap();
+                });
+            }
+        });
+        let loaded = IssueLinkStore::try_load_from(paths.issue_links_file()).unwrap();
+        assert_eq!(loaded.all().len(), 12, "all 12 concurrent updates must survive");
+        for idx in 1u64..=12 {
+            assert_eq!(loaded.get(&format!("/wt/issue-{idx}")).map(|i| i.number), Some(idx));
+        }
+
+        // Corrupt JSON must fail closed and NOT be overwritten with `{}`.
+        let bad_bytes = "{not valid json";
+        fs::write(paths.issue_links_file(), bad_bytes).unwrap();
+        let err = IssueLinkStore::update(&paths, |store| {
+            store.set(
+                "/wt/new",
+                LinkedIssue {
+                    source: IssueSource::Github,
+                    number: 99,
+                    title: "Nope".into(),
+                    url: "https://github.com/o/r/issues/99".into(),
+                    repo_slug: Some("o/r".into()),
+                },
+            );
+        })
+        .expect_err("corrupt issue-links.json must refuse update");
+        assert!(err.contains("corrupt"), "unexpected error: {err}");
+        assert_eq!(
+            fs::read_to_string(paths.issue_links_file()).unwrap(),
+            bad_bytes,
+            "corrupt file must be left intact"
+        );
+    }
+
+    #[test]
+    fn github_provider_discovers_origin_in_non_colocated_jj_repo() {
+        if !crate::vcs::test_support::has("jj") {
+            return;
+        }
+        let (_guard, root) = scratch();
+        let repo = root.join("jj-app");
+        fs::create_dir_all(&repo).unwrap();
+        sh(&repo, "jj git init --no-colocate");
+        sh(&repo, "jj git remote add origin https://github.com/acme/jj-app.git");
+        assert!(!repo.join(".git").exists(), "must be non-colocated jj");
+
+        let gh = root.join("gh");
+        fs::write(
+            &gh,
+            "#!/bin/sh\necho '{\"number\":3,\"title\":\"JJ issue\",\"body\":\"\",\"url\":\"https://github.com/acme/jj-app/issues/3\",\"state\":\"OPEN\",\"author\":{\"login\":\"me\"},\"labels\":[]}'\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let config =
+            AppConfig { gh_path: Some(gh.to_string_lossy().into_owned()), ..Default::default() };
+        let provider = GithubIssueProvider::new(Tools::new(&config, &PathResolver::default()));
+        let detail = provider
+            .fetch_issue(
+                &repo,
+                &IssueRef { source: IssueSource::Github, repo_slug: None, number: 3 },
+            )
+            .unwrap();
+        assert_eq!(detail.repo_slug, "acme/jj-app");
+        assert_eq!(detail.title, "JJ issue");
     }
 }

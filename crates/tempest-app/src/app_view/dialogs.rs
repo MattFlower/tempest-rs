@@ -861,9 +861,6 @@ impl AppView {
                                 this.worktrees.insert(repo_id, worktrees);
                                 this.issue_links
                                     .insert(created.worktree.path.clone(), detail.to_linked());
-                                if this.dialog.as_ref().is_some_and(|s| s.id == dialog_id) {
-                                    this.dialog = None;
-                                }
                                 if start_agent {
                                     let tab =
                                         tempest_core::pane::default_worktree_tab(Some(agent_kind));
@@ -880,8 +877,31 @@ impl AppView {
                                         ),
                                     );
                                     this.save_tree(&created.worktree.path, cx);
+                                } else if this
+                                    .config
+                                    .default_pane_kind
+                                    .is_some_and(tempest_core::types::PaneTabKind::is_agent)
+                                {
+                                    // The user unchecked "Start agent" — seed a shell
+                                    // tab so selecting the new worktree does not
+                                    // auto-launch the default agent anyway.
+                                    let tab = tempest_core::pane::default_worktree_tab(Some(
+                                        tempest_core::types::PaneTabKind::Shell,
+                                    ));
+                                    this.trees.insert(
+                                        created.worktree.path.clone(),
+                                        tempest_core::pane::PaneNode::Leaf(
+                                            tempest_core::pane::Pane::new(Some(tab)),
+                                        ),
+                                    );
+                                    this.save_tree(&created.worktree.path, cx);
                                 }
-                                this.select_worktree(&created.worktree.path, window, cx);
+                                let same_dialog =
+                                    this.dialog.as_ref().is_some_and(|s| s.id == dialog_id);
+                                if same_dialog {
+                                    this.dialog = None;
+                                    this.select_worktree(&created.worktree.path, window, cx);
+                                }
                                 this.notice = created.notice();
                                 cx.notify();
                             }
@@ -5674,6 +5694,17 @@ mod tests {
         std::fs::write(scratch.repo.join("pr-only.txt"), "pr\n").unwrap();
         crate::app_view::test_support::git(&scratch.repo, &["add", "pr-only.txt"]);
         crate::app_view::test_support::git(&scratch.repo, &["commit", "-q", "-m", "pr commit"]);
+        let pr_oid = String::from_utf8(
+            std::process::Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&scratch.repo)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_owned();
         crate::app_view::test_support::git(
             &scratch.repo,
             &["push", "-q", "origin", "HEAD:refs/pull/7/head"],
@@ -5704,21 +5735,23 @@ mod tests {
         let gh = root.join("gh");
         std::fs::write(
             &gh,
-            r#"#!/bin/sh
+            format!(
+                r#"#!/bin/sh
 if [ "$1" = "issue" ] && [ "$2" = "list" ]; then
-  echo '[{"number":42,"title":"Fix login timeout","url":"https://github.com/owner/repo/issues/42","author":{"login":"alice"},"labels":[{"name":"bug"}],"updatedAt":"2026-12-03T10:00:00Z"}]'
+  echo '[{{"number":42,"title":"Fix login timeout","url":"https://github.com/owner/repo/issues/42","author":{{"login":"alice"}},"labels":[{{"name":"bug"}}],"updatedAt":"2026-12-03T10:00:00Z"}}]'
   exit 0
 fi
 if [ "$1" = "issue" ] && [ "$2" = "view" ]; then
-  echo '{"number":42,"title":"Fix login timeout","body":"Times out after 5s","url":"https://github.com/owner/repo/issues/42","state":"OPEN","author":{"login":"alice"},"labels":[{"name":"bug"}]}'
+  echo '{{"number":42,"title":"Fix login timeout","body":"Times out after 5s","url":"https://github.com/owner/repo/issues/42","state":"OPEN","author":{{"login":"alice"}},"labels":[{{"name":"bug"}}]}}'
   exit 0
 fi
 if [ "$1" = "pr" ] && [ "$2" = "view" ]; then
-  echo '{"title":"Add health check","headRefName":"pr-7-head","url":"https://github.com/owner/repo/pull/7"}'
+  echo '{{"title":"Add health check","headRefName":"pr-7-head","headRefOid":"{pr_oid}","url":"https://github.com/owner/repo/pull/7","isCrossRepository":false}}'
   exit 0
 fi
 exit 1
-"#,
+"#
+            ),
         )
         .unwrap();
         std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -5893,5 +5926,137 @@ exit 1
         assert!(args_text.contains("GitHub issue owner/repo#43"), "{args_text}");
         assert!(args_text.contains("quoted issue content"), "{args_text}");
         assert!(args_text.contains("> Retry transient errors"), "{args_text}");
+    }
+
+    #[gpui_kit::test]
+    fn from_issue_unchecked_start_agent_does_not_launch_default_agent_and_dismissed_dialog_does_not_steal_selection(
+        cx: &mut TestAppContext,
+    ) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let root = scratch.config.parent().unwrap().to_path_buf();
+        let wt_root = root.join("worktrees");
+
+        crate::app_view::test_support::git(
+            &scratch.repo,
+            &["remote", "add", "origin", "https://github.com/owner/repo.git"],
+        );
+
+        let agent_ran = root.join("claude-ran");
+        let standin = root.join("standin-claude.sh");
+        std::fs::write(&standin, format!("#!/bin/sh\ntouch '{}'\n", agent_ran.display())).unwrap();
+        std::fs::set_permissions(&standin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let gate = root.join("gh-gate");
+        let gh = root.join("gh");
+        std::fs::write(
+            &gh,
+            format!(
+                r#"#!/bin/sh
+if [ "$1" = "issue" ] && [ "$2" = "list" ]; then
+  echo '[]'
+  exit 0
+fi
+if [ "$1" = "issue" ] && [ "$2" = "view" ]; then
+  if [ "$3" = "50" ]; then
+    echo '{{"number":50,"title":"No agent please","body":"Just shell","url":"https://github.com/owner/repo/issues/50","state":"OPEN","author":{{"login":"alice"}},"labels":[]}}'
+    exit 0
+  fi
+  if [ "$3" = "51" ]; then
+    i=0
+    while [ ! -f '{gate}' ] && [ "$i" -lt 250 ]; do sleep 0.02; i=$((i + 1)); done
+    echo '{{"number":51,"title":"Slow issue","body":"Delayed","url":"https://github.com/owner/repo/issues/51","state":"OPEN","author":{{"login":"alice"}},"labels":[]}}'
+    exit 0
+  fi
+fi
+exit 1
+"#,
+                gate = gate.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        view.update(cx, |app, cx| {
+            app.change_config(
+                |c| {
+                    c.worktree_root = wt_root.to_string_lossy().into_owned();
+                    c.gh_path = Some(gh.to_string_lossy().into_owned());
+                    c.claude_path = Some(standin.to_string_lossy().into_owned());
+                    c.default_pane_kind = Some(tempest_core::types::PaneTabKind::Claude);
+                },
+                cx,
+            );
+        });
+        eventually(cx, "config saved", |cx| view.read_with(cx, |app, _| !app.saving_config));
+
+        let repo = view.read_with(cx, |app, _| app.repos[0].clone());
+
+        // 1. Default pane kind is Claude, but user explicitly unchecks "Start agent".
+        view.update_in(cx, |app, window, cx| {
+            app.open_new_worktree(&repo.id, window, cx);
+            app.set_new_worktree_mode(NewWorktreeMode::Issue, window, cx);
+            if let Some(DialogState { dialog: Dialog::New { from, .. }, .. }) = &mut app.dialog {
+                assert!(from.start_agent, "defaults on when defaultPaneKind is Claude");
+                from.start_agent = false;
+                from.source_ref.update(cx, |input, cx| input.set_value("#50", window, cx));
+            }
+            app.submit_dialog(window, cx);
+        });
+        eventually(cx, "issue #50 created and selected", |cx| {
+            view.read_with(cx, |app, _| {
+                app.dialog.is_none()
+                    && app
+                        .selected
+                        .as_deref()
+                        .is_some_and(|p| p.ends_with("issue-50-no-agent-please"))
+            })
+        });
+        view.read_with(cx, |app, _| {
+            let pane = app.current_pane().expect("current pane");
+            assert_eq!(pane.tabs.len(), 1);
+            assert_eq!(
+                pane.tabs[0].kind,
+                tempest_core::types::PaneTabKind::Shell,
+                "unchecking start_agent must open a shell instead of default Claude"
+            );
+        });
+        assert!(!agent_ran.exists(), "stand-in claude must not have launched");
+
+        // 2. Submit slow issue #51, then dismiss the dialog via Escape before
+        //    `gh` finishes. Selection must stay on issue #50 even after #51 finishes.
+        let stayed_on = view.read_with(cx, |app, _| app.selected.clone().unwrap());
+        view.update_in(cx, |app, window, cx| {
+            app.open_new_worktree(&repo.id, window, cx);
+            app.set_new_worktree_mode(NewWorktreeMode::Issue, window, cx);
+            if let Some(DialogState { dialog: Dialog::New { from, .. }, .. }) = &mut app.dialog {
+                from.start_agent = false;
+                from.source_ref.update(cx, |input, cx| input.set_value("#51", window, cx));
+            }
+            app.submit_dialog(window, cx);
+        });
+        // Dismiss dialog while `gh` is blocked on `gate` (use close_dialog
+        // directly because simulate_keystrokes calls run_until_parked, which
+        // would wait for the gated background `gh` process).
+        view.update_in(cx, |app, window, cx| app.close_dialog(window, cx));
+        view.read_with(cx, |app, _| assert!(app.dialog.is_none(), "dialog dismissed"));
+
+        // Unblock `gh` and wait for worktree #51 to appear in the sidebar list.
+        std::fs::write(&gate, "go").unwrap();
+        eventually(cx, "issue #51 added in background without stealing selection", |cx| {
+            view.read_with(cx, |app, _| {
+                app.worktrees
+                    .get(&repo.id)
+                    .is_some_and(|list| list.iter().any(|w| w.name == "issue-51-slow-issue"))
+            })
+        });
+        view.read_with(cx, |app, _| {
+            assert_eq!(
+                app.selected.as_deref(),
+                Some(stayed_on.as_str()),
+                "dismissed dialog must not steal selection when background creation finishes"
+            );
+        });
     }
 }

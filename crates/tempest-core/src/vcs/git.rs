@@ -156,6 +156,33 @@ impl VcsProvider for GitProvider {
         self.run(args, &self.repo_path).map(drop)
     }
 
+    fn create_worktree_at_ref(
+        &self,
+        _name: &str,
+        at_path: &Path,
+        branch: &str,
+        start_point: &str,
+        head_oid: &str,
+    ) -> Result<(), VcsError> {
+        let full_branch = format!("refs/heads/{branch}");
+        let at_path_str = path_str(at_path);
+        if self.ref_exists(&full_branch)? {
+            let rev = format!("{full_branch}^{{commit}}");
+            let existing = self.run(&["rev-parse", "--verify", &rev], &self.repo_path)?;
+            let existing_oid = existing.trim();
+            if !existing_oid.eq_ignore_ascii_case(head_oid) {
+                return Err(VcsError::new(format!(
+                    "Local branch '{branch}' already exists at a different commit ({}); refusing to overwrite it.",
+                    &existing_oid[..existing_oid.len().min(12)]
+                )));
+            }
+            self.run(&["worktree", "add", at_path_str, branch], &self.repo_path).map(drop)
+        } else {
+            self.run(&["worktree", "add", at_path_str, "-b", branch, start_point], &self.repo_path)
+                .map(drop)
+        }
+    }
+
     fn list_worktrees(&self, _worktree_root: &Path) -> Result<Vec<WorktreeEntry>, VcsError> {
         self.run(&["worktree", "list", "--porcelain"], &self.repo_path)
             .map(|out| parse_worktree_list(&out))

@@ -607,11 +607,11 @@ impl AppView {
                         )?;
                         let mut manager = manager.lock();
                         let created = manager
-                            .create_worktree(
+                            .create_worktree_from_pr(
                                 &repo_id,
-                                &review.worktree_name,
-                                Some(&review.branch),
-                                true,
+                                None,
+                                &review,
+                                tempest_core::worktree::CreateWorktreeOptions { run_prepare: true },
                             )
                             .map_err(|error| error.0)?;
                         let pr_url = (!review.url.is_empty()).then_some(review.url);

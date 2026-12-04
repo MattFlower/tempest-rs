@@ -84,8 +84,17 @@ pub fn created_worktree(result: &CreateWorktreeResult) -> String {
     if let Some(summary) = result.worktree_include.as_ref().and_then(|r| r.summary()) {
         lines.push(format!("  .worktreeinclude: {summary}"));
     }
+    if result.prepare_script_skipped {
+        lines.push(
+            "  note: skipped repository prepare script for pull request checkout; run it manually if you trust this PR."
+                .to_owned(),
+        );
+    }
     if let Some(error) = &result.prepare_script_error {
         lines.push(format!("  warning: {error}"));
+    }
+    for warning in &result.warnings {
+        lines.push(format!("  warning: {warning}"));
     }
     if let Some(agent) = &result.agent {
         lines.push(format!("Launched {} agent {}", agent.kind, agent.id));
@@ -322,6 +331,8 @@ mod tests {
             worktree,
             worktree_include: None,
             prepare_script_error: Some("prepare failed".into()),
+            prepare_script_skipped: false,
+            warnings: Vec::new(),
             issue: None,
             pr_url: None,
             agent: None,

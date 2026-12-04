@@ -91,8 +91,23 @@ impl SidebarTarget {
     }
 }
 
+/// Options controlling post-creation behavior when creating a worktree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CreateWorktreeOptions {
+    /// Run the repository's configured prepare script after creation.
+    /// Set to `false` for noninteractive pull-request checkouts so untrusted
+    /// PR code is never executed without explicit approval.
+    pub run_prepare: bool,
+}
+
+impl Default for CreateWorktreeOptions {
+    fn default() -> Self {
+        Self { run_prepare: true }
+    }
+}
+
 /// A created worktree, and what happened afterwards (`.worktreeinclude`
-/// copies and any prepare-script failure).
+/// copies, prepare-script outcome, and any non-fatal warnings).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CreatedWorktree {
     pub worktree: Worktree,
@@ -100,19 +115,34 @@ pub struct CreatedWorktree {
     pub include_report: Option<WorktreeIncludeReport>,
     /// The prepare script failed. The worktree exists all the same.
     pub prepare_error: Option<String>,
+    /// A repository prepare script was configured but intentionally skipped
+    /// (for example on a noninteractive pull request checkout).
+    pub prepare_skipped: bool,
+    /// Non-fatal setup warnings (for example a bookmark creation or link
+    /// persistence error).
+    pub warnings: Vec<String>,
 }
 
 impl CreatedWorktree {
-    /// A single user-facing notice combining `.worktreeinclude` and any
-    /// prepare-script failure.
+    /// A single user-facing notice combining `.worktreeinclude`, prepare-script
+    /// status, and any non-fatal setup warnings.
     pub fn notice(&self) -> Option<String> {
-        let include = self.include_report.as_ref().and_then(WorktreeIncludeReport::summary);
-        match (include, &self.prepare_error) {
-            (Some(include), Some(error)) => Some(format!("{include}\n{error}")),
-            (Some(include), None) => Some(include),
-            (None, Some(error)) => Some(error.clone()),
-            (None, None) => None,
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(include) = self.include_report.as_ref().and_then(WorktreeIncludeReport::summary)
+        {
+            parts.push(include);
         }
+        if self.prepare_skipped {
+            parts.push(
+                "Skipped repository prepare script for pull request checkout; run it manually if you trust this PR."
+                    .to_owned(),
+            );
+        }
+        if let Some(error) = &self.prepare_error {
+            parts.push(error.clone());
+        }
+        parts.extend(self.warnings.iter().cloned());
+        (!parts.is_empty()).then(|| parts.join("\n"))
     }
 }
 
@@ -489,7 +519,8 @@ impl WorktreeManager {
             .unwrap_or_default()
     }
 
-    /// Create a worktree, then run the repository's prepare script in it.
+    /// Create a worktree, copy `.worktreeinclude` files, then run the
+    /// repository's prepare script in it.
     pub fn create_worktree(
         &mut self,
         repo_id: &str,
@@ -497,10 +528,24 @@ impl WorktreeManager {
         branch: Option<&str>,
         use_existing_branch: bool,
     ) -> Result<CreatedWorktree, VcsError> {
-        // The name becomes a directory under the worktree root and the
-        // branch an argument: neither may be a path or read as an option,
-        // whoever asks (the app's dialog checks; the command line and the
-        // agents' tools come straight here).
+        self.create_worktree_with_options(
+            repo_id,
+            name,
+            branch,
+            use_existing_branch,
+            CreateWorktreeOptions::default(),
+        )
+    }
+
+    /// Like [`Self::create_worktree`], with explicit post-creation options.
+    pub fn create_worktree_with_options(
+        &mut self,
+        repo_id: &str,
+        name: &str,
+        branch: Option<&str>,
+        use_existing_branch: bool,
+        options: CreateWorktreeOptions,
+    ) -> Result<CreatedWorktree, VcsError> {
         if !is_valid_worktree_name(name) {
             return Err(VcsError::new("Name contains invalid characters"));
         }
@@ -515,19 +560,64 @@ impl WorktreeManager {
             std::fs::create_dir_all(parent).map_err(|error| VcsError::new(error.to_string()))?;
         }
         provider.create_worktree(name, &root, branch, use_existing_branch)?;
+        Ok(self.finish_created_worktree(repo_id, &repo_path, provider, name, &root, options))
+    }
 
+    /// Create a worktree checked out at a fetched pull request's verified
+    /// start point without overwriting any existing divergent local branch.
+    pub fn create_worktree_from_pr(
+        &mut self,
+        repo_id: &str,
+        name_override: Option<&str>,
+        review: &crate::pr::review::ReviewBranch,
+        options: CreateWorktreeOptions,
+    ) -> Result<CreatedWorktree, VcsError> {
+        let name =
+            name_override.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&review.worktree_name);
+        if !is_valid_worktree_name(name) {
+            return Err(VcsError::new("Name contains invalid characters"));
+        }
+        if review.branch.is_empty() || review.branch.starts_with('-') {
+            return Err(VcsError::new("That is not a branch's name"));
+        }
+        let entry = self.entry(repo_id).ok_or_else(|| VcsError::new("Repository not found"))?;
+        let repo_path = entry.repo.path.clone();
+        let provider = entry.provider.clone();
+        let root = self.worktree_root(&repo_path).join(name);
+        if let Some(parent) = root.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| VcsError::new(error.to_string()))?;
+        }
+        provider.create_worktree_at_ref(
+            name,
+            &root,
+            &review.branch,
+            &review.start_point,
+            &review.head_oid,
+        )?;
+        Ok(self.finish_created_worktree(repo_id, &repo_path, provider, name, &root, options))
+    }
+
+    fn finish_created_worktree(
+        &mut self,
+        repo_id: &str,
+        repo_path: &str,
+        provider: Arc<dyn VcsProvider>,
+        name: &str,
+        root: &Path,
+        options: CreateWorktreeOptions,
+    ) -> CreatedWorktree {
         let path = root.to_string_lossy().into_owned();
         let worktree = Worktree {
             id: stable_id(&path),
             name: name.to_owned(),
             path,
-            repo_path: repo_path.clone(),
+            repo_path: repo_path.to_owned(),
         };
         if let Some(entry) = self.entry_mut(repo_id) {
             entry.worktrees.push(worktree.clone());
         }
 
-        let settings = self.repo_settings.get(&repo_path);
+        let settings = self.repo_settings.get(repo_path);
         let include_enabled = self.config.worktree_include_disabled != Some(true)
             && settings.disable_worktree_include != Some(true);
         let include_report = if include_enabled {
@@ -539,8 +629,8 @@ impl WorktreeManager {
                 VcsType::Jj => Tool::new("jj", self.config.jj_path.clone(), self.resolver.clone()),
             };
             copy_worktree_includes(
-                Path::new(&repo_path),
-                &root,
+                Path::new(repo_path),
+                root,
                 vcs_type,
                 &vcs_tool,
                 CopyLimits::default(),
@@ -550,11 +640,24 @@ impl WorktreeManager {
         };
 
         let prepare = settings.prepare_script;
-        let prepare_error = (!prepare.trim().is_empty())
-            .then(|| run_script(&prepare, &root))
-            .filter(|result| result.exit_code != 0)
-            .map(|result| script_failure("Prepare", &result));
-        Ok(CreatedWorktree { worktree, include_report, prepare_error })
+        let has_prepare = !prepare.trim().is_empty();
+        let (prepare_error, prepare_skipped) = if !has_prepare {
+            (None, false)
+        } else if options.run_prepare {
+            let err = Some(run_script(&prepare, root))
+                .filter(|result| result.exit_code != 0)
+                .map(|result| script_failure("Prepare", &result));
+            (err, false)
+        } else {
+            (None, true)
+        };
+        CreatedWorktree {
+            worktree,
+            include_report,
+            prepare_error,
+            prepare_skipped,
+            warnings: Vec::new(),
+        }
     }
 
     /// Create a worktree for a tracked issue on a new branch named from the
@@ -572,19 +675,40 @@ impl WorktreeManager {
         let branch =
             branch_override.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&default_branch);
         let vcs_type = self.entry(repo_id).map(|e| e.provider.vcs_type());
-        let created = self.create_worktree(repo_id, name, Some(branch), false)?;
+        let mut created = self.create_worktree(repo_id, name, Some(branch), false)?;
         // For Jujutsu workspaces, create a local bookmark matching the issue
-        // branch name (best-effort so an existing bookmark never fails setup).
+        // branch name at `@` (flags must precede `--`). Report any failure as
+        // a non-fatal warning rather than failing worktree creation.
         if vcs_type == Some(VcsType::Jj) {
             let jj = Tool::new("jj", self.config.jj_path.clone(), self.resolver.clone());
-            let _ = jj.output(
-                &["bookmark", "create", "--", branch, "-r", "@"],
+            match jj.output(
+                &["bookmark", "create", "-r", "@", "--", branch],
                 Path::new(&created.worktree.path),
-            );
+            ) {
+                Ok(output) if output.code == 0 => {}
+                Ok(output) => {
+                    let detail = output.stderr.trim();
+                    created.warnings.push(if detail.is_empty() {
+                        format!(
+                            "Could not create Jujutsu bookmark '{branch}' (exit {}).",
+                            output.code
+                        )
+                    } else {
+                        format!("Could not create Jujutsu bookmark '{branch}': {detail}")
+                    });
+                }
+                Err(error) => {
+                    created
+                        .warnings
+                        .push(format!("Could not create Jujutsu bookmark '{branch}': {error}"));
+                }
+            }
         }
-        let mut links = crate::issue::IssueLinkStore::load(&self.paths);
-        links.set(&created.worktree.path, issue.to_linked());
-        let _ = links.save();
+        if let Err(error) = crate::issue::IssueLinkStore::update(&self.paths, |links| {
+            links.set(&created.worktree.path, issue.to_linked());
+        }) {
+            created.warnings.push(format!("Could not save issue link: {error}"));
+        }
         Ok(created)
     }
 
@@ -627,10 +751,9 @@ impl WorktreeManager {
         // Page previews are filed under the worktree id.
         let previews = self.paths.webpage_previews_dir();
         let _ = std::fs::rename(previews.join(&worktree.id), previews.join(&renamed.id));
-        let mut issue_links = crate::issue::IssueLinkStore::load(&self.paths);
-        if issue_links.migrate(&worktree.path, &new_path) {
-            let _ = issue_links.save();
-        }
+        let _ = crate::issue::IssueLinkStore::update_if_changed(&self.paths, |links| {
+            links.migrate(&worktree.path, &new_path)
+        });
 
         let entry = &mut self.repos[repo_index];
         entry.worktrees[index] = renamed.clone();
@@ -724,10 +847,9 @@ impl WorktreeManager {
         };
         provider.archive_worktree(&worktree.name, path)?;
         let _ = std::fs::remove_dir_all(self.paths.webpage_previews_dir().join(&worktree.id));
-        let mut issue_links = crate::issue::IssueLinkStore::load(&self.paths);
-        if issue_links.remove(&worktree.path) {
-            let _ = issue_links.save();
-        }
+        let _ = crate::issue::IssueLinkStore::update_if_changed(&self.paths, |links| {
+            links.remove(&worktree.path)
+        });
         self.repos[repo_index].worktrees.remove(index);
 
         let branch_delete_error = match branch_to_delete {
@@ -1443,5 +1565,274 @@ mod tests {
         manager.archive_worktree(&renamed.worktree.id, true).unwrap();
         let links = crate::issue::IssueLinkStore::load(&fixture.paths);
         assert_eq!(links.get(&renamed.new_path), None);
+    }
+
+    fn git_rev_parse(repo: &Path, rev: &str) -> String {
+        let output =
+            Command::new("git").args(["rev-parse", rev]).current_dir(repo).output().unwrap();
+        assert!(
+            output.status.success(),
+            "git rev-parse {rev} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+
+    #[test]
+    fn create_worktree_from_issue_creates_exact_jj_bookmark_at_working_copy() {
+        if !has("jj") {
+            return;
+        }
+        let fixture = Fixture::new();
+        let repo_path = fixture.root.join("jj-app");
+        std::fs::create_dir_all(&repo_path).unwrap();
+        sh(
+            &repo_path,
+            "jj --quiet git init . && echo one > file.txt && jj --quiet describe -m first && jj --quiet bookmark create main -r @ && jj --quiet new",
+        );
+        let mut manager = fixture.manager();
+        let repo = manager.add_repo(repo_path.to_str().unwrap()).unwrap();
+
+        let detail = crate::issue::IssueDetail {
+            source: crate::issue::IssueSource::Github,
+            repo_slug: "owner/jj-app".into(),
+            number: 17,
+            title: "Fix bookmark order".into(),
+            body: String::new(),
+            url: "https://github.com/owner/jj-app/issues/17".into(),
+            state: "OPEN".into(),
+            author: "alice".into(),
+            labels: vec![],
+        };
+        let created = manager.create_worktree_from_issue(&repo.id, None, None, &detail).unwrap();
+        assert!(created.warnings.is_empty(), "unexpected warnings: {:?}", created.warnings);
+        let bookmarks = jj_local_bookmarks(&repo_path);
+        assert!(
+            bookmarks.contains(&"issue-17-fix-bookmark-order".to_owned()),
+            "expected issue bookmark in {bookmarks:?}"
+        );
+        assert!(!bookmarks.contains(&"-r".to_owned()), "must not create bogus '-r' bookmark");
+        assert!(!bookmarks.contains(&"@".to_owned()), "must not create bogus '@' bookmark");
+        // Verify the bookmark actually sits on the new workspace's `@`.
+        assert_eq!(
+            manager.branch_name(&created.worktree.path).as_deref(),
+            Some("issue-17-fix-bookmark-order")
+        );
+    }
+
+    #[test]
+    fn pr_checkout_never_clobbers_divergent_local_branch_verifies_oid_and_blocks_fork_fallback() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fixture = Fixture::new();
+        let bare = fixture.root.join("origin.git");
+        std::fs::create_dir_all(&bare).unwrap();
+        sh(&bare, "git init --bare -q");
+
+        let repo_path = git_repo(&fixture.root, "app");
+        sh(&repo_path, &format!("git remote add origin '{}'", bare.display()));
+        sh(&repo_path, "git push -q -u origin main");
+
+        // Create a PR commit on refs/pull/7/head and a different commit on refs/heads/feat.
+        sh(&repo_path, "git checkout -q -b feat");
+        std::fs::write(repo_path.join("feat.txt"), "base-repo-branch\n").unwrap();
+        sh(&repo_path, "git add feat.txt && git commit -q -m 'base feat'");
+        sh(&repo_path, "git push -q origin feat");
+        let base_feat_oid = git_rev_parse(&repo_path, "HEAD");
+
+        std::fs::write(repo_path.join("pr.txt"), "from-pr-7\n").unwrap();
+        sh(&repo_path, "git add pr.txt && git commit -q -m 'pr 7'");
+        let pr_oid = git_rev_parse(&repo_path, "HEAD");
+        sh(&repo_path, "git push -q origin HEAD:refs/pull/7/head");
+        sh(&repo_path, "git checkout -q main && git branch -D feat");
+
+        // Point origin at GitHub URL and use a git shim for fetch -> local bare.
+        sh(&repo_path, "git remote set-url origin https://github.com/owner/app.git");
+        let git_shim = fixture.root.join("git-shim");
+        std::fs::write(
+            &git_shim,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = \"fetch\" ]; then\n  exec git -c 'url.{}/.insteadOf=https://github.com/owner/app.git' \"$@\"\nfi\nexec git \"$@\"\n",
+                bare.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&git_shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let gh_mock = fixture.root.join("gh-mock");
+        let write_gh = |json: &str| {
+            std::fs::write(&gh_mock, format!("#!/bin/sh\nprintf '%s\\n' '{json}'\n")).unwrap();
+            std::fs::set_permissions(&gh_mock, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+
+        let mut manager = fixture.manager();
+        let mut cfg = manager.config().clone();
+        cfg.git_path = Some(git_shim.to_string_lossy().into_owned());
+        cfg.gh_path = Some(gh_mock.to_string_lossy().into_owned());
+        manager.save_config(cfg).unwrap();
+        let repo = manager.add_repo(repo_path.to_str().unwrap()).unwrap();
+        let tools = crate::pr::Tools::new(manager.config(), manager.resolver());
+
+        // 1. Fork PR (`isCrossRepository: true`) where `refs/pull/99/head` does
+        //    not exist must NOT fall back to `refs/heads/feat` on base remote.
+        write_gh(&format!(
+            r#"{{"title":"Fork PR","headRefName":"feat","headRefOid":"{base_feat_oid}","url":"https://github.com/owner/app/pull/99","isCrossRepository":true}}"#
+        ));
+        let err = crate::pr::review::fetch_review_branch(&tools, &repo_path, None, 99)
+            .expect_err("fork PR must refuse fallback to base-repo headRefName");
+        assert!(err.contains("refs/pull/99/head"), "unexpected error: {err}");
+
+        // 2. OID mismatch must be refused.
+        write_gh(&format!(
+            r#"{{"title":"Mismatch","headRefName":"feat","headRefOid":"{base_feat_oid}","url":"https://github.com/owner/app/pull/7","isCrossRepository":false}}"#
+        ));
+        let err = crate::pr::review::fetch_review_branch(&tools, &repo_path, None, 7)
+            .expect_err("OID mismatch must be refused");
+        assert!(err.contains("does not match"), "unexpected error: {err}");
+
+        // 3. Valid PR #7 fetches into private ref, leaving local branches untouched.
+        write_gh(&format!(
+            r#"{{"title":"Real PR 7","headRefName":"feat","headRefOid":"{pr_oid}","url":"https://github.com/owner/app/pull/7","isCrossRepository":true}}"#
+        ));
+        // Create a divergent local `tempest/pr-7` branch first.
+        sh(&repo_path, "git branch tempest/pr-7 main");
+        let main_oid = git_rev_parse(&repo_path, "main");
+
+        let review = crate::pr::review::fetch_review_branch(&tools, &repo_path, None, 7).unwrap();
+        assert_eq!(review.head_oid, pr_oid);
+        assert_eq!(
+            git_rev_parse(&repo_path, "refs/heads/tempest/pr-7"),
+            main_oid,
+            "fetching PR must never overwrite local tempest/pr-7"
+        );
+        // Attempting to create worktree refuses to overwrite divergent local branch.
+        let err = manager
+            .create_worktree_from_pr(&repo.id, None, &review, CreateWorktreeOptions::default())
+            .expect_err("divergent local branch must be refused");
+        assert!(err.0.contains("different commit"), "unexpected error: {}", err.0);
+        assert_eq!(
+            git_rev_parse(&repo_path, "refs/heads/tempest/pr-7"),
+            main_oid,
+            "local tempest/pr-7 must stay untouched"
+        );
+
+        // 4. Delete divergent branch; invalid worktree name fails BEFORE creating branch.
+        sh(&repo_path, "git branch -D tempest/pr-7");
+        assert!(
+            manager
+                .create_worktree_from_pr(
+                    &repo.id,
+                    Some("bad/name"),
+                    &review,
+                    CreateWorktreeOptions::default(),
+                )
+                .is_err()
+        );
+        assert!(
+            std::process::Command::new("git")
+                .args(["show-ref", "--verify", "--quiet", "refs/heads/tempest/pr-7"])
+                .current_dir(&repo_path)
+                .status()
+                .unwrap()
+                .code()
+                != Some(0),
+            "failed create must not leave refs/heads/tempest/pr-7 behind"
+        );
+
+        // 5. Creating with `run_prepare: false` skips prepare_script and reports it.
+        let sentinel = fixture.root.join("prepare-sentinel");
+        manager
+            .save_repo_settings(
+                &repo.path,
+                &RepoSettings {
+                    prepare_script: format!("touch '{}'", sentinel.display()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let created = manager
+            .create_worktree_from_pr(
+                &repo.id,
+                None,
+                &review,
+                CreateWorktreeOptions { run_prepare: false },
+            )
+            .unwrap();
+        assert!(created.prepare_skipped);
+        assert!(!sentinel.exists(), "prepare script must NOT run when run_prepare is false");
+        assert!(Path::new(&created.worktree.path).join("pr.txt").exists());
+        assert_eq!(git_rev_parse(Path::new(&created.worktree.path), "HEAD"), pr_oid);
+    }
+
+    #[test]
+    fn pr_checkout_works_in_non_colocated_jj_repo() {
+        use std::os::unix::fs::PermissionsExt;
+        if !has("jj") {
+            return;
+        }
+        let fixture = Fixture::new();
+        let bare = fixture.root.join("origin.git");
+        std::fs::create_dir_all(&bare).unwrap();
+        sh(&bare, "git init --bare -q");
+
+        let seed = git_repo(&fixture.root, "seed");
+        sh(&seed, &format!("git remote add origin '{}'", bare.display()));
+        sh(&seed, "git push -q -u origin main");
+        sh(&seed, "git checkout -q -b pr-branch");
+        std::fs::write(seed.join("jj-pr.txt"), "hello-jj-pr\n").unwrap();
+        sh(&seed, "git add jj-pr.txt && git commit -q -m 'jj pr commit'");
+        let pr_oid = git_rev_parse(&seed, "HEAD");
+        sh(&seed, "git push -q origin HEAD:refs/pull/8/head");
+
+        let jj_path = fixture.root.join("jj-noncolocated");
+        sh(
+            &fixture.root,
+            &format!(
+                "jj --quiet git clone --no-colocate '{}' '{}'",
+                bare.display(),
+                jj_path.display()
+            ),
+        );
+        assert!(!jj_path.join(".git").exists(), "must be non-colocated jj");
+        sh(&jj_path, "jj --quiet git remote set-url origin https://github.com/owner/jj-app.git");
+
+        let git_shim = fixture.root.join("git-shim-jj");
+        std::fs::write(
+            &git_shim,
+            format!(
+                "#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"fetch\" ]; then\n    exec git -c 'url.{}/.insteadOf=https://github.com/owner/jj-app.git' \"$@\"\n  fi\ndone\nexec git \"$@\"\n",
+                bare.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&git_shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let gh_mock = fixture.root.join("gh-mock-jj");
+        std::fs::write(
+            &gh_mock,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' '{{\"title\":\"JJ PR 8\",\"headRefName\":\"pr-branch\",\"headRefOid\":\"{pr_oid}\",\"url\":\"https://github.com/owner/jj-app/pull/8\",\"isCrossRepository\":false}}'\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&gh_mock, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut manager = fixture.manager();
+        let mut cfg = manager.config().clone();
+        cfg.git_path = Some(git_shim.to_string_lossy().into_owned());
+        cfg.gh_path = Some(gh_mock.to_string_lossy().into_owned());
+        manager.save_config(cfg).unwrap();
+        let repo = manager.add_repo(jj_path.to_str().unwrap()).unwrap();
+        let tools = crate::pr::Tools::new(manager.config(), manager.resolver());
+
+        let review = crate::pr::review::fetch_review_branch(&tools, &jj_path, None, 8).unwrap();
+        assert_eq!(review.head_oid, pr_oid);
+        let created = manager
+            .create_worktree_from_pr(&repo.id, None, &review, CreateWorktreeOptions::default())
+            .unwrap();
+        assert!(
+            Path::new(&created.worktree.path).join("jj-pr.txt").exists(),
+            "non-colocated jj PR workspace must check out the PR commit"
+        );
     }
 }

@@ -1098,6 +1098,7 @@ fn create_worktree_from_pr_and_issue_with_worktreeinclude() {
     std::fs::write(repo.join("pr-file.txt"), "from pr\n").unwrap();
     run_git(&repo, &["add", "pr-file.txt"]);
     run_git(&repo, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "pr work"]);
+    let pr_oid = run_git(&repo, &["rev-parse", "HEAD"]);
     run_git(&repo, &["push", "-q", "origin", "HEAD:refs/pull/7/head"]);
     run_git(&repo, &["checkout", "-q", "main"]);
     // Make `origin` look like GitHub while a `git` shim redirects `fetch` to our local bare repo.
@@ -1120,18 +1121,20 @@ fn create_worktree_from_pr_and_issue_with_worktreeinclude() {
     let gh = root.join("gh");
     std::fs::write(
         &gh,
-        r#"#!/bin/sh
+        format!(
+            r#"#!/bin/sh
 if [ "$1" = "pr" ] && [ "$2" = "view" ]; then
-  echo '{"title":"Add health check","headRefName":"pr-head","url":"https://github.com/owner/repo/pull/7"}'
+  echo '{{"title":"Add health check","headRefName":"pr-head","headRefOid":"{pr_oid}","url":"https://github.com/owner/repo/pull/7","isCrossRepository":false}}'
   exit 0
 fi
 if [ "$1" = "issue" ] && [ "$2" = "view" ]; then
-  echo '{"number":42,"title":"Fix login timeout","body":"Times out after 5s","url":"https://github.com/owner/repo/issues/42","state":"OPEN","author":{"login":"alice"},"labels":[{"name":"bug"}]}'
+  echo '{{"number":42,"title":"Fix login timeout","body":"Times out after 5s","url":"https://github.com/owner/repo/issues/42","state":"OPEN","author":{{"login":"alice"}},"labels":[{{"name":"bug"}}]}}'
   exit 0
 fi
 echo "unexpected gh args: $*" >&2
 exit 1
-"#,
+"#
+        ),
     )
     .unwrap();
     std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -1147,8 +1150,23 @@ exit 1
     });
     std::fs::write(data.join("config.json"), config.to_string()).unwrap();
 
-    // 1. Create from PR #7 without naming the worktree explicitly.
+    // Configure a repository prepare script that writes a sentinel file.
+    // Noninteractive PR checkouts (CLI and MCP) must skip it so untrusted PR
+    // code is never auto-executed.
+    let prepare_sentinel = root.join("prepare-ran");
     let mut ctrl = scratch.control(None);
+    let registered_repo_path = ctrl.manager().repos()[0].path.clone();
+    ctrl.manager()
+        .save_repo_settings(
+            &registered_repo_path,
+            &tempest_core::config::RepoSettings {
+                prepare_script: format!("touch '{}'", prepare_sentinel.display()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // 1a. CLI path: Create from PR #7 without naming the worktree explicitly.
     let pr_created = ctrl
         .create_worktree(tempest_control::types::CreateWorktreeParams {
             from_pr: Some("7".into()),
@@ -1157,6 +1175,8 @@ exit 1
         .unwrap();
     assert_eq!(pr_created.worktree.name, "pr-7-add-health-check");
     assert_eq!(pr_created.pr_url.as_deref(), Some("https://github.com/owner/repo/pull/7"));
+    assert!(pr_created.prepare_script_skipped, "CLI --from-pr must skip prepare_script");
+    assert!(!prepare_sentinel.exists(), "CLI --from-pr must not run prepare_script");
     assert!(Path::new(&pr_created.worktree.path).join("pr-file.txt").exists());
     assert_eq!(
         std::fs::read_to_string(Path::new(&pr_created.worktree.path).join(".env")).unwrap(),
@@ -1164,13 +1184,62 @@ exit 1
     );
     assert_eq!(pr_created.worktree_include.as_ref().unwrap().copied, [".env"]);
 
-    // 2. Create from Issue #42, verify branch name, issue link persisted, and `.env` copied.
+    // 1b. MCP path: archive the first PR worktree (keeping local branch) or use a
+    //     fresh repo/name — archive it so `tempest/pr-7` is free, then create via MCP.
+    let pr_wt_id = pr_created.worktree.id.clone();
+    ctrl.manager().archive_worktree(&pr_wt_id, true).unwrap();
+    let pages = root.join("mcp-pages");
+    let mut mcp_out = Vec::new();
+    let mut connect = || Ok(scratch.control(None));
+    let mut server = tempest_control::mcp::Server {
+        config: None,
+        pages: &pages,
+        host_machine: None,
+        connect: &mut connect,
+    };
+    let req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "create_worktree",
+            "arguments": { "from_pr": "7" }
+        }
+    });
+    server.serve(format!("{req}\n").as_bytes(), &mut mcp_out).unwrap();
+    let mcp_reply: serde_json::Value = serde_json::from_slice(&mcp_out).unwrap();
+    assert!(
+        mcp_reply["result"]["isError"] != serde_json::Value::Bool(true),
+        "MCP create_worktree failed: {mcp_reply}"
+    );
+    let mcp_text = mcp_reply["result"]["content"][0]["text"].as_str().unwrap_or_default();
+    let mcp_json: serde_json::Value = serde_json::from_str(mcp_text).unwrap();
+    assert_eq!(
+        mcp_json["prepareScriptSkipped"],
+        serde_json::Value::Bool(true),
+        "MCP reply should report prepareScriptSkipped: {mcp_text}"
+    );
+    assert!(
+        tempest_control::format::created_worktree(&pr_created)
+            .contains("skipped repository prepare script"),
+        "CLI formatted output should report skipped prepare script"
+    );
+    assert!(!prepare_sentinel.exists(), "MCP create_worktree from_pr must not run prepare_script");
+
+    // 2. Create from Issue #42, verify branch name, prepare script DOES run for
+    //    local base branch, issue link persisted, and `.env` copied.
+    let mut ctrl = scratch.control(None);
     let issue_created = ctrl
         .create_worktree(tempest_control::types::CreateWorktreeParams {
             from_issue: Some("https://github.com/owner/repo/issues/42".into()),
             ..Default::default()
         })
         .unwrap();
+    assert!(!issue_created.prepare_script_skipped);
+    assert!(
+        prepare_sentinel.exists(),
+        "issue worktree starts from trusted local base and runs prepare"
+    );
     assert_eq!(issue_created.worktree.name, "issue-42-fix-login-timeout");
     assert_eq!(
         run_git(Path::new(&issue_created.worktree.path), &["rev-parse", "--abbrev-ref", "HEAD"]),

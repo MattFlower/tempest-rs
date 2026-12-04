@@ -609,6 +609,9 @@ impl Control {
         let mut default_issue_prompt = None;
 
         let created = if let Some(pr_spec) = from_pr {
+            if !name.is_empty() && !tempest_core::worktree::is_valid_worktree_name(&name) {
+                return Err(ControlError::bad_request("Worktree name contains invalid characters"));
+            }
             let (slug, number) = tempest_core::pr::review::parse_review_target(&pr_spec)
                 .ok_or_else(|| {
                     ControlError::bad_request(format!(
@@ -624,12 +627,19 @@ impl Control {
                 number,
             )
             .map_err(|error| ControlError::new(400, "workspace_create_failed", error))?;
-            let wt_name = if name.is_empty() { review.worktree_name } else { name };
             if !review.url.is_empty() {
-                pr_url = Some(review.url);
+                pr_url = Some(review.url.clone());
             }
+            // Noninteractive PR checkout (CLI / MCP) skips the repository's
+            // prepare script so untrusted PR code is never executed without
+            // explicit interactive user approval.
             manager
-                .create_worktree(&repo.id, &wt_name, Some(&review.branch), true)
+                .create_worktree_from_pr(
+                    &repo.id,
+                    (!name.is_empty()).then_some(name.as_str()),
+                    &review,
+                    tempest_core::worktree::CreateWorktreeOptions { run_prepare: false },
+                )
                 .map_err(|error| ControlError::new(400, "workspace_create_failed", error.0))?
         } else if let Some(issue_spec) = from_issue {
             let issue_ref = tempest_core::issue::parse_issue_target(&issue_spec).ok_or_else(|| {
@@ -689,6 +699,8 @@ impl Control {
             worktree: Self::worktree_info(&repo, &created.worktree, &[]),
             worktree_include: created.include_report,
             prepare_script_error: created.prepare_error,
+            prepare_script_skipped: created.prepare_skipped,
+            warnings: created.warnings,
             issue: linked_issue,
             pr_url,
             agent,

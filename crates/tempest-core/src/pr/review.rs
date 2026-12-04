@@ -988,10 +988,15 @@ pub fn find_local(tools: &Tools, repos: &[LocalRepo], detail: &Detail) -> Option
         return None;
     }
     let review_branch = format!("tempest/pr-{}", detail.number);
+    let review_branch_suffix = format!("-{}", detail.number);
     let prefix = format!("pr-{}-", detail.number);
     let own_branch = (!detail.is_cross_repository && !detail.head_ref_name.is_empty())
         .then_some(detail.head_ref_name.as_str());
-    let matches_branch = |branch: &str| branch == review_branch || Some(branch) == own_branch;
+    let matches_branch = |branch: &str| {
+        branch == review_branch
+            || (branch.starts_with("tempest/pr-") && branch.ends_with(&review_branch_suffix))
+            || Some(branch) == own_branch
+    };
 
     let mut fallback_repo: Option<&LocalRepo> = None;
     for repo in matching {
@@ -1174,9 +1179,58 @@ pub fn review_worktree_name(number: u64, title: &str) -> String {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReviewBranch {
     pub worktree_name: String,
-    /// The local branch the pull request's head was fetched into.
+    /// The local branch name to check out (`tempest/pr-<number>`).
     pub branch: String,
+    /// Private fetched ref (`refs/tempest/pr/<remote>/<number>`) pointing at
+    /// the pull request's head commit. Fetching here never moves or clobbers
+    /// any local branch under `refs/heads/`.
+    pub start_point: String,
+    /// Verified commit OID of the fetched pull request head.
+    pub head_oid: String,
     pub url: String,
+}
+
+/// Sanitize a remote name into a safe single Git ref component.
+fn sanitize_ref_segment(name: &str) -> String {
+    let mut out = String::new();
+    for c in name.chars() {
+        if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+            out.push(c);
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() { "remote".to_owned() } else { out }
+}
+
+/// Run a Git command against either a normal/colocated repository or a
+/// non-colocated Jujutsu repository's backing Git store.
+fn run_pr_git(
+    tools: &Tools,
+    repo_path: &Path,
+    git_dir: Option<&Path>,
+    args: &[&str],
+) -> Result<String, String> {
+    let output = match git_dir {
+        Some(dir) => {
+            let dir_str = dir.to_string_lossy().into_owned();
+            let mut full = Vec::with_capacity(args.len() + 2);
+            full.push("--git-dir");
+            full.push(&dir_str);
+            full.extend_from_slice(args);
+            tools.git.output(&full, repo_path).map_err(|error| error.0)?
+        }
+        None => super::run_git_bounded(&tools.git, args, repo_path).map_err(|error| error.0)?,
+    };
+    if output.code != 0 {
+        let said = output.stderr.trim();
+        return Err(if said.is_empty() {
+            format!("git {} failed (exit {})", args.join(" "), output.code)
+        } else {
+            said.to_owned()
+        });
+    }
+    Ok(output.stdout.trim().to_owned())
 }
 
 /// The name of the remote that is a GitHub repository, from `git remote -v`.
@@ -1189,8 +1243,10 @@ pub fn remote_for_slug(remotes: &str, slug: &str) -> Option<String> {
     })
 }
 
-/// Fetch a pull request's head into `tempest/pr-<number>` in a local
-/// repository, ready for a worktree to be made on it.
+/// Fetch a pull request's head into a private ref
+/// (`refs/tempest/pr/<remote>/<number>`) in a local repository, ready for a
+/// worktree to be created on `tempest/pr-<number>` without clobbering any
+/// existing local branch.
 ///
 /// `slug` is the `owner/repo` the pull request belongs to, when it is
 /// known: the fetch is from the remote that is that repository, which in
@@ -1202,25 +1258,47 @@ pub fn fetch_review_branch(
     slug: Option<&str>,
     number: u64,
 ) -> Result<ReviewBranch, String> {
+    if number == 0 {
+        return Err("Invalid pull request number.".to_owned());
+    }
+    let remotes = super::list_repo_remotes(tools, repo_path)?;
     let (remote_name, slug) = match slug {
         Some(slug) => {
-            let remotes = super::run(&tools.git, &["remote", "-v"], repo_path)
-                .map_err(|error| format!("Could not list git remotes: {error}"))?;
-            let name = remote_for_slug(&remotes, slug)
+            let (owner, repo) = slug.split_once('/').ok_or("Invalid repository slug.")?;
+            if let Some(invalid) = invalid_ref(owner, repo, number) {
+                return Err(invalid.to_owned());
+            }
+            let name = remotes
+                .iter()
+                .find_map(|(name, url)| {
+                    parse_github_remote(url)
+                        .filter(|found| found.eq_ignore_ascii_case(slug))
+                        .map(|_| name.clone())
+                })
                 .ok_or_else(|| format!("No remote of this repository is {slug}."))?;
             (name, slug.to_owned())
         }
         None => {
-            let remote = super::run(&tools.git, &["remote", "get-url", "origin"], repo_path)
-                .map_err(|error| format!("Could not get git remote: {error}"))?;
-            let slug = parse_github_remote(&remote)
-                .ok_or_else(|| format!("Could not parse GitHub remote from '{remote}'"))?;
+            let (_, remote_url) = remotes
+                .into_iter()
+                .find(|(name, _)| name == "origin")
+                .ok_or_else(|| "Could not get git remote 'origin'.".to_owned())?;
+            let slug = parse_github_remote(&remote_url)
+                .ok_or_else(|| format!("Could not parse GitHub remote from '{remote_url}'"))?;
             ("origin".to_owned(), slug)
         }
     };
     let output = gh(
         tools,
-        &["pr", "view", &number.to_string(), "--repo", &slug, "--json", "title,headRefName,url"],
+        &[
+            "pr",
+            "view",
+            &number.to_string(),
+            "--repo",
+            &slug,
+            "--json",
+            "title,headRefName,headRefOid,url,isCrossRepository",
+        ],
     )?;
     if output.code != 0 {
         return Err(gh_error(&output, &format!("No pull request #{number} found.")));
@@ -1228,18 +1306,74 @@ pub fn fetch_review_branch(
     let info: Value = serde_json::from_str(&output.stdout)
         .map_err(|_| "Could not parse PR metadata from GitHub CLI output.".to_owned())?;
     let text = |key: &str| info[key].as_str().unwrap_or_default().to_owned();
-    let branch = format!("tempest/pr-{number}");
-    // GitHub keeps every pull request's head under refs/pull, forks'
-    // too. A remote that does not is asked for the branch itself.
-    let from_pull = format!("+refs/pull/{number}/head:refs/heads/{branch}");
-    if super::run(&tools.git, &["fetch", &remote_name, &from_pull], repo_path).is_err() {
-        let from_branch = format!("+refs/heads/{}:refs/heads/{branch}", text("headRefName"));
-        super::run(&tools.git, &["fetch", &remote_name, &from_branch], repo_path)
+    let head_ref_name = text("headRefName");
+    let expected_oid = text("headRefOid");
+    let is_cross_repo = info["isCrossRepository"].as_bool();
+    let safe_remote = sanitize_ref_segment(&remote_name);
+    let branch = if remote_name == "origin" {
+        format!("tempest/pr-{number}")
+    } else {
+        format!("tempest/pr-{safe_remote}-{number}")
+    };
+    // Use a private ref for Git (`refs/tempest/pr/...`) so we never pollute
+    // `refs/heads/` or `refs/remotes/`, and a remote-tracking ref for Jujutsu
+    // (`refs/remotes/<remote>/tempest/pr-<n>`) so `jj git import` imports the
+    // commit without ever modifying any local branch or local bookmark.
+    let is_jj = crate::vcs::detect_vcs_type(repo_path) == Ok(VcsType::Jj);
+    let private_ref = if is_jj {
+        format!("refs/remotes/{remote_name}/tempest/pr-{number}")
+    } else {
+        format!("refs/tempest/pr/{safe_remote}/{number}")
+    };
+    let git_dir = super::repo_git_dir(tools, repo_path)?;
+
+    // Fetch into a private Tempest ref so we never overwrite or force-move a
+    // user's local `refs/heads/tempest/pr-<number>` branch. GitHub keeps every
+    // pull request's head under `refs/pull/<n>/head` (forks included). Only
+    // fall back to `refs/heads/<headRefName>` on the same remote when GitHub
+    // explicitly confirms the PR is NOT cross-repository (`isCrossRepository == false`).
+    let from_pull = format!("+refs/pull/{number}/head:{private_ref}");
+    if let Err(pull_err) =
+        run_pr_git(tools, repo_path, git_dir.as_deref(), &["fetch", &remote_name, &from_pull])
+    {
+        if is_cross_repo != Some(false) {
+            return Err(format!(
+                "Failed to fetch PR #{number} head from refs/pull/{number}/head: {pull_err}"
+            ));
+        }
+        if head_ref_name.is_empty()
+            || head_ref_name.starts_with('-')
+            || head_ref_name.contains("..")
+            || head_ref_name.chars().any(char::is_whitespace)
+        {
+            return Err(format!("Failed to fetch PR #{number} head: {pull_err}"));
+        }
+        let from_branch = format!("+refs/heads/{head_ref_name}:{private_ref}");
+        run_pr_git(tools, repo_path, git_dir.as_deref(), &["fetch", &remote_name, &from_branch])
             .map_err(|error| format!("Failed to fetch PR #{number} head: {error}"))?;
     }
+
+    let rev_spec = format!("{private_ref}^{{commit}}");
+    let fetched_oid =
+        run_pr_git(tools, repo_path, git_dir.as_deref(), &["rev-parse", "--verify", &rev_spec])
+            .map_err(|error| format!("Failed to verify fetched PR #{number} commit: {error}"))?;
+
+    if !is_commit_oid(&expected_oid) {
+        return Err(format!("Missing or invalid head commit OID for PR #{number}."));
+    }
+    if !fetched_oid.eq_ignore_ascii_case(&expected_oid) {
+        return Err(format!(
+            "Fetched commit {} does not match PR #{number} head commit {}.",
+            &fetched_oid[..fetched_oid.len().min(12)],
+            &expected_oid[..expected_oid.len().min(12)],
+        ));
+    }
+
     Ok(ReviewBranch {
         worktree_name: review_worktree_name(number, &text("title")),
         branch,
+        start_point: private_ref,
+        head_oid: fetched_oid,
         url: text("url"),
     })
 }

@@ -111,6 +111,26 @@ impl VcsProvider for JjProvider {
         Ok(())
     }
 
+    fn create_worktree_at_ref(
+        &self,
+        name: &str,
+        at_path: &Path,
+        _branch: &str,
+        _start_point: &str,
+        head_oid: &str,
+    ) -> Result<(), VcsError> {
+        self.jj.run(&["workspace", "add", path_str(at_path), "--name", name], &self.repo_path)?;
+        let result = (|| -> Result<(), VcsError> {
+            self.jj.run(&["git", "import"], at_path)?;
+            self.jj.run(&["new", head_oid], at_path)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = self.archive_worktree(name, at_path);
+        }
+        result
+    }
+
     fn list_worktrees(&self, worktree_root: &Path) -> Result<Vec<WorktreeEntry>, VcsError> {
         let output = self.jj.run(&["workspace", "list"], &self.repo_path)?;
         Ok(output

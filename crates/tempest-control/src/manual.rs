@@ -67,7 +67,7 @@ targets your current worktree and attaches your agent ID automatically.
 - `tempest worktree list [--repo <id|name>] [--json]`
 - `tempest worktree create [name] [--repo <id|name>] [--branch <branch>] [--use-existing-branch] [--from-pr <n|url>] [--from-issue <n|url>] [--agent <claude|codex|pi|antigravity>] [--prompt <text>] [--model <model>] [--effort <level>] [--plan-mode] [--focus] [--json]`
   - `--repo` defaults to your current worktree's repository (or the sole repo).
-  - `--from-pr` checks out a GitHub pull request into `tempest/pr-<n>` (name optional).
+  - `--from-pr` checks out a GitHub pull request into `tempest/pr-<n>` (name optional; skips the repository prepare script for safety).
   - `--from-issue` creates a branch named from a GitHub issue, links the issue to the worktree, and builds a quoted issue prompt if `--agent` is passed without `--prompt` (name optional).
   - `--plan-mode` is Claude-only.
 

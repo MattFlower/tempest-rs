@@ -450,40 +450,60 @@ fn cstring_os(s: &OsStr) -> Result<CString, String> {
 }
 
 /// Filesystem identity (`st_dev`, `st_ino`) of a pinned root directory FD.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct DirIdentity {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct DirIdentity {
     dev: libc::dev_t,
     ino: libc::ino_t,
 }
 
-/// POSIX mode (`0o777`) and group ownership (`st_gid`) of a directory or file.
+/// POSIX mode (`0o777`), owner UID (`st_uid`), and group ownership (`st_gid`)
+/// of a directory or file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct DirPerm {
     mode: u32,
+    uid: u32,
     gid: u32,
 }
 
-/// Effective non-owner traversal set of a directory chain under POSIX rules:
-/// for each directory `d`, a non-owner user `u` can traverse `d` iff:
-/// - `u ∈ d.gid` and `(d.mode & 0o010) != 0`, or
-/// - `u ∉ d.gid` and `(d.mode & 0o001) != 0`.
+impl DirPerm {
+    fn from_stat(st: &libc::stat) -> Self {
+        Self { mode: (st.st_mode as u32) & 0o777, uid: st.st_uid, gid: st.st_gid }
+    }
+
+    fn from_meta(m: &fs::Metadata) -> Self {
+        Self { mode: m.permissions().mode() & 0o777, uid: m.uid(), gid: m.gid() }
+    }
+}
+
+/// Effective traversal predicate of a directory chain for a specific user
+/// (`Some(uid)`) or for a generic user whose UID matches no directory owner in
+/// either chain (`None`), under exact POSIX DAC rules:
+/// - If `uid == Some(d.uid)`: allowed iff `(d.mode & 0o100) != 0`.
+/// - Otherwise: if `u ∈ d.gid`, allowed iff `(d.mode & 0o010) != 0`;
+///   if `u ∉ d.gid`, allowed iff `(d.mode & 0o001) != 0`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum DirTraversal {
-    /// No non-owner can traverse the chain.
-    OwnerOnly,
-    /// Non-owner `u` can traverse iff `u` belongs to every group in
-    /// `required_groups` and to no group in `denied_groups`.
+    /// No user matching this predicate can traverse the chain.
+    Blocked,
+    /// User can traverse iff they belong to every group in `required_groups`
+    /// and to no group in `denied_groups`.
     Constrained { required_groups: BTreeSet<u32>, denied_groups: BTreeSet<u32> },
 }
 
-fn effective_traversal(dirs: &[DirPerm]) -> DirTraversal {
+fn effective_traversal_for_uid(dirs: &[DirPerm], uid: Option<u32>) -> DirTraversal {
     let mut required_groups = BTreeSet::new();
     let mut denied_groups = BTreeSet::new();
     for dir in dirs {
+        if uid == Some(dir.uid) {
+            if (dir.mode & 0o100) == 0 {
+                return DirTraversal::Blocked;
+            }
+            continue;
+        }
         let group_x = (dir.mode & 0o010) != 0;
         let other_x = (dir.mode & 0o001) != 0;
         match (group_x, other_x) {
-            (false, false) => return DirTraversal::OwnerOnly,
+            (false, false) => return DirTraversal::Blocked,
             (true, true) => {}
             (true, false) => {
                 required_groups.insert(dir.gid);
@@ -494,9 +514,20 @@ fn effective_traversal(dirs: &[DirPerm]) -> DirTraversal {
         }
     }
     if !required_groups.is_disjoint(&denied_groups) {
-        return DirTraversal::OwnerOnly;
+        return DirTraversal::Blocked;
     }
     DirTraversal::Constrained { required_groups, denied_groups }
+}
+
+fn traversal_is_subset(src_trav: &DirTraversal, dst_trav: &DirTraversal) -> bool {
+    match (src_trav, dst_trav) {
+        (_, DirTraversal::Blocked) => true,
+        (DirTraversal::Blocked, _) => false,
+        (
+            DirTraversal::Constrained { required_groups: req_s, denied_groups: den_s },
+            DirTraversal::Constrained { required_groups: req_d, denied_groups: den_d },
+        ) => req_s.is_subset(req_d) && den_s.is_subset(den_d),
+    }
 }
 
 /// True when POSIX group bits differ from other bits on a file or directory,
@@ -506,33 +537,59 @@ fn group_bits_affect_access(mode: u32) -> bool {
 }
 
 /// Verify that the destination directory chain (`dst_dirs`) does not permit
-/// non-owner traversal by any user who could not traverse `src_dirs` whenever
-/// the file grants any non-owner permission bits (`mode & 0o077 != 0`).
+/// traversal by ANY non-root user (other than `euid`, who owns the copy) who
+/// could not traverse `src_dirs`, whenever the file grants any non-owner
+/// permission bits (`mode & 0o077 != 0`).
+///
+/// Exhaustively covers:
+/// 1. Generic users whose UID does not match any directory owner (`uid = None`), AND
+/// 2. Every specific non-root, non-`euid` owner UID appearing in `src_dirs` or
+///    `dst_dirs` (catching e.g. a destination ancestor owned by Bob `0770/group A`
+///    where Bob outside group A can traverse as owner while Alice's source
+///    ancestor `0750/group A` blocked Bob).
+fn check_dest_traversal_policy_for_euid(
+    src_dirs: &[DirPerm],
+    src_file_mode: u32,
+    dst_dirs: &[DirPerm],
+    euid: u32,
+) -> Result<(), &'static str> {
+    if (src_file_mode & 0o077) == 0 {
+        return Ok(());
+    }
+    if !traversal_is_subset(
+        &effective_traversal_for_uid(src_dirs, None),
+        &effective_traversal_for_uid(dst_dirs, None),
+    ) {
+        return Err(
+            "destination directory permissions or ownership are broader than source directory",
+        );
+    }
+    let mut owner_uids = BTreeSet::new();
+    for dir in src_dirs.iter().chain(dst_dirs.iter()) {
+        if dir.uid != euid && dir.uid != 0 {
+            owner_uids.insert(dir.uid);
+        }
+    }
+    for uid in owner_uids {
+        if !traversal_is_subset(
+            &effective_traversal_for_uid(src_dirs, Some(uid)),
+            &effective_traversal_for_uid(dst_dirs, Some(uid)),
+        ) {
+            return Err(
+                "destination directory permissions or ownership are broader than source directory",
+            );
+        }
+    }
+    Ok(())
+}
+
 fn check_dest_traversal_policy(
     src_dirs: &[DirPerm],
     src_file_mode: u32,
     dst_dirs: &[DirPerm],
 ) -> Result<(), &'static str> {
-    if (src_file_mode & 0o077) == 0 {
-        return Ok(());
-    }
-    let src_trav = effective_traversal(src_dirs);
-    let dst_trav = effective_traversal(dst_dirs);
-    let allowed = match (&src_trav, &dst_trav) {
-        (_, DirTraversal::OwnerOnly) => true,
-        (DirTraversal::OwnerOnly, _) => false,
-        (
-            DirTraversal::Constrained { required_groups: req_s, denied_groups: den_s },
-            DirTraversal::Constrained { required_groups: req_d, denied_groups: den_d },
-        ) => req_s.is_subset(req_d) && den_s.is_subset(den_d),
-    };
-    if allowed {
-        Ok(())
-    } else {
-        Err(
-            "destination directory permissions or group ownership are broader than source directory",
-        )
-    }
+    let euid = unsafe { libc::geteuid() };
+    check_dest_traversal_policy_for_euid(src_dirs, src_file_mode, dst_dirs, euid)
 }
 
 /// Verify that when `src_file`'s group bits differ from its other bits (e.g.
@@ -546,13 +603,14 @@ fn check_staged_file_gid(src_file: DirPerm, staged_file_gid: u32) -> Result<(), 
 }
 
 #[cfg(test)]
-fn check_dest_access_policy(
+fn check_dest_access_policy_for_euid(
     src_dirs: &[DirPerm],
     src_file: DirPerm,
     dst_dirs: &[DirPerm],
     staged_file_gid: u32,
+    euid: u32,
 ) -> Result<(), &'static str> {
-    check_dest_traversal_policy(src_dirs, src_file.mode, dst_dirs)?;
+    check_dest_traversal_policy_for_euid(src_dirs, src_file.mode, dst_dirs, euid)?;
     check_staged_file_gid(src_file, staged_file_gid)
 }
 
@@ -603,7 +661,7 @@ pub(crate) struct PinnedDir {
 
 /// Expected identity of a destination worktree/workspace created immediately
 /// prior to copying `.worktreeinclude` files, preventing a substituted sibling
-/// checkout sharing the same repository store from receiving credentials.
+/// checkout (even one moved via `git worktree move`) from receiving credentials.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ExpectedWorktreeIdentity<'a> {
     /// Expected worktree/workspace name (checked against the directory leaf
@@ -611,9 +669,59 @@ pub(crate) struct ExpectedWorktreeIdentity<'a> {
     pub(crate) workspace_name: Option<&'a str>,
     /// Expected `HEAD^{commit}` OID (for Git pull-request checkouts).
     pub(crate) head_oid: Option<&'a str>,
+    /// Pre-reserved destination directory inode `(st_dev, st_ino)` created
+    /// atomically before `git worktree add` / `jj workspace add` ran.
+    pub(crate) expected_dir_id: Option<DirIdentity>,
+    /// Git worktree admin directory identities (`.git/worktrees/*`) that
+    /// ALREADY existed before this creation request started; the destination's
+    /// registered `<gitdir>` must NOT be in this set.
+    pub(crate) pre_existing_gitdirs: Option<&'a HashSet<DirIdentity>>,
 }
 
 impl PinnedDir {
+    pub(crate) fn id(&self) -> DirIdentity {
+        self.id
+    }
+
+    /// Atomically reserve a new empty child directory `name` inside this pinned
+    /// parent via `mkdirat(self.fd, name, 0o777)` (subject to process umask)
+    /// and immediately pin its exact `(st_dev, st_ino)` before VCS creation
+    /// populates it. Returns `Ok(None)` if `name` already exists so the VCS
+    /// provider reports its normal already-exists error.
+    pub(crate) fn reserve_empty_child(&self, name: &OsStr) -> Result<Option<Self>, String> {
+        if name.is_empty() || name == "." || name == ".." || name.as_bytes().contains(&b'/') {
+            return Err("invalid child directory name".to_owned());
+        }
+        let cname = cstring_os(name)?;
+        let rc = unsafe { libc::mkdirat(self.fd.as_raw_fd(), cname.as_ptr(), 0o777) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::AlreadyExists {
+                return Ok(None);
+            }
+            return Err(err.to_string());
+        }
+        match self.open_child(name) {
+            Ok(child) => Ok(Some(child)),
+            Err(err) => {
+                unsafe {
+                    libc::unlinkat(self.fd.as_raw_fd(), cname.as_ptr(), libc::AT_REMOVEDIR);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// Remove an empty child directory `name` inside this pinned parent (used
+    /// to clean up a pre-reserved directory if VCS creation fails).
+    pub(crate) fn remove_empty_child(&self, name: &OsStr) {
+        if let Ok(cname) = cstring_os(name) {
+            unsafe {
+                libc::unlinkat(self.fd.as_raw_fd(), cname.as_ptr(), libc::AT_REMOVEDIR);
+            }
+        }
+    }
+
     /// Open a direct child directory `name` strictly inside this pinned parent
     /// via `openat(self.fd, name, O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)` without
     /// traversing any multi-component pathname.
@@ -639,12 +747,38 @@ impl PinnedDir {
         }
         let st = fstat_fd(child_fd.as_raw_fd()).map_err(|e| e.to_string())?;
         let id = DirIdentity { dev: st.st_dev, ino: st.st_ino };
-        let perm = DirPerm { mode: (st.st_mode as u32) & 0o777, gid: st.st_gid };
+        let perm = DirPerm::from_stat(&st);
         let parent_fd = dup_fd_cloexec(self.fd.as_raw_fd()).ok();
         let mut ancestor_perms = self.ancestor_perms.clone();
         ancestor_perms.push(Some(self.perm));
         Ok(Self { fd: child_fd, parent_fd, canon_path, id, perm, ancestor_perms })
     }
+}
+
+/// Snapshot the `(st_dev, st_ino)` of every existing Git worktree admin
+/// directory under `<src_common_git>/worktrees/` BEFORE `git worktree add` runs
+/// so any pre-existing sibling worktree moved into the destination path via
+/// `git worktree move` is unambiguously distinguished from the newly created
+/// worktree registration.
+pub(crate) fn snapshot_git_worktree_dirs(src: &PinnedDir) -> Option<HashSet<DirIdentity>> {
+    let common_fd = open_git_common_dir_fd(src.fd.as_raw_fd(), &src.canon_path)?;
+    let mut set = HashSet::new();
+    let Ok(worktrees_fd) = openat_dir_nofollow(common_fd.as_raw_fd(), OsStr::new("worktrees"))
+    else {
+        return Some(set);
+    };
+    let entries = sorted_dir_entries_fd(worktrees_fd.as_raw_fd()).ok()?;
+    for (name, kind) in entries {
+        if kind != DirEntryKind::Dir {
+            continue;
+        }
+        if let Ok(entry_fd) = openat_dir_nofollow(worktrees_fd.as_raw_fd(), &name)
+            && let Ok(st) = fstat_fd(entry_fd.as_raw_fd())
+        {
+            set.insert(DirIdentity { dev: st.st_dev, ino: st.st_ino });
+        }
+    }
+    Some(set)
 }
 
 /// Resolve the canonical path of an already-opened directory FD directly from
@@ -736,9 +870,7 @@ pub(crate) fn open_pinned_dir(path: &Path) -> Result<PinnedDir, String> {
     // target leaf (`/` plus `comps[0..comps.len() - 1]`).
     let mut ancestor_perms: Vec<Option<DirPerm>> = Vec::with_capacity(comps.len());
     let lstat_dir_perm = |p: &Path| -> Option<DirPerm> {
-        fs::symlink_metadata(p)
-            .ok()
-            .map(|m| DirPerm { mode: m.permissions().mode() & 0o777, gid: m.gid() })
+        fs::symlink_metadata(p).ok().map(|m| DirPerm::from_meta(&m))
     };
 
     let mut cur_fd: Option<OwnedFd> = {
@@ -748,11 +880,8 @@ pub(crate) fn open_pinned_dir(path: &Path) -> Result<PinnedDir, String> {
         if raw_fd >= 0 {
             let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
             if !comps.is_empty() {
-                ancestor_perms.push(
-                    fstat_fd(fd.as_raw_fd())
-                        .ok()
-                        .map(|st| DirPerm { mode: (st.st_mode as u32) & 0o777, gid: st.st_gid }),
-                );
+                ancestor_perms
+                    .push(fstat_fd(fd.as_raw_fd()).ok().map(|st| DirPerm::from_stat(&st)));
             }
             Some(fd)
         } else {
@@ -774,10 +903,9 @@ pub(crate) fn open_pinned_dir(path: &Path) -> Result<PinnedDir, String> {
             match openat_dir_nofollow(parent_fd.as_raw_fd(), comp) {
                 Ok(next_fd) => {
                     if !is_last {
-                        ancestor_perms.push(fstat_fd(next_fd.as_raw_fd()).ok().map(|st| DirPerm {
-                            mode: (st.st_mode as u32) & 0o777,
-                            gid: st.st_gid,
-                        }));
+                        ancestor_perms.push(
+                            fstat_fd(next_fd.as_raw_fd()).ok().map(|st| DirPerm::from_stat(&st)),
+                        );
                     }
                     prev_fd = Some(parent_fd);
                     cur_fd = Some(next_fd);
@@ -827,12 +955,8 @@ pub(crate) fn open_pinned_dir(path: &Path) -> Result<PinnedDir, String> {
             if raw_fd >= 0 {
                 let next_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
                 if !is_last {
-                    ancestor_perms.push(
-                        fstat_fd(next_fd.as_raw_fd()).ok().map(|st| DirPerm {
-                            mode: (st.st_mode as u32) & 0o777,
-                            gid: st.st_gid,
-                        }),
-                    );
+                    ancestor_perms
+                        .push(fstat_fd(next_fd.as_raw_fd()).ok().map(|st| DirPerm::from_stat(&st)));
                 }
                 prev_fd = None;
                 cur_fd = Some(next_fd);
@@ -864,7 +988,7 @@ pub(crate) fn open_pinned_dir(path: &Path) -> Result<PinnedDir, String> {
     }
     let st = fstat_fd(cur_fd.as_raw_fd()).map_err(|e| e.to_string())?;
     let id = DirIdentity { dev: st.st_dev, ino: st.st_ino };
-    let perm = DirPerm { mode: (st.st_mode as u32) & 0o777, gid: st.st_gid };
+    let perm = DirPerm::from_stat(&st);
     let parent_fd = if prev_fd.is_some() {
         prev_fd
     } else if canon_path == Path::new("/") {
@@ -875,13 +999,11 @@ pub(crate) fn open_pinned_dir(path: &Path) -> Result<PinnedDir, String> {
     Ok(PinnedDir { fd: cur_fd, parent_fd, canon_path, id, perm, ancestor_perms })
 }
 
-/// Resolve the Git common directory identity (`st_dev`, `st_ino`) anchored to
-/// `root_fd` (handles both main `.git/` directories and linked-worktree `.git`
-/// files pointing via `gitdir:` and `commondir`).
-fn git_common_dir_id(root_fd: RawFd, root_canon: &Path) -> Option<DirIdentity> {
+/// Open the Git common directory anchored to `root_fd` (handles both main
+/// `.git/` directories and linked-worktree `.git` files via `gitdir:`/`commondir`).
+fn open_git_common_dir_fd(root_fd: RawFd, root_canon: &Path) -> Option<OwnedFd> {
     if let Ok(git_fd) = openat_dir_nofollow(root_fd, OsStr::new(".git")) {
-        let st = fstat_fd(git_fd.as_raw_fd()).ok()?;
-        return Some(DirIdentity { dev: st.st_dev, ino: st.st_ino });
+        return Some(git_fd);
     }
     let git_file_fd = openat_file_nofollow(root_fd, OsStr::new(".git")).ok()?;
     let git_file = File::from(git_file_fd);
@@ -907,11 +1029,19 @@ fn git_common_dir_id(root_fd: RawFd, root_canon: &Path) -> Option<DirIdentity> {
             if !rel.is_empty() {
                 let common_path =
                     resolve_relative_clean(&gitdir_pinned.canon_path, Path::new(rel))?;
-                return Some(open_pinned_dir(&common_path).ok()?.id);
+                return Some(open_pinned_dir(&common_path).ok()?.fd);
             }
         }
     }
-    Some(gitdir_pinned.id)
+    Some(gitdir_pinned.fd)
+}
+
+/// Resolve the Git common directory identity (`st_dev`, `st_ino`) anchored to
+/// `root_fd`.
+fn git_common_dir_id(root_fd: RawFd, root_canon: &Path) -> Option<DirIdentity> {
+    let fd = open_git_common_dir_fd(root_fd, root_canon)?;
+    let st = fstat_fd(fd.as_raw_fd()).ok()?;
+    Some(DirIdentity { dev: st.st_dev, ino: st.st_ino })
 }
 
 /// Resolve the Jujutsu repository store identity (`st_dev`, `st_ino`) anchored
@@ -1005,6 +1135,19 @@ fn verify_git_worktree_identity(
     };
     if dst_common != src_common {
         return Err("destination worktree does not belong to source repository".to_owned());
+    }
+
+    // 1b. If we snapshotted `.git/worktrees/*` before creation, refuse any
+    //     pre-existing worktree registration (catches a sibling worktree moved
+    //     into the destination path via `git worktree move`, which updates its
+    //     back-pointer).
+    if let Some(pre_existing) = expected.pre_existing_gitdirs
+        && pre_existing.contains(&gitdir_pinned.id)
+    {
+        return Err(
+            "destination worktree uses a pre-existing git registration (possible sibling substitution)"
+                .to_owned(),
+        );
     }
 
     // 2. Per-worktree back-pointer inside the trusted repository admin dir
@@ -1142,6 +1285,14 @@ fn verify_worktree_belongs_to_source(
     vcs_tool: &Tool,
     expected: &ExpectedWorktreeIdentity<'_>,
 ) -> Result<(), String> {
+    if let Some(expected_id) = expected.expected_dir_id
+        && dst.id != expected_id
+    {
+        return Err(
+            "destination worktree inode does not match pre-reserved directory (possible sibling substitution)"
+                .to_owned(),
+        );
+    }
     match vcs_type {
         VcsType::Git => verify_git_worktree_identity(src, dst, vcs_tool, expected),
         VcsType::Jj => verify_jj_workspace_identity(src, dst, vcs_tool, expected),
@@ -1307,10 +1458,7 @@ fn open_contained_source_file(
                     for (part, dir_fd) in &dir_stack {
                         resolved_rel.push(part);
                         let dir_st = fstat_fd(dir_fd.as_raw_fd()).map_err(|e| e.to_string())?;
-                        parents_perms.push(DirPerm {
-                            mode: (dir_st.st_mode as u32) & 0o777,
-                            gid: dir_st.st_gid,
-                        });
+                        parents_perms.push(DirPerm::from_stat(&dir_st));
                     }
                     resolved_rel.push(&comp);
                     return Ok((file, resolved_rel, meta, followed_symlink, parents_perms));
@@ -1419,11 +1567,12 @@ fn open_or_create_dest_parent(
     let mut src_current: Option<OwnedFd> = None;
     let mut src_walk_alive = true;
     let src_parents_mask = src_parents.iter().fold(0o777u32, |acc, p| acc & p.mode);
+    let euid = unsafe { libc::geteuid() };
     let mut dst_dirs = Vec::with_capacity(dst_ancestors.len() + src_parents.len() + 1);
     for anc in dst_ancestors {
         // Conservatively treat unreadable destination ancestors as fully
         // traversable so we never assume restriction we cannot verify.
-        dst_dirs.push(anc.unwrap_or(DirPerm { mode: 0o777, gid: 0 }));
+        dst_dirs.push(anc.unwrap_or(DirPerm { mode: 0o777, uid: 0, gid: 0 }));
     }
     dst_dirs.push(dst_root_perm);
 
@@ -1442,9 +1591,7 @@ fn open_or_create_dest_parent(
             let src_parent_fd = src_current.as_ref().map_or(src_root_fd, AsRawFd::as_raw_fd);
             match openat_dir_nofollow(src_parent_fd, name) {
                 Ok(fd) => {
-                    let perm = fstat_fd(fd.as_raw_fd())
-                        .map(|st| DirPerm { mode: (st.st_mode as u32) & 0o777, gid: st.st_gid })
-                        .ok();
+                    let perm = fstat_fd(fd.as_raw_fd()).map(|st| DirPerm::from_stat(&st)).ok();
                     src_current = Some(fd);
                     perm
                 }
@@ -1521,10 +1668,10 @@ fn open_or_create_dest_parent(
                     io::Error::last_os_error()
                 ));
             }
-            DirPerm { mode: target_mode, gid: st.st_gid }
+            DirPerm { mode: target_mode, uid: st.st_uid, gid: st.st_gid }
         } else {
             let st = fstat_fd(next_fd.as_raw_fd()).map_err(|e| e.to_string())?;
-            DirPerm { mode: (st.st_mode as u32) & 0o777, gid: st.st_gid }
+            DirPerm::from_stat(&st)
         };
         dst_dirs.push(actual_perm);
         dst_current = Some(next_fd);
@@ -1532,9 +1679,9 @@ fn open_or_create_dest_parent(
 
     let mut src_full = Vec::with_capacity(src_ancestors.len() + src_parents.len() + 1);
     for anc in src_ancestors {
-        // Conservatively treat unreadable source ancestors as owner-only so we
-        // never broaden access beyond an unverified source restriction.
-        src_full.push(anc.unwrap_or(DirPerm { mode: 0o700, gid: 0 }));
+        // Conservatively treat unreadable source ancestors as owner-only to
+        // `euid` so we never broaden access beyond an unverified restriction.
+        src_full.push(anc.unwrap_or(DirPerm { mode: 0o700, uid: euid, gid: 0 }));
     }
     let src_root_idx = src_full.len();
     src_full.push(src_root_perm);
@@ -2604,8 +2751,7 @@ impl Copier<'_> {
             }
         }
 
-        let src_file_perm =
-            DirPerm { mode: src_meta.permissions().mode() & 0o777, gid: src_meta.gid() };
+        let src_file_perm = DirPerm::from_meta(&src_meta);
 
         // Anchor parent directory traversal/creation strictly to `dst_root_fd`,
         // preserving restrictive source parent directory modes and rejecting
@@ -3305,12 +3451,12 @@ mod tests {
         let err = open_or_create_dest_parent(
             dst_fd.as_raw_fd(),
             &[],
-            DirPerm { mode: 0o755, gid: 0 },
+            DirPerm { mode: 0o755, uid: 0, gid: 0 },
             src_fd.as_raw_fd(),
             &[],
-            DirPerm { mode: 0o755, gid: 0 },
+            DirPerm { mode: 0o755, uid: 0, gid: 0 },
             Path::new("dst-escape"),
-            &[DirPerm { mode: 0o755, gid: 0 }],
+            &[DirPerm { mode: 0o755, uid: 0, gid: 0 }],
             0o644,
         )
         .expect_err("FD-anchored parent walk must reject destination symlink");
@@ -3710,7 +3856,7 @@ mod tests {
         //    return `AlreadyExists`, preserve the competing file, and clean up staging.
         fs::write(dst.join(".env"), "COMPETING_USER_EDIT\n").unwrap();
         let src_file = File::open(repo.join(".env")).unwrap();
-        let src_gid = src_file.metadata().unwrap().gid();
+        let src_meta = src_file.metadata().unwrap();
         let leaf = CString::new(".env").unwrap();
         let outcome = stage_and_publish_file(
             stage_dir.fd.as_raw_fd(),
@@ -3718,7 +3864,7 @@ mod tests {
             &leaf,
             src_file,
             1024,
-            DirPerm { mode: 0o600, gid: src_gid },
+            DirPerm { mode: 0o600, uid: src_meta.uid(), gid: src_meta.gid() },
             &mut seq,
         );
         assert!(matches!(outcome, StagePublishOutcome::AlreadyExists));
@@ -3848,74 +3994,157 @@ mod tests {
 
     #[test]
     fn group_ownership_mismatch_in_traversal_and_staged_file_is_refused() {
+        let alice = 501u32;
+        let bob = 502u32;
         let group_a = 100u32;
         let group_b = 200u32;
 
         // 0640 secret under 0750 group A -> pre-existing 0750 group B: REFUSED!
-        let err = check_dest_access_policy(
-            &[DirPerm { mode: 0o755, gid: group_a }, DirPerm { mode: 0o750, gid: group_a }],
-            DirPerm { mode: 0o640, gid: group_a },
-            &[DirPerm { mode: 0o755, gid: group_b }, DirPerm { mode: 0o750, gid: group_b }],
+        let err = check_dest_access_policy_for_euid(
+            &[
+                DirPerm { mode: 0o755, uid: alice, gid: group_a },
+                DirPerm { mode: 0o750, uid: alice, gid: group_a },
+            ],
+            DirPerm { mode: 0o640, uid: alice, gid: group_a },
+            &[
+                DirPerm { mode: 0o755, uid: alice, gid: group_b },
+                DirPerm { mode: 0o750, uid: alice, gid: group_b },
+            ],
             group_b,
+            alice,
         )
         .expect_err("distinct destination directory group must be refused");
         assert!(err.contains("broader"), "unexpected error: {err}");
 
         // 0644 file under 0750 group A -> pre-existing 0750 group B: ALSO REFUSED
         // because group B could traverse and open via `other` (`0o004`).
-        check_dest_access_policy(
-            &[DirPerm { mode: 0o755, gid: group_a }, DirPerm { mode: 0o750, gid: group_a }],
-            DirPerm { mode: 0o644, gid: group_a },
-            &[DirPerm { mode: 0o755, gid: group_b }, DirPerm { mode: 0o750, gid: group_b }],
+        check_dest_access_policy_for_euid(
+            &[
+                DirPerm { mode: 0o755, uid: alice, gid: group_a },
+                DirPerm { mode: 0o750, uid: alice, gid: group_a },
+            ],
+            DirPerm { mode: 0o644, uid: alice, gid: group_a },
+            &[
+                DirPerm { mode: 0o755, uid: alice, gid: group_b },
+                DirPerm { mode: 0o750, uid: alice, gid: group_b },
+            ],
             group_b,
+            alice,
         )
         .expect_err("0644 under 0750 group A must not copy under 0750 group B");
 
+        // Distinct destination directory OWNER outside group A:
+        // Source ancestor owned by Alice (0750/group A), destination ancestor
+        // owned by Bob (0770/group A), both checkouts 0755, file 0644.
+        // Bob (even outside group A!) can traverse Bob's own 0770 directory and
+        // read the 0644 credential, whereas Bob could NOT traverse Alice's 0750!
+        let err = check_dest_access_policy_for_euid(
+            &[
+                DirPerm { mode: 0o755, uid: 0, gid: 0 },
+                DirPerm { mode: 0o750, uid: alice, gid: group_a },
+                DirPerm { mode: 0o755, uid: alice, gid: group_a },
+            ],
+            DirPerm { mode: 0o644, uid: alice, gid: group_a },
+            &[
+                DirPerm { mode: 0o755, uid: 0, gid: 0 },
+                DirPerm { mode: 0o770, uid: bob, gid: group_a },
+                DirPerm { mode: 0o755, uid: alice, gid: group_a },
+            ],
+            group_a,
+            alice,
+        )
+        .expect_err("distinct destination owner Bob must be refused for 0644");
+        assert!(err.contains("broader"), "unexpected error: {err}");
+
+        // Distinct owner Bob with 0700 destination ancestor vs Alice 0700 source:
+        // Bob can traverse Bob's 0700 dir, so 0644 must ALSO be refused!
+        check_dest_access_policy_for_euid(
+            &[DirPerm { mode: 0o700, uid: alice, gid: group_a }],
+            DirPerm { mode: 0o644, uid: alice, gid: group_a },
+            &[DirPerm { mode: 0o700, uid: bob, gid: group_a }],
+            group_a,
+            alice,
+        )
+        .expect_err("Bob owning 0700 destination dir must be refused for 0644");
+
+        // Same owner Alice (euid) with 0750/group A -> 0770/group A: ALLOWED.
+        check_dest_access_policy_for_euid(
+            &[
+                DirPerm { mode: 0o750, uid: alice, gid: group_a },
+                DirPerm { mode: 0o755, uid: alice, gid: group_a },
+            ],
+            DirPerm { mode: 0o644, uid: alice, gid: group_a },
+            &[
+                DirPerm { mode: 0o770, uid: alice, gid: group_a },
+                DirPerm { mode: 0o755, uid: alice, gid: group_a },
+            ],
+            group_a,
+            alice,
+        )
+        .expect("same owner Alice with same group A should be allowed");
+
         // 0640 file under 0755 -> 0755, but staged file inherited group B: REFUSED!
-        let err = check_dest_access_policy(
-            &[DirPerm { mode: 0o755, gid: group_a }],
-            DirPerm { mode: 0o640, gid: group_a },
-            &[DirPerm { mode: 0o755, gid: group_b }],
+        let err = check_dest_access_policy_for_euid(
+            &[DirPerm { mode: 0o755, uid: alice, gid: group_a }],
+            DirPerm { mode: 0o640, uid: alice, gid: group_a },
+            &[DirPerm { mode: 0o755, uid: alice, gid: group_b }],
             group_b,
+            alice,
         )
         .expect_err("staged file with different GID must be refused for 0640");
         assert!(err.contains("group ownership"), "unexpected error: {err}");
 
         // 0640 file under 0750 group A -> 0750 group A with staged file group A: ALLOWED.
-        check_dest_access_policy(
-            &[DirPerm { mode: 0o755, gid: group_a }, DirPerm { mode: 0o750, gid: group_a }],
-            DirPerm { mode: 0o640, gid: group_a },
-            &[DirPerm { mode: 0o755, gid: group_b }, DirPerm { mode: 0o750, gid: group_a }],
+        check_dest_access_policy_for_euid(
+            &[
+                DirPerm { mode: 0o755, uid: alice, gid: group_a },
+                DirPerm { mode: 0o750, uid: alice, gid: group_a },
+            ],
+            DirPerm { mode: 0o640, uid: alice, gid: group_a },
+            &[
+                DirPerm { mode: 0o755, uid: alice, gid: group_b },
+                DirPerm { mode: 0o750, uid: alice, gid: group_a },
+            ],
             group_a,
+            alice,
         )
         .expect("matching group traversal and file GID should be allowed");
 
-        // 0640 file under 0750 group A -> 0700 (OwnerOnly) with matching file GID: ALLOWED.
-        check_dest_access_policy(
-            &[DirPerm { mode: 0o755, gid: group_a }, DirPerm { mode: 0o750, gid: group_a }],
-            DirPerm { mode: 0o640, gid: group_a },
-            &[DirPerm { mode: 0o755, gid: group_b }, DirPerm { mode: 0o700, gid: group_b }],
+        // 0640 file under 0750 group A -> 0700 (Alice) with matching file GID: ALLOWED.
+        check_dest_access_policy_for_euid(
+            &[
+                DirPerm { mode: 0o755, uid: alice, gid: group_a },
+                DirPerm { mode: 0o750, uid: alice, gid: group_a },
+            ],
+            DirPerm { mode: 0o640, uid: alice, gid: group_a },
+            &[
+                DirPerm { mode: 0o755, uid: alice, gid: group_b },
+                DirPerm { mode: 0o700, uid: alice, gid: group_b },
+            ],
             group_a,
+            alice,
         )
         .expect("stricter 0700 destination dir with matching file GID should be allowed");
 
-        // 0644 file (group == other) under 0755 -> 0755: ALLOWED regardless of GID.
-        check_dest_access_policy(
-            &[DirPerm { mode: 0o755, gid: group_a }],
-            DirPerm { mode: 0o644, gid: group_a },
-            &[DirPerm { mode: 0o755, gid: group_b }],
+        // 0644 file (group == other) under 0755 -> 0755: ALLOWED regardless of GID/UID.
+        check_dest_access_policy_for_euid(
+            &[DirPerm { mode: 0o755, uid: alice, gid: group_a }],
+            DirPerm { mode: 0o644, uid: alice, gid: group_a },
+            &[DirPerm { mode: 0o755, uid: bob, gid: group_b }],
             group_b,
+            alice,
         )
-        .expect("0644 under 0755 has identical group and other access");
+        .expect("0644 under 0755 has identical access for all users");
 
-        // 0600 file under 0750 group A -> 0750 group B: ALLOWED (no non-owner bits).
-        check_dest_access_policy(
-            &[DirPerm { mode: 0o755, gid: group_a }, DirPerm { mode: 0o750, gid: group_a }],
-            DirPerm { mode: 0o600, gid: group_a },
-            &[DirPerm { mode: 0o755, gid: group_b }, DirPerm { mode: 0o750, gid: group_b }],
+        // 0600 file under Alice 0750 group A -> Bob 0770 group A: ALLOWED (no non-owner bits).
+        check_dest_access_policy_for_euid(
+            &[DirPerm { mode: 0o750, uid: alice, gid: group_a }],
+            DirPerm { mode: 0o600, uid: alice, gid: group_a },
+            &[DirPerm { mode: 0o770, uid: bob, gid: group_a }],
             group_b,
+            alice,
         )
-        .expect("0600 file grants no non-owner access");
+        .expect("0600 file grants no non-owner access even if Bob owns destination dir");
 
         // Real OS-level check when the current user belongs to >=2 distinct groups.
         let mut gids = [0 as libc::gid_t; 64];
@@ -4192,7 +4421,7 @@ mod tests {
             VcsType::Jj,
             &tool("jj"),
             CopyLimits::default(),
-            ExpectedWorktreeIdentity { workspace_name: Some("dst"), head_oid: None },
+            ExpectedWorktreeIdentity { workspace_name: Some("dst"), ..Default::default() },
         )
         .unwrap();
         assert!(report.copied.is_empty(), "must not copy unignored secret: {report:?}");
@@ -4269,40 +4498,90 @@ mod tests {
     #[test]
     fn refuses_substituted_sibling_git_worktree_and_jj_workspace() {
         let (_guard, root) = scratch();
-        // 1. Git: create two sibling worktrees of the SAME repository, swap
-        //    `wt-sibling` into `wt-expected`'s path, and verify the per-worktree
-        //    back-pointer rejects the substitution!
+        // 1. Git: create a pre-existing sibling worktree (`wt-sibling`),
+        //    snapshot pre-existing `.git/worktrees/*` registrations, reserve
+        //    an empty directory for `wt-expected`, create `wt-expected`, then
+        //    substitute `wt-sibling` using `git worktree move` (which updates
+        //    Git's back-pointer!). BOTH the pre-reserved inode check AND the
+        //    pre-existing gitdir registration check must independently refuse!
         let repo = git_repo(&root, "app");
         fs::write(repo.join(".gitignore"), ".env\n").unwrap();
         fs::write(repo.join(".worktreeinclude"), ".env\n").unwrap();
         sh(&repo, "git add .gitignore .worktreeinclude && git commit -q -m setup");
         fs::write(repo.join(".env"), "GIT_SECRET=1\n").unwrap();
 
-        let wt_expected = root.join("wt-expected");
         let wt_sibling = root.join("wt-sibling");
-        sh(&repo, &format!("git worktree add -q '{}' -b b-expected", wt_expected.display()));
         sh(&repo, &format!("git worktree add -q '{}' -b b-sibling", wt_sibling.display()));
 
-        fs::rename(&wt_expected, root.join("wt-expected-aside")).unwrap();
-        fs::rename(&wt_sibling, &wt_expected).unwrap();
+        let src_before = open_pinned_dir(&repo).unwrap();
+        let pre_existing = snapshot_git_worktree_dirs(&src_before).unwrap();
+        let parent_pinned = open_pinned_dir(&root).unwrap();
+        let reserved =
+            parent_pinned.reserve_empty_child(OsStr::new("wt-expected")).unwrap().unwrap();
+        let reserved_id = reserved.id();
 
-        let src_pinned = open_pinned_dir(&repo).unwrap();
-        let dst_pinned = open_pinned_dir(&wt_expected).unwrap();
-        let report = copy_worktree_includes_pinned(
-            src_pinned,
-            dst_pinned,
+        let wt_expected = root.join("wt-expected");
+        sh(&repo, &format!("git worktree add -q '{}' -b b-expected", wt_expected.display()));
+
+        // Substitute `wt-sibling` into `wt-expected` using Git's OWN `worktree move`
+        // so `.git/worktrees/wt-sibling/gitdir` is updated to `wt-expected/.git`!
+        sh(&repo, &format!("git worktree remove --force '{}'", wt_expected.display()));
+        sh(
+            &repo,
+            &format!("git worktree move '{}' '{}'", wt_sibling.display(), wt_expected.display()),
+        );
+
+        // 1a. Pre-reserved inode check catches the `git worktree move` substitution
+        //     (keeping `reserved` open guarantees the kernel cannot reuse its inode).
+        let report_inode = copy_worktree_includes_pinned(
+            open_pinned_dir(&repo).unwrap(),
+            open_pinned_dir(&wt_expected).unwrap(),
             VcsType::Git,
             &tool("git"),
             CopyLimits::default(),
-            ExpectedWorktreeIdentity { workspace_name: Some("wt-expected"), head_oid: None },
+            ExpectedWorktreeIdentity {
+                workspace_name: Some("wt-expected"),
+                expected_dir_id: Some(reserved_id),
+                ..Default::default()
+            },
         )
         .unwrap();
-        assert!(report.copied.is_empty(), "must refuse substituted Git sibling: {report:?}");
+        drop(reserved);
+        assert!(
+            report_inode.copied.is_empty(),
+            "inode check must refuse moved sibling: {report_inode:?}"
+        );
         assert!(!wt_expected.join(".env").exists());
         assert!(
-            report.skipped[0].reason.contains("sibling substitution"),
-            "unexpected reason: {:?}",
-            report.skipped
+            report_inode.skipped[0].reason.contains("inode does not match"),
+            "unexpected inode reason: {:?}",
+            report_inode.skipped
+        );
+
+        // 1b. Pre-existing gitdir registration snapshot ALSO independently catches
+        //     `git worktree move` even without the inode check!
+        let report_reg = copy_worktree_includes_pinned(
+            open_pinned_dir(&repo).unwrap(),
+            open_pinned_dir(&wt_expected).unwrap(),
+            VcsType::Git,
+            &tool("git"),
+            CopyLimits::default(),
+            ExpectedWorktreeIdentity {
+                workspace_name: Some("wt-expected"),
+                pre_existing_gitdirs: Some(&pre_existing),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            report_reg.copied.is_empty(),
+            "registration check must refuse moved sibling: {report_reg:?}"
+        );
+        assert!(!wt_expected.join(".env").exists());
+        assert!(
+            report_reg.skipped[0].reason.contains("pre-existing git registration"),
+            "unexpected registration reason: {:?}",
+            report_reg.skipped
         );
 
         // 2. Jujutsu: create two sibling workspaces of the SAME JJ repository,
@@ -4341,7 +4620,7 @@ mod tests {
             VcsType::Jj,
             &tool("jj"),
             CopyLimits::default(),
-            ExpectedWorktreeIdentity { workspace_name: Some("ws-expected"), head_oid: None },
+            ExpectedWorktreeIdentity { workspace_name: Some("ws-expected"), ..Default::default() },
         )
         .unwrap();
         assert!(jj_report.copied.is_empty(), "must refuse substituted JJ sibling: {jj_report:?}");

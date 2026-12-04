@@ -7,7 +7,7 @@
 //! [`WorktreeManager::sidebar_targets`], then call
 //! [`SidebarTarget::info`] on each.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -25,8 +25,9 @@ use crate::vcs::{
     BranchHealth, DiffStats, Tool, VcsError, VcsProvider, detect_vcs, detect_vcs_type,
 };
 use crate::worktree_include::{
-    CopyLimits, ExpectedWorktreeIdentity, PinnedDir, WORKTREE_INCLUDE_FILE, WorktreeIncludeReport,
-    copy_worktree_includes_pinned, open_pinned_dir,
+    CopyLimits, DirIdentity, ExpectedWorktreeIdentity, PinnedDir, WORKTREE_INCLUDE_FILE,
+    WorktreeIncludeReport, copy_worktree_includes_pinned, open_pinned_dir,
+    snapshot_git_worktree_dirs,
 };
 use crate::worktree_titles::{self, TitleOutcome, TitleSource};
 
@@ -592,21 +593,56 @@ impl WorktreeManager {
         }
         // Pin source checkout and worktree parent BEFORE creation so the new
         // worktree leaf is opened directly via `openat(parent_fd, name, O_NOFOLLOW)`
-        // without re-traversing any ancestor pathname.
+        // Pin source checkout and worktree parent BEFORE creation, snapshot
+        // existing Git worktree registrations, and atomically reserve an empty
+        // destination directory inode so any sibling substitution (even via
+        // `git worktree move`) is detected before `.worktreeinclude` runs.
         let src_pinned = open_pinned_dir(Path::new(&repo_path));
+        let pre_existing_gitdirs = src_pinned
+            .as_ref()
+            .ok()
+            .filter(|_| provider.vcs_type() == VcsType::Git)
+            .and_then(snapshot_git_worktree_dirs);
         let parent_pinned = root
             .parent()
             .ok_or_else(|| "missing worktree parent".to_owned())
             .and_then(open_pinned_dir);
-        provider.create_worktree(name, &root, branch, use_existing_branch)?;
+        let reserved_dst = parent_pinned
+            .as_ref()
+            .ok()
+            .and_then(|parent| parent.reserve_empty_child(OsStr::new(name)).ok().flatten());
+        let expected_dir_id = reserved_dst.as_ref().map(PinnedDir::id);
+        if let Err(err) = provider.create_worktree(name, &root, branch, use_existing_branch) {
+            drop(reserved_dst);
+            if expected_dir_id.is_some()
+                && let Ok(parent) = &parent_pinned
+            {
+                parent.remove_empty_child(OsStr::new(name));
+            }
+            return Err(err);
+        }
         let dst_pinned = parent_pinned.and_then(|parent| {
             parent
                 .open_child(OsStr::new(name))
                 .map_err(|e| format!("destination worktree not found inside pinned root: {e}"))
         });
-        Ok(self.finish_created_worktree(
-            repo_id, &repo_path, provider, name, &root, src_pinned, dst_pinned, None, options,
-        ))
+        let created = self.finish_created_worktree(
+            repo_id,
+            &repo_path,
+            provider,
+            name,
+            &root,
+            src_pinned,
+            dst_pinned,
+            None,
+            expected_dir_id,
+            pre_existing_gitdirs,
+            options,
+        );
+        // Keep `reserved_dst` open until after include verification so the
+        // kernel cannot reuse its `(st_dev, st_ino)` during creation.
+        drop(reserved_dst);
+        Ok(created)
     }
 
     /// Create a worktree checked out at a fetched pull request's verified
@@ -634,23 +670,41 @@ impl WorktreeManager {
             std::fs::create_dir_all(parent).map_err(|error| VcsError::new(error.to_string()))?;
         }
         let src_pinned = open_pinned_dir(Path::new(&repo_path));
+        let pre_existing_gitdirs = src_pinned
+            .as_ref()
+            .ok()
+            .filter(|_| provider.vcs_type() == VcsType::Git)
+            .and_then(snapshot_git_worktree_dirs);
         let parent_pinned = root
             .parent()
             .ok_or_else(|| "missing worktree parent".to_owned())
             .and_then(open_pinned_dir);
-        provider.create_worktree_at_ref(
+        let reserved_dst = parent_pinned
+            .as_ref()
+            .ok()
+            .and_then(|parent| parent.reserve_empty_child(OsStr::new(name)).ok().flatten());
+        let expected_dir_id = reserved_dst.as_ref().map(PinnedDir::id);
+        if let Err(err) = provider.create_worktree_at_ref(
             name,
             &root,
             &review.branch,
             &review.start_point,
             &review.head_oid,
-        )?;
+        ) {
+            drop(reserved_dst);
+            if expected_dir_id.is_some()
+                && let Ok(parent) = &parent_pinned
+            {
+                parent.remove_empty_child(OsStr::new(name));
+            }
+            return Err(err);
+        }
         let dst_pinned = parent_pinned.and_then(|parent| {
             parent
                 .open_child(OsStr::new(name))
                 .map_err(|e| format!("destination worktree not found inside pinned root: {e}"))
         });
-        Ok(self.finish_created_worktree(
+        let created = self.finish_created_worktree(
             repo_id,
             &repo_path,
             provider,
@@ -659,8 +713,12 @@ impl WorktreeManager {
             src_pinned,
             dst_pinned,
             Some(review.head_oid.as_str()),
+            expected_dir_id,
+            pre_existing_gitdirs,
             options,
-        ))
+        );
+        drop(reserved_dst);
+        Ok(created)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -674,6 +732,8 @@ impl WorktreeManager {
         src_pinned: Result<PinnedDir, String>,
         dst_pinned: Result<PinnedDir, String>,
         expected_head_oid: Option<&str>,
+        expected_dir_id: Option<DirIdentity>,
+        pre_existing_gitdirs: Option<HashSet<DirIdentity>>,
         options: CreateWorktreeOptions,
     ) -> CreatedWorktree {
         let path = root.to_string_lossy().into_owned();
@@ -713,6 +773,8 @@ impl WorktreeManager {
                     ExpectedWorktreeIdentity {
                         workspace_name: Some(name),
                         head_oid: expected_head_oid,
+                        expected_dir_id,
+                        pre_existing_gitdirs: pre_existing_gitdirs.as_ref(),
                     },
                 ),
                 (Err(reason), _) => {

@@ -95,6 +95,8 @@ paths! {
     review_cache_dir => "review-cache";
     /// Local-only beta telemetry for Code Review comprehension work.
     review_telemetry_file => "review-telemetry.jsonl";
+    /// Reverse patches saved before discarding hunks or lines in the Git view.
+    discard_backups_dir => "discard-backups";
 }
 
 /// The user's home directory.

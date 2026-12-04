@@ -626,10 +626,8 @@ impl RemoteGit {
         *self.verified_root.lock() = true;
         Ok(())
     }
-}
 
-impl GitHost for RemoteGit {
-    fn run_git(&self, args: &[&str]) -> Result<vcs::Output, VcsError> {
+    fn run_git_inner(&self, args: &[&str], stdin: Option<&[u8]>) -> Result<vcs::Output, VcsError> {
         self.ensure_repo_root()?;
         let mut argv = Vec::with_capacity(args.len() + 1);
         argv.push("git");
@@ -641,7 +639,7 @@ impl GitHost for RemoteGit {
                 &argv,
                 Some(&self.worktree),
                 &BTreeMap::new(),
-                None,
+                stdin,
                 GIT_TIMEOUT,
             )
             .map_err(|error| VcsError::new(hc_error(&self.machine, error)))?;
@@ -664,6 +662,22 @@ impl GitHost for RemoteGit {
             stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
         })
+    }
+}
+
+impl GitHost for RemoteGit {
+    fn run_git(&self, args: &[&str]) -> Result<vcs::Output, VcsError> {
+        self.run_git_inner(args, None)
+    }
+
+    fn run_git_with_stdin(&self, args: &[&str], stdin: &[u8]) -> Result<vcs::Output, VcsError> {
+        const MAX_REMOTE_PATCH_BYTES: usize = 8 * 1024 * 1024;
+        if stdin.len() > MAX_REMOTE_PATCH_BYTES {
+            return Err(VcsError::new(
+                "Patch exceeds the 8 MB limit for remote SSH host operations.",
+            ));
+        }
+        self.run_git_inner(args, Some(stdin))
     }
 
     fn read_file(&self, relative: &str) -> Option<String> {
@@ -1752,7 +1766,7 @@ mod tests {
                 .contains("Add the repository root folder")
         );
 
-        // RemoteGit at repo root: status, diff, stage, commit, revert.
+        // RemoteGit at repo root: status, diff, hunk stage/unstage/discard, stage, commit, revert.
         let remote_git = RemoteGit::new(host.client.clone(), &host.machine, &repo_str);
         let changes = GitChanges::on_host(&remote_git);
         let status = changes.status().unwrap();
@@ -1772,6 +1786,41 @@ mod tests {
             (diff.original_content.as_str(), diff.modified_content.as_str()),
             ("one\ntwo\n", "one\nTWO\n")
         );
+
+        // Hunk stage and unstage over `RemoteGit` via `machine.exec` stdin.
+        let patch = changes.file_patch("notes.txt", None, false, false).unwrap();
+        assert_eq!(patch.hunks.len(), 1);
+        changes
+            .apply_hunk_action(&tempest_core::vcs::git_changes::HunkActionRequest {
+                path: "notes.txt",
+                old_path: None,
+                staged: false,
+                untracked: false,
+                hunk_index: 0,
+                selected_lines: None,
+                action: tempest_core::vcs::git_patch::HunkAction::Stage,
+                expected_fingerprint: &patch.fingerprint,
+                backup_dir: None,
+                worktree_label: "remote",
+            })
+            .unwrap();
+        assert!(changes.status().unwrap().files.iter().any(|f| f.path == "notes.txt" && f.staged));
+        let staged_patch = changes.file_patch("notes.txt", None, true, false).unwrap();
+        changes
+            .apply_hunk_action(&tempest_core::vcs::git_changes::HunkActionRequest {
+                path: "notes.txt",
+                old_path: None,
+                staged: true,
+                untracked: false,
+                hunk_index: 0,
+                selected_lines: None,
+                action: tempest_core::vcs::git_patch::HunkAction::Unstage,
+                expected_fingerprint: &staged_patch.fingerprint,
+                backup_dir: None,
+                worktree_label: "remote",
+            })
+            .unwrap();
+        assert!(changes.status().unwrap().files.iter().any(|f| f.path == "notes.txt" && !f.staged));
 
         changes.stage(&["notes.txt".into()]).unwrap();
         let hash = changes.commit("update notes", false).unwrap();

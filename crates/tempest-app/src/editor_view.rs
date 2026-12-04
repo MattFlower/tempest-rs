@@ -956,6 +956,36 @@ impl EditorView {
         self.changes
     }
 
+    /// Refresh this editor after a VCS operation (such as staging, unstaging,
+    /// discarding a hunk, reverting, or committing) touched its file or index.
+    ///
+    /// When `working_tree_modified` is true, clean buffers reload from disk
+    /// (which also refreshes the baseline and line-change markers), while dirty
+    /// buffers raise the changed-on-disk banner without clobbering unsaved
+    /// edits. Otherwise only the baseline and line-change markers are refreshed.
+    pub(crate) fn refresh_after_vcs_change(
+        &mut self,
+        working_tree_modified: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !matches!(self.content, Content::Ready(_)) {
+            return;
+        }
+        if working_tree_modified {
+            self.conflicts += 1;
+            if self.dirty {
+                self.changed_on_disk = true;
+                self.refresh_baseline(cx);
+                cx.notify();
+            } else {
+                self.reload(window, cx);
+            }
+        } else {
+            self.refresh_baseline(cx);
+        }
+    }
+
     /// Tell the language server about the change shortly, so a burst of
     /// typing sends the text once rather than on every key.
     fn schedule_sync(&mut self, cx: &mut Context<Self>) {

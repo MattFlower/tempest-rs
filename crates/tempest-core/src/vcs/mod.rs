@@ -6,6 +6,7 @@
 
 mod git;
 pub mod git_changes;
+pub mod git_patch;
 mod jj;
 pub mod jj_changes;
 

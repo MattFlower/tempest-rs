@@ -6,6 +6,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use super::git_patch::{
+    HunkAction, HunkActionError, ParsedFilePatch, build_patch, parse_file_patch,
+    save_discard_backup, validate_relative_path,
+};
 use super::{Output, Tool, VcsError};
 use crate::files::infer_language;
 use crate::pane::DiffScope;
@@ -267,11 +271,39 @@ pub fn parse_name_status(output: &str) -> Vec<ScopedFile> {
 /// merge, a rebase. `Err` carries what git said went wrong.
 pub type OpResult = Result<String, String>;
 
+/// Inputs for staging, unstaging, or discarding a single hunk or selected lines.
+pub struct HunkActionRequest<'a> {
+    pub path: &'a str,
+    pub old_path: Option<&'a str>,
+    pub staged: bool,
+    pub untracked: bool,
+    pub hunk_index: usize,
+    pub selected_lines: Option<&'a BTreeSet<usize>>,
+    pub action: HunkAction,
+    pub expected_fingerprint: &'a str,
+    /// Required when `action == HunkAction::Discard`.
+    pub backup_dir: Option<&'a Path>,
+    pub worktree_label: &'a str,
+}
+
+/// Result of applying a hunk or line action.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HunkActionResult {
+    /// Path to the saved recovery patch when `action == HunkAction::Discard`.
+    pub backup_path: Option<PathBuf>,
+    pub added: usize,
+    pub removed: usize,
+}
+
 /// Where git runs and where working-copy files are read or removed.
 /// Implemented for a local worktree ([`LocalGit`]) and for a folder on an
 /// SSH host reached through herdr-core.
 pub trait GitHost: Send + Sync {
     fn run_git(&self, args: &[&str]) -> Result<Output, VcsError>;
+    fn run_git_with_stdin(&self, args: &[&str], stdin: &[u8]) -> Result<Output, VcsError> {
+        let _ = (args, stdin);
+        Err(VcsError::new("Applying patches is not supported on this Git backend."))
+    }
     fn read_file(&self, relative: &str) -> Option<String>;
     fn remove_file(&self, relative: &str) -> Result<(), VcsError>;
 }
@@ -292,6 +324,10 @@ impl LocalGit {
 impl GitHost for LocalGit {
     fn run_git(&self, args: &[&str]) -> Result<Output, VcsError> {
         self.tool.output(args, &self.worktree)
+    }
+
+    fn run_git_with_stdin(&self, args: &[&str], stdin: &[u8]) -> Result<Output, VcsError> {
+        self.tool.output_with_env_and_stdin(args, &self.worktree, &[], stdin)
     }
 
     fn read_file(&self, relative: &str) -> Option<String> {
@@ -336,6 +372,31 @@ impl<'a> GitChanges<'a> {
             Backend::Local { tool, worktree } => tool.output(&full, worktree),
             Backend::Host(host) => host.run_git(&full),
         }
+    }
+
+    fn output_with_stdin(&self, args: &[&str], stdin: &[u8]) -> Result<super::Output, VcsError> {
+        let mut full =
+            vec!["--literal-pathspecs", "-c", "color.ui=never", "-c", "core.quotePath=false"];
+        full.extend_from_slice(args);
+        match self.backend {
+            Backend::Local { tool, worktree } => {
+                tool.output_with_env_and_stdin(&full, worktree, &[], stdin)
+            }
+            Backend::Host(host) => host.run_git_with_stdin(&full, stdin),
+        }
+    }
+
+    fn run_with_stdin(&self, args: &[&str], stdin: &[u8]) -> Result<String, VcsError> {
+        let output = self.output_with_stdin(args, stdin)?;
+        if output.code != 0 {
+            let reason = output.stderr.trim();
+            return Err(VcsError::new(if reason.is_empty() {
+                format!("git {} failed (exit {})", args.join(" "), output.code)
+            } else {
+                format!("git {} failed: {reason}", args.join(" "))
+            }));
+        }
+        Ok(output.stdout)
     }
 
     fn read_working_file(&self, relative: &str) -> String {
@@ -530,6 +591,176 @@ impl<'a> GitChanges<'a> {
             .or_else(|_| self.run(&["show", &format!("HEAD:{file_path}")]))
             .unwrap_or_default();
         self.diff_of(file_path, original, modified)
+    }
+
+    /// Ask git for the exact unified patch of one working or staged file,
+    /// including hunks, mode changes, renames, binary status, and a SHA-256
+    /// fingerprint for stale-diff detection.
+    pub fn file_patch(
+        &self,
+        file_path: &str,
+        old_path: Option<&str>,
+        staged: bool,
+        untracked: bool,
+    ) -> Result<ParsedFilePatch, VcsError> {
+        validate_relative_path(file_path)?;
+        if let Some(old) = old_path {
+            validate_relative_path(old)?;
+        }
+        let raw = if !staged && untracked {
+            // Confirm the path is still untracked before calling `--no-index`
+            // so a file staged, deleted, or committed externally triggers a
+            // stale-diff mismatch rather than diffing an unintended state.
+            let check = self.run(&[
+                "status",
+                "--porcelain=v2",
+                "--untracked-files=all",
+                "-z",
+                "--",
+                file_path,
+            ])?;
+            let still_untracked = parse_status_z(&check).files.iter().any(|f| {
+                f.path == file_path && f.change_type == ChangeType::Untracked && !f.staged
+            });
+            if !still_untracked {
+                return Ok(parse_file_patch("", file_path));
+            }
+            let out = self.output(&[
+                "diff",
+                "--no-index",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                "-U3",
+                "--",
+                "/dev/null",
+                file_path,
+            ])?;
+            // `git diff --no-index` exits 1 when differences are found, 0 when identical.
+            if out.code != 0 && out.code != 1 {
+                return Err(VcsError::new(format!(
+                    "git diff failed (exit {}): {}",
+                    out.code,
+                    out.stderr.trim()
+                )));
+            }
+            out.stdout
+        } else if staged {
+            let mut args = vec![
+                "diff",
+                "--cached",
+                "-M",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                "-U3",
+                "--",
+            ];
+            if let Some(old) = old_path
+                && old != file_path
+            {
+                args.push(old);
+            }
+            args.push(file_path);
+            self.run(&args)?
+        } else {
+            self.run(&[
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                "-U3",
+                "--",
+                file_path,
+            ])?
+        };
+        Ok(parse_file_patch(&raw, file_path))
+    }
+
+    /// Stage, unstage, or discard a single hunk (or selected lines inside it)
+    /// against the live diff reported by git. Refuses with
+    /// [`HunkActionError::StaleDiff`] if the file's diff changed since it was
+    /// shown, and saves a recoverable backup patch before discarding.
+    pub fn apply_hunk_action(
+        &self,
+        req: &HunkActionRequest<'_>,
+    ) -> Result<HunkActionResult, HunkActionError> {
+        match req.action {
+            HunkAction::Stage | HunkAction::Discard if req.staged => {
+                return Err(HunkActionError::vcs(
+                    "Stage and Discard apply only to unstaged changes.",
+                ));
+            }
+            HunkAction::Unstage if !req.staged => {
+                return Err(HunkActionError::vcs("Unstage applies only to staged changes."));
+            }
+            _ => {}
+        }
+
+        let live = self.file_patch(req.path, req.old_path, req.staged, req.untracked)?;
+        if live.fingerprint != req.expected_fingerprint {
+            return Err(HunkActionError::StaleDiff);
+        }
+
+        let built = build_patch(&live, req.hunk_index, req.selected_lines, req.action)?;
+
+        match req.action {
+            HunkAction::Stage => {
+                let added_intent = req.untracked && built.needs_intent_to_add;
+                if added_intent {
+                    self.run(&["add", "-N", "--", req.path])?;
+                }
+                if let Err(err) =
+                    self.run_with_stdin(&["apply", "--whitespace=nowarn", "--cached"], &built.bytes)
+                {
+                    if added_intent {
+                        // Roll back the intent-to-add entry so a failed stage
+                        // leaves the repository untouched.
+                        let _ = self.output(&["rm", "--cached", "-q", "--", req.path]);
+                    }
+                    return Err(HunkActionError::Vcs(err));
+                }
+                Ok(HunkActionResult {
+                    backup_path: None,
+                    added: built.added,
+                    removed: built.removed,
+                })
+            }
+            HunkAction::Unstage => {
+                self.run_with_stdin(
+                    &["apply", "--whitespace=nowarn", "--cached", "--reverse"],
+                    &built.bytes,
+                )?;
+                Ok(HunkActionResult {
+                    backup_path: None,
+                    added: built.added,
+                    removed: built.removed,
+                })
+            }
+            HunkAction::Discard => {
+                let Some(backup_dir) = req.backup_dir else {
+                    return Err(HunkActionError::vcs(
+                        "Cannot discard without a backup directory configured.",
+                    ));
+                };
+                let backup_path =
+                    save_discard_backup(backup_dir, req.worktree_label, req.path, &built.bytes)?;
+                if let Err(err) = self
+                    .run_with_stdin(&["apply", "--whitespace=nowarn", "--reverse"], &built.bytes)
+                {
+                    let _ = std::fs::remove_file(&backup_path);
+                    return Err(HunkActionError::Vcs(err));
+                }
+                Ok(HunkActionResult {
+                    backup_path: Some(backup_path),
+                    added: built.added,
+                    removed: built.removed,
+                })
+            }
+        }
     }
 
     /// The most recent commits, newest first, and the current branch.

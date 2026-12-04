@@ -6,7 +6,7 @@
 //! what came back.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -19,6 +19,7 @@ use gpui_kit::{
     AnyElement, Context, Entity, EventEmitter, Hsla, MouseButton, PromptLevel, SharedString,
     Window, div, px, uniform_list,
 };
+use tempest_core::config::Paths;
 use tempest_core::diff::{self, Row, RowKind};
 use tempest_core::diff_comments::DiffComment;
 use tempest_core::hosts;
@@ -27,15 +28,19 @@ use tempest_core::pr::review::DiffSide;
 use tempest_core::types::PaneTabKind;
 use tempest_core::vcs::Tool;
 use tempest_core::vcs::git_changes::{
-    BranchList, ChangeType, CommitEntry, FileDiff, GitChanges, GitHost, LocalGit, ScopedFile,
-    Status,
+    BranchList, ChangeType, CommitEntry, FileDiff, GitChanges, GitHost, HunkActionRequest,
+    LocalGit, ScopedFile, Status,
+};
+use tempest_core::vcs::git_patch::{
+    HunkAction, HunkActionError, ParsedFilePatch, PatchHunk, PatchHunkKind, PatchRowMeta,
+    SplitRowMeta, split_row_meta, to_diff_rows,
 };
 use tempest_history::insights::service::Request as InsightsRequest;
 
 use crate::ai_context_view::{self, AiContext, History};
 use crate::browser_view::PickAgent;
 use crate::diff_comments_ui::{
-    DiffCommentAction, LocalDiffComments, PrecomputedComments, SessionScopeSource,
+    DiffCommentAction, HunkUiBridge, LocalDiffComments, PrecomputedComments, SessionScopeSource,
     load_session_file_diff, load_session_files, parse_session_scope_key, precompute_diff_comments,
     session_scope_key,
 };
@@ -50,6 +55,7 @@ const DIFF_RIGHT_PAD: f32 = 24.;
 const SCROLLBAR_HEIGHT: f32 = 10.;
 const SCROLLBAR_MIN_THUMB: f32 = 28.;
 const TOAST_TIME: Duration = Duration::from_secs(4);
+const BACKUP_TOAST_TIME: Duration = Duration::from_secs(10);
 
 pub enum GitViewEvent {
     /// Open this file (an absolute path) in the editor.
@@ -60,6 +66,30 @@ pub enum GitViewEvent {
     AiPanelRatio(f32),
     /// A local diff comment action for `AppView` to persist or send.
     Comment(DiffCommentAction),
+    /// One or more files (or the whole worktree when `paths` is empty) changed
+    /// in the index or working tree, so file badges and open editors should follow.
+    FilesChanged { paths: Vec<String>, working_tree_modified: bool },
+}
+
+/// Anchor for Shift-click line range selection inside the active hunk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LineSelectAnchor {
+    Unified { hunk_index: usize, line_index: usize },
+    Split { hunk_index: usize, pair_index: usize, side: DiffSide },
+}
+
+/// Parsed git patch state attached to a `CurrentChange` [`ShownDiff`] so hunk
+/// headers, line selection, and stale-diff checks stay anchored to git's output.
+#[derive(Clone)]
+pub(crate) struct ShownPatch {
+    pub staged: bool,
+    pub untracked: bool,
+    pub old_path: Option<String>,
+    pub is_binary: bool,
+    pub fingerprint: String,
+    pub hunks: Arc<Vec<PatchHunk>>,
+    pub row_meta: Arc<Vec<PatchRowMeta>>,
+    pub split_meta: Arc<Vec<SplitRowMeta>>,
 }
 
 /// A branch operation that needs a branch chosen first.
@@ -121,6 +151,9 @@ pub(crate) struct ShownDiff {
     pub(crate) raw_rows: Arc<Vec<Row>>,
     pub(crate) pair_lines: Arc<Vec<(Option<usize>, Option<usize>)>>,
     pub(crate) prepared: PreparedDiff,
+    /// Present for `CurrentChange` diffs loaded from `git diff`, enabling
+    /// per-hunk and per-line stage/unstage/discard controls.
+    pub(crate) patch: Option<ShownPatch>,
     /// Horizontal scroll state, shared with the diff viewer across paints.
     pub(crate) scroll: DiffScroll,
 }
@@ -141,6 +174,7 @@ pub(crate) struct DiffParts {
     raw_rows: Vec<Row>,
     pair_lines: Vec<(Option<usize>, Option<usize>)>,
     prepared: PreparedParts,
+    patch: Option<ShownPatch>,
 }
 
 /// The syntax colours of one line: stretches of its shown text.
@@ -521,7 +555,65 @@ pub(crate) fn lay_out(sides: FileDiff) -> DiffParts {
             )
         })
         .collect();
-    DiffParts { path: sides.file_path, added, removed, empty, raw_rows: rows, pair_lines, prepared }
+    DiffParts {
+        path: sides.file_path,
+        added,
+        removed,
+        empty,
+        raw_rows: rows,
+        pair_lines,
+        prepared,
+        patch: None,
+    }
+}
+
+/// Lay out a parsed `git diff` patch off the main thread for `CurrentChange`
+/// scope, preserving exact hunk boundaries, per-row metadata, and stale-diff
+/// fingerprint alongside syntax colours, word marks, and split alignment.
+pub(crate) fn lay_out_patch(patch: ParsedFilePatch, staged: bool, untracked: bool) -> DiffParts {
+    let is_light = theme::is_light();
+    let (rows, row_meta) = to_diff_rows(&patch);
+    let pair_indices = diff::side_by_side_indexed(&rows);
+    let pairs: Vec<(Option<Row>, Option<Row>)> = pair_indices
+        .iter()
+        .map(|&(l, r)| (l.map(|i| rows[i].clone()), r.map(|i| rows[i].clone())))
+        .collect();
+    let split_meta = split_row_meta(&row_meta, &pair_indices);
+    let (added, removed) = diff::totals(&rows);
+    let empty = !patch.is_binary && patch.hunks.is_empty();
+    let colours = colour_patch_for_theme(&patch.path, patch.old_path.as_deref(), &rows, is_light);
+    let prepared = prepare_rows_and_pairs(&rows, &pairs, &colours, is_light);
+    let pair_lines: Vec<(Option<usize>, Option<usize>)> = prepared
+        .pairs
+        .iter()
+        .map(|(left, right)| {
+            (
+                left.as_ref().filter(|r| r.kind != RowKind::Gap).and_then(|r| r.old_line),
+                right.as_ref().filter(|r| r.kind != RowKind::Gap).and_then(|r| r.new_line),
+            )
+        })
+        .collect();
+    let path = patch.path.clone();
+    let shown_patch = ShownPatch {
+        staged,
+        untracked,
+        old_path: patch.old_path,
+        is_binary: patch.is_binary,
+        fingerprint: patch.fingerprint,
+        hunks: Arc::new(patch.hunks),
+        row_meta: Arc::new(row_meta),
+        split_meta: Arc::new(split_meta),
+    };
+    DiffParts {
+        path,
+        added,
+        removed,
+        empty,
+        raw_rows: rows,
+        pair_lines,
+        prepared,
+        patch: Some(shown_patch),
+    }
 }
 
 impl DiffParts {
@@ -557,6 +649,7 @@ impl ShownDiff {
             raw_rows: Arc::new(parts.raw_rows),
             pair_lines: Arc::new(parts.pair_lines),
             prepared: parts.prepared.into(),
+            patch: parts.patch,
             scroll: DiffScroll::default(),
         }
     }
@@ -620,6 +713,18 @@ pub struct GitView {
     placement_request: u64,
     /// The theme in which `diff` was prepared; a mismatch triggers a refresh.
     theme_light: bool,
+    /// Where recoverable backup patches are saved before discarding hunks or lines.
+    discard_backups_dir: PathBuf,
+    /// Active hunk index in the current `CurrentChange` diff (target for hunk commands).
+    active_hunk: usize,
+    /// Selected changed `line_index`es inside `active_hunk`.
+    selected_lines: BTreeSet<usize>,
+    /// Anchor for Shift-click line range selection inside `active_hunk`.
+    line_anchor: Option<LineSelectAnchor>,
+    /// Target hunk index to focus after a hunk action refreshes `(path, staged)`.
+    pending_hunk_index: Option<(String, bool, usize)>,
+    /// True while a hunk stage/unstage/discard operation is in flight.
+    hunk_busy: bool,
 }
 
 impl EventEmitter<GitViewEvent> for GitView {}
@@ -737,6 +842,12 @@ impl GitView {
             pinned_session_request: None,
             placement_request: 0,
             theme_light: theme::is_light(),
+            discard_backups_dir: Paths::from_env().discard_backups_dir(),
+            active_hunk: 0,
+            selected_lines: BTreeSet::new(),
+            line_anchor: None,
+            pending_hunk_index: None,
+            hunk_busy: false,
         };
         // Development aids, for screenshots: TEMPEST_VCS_SELECT=path chooses
         // a changed file, TEMPEST_VCS_SPLIT=1 shows the diff in two columns,
@@ -806,6 +917,10 @@ impl GitView {
 
     pub(crate) fn set_session_source(&mut self, source: SessionScopeSource) {
         self.session_source = Some(source);
+    }
+
+    pub fn set_discard_backups_dir(&mut self, dir: PathBuf) {
+        self.discard_backups_dir = dir;
     }
 
     fn effective_session_request(&self) -> Option<&InsightsRequest> {
@@ -1229,8 +1344,27 @@ impl GitView {
                             status.files.iter().any(|f| &f.path == path && f.staged == *staged)
                         });
                         if !still && this.scope == DiffScope::CurrentChange {
-                            this.selected = None;
+                            let next_same_section = this
+                                .selected
+                                .as_ref()
+                                .filter(|(path, staged)| {
+                                    this.pending_hunk_index
+                                        .as_ref()
+                                        .is_some_and(|(p, s, _)| p == path && s == staged)
+                                })
+                                .and_then(|(_, staged)| {
+                                    status
+                                        .files
+                                        .iter()
+                                        .find(|f| f.staged == *staged)
+                                        .map(|f| (f.path.clone(), f.staged))
+                                });
+                            this.pending_hunk_index = None;
+                            this.selected = next_same_section;
                             this.diff = None;
+                            this.active_hunk = 0;
+                            this.selected_lines.clear();
+                            this.line_anchor = None;
                         }
                         this.status = Some(status);
                         this.error = None;
@@ -1405,8 +1539,11 @@ impl GitView {
         let file = target.as_ref().map(|(path, _)| self.full_path(path));
         let worktree = self.worktree.clone();
         ai_context_view::load(self, cx, |view| &mut view.ai, file, worktree);
-        let Some((path, _staged)) = target else {
+        let Some((path, staged)) = target else {
             self.diff = None;
+            self.active_hunk = 0;
+            self.selected_lines.clear();
+            self.line_anchor = None;
             self.comments.on_diff_loaded(None, &scope_key, self.side_by_side, None);
             return;
         };
@@ -1489,25 +1626,69 @@ impl GitView {
         let worktree = self.worktree.clone();
         let local_tool = self.local_tool.clone();
         let remote_git = self.remote_git.clone();
+        let git_host = self.git.clone();
+        let status_entry = self
+            .status
+            .as_ref()
+            .and_then(|status| status.files.iter().find(|f| f.path == path && f.staged == staged))
+            .map(|f| (f.old_path.clone(), f.change_type == ChangeType::Untracked));
         cx.spawn(async move |this, cx| {
             let loaded = cx
                 .background_executor()
                 .spawn(async move {
-                    let file_diff = if let Some(remote) = remote_git {
-                        crate::app_view::diff_comments::load_checked_git_file_diff_remote(
-                            &remote, &scope_key, &path,
-                        )?
-                    } else if let Some(tool) = local_tool {
-                        crate::app_view::diff_comments::load_checked_git_file_diff_local(
-                            &tool,
-                            Path::new(&worktree),
-                            &scope_key,
-                            &path,
-                        )?
+                    let parts = if scope == DiffScope::CurrentChange {
+                        if !staged {
+                            if let Some(remote) = &remote_git {
+                                let host_fs =
+                                    crate::host_fs::HostFs::new(remote.client(), remote.machine());
+                                host_fs.read_contained_regular_file(
+                                    remote.worktree(),
+                                    &path,
+                                    crate::diff_comments_ui::MAX_SESSION_DIFF_BYTES,
+                                )?;
+                            } else {
+                                tempest_core::diff_comments::read_contained_regular_file(
+                                    Path::new(&worktree),
+                                    &path,
+                                    crate::diff_comments_ui::MAX_SESSION_DIFF_BYTES,
+                                )?;
+                            }
+                        }
+                        let git = GitChanges::on_host(git_host.as_ref());
+                        let (old_path, untracked) = match status_entry {
+                            Some(found) => found,
+                            None => git
+                                .status()
+                                .ok()
+                                .and_then(|s| {
+                                    s.files
+                                        .into_iter()
+                                        .find(|f| f.path == path && f.staged == staged)
+                                })
+                                .map(|f| (f.old_path, f.change_type == ChangeType::Untracked))
+                                .unwrap_or((None, false)),
+                        };
+                        let patch = git
+                            .file_patch(&path, old_path.as_deref(), staged, untracked)
+                            .map_err(|e| e.0)?;
+                        lay_out_patch(patch, staged, untracked)
                     } else {
-                        return Err("Git backend is unavailable.".to_owned());
+                        let file_diff = if let Some(remote) = remote_git {
+                            crate::app_view::diff_comments::load_checked_git_file_diff_remote(
+                                &remote, &scope_key, &path,
+                            )?
+                        } else if let Some(tool) = local_tool {
+                            crate::app_view::diff_comments::load_checked_git_file_diff_local(
+                                &tool,
+                                Path::new(&worktree),
+                                &scope_key,
+                                &path,
+                            )?
+                        } else {
+                            return Err("Git backend is unavailable.".to_owned());
+                        };
+                        lay_out(file_diff)
                     };
-                    let parts = lay_out(file_diff);
                     let pre = parts.precompute_comments(
                         &comments_snap,
                         comments_gen,
@@ -1530,9 +1711,32 @@ impl GitView {
                             this.side_by_side,
                             Some(pre),
                         );
+                        let mut reveal_hunk = false;
+                        if let Some(patch) = &shown.patch {
+                            let hunk_count = patch.hunks.len();
+                            if let Some((p_path, p_staged, target_ix)) =
+                                this.pending_hunk_index.take()
+                                && p_path == shown.path
+                                && p_staged == patch.staged
+                            {
+                                this.active_hunk =
+                                    if hunk_count == 0 { 0 } else { target_ix.min(hunk_count - 1) };
+                                reveal_hunk = hunk_count > 0;
+                            } else if this.active_hunk >= hunk_count {
+                                this.active_hunk = 0;
+                            }
+                        } else {
+                            this.active_hunk = 0;
+                            this.pending_hunk_index = None;
+                        }
+                        this.selected_lines.clear();
+                        this.line_anchor = None;
                         this.diff = Some(shown);
                         this.diff_error = None;
                         this.baseline_note = None;
+                        if reveal_hunk {
+                            this.scroll_to_active_hunk();
+                        }
                         if let Some(notice) = outcome.draft_notice {
                             this.show_toast(notice, false, cx);
                         }
@@ -1550,6 +1754,9 @@ impl GitView {
                         this.diff = None;
                         this.diff_error = Some(err);
                         this.baseline_note = None;
+                        this.active_hunk = 0;
+                        this.selected_lines.clear();
+                        this.line_anchor = None;
                         this.comments.on_diff_loaded(None, &active_scope, this.side_by_side, None);
                     }
                 }
@@ -1560,13 +1767,23 @@ impl GitView {
     }
 
     fn show_toast(&mut self, text: impl Into<String>, is_error: bool, cx: &mut Context<Self>) {
+        self.show_toast_for(text, is_error, TOAST_TIME, cx);
+    }
+
+    fn show_toast_for(
+        &mut self,
+        text: impl Into<String>,
+        is_error: bool,
+        duration: Duration,
+        cx: &mut Context<Self>,
+    ) {
         self.toast = Some((text.into(), is_error));
         self.toast_count += 1;
         let count = self.toast_count;
         // A failure stays until it is dismissed.
         if !is_error {
             cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(TOAST_TIME).await;
+                cx.background_executor().timer(duration).await;
                 let _ = this.update(cx, |this, cx| {
                     if this.toast_count == count {
                         this.toast = None;
@@ -1579,15 +1796,459 @@ impl GitView {
         cx.notify();
     }
 
+    // --- Per-hunk and per-line selection and actions ---
+
+    fn row_index_for_hunk(&self, hunk_index: usize) -> Option<usize> {
+        let patch = self.diff.as_ref()?.patch.as_ref()?;
+        if self.side_by_side {
+            patch.split_meta.iter().position(|meta| match meta {
+                SplitRowMeta::HunkHeader { hunk_index: h } => *h == hunk_index,
+                SplitRowMeta::Pair { header_before: Some(h), .. } => *h == hunk_index,
+                _ => false,
+            })
+        } else {
+            patch.row_meta.iter().position(|meta| match meta {
+                PatchRowMeta::HunkHeader { hunk_index: h } => *h == hunk_index,
+                PatchRowMeta::Line { header_before: Some(h), .. } => *h == hunk_index,
+                _ => false,
+            })
+        }
+    }
+
+    fn scroll_to_active_hunk(&mut self) {
+        if let Some(row_index) = self.row_index_for_hunk(self.active_hunk) {
+            self.comments.scroll_to_diff_row(row_index);
+        }
+    }
+
+    fn select_hunk(&mut self, hunk_index: usize, cx: &mut Context<Self>) {
+        self.active_hunk = hunk_index;
+        self.selected_lines.clear();
+        self.line_anchor = None;
+        cx.notify();
+    }
+
+    fn click_unified_line(
+        &mut self,
+        hunk_index: usize,
+        line_index: usize,
+        selectable: bool,
+        shift: bool,
+        platform: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !selectable {
+            self.select_hunk(hunk_index, cx);
+            return;
+        }
+        let Some(patch) = self.diff.as_ref().and_then(|d| d.patch.as_ref()) else {
+            return;
+        };
+        let Some(PatchHunkKind::Content { lines, .. }) =
+            patch.hunks.get(hunk_index).map(|h| &h.kind)
+        else {
+            return;
+        };
+        if shift
+            && self.active_hunk == hunk_index
+            && let Some(LineSelectAnchor::Unified {
+                hunk_index: anchor_hunk,
+                line_index: anchor_line,
+            }) = self.line_anchor
+            && anchor_hunk == hunk_index
+        {
+            let (lo, hi) = (anchor_line.min(line_index), anchor_line.max(line_index));
+            self.selected_lines.clear();
+            for (idx, line) in lines.iter().enumerate() {
+                if idx >= lo
+                    && idx <= hi
+                    && line.kind != tempest_core::vcs::git_patch::PatchLineKind::Context
+                {
+                    self.selected_lines.insert(idx);
+                }
+            }
+        } else if platform && self.active_hunk == hunk_index {
+            if !self.selected_lines.remove(&line_index) {
+                self.selected_lines.insert(line_index);
+            }
+            self.line_anchor = Some(LineSelectAnchor::Unified { hunk_index, line_index });
+        } else if self.active_hunk == hunk_index
+            && self.selected_lines.len() == 1
+            && self.selected_lines.contains(&line_index)
+        {
+            self.selected_lines.clear();
+            self.line_anchor = None;
+        } else {
+            self.active_hunk = hunk_index;
+            self.selected_lines.clear();
+            self.selected_lines.insert(line_index);
+            self.line_anchor = Some(LineSelectAnchor::Unified { hunk_index, line_index });
+        }
+        cx.notify();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn click_split_line(
+        &mut self,
+        hunk_index: usize,
+        pair_index: usize,
+        side: DiffSide,
+        meta: Option<(usize, bool)>,
+        shift: bool,
+        platform: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((line_index, true)) = meta else {
+            self.select_hunk(hunk_index, cx);
+            return;
+        };
+        let Some(patch) = self.diff.as_ref().and_then(|d| d.patch.as_ref()) else {
+            return;
+        };
+        if shift
+            && self.active_hunk == hunk_index
+            && let Some(LineSelectAnchor::Split {
+                hunk_index: anchor_hunk,
+                pair_index: anchor_pair,
+                side: anchor_side,
+            }) = self.line_anchor
+            && anchor_hunk == hunk_index
+        {
+            let (lo, hi) = (anchor_pair.min(pair_index), anchor_pair.max(pair_index));
+            let include_left = anchor_side == DiffSide::Left || side == DiffSide::Left;
+            let include_right = anchor_side == DiffSide::Right || side == DiffSide::Right;
+            self.selected_lines.clear();
+            for pair_meta in patch.split_meta.get(lo..=hi).unwrap_or_default() {
+                if let SplitRowMeta::Pair { hunk_index: h, left_line, right_line, .. } = pair_meta
+                    && *h == hunk_index
+                {
+                    if include_left && let Some((idx, true)) = *left_line {
+                        self.selected_lines.insert(idx);
+                    }
+                    if include_right && let Some((idx, true)) = *right_line {
+                        self.selected_lines.insert(idx);
+                    }
+                }
+            }
+        } else if platform && self.active_hunk == hunk_index {
+            if !self.selected_lines.remove(&line_index) {
+                self.selected_lines.insert(line_index);
+            }
+            self.line_anchor = Some(LineSelectAnchor::Split { hunk_index, pair_index, side });
+        } else if self.active_hunk == hunk_index
+            && self.selected_lines.len() == 1
+            && self.selected_lines.contains(&line_index)
+        {
+            self.selected_lines.clear();
+            self.line_anchor = None;
+        } else {
+            self.active_hunk = hunk_index;
+            self.selected_lines.clear();
+            self.selected_lines.insert(line_index);
+            self.line_anchor = Some(LineSelectAnchor::Split { hunk_index, pair_index, side });
+        }
+        cx.notify();
+    }
+
+    fn trigger_hunk_action(
+        &mut self,
+        hunk_index: usize,
+        selected_only: bool,
+        action: HunkAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.hunk_busy {
+            return;
+        }
+        if self.scope != DiffScope::CurrentChange {
+            self.show_toast(
+                "Switch to Working Changes to stage, unstage, or discard hunks.",
+                false,
+                cx,
+            );
+            return;
+        }
+        let Some(shown) = self.diff.clone() else {
+            self.show_toast("Select a file first.", false, cx);
+            return;
+        };
+        let Some(patch) = shown.patch.clone() else {
+            return;
+        };
+        if patch.is_binary {
+            self.show_toast(HunkActionError::BinaryFile.to_string(), true, cx);
+            return;
+        }
+        match action {
+            HunkAction::Stage | HunkAction::Discard if patch.staged => {
+                self.show_toast("Select an unstaged file to stage or discard hunks.", false, cx);
+                return;
+            }
+            HunkAction::Unstage if !patch.staged => {
+                self.show_toast("Select a staged file to unstage hunks.", false, cx);
+                return;
+            }
+            _ => {}
+        }
+        let Some(hunk) = patch.hunks.get(hunk_index) else {
+            self.show_toast("No hunk selected.", false, cx);
+            return;
+        };
+        let chosen_lines: Option<BTreeSet<usize>> = if selected_only {
+            if self.active_hunk != hunk_index || self.selected_lines.is_empty() {
+                self.show_toast("Select changed lines inside a hunk first.", false, cx);
+                return;
+            }
+            Some(self.selected_lines.clone())
+        } else {
+            None
+        };
+
+        if action == HunkAction::Discard {
+            let (added, removed) = hunk.change_counts(chosen_lines.as_ref());
+            let total = added + removed;
+            let title = match &hunk.kind {
+                PatchHunkKind::ModeChange { old_mode, new_mode } => {
+                    format!("Discard mode change ({old_mode} → {new_mode}) in “{}”?", shown.path)
+                }
+                PatchHunkKind::EmptyFile { deleted: true, .. } => {
+                    format!("Restore deleted empty file “{}”?", shown.path)
+                }
+                PatchHunkKind::EmptyFile { deleted: false, .. } => {
+                    format!("Discard new empty file “{}”?", shown.path)
+                }
+                _ if selected_only => format!(
+                    "Discard {total} selected {} in “{}”?",
+                    if total == 1 { "line" } else { "lines" },
+                    shown.path
+                ),
+                _ => format!("Discard hunk in “{}”?", shown.path),
+            };
+            let loss_summary = if total > 0 {
+                format!(
+                    "{total} changed {} (+{added} added, −{removed} removed) will be discarded.",
+                    if total == 1 { "line" } else { "lines" }
+                )
+            } else {
+                "This file change will be discarded.".to_owned()
+            };
+            let detail = format!(
+                "{loss_summary} A backup patch will be saved under {} so you can restore it with git apply.",
+                self.discard_backups_dir.display()
+            );
+            let answer = window.prompt(
+                PromptLevel::Warning,
+                &title,
+                Some(&detail),
+                &["Discard", "Cancel"],
+                cx,
+            );
+            cx.spawn(async move |this, cx| {
+                if answer.await != Ok(0) {
+                    return;
+                }
+                let _ = this.update(cx, |this, cx| {
+                    this.execute_hunk_action(shown, patch, hunk_index, chosen_lines, action, cx);
+                });
+            })
+            .detach();
+            return;
+        }
+
+        self.execute_hunk_action(shown, patch, hunk_index, chosen_lines, action, cx);
+    }
+
+    fn execute_hunk_action(
+        &mut self,
+        shown: ShownDiff,
+        patch: ShownPatch,
+        hunk_index: usize,
+        chosen_lines: Option<BTreeSet<usize>>,
+        action: HunkAction,
+        cx: &mut Context<Self>,
+    ) {
+        if self.hunk_busy {
+            return;
+        }
+        self.hunk_busy = true;
+        let path = shown.path.clone();
+        let old_path = patch.old_path.clone();
+        let staged = patch.staged;
+        let untracked = patch.untracked;
+        let expected_fingerprint = patch.fingerprint.clone();
+        let backup_dir = self.discard_backups_dir.clone();
+        let worktree_label = self.worktree.clone();
+        let selected_only = chosen_lines.is_some();
+        let done_path = path.clone();
+
+        self.run(
+            cx,
+            move |git| {
+                let req = HunkActionRequest {
+                    path: &path,
+                    old_path: old_path.as_deref(),
+                    staged,
+                    untracked,
+                    hunk_index,
+                    selected_lines: chosen_lines.as_ref(),
+                    action,
+                    expected_fingerprint: &expected_fingerprint,
+                    backup_dir: (action == HunkAction::Discard).then_some(backup_dir.as_path()),
+                    worktree_label: &worktree_label,
+                };
+                git.apply_hunk_action(&req)
+            },
+            move |this, result, cx| {
+                this.hunk_busy = false;
+                match result {
+                    Ok(res) => {
+                        let total = res.added + res.removed;
+                        this.pending_hunk_index = Some((done_path.clone(), staged, hunk_index));
+                        this.selected_lines.clear();
+                        this.line_anchor = None;
+                        match action {
+                            HunkAction::Stage => {
+                                let msg = if selected_only {
+                                    format!(
+                                        "Staged {total} {}",
+                                        if total == 1 { "line" } else { "lines" }
+                                    )
+                                } else {
+                                    "Staged hunk".to_owned()
+                                };
+                                this.show_toast(msg, false, cx);
+                            }
+                            HunkAction::Unstage => {
+                                let msg = if selected_only {
+                                    format!(
+                                        "Unstaged {total} {}",
+                                        if total == 1 { "line" } else { "lines" }
+                                    )
+                                } else {
+                                    "Unstaged hunk".to_owned()
+                                };
+                                this.show_toast(msg, false, cx);
+                            }
+                            HunkAction::Discard => {
+                                let backup_note = res
+                                    .backup_path
+                                    .as_ref()
+                                    .map(|p| format!(" Backup saved to {}", p.display()))
+                                    .unwrap_or_default();
+                                let prefix = if selected_only {
+                                    format!(
+                                        "Discarded {total} {}.",
+                                        if total == 1 { "line" } else { "lines" }
+                                    )
+                                } else {
+                                    "Discarded hunk.".to_owned()
+                                };
+                                this.show_toast_for(
+                                    format!("{prefix}{backup_note}"),
+                                    false,
+                                    BACKUP_TOAST_TIME,
+                                    cx,
+                                );
+                            }
+                        }
+                        cx.emit(GitViewEvent::FilesChanged {
+                            paths: vec![done_path],
+                            working_tree_modified: action == HunkAction::Discard,
+                        });
+                        this.refresh(cx);
+                    }
+                    Err(HunkActionError::StaleDiff) => {
+                        this.show_toast(HunkActionError::StaleDiff.to_string(), true, cx);
+                        this.refresh(cx);
+                    }
+                    Err(error) => {
+                        this.show_toast(error.to_string(), true, cx);
+                    }
+                }
+            },
+        );
+        cx.notify();
+    }
+
+    pub(crate) fn stage_hunk_command(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.trigger_hunk_action(self.active_hunk, false, HunkAction::Stage, window, cx);
+    }
+
+    pub(crate) fn unstage_hunk_command(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.trigger_hunk_action(self.active_hunk, false, HunkAction::Unstage, window, cx);
+    }
+
+    pub(crate) fn discard_hunk_command(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.trigger_hunk_action(self.active_hunk, false, HunkAction::Discard, window, cx);
+    }
+
+    pub(crate) fn stage_lines_command(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.trigger_hunk_action(self.active_hunk, true, HunkAction::Stage, window, cx);
+    }
+
+    pub(crate) fn unstage_lines_command(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.trigger_hunk_action(self.active_hunk, true, HunkAction::Unstage, window, cx);
+    }
+
+    pub(crate) fn discard_lines_command(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.trigger_hunk_action(self.active_hunk, true, HunkAction::Discard, window, cx);
+    }
+
+    pub(crate) fn step_hunk_command(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let Some(count) = self
+            .diff
+            .as_ref()
+            .and_then(|d| d.patch.as_ref())
+            .map(|p| p.hunks.len())
+            .filter(|&n| n > 0)
+        else {
+            return;
+        };
+        let next = if delta >= 0 {
+            (self.active_hunk + delta as usize).min(count - 1)
+        } else {
+            self.active_hunk.saturating_sub(delta.unsigned_abs())
+        };
+        self.active_hunk = next;
+        self.selected_lines.clear();
+        self.line_anchor = None;
+        self.scroll_to_active_hunk();
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_hunk_for_test(&self) -> usize {
+        self.active_hunk
+    }
+
+    #[cfg(test)]
+    pub(crate) fn selected_lines_for_test(&self) -> &BTreeSet<usize> {
+        &self.selected_lines
+    }
+
+    #[cfg(test)]
+    pub(crate) fn toast_for_test(&self) -> Option<(&str, bool)> {
+        self.toast.as_ref().map(|(text, is_error)| (text.as_str(), *is_error))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hunk_count_for_test(&self) -> usize {
+        self.diff.as_ref().and_then(|d| d.patch.as_ref()).map_or(0, |p| p.hunks.len())
+    }
+
     /// Change the index, then show the result.
     fn index_op(
         &mut self,
+        paths: Vec<String>,
         cx: &mut Context<Self>,
         work: impl FnOnce(&GitChanges) -> Result<(), tempest_core::vcs::VcsError> + Send + 'static,
     ) {
-        self.run(cx, work, |this, result, cx| {
+        self.run(cx, work, move |this, result, cx| {
             if let Err(error) = result {
                 this.show_toast(error.0, true, cx);
+            } else {
+                cx.emit(GitViewEvent::FilesChanged { paths, working_tree_modified: false });
             }
             this.refresh(cx);
         });
@@ -1602,7 +2263,9 @@ impl GitView {
             self.baseline_note = None;
             self.diff_request += 1;
         }
+        let changed = vec![path.clone()];
         self.index_op(
+            changed,
             cx,
             move |git| {
                 if staged { git.unstage(&[path]) } else { git.stage(&[path]) }
@@ -1695,7 +2358,13 @@ impl GitView {
                     move |git| git.revert(&[path]),
                     move |this, result, cx| {
                         match result {
-                            Ok(()) => this.show_toast(format!("Reverted {reverted}"), false, cx),
+                            Ok(()) => {
+                                this.show_toast(format!("Reverted {reverted}"), false, cx);
+                                cx.emit(GitViewEvent::FilesChanged {
+                                    paths: vec![reverted],
+                                    working_tree_modified: true,
+                                });
+                            }
                             Err(error) => this.show_toast(error.0, true, cx),
                         }
                         this.refresh(cx);
@@ -1727,6 +2396,10 @@ impl GitView {
                 match result {
                     Ok((hash, pushed)) => {
                         this.amend = false;
+                        cx.emit(GitViewEvent::FilesChanged {
+                            paths: Vec::new(),
+                            working_tree_modified: false,
+                        });
                         let _ = window.update(cx, |_, window, cx| {
                             input.update(cx, |input, cx| input.set_value("", window, cx));
                         });
@@ -1900,10 +2573,9 @@ impl GitView {
                 if staged { "Unstage All" } else { "Stage All" },
             )
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.index_op(
-                    cx,
-                    move |git| if staged { git.unstage_all() } else { git.stage_all() },
-                )
+                this.index_op(Vec::new(), cx, move |git| {
+                    if staged { git.unstage_all() } else { git.stage_all() }
+                })
             }));
             list = list.child(section(title).child(all));
             for file in files {
@@ -2726,39 +3398,40 @@ pub(crate) fn unified_row(row: &PreparedRow, h_scroll: f32) -> gpui_kit::Div {
         ))
 }
 
+pub(crate) fn split_row_side(row: &Option<PreparedRow>, old: bool, h_scroll: f32) -> gpui_kit::Div {
+    let half = div().flex_1().min_w_0().h_full().flex().items_center().overflow_hidden();
+    let Some(row) = row else {
+        return half.bg(theme::crust());
+    };
+    if row.kind == RowKind::Gap {
+        return half.bg(theme::surface0()).text_color(theme::overlay()).child(
+            div().pl(px(52.)).whitespace_nowrap().child(if old {
+                row.text.clone()
+            } else {
+                SharedString::default()
+            }),
+        );
+    }
+    let (background, _) = row_colors(row.kind);
+    half.when_some(background, |half, background| half.bg(background))
+        .child(line_number(if old { row.old_line } else { row.new_line }))
+        .child(div().flex_1().min_w_0().h_full().flex().items_center().overflow_hidden().child(
+            div().flex_none().whitespace_nowrap().ml(px(-h_scroll)).child(prepared_text(row)),
+        ))
+}
+
 pub(crate) fn split_row(
     pair: &(Option<PreparedRow>, Option<PreparedRow>),
     h_scroll: f32,
 ) -> gpui_kit::Div {
-    let side = |row: &Option<PreparedRow>, old: bool| {
-        let half = div().flex_1().min_w_0().h_full().flex().items_center().overflow_hidden();
-        let Some(row) = row else {
-            return half.bg(theme::crust());
-        };
-        if row.kind == RowKind::Gap {
-            return half.bg(theme::surface0()).text_color(theme::overlay()).child(
-                div().pl(px(52.)).whitespace_nowrap().child(if old {
-                    row.text.clone()
-                } else {
-                    SharedString::default()
-                }),
-            );
-        }
-        let (background, _) = row_colors(row.kind);
-        half.when_some(background, |half, background| half.bg(background))
-            .child(line_number(if old { row.old_line } else { row.new_line }))
-            .child(div().flex_1().min_w_0().h_full().flex().items_center().overflow_hidden().child(
-                div().flex_none().whitespace_nowrap().ml(px(-h_scroll)).child(prepared_text(row)),
-            ))
-    };
     div()
         .w_full()
         .h(px(ROW_HEIGHT))
         .flex()
         .text_size(px(12.))
-        .child(side(&pair.0, true))
+        .child(split_row_side(&pair.0, true, h_scroll))
         .child(div().w(px(1.)).h_full().flex_none().bg(theme::surface0()))
-        .child(side(&pair.1, false))
+        .child(split_row_side(&pair.1, false, h_scroll))
 }
 
 impl Render for GitView {
@@ -2805,12 +3478,32 @@ impl Render for GitView {
         let scope_key = shown.as_ref().map_or_else(|| self.scope_key(), |d| d.scope.clone());
         let diff_error = self.diff_error.clone();
         let baseline_note = self.baseline_note.clone();
-        let diff_el = self.comments.render_commented_diff(
+        let hunk_bridge = (self.scope == DiffScope::CurrentChange)
+            .then(|| {
+                let patch = shown.as_ref()?.patch.as_ref()?;
+                Some(HunkUiBridge {
+                    staged: patch.staged,
+                    is_binary: patch.is_binary,
+                    busy: self.hunk_busy,
+                    hunks: patch.hunks.clone(),
+                    row_meta: patch.row_meta.clone(),
+                    split_meta: patch.split_meta.clone(),
+                    active_hunk: self.active_hunk,
+                    selected_lines: Rc::new(self.selected_lines.clone()),
+                    on_action: Self::trigger_hunk_action,
+                    on_select_hunk: Self::select_hunk,
+                    on_click_unified_line: Self::click_unified_line,
+                    on_click_split_line: Self::click_split_line,
+                })
+            })
+            .flatten();
+        let diff_el = self.comments.render_commented_diff_with_hunks(
             shown.as_ref(),
             diff_error.as_deref(),
             baseline_note.as_deref(),
             scope_key,
             self.side_by_side,
+            hunk_bridge,
             cx,
             |view| &mut view.comments,
             |view| view.diff.as_ref(),

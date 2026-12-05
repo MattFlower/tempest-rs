@@ -272,16 +272,92 @@ the host's herdr-core via `HC_TERMINAL_SOCKET`, stores its data under
   - `list_agents`, `agent_whoami`, `send_agent_message`, `reply_to_agent`,
     `read_agent_output`, `wait_for_agent`, `get_agent_messages`: operate on
     agents running on that host in this Tempest session.
+  - `browser_*` MCP tools (`browser_tabs`, `browser_open`, `browser_navigate`,
+    `browser_snapshot`, `browser_screenshot`, `browser_console`, `browser_click`,
+    `browser_type`, `browser_press`, `browser_wait`, `browser_request_user`,
+    `browser_eval`, `browser_close`, `browser_forward`, `browser_forwards`,
+    `browser_unforward`) and matching `tempest browser …` CLI commands: relayed
+    over the existing `herdr-core` link via short-lived docs
+    (`tempest-brq-<id>` / `tempest-brp-<id>`, with AEAD-encrypted chunks
+    bounded below `herdr-core`'s 1 MiB doc cap) and the calling terminal's
+    `tempest.browser-rpc` label without opening any extra socket or reverse
+    tunnel. Every host terminal or agent launched by Tempest on the Mac receives
+    a Mac-minted per-terminal capability in `TEMPEST_BROWSER_TOKEN`
+    (`<grant_id>.<secret>`, held only in process `env`, never in `hc` labels or
+    docs, and never inherited by host-launched child agents); requests, ACKs,
+    responses, chunks, and manifests are `CHACHA20_POLY1305` AEAD-encrypted and
+    bound to `(grant_id, req_id, dir, index)` with non-evicting replay tracking,
+    strict ACK CAS version `0`, and `(target, machine_id)`-pinned publication so
+    neither a sibling worktree on the same host core nor a machine alias rebind
+    can read, forge, or cross boundaries. Loopback URLs automatically set up or
+    reuse a port forward from the worktree's host.
 - **Refused with a clear error (`unsupported_on_host`)**:
   - `list_repos`, `list_worktrees` (`list_workspaces`), `create_worktree`
     (`create_workspace`): host folders are opened individually and have no
     managed Tempest repository or worktree creation on the host.
-  - `browser_*` MCP tools and `tempest browser …` CLI commands: agent-driven
-    browser panes live in `Tempest.app` on the Mac over local `browser.sock`
-    and are not exposed to remote SSH hosts.
   - Cross-host targets (`ssh://<other_machine>/…` or replying to an agent on
     another machine) are refused with `cross_host_unsupported` / clear
     `agent_not_found` messages.
+
+## Port forwarding into browser panes
+
+`herdr-core` (`hc 0.1.22`) does not carry TCP port forwarding, so Tempest
+supervises the user's own `ssh -N -L` to `Machine.target` off the main thread
+(`tempest-core::port_forward`, `tempest-app/src/app_view/port_forwards.rs`):
+
+- **No listening socket in `Tempest.app`**: `ssh` itself owns the local
+  listener, invoked in its own process group with `-N -T -o BatchMode=yes
+  -o ForkAfterAuthentication=no -o ExitOnForwardFailure=yes -o GatewayPorts=no
+  -o ControlMaster=no -o ControlPath=none -o ControlPersist=no
+  -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o ConnectTimeout=10
+  -o LogLevel=DEBUG2` and explicit loopback forwards
+  `-L 127.0.0.1:<local>:127.0.0.1:<remote>` (plus
+  `-L [::1]:<local>:127.0.0.1:<remote>` when IPv6 loopback is available).
+  Local port probing uses short non-listening `connect()` checks before letting
+  `ssh` bind authoritatively; readiness confirms our child bound `127.0.0.1`
+  (and records whether `::1` actually bound) and requires an affirmative
+  `open confirm` (refusing unconfirmed resets/timeouts as `HostUnreachable`)
+  on a probe connection. The remote target is always `127.0.0.1:<port>` on the
+  host — never another host on the remote network.
+- **WebKit default-deny confinement**: host-worktree isolated agent tabs (and
+  forwarded host tabs) enforce a strict default-deny destination allowlist
+  (blocking all unforwarded loopback spellings AND arbitrary DNS hostnames that
+  could resolve to Mac loopback, admitting only confirmed active forwarded
+  `(family, port)` listeners plus explicitly approved non-loopback origins)
+  across main frames, subframes, redirects, and subresources (`fetch`, XHR,
+  images, scripts, WebSockets) via both `WKNavigationDelegate` and
+  WebKit-parser-safe `WKContentRuleList` rules (no `|` or `{m,n}`). Revocation
+  synchronously installs a pre-compiled deny-all rule list, calls `stopLoading`,
+  and blanks affected tabs BEFORE tearing down `ssh`, and both ordinary and
+  persistent isolated host tabs persist logical remote URLs and restore blank
+  with the **Forward & Open** banner.
+- **Local port choice**: prefers `remote_port` so `localhost:3000` stays
+  consistent in links and redirects; if taken on this Mac or claimed by another
+  forward, picks a free unprivileged port (`>= 1024`) and surfaces the remapping
+  plainly in the toolbar badge (`host:3000 → :3001`), notice, and agent replies.
+- **Ownership, lifetime, and session restore**: forwards are process-wide state
+  on `AppCore` (`PortForwardTable` + supervised handles), keyed per
+  `(worktree, machine, remote_port)`. Non-manual tab forwards end after a 15 s
+  grace period once their last browser tab closes or navigates away; all
+  forwards for a worktree end immediately when it is archived/forgotten; host
+  disconnect stops the `ssh` process (keeping tab-backed forwards as
+  `HostDisconnected` to auto-reconnect when the host comes back, and removing
+  tabless forwards); removing a host or changing its SSH target drops its
+  forwards; quitting Tempest (`request_quit` / `Drop for AppCore`) stops and
+  reaps every `ssh` child. **Session restore**: forwards are intentionally
+  *not* auto-restored on app launch (avoiding surprise background SSH tunnels
+  or stale remapped ports); restored host-worktree browser tabs on `localhost`
+  never hit this Mac's loopback and instead show the one-click **Forward & Open**
+  offer bar.
+- **Agent security policy**: default-on for a host worktree's own host,
+  loopback targets only, and unprivileged ports (`1024–65535`), capped at 16
+  per worktree / 64 total, with a per-host **Allow agents to forward ports**
+  switch in Settings → SSH Hosts (`hostSettings.<machine>.disableAgentPortForwards`
+  in `hosts.json`, default `false`). Privileged ports (`< 1024`) require manual
+  forwarding by the user. `NavigationGate` confines a host-worktree agent tab's
+  loopback origins strictly to its own worktree's active forwarded local ports,
+  so a remote page or agent can never pivot to unforwarded Mac loopback
+  services or another host's forwards.
 
 ## Keys (Keychain environment variables)
 
@@ -388,8 +464,8 @@ loop --session tempest3-smoke-far`, write a `hosts.json` naming a folder on
 From the design agreed for tempest2's `ssh-remotes` workspace (its
 `AI_DOCS/ssh-hosts.md`): Find in Files, jj view, external formatters and LSP
 over the line, scripts and pull requests for host folders, moving a session
-between machines, port forwarding into browser panes, history and AI
-Context for host sessions.
+between machines, detecting a dev server's port automatically from terminal
+output, history and AI Context for host sessions.
 
 Of worktrees on hosts and placement, which are built: the command line and
 the MCP tools still make worktrees on this Mac only (`create_worktree`,

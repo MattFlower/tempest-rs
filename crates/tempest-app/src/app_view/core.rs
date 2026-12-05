@@ -367,6 +367,40 @@ pub(crate) struct AppCore {
     pub(super) ai_panel_ratio: Option<f32>,
     pub(super) machines: Vec<tempest_hc::Machine>,
     pub(super) host_helpers: HashMap<String, hosts::HostHelperUiState>,
+    pub(super) port_forwards: tempest_core::port_forward::PortForwardTable,
+    #[allow(clippy::type_complexity)]
+    pub(super) port_forward_handles:
+        Arc<Mutex<HashMap<String, (u64, Box<dyn super::port_forwards::PortForwardHandle>)>>>,
+    pub(super) port_forward_backend: Arc<dyn super::port_forwards::PortForwardBackend>,
+    pub(super) port_forward_tracker: Arc<tempest_core::port_forward::ssh::TunnelProcessTracker>,
+    pub(super) port_forward_start_cancels:
+        HashMap<String, (u64, Arc<std::sync::atomic::AtomicBool>)>,
+    pub(super) port_forward_stopping: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>,
+    #[allow(clippy::type_complexity)]
+    pub(super) port_forward_waiters: HashMap<
+        String,
+        Vec<(
+            u64,
+            futures::channel::oneshot::Sender<
+                Result<
+                    (tempest_core::port_forward::PortForward, bool),
+                    tempest_core::port_forward::ForwardError,
+                >,
+            >,
+            bool,
+        )>,
+    >,
+    pub(super) port_forward_reconnect_attempts: HashMap<String, u32>,
+    pub(super) port_forward_grace: Duration,
+    /// Mac-minted per-terminal capabilities for remote SSH host browser RPCs,
+    /// keyed by public `grant_id`.
+    pub(super) remote_browser_grants: HashMap<String, super::port_forwards::RemoteBrowserGrant>,
+    pub(super) remote_browser_rpc_cancel:
+        HashMap<String, HashMap<String, Arc<std::sync::atomic::AtomicBool>>>,
+    /// Pending remote response/chunk doc cleanup records, retained across
+    /// transient disconnects until deleted from the exact original machine
+    /// registration (or dropped when that registration is removed/rebound).
+    pub(super) remote_browser_rpc_responses: Vec<super::port_forwards::PendingRemoteRpcCleanup>,
     pub(super) phone: super::phone::Phone,
     pub(super) core_install_declined: bool,
     pub(super) updates: updates::Updates,
@@ -623,6 +657,20 @@ impl AppCore {
             ai_panel_ratio: None,
             machines: Vec::new(),
             host_helpers: HashMap::new(),
+            port_forwards: tempest_core::port_forward::PortForwardTable::new(),
+            port_forward_handles: Arc::new(Mutex::new(HashMap::new())),
+            port_forward_backend: Arc::new(super::port_forwards::SshPortForwardBackend),
+            port_forward_tracker: Arc::new(
+                tempest_core::port_forward::ssh::TunnelProcessTracker::new(),
+            ),
+            port_forward_start_cancels: HashMap::new(),
+            port_forward_stopping: Arc::new(Mutex::new(Vec::new())),
+            port_forward_waiters: HashMap::new(),
+            port_forward_reconnect_attempts: HashMap::new(),
+            port_forward_grace: tempest_core::port_forward::DEFAULT_GRACE_PERIOD,
+            remote_browser_grants: HashMap::new(),
+            remote_browser_rpc_cancel: HashMap::new(),
+            remote_browser_rpc_responses: Vec::new(),
             phone: Default::default(),
             core_install_declined: false,
             updates: updates::Updates::default(),
@@ -976,17 +1024,22 @@ impl AppCore {
             .or_else(|| self.windows.first())
     }
 
-    /// Pick which window should handle an incoming `browser.sock` RPC: the
+    /// Pick which window should handle an incoming browser RPC: the
     /// window showing the caller's worktree if open, else the key window.
-    fn window_for_browser_rpc(
+    pub(super) fn window_for_browser_rpc(
         &self,
         rpc: &crate::browser_server::IncomingBrowserRpc,
     ) -> Option<&WindowRecord> {
         let candidate = rpc
-            .caller
-            .terminal_id
-            .as_deref()
-            .and_then(|id| self.trusted_terminal_worktrees.get(id).map(String::as_str))
+            .remote_identity
+            .as_ref()
+            .map(|r| r.worktree.as_str())
+            .or_else(|| {
+                rpc.caller
+                    .terminal_id
+                    .as_deref()
+                    .and_then(|id| self.trusted_terminal_worktrees.get(id).map(String::as_str))
+            })
             .or(rpc.caller.worktree_path.as_deref());
         candidate.and_then(|wt| self.window_for_worktree(wt))
     }
@@ -2128,6 +2181,7 @@ impl AppCore {
             self.watch_usage(cx);
             self.watch_subscriptions(cx);
             self.watch_machines(cx);
+            self.watch_port_forwards(cx);
             self.watch_for_updates(cx);
             self.watch_phone(cx);
         }
@@ -2371,7 +2425,9 @@ impl AppCore {
             let comments_save = this.diff_comments_for_quit();
             let stop = (this.sessions_on_quit == SessionsOnQuit::Stop).then(|| this.host.clone());
             let swap = this.update_swap_on_quit();
+            let stop_forwards = this.take_port_forwards_for_quit();
             cx.background_executor().spawn(async move {
+                let forwards_thread = std::thread::spawn(stop_forwards);
                 if let Some(swap) = swap {
                     let log = tempest_core::update::swap_log();
                     let started = log
@@ -2401,6 +2457,7 @@ impl AppCore {
                 if let Some(servers) = servers {
                     let _ = servers.join();
                 }
+                let _ = forwards_thread.join();
             })
         })
         .detach();
@@ -3078,5 +3135,11 @@ impl AppCore {
         }
         self.schedule_save(cx);
         cx.notify();
+    }
+}
+
+impl Drop for AppCore {
+    fn drop(&mut self) {
+        self.kill_port_forwards_on_drop();
     }
 }

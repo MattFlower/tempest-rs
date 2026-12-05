@@ -44,6 +44,9 @@ Usage:
   tempest browser ask-user <tab_id> <reason> [--url <url>] [--timeout <sec>] [--json]
   tempest browser eval <tab_id> <expression> [--json]
   tempest browser close <tab_id> [--json]
+  tempest browser forward <port> [--json]
+  tempest browser forwards [--json]
+  tempest browser unforward <port> [--json]
 
   tempest sessions [list] [--json]       Terminals and agents running in the background
   tempest sessions stop <id> | --all     Stop one, or all of them (works while Tempest is closed)
@@ -180,6 +183,9 @@ targets your current worktree and attaches your agent ID automatically.
 - `tempest browser ask-user <tab_id> <reason> [--url <url>] [--timeout <sec>] [--json]` — Hands the tab to the user (e.g. for login/2FA/origin approval) until they click Hand back to agent.
 - `tempest browser eval <tab_id> <expression> [--json]` — Evaluates JS (localhost/loopback by default; remote origins require Settings opt-in).
 - `tempest browser close <tab_id> [--json]` — Closes an agent-opened tab.
+- `tempest browser forward <port> [--json]` — (SSH host worktrees) Forwards `127.0.0.1:<port>` on your host to this Mac's loopback (unprivileged ports `1024..=65535`). `browser open` and `browser navigate` on a host worktree also set up forwards automatically for loopback URLs.
+- `tempest browser forwards [--json]` — Lists active port forwards belonging to your worktree.
+- `tempest browser unforward <port> [--json]` — Stops a port forward belonging to your worktree by its host port.
 
 ## `agent wait` Exit Codes
 

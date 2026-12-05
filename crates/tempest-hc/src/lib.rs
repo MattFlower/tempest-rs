@@ -892,6 +892,23 @@ impl HcClient {
         Ok(terminals.into_iter().filter_map(|terminal| Self::terminal(terminal).ok()).collect())
     }
 
+    /// Hear about changes to named documents (each entry may end with `*` as a
+    /// prefix). One subscription per client.
+    pub fn subscribe_docs(
+        &self,
+        docs: &[&str],
+        handler: impl FnMut(HcNotice) + Send + 'static,
+    ) -> Result<(), HcError> {
+        *self.inner.events.lock() = Some(Box::new(handler));
+        self.start_call(
+            "events.subscribe",
+            json!({ "docs": docs }),
+            Pending::Subscribe,
+            CALL_TIMEOUT,
+        )?;
+        Ok(())
+    }
+
     /// Every terminal carrying all of `labels`, finished ones too, and
     /// the machines as they were in that same answer. A machine the
     /// answer does not show as connected had its terminals left out, so
@@ -1104,6 +1121,42 @@ impl HcClient {
         }
         let result = self.call("file.write", request)?;
         Ok(result["bytes"].as_u64().unwrap_or(0) as usize)
+    }
+
+    /// Read an opaque JSON document and its version (0 when never written),
+    /// here or on a remote machine (`on`).
+    pub fn doc_get(&self, on: Option<&str>, name: &str) -> Result<(Value, u64), HcError> {
+        let mut request = json!({ "name": name });
+        if let Some(machine) = on {
+            request["on"] = Value::from(machine);
+        }
+        let result = self.call("doc.get", request)?;
+        Ok((
+            result.get("value").cloned().unwrap_or(Value::Null),
+            result["version"].as_u64().unwrap_or(0),
+        ))
+    }
+
+    /// Atomically write an opaque JSON document (up to 1 MiB) if `version`
+    /// matches (`Value::Null` deletes the value while retaining its version).
+    /// Returns the new version.
+    pub fn doc_set(
+        &self,
+        on: Option<&str>,
+        name: &str,
+        value: Value,
+        version: u64,
+    ) -> Result<u64, HcError> {
+        let mut request = json!({
+            "name": name,
+            "value": value,
+            "version": version,
+        });
+        if let Some(machine) = on {
+            request["on"] = Value::from(machine);
+        }
+        let result = self.call("doc.set", request)?;
+        Ok(result["version"].as_u64().unwrap_or(version + 1))
     }
 
     /// Stop the core and everything it hosts. For tests and scratch sessions.

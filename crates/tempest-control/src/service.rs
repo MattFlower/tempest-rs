@@ -2259,6 +2259,10 @@ impl Control {
         env.insert("TEMPEST_PARENT_AGENT_ID".into(), parent.clone().unwrap_or_default());
         env.insert(HOST_MACHINE_ENV.into(), host.machine);
         env.insert(HOST_FOLDER_ENV.into(), remote_dir.clone());
+        // Never copy the parent's `TEMPEST_BROWSER_TOKEN` into a host-launched
+        // child process (it may target another directory and always has a new
+        // terminal ID; only Tempest on the Mac may mint browser capabilities).
+        env.insert(tempest_core::browser::protocol::BROWSER_TOKEN_ENV.into(), String::new());
         if let Some(tools) = &self.mcp_tools_override
             && let Ok(text) = serde_json::to_string(tools)
         {

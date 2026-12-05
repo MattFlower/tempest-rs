@@ -33,6 +33,7 @@ pub mod open_in;
 pub mod pane;
 pub mod perf_trace;
 pub mod placement;
+pub mod port_forward;
 pub mod pr;
 pub mod previous_sessions;
 pub mod process;

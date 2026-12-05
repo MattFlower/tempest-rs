@@ -30,7 +30,9 @@ use tempest_core::browser::pick::{
     Attachments, PICKER_SCRIPT, Pick, PickMessage, Rect, STOP_PICKER_SCRIPT, expired_captures,
     format_pick, is_capture_file,
 };
-use tempest_core::browser::policy::{Origin, check_agent_origin, check_eval_allowed};
+use tempest_core::browser::policy::{
+    AllowedLoopbackEndpoint, Origin, check_agent_origin_with_loopback_scope, check_eval_allowed,
+};
 use tempest_core::browser::protocol::{
     ActionResponse, BrowserError, CaptureRect, ConsoleResponse, DEFAULT_HANDOFF_TIMEOUT_SECS,
     DEFAULT_WAIT_TIMEOUT_MS, EvalResponse, HandoffOutcome, MAX_HANDOFF_TIMEOUT_SECS,
@@ -50,6 +52,9 @@ use tempest_core::markdown::{
     CLEAR_MARKDOWN_SELECTION_SCRIPT, MARKDOWN_SCROLL_SCRIPT, MARKDOWN_SELECTION_SCRIPT,
     MarkdownSelection, ScrollAnchor, SelectionMessage, format_selection_prompt,
     is_same_document_url, restore_scroll_script, selection_summary,
+};
+use tempest_core::port_forward::{
+    ForwardState, local_base_url, parse_loopback_url, rewrite_to_logical_remote_url,
 };
 use tempest_core::url_utils::{host_of, is_navigable, resolve_omnibox_input};
 
@@ -178,6 +183,15 @@ pub(crate) enum PageEvent {
         reason: String,
         navigation: u64,
     },
+    /// Compiling a `WKContentRuleList` failed on a confined host tab; when
+    /// `dispose_page` is true (cached `DENY_ALL_RULE_LIST` unavailable), the
+    /// owner synchronously detaches and disposes of the live `WKWebView`.
+    ConfinementCompileFailed {
+        url: String,
+        reason: String,
+        navigation: u64,
+        dispose_page: bool,
+    },
     /// A JS `alert`/`confirm`/`prompt` was auto-dismissed on an agent tab.
     JsDialog {
         kind: &'static str,
@@ -201,6 +215,27 @@ pub(crate) struct NavigationGate {
     pub agent_driving: bool,
     pub allowed_origins: BTreeSet<String>,
     pub automation: Option<BrowserAutomationConfig>,
+    /// When `Some`, confines ALL network requests (main-frame, subframe,
+    /// redirects, and subresources via `WKContentRuleList`) strictly to these
+    /// confirmed active forwarded `(family, port)` endpoints plus explicitly
+    /// approved non-loopback origins.
+    pub allowed_loopback_endpoints: Option<Vec<AllowedLoopbackEndpoint>>,
+}
+
+impl NavigationGate {
+    /// Combined set of explicitly approved non-loopback origins from both the
+    /// active agent session (`allowed_origins`) and settings
+    /// (`browserAutomation.allowedOrigins`).
+    pub fn combined_extra_allowed_origins(&self) -> BTreeSet<String> {
+        let mut combined = self.allowed_origins.clone();
+        let resolved = BrowserAutomationConfig::resolve(self.automation.as_ref());
+        for raw in resolved.allowed_origins {
+            if let Some(origin) = Origin::parse(&raw) {
+                combined.insert(origin.canonical());
+            }
+        }
+        combined
+    }
 }
 
 /// Options controlling how a `native::Page` is initialized.
@@ -330,6 +365,54 @@ pub enum BrowserViewEvent {
     ControlStateChanged,
     /// User asked to wipe isolated agent browser logins for this worktree.
     ForgetAgentLogins(String),
+    /// In a host worktree's browser tab, the user asked to open a loopback URL.
+    HostLoopbackRequested { url: String, remote_port: u16 },
+    /// The user accepted the offer to forward `remote_port` from the worktree's
+    /// SSH host and load `url`.
+    AcceptForwardOffer { url: String, remote_port: u16 },
+    /// The user clicked Stop on an active or disconnected port forward badge.
+    StopForward(String),
+    /// The tab navigated to a non-forwarded address and no longer needs its forward.
+    NavigatedAwayFromForward,
+}
+
+/// Toolbar marker showing that a browser tab is displaying a page forwarded
+/// from an SSH host's loopback.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ForwardBadge {
+    pub forward_id: String,
+    pub host: String,
+    pub remote_port: u16,
+    pub local_port: u16,
+    pub state: ForwardState,
+    pub warning: Option<String>,
+}
+
+impl ForwardBadge {
+    pub fn label(&self) -> String {
+        if self.local_port != self.remote_port {
+            format!("{}:{} → :{}", self.host, self.remote_port, self.local_port)
+        } else {
+            format!("{}:{}", self.host, self.remote_port)
+        }
+    }
+}
+
+/// Inline offer / progress / error bar when a user opens `localhost:PORT` in a
+/// host worktree's browser tab.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ForwardOffer {
+    pub host: String,
+    pub remote_port: u16,
+    pub requested_url: String,
+    pub status: ForwardOfferStatus,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ForwardOfferStatus {
+    Prompt,
+    Starting,
+    Failed(String),
 }
 
 /// An agent the Send bar offers, as the app lists them.
@@ -545,6 +628,22 @@ pub struct BrowserView {
     is_ephemeral_store: bool,
     /// Whether the user dismissed the "Agent control stopped" strip.
     revoked_notice_dismissed: bool,
+    /// SSH host name when this browser tab belongs to a host worktree
+    /// (`ssh://<machine>/...`); `None` for local worktrees.
+    host_machine: Option<String>,
+    /// True once this tab has been confined to its SSH host worktree's active
+    /// forwarded endpoints (always true for host isolated agent tabs, and set
+    /// for ordinary host tabs displaying a forwarded page until the user
+    /// explicitly leaves the forwarded page or clicks "Open on This Mac").
+    confined_to_worktree: bool,
+    /// Active/pending SSH port forward currently feeding this tab.
+    forward_badge: Option<ForwardBadge>,
+    /// Inline prompt/progress/error bar offering to forward a host loopback port.
+    forward_offer: Option<ForwardOffer>,
+    /// Logical remote URL saved while a forwarded tab is suspended during
+    /// disconnect/reconnect so recovery navigates to the replacement endpoint
+    /// preserving path/query/fragment without letting a refresh hit the old port.
+    suspended_remote_url: Option<String>,
     #[cfg(test)]
     pub(crate) test_driver: Option<Arc<dyn AgentPageDriver>>,
 }
@@ -604,7 +703,7 @@ impl BrowserView {
             cx.subscribe_in(&address, window, |this, input, event: &InputEvent, window, cx| {
                 if let InputEvent::PressEnter { .. } = event {
                     let typed = input.read(cx).value().to_string();
-                    this.navigate(&resolve_omnibox_input(&typed), window, cx);
+                    this.navigate_from_address_bar(&resolve_omnibox_input(&typed), window, cx);
                 }
             });
         // The page says nothing when it moves; it is asked. Dispatch through
@@ -629,10 +728,15 @@ impl BrowserView {
         let agent_tab = control.is_isolated_agent_tab();
         let is_ephemeral_store =
             matches!(&control, ControlState::AgentDriving(session) if session.ephemeral);
+        let host_machine = worktree_path
+            .as_deref()
+            .and_then(tempest_core::hosts::parse_host_path)
+            .map(|(m, _)| m.to_owned());
         let nav_gate = Rc::new(RefCell::new(NavigationGate {
             agent_driving: control.is_agent_driving(),
             allowed_origins: control.allowed_origins().cloned().unwrap_or_default(),
             automation: automation_config.clone(),
+            allowed_loopback_endpoints: (agent_tab && host_machine.is_some()).then(Vec::new),
         }));
         let console_paused = Rc::new(Cell::new(control.is_user_driving()));
         let console_dropped_native = Rc::new(Cell::new(0));
@@ -694,6 +798,11 @@ impl BrowserView {
             worktree_path,
             is_ephemeral_store,
             revoked_notice_dismissed: false,
+            confined_to_worktree: agent_tab && host_machine.is_some(),
+            host_machine,
+            forward_badge: None,
+            forward_offer: None,
+            suspended_remote_url: None,
             #[cfg(test)]
             test_driver: None,
         };
@@ -702,7 +811,9 @@ impl BrowserView {
             view.committed_url = url.to_owned();
         }
         if !url.is_empty() {
-            view.navigate(url, window, cx);
+            // Agent tabs already receive rewritten forwarded URLs; user tabs on
+            // host worktrees check for loopback offers once wired in `sync_browsers`.
+            view.navigate_direct(url, window, cx);
         }
         view
     }
@@ -786,7 +897,7 @@ impl BrowserView {
                 cx.subscribe_in(&address, window, |this, input, event: &InputEvent, window, cx| {
                     if let InputEvent::PressEnter { .. } = event {
                         let typed = input.read(cx).value().to_string();
-                        this.navigate(&resolve_omnibox_input(&typed), window, cx);
+                        this.navigate_from_address_bar(&resolve_omnibox_input(&typed), window, cx);
                     }
                 });
         }
@@ -978,7 +1089,357 @@ impl BrowserView {
     }
 
     pub fn navigate(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.go(url, None, window, cx);
+        self.go_inner(url, None, false, window, cx);
+    }
+
+    /// Navigate directly without triggering the SSH host loopback offer prompt
+    /// (used once a forward is established or when the user chooses "Open on This Mac").
+    pub fn navigate_direct(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.go_inner(url, None, true, window, cx);
+    }
+
+    /// Associate this browser tab with an SSH host worktree (`Some(machine)`)
+    /// or a local worktree (`None`).
+    pub fn set_host_machine(&mut self, machine: Option<String>, cx: &mut Context<Self>) {
+        if machine.is_none() {
+            self.confined_to_worktree = false;
+            self.set_allowed_loopback_endpoints(None);
+        } else if self.control.is_isolated_agent_tab() {
+            self.confined_to_worktree = true;
+        }
+        self.host_machine = machine;
+        cx.notify();
+    }
+
+    /// Whether this tab is confined to its SSH host worktree's active forwarded
+    /// loopback endpoints (and must be synchronously revoked/updated whenever
+    /// forwards in that worktree change).
+    pub fn is_confined_to_worktree(&self) -> bool {
+        self.confined_to_worktree
+            || (self.control.is_isolated_agent_tab() && self.host_machine.is_some())
+    }
+
+    /// Explicitly mark or clear worktree loopback confinement for this tab
+    /// (isolated host agent tabs remain confined regardless).
+    pub fn set_confined_to_worktree(&mut self, confined: bool) {
+        if self.control.is_isolated_agent_tab() && self.host_machine.is_some() {
+            self.confined_to_worktree = true;
+        } else {
+            self.confined_to_worktree = confined;
+            if !confined {
+                self.set_allowed_loopback_endpoints(None);
+            }
+        }
+    }
+
+    /// Update the confirmed active forwarded loopback endpoints allowed for this
+    /// tab's `NavigationGate` and WebKit `WKContentRuleList`.
+    pub fn set_allowed_loopback_endpoints(
+        &mut self,
+        endpoints: Option<Vec<AllowedLoopbackEndpoint>>,
+    ) {
+        let (changed, extra) = {
+            let mut gate = self.nav_gate.borrow_mut();
+            let changed = gate.allowed_loopback_endpoints != endpoints;
+            gate.allowed_loopback_endpoints = endpoints.clone();
+            (changed, gate.combined_extra_allowed_origins())
+        };
+        if let Some(page) = &self.page
+            && (changed || endpoints.is_some())
+        {
+            page.set_loopback_rule_list(endpoints.as_deref(), &extra);
+        }
+    }
+
+    /// Explicit human navigation submitted via the address bar (`Enter`).
+    ///
+    /// Unlike page-originated navigations (such as `target="_blank"` or
+    /// `window.open` routed through `go()`), typing a valid, navigable
+    /// non-loopback URL into an ordinary host tab explicitly releases worktree
+    /// loopback confinement AFTER validating the destination and synchronously
+    /// disposing of the old confined `WKWebView` so the old forwarded document
+    /// never executes unrestricted.
+    pub(crate) fn navigate_from_address_bar(
+        &mut self,
+        url: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = url.trim();
+        let confined_file = self.confined_file_url.borrow().clone();
+        let valid_unrestricted_dest = !trimmed.is_empty()
+            && is_navigable(trimmed)
+            && page_may_go_to_confined(trimmed, confined_file.as_deref())
+            && !trimmed.eq_ignore_ascii_case("about:blank")
+            && parse_loopback_url(trimmed).is_none();
+        if !self.control.is_isolated_agent_tab()
+            && self.confined_to_worktree
+            && valid_unrestricted_dest
+        {
+            self.release_confinement_with_fresh_page(window, cx);
+        }
+        self.go_inner(url, None, false, window, cx);
+    }
+
+    /// Synchronously dispose of the old confined `WKWebView` BEFORE lifting
+    /// worktree confinement and spawning a fresh unrestricted `WKWebView`, so
+    /// an already-loaded forwarded document never runs without confinement.
+    fn release_confinement_with_fresh_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.control.is_isolated_agent_tab() && self.host_machine.is_some() {
+            return;
+        }
+        let had_page = self.page.take().is_some();
+        self.confined_to_worktree = false;
+        self.nav_gate.borrow_mut().allowed_loopback_endpoints = None;
+        if had_page {
+            self.navigation.set(self.navigation.get().wrapping_add(1));
+            self.provisional_loading = false;
+            self.state.loading = false;
+            self.committed_url.clear();
+            self.page = self.spawn_page(window, cx);
+            if self.page.is_some() {
+                self.pending_disposed_reload = None;
+                self.sync_overlay_and_gate();
+            } else {
+                self.pending_disposed_reload = Some("about:blank".to_owned());
+            }
+        }
+    }
+
+    /// Fail closed when `WKContentRuleList` compilation fails on a confined
+    /// host tab: if `dispose_page` is true (cached `DENY_ALL_RULE_LIST` was
+    /// unavailable), synchronously detach and dispose of the live `WKWebView`
+    /// while preserving `confined_to_worktree = true`.
+    pub(crate) fn handle_confinement_compile_failure(
+        &mut self,
+        url: String,
+        reason: String,
+        navigation: u64,
+        dispose_page: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.provisional_loading = false;
+        self.state.loading = false;
+        if dispose_page {
+            self.navigation.set(self.navigation.get().wrapping_add(1));
+            self.state.url = "about:blank".to_owned();
+            self.committed_url.clear();
+            let disposed = self.page.take();
+            drop(disposed);
+            self.pending_disposed_reload = Some("about:blank".to_owned());
+        }
+        self.console.push_system_entry(
+            ConsoleLevel::Error,
+            format!("Confinement rule compile failed for {url}: {reason}"),
+        );
+        self.resolve_load_waiters_for(navigation, Err(format!("origin_not_allowed:{reason}")));
+        cx.notify();
+    }
+
+    /// Synchronously revoke live network access on this tab BEFORE tearing down
+    /// an SSH listener: installs the pre-compiled default-deny rule list, stops
+    /// any in-flight loads, and (when `blank_page` is true) navigates to
+    /// `about:blank` while preserving `suspended_remote_url` for recovery.
+    ///
+    /// If the cached `DENY_ALL_RULE_LIST` is unavailable, fails closed by
+    /// synchronously detaching and disposing of the live `WKWebView` instead of
+    /// removing its existing rules.
+    pub(crate) fn revoke_and_suspend_now(&mut self, blank_page: bool) {
+        if blank_page {
+            if let Some(badge) = &self.forward_badge {
+                let cur = self.url();
+                if !cur.is_empty() && !cur.eq_ignore_ascii_case("about:blank") {
+                    let logical = rewrite_to_logical_remote_url(cur, badge.remote_port)
+                        .unwrap_or_else(|| format!("http://localhost:{}", badge.remote_port));
+                    self.suspended_remote_url = Some(logical);
+                } else if self.suspended_remote_url.is_none() {
+                    self.suspended_remote_url =
+                        Some(format!("http://localhost:{}", badge.remote_port));
+                }
+            }
+            self.state.loading = false;
+            self.provisional_loading = false;
+            self.state.url = "about:blank".to_owned();
+            if self.page.is_none() {
+                self.committed_url = "about:blank".to_owned();
+            }
+            self.navigation.set(self.navigation.get() + 1);
+        }
+        let installed_deny_all =
+            self.page.as_ref().is_none_or(|page| page.revoke_and_stop_now(blank_page));
+        if !installed_deny_all {
+            // Pre-compiled deny-all rule list was unavailable: fail closed by
+            // synchronously detaching and dropping the live WKWebView so the
+            // old document cannot keep executing while SSH releases the port.
+            self.navigation.set(self.navigation.get().wrapping_add(1));
+            self.provisional_loading = false;
+            self.state.loading = false;
+            self.state.url = "about:blank".to_owned();
+            self.committed_url.clear();
+            let disposed = self.page.take();
+            drop(disposed);
+            self.pending_disposed_reload = Some("about:blank".to_owned());
+        }
+    }
+
+    /// URL suitable for session persistence: converts any active or suspended
+    /// forwarded local endpoint back into its logical remote loopback URL
+    /// (`http(s)://localhost:<remote_port><path>`) so a remapped Mac local port
+    /// is never persisted as if it were the host's port.
+    pub fn persisted_url(&self) -> String {
+        if let Some(badge) = &self.forward_badge {
+            let cur = self.url();
+            if let Some(logical) = rewrite_to_logical_remote_url(cur, badge.remote_port) {
+                return logical;
+            }
+            if let Some(saved) = &self.suspended_remote_url {
+                return saved.clone();
+            }
+            return format!("http://localhost:{}", badge.remote_port);
+        }
+        if let Some(offer) = &self.forward_offer {
+            return offer.requested_url.clone();
+        }
+        self.url().to_owned()
+    }
+
+    /// Suspend an open forwarded tab when its tunnel drops or enters reconnect:
+    /// captures its logical remote URL (preserving path/query/fragment) and
+    /// navigates the webview to `about:blank` so a refresh can never reach a
+    /// reassigned occupant of the old local port.
+    pub(crate) fn suspend_for_forward_drop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(badge) = self.forward_badge.clone() else {
+            return;
+        };
+        let cur = self.url();
+        if !cur.is_empty() && !cur.eq_ignore_ascii_case("about:blank") {
+            let logical = rewrite_to_logical_remote_url(cur, badge.remote_port)
+                .unwrap_or_else(|| format!("http://localhost:{}", badge.remote_port));
+            self.suspended_remote_url = Some(logical);
+        } else if self.suspended_remote_url.is_none() {
+            self.suspended_remote_url = Some(format!("http://localhost:{}", badge.remote_port));
+        }
+        // Clear the live webview onto `about:blank` without dropping `forward_badge`.
+        self.state.loading = false;
+        self.provisional_loading = false;
+        self.state.url = "about:blank".to_owned();
+        if self.page.is_none() {
+            self.committed_url = "about:blank".to_owned();
+        }
+        self.navigation.set(self.navigation.get() + 1);
+        if let Some(page) = &self.page {
+            page.load("about:blank");
+        }
+        if let Some(logical) = &self.suspended_remote_url {
+            self.address.update(cx, |input, cx| input.set_value(logical.clone(), window, cx));
+        }
+        cx.notify();
+    }
+
+    /// Navigate an attached forwarded tab to a confirmed replacement local
+    /// endpoint, preserving its logical path/query/fragment.
+    pub(crate) fn navigate_to_forward_endpoint(
+        &mut self,
+        remote_port: u16,
+        local_port: u16,
+        ipv6_bound: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let source = self.suspended_remote_url.take().or_else(|| {
+            let cur = self.url();
+            (!cur.is_empty() && !cur.eq_ignore_ascii_case("about:blank")).then_some(cur.to_owned())
+        });
+        let target_url = source
+            .as_deref()
+            .and_then(parse_loopback_url)
+            .map(|parsed| parsed.rewrite_for_forward(local_port, ipv6_bound))
+            .unwrap_or_else(|| {
+                let _ = remote_port;
+                local_base_url(local_port, ipv6_bound)
+            });
+        self.navigate_direct(&target_url, window, cx);
+    }
+
+    /// Reconcile `forward_badge` against a committed WebKit navigation (such as
+    /// clicking a link inside the page to an external domain or another port)
+    /// so the grace-period timer starts when the user navigates away.
+    fn reconcile_forward_attachment_for_url(&mut self, url: &str, cx: &mut Context<Self>) -> bool {
+        let Some(badge) = &self.forward_badge else {
+            return false;
+        };
+        let trimmed = url.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("about:blank") {
+            return false;
+        }
+        let still_same_forward =
+            parse_loopback_url(trimmed).is_some_and(|u| u.port == badge.local_port);
+        if !still_same_forward {
+            self.forward_badge = None;
+            self.suspended_remote_url = None;
+            cx.emit(BrowserViewEvent::NavigatedAwayFromForward);
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn set_forward_badge(
+        &mut self,
+        badge: Option<ForwardBadge>,
+        cx: &mut Context<Self>,
+    ) {
+        if badge.is_some() && self.host_machine.is_some() {
+            self.confined_to_worktree = true;
+        }
+        if self.forward_badge != badge {
+            self.forward_badge = badge;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn forward_badge(&self) -> Option<&ForwardBadge> {
+        self.forward_badge.as_ref()
+    }
+
+    pub(crate) fn show_forward_offer(
+        &mut self,
+        host: String,
+        remote_port: u16,
+        requested_url: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.forward_offer = Some(ForwardOffer {
+            host,
+            remote_port,
+            requested_url,
+            status: ForwardOfferStatus::Prompt,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn set_forward_offer_starting(&mut self, cx: &mut Context<Self>) {
+        if let Some(offer) = &mut self.forward_offer {
+            offer.status = ForwardOfferStatus::Starting;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn set_forward_offer_failed(&mut self, error: String, cx: &mut Context<Self>) {
+        if let Some(offer) = &mut self.forward_offer {
+            offer.status = ForwardOfferStatus::Failed(error);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn clear_forward_offer(&mut self, cx: &mut Context<Self>) {
+        if self.forward_offer.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn forward_offer(&self) -> Option<&ForwardOffer> {
+        self.forward_offer.as_ref()
     }
 
     /// Go to an address: with the request WebKit made for it when there
@@ -988,6 +1449,17 @@ impl BrowserView {
         &mut self,
         url: &str,
         request: Option<&native::Request>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.go_inner(url, request, false, window, cx);
+    }
+
+    fn go_inner(
+        &mut self,
+        url: &str,
+        request: Option<&native::Request>,
+        bypass_host_forward: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1001,6 +1473,40 @@ impl BrowserView {
             self.refused = Some(url.to_owned());
             cx.notify();
             return;
+        }
+        if self.host_machine.is_some()
+            && !self.control.is_isolated_agent_tab()
+            && self.viewer.is_none()
+            && self.confined_remote_file.is_none()
+            && !bypass_host_forward
+            && let Some(parsed) = parse_loopback_url(url)
+        {
+            self.refused = None;
+            self.address.update(cx, |input, cx| input.set_value(url.to_owned(), window, cx));
+            cx.emit(BrowserViewEvent::HostLoopbackRequested {
+                url: url.to_owned(),
+                remote_port: parsed.port,
+            });
+            cx.notify();
+            return;
+        }
+        self.forward_offer = None;
+        if let Some(badge) = &self.forward_badge
+            && !url.eq_ignore_ascii_case("about:blank")
+            && parse_loopback_url(url).map(|u| u.port) != Some(badge.local_port)
+        {
+            self.forward_badge = None;
+            self.suspended_remote_url = None;
+            cx.emit(BrowserViewEvent::NavigatedAwayFromForward);
+        }
+        // If the previous WKWebView was synchronously disposed during revocation
+        // fallback, recreate a fresh confined WKWebView before loading `url`.
+        if self.page.is_none() && self.pending_disposed_reload.is_some() {
+            self.page = self.spawn_page(window, cx);
+            if self.page.is_some() {
+                self.pending_disposed_reload = None;
+                self.sync_overlay_and_gate();
+            }
         }
         self.refused = None;
         self.failure = None;
@@ -1023,9 +1529,10 @@ impl BrowserView {
         {
             self.load_confined_remote_html(window, cx);
         } else {
+            let has_loopback_scope = self.nav_gate.borrow().allowed_loopback_endpoints.is_some();
             match (&self.page, request) {
-                (Some(page), Some(request)) => page.load_request(request),
-                (Some(page), None) => page.load(url),
+                (Some(page), Some(request)) if !has_loopback_scope => page.load_request(request),
+                (Some(page), _) => page.load(url),
                 (None, _) => {}
             }
         }
@@ -1158,6 +1665,9 @@ impl BrowserView {
                         changed = true;
                     }
                 }
+                if self.reconcile_forward_attachment_for_url(&self.committed_url.clone(), cx) {
+                    changed = true;
+                }
                 match &mut self.failure {
                     Some(failure) if !failure.shown => failure.shown = true,
                     _ => self.failure = None,
@@ -1198,6 +1708,7 @@ impl BrowserView {
                     self.state.url = url.clone();
                 }
                 self.state.loading = false;
+                self.reconcile_forward_attachment_for_url(&self.committed_url.clone(), cx);
                 if self.control.is_isolated_agent_tab() {
                     self.sync_overlay_and_gate();
                 }
@@ -1239,6 +1750,9 @@ impl BrowserView {
                     Err(format!("origin_not_allowed:{reason}")),
                 );
                 cx.notify();
+            }
+            PageEvent::ConfinementCompileFailed { url, reason, navigation, dispose_page } => {
+                self.handle_confinement_compile_failure(url, reason, navigation, dispose_page, cx);
             }
             PageEvent::JsDialog { kind, message } => {
                 self.console.push_system_entry(
@@ -2246,6 +2760,57 @@ impl Render for BrowserView {
                     }
                 })),
             )
+            .when_some(self.forward_badge.clone(), |toolbar, badge| {
+                let dot_color = match badge.state {
+                    ForwardState::Active if badge.warning.is_none() => theme::green(),
+                    ForwardState::Starting
+                    | ForwardState::Reconnecting { .. }
+                    | ForwardState::HostDisconnected
+                    | ForwardState::Active => theme::yellow(),
+                    ForwardState::Broken { .. } => theme::red(),
+                };
+                let tip = if badge.local_port != badge.remote_port {
+                    format!(
+                        "Forwarded from SSH host {} (127.0.0.1:{} → local 127.0.0.1:{})",
+                        badge.host, badge.remote_port, badge.local_port
+                    )
+                } else {
+                    format!(
+                        "Forwarded from SSH host {} (127.0.0.1:{})",
+                        badge.host, badge.remote_port
+                    )
+                };
+                let fid = badge.forward_id.clone();
+                toolbar.child(
+                    div()
+                        .id("browser-host-forward-badge")
+                        .flex_none()
+                        .h(px(22.))
+                        .px_2()
+                        .rounded_md()
+                        .bg(theme::surface0())
+                        .border_1()
+                        .border_color(theme::surface1())
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .text_size(px(11.))
+                        .text_color(theme::subtext())
+                        .child(div().size(px(6.)).rounded_full().bg(dot_color))
+                        .child(Icon::new(IconName::Globe).with_size(px(11.)))
+                        .child(badge.label())
+                        .child(
+                            Button::new("browser-host-forward-stop")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::X)
+                                .tooltip(format!("{tip} — click to stop forward"))
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    cx.emit(BrowserViewEvent::StopForward(fid.clone()));
+                                })),
+                        ),
+                )
+            })
             .child(
                 div()
                     .flex_1()
@@ -2506,6 +3071,7 @@ impl Render for BrowserView {
             (Some(page), None) => page.element(),
         };
         let agent_bar = self.render_agent_control_bar(cx);
+        let forward_bar = self.render_forward_bar(cx);
         let is_agent_driving = self.control.is_agent_driving();
         let accent_color = self.overlay_accent_hsla();
         let provisional_shield = is_agent_driving && self.provisional_loading;
@@ -2582,6 +3148,7 @@ impl Render for BrowserView {
                 }
             }))
             .child(toolbar)
+            .children(forward_bar)
             .children(agent_bar)
             .children(find_bar)
             .children(rename_bar)
@@ -3064,28 +3631,33 @@ impl BrowserView {
 
     /// Sync the shared navigation origin gate and isolated-world overlay/input shield.
     pub fn sync_overlay_and_gate(&self) {
-        let mut gate = self.nav_gate.borrow_mut();
-        gate.agent_driving = self.control.is_agent_driving();
-        gate.allowed_origins = self.control.allowed_origins().cloned().unwrap_or_default();
-        gate.automation = self.automation_config.clone();
-        drop(gate);
+        let (scope, extra) = {
+            let mut gate = self.nav_gate.borrow_mut();
+            gate.agent_driving = self.control.is_agent_driving();
+            gate.allowed_origins = self.control.allowed_origins().cloned().unwrap_or_default();
+            gate.automation = self.automation_config.clone();
+            (gate.allowed_loopback_endpoints.clone(), gate.combined_extra_allowed_origins())
+        };
 
-        if let Some(page) = &self.page
-            && self.control.is_isolated_agent_tab()
-        {
-            let active = self.control.is_agent_driving();
-            let resolved = BrowserAutomationConfig::resolve(self.automation_config.as_ref());
-            let opts = serde_json::json!({
-                "color": self.overlay_accent_hex(),
-                "label": self.control.agent_label().unwrap_or("Agent"),
-                "animations": resolved.overlay_animations,
-            });
-            let script = format!(
-                "window.__tempestAgent && window.__tempestAgent.setDriving({}, {});",
-                if active { "true" } else { "false" },
-                opts
-            );
-            page.run_tempest_script(&script);
+        if let Some(page) = &self.page {
+            if let Some(scope) = scope.as_deref() {
+                page.set_loopback_rule_list(Some(scope), &extra);
+            }
+            if self.control.is_isolated_agent_tab() {
+                let active = self.control.is_agent_driving();
+                let resolved = BrowserAutomationConfig::resolve(self.automation_config.as_ref());
+                let opts = serde_json::json!({
+                    "color": self.overlay_accent_hex(),
+                    "label": self.control.agent_label().unwrap_or("Agent"),
+                    "animations": resolved.overlay_animations,
+                });
+                let script = format!(
+                    "window.__tempestAgent && window.__tempestAgent.setDriving({}, {});",
+                    if active { "true" } else { "false" },
+                    opts
+                );
+                page.run_tempest_script(&script);
+            }
         }
     }
 
@@ -3430,12 +4002,18 @@ impl BrowserView {
         match target {
             NavigateTarget::Url { url } => {
                 let allowed = self.control.allowed_origins().cloned().unwrap_or_default();
+                let loopback_scope = self.nav_gate.borrow().allowed_loopback_endpoints.clone();
                 if let tempest_core::browser::policy::OriginDecision::Denied { reason } =
-                    check_agent_origin(&url, &allowed, self.automation_config.as_ref())
+                    check_agent_origin_with_loopback_scope(
+                        &url,
+                        &allowed,
+                        self.automation_config.as_ref(),
+                        loopback_scope.as_deref(),
+                    )
                 {
                     return Err(BrowserError::forbidden("origin_not_allowed", reason));
                 }
-                self.navigate(&url, window, cx);
+                self.navigate_direct(&url, window, cx);
             }
             NavigateTarget::Back => {
                 let can_back =
@@ -3761,6 +4339,233 @@ impl BrowserView {
 
     pub fn current_zoom(&self) -> f64 {
         self.zoom
+    }
+
+    /// Render the tamper-proof GPUI status/handoff strip directly under the browser toolbar.
+    fn render_forward_bar(&self, cx: &mut Context<Self>) -> Option<gpui_kit::AnyElement> {
+        if let Some(offer) = self.forward_offer.clone() {
+            let mut row = div()
+                .id("browser-forward-offer-bar")
+                .min_h(px(34.))
+                .flex_none()
+                .px_2()
+                .py_1()
+                .flex()
+                .items_center()
+                .gap_2()
+                .bg(theme::mantle())
+                .border_b_1()
+                .border_color(match &offer.status {
+                    ForwardOfferStatus::Failed(_) => theme::red(),
+                    _ => theme::surface1(),
+                })
+                .child(Icon::new(IconName::Globe).with_size(px(13.)));
+            match offer.status {
+                ForwardOfferStatus::Prompt => {
+                    let accept_url = offer.requested_url.clone();
+                    let local_url = offer.requested_url.clone();
+                    let remote_port = offer.remote_port;
+                    row = row
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(12.))
+                                .text_color(theme::text())
+                                .child(format!(
+                                    "Forward port {} from SSH host {}?",
+                                    offer.remote_port, offer.host
+                                )),
+                        )
+                        .child(
+                            Button::new("browser-forward-accept")
+                                .primary()
+                                .xsmall()
+                                .label("Forward & Open")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.set_forward_offer_starting(cx);
+                                    cx.emit(BrowserViewEvent::AcceptForwardOffer {
+                                        url: accept_url.clone(),
+                                        remote_port,
+                                    });
+                                })),
+                        )
+                        .when(!self.control.is_isolated_agent_tab(), |row| {
+                            row.child(
+                                Button::new("browser-forward-local")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Open on This Mac")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.clear_forward_offer(cx);
+                                        if this.confined_to_worktree {
+                                            this.release_confinement_with_fresh_page(window, cx);
+                                        }
+                                        this.navigate_direct(&local_url, window, cx);
+                                    })),
+                            )
+                        })
+                        .child(
+                            Button::new("browser-forward-dismiss")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::X)
+                                .tooltip("Dismiss")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.clear_forward_offer(cx);
+                                })),
+                        );
+                }
+                ForwardOfferStatus::Starting => {
+                    row = row
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(12.))
+                                .text_color(theme::subtext())
+                                .child(format!(
+                                    "Forwarding port {} from {}…",
+                                    offer.remote_port, offer.host
+                                )),
+                        )
+                        .child(
+                            Button::new("browser-forward-cancel")
+                                .ghost()
+                                .xsmall()
+                                .label("Cancel")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.clear_forward_offer(cx);
+                                })),
+                        );
+                }
+                ForwardOfferStatus::Failed(err) => {
+                    let retry_url = offer.requested_url.clone();
+                    let remote_port = offer.remote_port;
+                    row = row
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(12.))
+                                .text_color(theme::red())
+                                .child(err),
+                        )
+                        .child(
+                            Button::new("browser-forward-retry")
+                                .outline()
+                                .xsmall()
+                                .label("Retry")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.set_forward_offer_starting(cx);
+                                    cx.emit(BrowserViewEvent::AcceptForwardOffer {
+                                        url: retry_url.clone(),
+                                        remote_port,
+                                    });
+                                })),
+                        )
+                        .child(
+                            Button::new("browser-forward-dismiss")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::X)
+                                .tooltip("Dismiss")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.clear_forward_offer(cx);
+                                })),
+                        );
+                }
+            }
+            return Some(row.into_any_element());
+        }
+
+        if let Some(badge) = self.forward_badge.clone() {
+            let (border, color, text, show_retry) = match &badge.state {
+                ForwardState::HostDisconnected => (
+                    theme::yellow(),
+                    theme::yellow(),
+                    format!(
+                        "{} disconnected — port {} will reconnect automatically when the host is back.",
+                        badge.host, badge.remote_port
+                    ),
+                    false,
+                ),
+                ForwardState::Reconnecting { attempt } => (
+                    theme::yellow(),
+                    theme::yellow(),
+                    format!(
+                        "Reconnecting port {} on {} (attempt {attempt})…",
+                        badge.remote_port, badge.host
+                    ),
+                    false,
+                ),
+                ForwardState::Broken { error } => {
+                    (theme::red(), theme::red(), error.to_string(), true)
+                }
+                ForwardState::Active if badge.warning.is_some() => (
+                    theme::yellow(),
+                    theme::yellow(),
+                    badge.warning.clone().unwrap_or_default(),
+                    false,
+                ),
+                _ => return None,
+            };
+            let fid = badge.forward_id.clone();
+            let retry_url = self.state.url.clone();
+            let remote_port = badge.remote_port;
+            return Some(
+                div()
+                    .id("browser-forward-status-bar")
+                    .min_h(px(32.))
+                    .flex_none()
+                    .px_2()
+                    .py_1()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .bg(theme::mantle())
+                    .border_b_1()
+                    .border_color(border)
+                    .child(div().size(px(7.)).rounded_full().bg(color))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(12.))
+                            .text_color(color)
+                            .child(text),
+                    )
+                    .when(show_retry, |el| {
+                        el.child(
+                            Button::new("browser-forward-status-retry")
+                                .outline()
+                                .xsmall()
+                                .label("Retry")
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    cx.emit(BrowserViewEvent::AcceptForwardOffer {
+                                        url: retry_url.clone(),
+                                        remote_port,
+                                    });
+                                })),
+                        )
+                    })
+                    .child(
+                        Button::new("browser-forward-status-stop")
+                            .ghost()
+                            .xsmall()
+                            .label("Stop")
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.emit(BrowserViewEvent::StopForward(fid.clone()));
+                            })),
+                    )
+                    .into_any_element(),
+            );
+        }
+        None
     }
 
     /// Render the tamper-proof GPUI status/handoff strip directly under the browser toolbar.
@@ -4778,6 +5583,7 @@ pub(crate) async fn run_agent_navigate(
         tab_id,
         url: b.committed_url().to_owned(),
         title: b.current_title().to_owned(),
+        forwarded: None,
     }))
 }
 
@@ -5080,7 +5886,11 @@ mod native {
     };
     use tempest_core::browser::console::{CONSOLE_MESSAGE_HANDLER, MAX_CONSOLE_MESSAGE_BYTES};
     use tempest_core::browser::pick::{CONTENT_WORLD, MESSAGE_HANDLER, Rect};
-    use tempest_core::browser::policy::{OriginDecision, check_agent_origin};
+    use tempest_core::browser::policy::{
+        AllowedLoopbackEndpoint, OriginDecision, WEBKIT_DENY_ALL_RULE_LIST_JSON,
+        check_agent_origin_with_loopback_scope, check_host_tab_destination,
+        webkit_loopback_rule_list_json,
+    };
     use tempest_core::browser::{
         AGENT_OVERLAY_SCRIPT, CONSOLE_SHIM_SCRIPT, ContextHit, ContextMenuAction, ContextMenuInput,
         ContextMenuItem, MAX_BRIDGE_MESSAGE_BYTES, PAGE_BRIDGE_SCRIPT, PageScriptMessage, PaneKind,
@@ -5106,6 +5916,73 @@ mod native {
         /// tabs while Tempest is minimized or hidden (`docs/phase0-spikes.md`).
         static SNAPSHOT_HOST_WINDOW: RefCell<Option<Retained<AnyObject>>> =
             const { RefCell::new(None) };
+        /// Pre-compiled static default-deny `WKContentRuleList` (`.*` -> `block`)
+        /// installed synchronously on revocation before SSH listener teardown.
+        static DENY_ALL_RULE_LIST: RefCell<Option<Retained<AnyObject>>> =
+            const { RefCell::new(None) };
+        static DENY_ALL_COMPILE_IN_FLIGHT: Cell<bool> = const { Cell::new(false) };
+    }
+
+    fn ensure_deny_all_rule_list() {
+        let already_ready = DENY_ALL_RULE_LIST.with(|slot| slot.borrow().is_some());
+        if already_ready {
+            return;
+        }
+        let in_flight = DENY_ALL_COMPILE_IN_FLIGHT.with(|c| {
+            let busy = c.get();
+            c.set(true);
+            busy
+        });
+        if in_flight {
+            return;
+        }
+        let (Some(ns_id), Some(ns_json)) =
+            (ns_string("tempest-loopback-deny-all"), ns_string(WEBKIT_DENY_ALL_RULE_LIST_JSON))
+        else {
+            DENY_ALL_COMPILE_IN_FLIGHT.with(|c| c.set(false));
+            return;
+        };
+        let block = RcBlock::new(move |rule_list: *mut AnyObject, err: *mut AnyObject| {
+            DENY_ALL_COMPILE_IN_FLIGHT.with(|c| c.set(false));
+            if !rule_list.is_null() && err.is_null() {
+                // SAFETY: WebKit invokes the completion handler on the main thread
+                // with a live `WKContentRuleList`.
+                if let Some(retained) = unsafe { Retained::retain(rule_list) } {
+                    DENY_ALL_RULE_LIST.with(|slot| {
+                        *slot.borrow_mut() = Some(retained);
+                    });
+                }
+            } else if !err.is_null() {
+                let desc = unsafe {
+                    let d: *mut AnyObject = msg_send![err, localizedDescription];
+                    text_of(d)
+                };
+                eprintln!("tempest: failed pre-compiling deny-all WKContentRuleList: {desc}");
+            }
+        });
+        // SAFETY: `WKContentRuleListStore.defaultStore` runs on the main thread.
+        unsafe {
+            let store: *mut AnyObject = msg_send![class!(WKContentRuleListStore), defaultStore];
+            if !store.is_null() {
+                let _: () = msg_send![
+                    store,
+                    compileContentRuleListForIdentifier: &*ns_id,
+                    encodedContentRuleList: &*ns_json,
+                    completionHandler: &*block
+                ];
+            } else {
+                DENY_ALL_COMPILE_IN_FLIGHT.with(|c| c.set(false));
+            }
+        }
+    }
+
+    struct RuleListState {
+        id: String,
+        last_json: Option<String>,
+        desired_gen: u64,
+        applied_gen: u64,
+        failed: bool,
+        pending_url: Option<String>,
     }
 
     pub(super) struct Page {
@@ -5121,6 +5998,9 @@ mod native {
         /// The content world of Tempest's own scripts (picker + agent overlay),
         /// which page scripts cannot see into.
         world: Retained<AnyObject>,
+        /// `WKContentRuleList` synchronization state for host loopback confinement
+        /// across subresources, redirects, fetch/XHR, WebSockets, and subframes.
+        rule_list: Rc<RefCell<RuleListState>>,
     }
 
     /// `CGRect`, as WebKit takes it.
@@ -5655,6 +6535,7 @@ mod native {
                         let main: Bool = msg_send![target_frame, isMainFrame];
                         main.as_bool()
                     };
+                    let gate = self.ivars().nav_gate.borrow();
                     if main_frame
                         && let Some(expected) = self.ivars().markdown_preview_url.borrow().as_deref()
                         && !is_same_document_url(&address, expected)
@@ -5662,9 +6543,22 @@ mod native {
                         let external = (!address.is_empty() && page_may_go_to(&address))
                             .then_some(address);
                         (CANCEL, external, None)
-                    } else if main_frame && !address.is_empty() && self.ivars().nav_gate.borrow().agent_driving {
-                        let gate = self.ivars().nav_gate.borrow();
-                        match check_agent_origin(&address, &gate.allowed_origins, gate.automation.as_ref()) {
+                    } else if !address.is_empty()
+                        && let Some(scope) = gate.allowed_loopback_endpoints.as_deref()
+                        && let OriginDecision::Denied { reason } = check_host_tab_destination(
+                            &address,
+                            scope,
+                            &gate.combined_extra_allowed_origins(),
+                        )
+                    {
+                        (CANCEL, None, main_frame.then_some((address, reason)))
+                    } else if main_frame && !address.is_empty() && gate.agent_driving {
+                        match check_agent_origin_with_loopback_scope(
+                            &address,
+                            &gate.allowed_origins,
+                            gate.automation.as_ref(),
+                            gate.allowed_loopback_endpoints.as_deref(),
+                        ) {
                             OriginDecision::Allowed => (ALLOW, None, None),
                             OriginDecision::Denied { reason } => (CANCEL, None, Some((address, reason))),
                         }
@@ -5726,13 +6620,24 @@ mod native {
                         let url_obj: *mut AnyObject = msg_send![answer, URL];
                         address_of(url_obj)
                     };
-                    if main_frame.as_bool()
-                        && !resp_url.is_empty()
-                        && self.ivars().nav_gate.borrow().agent_driving
+                    let gate = self.ivars().nav_gate.borrow();
+                    if !resp_url.is_empty()
+                        && let Some(scope) = gate.allowed_loopback_endpoints.as_deref()
+                        && let OriginDecision::Denied { reason } = check_host_tab_destination(
+                            &resp_url,
+                            scope,
+                            &gate.combined_extra_allowed_origins(),
+                        )
                     {
-                        let gate = self.ivars().nav_gate.borrow();
+                        (CANCEL, main_frame.as_bool().then_some((resp_url, reason)))
+                    } else if main_frame.as_bool() && !resp_url.is_empty() && gate.agent_driving {
                         if let OriginDecision::Denied { reason } =
-                            check_agent_origin(&resp_url, &gate.allowed_origins, gate.automation.as_ref())
+                            check_agent_origin_with_loopback_scope(
+                                &resp_url,
+                                &gate.allowed_origins,
+                                gate.automation.as_ref(),
+                                gate.allowed_loopback_endpoints.as_deref(),
+                            )
                         {
                             (CANCEL, Some((resp_url, reason)))
                         } else {
@@ -6601,7 +7506,12 @@ mod native {
             Option<futures::channel::mpsc::Receiver<String>>,
         )> {
             let main = MainThreadMarker::new()?;
+            ensure_deny_all_rule_list();
             let (events, heard) = unbounded();
+            let (initial_scope, initial_extra) = {
+                let gate = options.nav_gate.borrow();
+                (gate.allowed_loopback_endpoints.clone(), gate.combined_extra_allowed_origins())
+            };
             let delegate = Delegate::new(
                 events,
                 navigations,
@@ -6745,11 +7655,20 @@ mod native {
                 let _: () =
                     msg_send![&*web_view, setAllowsBackForwardNavigationGestures: Bool::YES];
             }
-            Some((
-                Self { view: Some(view), web_view, delegate, console_delegate, world },
-                heard,
-                console_rx,
-            ))
+            let rule_list = Rc::new(RefCell::new(RuleListState {
+                id: format!("tempest-loopback-{}", uuid::Uuid::new_v4().simple()),
+                last_json: None,
+                desired_gen: 0,
+                applied_gen: 0,
+                failed: false,
+                pending_url: None,
+            }));
+            let page =
+                Self { view: Some(view), web_view, delegate, console_delegate, world, rule_list };
+            if let Some(scope) = initial_scope.as_deref() {
+                page.set_loopback_rule_list(Some(scope), &initial_extra);
+            }
+            Some((page, heard, console_rx))
         }
 
         fn configure_native_view(view: &NativeView, cx: &mut App) {
@@ -6842,7 +7761,230 @@ mod native {
             }
         }
 
-        pub fn load(&self, url: &str) {
+        /// Synchronously install the cached default-deny `WKContentRuleList`,
+        /// stop any in-flight loads, and (when `blank_page` is true) navigate
+        /// to `about:blank`.
+        ///
+        /// Returns `true` if `DENY_ALL_RULE_LIST` was installed synchronously.
+        /// If `DENY_ALL_RULE_LIST` is not yet compiled, leaves existing rules
+        /// untouched, triggers a pre-compile retry, stops loading, and returns
+        /// `false` so the caller synchronously disposes of the `WKWebView`.
+        pub fn revoke_and_stop_now(&self, blank_page: bool) -> bool {
+            let Some(deny_all) = DENY_ALL_RULE_LIST.with(|slot| slot.borrow().clone()) else {
+                ensure_deny_all_rule_list();
+                // SAFETY: WebKit main-thread stopLoading call; do NOT remove
+                // existing rule lists when deny-all is unavailable.
+                unsafe {
+                    let _: () = msg_send![&*self.web_view, stopLoading];
+                }
+                self.rule_list.borrow_mut().pending_url = None;
+                return false;
+            };
+            // SAFETY: WebKit main-thread calls on a live WKWebView.
+            unsafe {
+                let configuration: *mut AnyObject = msg_send![&*self.web_view, configuration];
+                if !configuration.is_null() {
+                    let content: *mut AnyObject = msg_send![configuration, userContentController];
+                    if !content.is_null() {
+                        let _: () = msg_send![content, removeAllContentRuleLists];
+                        let _: () = msg_send![content, addContentRuleList: &*deny_all];
+                    }
+                }
+                let _: () = msg_send![&*self.web_view, stopLoading];
+            }
+            {
+                let mut st = self.rule_list.borrow_mut();
+                st.desired_gen = st.desired_gen.saturating_add(1);
+                st.applied_gen = st.desired_gen;
+                st.pending_url = None;
+                st.last_json = Some(WEBKIT_DENY_ALL_RULE_LIST_JSON.to_owned());
+            }
+            if blank_page {
+                Self::load_url_immediate(&self.web_view, &self.delegate, "about:blank");
+            }
+            true
+        }
+
+        /// Install or remove a strict default-deny WebKit `WKContentRuleList`
+        /// confining all subresources, redirects, fetch/XHR, WebSockets, and
+        /// subframes to `scope` plus explicitly approved `extra_allowed_origins`.
+        pub fn set_loopback_rule_list(
+            &self,
+            scope: Option<&[AllowedLoopbackEndpoint]>,
+            extra_allowed_origins: &std::collections::BTreeSet<String>,
+        ) {
+            let Some(endpoints) = scope else {
+                {
+                    let mut st = self.rule_list.borrow_mut();
+                    st.desired_gen = st.desired_gen.saturating_add(1);
+                    st.applied_gen = st.desired_gen;
+                    st.last_json = None;
+                    st.failed = false;
+                }
+                // SAFETY: WebKit main-thread userContentController call.
+                unsafe {
+                    let configuration: *mut AnyObject = msg_send![&*self.web_view, configuration];
+                    if !configuration.is_null() {
+                        let content: *mut AnyObject =
+                            msg_send![configuration, userContentController];
+                        if !content.is_null() {
+                            let _: () = msg_send![content, removeAllContentRuleLists];
+                        }
+                    }
+                }
+                return;
+            };
+
+            let json = webkit_loopback_rule_list_json(endpoints, extra_allowed_origins);
+            // Fast synchronous path when the rule list is pure deny-all and the
+            // static deny-all rule list is already compiled.
+            if json == WEBKIT_DENY_ALL_RULE_LIST_JSON
+                && let Some(deny_all) = DENY_ALL_RULE_LIST.with(|slot| slot.borrow().clone())
+            {
+                {
+                    let mut st = self.rule_list.borrow_mut();
+                    if st.last_json.as_deref() == Some(json.as_str())
+                        && st.applied_gen == st.desired_gen
+                        && !st.failed
+                    {
+                        return;
+                    }
+                    st.desired_gen = st.desired_gen.saturating_add(1);
+                    st.applied_gen = st.desired_gen;
+                    st.last_json = Some(json);
+                    st.failed = false;
+                }
+                // SAFETY: WebKit main-thread userContentController call.
+                unsafe {
+                    let configuration: *mut AnyObject = msg_send![&*self.web_view, configuration];
+                    if !configuration.is_null() {
+                        let content: *mut AnyObject =
+                            msg_send![configuration, userContentController];
+                        if !content.is_null() {
+                            let _: () = msg_send![content, removeAllContentRuleLists];
+                            let _: () = msg_send![content, addContentRuleList: &*deny_all];
+                        }
+                    }
+                }
+                return;
+            }
+
+            let (rule_gen, list_id) = {
+                let mut st = self.rule_list.borrow_mut();
+                if st.last_json.as_deref() == Some(json.as_str())
+                    && st.applied_gen == st.desired_gen
+                    && !st.failed
+                {
+                    return;
+                }
+                st.desired_gen = st.desired_gen.saturating_add(1);
+                st.last_json = Some(json.clone());
+                st.failed = false;
+                (st.desired_gen, st.id.clone())
+            };
+
+            let (Some(ns_id), Some(ns_json)) = (ns_string(&list_id), ns_string(&json)) else {
+                self.rule_list.borrow_mut().failed = true;
+                return;
+            };
+            let state = self.rule_list.clone();
+            let web_view = self.web_view.clone();
+            let delegate = self.delegate.clone();
+            let block = RcBlock::new(move |rule_list: *mut AnyObject, err: *mut AnyObject| {
+                let pending = {
+                    let mut st = state.borrow_mut();
+                    if st.desired_gen != rule_gen {
+                        return;
+                    }
+                    if rule_list.is_null() || !err.is_null() {
+                        let detail = if !err.is_null() {
+                            unsafe {
+                                let d: *mut AnyObject = msg_send![err, localizedDescription];
+                                text_of(d)
+                            }
+                        } else {
+                            "WebKit returned a nil content rule list.".to_owned()
+                        };
+                        eprintln!("tempest: WKContentRuleList compile failed: {detail}");
+                        // Fail closed: ONLY replace installed lists when the
+                        // cached deny-all rule list is ready. When unavailable,
+                        // preserve existing rules, stop loading, trigger a
+                        // pre-compile retry, and ask the owner to synchronously
+                        // dispose of the live WKWebView.
+                        let deny_all = DENY_ALL_RULE_LIST.with(|slot| slot.borrow().clone());
+                        let dispose_page = if let Some(ref rl) = deny_all {
+                            unsafe {
+                                let configuration: *mut AnyObject =
+                                    msg_send![&*web_view, configuration];
+                                if !configuration.is_null() {
+                                    let content: *mut AnyObject =
+                                        msg_send![configuration, userContentController];
+                                    if !content.is_null() {
+                                        let _: () = msg_send![content, removeAllContentRuleLists];
+                                        let _: () = msg_send![content, addContentRuleList: &**rl];
+                                    }
+                                }
+                                let _: () = msg_send![&*web_view, stopLoading];
+                            }
+                            false
+                        } else {
+                            ensure_deny_all_rule_list();
+                            unsafe {
+                                let _: () = msg_send![&*web_view, stopLoading];
+                            }
+                            true
+                        };
+                        st.failed = true;
+                        let failed_url = st.pending_url.take().unwrap_or_default();
+                        drop(st);
+                        delegate.tell(PageEvent::ConfinementCompileFailed {
+                            url: failed_url,
+                            reason: format!(
+                                "Failed to compile browser confinement rules: {detail}"
+                            ),
+                            navigation: delegate.ivars().navigations.get(),
+                            dispose_page,
+                        });
+                        return;
+                    }
+                    // SAFETY: WebKit invokes the completion handler on the main
+                    // thread with a live `WKContentRuleList`.
+                    unsafe {
+                        let configuration: *mut AnyObject = msg_send![&*web_view, configuration];
+                        if !configuration.is_null() {
+                            let content: *mut AnyObject =
+                                msg_send![configuration, userContentController];
+                            if !content.is_null() {
+                                let _: () = msg_send![content, removeAllContentRuleLists];
+                                let _: () = msg_send![content, addContentRuleList: rule_list];
+                            }
+                        }
+                    }
+                    st.applied_gen = rule_gen;
+                    st.failed = false;
+                    st.pending_url.take()
+                };
+                if let Some(url) = pending {
+                    Self::load_url_immediate(&web_view, &delegate, &url);
+                }
+            });
+            // SAFETY: WKContentRuleListStore defaultStore runs on main thread.
+            unsafe {
+                let store: *mut AnyObject = msg_send![class!(WKContentRuleListStore), defaultStore];
+                if store.is_null() {
+                    self.rule_list.borrow_mut().failed = true;
+                    return;
+                }
+                let _: () = msg_send![
+                    store,
+                    compileContentRuleListForIdentifier: &*ns_id,
+                    encodedContentRuleList: &*ns_json,
+                    completionHandler: &*block
+                ];
+            }
+        }
+
+        fn load_url_immediate(web_view: &AnyObject, delegate: &Delegate, url: &str) {
             let Some(text) = ns_string(url) else {
                 return;
             };
@@ -6855,9 +7997,33 @@ mod native {
                 }
                 let request: *mut AnyObject =
                     msg_send![class!(NSURLRequest), requestWithURL: address];
-                let navigation: *mut AnyObject = msg_send![&*self.web_view, loadRequest: request];
-                self.delegate.began(navigation);
+                let navigation: *mut AnyObject = msg_send![web_view, loadRequest: request];
+                delegate.began(navigation);
             }
+        }
+
+        pub fn load(&self, url: &str) {
+            if !url.eq_ignore_ascii_case("about:blank") {
+                let mut st = self.rule_list.borrow_mut();
+                if st.failed {
+                    drop(st);
+                    // Fail closed and surface error if loopback content rules failed to compile.
+                    self.delegate.tell(PageEvent::OriginBlocked {
+                        url: url.to_owned(),
+                        reason: "Browser confinement rules failed to compile; navigation blocked."
+                            .to_owned(),
+                        navigation: self.delegate.ivars().navigations.get(),
+                    });
+                    return;
+                }
+                if st.desired_gen > st.applied_gen {
+                    st.pending_url = Some(url.to_owned());
+                    return;
+                }
+            } else {
+                self.rule_list.borrow_mut().pending_url = None;
+            }
+            Self::load_url_immediate(&self.web_view, &self.delegate, url);
         }
 
         /// Go where a request WebKit made would have gone.
@@ -7365,6 +8531,15 @@ mod native {
             gpui_kit::div().into_any_element()
         }
         pub fn set_pane_kind(&self, _: tempest_core::browser::PaneKind) {}
+        pub fn revoke_and_stop_now(&self, _: bool) -> bool {
+            true
+        }
+        pub fn set_loopback_rule_list(
+            &self,
+            _: Option<&[tempest_core::browser::policy::AllowedLoopbackEndpoint]>,
+            _: &std::collections::BTreeSet<String>,
+        ) {
+        }
         pub fn focus(&self, _: &mut Window, _: &mut App) {}
         pub fn load(&self, _: &str) {}
         pub fn show_html(&self, _: &str, _: &str) {}

@@ -554,3 +554,58 @@ fn exec_argv_and_file_read_write_work_on_another_machine() {
     assert_eq!(std::fs::read_to_string(&script).unwrap(), "new\nline2\n");
     assert_eq!(script.metadata().unwrap().permissions().mode() & 0o777, 0o755);
 }
+
+#[test]
+fn doc_get_set_and_subscribe_round_trip_on_remote_machine() {
+    let Some(scratch) = Scratch::start("doc-remote") else {
+        return;
+    };
+    let far = Far::new("doc-far");
+    let client = &scratch.client;
+    client.add_machine_via(&far.via(), "box", Some(&far.session)).unwrap();
+    wait_for("the machine connects", || {
+        client.machines().unwrap().iter().any(|m| m.name == "box" && m.is_connected())
+    });
+
+    // Subscribe to doc updates on the remote core (as a host agent CLI would).
+    let far_client = far.client().expect("far core client");
+    let (tx, rx) = mpsc::channel();
+    far_client.subscribe_docs(&["tempest-brp-*"], move |notice| drop(tx.send(notice))).unwrap();
+
+    // Remote agent writes request doc; Mac reads and clears it via `on: Some("box")`.
+    let req_ver = far_client
+        .doc_set(
+            None,
+            "tempest-brq-0123456789abcdef",
+            serde_json::json!({ "method": "browser.forwards" }),
+            0,
+        )
+        .unwrap();
+    assert_eq!(req_ver, 1);
+    let (val, ver) = client.doc_get(Some("box"), "tempest-brq-0123456789abcdef").unwrap();
+    assert_eq!(ver, 1);
+    assert_eq!(val["method"], "browser.forwards");
+    client.doc_set(Some("box"), "tempest-brq-0123456789abcdef", Value::Null, ver).unwrap();
+
+    // Mac writes response doc onto `box`; remote subscriber receives a push `doc` event.
+    let resp_ver = client
+        .doc_set(Some("box"), "tempest-brp-0123456789abcdef", serde_json::json!({ "ok": true }), 0)
+        .unwrap();
+    assert_eq!(resp_ver, 1);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(left).expect("expected remote doc event") {
+            HcNotice::Event(ev) if ev.kind == "doc" => {
+                assert_eq!(ev.data["name"], "tempest-brp-0123456789abcdef");
+                assert_eq!(ev.data["version"], 1);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let (reply, rver) = far_client.doc_get(None, "tempest-brp-0123456789abcdef").unwrap();
+    assert_eq!(reply["ok"], true);
+    assert_eq!(rver, 1);
+}

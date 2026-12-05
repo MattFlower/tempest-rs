@@ -232,6 +232,13 @@ pub(super) enum Dialog {
     },
     /// A folder on a host to work in.
     AddHostFolder { machine: String, path: Entity<InputState> },
+    /// Forward a loopback TCP port from a host worktree's SSH host to this Mac.
+    ForwardHostPort {
+        machine: String,
+        worktree: String,
+        port_input: Entity<InputState>,
+        open_in_browser: bool,
+    },
     /// A new worktree of a repository on a host (its main checkout there).
     NewHostWorktree {
         machine: String,
@@ -326,6 +333,7 @@ impl AppView {
             Dialog::LinkPr { url, .. } => Some(url.clone()),
             Dialog::AddHost { target, .. } => Some(target.clone()),
             Dialog::AddHostFolder { path, .. } => Some(path.clone()),
+            Dialog::ForwardHostPort { port_input, .. } => Some(port_input.clone()),
             Dialog::NewHostWorktree { name, branch, .. } => {
                 self.submit_on_enter(branch, window, cx);
                 Some(name.clone())
@@ -1323,6 +1331,62 @@ impl AppView {
             Dialog::AddHostFolder { machine, path } => {
                 let (machine, path) = (machine.clone(), path.read(cx).value().trim().to_owned());
                 self.submit_add_host_folder(machine, path, window, cx);
+            }
+            Dialog::ForwardHostPort { machine, worktree, port_input, open_in_browser } => {
+                let raw = port_input.read(cx).value().trim().to_owned();
+                let Some(remote_port) = tempest_core::port_forward::parse_port_input(&raw) else {
+                    return self.fail_dialog(
+                        "Enter a port number (1–65535) or a loopback address such as localhost:3000.",
+                        cx,
+                    );
+                };
+                let (machine, worktree, open_in_browser) =
+                    (machine.clone(), worktree.clone(), *open_in_browser);
+                if let Some(state) = &mut self.dialog {
+                    state.busy = true;
+                    state.error = None;
+                }
+                cx.notify();
+                let rx = self.core.update(cx, |core, cx| {
+                    core.ensure_port_forward(
+                        &worktree,
+                        remote_port,
+                        tempest_core::port_forward::ForwardInitiator::User,
+                        !open_in_browser,
+                        None,
+                        cx,
+                    )
+                });
+                cx.spawn_in(window, async move |this, cx| {
+                    let outcome = rx.await;
+                    let _ = this.update_in(cx, |app, window, cx| match outcome {
+                        Ok(Ok((fwd, reused))) => {
+                            app.close_dialog(window, cx);
+                            let local_url = fwd.local_url();
+                            let note = tempest_core::port_forward::describe_forward_action(
+                                &machine,
+                                fwd.remote_port,
+                                fwd.local_port,
+                                &local_url,
+                                reused,
+                            );
+                            app.core.update(cx, |core, cx| {
+                                core.notice = Some(note);
+                                cx.notify();
+                            });
+                            if open_in_browser {
+                                app.open_forwarded_in_browser(&fwd.id, window, cx);
+                            }
+                        }
+                        Ok(Err(err)) => {
+                            app.fail_dialog(err.to_string(), cx);
+                        }
+                        Err(_) => {
+                            app.fail_dialog("Port forward was cancelled.", cx);
+                        }
+                    });
+                })
+                .detach();
             }
             // Taken above: it is always made on its host.
             Dialog::NewHostWorktree { .. } => {}
@@ -2862,6 +2926,38 @@ impl AppView {
                     .child(field(path))
                     .into_any_element();
                 (format!("Add a Folder on {machine}").into(), body, "Add")
+            }
+            Dialog::ForwardHostPort { machine, port_input, open_in_browser, .. } => {
+                let checked = *open_in_browser;
+                let body = div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(label("Host loopback port (127.0.0.1 on the host)"))
+                    .child(field(port_input))
+                    .child(
+                        gpui_kit::component::checkbox::Checkbox::new("forward-host-port-open-tab")
+                            .small()
+                            .checked(checked)
+                            .label("Open in a browser tab")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(state) = &mut this.dialog
+                                    && let Dialog::ForwardHostPort { open_in_browser, .. } =
+                                        &mut state.dialog
+                                {
+                                    *open_in_browser = !*open_in_browser;
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(theme::overlay())
+                            .child("Binds on this Mac's loopback only (prefers the same port number; picks a free one if taken)."),
+                    )
+                    .into_any_element();
+                (format!("Forward Port from {machine}").into(), body, "Forward")
             }
             Dialog::NewHostWorktree { machine, repo, name, branch } => {
                 let body = div()
@@ -5585,6 +5681,7 @@ impl AppCore {
             self.open_new_window(init, None, cx);
         }
         self.forget_run_pane(path, cx);
+        self.on_worktree_forgotten_forwards(path, cx);
         self.sidebar_info.remove(path);
         self.issue_links.remove(path);
         self.browser_tokens.retain(|_, grant| grant.worktree != path);
@@ -5632,6 +5729,7 @@ impl AppCore {
             }
         }
         self.forget_run_pane(path, cx);
+        self.on_worktree_forgotten_forwards(path, cx);
         self.sidebar_info.remove(path);
         self.issue_links.remove(path);
         self.browser_tokens.retain(|_, grant| grant.worktree != path);

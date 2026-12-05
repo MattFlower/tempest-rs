@@ -434,6 +434,8 @@ pub struct AppConfig {
     /// Names of environment variables passed to each agent at launch. The
     /// values live in the Keychain.
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub claude_env_var_names: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub pi_env_var_names: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub codex_env_var_names: Option<Vec<String>>,
@@ -527,6 +529,7 @@ impl Default for AppConfig {
             pi_args: None,
             codex_args: None,
             antigravity_args: None,
+            claude_env_var_names: None,
             pi_env_var_names: None,
             codex_env_var_names: None,
             antigravity_env_var_names: None,
@@ -583,6 +586,7 @@ const KNOWN_KEYS: &[&str] = &[
     "piArgs",
     "codexArgs",
     "antigravityArgs",
+    "claudeEnvVarNames",
     "piEnvVarNames",
     "codexEnvVarNames",
     "antigravityEnvVarNames",
@@ -810,6 +814,7 @@ pub fn normalize_config(raw: &Value) -> AppConfig {
     config.pi_args = string_array(raw, "piArgs");
     config.codex_args = string_array(raw, "codexArgs");
     config.antigravity_args = string_array(raw, "antigravityArgs");
+    config.claude_env_var_names = string_array(raw, "claudeEnvVarNames");
     config.pi_env_var_names = string_array(raw, "piEnvVarNames");
     config.codex_env_var_names = string_array(raw, "codexEnvVarNames");
     config.antigravity_env_var_names = string_array(raw, "antigravityEnvVarNames");

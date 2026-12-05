@@ -250,7 +250,24 @@ impl AppCore {
             host_fs::clear_codex_host_trust_cache(machine);
             self.bump_host_probe_gen(machine);
             self.bump_host_launch_epoch(machine);
+            self.on_machine_removed_forwards(machine, cx);
         }
+        let newly_removed: Vec<String> = self
+            .machines
+            .iter()
+            .filter(|prev| !machines.iter().any(|now| now.name == prev.name))
+            .map(|m| m.name.clone())
+            .collect();
+        let newly_disconnected: Vec<String> = self
+            .machines
+            .iter()
+            .filter(|prev| {
+                prev.is_connected()
+                    && !target_changed.contains(&prev.name)
+                    && machines.iter().any(|now| now.name == prev.name && !now.is_connected())
+            })
+            .map(|m| m.name.clone())
+            .collect();
         let newly_connected: Vec<String> = machines
             .iter()
             .filter(|now| {
@@ -264,6 +281,12 @@ impl AppCore {
             .map(|m| m.name.clone())
             .collect();
         self.machines = machines;
+        for machine in newly_removed {
+            self.on_machine_removed_forwards(&machine, cx);
+        }
+        for machine in newly_disconnected {
+            self.on_host_disconnected_forwards(&machine, cx);
+        }
         for machine in newly_connected {
             self.on_machine_connected(&machine, cx);
         }
@@ -347,6 +370,9 @@ impl AppCore {
             self.tab_errors.remove(&tab_id);
         }
         self.retry_failed_remote_shows(Some(machine), cx);
+        if let Some(target) = self.machine_target(machine).map(str::to_owned) {
+            self.on_host_reconnected_forwards(machine, &target, cx);
+        }
         self.probe_host_helpers(machine, cx);
         let host_trees: Vec<String> = self
             .file_trees
@@ -1558,11 +1584,12 @@ impl AppView {
     pub(super) fn render_host_toolbar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let path = self.selected.clone()?;
         let (machine_name, there) = self.selected_host()?;
-        let (folder_name, machine) = {
+        let (folder_name, machine, worktree_forwards) = {
             let core = self.core.read(cx);
             (
                 core.host_folders.find(&path).map(|f| f.name.clone()),
                 core.machines.iter().find(|machine| machine.name == machine_name).cloned(),
+                core.port_forwards.for_worktree(&path).cloned().collect::<Vec<_>>(),
             )
         };
         let view = cx.entity().downgrade();
@@ -1629,10 +1656,77 @@ impl AppView {
                     .child(div().size(px(7.)).rounded_full().bg(state_color(machine.as_ref())))
                     .child(div().truncate().child(words)),
             );
+        let ports_label = if worktree_forwards.is_empty() {
+            "Ports".to_owned()
+        } else {
+            format!("Ports ({})", worktree_forwards.len())
+        };
+        let ports_view = view.clone();
+        let ports_menu = move |mut menu: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>| {
+            let open_dialog = ports_view.clone();
+            menu = menu.item(
+                PopupMenuItem::new("Forward Port from Host…")
+                    .icon(Icon::new(IconName::Globe))
+                    .on_click(move |_, window, cx| {
+                        let open_dialog = open_dialog.clone();
+                        window.defer(cx, move |window, cx| {
+                            let _ = open_dialog.update(cx, |this, cx| {
+                                this.open_forward_host_port_dialog(window, cx)
+                            });
+                        });
+                    }),
+            );
+            if !worktree_forwards.is_empty() {
+                menu = menu.separator();
+                for fwd in &worktree_forwards {
+                    let open_v = ports_view.clone();
+                    let open_id = fwd.id.clone();
+                    let label = format!(
+                        "{} → {} ({})",
+                        fwd.remote_port,
+                        fwd.local_url(),
+                        fwd.state.display_label()
+                    );
+                    menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                        let open_v = open_v.clone();
+                        let open_id = open_id.clone();
+                        window.defer(cx, move |window, cx| {
+                            let _ = open_v.update(cx, |this, cx| {
+                                this.open_forwarded_in_browser(&open_id, window, cx)
+                            });
+                        });
+                    }));
+                    let stop_v = ports_view.clone();
+                    let stop_id = fwd.id.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(format!("Stop :{}", fwd.remote_port))
+                            .icon(Icon::new(IconName::X))
+                            .on_click(move |_, _, cx| {
+                                let _ = stop_v.update(cx, |this, cx| {
+                                    this.core.update(cx, |core, cx| {
+                                        core.stop_port_forward(&stop_id, cx);
+                                    });
+                                    cx.notify();
+                                });
+                            }),
+                    );
+                }
+            }
+            menu
+        };
         let right = div()
             .flex()
             .items_center()
             .gap_1()
+            .child(
+                Button::new("host-toolbar-ports")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Globe)
+                    .label(ports_label)
+                    .dropdown_caret(true)
+                    .dropdown_menu(ports_menu),
+            )
             .child(tool("host-toolbar-new", IconName::Plus, "New").dropdown_menu(menu_of(false)))
             .child(
                 tool("host-toolbar-split", IconName::Columns2, "Split")
@@ -2127,6 +2221,7 @@ impl AppView {
             }
             core.file_trees.remove(path);
             core.file_lists.remove(path);
+            core.on_worktree_forgotten_forwards(path, cx);
             core.drop_closed_terminals(cx);
             if let Some(session) = &mut core.session {
                 session.forget_worktree(path);
@@ -2291,6 +2386,7 @@ impl AppView {
                 // for local recovery instead of discarding unapproved edits.
                 let own_id = this.window_id.clone();
                 let (paths, retained_dirty, other_affected, next) = this.core.update(cx, |core, cx| {
+                    core.on_machine_removed_forwards(&machine, cx);
                     let all_paths: Vec<String> =
                         core.host_folders.of(&machine).map(HostFolder::worktree_path).collect();
                     let mut close_detached_ids = Vec::new();
@@ -2424,6 +2520,7 @@ impl AppView {
 /// and adding, dialling and removing them.
 pub(super) fn hosts_page(view: &WeakEntity<AppView>) -> SettingPage {
     let view = view.clone();
+    let forwards_view = view.clone();
     let limits = view.clone();
     SettingPage::new("SSH Hosts")
         .icon(Icon::new(IconName::Globe))
@@ -2434,6 +2531,16 @@ pub(super) fn hosts_page(view: &WeakEntity<AppView>) -> SettingPage {
             SettingGroup::new()
                 .title("Hosts")
                 .item(SettingItem::render(move |_, _, cx| hosts_field(&view, cx))),
+        )
+        .group(
+            SettingGroup::new()
+                .title("Port Forwards")
+                .description(
+                    "Active TCP port forwards from SSH hosts to this Mac's loopback (127.0.0.1 / ::1). Forwards end when their tabs close, when the worktree is removed, or when Tempest quits.",
+                )
+                .item(SettingItem::render(move |_, _, cx| {
+                    super::port_forwards::port_forwards_field(&forwards_view, cx)
+                })),
         )
         .group(
             SettingGroup::new()
@@ -2729,8 +2836,47 @@ fn hosts_field(view: &WeakEntity<AppView>, cx: &App) -> AnyElement {
                     .text_color(theme::overlay())
                     .child("Off by default · the repository is cloned there with that machine's own access"),
             );
-        body =
-            body.child(div().flex().flex_col().gap_1().child(row).child(keys_row).child(work_row));
+        let allow_agent_forwards = core.host_folders.allows_agent_port_forwards(&name);
+        let (pf_view, pf_machine) = (view.clone(), name.clone());
+        let pf_row = div()
+            .pl(px(15.))
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                Checkbox::new(SharedString::from(format!("host-agent-port-forwards-{name}")))
+                    .small()
+                    .checked(allow_agent_forwards)
+                    .label("Allow agents to forward ports")
+                    .on_click(move |_, _, cx| {
+                        let _ = pf_view.update(cx, |this, cx| {
+                            this.core.update(cx, |core, cx| {
+                                core.host_folders.set_allow_agent_port_forwards(
+                                    &pf_machine,
+                                    !allow_agent_forwards,
+                                );
+                                core.save_host_folders(cx);
+                                cx.notify();
+                            });
+                            cx.notify();
+                        });
+                    }),
+            )
+            .child(
+                div().flex_1().truncate().text_size(px(11.)).text_color(theme::overlay()).child(
+                    "On by default · loopback targets and unprivileged ports (1024–65535) only",
+                ),
+            );
+        body = body.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(row)
+                .child(keys_row)
+                .child(work_row)
+                .child(pf_row),
+        );
     }
     let add = view.clone();
     body.child(div().mt_1().flex().child(

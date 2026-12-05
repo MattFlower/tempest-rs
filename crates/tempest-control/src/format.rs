@@ -467,6 +467,32 @@ pub fn browser_tabs(resp: &tempest_core::browser::protocol::TabsResponse) -> Str
     table(&["TAB ID", "STATE", "VISIBLE", "URL", "TITLE (untrusted)"], &rows)
 }
 
+pub fn browser_forwards(resp: &tempest_core::browser::protocol::ForwardsResponse) -> String {
+    if resp.forwards.is_empty() {
+        return format!("No active port forwards for {}.", resp.worktree_path);
+    }
+    let rows: Vec<Vec<String>> = resp
+        .forwards
+        .iter()
+        .map(|fwd| {
+            let local = if fwd.remapped {
+                format!("{} (remapped)", fwd.local_url)
+            } else {
+                fwd.local_url.clone()
+            };
+            vec![
+                fwd.host.clone(),
+                fwd.remote_port.to_string(),
+                local,
+                fwd.state.clone(),
+                fwd.tab_count.to_string(),
+                fwd.error.clone().unwrap_or_default(),
+            ]
+        })
+        .collect();
+    table(&["HOST", "HOST PORT", "LOCAL ADDRESS", "STATE", "TABS", "ERROR"], &rows)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -89,6 +89,11 @@ impl Origin {
         }
     }
 
+    /// Effective TCP port (explicit port, or default `80` / `443`).
+    pub fn effective_port(&self) -> u16 {
+        self.port.unwrap_or_else(|| if self.scheme == "https" { 443 } else { 80 })
+    }
+
     /// True for loopback / local development hosts (`localhost`, `*.localhost`,
     /// `127.0.0.1`, `[::1]`).
     pub fn is_local_dev(&self) -> bool {
@@ -158,6 +163,19 @@ pub fn check_agent_origin(
     tab_allowed_origins: &BTreeSet<String>,
     config: Option<&BrowserAutomationConfig>,
 ) -> OriginDecision {
+    check_agent_origin_with_loopback_scope(url, tab_allowed_origins, config, None)
+}
+
+/// Like [`check_agent_origin`], optionally confining loopback access on SSH host
+/// worktrees strictly to `allowed_loopback_ports` (the worktree's own active
+/// forwarded local ports) so a remote host's page or agent can never reach
+/// unforwarded services on this Mac's loopback or another host's forwards.
+pub fn check_agent_origin_with_loopback_scope(
+    url: &str,
+    tab_allowed_origins: &BTreeSet<String>,
+    config: Option<&BrowserAutomationConfig>,
+    allowed_loopback_ports: Option<&BTreeSet<u16>>,
+) -> OriginDecision {
     let trimmed = url.trim();
     if trimmed.eq_ignore_ascii_case("about:blank") {
         return OriginDecision::Allowed;
@@ -169,11 +187,22 @@ pub fn check_agent_origin(
             ),
         };
     };
-    let resolved = BrowserAutomationConfig::resolve(config);
-    if resolved.origin_policy == BrowserOriginPolicy::Any {
+    if origin.is_local_dev() {
+        if let Some(allowed_ports) = allowed_loopback_ports {
+            let port = origin.effective_port();
+            if allowed_ports.contains(&port) {
+                return OriginDecision::Allowed;
+            }
+            return OriginDecision::Denied {
+                reason: format!(
+                    "Loopback port {port} is not forwarded for this SSH host worktree. Agents on SSH hosts may only access their own forwarded local ports."
+                ),
+            };
+        }
         return OriginDecision::Allowed;
     }
-    if origin.is_local_dev() {
+    let resolved = BrowserAutomationConfig::resolve(config);
+    if resolved.origin_policy == BrowserOriginPolicy::Any {
         return OriginDecision::Allowed;
     }
     let canon = origin.canonical();
@@ -355,6 +384,51 @@ mod tests {
                 Some(&allow_remote)
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn host_loopback_scope_restricts_loopback_to_forwarded_ports_even_with_any_policy() {
+        let allowed_ports = BTreeSet::from([41000u16]);
+        let any_cfg = BrowserAutomationConfig {
+            origin_policy: Some(BrowserOriginPolicy::Any),
+            ..Default::default()
+        };
+        assert!(
+            check_agent_origin_with_loopback_scope(
+                "http://localhost:41000/app",
+                &BTreeSet::new(),
+                Some(&any_cfg),
+                Some(&allowed_ports),
+            )
+            .is_allowed()
+        );
+        assert!(
+            check_agent_origin_with_loopback_scope(
+                "http://127.0.0.1:41000/",
+                &BTreeSet::new(),
+                None,
+                Some(&allowed_ports),
+            )
+            .is_allowed()
+        );
+        assert!(
+            !check_agent_origin_with_loopback_scope(
+                "http://localhost:3000/",
+                &BTreeSet::new(),
+                Some(&any_cfg),
+                Some(&allowed_ports),
+            )
+            .is_allowed()
+        );
+        assert!(
+            !check_agent_origin_with_loopback_scope(
+                "http://127.0.0.1:5432/",
+                &BTreeSet::new(),
+                None,
+                Some(&allowed_ports),
+            )
+            .is_allowed()
         );
     }
 }

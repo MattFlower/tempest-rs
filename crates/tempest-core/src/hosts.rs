@@ -747,6 +747,12 @@ pub struct HostSettings {
     /// the same name with a different target never inherits the old grant.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forward_keys_target: Option<String>,
+    /// When `true`, coding agents running in worktrees on this host cannot
+    /// automatically open TCP port forwards (the user can still forward ports
+    /// manually). Defaults to `false` (agents may forward unprivileged loopback
+    /// ports on their own host).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disable_agent_port_forwards: bool,
 }
 
 /// The folders on other machines, kept in `hosts.json` beside the settings.
@@ -908,6 +914,31 @@ impl HostFolders {
             self.host_settings.entry(machine.to_owned()).or_default().takes_work = true;
         } else if let Some(settings) = self.host_settings.get_mut(machine) {
             settings.takes_work = false;
+            if *settings == HostSettings::default() {
+                self.host_settings.remove(machine);
+            }
+        }
+    }
+
+    /// Whether coding agents running in worktrees on `machine` may start TCP
+    /// port forwards automatically (loopback targets and unprivileged ports
+    /// only). Defaults to `true`.
+    pub fn allows_agent_port_forwards(&self, machine: &str) -> bool {
+        !self
+            .host_settings
+            .get(machine)
+            .is_some_and(|settings| settings.disable_agent_port_forwards)
+    }
+
+    pub fn set_allow_agent_port_forwards(&mut self, machine: &str, allow: bool) {
+        if !is_machine_name(machine) {
+            return;
+        }
+        if !allow {
+            self.host_settings.entry(machine.to_owned()).or_default().disable_agent_port_forwards =
+                true;
+        } else if let Some(settings) = self.host_settings.get_mut(machine) {
+            settings.disable_agent_port_forwards = false;
             if *settings == HostSettings::default() {
                 self.host_settings.remove(machine);
             }
@@ -2407,12 +2438,28 @@ mod tests {
         assert!(kept.host_settings.is_empty());
         kept.set_takes_work("box", true);
 
+        // Agent port forwarding is allowed by default, can be disabled per host,
+        // survives save/load, and resets when re-enabled or when the host leaves.
+        assert!(kept.allows_agent_port_forwards("box"));
+        kept.set_allow_agent_port_forwards("box", false);
+        assert!(!kept.allows_agent_port_forwards("box"));
+        kept.save(&paths).unwrap();
+        assert!(!HostFolders::load(&paths).allows_agent_port_forwards("box"));
+        kept.set_allow_agent_port_forwards("box", true);
+        assert!(kept.allows_agent_port_forwards("box"));
+        kept.set_allow_agent_port_forwards("box", false);
+
         assert!(kept.unlink_local_repo("/Users/me/code/app"));
         assert_eq!(kept.repos_linked_to("/Users/me/code/app").count(), 0);
         assert_eq!(kept.remove_repo("box", "/srv/app"), vec!["ssh://box/srv/app".to_owned()]);
         assert_eq!(kept.folders.len(), 1);
         kept.remove_machine("box");
-        assert!(kept.folders.is_empty() && kept.repos.is_empty() && !kept.takes_work("box"));
+        assert!(
+            kept.folders.is_empty()
+                && kept.repos.is_empty()
+                && !kept.takes_work("box")
+                && kept.allows_agent_port_forwards("box")
+        );
 
         // A worktree whose repository is not in the file is a plain folder.
         std::fs::write(

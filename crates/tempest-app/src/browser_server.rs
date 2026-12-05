@@ -20,7 +20,20 @@ use tempest_core::browser::protocol::{
 const MAX_CONCURRENT_REQUESTS: usize = 32;
 const REQUEST_READ_DEADLINE: Duration = Duration::from_secs(10);
 
-/// One validated browser RPC forwarded from `browser.sock` into `AppView`.
+/// Transport-verified caller identity for a browser RPC relayed from a remote
+/// SSH host terminal over `herdr-core` (`labels::BROWSER_RPC` + `doc.get`).
+/// Never constructible from `browser.sock` (which always sets `None`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteBrowserCaller {
+    pub machine: String,
+    pub worktree: String,
+    pub terminal_id: String,
+    pub agent_id: Option<String>,
+    pub agent_label: String,
+}
+
+/// One validated browser RPC forwarded from `browser.sock` (or relayed over
+/// `herdr-core` from an SSH host terminal) into `AppView`.
 pub struct IncomingBrowserRpc {
     pub caller: BrowserCaller,
     /// Pre-canonicalized caller path (`worktree_path` or `cwd`), resolved off the
@@ -28,6 +41,9 @@ pub struct IncomingBrowserRpc {
     pub caller_canon_path: Option<PathBuf>,
     /// Kernel-verified process ancestry `[peer_pid, ppid, ...]` (computed off main thread).
     pub peer_ancestry: Vec<u32>,
+    /// Set ONLY by `AppCore` when an RPC arrived from a verified remote SSH host
+    /// terminal over `herdr-core`.
+    pub remote_identity: Option<RemoteBrowserCaller>,
     pub request: BrowserRequest,
     pub reply: oneshot::Sender<Result<serde_json::Value, BrowserError>>,
     /// Set to `true` if the client disconnects before the reply is sent.
@@ -550,6 +566,7 @@ fn handle_connection(
         caller: envelope.caller,
         caller_canon_path,
         peer_ancestry,
+        remote_identity: None,
         request,
         reply: reply_tx,
         cancelled: cancelled.clone(),

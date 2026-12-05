@@ -38,6 +38,11 @@ pub const SEEN: &str = "tempest.seen";
 /// A page the terminal's agent wants shown: a counter, a colon, and the
 /// file's path. The counter makes showing the same page again a change.
 pub const SHOW: &str = "tempest.show";
+/// A browser RPC request sent by an agent running on an SSH host:
+/// `<counter>:<16-hex-request-id>`. The request payload lives in the host
+/// herdr-core doc `tempest-brq-<id>`, and the Mac writes its reply to
+/// `tempest-brp-<id>`.
+pub const BROWSER_RPC: &str = "tempest.browser-rpc";
 /// Per-terminal random instance nonce stamped when Tempest creates a hosted
 /// terminal, so reconnects and exact-target sends can distinguish the original
 /// terminal from a replacement reusing the same short address and labels.

@@ -14,6 +14,44 @@ use super::control::ControlStateKind;
 pub const MAX_RPC_LINE_BYTES: usize = 256 * 1024;
 /// Maximum response line length (16 MiB — accommodates base64 PNG screenshots).
 pub const MAX_RPC_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum serialized byte size for one herdr-core `doc.set` payload (herdr-core
+/// caps docs at 1 MiB; keep headroom for JSON wrapper overhead).
+pub const REMOTE_RPC_CHUNK_BYTES: usize = 700 * 1024;
+/// Maximum number of chunks allowed for a chunked remote browser RPC response
+/// (`24 * 700 KiB ≈ 16.8 MiB`, matching `MAX_RPC_RESPONSE_BYTES`).
+pub const REMOTE_RPC_MAX_CHUNKS: usize = 24;
+
+/// Validate a remote browser RPC request id (strictly 16 lowercase hex chars).
+pub fn is_valid_remote_rpc_id(id: &str) -> bool {
+    id.len() == 16 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Format `tempest.browser-rpc` terminal label value (`<counter>:<16-hex-id>`).
+pub fn format_remote_rpc_label(counter: u64, req_id: &str) -> Option<String> {
+    is_valid_remote_rpc_id(req_id).then(|| format!("{counter}:{req_id}"))
+}
+
+/// Parse `tempest.browser-rpc` terminal label value (`<counter>:<16-hex-id>`).
+pub fn parse_remote_rpc_label(raw: &str) -> Option<(u64, String)> {
+    let (counter_raw, req_id) = raw.split_once(':')?;
+    if counter_raw.is_empty() || !counter_raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let counter: u64 = counter_raw.parse().ok()?;
+    is_valid_remote_rpc_id(req_id).then(|| (counter, req_id.to_owned()))
+}
+
+pub fn remote_rpc_request_doc(req_id: &str) -> String {
+    format!("tempest-brq-{req_id}")
+}
+
+pub fn remote_rpc_response_doc(req_id: &str) -> String {
+    format!("tempest-brp-{req_id}")
+}
+
+pub fn remote_rpc_chunk_doc(req_id: &str, index: usize) -> String {
+    format!("tempest-brp-{req_id}-c{index}")
+}
 
 /// Default wait timeout in milliseconds (`browser_wait`).
 pub const DEFAULT_WAIT_TIMEOUT_MS: u64 = 10_000;
@@ -263,6 +301,13 @@ pub enum BrowserRequest {
     Close {
         tab_id: String,
     },
+    Forward {
+        port: u16,
+    },
+    Forwards {},
+    Unforward {
+        port: u16,
+    },
 }
 
 impl BrowserRequest {
@@ -282,6 +327,9 @@ impl BrowserRequest {
             Self::RequestUser { .. } => "browser.request_user",
             Self::Eval { .. } => "browser.eval",
             Self::Close { .. } => "browser.close",
+            Self::Forward { .. } => "browser.forward",
+            Self::Forwards { .. } => "browser.forwards",
+            Self::Unforward { .. } => "browser.unforward",
         };
         let params = val.get("params").cloned().unwrap_or(Value::Object(Default::default()));
         (method, params)
@@ -302,6 +350,9 @@ impl BrowserRequest {
             "browser.request_user" => "request_user",
             "browser.eval" => "eval",
             "browser.close" => "close",
+            "browser.forward" => "forward",
+            "browser.forwards" => "forwards",
+            "browser.unforward" => "unforward",
             other => {
                 return Err(BrowserError::new(
                     404,
@@ -328,7 +379,7 @@ impl BrowserRequest {
                     .min(MAX_HANDOFF_TIMEOUT_SECS);
                 secs + 15
             }
-            Self::Open { .. } | Self::Navigate { .. } => 45,
+            Self::Open { .. } | Self::Navigate { .. } | Self::Forward { .. } => 45,
             _ => 30,
         }
     }
@@ -357,6 +408,20 @@ pub struct TabsResponse {
     pub tabs: Vec<TabSummary>,
 }
 
+/// Metadata attached to `OpenResponse` / `NavigateResponse` when a host
+/// worktree's loopback address was forwarded from its SSH host.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForwardedInfo {
+    pub host: String,
+    pub remote_port: u16,
+    pub local_port: u16,
+    pub remapped: bool,
+    pub reused: bool,
+    pub requested_url: String,
+    pub note: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OpenResponse {
@@ -365,6 +430,8 @@ pub struct OpenResponse {
     pub url: String,
     pub title: String,
     pub control_state: ControlStateKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forwarded: Option<ForwardedInfo>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -373,6 +440,8 @@ pub struct NavigateResponse {
     pub tab_id: String,
     pub url: String,
     pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forwarded: Option<ForwardedInfo>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -474,6 +543,47 @@ pub struct CloseResponse {
     pub closed: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PortForwardSummary {
+    pub host: String,
+    pub worktree_path: String,
+    pub remote_port: u16,
+    pub local_port: u16,
+    pub local_url: String,
+    pub remapped: bool,
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub tab_count: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForwardResponse {
+    pub forward: PortForwardSummary,
+    pub reused: bool,
+    pub note: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForwardsResponse {
+    pub worktree_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    pub forwards: Vec<PortForwardSummary>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnforwardResponse {
+    pub host: String,
+    pub remote_port: u16,
+    pub local_port: u16,
+    pub stopped: bool,
+}
+
 /// Standard RFC 4648 base64 encoder (no external crate needed).
 pub fn base64_encode(bytes: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -493,6 +603,12 @@ pub fn base64_encode(bytes: &[u8]) -> String {
         out.push(if chunk.len() > 2 { TABLE[(triple & 0x3f) as usize] as char } else { '=' });
     }
     out
+}
+
+/// Standard RFC 4648 base64 decoder.
+pub fn base64_decode(raw: &str) -> Option<Vec<u8>> {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.decode(raw.trim()).ok()
 }
 
 #[cfg(test)]

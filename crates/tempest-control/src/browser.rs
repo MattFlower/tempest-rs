@@ -1,36 +1,58 @@
 //! Client for `Tempest.app`'s narrow `browser.sock` JSON-RPC 2.0 socket
 //! (approved exception in `PLAN.md` Phase 4).
 
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::sync::mpsc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tempest_core::browser::protocol::{
     ActionResponse, BrowserCaller, BrowserError, BrowserRequest, CloseResponse, ConsoleResponse,
-    EvalResponse, MAX_RPC_RESPONSE_BYTES, NavigateResponse, OpenResponse, RequestUserResponse,
-    RpcRequest, RpcResponse, ScreenshotResponse, SnapshotResponse, TabsResponse, WaitResponse,
+    EvalResponse, ForwardResponse, ForwardsResponse, MAX_RPC_LINE_BYTES, MAX_RPC_RESPONSE_BYTES,
+    NavigateResponse, OpenResponse, REMOTE_RPC_MAX_CHUNKS, RequestUserResponse, RpcRequest,
+    RpcResponse, ScreenshotResponse, SnapshotResponse, TabsResponse, UnforwardResponse,
+    WaitResponse, base64_decode, format_remote_rpc_label, remote_rpc_chunk_doc,
+    remote_rpc_request_doc, remote_rpc_response_doc,
 };
 use tempest_core::browser::snapshot::{
     UNTRUSTED_CONTENT_NOTICE, quote_untrusted_error, quote_untrusted_text,
     sanitize_untrusted_inline, strip_terminal_escapes,
 };
 use tempest_core::config::Paths;
+use tempest_hc::{HcClient, HcNotice, labels};
 
 use crate::types::{ControlError, ExitCode};
 
-/// Client talking to `Tempest.app`'s local-only `browser.sock` (`0600`).
+/// How long a host-side browser RPC waits for Tempest on the Mac to acknowledge
+/// receipt before concluding Tempest is not running or disconnected.
+const REMOTE_RPC_ACK_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Client talking to `Tempest.app`'s local-only `browser.sock` (`0600`), or
+/// relaying through `herdr-core` (`doc` + `tempest.browser-rpc` label) when
+/// running inside a terminal on an SSH host.
 #[derive(Clone, Debug)]
 pub struct BrowserClient {
     pub socket_path: PathBuf,
     pub caller: BrowserCaller,
     pub on_host: bool,
+    /// Optional override for the host `herdr-core` socket (used by tests).
+    pub hc_socket_override: Option<PathBuf>,
+    /// Optional override for `HC_TERMINAL_ID` on a host (used by tests).
+    pub hc_terminal_override: Option<String>,
 }
 
 impl BrowserClient {
     pub fn new(paths: &Paths, caller: BrowserCaller, on_host: bool) -> Self {
-        Self { socket_path: paths.browser_socket(), caller, on_host }
+        Self {
+            socket_path: paths.browser_socket(),
+            caller,
+            on_host,
+            hc_socket_override: None,
+            hc_terminal_override: None,
+        }
     }
 
     pub fn from_env(paths: &Paths, on_host: bool, via_mcp: bool) -> Self {
@@ -56,16 +78,11 @@ impl BrowserClient {
         Self::new(paths, caller, on_host)
     }
 
-    /// Execute one typed browser request over `browser.sock`.
+    /// Execute one typed browser request over `browser.sock` (locally) or over
+    /// `herdr-core` (when running inside a terminal on an SSH host).
     pub fn call<T: DeserializeOwned>(&self, request: &BrowserRequest) -> Result<T, ControlError> {
         if self.on_host {
-            let mut err = ControlError::new(
-                400,
-                "unsupported_on_host",
-                "Browser driving is not supported for agents running on SSH hosts yet.",
-            );
-            err.exit_code = ExitCode::Unsupported;
-            return Err(err);
+            return self.call_over_hc(request);
         }
 
         #[cfg(unix)]
@@ -302,6 +319,266 @@ impl BrowserClient {
     pub fn close(&self, tab_id: String) -> Result<CloseResponse, ControlError> {
         self.call(&BrowserRequest::Close { tab_id })
     }
+
+    pub fn forward(&self, port: u16) -> Result<ForwardResponse, ControlError> {
+        self.call(&BrowserRequest::Forward { port })
+    }
+
+    pub fn forwards(&self) -> Result<ForwardsResponse, ControlError> {
+        self.call(&BrowserRequest::Forwards {})
+    }
+
+    pub fn unforward(&self, port: u16) -> Result<UnforwardResponse, ControlError> {
+        self.call(&BrowserRequest::Unforward { port })
+    }
+
+    /// Relay a browser RPC from an SSH host terminal to `Tempest.app` on the
+    /// Mac over the existing `herdr-core` connection (no extra socket or tunnel
+    /// needed): writes the request into a short-lived doc, notifies Tempest via
+    /// the terminal's `tempest.browser-rpc` label (carrying transport-verified
+    /// terminal/machine identity), and awaits the response doc event.
+    fn call_over_hc<T: DeserializeOwned>(
+        &self,
+        request: &BrowserRequest,
+    ) -> Result<T, ControlError> {
+        let socket = self
+            .hc_socket_override
+            .clone()
+            .or_else(|| std::env::var_os("HC_TERMINAL_SOCKET").filter(|v| !v.is_empty()).map(PathBuf::from))
+            .ok_or_else(|| {
+                ControlError::new(
+                    503,
+                    "app_not_running",
+                    "Browser tools on an SSH host require a Tempest herdr-core terminal (HC_TERMINAL_SOCKET is not set).",
+                )
+            })?;
+        let hc_terminal = self
+            .hc_terminal_override
+            .clone()
+            .or_else(|| {
+                std::env::var("HC_TERMINAL_ID").ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+            })
+            .ok_or_else(|| {
+                ControlError::new(
+                    503,
+                    "app_not_running",
+                    "Browser tools on an SSH host require a Tempest herdr-core terminal (HC_TERMINAL_ID is not set).",
+                )
+            })?;
+
+        let client = HcClient::connect_socket(&socket).map_err(|err| {
+            ControlError::new(
+                503,
+                "app_not_running",
+                format!("Could not connect to herdr-core on this host: {err}"),
+            )
+        })?;
+
+        let req_id: String = uuid::Uuid::new_v4().simple().to_string().chars().take(16).collect();
+        let req_doc = remote_rpc_request_doc(&req_id);
+        let resp_doc = remote_rpc_response_doc(&req_id);
+
+        let envelope = RpcRequest::new(1, self.caller.clone(), request);
+        let serialized = serde_json::to_string(&envelope)
+            .map_err(|err| ControlError::bad_request(format!("Serialize failed: {err}")))?;
+        if serialized.len() > MAX_RPC_LINE_BYTES {
+            return Err(ControlError::bad_request("Browser RPC request exceeded size limit."));
+        }
+        let req_value: Value = serde_json::from_str(&serialized)
+            .map_err(|err| ControlError::bad_request(format!("Serialize failed: {err}")))?;
+
+        let (tx, rx) = mpsc::channel();
+        client
+            .subscribe_docs(&[&resp_doc], move |notice| {
+                let _ = tx.send(notice);
+            })
+            .map_err(|err| {
+                ControlError::new(
+                    503,
+                    "browser_socket_error",
+                    format!("Failed subscribing for browser reply on host: {err}"),
+                )
+            })?;
+
+        let req_ver = client.doc_set(None, &req_doc, req_value, 0).map_err(|err| {
+            ControlError::new(
+                503,
+                "browser_socket_error",
+                format!("Failed staging browser request on host: {err}"),
+            )
+        })?;
+
+        let counter =
+            SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(1);
+        let label_value = format_remote_rpc_label(counter, &req_id).ok_or_else(|| {
+            ControlError::new(500, "internal_error", "Generated invalid remote RPC id.")
+        })?;
+        let mut label_map = BTreeMap::new();
+        label_map.insert(labels::BROWSER_RPC.to_owned(), label_value);
+        if let Err(err) = client.label(&hc_terminal, &label_map) {
+            let _ = client.doc_set(None, &req_doc, Value::Null, req_ver);
+            return Err(ControlError::new(
+                503,
+                "browser_socket_error",
+                format!("Failed signaling Tempest over herdr-core: {err}"),
+            ));
+        }
+
+        let started = Instant::now();
+        let ack_deadline = started + REMOTE_RPC_ACK_TIMEOUT;
+        let full_deadline = started + Duration::from_secs(request.client_timeout_secs());
+        let mut acked = false;
+        let mut last_version = 0u64;
+
+        let cleanup_req = |c: &HcClient| {
+            if let Ok((val, ver)) = c.doc_get(None, &req_doc)
+                && !val.is_null()
+            {
+                let _ = c.doc_set(None, &req_doc, Value::Null, ver);
+            }
+        };
+
+        let check_response = |c: &HcClient,
+                              acked: &mut bool,
+                              last_version: &mut u64|
+         -> Result<Option<RpcResponse>, ControlError> {
+            let (val, ver) = c.doc_get(None, &resp_doc).map_err(|err| {
+                ControlError::new(
+                    503,
+                    "browser_socket_error",
+                    format!("Failed reading browser reply doc: {err}"),
+                )
+            })?;
+            if ver <= *last_version || val.is_null() {
+                return Ok(None);
+            }
+            *last_version = ver;
+            if val.get("status").and_then(Value::as_str) == Some("ack") {
+                *acked = true;
+                return Ok(None);
+            }
+            let _ = c.doc_set(None, &resp_doc, Value::Null, ver);
+            if let Some(chunk_count) = val.get("chunks").and_then(Value::as_u64) {
+                let count = chunk_count as usize;
+                if count == 0 || count > REMOTE_RPC_MAX_CHUNKS {
+                    return Err(ControlError::new(
+                        502,
+                        "invalid_response",
+                        "Remote browser response had an invalid chunk count.",
+                    ));
+                }
+                let mut joined = String::new();
+                for i in 0..count {
+                    let cname = remote_rpc_chunk_doc(&req_id, i);
+                    let (cval, cver) = c.doc_get(None, &cname).map_err(|err| {
+                        ControlError::new(
+                            502,
+                            "invalid_response",
+                            format!("Missing remote browser response chunk {i}: {err}"),
+                        )
+                    })?;
+                    let _ = c.doc_set(None, &cname, Value::Null, cver);
+                    let part = cval.as_str().ok_or_else(|| {
+                        ControlError::new(
+                            502,
+                            "invalid_response",
+                            format!("Malformed remote browser response chunk {i}."),
+                        )
+                    })?;
+                    if joined.len() + part.len() > MAX_RPC_RESPONSE_BYTES {
+                        return Err(ControlError::new(
+                            502,
+                            "response_too_large",
+                            "Browser response exceeded maximum size limit.",
+                        ));
+                    }
+                    joined.push_str(part);
+                }
+                let rpc: RpcResponse = serde_json::from_str(&joined).map_err(|err| {
+                    ControlError::new(
+                        502,
+                        "invalid_response",
+                        format!("Malformed chunked remote browser response: {err}"),
+                    )
+                })?;
+                return Ok(Some(rpc));
+            }
+            let rpc: RpcResponse = serde_json::from_value(val).map_err(|err| {
+                ControlError::new(
+                    502,
+                    "invalid_response",
+                    format!("Malformed remote browser response: {err}"),
+                )
+            })?;
+            Ok(Some(rpc))
+        };
+
+        // Check immediately in case Tempest answered before we entered the wait loop.
+        if let Some(rpc) = check_response(&client, &mut acked, &mut last_version)? {
+            return decode_rpc_response(rpc);
+        }
+
+        loop {
+            let now = Instant::now();
+            let deadline = if acked { full_deadline } else { ack_deadline.min(full_deadline) };
+            let Some(remaining) = deadline.checked_duration_since(now) else {
+                cleanup_req(&client);
+                if !acked {
+                    return Err(ControlError::new(
+                        503,
+                        "app_not_running",
+                        "Tempest on your Mac did not answer the browser request. Make sure Tempest is running and connected to this host.",
+                    ));
+                }
+                let mut ce = ControlError::new(
+                    408,
+                    "timeout",
+                    "Timed out waiting for Tempest browser response.",
+                );
+                ce.exit_code = ExitCode::Timeout;
+                return Err(ce);
+            };
+            match rx.recv_timeout(remaining.min(Duration::from_millis(250))) {
+                Ok(HcNotice::Event(ev)) if ev.kind == "doc" => {
+                    if ev.data.get("name").and_then(Value::as_str) == Some(resp_doc.as_str())
+                        && let Some(rpc) = check_response(&client, &mut acked, &mut last_version)?
+                    {
+                        return decode_rpc_response(rpc);
+                    }
+                }
+                Ok(HcNotice::Resync) | Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if let Some(rpc) = check_response(&client, &mut acked, &mut last_version)? {
+                        return decode_rpc_response(rpc);
+                    }
+                }
+                Ok(_) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    cleanup_req(&client);
+                    return Err(ControlError::new(
+                        503,
+                        "browser_socket_closed",
+                        "herdr-core connection closed before Tempest replied.",
+                    ));
+                }
+            }
+        }
+    }
+}
+
+fn decode_rpc_response<T: DeserializeOwned>(rpc: RpcResponse) -> Result<T, ControlError> {
+    if let Some(error) = rpc.error {
+        return Err(browser_error_to_control(error));
+    }
+    let result = rpc.result.ok_or_else(|| {
+        ControlError::new(502, "invalid_response", "Missing result in browser response.")
+    })?;
+    serde_json::from_value(result).map_err(|err| {
+        ControlError::new(
+            502,
+            "invalid_response",
+            format!("Unexpected browser response shape: {err}"),
+        )
+    })
 }
 
 #[cfg(unix)]
@@ -445,6 +722,55 @@ pub fn export_screenshot_to_path(src_path: &str, dest_path: &str) -> Result<Stri
             "screenshot_read_failed",
             format!("Failed reading captured screenshot: {err}"),
         )
+    })?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(dest).map_err(|err| {
+        ControlError::new(
+            400,
+            "screenshot_export_failed",
+            format!("Could not create '{}': {err}", dest.display()),
+        )
+    })?;
+    file.write_all(&bytes).and_then(|()| file.flush()).map_err(|err| {
+        ControlError::new(
+            500,
+            "screenshot_export_failed",
+            format!("Failed writing '{}': {err}", dest.display()),
+        )
+    })?;
+    Ok(dest.to_string_lossy().into_owned())
+}
+
+/// Write a base64-encoded screenshot PNG directly to `dest_path` (used on SSH
+/// hosts where `ScreenshotResponse::path` refers to a file on the Mac).
+pub fn export_screenshot_base64_to_path(
+    base64_data: &str,
+    dest_path: &str,
+) -> Result<String, ControlError> {
+    let dest = std::path::Path::new(dest_path);
+    if dest_path.trim().is_empty() {
+        return Err(ControlError::bad_request("--save path cannot be empty."));
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(dest) {
+        if meta.file_type().is_symlink() {
+            return Err(ControlError::bad_request(format!(
+                "Refusing to write screenshot through symlink '{}'.",
+                dest.display()
+            )));
+        }
+        return Err(ControlError::bad_request(format!(
+            "Destination '{}' already exists; choose a new path for --save.",
+            dest.display()
+        )));
+    }
+    let bytes = base64_decode(base64_data).ok_or_else(|| {
+        ControlError::new(502, "invalid_response", "Screenshot payload was not valid base64.")
     })?;
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
@@ -679,13 +1005,15 @@ mod tests {
     }
 
     #[test]
-    fn client_refuses_on_ssh_host() {
+    fn client_reports_missing_hc_context_on_ssh_host() {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::new(dir.path());
-        let client = BrowserClient::new(&paths, BrowserCaller::default(), true);
+        let mut client = BrowserClient::new(&paths, BrowserCaller::default(), true);
+        client.hc_socket_override = Some(dir.path().join("missing.sock"));
+        client.hc_terminal_override = Some("t1".into());
         let err = client.tabs().unwrap_err();
-        assert_eq!(err.code, "unsupported_on_host");
-        assert_eq!(err.exit_code, ExitCode::Unsupported);
+        assert_eq!(err.code, "app_not_running");
+        assert_eq!(err.status, 503);
     }
 
     #[test]
@@ -713,6 +1041,7 @@ mod tests {
                     url: "http://localhost:3000/".into(),
                     title: "Demo App".into(),
                     control_state: ControlStateKind::AgentDriving,
+                    forwarded: None,
                 })
                 .unwrap(),
             );
@@ -773,6 +1102,8 @@ mod tests {
                 ..Default::default()
             },
             on_host: false,
+            hc_socket_override: None,
+            hc_terminal_override: None,
         };
         let err = client.tabs().unwrap_err();
         assert_eq!(err.code, "untrusted_browser_socket");
@@ -790,6 +1121,8 @@ mod tests {
                 ..Default::default()
             },
             on_host: false,
+            hc_socket_override: None,
+            hc_terminal_override: None,
         };
         let err = sym_client.tabs().unwrap_err();
         assert_eq!(err.code, "untrusted_browser_socket");

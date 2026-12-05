@@ -533,6 +533,10 @@ impl AppCore {
                     .then(|| event.data["labels"][labels::SHOW].as_str())
                     .flatten()
                     .and_then(tempest_core::host_helpers::parse_remote_show_label);
+                let remote_browser_rpc = remote
+                    .then(|| event.data["labels"][labels::BROWSER_RPC].as_str())
+                    .flatten()
+                    .and_then(tempest_core::browser::protocol::parse_remote_rpc_label);
                 // An agent here has given a worktree a title: read them now
                 // rather than at the next look round.
                 let titled = (!remote)
@@ -562,10 +566,21 @@ impl AppCore {
                 {
                     self.enqueue_remote_show(
                         machine.to_owned(),
-                        worktree,
+                        worktree.clone(),
                         id.clone(),
                         counter,
                         uuid,
+                        cx,
+                    );
+                }
+                if let Some((_counter, req_id)) = remote_browser_rpc
+                    && let Some(machine) = address.split('/').next()
+                {
+                    self.handle_remote_browser_rpc(
+                        machine.to_owned(),
+                        worktree,
+                        id.clone(),
+                        req_id,
                         cx,
                     );
                 }
@@ -1937,6 +1952,7 @@ impl AppView {
         };
         if host.is_none() && dirty_snapshots.is_empty() {
             // Without herdr-core and with no unsaved editors, quit immediately.
+            self.core.update(cx, |core, _| core.stop_all_port_forwards());
             cx.quit();
             return;
         }
@@ -2180,7 +2196,10 @@ impl AppView {
                 if edited_during_notify {
                     continue;
                 }
-                core_entity.update(cx, |_, cx| cx.quit());
+                core_entity.update(cx, |core, cx| {
+                    core.stop_all_port_forwards();
+                    cx.quit();
+                });
                 return;
             }
         })

@@ -367,6 +367,27 @@ pub(crate) struct AppCore {
     pub(super) ai_panel_ratio: Option<f32>,
     pub(super) machines: Vec<tempest_hc::Machine>,
     pub(super) host_helpers: HashMap<String, hosts::HostHelperUiState>,
+    pub(super) port_forwards: tempest_core::port_forward::PortForwardTable,
+    pub(super) port_forward_handles:
+        Arc<Mutex<HashMap<String, Box<dyn super::port_forwards::PortForwardHandle>>>>,
+    pub(super) port_forward_backend: Arc<dyn super::port_forwards::PortForwardBackend>,
+    #[allow(clippy::type_complexity)]
+    pub(super) port_forward_waiters: HashMap<
+        String,
+        Vec<(
+            futures::channel::oneshot::Sender<
+                Result<
+                    (tempest_core::port_forward::PortForward, bool),
+                    tempest_core::port_forward::ForwardError,
+                >,
+            >,
+            bool,
+        )>,
+    >,
+    pub(super) port_forward_reconnect_attempts: HashMap<String, u32>,
+    pub(super) port_forward_grace: Duration,
+    pub(super) remote_browser_rpc_seen: HashMap<String, std::collections::VecDeque<String>>,
+    pub(super) remote_browser_rpc_cancel: HashMap<String, Vec<Arc<std::sync::atomic::AtomicBool>>>,
     pub(super) phone: super::phone::Phone,
     pub(super) core_install_declined: bool,
     pub(super) updates: updates::Updates,
@@ -623,6 +644,14 @@ impl AppCore {
             ai_panel_ratio: None,
             machines: Vec::new(),
             host_helpers: HashMap::new(),
+            port_forwards: tempest_core::port_forward::PortForwardTable::new(),
+            port_forward_handles: Arc::new(Mutex::new(HashMap::new())),
+            port_forward_backend: Arc::new(super::port_forwards::SshPortForwardBackend),
+            port_forward_waiters: HashMap::new(),
+            port_forward_reconnect_attempts: HashMap::new(),
+            port_forward_grace: tempest_core::port_forward::DEFAULT_GRACE_PERIOD,
+            remote_browser_rpc_seen: HashMap::new(),
+            remote_browser_rpc_cancel: HashMap::new(),
             phone: Default::default(),
             core_install_declined: false,
             updates: updates::Updates::default(),
@@ -976,17 +1005,22 @@ impl AppCore {
             .or_else(|| self.windows.first())
     }
 
-    /// Pick which window should handle an incoming `browser.sock` RPC: the
+    /// Pick which window should handle an incoming browser RPC: the
     /// window showing the caller's worktree if open, else the key window.
-    fn window_for_browser_rpc(
+    pub(super) fn window_for_browser_rpc(
         &self,
         rpc: &crate::browser_server::IncomingBrowserRpc,
     ) -> Option<&WindowRecord> {
         let candidate = rpc
-            .caller
-            .terminal_id
-            .as_deref()
-            .and_then(|id| self.trusted_terminal_worktrees.get(id).map(String::as_str))
+            .remote_identity
+            .as_ref()
+            .map(|r| r.worktree.as_str())
+            .or_else(|| {
+                rpc.caller
+                    .terminal_id
+                    .as_deref()
+                    .and_then(|id| self.trusted_terminal_worktrees.get(id).map(String::as_str))
+            })
             .or(rpc.caller.worktree_path.as_deref());
         candidate.and_then(|wt| self.window_for_worktree(wt))
     }
@@ -1510,14 +1544,17 @@ impl AppCore {
         let Some((handle, view)) =
             self.active_or_first_window().map(|w| (w.handle, w.view.clone()))
         else {
+            self.stop_all_port_forwards();
             cx.quit();
             return;
         };
+        let core_entity = cx.entity().downgrade();
         cx.defer(move |cx| {
             let asked = handle.update(cx, |_, window, cx| {
                 let _ = view.update(cx, |view, cx| view.request_quit(window, cx));
             });
             if asked.is_err() {
+                let _ = core_entity.update(cx, |core, _| core.stop_all_port_forwards());
                 cx.quit();
             }
         });
@@ -2128,6 +2165,7 @@ impl AppCore {
             self.watch_usage(cx);
             self.watch_subscriptions(cx);
             self.watch_machines(cx);
+            self.watch_port_forwards(cx);
             self.watch_for_updates(cx);
             self.watch_phone(cx);
         }
@@ -3078,5 +3116,11 @@ impl AppCore {
         }
         self.schedule_save(cx);
         cx.notify();
+    }
+}
+
+impl Drop for AppCore {
+    fn drop(&mut self) {
+        self.stop_all_port_forwards();
     }
 }

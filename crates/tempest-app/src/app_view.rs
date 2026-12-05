@@ -30,6 +30,7 @@ mod layout;
 #[cfg(test)]
 mod multi_window_tests;
 mod phone;
+mod port_forwards;
 mod pr;
 mod pr_watch;
 mod run;
@@ -199,6 +200,7 @@ pub(crate) const AVAILABLE_COMMANDS: &[&str] = &[
     "add-repo",
     "clone-repo",
     "add-host",
+    "host.forward-port",
     "install-herdr-core",
     "check-for-updates",
     "about",
@@ -2023,6 +2025,7 @@ impl AppView {
             "add-repo" => self.add_repo(cx),
             "clone-repo" => self.open_clone_repo(window, cx),
             "add-host" => self.open_add_host(window, cx),
+            "host.forward-port" => self.open_forward_host_port_dialog(window, cx),
             "install-herdr-core" => self.ask_core_install(window, cx),
             "check-for-updates" => self.check_for_updates_now(window, cx),
             "about" => self.open_about(window, cx),

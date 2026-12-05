@@ -30,7 +30,9 @@ use tempest_core::browser::pick::{
     Attachments, PICKER_SCRIPT, Pick, PickMessage, Rect, STOP_PICKER_SCRIPT, expired_captures,
     format_pick, is_capture_file,
 };
-use tempest_core::browser::policy::{Origin, check_agent_origin, check_eval_allowed};
+use tempest_core::browser::policy::{
+    Origin, check_agent_origin_with_loopback_scope, check_eval_allowed,
+};
 use tempest_core::browser::protocol::{
     ActionResponse, BrowserError, CaptureRect, ConsoleResponse, DEFAULT_HANDOFF_TIMEOUT_SECS,
     DEFAULT_WAIT_TIMEOUT_MS, EvalResponse, HandoffOutcome, MAX_HANDOFF_TIMEOUT_SECS,
@@ -51,6 +53,7 @@ use tempest_core::markdown::{
     MarkdownSelection, ScrollAnchor, SelectionMessage, format_selection_prompt,
     is_same_document_url, restore_scroll_script, selection_summary,
 };
+use tempest_core::port_forward::{ForwardState, parse_loopback_url};
 use tempest_core::url_utils::{host_of, is_navigable, resolve_omnibox_input};
 
 use gpui_kit::assets::IconName;
@@ -201,6 +204,9 @@ pub(crate) struct NavigationGate {
     pub agent_driving: bool,
     pub allowed_origins: BTreeSet<String>,
     pub automation: Option<BrowserAutomationConfig>,
+    /// When `Some`, confines loopback origins on an SSH host worktree's agent
+    /// tab strictly to these active forwarded local ports.
+    pub allowed_loopback_ports: Option<BTreeSet<u16>>,
 }
 
 /// Options controlling how a `native::Page` is initialized.
@@ -330,6 +336,54 @@ pub enum BrowserViewEvent {
     ControlStateChanged,
     /// User asked to wipe isolated agent browser logins for this worktree.
     ForgetAgentLogins(String),
+    /// In a host worktree's browser tab, the user asked to open a loopback URL.
+    HostLoopbackRequested { url: String, remote_port: u16 },
+    /// The user accepted the offer to forward `remote_port` from the worktree's
+    /// SSH host and load `url`.
+    AcceptForwardOffer { url: String, remote_port: u16 },
+    /// The user clicked Stop on an active or disconnected port forward badge.
+    StopForward(String),
+    /// The tab navigated to a non-forwarded address and no longer needs its forward.
+    NavigatedAwayFromForward,
+}
+
+/// Toolbar marker showing that a browser tab is displaying a page forwarded
+/// from an SSH host's loopback.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ForwardBadge {
+    pub forward_id: String,
+    pub host: String,
+    pub remote_port: u16,
+    pub local_port: u16,
+    pub state: ForwardState,
+    pub warning: Option<String>,
+}
+
+impl ForwardBadge {
+    pub fn label(&self) -> String {
+        if self.local_port != self.remote_port {
+            format!("{}:{} → :{}", self.host, self.remote_port, self.local_port)
+        } else {
+            format!("{}:{}", self.host, self.remote_port)
+        }
+    }
+}
+
+/// Inline offer / progress / error bar when a user opens `localhost:PORT` in a
+/// host worktree's browser tab.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ForwardOffer {
+    pub host: String,
+    pub remote_port: u16,
+    pub requested_url: String,
+    pub status: ForwardOfferStatus,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ForwardOfferStatus {
+    Prompt,
+    Starting,
+    Failed(String),
 }
 
 /// An agent the Send bar offers, as the app lists them.
@@ -545,6 +599,13 @@ pub struct BrowserView {
     is_ephemeral_store: bool,
     /// Whether the user dismissed the "Agent control stopped" strip.
     revoked_notice_dismissed: bool,
+    /// SSH host name when this browser tab belongs to a host worktree
+    /// (`ssh://<machine>/...`); `None` for local worktrees.
+    host_machine: Option<String>,
+    /// Active/pending SSH port forward currently feeding this tab.
+    forward_badge: Option<ForwardBadge>,
+    /// Inline prompt/progress/error bar offering to forward a host loopback port.
+    forward_offer: Option<ForwardOffer>,
     #[cfg(test)]
     pub(crate) test_driver: Option<Arc<dyn AgentPageDriver>>,
 }
@@ -629,10 +690,15 @@ impl BrowserView {
         let agent_tab = control.is_isolated_agent_tab();
         let is_ephemeral_store =
             matches!(&control, ControlState::AgentDriving(session) if session.ephemeral);
+        let host_machine = worktree_path
+            .as_deref()
+            .and_then(tempest_core::hosts::parse_host_path)
+            .map(|(m, _)| m.to_owned());
         let nav_gate = Rc::new(RefCell::new(NavigationGate {
             agent_driving: control.is_agent_driving(),
             allowed_origins: control.allowed_origins().cloned().unwrap_or_default(),
             automation: automation_config.clone(),
+            allowed_loopback_ports: (agent_tab && host_machine.is_some()).then(BTreeSet::new),
         }));
         let console_paused = Rc::new(Cell::new(control.is_user_driving()));
         let console_dropped_native = Rc::new(Cell::new(0));
@@ -694,6 +760,9 @@ impl BrowserView {
             worktree_path,
             is_ephemeral_store,
             revoked_notice_dismissed: false,
+            host_machine,
+            forward_badge: None,
+            forward_offer: None,
             #[cfg(test)]
             test_driver: None,
         };
@@ -702,7 +771,9 @@ impl BrowserView {
             view.committed_url = url.to_owned();
         }
         if !url.is_empty() {
-            view.navigate(url, window, cx);
+            // Agent tabs already receive rewritten forwarded URLs; user tabs on
+            // host worktrees check for loopback offers once wired in `sync_browsers`.
+            view.navigate_direct(url, window, cx);
         }
         view
     }
@@ -978,7 +1049,82 @@ impl BrowserView {
     }
 
     pub fn navigate(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.go(url, None, window, cx);
+        self.go_inner(url, None, false, window, cx);
+    }
+
+    /// Navigate directly without triggering the SSH host loopback offer prompt
+    /// (used once a forward is established or when the user chooses "Open on This Mac").
+    pub fn navigate_direct(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.go_inner(url, None, true, window, cx);
+    }
+
+    /// Associate this browser tab with an SSH host worktree (`Some(machine)`)
+    /// or a local worktree (`None`).
+    pub fn set_host_machine(&mut self, machine: Option<String>, cx: &mut Context<Self>) {
+        self.host_machine = machine;
+        cx.notify();
+    }
+
+    /// Update the set of forwarded local loopback ports allowed for this tab's
+    /// `NavigationGate` (host-worktree isolated agent tabs only).
+    pub fn set_allowed_loopback_ports(&mut self, ports: Option<BTreeSet<u16>>) {
+        self.nav_gate.borrow_mut().allowed_loopback_ports = ports;
+    }
+
+    pub(crate) fn set_forward_badge(
+        &mut self,
+        badge: Option<ForwardBadge>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.forward_badge != badge {
+            self.forward_badge = badge;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn forward_badge(&self) -> Option<&ForwardBadge> {
+        self.forward_badge.as_ref()
+    }
+
+    pub(crate) fn show_forward_offer(
+        &mut self,
+        host: String,
+        remote_port: u16,
+        requested_url: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.forward_offer = Some(ForwardOffer {
+            host,
+            remote_port,
+            requested_url,
+            status: ForwardOfferStatus::Prompt,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn set_forward_offer_starting(&mut self, cx: &mut Context<Self>) {
+        if let Some(offer) = &mut self.forward_offer {
+            offer.status = ForwardOfferStatus::Starting;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn set_forward_offer_failed(&mut self, error: String, cx: &mut Context<Self>) {
+        if let Some(offer) = &mut self.forward_offer {
+            offer.status = ForwardOfferStatus::Failed(error);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn clear_forward_offer(&mut self, cx: &mut Context<Self>) {
+        if self.forward_offer.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn forward_offer(&self) -> Option<&ForwardOffer> {
+        self.forward_offer.as_ref()
     }
 
     /// Go to an address: with the request WebKit made for it when there
@@ -988,6 +1134,17 @@ impl BrowserView {
         &mut self,
         url: &str,
         request: Option<&native::Request>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.go_inner(url, request, false, window, cx);
+    }
+
+    fn go_inner(
+        &mut self,
+        url: &str,
+        request: Option<&native::Request>,
+        bypass_host_forward: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1001,6 +1158,26 @@ impl BrowserView {
             self.refused = Some(url.to_owned());
             cx.notify();
             return;
+        }
+        if self.host_machine.is_some()
+            && !self.control.is_isolated_agent_tab()
+            && self.viewer.is_none()
+            && self.confined_remote_file.is_none()
+            && !bypass_host_forward
+            && let Some(parsed) = parse_loopback_url(url)
+        {
+            self.refused = None;
+            self.address.update(cx, |input, cx| input.set_value(url.to_owned(), window, cx));
+            cx.emit(BrowserViewEvent::HostLoopbackRequested {
+                url: url.to_owned(),
+                remote_port: parsed.port,
+            });
+            cx.notify();
+            return;
+        }
+        self.forward_offer = None;
+        if parse_loopback_url(url).is_none() && self.forward_badge.take().is_some() {
+            cx.emit(BrowserViewEvent::NavigatedAwayFromForward);
         }
         self.refused = None;
         self.failure = None;
@@ -2246,6 +2423,57 @@ impl Render for BrowserView {
                     }
                 })),
             )
+            .when_some(self.forward_badge.clone(), |toolbar, badge| {
+                let dot_color = match badge.state {
+                    ForwardState::Active if badge.warning.is_none() => theme::green(),
+                    ForwardState::Starting
+                    | ForwardState::Reconnecting { .. }
+                    | ForwardState::HostDisconnected
+                    | ForwardState::Active => theme::yellow(),
+                    ForwardState::Broken { .. } => theme::red(),
+                };
+                let tip = if badge.local_port != badge.remote_port {
+                    format!(
+                        "Forwarded from SSH host {} (127.0.0.1:{} → local 127.0.0.1:{})",
+                        badge.host, badge.remote_port, badge.local_port
+                    )
+                } else {
+                    format!(
+                        "Forwarded from SSH host {} (127.0.0.1:{})",
+                        badge.host, badge.remote_port
+                    )
+                };
+                let fid = badge.forward_id.clone();
+                toolbar.child(
+                    div()
+                        .id("browser-host-forward-badge")
+                        .flex_none()
+                        .h(px(22.))
+                        .px_2()
+                        .rounded_md()
+                        .bg(theme::surface0())
+                        .border_1()
+                        .border_color(theme::surface1())
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .text_size(px(11.))
+                        .text_color(theme::subtext())
+                        .child(div().size(px(6.)).rounded_full().bg(dot_color))
+                        .child(Icon::new(IconName::Globe).with_size(px(11.)))
+                        .child(badge.label())
+                        .child(
+                            Button::new("browser-host-forward-stop")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::X)
+                                .tooltip(format!("{tip} — click to stop forward"))
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    cx.emit(BrowserViewEvent::StopForward(fid.clone()));
+                                })),
+                        ),
+                )
+            })
             .child(
                 div()
                     .flex_1()
@@ -2506,6 +2734,7 @@ impl Render for BrowserView {
             (Some(page), None) => page.element(),
         };
         let agent_bar = self.render_agent_control_bar(cx);
+        let forward_bar = self.render_forward_bar(cx);
         let is_agent_driving = self.control.is_agent_driving();
         let accent_color = self.overlay_accent_hsla();
         let provisional_shield = is_agent_driving && self.provisional_loading;
@@ -2582,6 +2811,7 @@ impl Render for BrowserView {
                 }
             }))
             .child(toolbar)
+            .children(forward_bar)
             .children(agent_bar)
             .children(find_bar)
             .children(rename_bar)
@@ -3430,12 +3660,18 @@ impl BrowserView {
         match target {
             NavigateTarget::Url { url } => {
                 let allowed = self.control.allowed_origins().cloned().unwrap_or_default();
+                let loopback_scope = self.nav_gate.borrow().allowed_loopback_ports.clone();
                 if let tempest_core::browser::policy::OriginDecision::Denied { reason } =
-                    check_agent_origin(&url, &allowed, self.automation_config.as_ref())
+                    check_agent_origin_with_loopback_scope(
+                        &url,
+                        &allowed,
+                        self.automation_config.as_ref(),
+                        loopback_scope.as_ref(),
+                    )
                 {
                     return Err(BrowserError::forbidden("origin_not_allowed", reason));
                 }
-                self.navigate(&url, window, cx);
+                self.navigate_direct(&url, window, cx);
             }
             NavigateTarget::Back => {
                 let can_back =
@@ -3761,6 +3997,228 @@ impl BrowserView {
 
     pub fn current_zoom(&self) -> f64 {
         self.zoom
+    }
+
+    /// Render the tamper-proof GPUI status/handoff strip directly under the browser toolbar.
+    fn render_forward_bar(&self, cx: &mut Context<Self>) -> Option<gpui_kit::AnyElement> {
+        if let Some(offer) = self.forward_offer.clone() {
+            let mut row = div()
+                .id("browser-forward-offer-bar")
+                .min_h(px(34.))
+                .flex_none()
+                .px_2()
+                .py_1()
+                .flex()
+                .items_center()
+                .gap_2()
+                .bg(theme::mantle())
+                .border_b_1()
+                .border_color(match &offer.status {
+                    ForwardOfferStatus::Failed(_) => theme::red(),
+                    _ => theme::surface1(),
+                })
+                .child(Icon::new(IconName::Globe).with_size(px(13.)));
+            match offer.status {
+                ForwardOfferStatus::Prompt => {
+                    let accept_url = offer.requested_url.clone();
+                    let local_url = offer.requested_url.clone();
+                    let remote_port = offer.remote_port;
+                    row = row
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(12.))
+                                .text_color(theme::text())
+                                .child(format!(
+                                    "Forward port {} from SSH host {}?",
+                                    offer.remote_port, offer.host
+                                )),
+                        )
+                        .child(
+                            Button::new("browser-forward-accept")
+                                .primary()
+                                .xsmall()
+                                .label("Forward & Open")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.set_forward_offer_starting(cx);
+                                    cx.emit(BrowserViewEvent::AcceptForwardOffer {
+                                        url: accept_url.clone(),
+                                        remote_port,
+                                    });
+                                })),
+                        )
+                        .child(
+                            Button::new("browser-forward-local")
+                                .ghost()
+                                .xsmall()
+                                .label("Open on This Mac")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.clear_forward_offer(cx);
+                                    this.navigate_direct(&local_url, window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("browser-forward-dismiss")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::X)
+                                .tooltip("Dismiss")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.clear_forward_offer(cx);
+                                })),
+                        );
+                }
+                ForwardOfferStatus::Starting => {
+                    row = row
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(12.))
+                                .text_color(theme::subtext())
+                                .child(format!(
+                                    "Forwarding port {} from {}…",
+                                    offer.remote_port, offer.host
+                                )),
+                        )
+                        .child(
+                            Button::new("browser-forward-cancel")
+                                .ghost()
+                                .xsmall()
+                                .label("Cancel")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.clear_forward_offer(cx);
+                                })),
+                        );
+                }
+                ForwardOfferStatus::Failed(err) => {
+                    let retry_url = offer.requested_url.clone();
+                    let remote_port = offer.remote_port;
+                    row = row
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(12.))
+                                .text_color(theme::red())
+                                .child(err),
+                        )
+                        .child(
+                            Button::new("browser-forward-retry")
+                                .outline()
+                                .xsmall()
+                                .label("Retry")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.set_forward_offer_starting(cx);
+                                    cx.emit(BrowserViewEvent::AcceptForwardOffer {
+                                        url: retry_url.clone(),
+                                        remote_port,
+                                    });
+                                })),
+                        )
+                        .child(
+                            Button::new("browser-forward-dismiss")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::X)
+                                .tooltip("Dismiss")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.clear_forward_offer(cx);
+                                })),
+                        );
+                }
+            }
+            return Some(row.into_any_element());
+        }
+
+        if let Some(badge) = self.forward_badge.clone() {
+            let (border, color, text, show_retry) = match &badge.state {
+                ForwardState::HostDisconnected => (
+                    theme::yellow(),
+                    theme::yellow(),
+                    format!(
+                        "{} disconnected — port {} will reconnect automatically when the host is back.",
+                        badge.host, badge.remote_port
+                    ),
+                    false,
+                ),
+                ForwardState::Reconnecting { attempt } => (
+                    theme::yellow(),
+                    theme::yellow(),
+                    format!(
+                        "Reconnecting port {} on {} (attempt {attempt})…",
+                        badge.remote_port, badge.host
+                    ),
+                    false,
+                ),
+                ForwardState::Broken { error } => {
+                    (theme::red(), theme::red(), error.to_string(), true)
+                }
+                ForwardState::Active if badge.warning.is_some() => (
+                    theme::yellow(),
+                    theme::yellow(),
+                    badge.warning.clone().unwrap_or_default(),
+                    false,
+                ),
+                _ => return None,
+            };
+            let fid = badge.forward_id.clone();
+            let retry_url = self.state.url.clone();
+            let remote_port = badge.remote_port;
+            return Some(
+                div()
+                    .id("browser-forward-status-bar")
+                    .min_h(px(32.))
+                    .flex_none()
+                    .px_2()
+                    .py_1()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .bg(theme::mantle())
+                    .border_b_1()
+                    .border_color(border)
+                    .child(div().size(px(7.)).rounded_full().bg(color))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(12.))
+                            .text_color(color)
+                            .child(text),
+                    )
+                    .when(show_retry, |el| {
+                        el.child(
+                            Button::new("browser-forward-status-retry")
+                                .outline()
+                                .xsmall()
+                                .label("Retry")
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    cx.emit(BrowserViewEvent::AcceptForwardOffer {
+                                        url: retry_url.clone(),
+                                        remote_port,
+                                    });
+                                })),
+                        )
+                    })
+                    .child(
+                        Button::new("browser-forward-status-stop")
+                            .ghost()
+                            .xsmall()
+                            .label("Stop")
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.emit(BrowserViewEvent::StopForward(fid.clone()));
+                            })),
+                    )
+                    .into_any_element(),
+            );
+        }
+        None
     }
 
     /// Render the tamper-proof GPUI status/handoff strip directly under the browser toolbar.
@@ -4778,6 +5236,7 @@ pub(crate) async fn run_agent_navigate(
         tab_id,
         url: b.committed_url().to_owned(),
         title: b.current_title().to_owned(),
+        forwarded: None,
     }))
 }
 
@@ -5080,7 +5539,7 @@ mod native {
     };
     use tempest_core::browser::console::{CONSOLE_MESSAGE_HANDLER, MAX_CONSOLE_MESSAGE_BYTES};
     use tempest_core::browser::pick::{CONTENT_WORLD, MESSAGE_HANDLER, Rect};
-    use tempest_core::browser::policy::{OriginDecision, check_agent_origin};
+    use tempest_core::browser::policy::{OriginDecision, check_agent_origin_with_loopback_scope};
     use tempest_core::browser::{
         AGENT_OVERLAY_SCRIPT, CONSOLE_SHIM_SCRIPT, ContextHit, ContextMenuAction, ContextMenuInput,
         ContextMenuItem, MAX_BRIDGE_MESSAGE_BYTES, PAGE_BRIDGE_SCRIPT, PageScriptMessage, PaneKind,
@@ -5664,7 +6123,12 @@ mod native {
                         (CANCEL, external, None)
                     } else if main_frame && !address.is_empty() && self.ivars().nav_gate.borrow().agent_driving {
                         let gate = self.ivars().nav_gate.borrow();
-                        match check_agent_origin(&address, &gate.allowed_origins, gate.automation.as_ref()) {
+                        match check_agent_origin_with_loopback_scope(
+                            &address,
+                            &gate.allowed_origins,
+                            gate.automation.as_ref(),
+                            gate.allowed_loopback_ports.as_ref(),
+                        ) {
                             OriginDecision::Allowed => (ALLOW, None, None),
                             OriginDecision::Denied { reason } => (CANCEL, None, Some((address, reason))),
                         }
@@ -5732,7 +6196,12 @@ mod native {
                     {
                         let gate = self.ivars().nav_gate.borrow();
                         if let OriginDecision::Denied { reason } =
-                            check_agent_origin(&resp_url, &gate.allowed_origins, gate.automation.as_ref())
+                            check_agent_origin_with_loopback_scope(
+                                &resp_url,
+                                &gate.allowed_origins,
+                                gate.automation.as_ref(),
+                                gate.allowed_loopback_ports.as_ref(),
+                            )
                         {
                             (CANCEL, Some((resp_url, reason)))
                         } else {

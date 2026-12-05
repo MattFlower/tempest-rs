@@ -819,6 +819,7 @@ impl AppView {
     /// before is sent the question while it runs, or resumed with it once
     /// its tab has gone; otherwise a new session starts, and is remembered
     /// for the next question only when `ask.link_session` is set.
+    /// When another window shows that worktree, the question is asked there.
     pub(super) fn ask_about_pr(
         &mut self,
         ask: ReviewAsk,
@@ -826,7 +827,42 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         self.set_pr_review_open(false, window, cx);
+        let owner = self
+            .core
+            .read(cx)
+            .primary_window_for(&ask.worktree)
+            .filter(|w| w.id != self.window_id)
+            .map(|w| (w.handle, w.view.clone()));
+        if let Some((handle, view)) = owner {
+            // This window cannot show that worktree (one owner each): the
+            // window that does starts the session, in its own panes.
+            cx.defer(move |cx| {
+                let _ = handle.update(cx, |_, window, cx| {
+                    window.activate_window();
+                    let _ = view.update(cx, |app, cx| app.ask_about_pr_here(ask, window, cx));
+                });
+            });
+            return;
+        }
+        self.ask_about_pr_here(ask, window, cx);
+    }
+
+    /// `ask_about_pr` in this window, which shows (or can show) the
+    /// pull request's worktree.
+    fn ask_about_pr_here(&mut self, ask: ReviewAsk, window: &mut Window, cx: &mut Context<Self>) {
         self.select_worktree(&ask.worktree, window, cx);
+        if self.selected.as_deref() != Some(ask.worktree.as_str()) {
+            // Another window took the worktree meanwhile: never start the
+            // agent in whatever this window shows instead.
+            self.core.update(cx, |core, cx| {
+                core.notice = Some(format!(
+                    "{} was not asked: its worktree is open in another window. Ask again from there.",
+                    ask.label
+                ));
+                cx.notify();
+            });
+            return;
+        }
         let link = (!ask.fresh && ask.link_session)
             .then(|| {
                 self.core.read(cx).review_sessions.find(&ask.pr, ask.kind, &ask.worktree).cloned()
@@ -1571,6 +1607,92 @@ mod tests {
                 .unwrap();
             assert_eq!(link.terminal_id.as_str(), tabs[0].terminal_id.as_deref().unwrap());
             assert_eq!(link.session_id.as_deref(), Some("sess-7"));
+        });
+    }
+
+    /// A second window, opened with `window.new` on a worktree of its own,
+    /// with the handle to update it through.
+    fn second_window(
+        view: &gpui_kit::Entity<AppView>,
+        cx: &mut gpui_kit::VisualTestContext,
+    ) -> (gpui_kit::AnyWindowHandle, gpui_kit::Entity<AppView>) {
+        view.update_in(cx, |app, window, cx| app.run_command("window.new", window, cx));
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        eventually(cx, "a second window opened", |cx| {
+            core.read_with(cx, |core, _| core.windows.len() == 2)
+        });
+        core.read_with(cx, |core, _| {
+            let second = &core.windows[1];
+            (second.handle, second.view.upgrade().unwrap())
+        })
+    }
+
+    #[gpui_kit::test]
+    fn asking_from_another_window_starts_the_session_in_the_window_showing_the_worktree(
+        cx: &mut TestAppContext,
+    ) {
+        let (scratch, view1, cx) = app_on_repo(cx);
+        let worktree = scratch.worktree.clone();
+        let other = super::super::test_support::add_second_worktree(&scratch, "b", &view1, cx);
+        let (claude, captured) = standin_claude(&scratch.config);
+        view1.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| core.config.claude_path = Some(claude))
+        });
+        let (handle2, view2) = second_window(&view1, cx);
+        assert_eq!(view2.read_with(cx, |app, _| app.selected.clone()), Some(other.clone()));
+
+        // PR Review in Window 2, about the worktree Window 1 shows.
+        let _ = cx.update_window(handle2, |_, window, cx| {
+            view2.update(cx, |app, cx| app.ask_about_pr(ask(&worktree, false), window, cx))
+        });
+        eventually(cx, "the session got its prompt", |_| {
+            std::fs::read_to_string(&captured)
+                .is_ok_and(|text| text.contains("You are looking at pull request me/project#7"))
+        });
+        // Its tab is in the pull request's worktree, in front in Window 1;
+        // Window 2 still shows its own worktree, with no agent in it.
+        view1.read_with(cx, |app, cx| {
+            let tabs = claude_tabs(app, &worktree, cx);
+            assert_eq!(tabs.len(), 1);
+            let front = app.current_pane(cx).and_then(|pane| pane.selected_tab()).unwrap();
+            assert_eq!(front.terminal_id, tabs[0].terminal_id);
+            assert!(claude_tabs(app, &other, cx).is_empty());
+        });
+        assert_eq!(view2.read_with(cx, |app, _| app.selected.clone()), Some(other));
+    }
+
+    #[gpui_kit::test]
+    fn asking_again_from_another_window_reaches_the_running_review_session(
+        cx: &mut TestAppContext,
+    ) {
+        let (scratch, view1, cx) = app_on_repo(cx);
+        let worktree = scratch.worktree.clone();
+        let other = super::super::test_support::add_second_worktree(&scratch, "b", &view1, cx);
+        let recorder = Arc::new(Recorder::default());
+        running_review_session(&view1, &worktree, &recorder, cx);
+        // Something else in front of it in Window 1.
+        view1.update_in(cx, |app, window, cx| {
+            let pane = app.current_pane(cx).unwrap();
+            let (pane_id, shell) = (pane.id.clone(), pane.tabs[1].id.clone());
+            app.select_tab(&pane_id, &shell, window, cx);
+        });
+        let (handle2, view2) = second_window(&view1, cx);
+
+        let _ = cx.update_window(handle2, |_, window, cx| {
+            view2.update(cx, |app, cx| app.ask_about_pr(ask(&worktree, false), window, cx))
+        });
+        eventually(cx, "the question went to the running session", |_| {
+            recorder.posted.lock().clone()
+                == vec![("review-claude".to_owned(), "Please merge main.".to_owned(), true)]
+        });
+        view1.read_with(cx, |app, cx| {
+            assert_eq!(claude_tabs(app, &worktree, cx).len(), 1);
+            let front = app.current_pane(cx).and_then(|pane| pane.selected_tab()).unwrap();
+            assert_eq!(front.terminal_id.as_deref(), Some("review-claude"));
+        });
+        view2.read_with(cx, |app, cx| {
+            assert_eq!(app.selected.as_deref(), Some(other.as_str()));
+            assert!(claude_tabs(app, &other, cx).is_empty());
         });
     }
 

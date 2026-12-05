@@ -2234,8 +2234,7 @@ pub fn parse_discard_backup_bytes(
     // Build bounded preview of the patch body (skipping Tempest's comment header).
     let mut preview = String::new();
     let mut preview_truncated = false;
-    let mut line_count = 0usize;
-    for line in patch_body.lines() {
+    for (line_count, line) in patch_body.lines().enumerate() {
         if line_count >= MAX_BACKUP_PREVIEW_LINES
             || preview.len().saturating_add(line.len() + 1) > MAX_BACKUP_PREVIEW_BYTES
         {
@@ -2246,7 +2245,6 @@ pub fn parse_discard_backup_bytes(
             preview.push('\n');
         }
         preview.push_str(line);
-        line_count += 1;
     }
 
     // Prefer the path verified inside the `diff --git` section so header comments

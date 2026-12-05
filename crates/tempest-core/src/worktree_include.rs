@@ -51,6 +51,10 @@ use crate::vcs::Tool;
 /// Name of the include file at the repository root.
 pub const WORKTREE_INCLUDE_FILE: &str = ".worktreeinclude";
 
+/// Skip reason recorded when a matched `.worktreeinclude` file already exists
+/// in the destination worktree (shared with CLI/UI discrepancy formatting).
+pub const SKIP_REASON_ALREADY_EXISTS: &str = "already exists";
+
 /// Default maximum number of files copied from `.worktreeinclude`.
 pub const DEFAULT_MAX_FILES: usize = 500;
 
@@ -2834,7 +2838,7 @@ impl Copier<'_> {
             )
         } == 0
         {
-            self.report.record_skip(rel_display, "already exists");
+            self.report.record_skip(rel_display, SKIP_REASON_ALREADY_EXISTS);
             return;
         }
 
@@ -2877,7 +2881,7 @@ impl Copier<'_> {
                     Some(format!("size limit ({}) reached", format_bytes(self.limits.max_bytes)));
             }
             StagePublishOutcome::AlreadyExists => {
-                self.report.record_skip(rel_display, "already exists");
+                self.report.record_skip(rel_display, SKIP_REASON_ALREADY_EXISTS);
             }
             StagePublishOutcome::Failed(reason) => {
                 self.report.record_skip(rel_display, reason);

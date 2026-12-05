@@ -253,7 +253,7 @@ fn execute(
                 from_agent_id: from,
                 no_header,
             })?;
-            io.show(json, &json!({ "ok": true, "run": run }), format::fan_out_run(&run));
+            io.show(json, &format::fan_out_run_json(&run), format::fan_out_run(&run));
         }
         Command::RunList { repo } => {
             let runs = connect()?.fan_out_runs(repo.as_deref())?;
@@ -261,7 +261,7 @@ fn execute(
         }
         Command::RunShow { id } => {
             let run = connect()?.fan_out_run(&id)?;
-            io.show(json, &json!({ "ok": true, "run": run }), format::fan_out_run(&run));
+            io.show(json, &format::fan_out_run_json(&run), format::fan_out_run(&run));
         }
         Command::SessionsList => {
             let control = connect()?;

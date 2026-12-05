@@ -1651,16 +1651,24 @@ impl AppView {
             cx.stop_propagation();
             return;
         }
-        if event.keystroke.key == "escape"
-            && !event.keystroke.modifiers.platform
-            && !event.keystroke.modifiers.control
-            && !event.keystroke.modifiers.alt
-            && !event.keystroke.modifiers.shift
-            && let Some(selected) = self.selected.clone()
+        if let Some(selected) = self.selected.clone()
             && self.vcs_mode.contains(&selected)
             && let Some(view) = self.git_views.get(&selected).cloned()
-            && view.update(cx, |view, cx| view.dismiss_restore_modal(cx))
+            && view.read(cx).is_restore_modal_open()
         {
+            if event.keystroke.key == "escape"
+                && !event.keystroke.modifiers.platform
+                && !event.keystroke.modifiers.control
+                && !event.keystroke.modifiers.alt
+                && !event.keystroke.modifiers.shift
+            {
+                view.update(cx, |view, cx| {
+                    view.dismiss_restore_modal(cx);
+                });
+            }
+            // Keep the Restore Discarded Changes overlay strictly modal so
+            // global/Git shortcuts (such as Stage/Discard Hunk) never leak
+            // through to the underlying diff view while it is open.
             cx.stop_propagation();
             return;
         }

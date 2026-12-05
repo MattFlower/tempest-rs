@@ -87,7 +87,8 @@ pub enum GitViewEvent {
 struct GitToast {
     text: String,
     is_error: bool,
-    undo_backup: Option<PathBuf>,
+    /// `(backup_filename, expected_patch_sha256)` for one-click Undo.
+    undo_backup: Option<(String, String)>,
     open_patch: Option<PathBuf>,
 }
 
@@ -2055,7 +2056,7 @@ impl GitView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.hunk_busy {
+        if self.hunk_busy || self.restore_modal.is_some() {
             return;
         }
         if self.scope != DiffScope::CurrentChange {
@@ -2253,11 +2254,16 @@ impl GitView {
                                 } else {
                                     "Discarded hunk.".to_owned()
                                 };
+                                let undo_backup = res
+                                    .backup_path
+                                    .as_ref()
+                                    .and_then(|p| p.file_name()?.to_str().map(str::to_owned))
+                                    .zip(res.patch_sha256.clone());
                                 this.show_toast_with_actions(
                                     GitToast {
                                         text: format!("{prefix}{backup_note}"),
                                         is_error: false,
-                                        undo_backup: res.backup_path.clone(),
+                                        undo_backup,
                                         open_patch: None,
                                     },
                                     BACKUP_TOAST_TIME,
@@ -2426,6 +2432,10 @@ impl GitView {
         .detach();
     }
 
+    pub(crate) fn is_restore_modal_open(&self) -> bool {
+        self.restore_modal.is_some()
+    }
+
     pub(crate) fn dismiss_restore_modal(&mut self, cx: &mut Context<Self>) -> bool {
         if self.restore_modal.take().is_some() {
             cx.notify();
@@ -2436,12 +2446,15 @@ impl GitView {
     }
 
     /// Restore a saved discard backup patch into the current worktree via the
-    /// active [`GitChanges`] backend (local or SSH host). When `from_modal` is
-    /// true, errors are displayed inline inside the modal with an "Open Patch
-    /// File" action; otherwise errors appear in the toast with "Open Patch".
-    pub(crate) fn restore_discard_backup_path(
+    /// active [`GitChanges`] backend (local or SSH host), opening it strictly
+    /// relative to `self.discard_backups_dir` and verifying its patch SHA-256
+    /// digest against the previewed/discarded bytes. When `from_modal` is true,
+    /// errors are displayed inline inside the modal with an "Open Patch File"
+    /// action; otherwise errors appear in the toast with "Open Patch".
+    pub(crate) fn restore_discard_backup_entry(
         &mut self,
-        backup_path: PathBuf,
+        filename: String,
+        expected_patch_sha256: Option<String>,
         from_modal: bool,
         cx: &mut Context<Self>,
     ) {
@@ -2456,11 +2469,19 @@ impl GitView {
         if !from_modal {
             self.toast = None;
         }
+        let backup_dir = self.discard_backups_dir.clone();
         let worktree_label = self.worktree.clone();
-        let patch_for_err = backup_path.clone();
+        let patch_for_err = backup_dir.join(&filename);
         self.run(
             cx,
-            move |git| git.restore_discard_backup_for_worktree(&backup_path, Some(&worktree_label)),
+            move |git| {
+                git.restore_discard_backup_checked(
+                    &backup_dir,
+                    &filename,
+                    Some(&worktree_label),
+                    expected_patch_sha256.as_deref(),
+                )
+            },
             move |this, result, cx| {
                 this.hunk_busy = false;
                 if let Some(modal) = this.restore_modal.as_mut() {
@@ -2496,6 +2517,9 @@ impl GitView {
                             RestoreDiscardError::DoesNotApply { .. }
                                 | RestoreDiscardError::WorktreeMismatch { .. }
                                 | RestoreDiscardError::InvalidBackup(_)
+                                | RestoreDiscardError::BackupChanged
+                                | RestoreDiscardError::MachineMismatch
+                                | RestoreDiscardError::UnverifiedRemoteBackup
                         );
                         if from_modal && let Some(modal) = this.restore_modal.as_mut() {
                             modal.restore_error = Some((message, patch_for_err));
@@ -3308,7 +3332,8 @@ impl GitView {
         }
 
         let right: AnyElement = if let Some(backup) = selected {
-            let restore_path = backup.path.clone();
+            let restore_id = backup.id.clone();
+            let restore_sha = backup.patch_sha256.clone();
             let open_path = backup.path.clone();
             let age = format_backup_age(backup.created_at_ms, now_ms);
             let restored_note = backup
@@ -3487,8 +3512,9 @@ impl GitView {
                                     .primary()
                                     .disabled(modal.restoring || self.hunk_busy)
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.restore_discard_backup_path(
-                                            restore_path.clone(),
+                                        this.restore_discard_backup_entry(
+                                            restore_id.clone(),
+                                            Some(restore_sha.clone()),
                                             true,
                                             cx,
                                         );
@@ -4367,7 +4393,7 @@ impl Render for GitView {
             .children(self.render_file_menu(cx))
             .children(self.render_restore_modal(cx))
             .children(self.toast.clone().map(|toast| {
-                let undo_path = toast.undo_backup.clone();
+                let undo_entry = toast.undo_backup.clone();
                 let open_patch_path = toast.open_patch.clone();
                 div()
                     .id("git-toast")
@@ -4397,7 +4423,7 @@ impl Render for GitView {
                             }))
                             .child(toast.text),
                     )
-                    .children(undo_path.map(|path| {
+                    .children(undo_entry.map(|(filename, sha)| {
                         div().flex_none().child(
                             Button::new("git-toast-undo")
                                 .debug_selector(|| "git-toast-undo".to_owned())
@@ -4406,7 +4432,12 @@ impl Render for GitView {
                                 .primary()
                                 .disabled(self.hunk_busy)
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.restore_discard_backup_path(path.clone(), false, cx);
+                                    this.restore_discard_backup_entry(
+                                        filename.clone(),
+                                        Some(sha.clone()),
+                                        false,
+                                        cx,
+                                    );
                                 })),
                         )
                     }))

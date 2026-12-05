@@ -13,9 +13,11 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use parking_lot::{Mutex, RwLock};
+use serde_json::{Value, json};
+use tempest_core::companion::store::base64_encode;
 use tempest_core::diff_comments::{ContainedFileBytes, ContainedFileRead};
 use tempest_core::file_tree::{self, DirEntry, FsError};
 use tempest_core::files::MAX_FILES;
@@ -25,9 +27,10 @@ use tempest_core::hosts::{
     CREATE_FILE_SCRIPT, GIT_TOPLEVEL_SCRIPT, LIST_DIR_SCRIPT, LIST_FILES_SCRIPT,
     PRE_SAVE_CHECK_SCRIPT, STAT_SCRIPT,
 };
-use tempest_core::vcs::git_changes::GitHost;
+use tempest_core::vcs::git_changes::{GitHost, RestorePatchSpec};
+use tempest_core::vcs::git_patch::RestoreDiscardError;
 use tempest_core::vcs::{self, VcsError};
-use tempest_hc::{HcClient, HcError};
+use tempest_hc::{AttachSink, HcClient, HcError, RunParams};
 
 /// Raw byte cap shared by remote reads and `file.write` (8 MiB).
 pub const MAX_REMOTE_BYTES: usize = 8 * 1024 * 1024;
@@ -36,6 +39,351 @@ pub const MAX_REMOTE_BYTES: usize = 8 * 1024 * 1024;
 const FS_TIMEOUT: Duration = Duration::from_secs(20);
 /// Timeout for Git commands (push, pull, fetch may talk to a remote).
 const GIT_TIMEOUT: Duration = Duration::from_secs(60);
+/// Maximum wire line size for `RESTORE:<b64_meta>:<b64_body>\n` (8 MiB raw -> ~10.7 MiB base64).
+const MAX_REMOTE_RESTORE_WIRE_BYTES: usize = 12 * 1024 * 1024;
+
+/// Runs inside an ephemeral, unlabeled helper terminal on the remote host
+/// (`argv` contains ONLY this fixed script and a random nonce — ZERO patch
+/// bytes or filenames!). Connects locally to that host's own `herdr-core` via
+/// `hc connect` (`hello`), announces `READY:<core.id>:<nonce>;`, and waits for
+/// the Mac to verify the bound channel's `core.id` before releasing
+/// `RESTORE:<b64_meta_json>:<b64_body>\n` over that bound channel.
+///
+/// Inside that single verified session it confirms `git rev-parse --show-toplevel`
+/// matches `worktree`, and either:
+/// - stages a wholly discarded untracked file in a private `0600` temp sibling
+///   (walking parents with `O_DIRECTORY | O_NOFOLLOW`), applies `fchmod` on
+///   that descriptor, `fsync`s, and publishes exclusively with `os.link`
+///   without ever exposing a looser mode or overwriting an existing file; or
+/// - runs `git apply --check` followed by `git apply`.
+///
+/// Self-expires in 5 s if never attached (`rm: true`), and exits immediately on
+/// `ABORT` over its bound stdin channel so the Mac never calls `hc.kill` on a
+/// mutable `alias/tN` address.
+const REMOTE_HANDSHAKE_RESTORE_PYTHON: &str = r#"import base64, errno, json, os, select, shutil, stat, subprocess, sys, time, tty, uuid
+
+nonce = sys.argv[1]
+MAX_WIRE = 12 * 1024 * 1024
+
+def clean_msg(text):
+    return str(text).replace(";", " ").replace("\r", " ").replace("\n", " ").strip()[:400]
+
+def emit(line):
+    os.write(1, (line + "\r\n").encode("utf-8"))
+
+try:
+    tty.setraw(0)
+except Exception:
+    pass
+
+hc = shutil.which("hc")
+if not hc:
+    for cand in (
+        os.path.expanduser("~/.local/bin/hc"),
+        "/opt/homebrew/bin/hc",
+        "/usr/local/bin/hc",
+    ):
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            hc = cand
+            break
+if not hc:
+    emit("ACK:ERR:vcs_error:hc binary not found on remote host;")
+    sys.exit(0)
+
+env = os.environ.copy()
+env.pop("HC_TERMINAL_SOCKET", None)
+
+def read_core_id():
+    proc = subprocess.Popen(
+        [hc, "connect"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        bufsize=0,
+        env=env,
+    )
+    try:
+        msg = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "hello", "params": {"version": "0.1.0"}}) + "\n"
+        proc.stdin.write(msg.encode("utf-8"))
+        proc.stdin.flush()
+        line = proc.stdout.readline()
+        if not line:
+            raise RuntimeError("hc connect closed unexpectedly")
+        reply = json.loads(line.decode("utf-8"))
+        if "error" in reply:
+            raise RuntimeError("hc hello failed")
+        return (reply.get("result") or {}).get("core", {}).get("id") or ""
+    finally:
+        try:
+            proc.kill()
+            proc.wait(timeout=2)
+        except Exception:
+            pass
+
+O_DIR = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
+O_NOF = getattr(os, "O_NOFOLLOW", 0)
+O_CLO = getattr(os, "O_CLOEXEC", 0)
+
+def write_exclusive_with_mode(root_path, rel_path, data, mode):
+    parts = rel_path.split("/")
+    if not parts or any(p in ("", ".", "..") or "\x00" in p for p in parts):
+        raise ValueError("Path escapes the worktree.")
+    cur = os.open(root_path, O_DIR)
+    try:
+        for d in parts[:-1]:
+            try:
+                nxt = os.open(d, O_DIR | O_NOF, dir_fd=cur)
+            except OSError as e:
+                if e.errno != errno.ENOENT:
+                    if e.errno in (errno.ELOOP, errno.ENOTDIR):
+                        raise ValueError("Path traverses a symbolic link or non-directory inside the worktree.")
+                    raise
+                try:
+                    os.mkdir(d, 0o755, dir_fd=cur)
+                except FileExistsError:
+                    pass
+                try:
+                    nxt = os.open(d, O_DIR | O_NOF, dir_fd=cur)
+                except OSError as e2:
+                    if e2.errno in (errno.ELOOP, errno.ENOTDIR):
+                        raise ValueError("Path traverses a symbolic link or non-directory inside the worktree.")
+                    raise
+            os.close(cur)
+            cur = nxt
+        leaf = parts[-1]
+        tmp_name = f".tempest-restore-{os.getpid()}-{uuid.uuid4().hex}.tmp"
+        fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOF | O_CLO, 0o600, dir_fd=cur)
+        published = False
+        try:
+            view = memoryview(data)
+            written = 0
+            while written < len(view):
+                n = os.write(fd, view[written:])
+                if n <= 0:
+                    raise OSError("short write")
+                written += n
+            os.fchmod(fd, mode & 0o777)
+            os.fsync(fd)
+            os.close(fd)
+            fd = -1
+            try:
+                os.link(tmp_name, leaf, src_dir_fd=cur, dst_dir_fd=cur)
+                published = True
+            except OSError as e:
+                if e.errno in (errno.EEXIST, errno.EISDIR):
+                    return False
+                raise
+        finally:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            try:
+                os.unlink(tmp_name, dir_fd=cur)
+            except OSError:
+                pass
+        if published:
+            try:
+                os.fsync(cur)
+            except OSError:
+                pass
+        return published
+    finally:
+        os.close(cur)
+
+try:
+    core_id = read_core_id()
+    emit(f"READY:{core_id}:{nonce};")
+
+    in_buf = bytearray()
+    in_deadline = time.monotonic() + 5.0
+    extended = False
+    line_bytes = None
+    while True:
+        rem = in_deadline - time.monotonic()
+        if rem <= 0:
+            sys.exit(0)
+        r, _, _ = select.select([0], [], [], rem)
+        if not r:
+            sys.exit(0)
+        chunk = os.read(0, 65536)
+        if not chunk:
+            sys.exit(0)
+        if not extended:
+            in_deadline = time.monotonic() + 25.0
+            extended = True
+        in_buf.extend(chunk)
+        if len(in_buf) > MAX_WIRE:
+            emit("ACK:ERR:vcs_error:Patch exceeds the remote restore wire limit.;")
+            sys.exit(0)
+        nl = in_buf.find(b"\n")
+        if nl != -1:
+            line_bytes = bytes(in_buf[:nl]).strip()
+            break
+
+    if not line_bytes or not line_bytes.startswith(b"RESTORE:"):
+        sys.exit(0)
+
+    parts = line_bytes[8:].split(b":", 1)
+    if len(parts) != 2:
+        emit("ACK:ERR:vcs_error:Malformed restore payload.;")
+        sys.exit(0)
+    meta = json.loads(base64.b64decode(parts[0]).decode("utf-8"))
+    body = base64.b64decode(parts[1])
+
+    expected_core_id = meta.get("expected_core_id") or ""
+    if not expected_core_id or core_id != expected_core_id:
+        emit("ACK:ERR:target_changed:Remote host identity mismatch.;")
+        sys.exit(0)
+
+    worktree = meta.get("worktree") or ""
+    file_path = meta.get("file_path") or ""
+    exclusive_mode = meta.get("exclusive_mode")
+
+    if not worktree or not os.path.isabs(worktree):
+        emit("ACK:ERR:vcs_error:Invalid remote worktree path.;")
+        sys.exit(0)
+    real_wt = os.path.realpath(worktree)
+    if not os.path.isdir(real_wt):
+        emit("ACK:ERR:vcs_error:Remote worktree directory does not exist.;")
+        sys.exit(0)
+    top_res = subprocess.run(["git", "-C", real_wt, "rev-parse", "--show-toplevel"], capture_output=True)
+    if top_res.returncode != 0:
+        emit(f"ACK:ERR:vcs_error:{clean_msg(top_res.stderr.decode('utf-8', 'replace') or 'Not a Git repository')};")
+        sys.exit(0)
+    top = os.path.realpath(top_res.stdout.decode("utf-8", "replace").strip())
+    if not top or top != real_wt:
+        emit("ACK:ERR:vcs_error:Remote folder is not the Git repository root.;")
+        sys.exit(0)
+
+    if exclusive_mode is not None:
+        tracked = subprocess.run(
+            ["git", "-C", real_wt, "ls-files", "--error-unmatch", "--", file_path],
+            capture_output=True,
+        )
+        if tracked.returncode == 0:
+            emit("ACK:ERR:does_not_apply:File is already tracked in Git.;")
+            sys.exit(0)
+        if tracked.returncode != 1:
+            emit(f"ACK:ERR:vcs_error:{clean_msg(tracked.stderr.decode('utf-8', 'replace') or 'git ls-files failed')};")
+            sys.exit(0)
+        mode_int = int(exclusive_mode) & 0o777
+        if not write_exclusive_with_mode(real_wt, file_path, body, mode_int):
+            emit("ACK:ERR:does_not_apply:File already exists in the working tree.;")
+            sys.exit(0)
+        emit(f"ACK:OK:{mode_int:04o};")
+        sys.exit(0)
+
+    chk = subprocess.run(
+        ["git", "-C", real_wt, "apply", "--check", "--whitespace=nowarn"],
+        input=body,
+        capture_output=True,
+    )
+    if chk.returncode != 0:
+        detail = clean_msg(chk.stderr.decode("utf-8", "replace") or chk.stdout.decode("utf-8", "replace"))
+        emit(f"ACK:ERR:does_not_apply:{detail};")
+        sys.exit(0)
+    app = subprocess.run(
+        ["git", "-C", real_wt, "apply", "--whitespace=nowarn"],
+        input=body,
+        capture_output=True,
+    )
+    if app.returncode != 0:
+        detail = clean_msg(app.stderr.decode("utf-8", "replace") or app.stdout.decode("utf-8", "replace"))
+        emit(f"ACK:ERR:does_not_apply:{detail};")
+        sys.exit(0)
+    emit("ACK:OK:;")
+except Exception as e:
+    emit(f"ACK:ERR:vcs_error:{clean_msg(e)};")
+"#;
+
+fn strip_ansi_csi(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for next in chars.by_ref() {
+                if ('@'..='~').contains(&next) {
+                    break;
+                }
+            }
+        } else if c != '\r' && c != '\n' {
+            out.push(c);
+        }
+    }
+    out
+}
+
+enum RestoreHelperEvent {
+    Ready { core_id: String, nonce: String },
+    AckOk { mode_octal: String },
+    AckErr { code: String, message: String },
+    Closed,
+}
+
+struct RestoreHelperSink {
+    buf: String,
+    tx: std::sync::mpsc::Sender<RestoreHelperEvent>,
+    sent_ready: bool,
+    sent_ack: bool,
+}
+
+impl RestoreHelperSink {
+    fn new() -> (Self, std::sync::mpsc::Receiver<RestoreHelperEvent>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        (Self { buf: String::new(), tx, sent_ready: false, sent_ack: false }, rx)
+    }
+
+    fn scan(&mut self) {
+        let clean = strip_ansi_csi(&self.buf);
+        if !self.sent_ready
+            && let Some(pos) = clean.find("READY:")
+            && let Some(end) = clean[pos..].find(';')
+        {
+            let body = &clean[pos + 6..pos + end];
+            if let Some((core_id, nonce)) = body.split_once(':') {
+                self.sent_ready = true;
+                let _ = self.tx.send(RestoreHelperEvent::Ready {
+                    core_id: core_id.trim().to_owned(),
+                    nonce: nonce.trim().to_owned(),
+                });
+            }
+        }
+        if !self.sent_ack
+            && let Some(pos) = clean.find("ACK:")
+            && let Some(end) = clean[pos..].find(';')
+        {
+            let body = &clean[pos + 4..pos + end];
+            self.sent_ack = true;
+            if let Some(rest) = body.strip_prefix("OK:") {
+                let _ =
+                    self.tx.send(RestoreHelperEvent::AckOk { mode_octal: rest.trim().to_owned() });
+            } else if body == "OK" {
+                let _ = self.tx.send(RestoreHelperEvent::AckOk { mode_octal: String::new() });
+            } else if let Some(rest) = body.strip_prefix("ERR:") {
+                let (code, message) = rest.split_once(':').unwrap_or((rest, ""));
+                let _ = self.tx.send(RestoreHelperEvent::AckErr {
+                    code: code.trim().to_owned(),
+                    message: message.trim().to_owned(),
+                });
+            }
+        }
+    }
+}
+
+impl AttachSink for RestoreHelperSink {
+    fn data(&mut self, bytes: &[u8]) {
+        self.buf.push_str(&String::from_utf8_lossy(bytes));
+        self.scan();
+    }
+
+    fn closed(&mut self, _: Value) {
+        self.scan();
+        let _ = self.tx.send(RestoreHelperEvent::Closed);
+    }
+}
 
 pub(crate) fn hc_error(machine: &str, error: HcError) -> String {
     match error.kind() {
@@ -625,12 +973,21 @@ impl HostFs {
 /// Runs Git commands and working-tree file access for a folder on an SSH host.
 /// Verifies that the host folder is itself the Git repository root so
 /// repository-relative paths reported by Git always match the folder.
+#[cfg(test)]
+type TestRestoreHook = Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>;
+#[cfg(test)]
+type TestWireObserver = Arc<Mutex<Option<Arc<dyn Fn(&[u8]) + Send + Sync>>>>;
+
 #[derive(Clone)]
 pub struct RemoteGit {
     client: Arc<RwLock<HcClient>>,
     machine: String,
     worktree: String,
     verified_root: Arc<Mutex<bool>>,
+    #[cfg(test)]
+    before_remote_restore_hook: TestRestoreHook,
+    #[cfg(test)]
+    restore_wire_observer: TestWireObserver,
 }
 
 impl RemoteGit {
@@ -640,7 +997,24 @@ impl RemoteGit {
             machine: machine.into(),
             worktree: worktree.into(),
             verified_root: Arc::new(Mutex::new(false)),
+            #[cfg(test)]
+            before_remote_restore_hook: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            restore_wire_observer: Arc::new(Mutex::new(None)),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_before_remote_restore_hook(&self, hook: impl Fn() + Send + Sync + 'static) {
+        *self.before_remote_restore_hook.lock() = Some(Arc::new(hook));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_restore_wire_observer(
+        &self,
+        observer: impl Fn(&[u8]) + Send + Sync + 'static,
+    ) {
+        *self.restore_wire_observer.lock() = Some(Arc::new(observer));
     }
 
     /// Swap in a freshly connected client after local herdr-core restarts.
@@ -954,14 +1328,206 @@ impl GitHost for RemoteGit {
                 list.into_iter().find(|m| m.name == self.machine && m.is_connected())
             });
         match machine {
-            Some(m) if !m.via && !m.target.is_empty() => {
-                Some(RestoreTarget::Ssh { target: m.target, remote_root: self.worktree.clone() })
-            }
-            _ => Some(RestoreTarget::HerdrMachine {
+            Some(m) if !m.via && !m.target.is_empty() => Some(RestoreTarget::Ssh {
+                target: m.target,
+                remote_root: self.worktree.clone(),
+                machine_id: (!m.id.is_empty()).then_some(m.id),
+            }),
+            Some(m) => Some(RestoreTarget::HerdrMachine {
                 machine: self.machine.clone(),
                 remote_root: self.worktree.clone(),
+                machine_id: (!m.id.is_empty()).then_some(m.id),
+            }),
+            None => Some(RestoreTarget::HerdrMachine {
+                machine: self.machine.clone(),
+                remote_root: self.worktree.clone(),
+                machine_id: None,
             }),
         }
+    }
+
+    fn restore_patch_atomic(
+        &self,
+        spec: &RestorePatchSpec<'_>,
+    ) -> Result<Option<u32>, RestoreDiscardError> {
+        // Fail closed before touching the network if the backup does not carry
+        // the originating remote machine's permanent core ID.
+        let Some(expected_core_id) = spec.expected_machine_id.filter(|s| !s.is_empty()) else {
+            return Err(RestoreDiscardError::UnverifiedRemoteBackup);
+        };
+        let Some(relative) = self.safe_relative(spec.file_path) else {
+            return Err(RestoreDiscardError::InvalidBackup(format!(
+                "Path escapes the worktree: {}",
+                spec.file_path
+            )));
+        };
+        let (body_bytes, exclusive_mode) = match spec.exclusive_new_file {
+            Some((bytes, mode)) => (bytes, Some(mode & 0o777)),
+            None => (spec.patch_bytes, None),
+        };
+        if body_bytes.len() > MAX_REMOTE_BYTES {
+            return Err(RestoreDiscardError::Vcs(VcsError::new(
+                "Patch exceeds the 8 MB limit for remote SSH host operations.",
+            )));
+        }
+        let meta_json = json!({
+            "expected_core_id": expected_core_id,
+            "worktree": self.worktree,
+            "file_path": relative,
+            "exclusive_mode": exclusive_mode,
+        })
+        .to_string();
+        let wire_line = format!(
+            "RESTORE:{}:{}\n",
+            base64_encode(meta_json.as_bytes()),
+            base64_encode(body_bytes)
+        );
+        if wire_line.len() > MAX_REMOTE_RESTORE_WIRE_BYTES {
+            return Err(RestoreDiscardError::Vcs(VcsError::new(
+                "Patch exceeds the remote restore wire limit.",
+            )));
+        }
+
+        #[cfg(test)]
+        if let Some(hook) = self.before_remote_restore_hook.lock().clone() {
+            hook();
+        }
+
+        // Zero-disclosure bound-channel handshake: start an ephemeral helper
+        // carrying ONLY the fixed script and a random nonce, verify its bound
+        // channel reports `core.id == expected_core_id`, and ONLY THEN release
+        // the restore payload over that bound channel.
+        let nonce = uuid::Uuid::new_v4().simple().to_string();
+        let client = self.client();
+        let helper = client
+            .run_ephemeral(RunParams {
+                argv: vec![
+                    "python3".to_owned(),
+                    "-c".to_owned(),
+                    REMOTE_HANDSHAKE_RESTORE_PYTHON.to_owned(),
+                    nonce.clone(),
+                ],
+                cwd: None,
+                env: BTreeMap::new(),
+                labels: BTreeMap::from([("tempest.restore-helper".to_owned(), nonce.clone())]),
+                cols: 200,
+                rows: 24,
+                on: Some(self.machine.clone()),
+            })
+            .map_err(|error| {
+                RestoreDiscardError::Vcs(VcsError::new(hc_error(&self.machine, error)))
+            })?;
+
+        let (sink, events) = RestoreHelperSink::new();
+        let (stream, bound_helper) =
+            client.attach_checked(&helper.address, 200, 24, 50, true, Box::new(sink)).map_err(
+                |error| RestoreDiscardError::Vcs(VcsError::new(hc_error(&self.machine, error))),
+            )?;
+        if bound_helper.labels.get("tempest.restore-helper").map(String::as_str)
+            != Some(nonce.as_str())
+        {
+            stream.detach();
+            return Err(RestoreDiscardError::MachineMismatch);
+        }
+
+        let handshake_deadline = Instant::now() + Duration::from_secs(10);
+        let verified = loop {
+            let Some(rem) = handshake_deadline.checked_duration_since(Instant::now()) else {
+                let _ = stream.write_checked(b"ABORT\n");
+                stream.detach();
+                return Err(RestoreDiscardError::Vcs(VcsError::new(format!(
+                    "Timed out verifying remote host {} before restore.",
+                    self.machine
+                ))));
+            };
+            match events.recv_timeout(rem) {
+                Ok(RestoreHelperEvent::Ready { core_id, nonce: got_nonce }) => {
+                    break got_nonce == nonce && core_id == expected_core_id;
+                }
+                Ok(RestoreHelperEvent::AckErr { code, message }) => {
+                    stream.detach();
+                    return Err(match code.as_str() {
+                        "target_changed" => RestoreDiscardError::MachineMismatch,
+                        _ => RestoreDiscardError::Vcs(VcsError::new(if message.is_empty() {
+                            format!("Remote restore helper failed on {}.", self.machine)
+                        } else {
+                            message
+                        })),
+                    });
+                }
+                Ok(RestoreHelperEvent::Closed) | Err(_) => {
+                    let _ = stream.write_checked(b"ABORT\n");
+                    stream.detach();
+                    return Err(RestoreDiscardError::Vcs(VcsError::new(format!(
+                        "Remote host {} closed before verifying identity.",
+                        self.machine
+                    ))));
+                }
+                Ok(RestoreHelperEvent::AckOk { .. }) => {}
+            }
+        };
+        if !verified {
+            let _ = stream.write_checked(b"ABORT\n");
+            stream.detach();
+            return Err(RestoreDiscardError::MachineMismatch);
+        }
+
+        #[cfg(test)]
+        if let Some(observer) = self.restore_wire_observer.lock().clone() {
+            observer(wire_line.as_bytes());
+        }
+
+        for chunk in wire_line.as_bytes().chunks(4096) {
+            if let Err(err) = stream.write_checked(chunk) {
+                stream.detach();
+                return Err(RestoreDiscardError::Vcs(VcsError::new(hc_error(&self.machine, err))));
+            }
+        }
+
+        let ack_deadline = Instant::now() + GIT_TIMEOUT;
+        let outcome = loop {
+            let Some(rem) = ack_deadline.checked_duration_since(Instant::now()) else {
+                let _ = stream.write_checked(b"ABORT\n");
+                break Err(RestoreDiscardError::Vcs(VcsError::new(format!(
+                    "Timed out restoring discarded changes on {}.",
+                    self.machine
+                ))));
+            };
+            match events.recv_timeout(rem) {
+                Ok(RestoreHelperEvent::AckOk { mode_octal }) => {
+                    let restored_mode = if mode_octal.is_empty() {
+                        None
+                    } else {
+                        u32::from_str_radix(&mode_octal, 8).ok().map(|m| m & 0o777)
+                    };
+                    break Ok(restored_mode);
+                }
+                Ok(RestoreHelperEvent::AckErr { code, message }) => {
+                    let err = match code.as_str() {
+                        "target_changed" => RestoreDiscardError::MachineMismatch,
+                        "does_not_apply" => RestoreDiscardError::DoesNotApply {
+                            file_path: spec.file_path.to_owned(),
+                            detail: message,
+                        },
+                        _ => RestoreDiscardError::Vcs(VcsError::new(if message.is_empty() {
+                            format!("Could not restore discarded changes on {}.", self.machine)
+                        } else {
+                            message
+                        })),
+                    };
+                    break Err(err);
+                }
+                Ok(RestoreHelperEvent::Closed) | Err(_) => {
+                    break Err(RestoreDiscardError::Vcs(VcsError::new(format!(
+                        "Connection to {} closed before confirming restore.",
+                        self.machine
+                    ))));
+                }
+                Ok(RestoreHelperEvent::Ready { .. }) => {}
+            }
+        };
+        stream.detach();
+        outcome
     }
 }
 
@@ -2559,5 +3125,184 @@ mod tests {
             verify_stage_init_reply("box", expected, "/home/me/.local/share/tempest/bin/.staging")
                 .is_err()
         );
+    }
+
+    #[test]
+    fn remote_restore_zero_disclosure_on_alias_rebind_legacy_refusal_and_exclusive_mode() {
+        let Some(host) = test_support::ScratchHost::start("remrestore") else {
+            eprintln!("skipped: hc is not installed");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().canonicalize().unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(&repo, &["config", "user.name", "Tester"]);
+        git(&repo, &["config", "user.email", "t@example.com"]);
+        git(&repo, &["config", "commit.gpgsign", "false"]);
+        std::fs::write(repo.join("notes.txt"), "one\ntwo\n").unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-q", "-m", "first"]);
+        std::fs::write(repo.join("notes.txt"), "one\nSECRET_REMOTE_RESTORE_PAYLOAD_42\n").unwrap();
+
+        let repo_str = repo.to_string_lossy().into_owned();
+        let host_label = tempest_core::hosts::host_path(&host.machine, &repo_str).unwrap();
+        let backups = tempfile::tempdir().unwrap();
+        let remote_git = RemoteGit::new(host.client.clone(), &host.machine, &repo_str);
+        let changes = GitChanges::on_host(&remote_git);
+
+        // 1. Discard a modified hunk and a private `0600` untracked file on `far1`.
+        let pre = changes.file_patch("notes.txt", None, false, false).unwrap();
+        let discard_mod = changes
+            .apply_hunk_action(&tempest_core::vcs::git_changes::HunkActionRequest {
+                path: "notes.txt",
+                old_path: None,
+                staged: false,
+                untracked: false,
+                hunk_index: 0,
+                selected_lines: None,
+                action: tempest_core::vcs::git_patch::HunkAction::Discard,
+                expected_fingerprint: &pre.fingerprint,
+                backup_dir: Some(backups.path()),
+                worktree_label: &host_label,
+            })
+            .unwrap();
+        let mod_backup = discard_mod.backup_path.unwrap();
+        let mod_backup_text = std::fs::read_to_string(&mod_backup).unwrap();
+        assert!(
+            mod_backup_text.contains("# Machine-Id:"),
+            "remote backup must record # Machine-Id: {mod_backup_text}"
+        );
+
+        let secret_file = repo.join("sub/secret.key");
+        std::fs::create_dir_all(secret_file.parent().unwrap()).unwrap();
+        std::fs::write(&secret_file, "PRIVATE_KEY_DATA\n").unwrap();
+        std::fs::set_permissions(&secret_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let sec_patch = changes.file_patch("sub/secret.key", None, false, true).unwrap();
+        let discard_sec = changes
+            .apply_hunk_action(&tempest_core::vcs::git_changes::HunkActionRequest {
+                path: "sub/secret.key",
+                old_path: None,
+                staged: false,
+                untracked: true,
+                hunk_index: 0,
+                selected_lines: None,
+                action: tempest_core::vcs::git_patch::HunkAction::Discard,
+                expected_fingerprint: &sec_patch.fingerprint,
+                backup_dir: Some(backups.path()),
+                worktree_label: &host_label,
+            })
+            .unwrap();
+        let sec_backup = discard_sec.backup_path.unwrap();
+        assert!(!secret_file.exists());
+
+        // 2. Exclusive remote restore refuses to overwrite an existing file, and
+        //    recreates missing parent dirs + succeeds with exact `0600` mode once clear.
+        std::fs::create_dir_all(secret_file.parent().unwrap()).unwrap();
+        std::fs::write(&secret_file, "DO_NOT_CLOBBER\n").unwrap();
+        let exists_err = changes
+            .restore_discard_backup_for_worktree(&sec_backup, Some(&host_label))
+            .unwrap_err();
+        assert!(
+            matches!(exists_err, RestoreDiscardError::DoesNotApply { .. }),
+            "expected DoesNotApply when competing file exists, got {exists_err:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&secret_file).unwrap(), "DO_NOT_CLOBBER\n");
+        std::fs::remove_dir_all(secret_file.parent().unwrap()).unwrap();
+        let restored_sec =
+            changes.restore_discard_backup_for_worktree(&sec_backup, Some(&host_label)).unwrap();
+        assert_eq!(restored_sec.mode_restored, Some(0o600));
+        assert_eq!(std::fs::read_to_string(&secret_file).unwrap(), "PRIVATE_KEY_DATA\n");
+        assert_eq!(std::fs::metadata(&secret_file).unwrap().permissions().mode() & 0o777, 0o600);
+
+        // 3. Legacy remote backup missing `# Machine-Id:` fails closed BEFORE
+        //    touching the network (0 wire bytes).
+        let wire_sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let wire_cb = wire_sent.clone();
+        remote_git.set_restore_wire_observer(move |bytes| {
+            wire_cb.fetch_add(bytes.len(), std::sync::atomic::Ordering::SeqCst);
+        });
+        let legacy_text: String = mod_backup_text
+            .lines()
+            .filter(|l| !l.starts_with("# Machine-Id:"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        let legacy_path = backups.path().join("1700000000009-legacy.patch");
+        std::fs::write(&legacy_path, legacy_text).unwrap();
+        let legacy_err = changes
+            .restore_discard_backup_for_worktree(&legacy_path, Some(&host_label))
+            .unwrap_err();
+        assert!(
+            matches!(legacy_err, RestoreDiscardError::UnverifiedRemoteBackup),
+            "expected UnverifiedRemoteBackup, got {legacy_err:?}"
+        );
+        assert_eq!(wire_sent.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // 4. Rebinding the SSH alias `box` to a second remote core (`far2`)
+        //    BEFORE restore MUST return `MachineMismatch`, transmit ZERO patch
+        //    bytes (plaintext or base64) to `far2`'s wire log, and leave files untouched!
+        let far2_state = tempfile::Builder::new().prefix("hf2").tempdir_in("/tmp").unwrap();
+        let far2_session = format!("t3-far2-remrestore-{}", std::process::id());
+        let far2_wire_log = far2_state.path().join("far2_wire.log");
+        let far2_link = far2_state.path().join("link.sh");
+        std::fs::write(
+            &far2_link,
+            format!(
+                "unset XDG_RUNTIME_DIR HC_SOCKET HC_SESSION\ntee -a {} | XDG_STATE_HOME={} sh -c \"$1\"\n",
+                far2_wire_log.display(),
+                far2_state.path().display(),
+            ),
+        )
+        .unwrap();
+        let rebind_client = host.client.clone();
+        let rebind_machine = host.machine.clone();
+        let rebind_via = format!("sh {}", far2_link.display());
+        let rebind_session = far2_session.clone();
+        remote_git.set_before_remote_restore_hook(move || {
+            rebind_client.remove_machine(&rebind_machine).unwrap();
+            rebind_client
+                .add_machine_via(&rebind_via, &rebind_machine, Some(&rebind_session))
+                .unwrap();
+            let dl = Instant::now() + Duration::from_secs(15);
+            while !rebind_client
+                .machines()
+                .unwrap()
+                .iter()
+                .any(|m| m.name == rebind_machine && m.is_connected())
+            {
+                assert!(Instant::now() < dl, "far2 never connected");
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        });
+        let mismatch_err = changes
+            .restore_discard_backup_for_worktree(&mod_backup, Some(&host_label))
+            .unwrap_err();
+        assert!(
+            matches!(mismatch_err, RestoreDiscardError::MachineMismatch),
+            "expected MachineMismatch on alias rebind, got {mismatch_err:?}"
+        );
+        assert_eq!(wire_sent.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let far2_wire =
+            String::from_utf8_lossy(&std::fs::read(&far2_wire_log).unwrap()).into_owned();
+        let secret_b64 = base64_encode(b"SECRET_REMOTE_RESTORE_PAYLOAD_42");
+        assert!(
+            far2_wire.contains("tempest.restore-helper"),
+            "positive control: far2 wire log should see helper launch"
+        );
+        assert!(
+            !far2_wire.contains("SECRET_REMOTE_RESTORE_PAYLOAD_42")
+                && !far2_wire.contains(&secret_b64),
+            "rebound host wire stream must contain ZERO patch bytes!"
+        );
+        assert_eq!(std::fs::read_to_string(repo.join("notes.txt")).unwrap(), "one\ntwo\n");
+
+        let far2_sock = far2_state
+            .path()
+            .join("herdr-core")
+            .join(&far2_session)
+            .join(format!("{far2_session}.sock"));
+        if let Ok(far2_client) = HcClient::connect_socket(&far2_sock) {
+            let _ = far2_client.stop_server();
+        }
     }
 }

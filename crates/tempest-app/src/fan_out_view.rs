@@ -640,7 +640,7 @@ impl FanOutView {
         };
 
         let include_block = run.has_any_include_activity().then(|| {
-            let missing = run.missing_include_files(index);
+            let not_copied = run.uncopied_include_files(index);
             let mut block = div()
                 .id(SharedString::from(format!("fan-out-include-{index}")))
                 .debug_selector(move || format!("fan-out-include-{index}"))
@@ -648,7 +648,7 @@ impl FanOutView {
                 .rounded_md()
                 .bg(theme::crust())
                 .border_1()
-                .border_color(if missing.is_empty() {
+                .border_color(if not_copied.is_empty() {
                     theme::surface0()
                 } else {
                     theme::yellow().opacity(0.65)
@@ -657,7 +657,14 @@ impl FanOutView {
                 .flex_col()
                 .gap_1();
 
-            if !missing.is_empty() {
+            if !not_copied.is_empty() {
+                let items: Vec<String> = not_copied
+                    .iter()
+                    .map(|item| match &item.reason {
+                        Some(reason) => format!("{} ({reason})", item.path),
+                        None => item.path.clone(),
+                    })
+                    .collect();
                 block = block.child(
                     div()
                         .id(SharedString::from(format!("fan-out-include-missing-{index}")))
@@ -668,8 +675,8 @@ impl FanOutView {
                         .text_size(px(11.))
                         .text_color(theme::yellow())
                         .child(format!(
-                            "Missing ignored files other contestants got: {}",
-                            missing.join(", ")
+                            "Not copied here (copied into other contestants): {}",
+                            items.join(", ")
                         )),
                 );
             }

@@ -1049,6 +1049,18 @@ mod tests {
                 gv.restore_modal_open_for_test() && gv.restore_modal_backups_for_test().len() == 2
             })
         });
+        // While the Restore modal is open, Git shortcuts (`cmd-alt-s` = Stage Hunk)
+        // must be consumed by the modal and NOT mutate the underlying diff!
+        cx.simulate_keystrokes("cmd-alt-s");
+        cx.run_until_parked();
+        assert!(
+            git_view.read_with(cx, |gv, _| gv.restore_modal_open_for_test()),
+            "modal must stay open on non-Escape keystrokes"
+        );
+        assert!(
+            !git_view.read_with(cx, |gv, _| gv.has_status_file_for_test("notes.txt", true)),
+            "cmd-alt-s while Restore modal is open must NOT stage the underlying hunk"
+        );
         cx.run_until_parked();
         click(cx, "restore-apply-btn", Modifiers::default());
         eventually(cx, "stale restore refused with inline error", |cx| {

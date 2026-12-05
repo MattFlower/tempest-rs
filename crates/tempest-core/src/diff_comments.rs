@@ -613,6 +613,194 @@ pub fn set_contained_regular_file_mode(
     }
 }
 
+/// Atomically create a new worktree-contained regular file with exact `bytes`
+/// and POSIX `mode` (`mode & 0o777`) WITHOUT ever exposing it under a looser
+/// mode or overwriting an existing destination.
+///
+/// On Unix: walks intermediate directories from the worktree root with
+/// `O_DIRECTORY | O_NOFOLLOW` (creating missing intermediate dirs safely),
+/// opens a unique private `0600` temp sibling via `openat(O_CREAT | O_EXCL |
+/// O_NOFOLLOW)`, writes all bytes, applies `fchmod(fd, mode & 0o777)` on that
+/// exact descriptor, `fsync`s it, publishes exclusively with `linkat` (failing
+/// with `AlreadyExists` if the destination exists), unlinks the temp sibling,
+/// and `fsync`s the parent directory.
+pub fn write_contained_exclusive_file_with_mode(
+    worktree: &Path,
+    rel_path: &str,
+    bytes: &[u8],
+    mode: u32,
+) -> Result<(), std::io::Error> {
+    use std::io::{Error, ErrorKind, Write as _};
+
+    if rel_path.is_empty() || rel_path.contains('\0') {
+        return Err(Error::new(ErrorKind::InvalidInput, "Invalid empty path."));
+    }
+    let rel = Path::new(rel_path);
+    let mut parts: Vec<String> = Vec::new();
+    for component in rel.components() {
+        match component {
+            Component::Normal(name) => {
+                let s = name
+                    .to_str()
+                    .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "Invalid UTF-8 path."))?;
+                if s.is_empty() || s.contains('\0') || s == ".git" {
+                    return Err(Error::new(
+                        ErrorKind::InvalidInput,
+                        "Refusing unsafe path component.",
+                    ));
+                }
+                parts.push(s.to_owned());
+            }
+            _ => {
+                return Err(Error::new(ErrorKind::InvalidInput, "Path escapes the worktree."));
+            }
+        }
+    }
+    if parts.is_empty() {
+        return Err(Error::new(ErrorKind::InvalidInput, "Invalid empty path."));
+    }
+
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let root_cstr = CString::new(worktree.as_os_str().as_bytes())
+            .map_err(|_| Error::new(ErrorKind::InvalidInput, "Worktree path contains NUL."))?;
+        // SAFETY: `root_cstr` is a valid NUL-terminated path.
+        let root_raw = unsafe {
+            libc::open(root_cstr.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC)
+        };
+        if root_raw < 0 {
+            return Err(Error::last_os_error());
+        }
+        // SAFETY: `root_raw` is a newly opened valid directory fd.
+        let mut cur_dir = unsafe { OwnedFd::from_raw_fd(root_raw) };
+
+        let (dirs, file_part) = parts.split_at(parts.len() - 1);
+        for dir_name in dirs {
+            let c_name = CString::new(dir_name.as_str())
+                .map_err(|_| Error::new(ErrorKind::InvalidInput, "Invalid path component."))?;
+            // SAFETY: `cur_dir` and `c_name` are valid.
+            let mut next_raw = unsafe {
+                libc::openat(
+                    cur_dir.as_raw_fd(),
+                    c_name.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if next_raw < 0 && Error::last_os_error().raw_os_error() == Some(libc::ENOENT) {
+                // SAFETY: `cur_dir` and `c_name` are valid.
+                let mk = unsafe { libc::mkdirat(cur_dir.as_raw_fd(), c_name.as_ptr(), 0o755) };
+                if mk != 0 && Error::last_os_error().raw_os_error() != Some(libc::EEXIST) {
+                    return Err(Error::last_os_error());
+                }
+                // SAFETY: `cur_dir` and `c_name` are valid.
+                next_raw = unsafe {
+                    libc::openat(
+                        cur_dir.as_raw_fd(),
+                        c_name.as_ptr(),
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    )
+                };
+            }
+            if next_raw < 0 {
+                return Err(Error::last_os_error());
+            }
+            // SAFETY: `next_raw` is a newly opened valid directory fd.
+            cur_dir = unsafe { OwnedFd::from_raw_fd(next_raw) };
+        }
+
+        let leaf = &file_part[0];
+        let c_leaf = CString::new(leaf.as_str())
+            .map_err(|_| Error::new(ErrorKind::InvalidInput, "Invalid path component."))?;
+        let tmp_name =
+            format!(".tempest-restore-{}.tmp", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+        let c_tmp = CString::new(tmp_name.as_str())
+            .map_err(|_| Error::new(ErrorKind::InvalidInput, "Invalid temp name."))?;
+
+        // Always create the staging sibling with mode 0600 (never looser!),
+        // write contents, apply exact target mode on the same open fd, fsync,
+        // and publish exclusively via `linkat`.
+        // SAFETY: `cur_dir` and `c_tmp` are valid.
+        let tmp_raw = unsafe {
+            libc::openat(
+                cur_dir.as_raw_fd(),
+                c_tmp.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o600 as libc::c_uint,
+            )
+        };
+        if tmp_raw < 0 {
+            return Err(Error::last_os_error());
+        }
+        // SAFETY: `tmp_raw` is a newly opened valid file descriptor.
+        let mut tmp_file = unsafe { std::fs::File::from_raw_fd(tmp_raw) };
+        let prep_res = (|| -> std::io::Result<()> {
+            tmp_file.write_all(bytes)?;
+            let target_mode = (mode & 0o777) as libc::mode_t;
+            // SAFETY: `tmp_file` is our newly created private regular file descriptor.
+            if unsafe { libc::fchmod(tmp_file.as_raw_fd(), target_mode) } != 0 {
+                return Err(Error::last_os_error());
+            }
+            tmp_file.sync_all()?;
+            Ok(())
+        })();
+        drop(tmp_file);
+        if let Err(err) = prep_res {
+            // SAFETY: `cur_dir` and `c_tmp` are valid.
+            unsafe {
+                libc::unlinkat(cur_dir.as_raw_fd(), c_tmp.as_ptr(), 0);
+            }
+            return Err(err);
+        }
+
+        // Publish exclusively: `linkat` fails with `EEXIST` if `c_leaf` already
+        // exists (regular file, symlink, or directory), never overwriting it.
+        // SAFETY: `cur_dir`, `c_tmp`, and `c_leaf` are valid.
+        let linked = unsafe {
+            libc::linkat(
+                cur_dir.as_raw_fd(),
+                c_tmp.as_ptr(),
+                cur_dir.as_raw_fd(),
+                c_leaf.as_ptr(),
+                0,
+            )
+        };
+        let link_err = (linked != 0).then(Error::last_os_error);
+        // Always unlink our staging sibling.
+        // SAFETY: `cur_dir` and `c_tmp` are valid.
+        unsafe {
+            libc::unlinkat(cur_dir.as_raw_fd(), c_tmp.as_ptr(), 0);
+        }
+        if let Some(err) = link_err {
+            return Err(err);
+        }
+        // SAFETY: `cur_dir` is a valid open directory fd.
+        if unsafe { libc::fsync(cur_dir.as_raw_fd()) } != 0 {
+            let err = Error::last_os_error();
+            if !matches!(err.raw_os_error(), Some(libc::EINVAL | libc::ENOTSUP)) {
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = mode;
+        let full = worktree.join(rel);
+        if let Some(parent) = full.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&full)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    }
+}
+
 /// Persistent store of local diff comments, keyed by worktree path.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DiffCommentStore {

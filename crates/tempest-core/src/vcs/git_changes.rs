@@ -9,14 +9,15 @@ use std::path::{Path, PathBuf};
 use super::git_patch::{
     DiscardBackupOptions, HunkAction, HunkActionError, MAX_PATCH_BYTES, ParsedFilePatch,
     RestoreDiscardError, RestoreDiscardResult, RestoreTarget, UntrackedPatchOptions, build_patch,
-    build_untracked_file_patch_with_unix_mode, mark_discard_backup_restored,
-    parse_discard_backup_bytes, parse_file_patch_bytes, prune_discard_backups,
-    read_discard_backup_bytes, save_discard_backup_with_options, validate_relative_path,
-    worktrees_match,
+    build_untracked_file_patch_with_unix_mode, extract_new_file_bytes_from_patch,
+    mark_discard_backup_restored, parse_discard_backup_bytes, parse_file_patch_bytes,
+    prune_discard_backups, read_discard_backup_bytes_in_dir, save_discard_backup_with_options,
+    sha256_hex, validate_relative_path, worktrees_match,
 };
 use super::{Output, Tool, VcsError};
 use crate::diff_comments::{
     ContainedFileBytes, read_contained_regular_file_bytes, set_contained_regular_file_mode,
+    write_contained_exclusive_file_with_mode,
 };
 use crate::files::infer_language;
 use crate::pane::DiffScope;
@@ -318,8 +319,22 @@ pub struct HunkActionRequest<'a> {
 pub struct HunkActionResult {
     /// Path to the saved recovery patch when `action == HunkAction::Discard`.
     pub backup_path: Option<PathBuf>,
+    /// SHA-256 hex digest of the saved patch body when `action == HunkAction::Discard`.
+    pub patch_sha256: Option<String>,
     pub added: usize,
     pub removed: usize,
+}
+
+/// Verified restore payload handed to [`GitHost::restore_patch_atomic`].
+pub struct RestorePatchSpec<'a> {
+    pub file_path: &'a str,
+    pub patch_bytes: &'a [u8],
+    /// Originating herdr-core `core.id` recorded in the backup header (`# Machine-Id:`).
+    pub expected_machine_id: Option<&'a str>,
+    /// Present for wholly discarded untracked files with a saved POSIX mode:
+    /// stage in a private `0600` temp file, `fchmod` on that descriptor, and
+    /// publish exclusively without ever exposing a looser mode or overwriting.
+    pub exclusive_new_file: Option<(&'a [u8], u32)>,
 }
 
 /// Where git runs and where working-copy files are read or removed.
@@ -369,6 +384,19 @@ pub trait GitHost: Send + Sync {
     /// so remote SSH worktrees never guess `ssh <alias>`.
     fn restore_target(&self) -> Option<RestoreTarget> {
         None
+    }
+    /// Atomically verify and restore a discard backup patch (or exclusively
+    /// publish a wholly discarded untracked file with its exact POSIX mode).
+    /// Remote implementations MUST bind the entire operation to
+    /// `spec.expected_machine_id` before releasing any patch bytes.
+    fn restore_patch_atomic(
+        &self,
+        spec: &RestorePatchSpec<'_>,
+    ) -> Result<Option<u32>, RestoreDiscardError> {
+        let _ = spec;
+        Err(RestoreDiscardError::Vcs(VcsError::new(
+            "Restoring discard backups is not supported on this Git backend.",
+        )))
     }
 }
 
@@ -430,6 +458,118 @@ impl GitHost for LocalGit {
     fn restore_target(&self) -> Option<RestoreTarget> {
         Some(RestoreTarget::Local(self.worktree.display().to_string()))
     }
+
+    fn restore_patch_atomic(
+        &self,
+        spec: &RestorePatchSpec<'_>,
+    ) -> Result<Option<u32>, RestoreDiscardError> {
+        restore_local_patch_atomic(&self.tool, &self.worktree, spec)
+    }
+}
+
+fn restore_local_patch_atomic(
+    tool: &Tool,
+    worktree: &Path,
+    spec: &RestorePatchSpec<'_>,
+) -> Result<Option<u32>, RestoreDiscardError> {
+    if let Some((content_bytes, mode)) = spec.exclusive_new_file {
+        // Refuse if the path is already tracked in the index so we never shadow a tracked file.
+        let tracked = tool.output(
+            &[
+                "--literal-pathspecs",
+                "-c",
+                "color.ui=never",
+                "-c",
+                "core.quotePath=false",
+                "ls-files",
+                "--error-unmatch",
+                "--",
+                spec.file_path,
+            ],
+            worktree,
+        )?;
+        if tracked.code == 0 {
+            return Err(RestoreDiscardError::DoesNotApply {
+                file_path: spec.file_path.to_owned(),
+                detail: format!("{} is already tracked in the index", spec.file_path),
+            });
+        }
+        match write_contained_exclusive_file_with_mode(
+            worktree,
+            spec.file_path,
+            content_bytes,
+            mode,
+        ) {
+            Ok(()) => return Ok(Some(mode & 0o777)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(RestoreDiscardError::DoesNotApply {
+                    file_path: spec.file_path.to_owned(),
+                    detail: format!("{} already exists in working directory", spec.file_path),
+                });
+            }
+            Err(err) => {
+                return Err(RestoreDiscardError::Vcs(VcsError::new(format!(
+                    "Could not restore {}: {err}",
+                    spec.file_path
+                ))));
+            }
+        }
+    }
+
+    let check = tool.output_with_env_and_stdin(
+        &[
+            "--literal-pathspecs",
+            "-c",
+            "color.ui=never",
+            "-c",
+            "core.quotePath=false",
+            "apply",
+            "--check",
+            "--whitespace=nowarn",
+        ],
+        worktree,
+        &[],
+        spec.patch_bytes,
+    )?;
+    if check.code != 0 {
+        let detail = check.stderr.trim();
+        let detail = if detail.is_empty() {
+            format!("git apply --check exited with {}", check.code)
+        } else {
+            detail.to_owned()
+        };
+        return Err(RestoreDiscardError::DoesNotApply {
+            file_path: spec.file_path.to_owned(),
+            detail,
+        });
+    }
+    let applied = tool.output_with_env_and_stdin(
+        &[
+            "--literal-pathspecs",
+            "-c",
+            "color.ui=never",
+            "-c",
+            "core.quotePath=false",
+            "apply",
+            "--whitespace=nowarn",
+        ],
+        worktree,
+        &[],
+        spec.patch_bytes,
+    )?;
+    if applied.code != 0 {
+        let detail = applied.stderr.trim();
+        let detail = if detail.is_empty() {
+            format!("git apply exited with {}", applied.code)
+        } else {
+            detail.to_owned()
+        };
+        return Err(RestoreDiscardError::DoesNotApply {
+            file_path: spec.file_path.to_owned(),
+            detail,
+        });
+    }
+    Ok(None)
 }
 
 enum Backend<'a> {
@@ -502,15 +642,6 @@ impl<'a> GitChanges<'a> {
                     .map_err(VcsError::new)
             }
             Backend::Host(host) => host.read_working_file_checked(relative, max_bytes),
-        }
-    }
-
-    fn set_working_file_mode(&self, relative: &str, mode: u32) -> Result<(), VcsError> {
-        match self.backend {
-            Backend::Local { worktree, .. } => {
-                set_contained_regular_file_mode(worktree, relative, mode).map_err(VcsError::new)
-            }
-            Backend::Host(host) => host.set_working_file_mode(relative, mode),
         }
     }
 
@@ -997,6 +1128,7 @@ impl<'a> GitChanges<'a> {
                 self.run_with_stdin(&["apply", "--whitespace=nowarn", "--cached"], &built.bytes)?;
                 Ok(HunkActionResult {
                     backup_path: None,
+                    patch_sha256: None,
                     added: built.added,
                     removed: built.removed,
                 })
@@ -1008,6 +1140,7 @@ impl<'a> GitChanges<'a> {
                 )?;
                 Ok(HunkActionResult {
                     backup_path: None,
+                    patch_sha256: None,
                     added: built.added,
                     removed: built.removed,
                 })
@@ -1024,6 +1157,7 @@ impl<'a> GitChanges<'a> {
                 } else {
                     None
                 };
+                let patch_sha256 = sha256_hex(&built.bytes);
                 let backup_path = save_discard_backup_with_options(
                     backup_dir,
                     req.worktree_label,
@@ -1050,6 +1184,7 @@ impl<'a> GitChanges<'a> {
                 prune_discard_backups(backup_dir, &backup_path);
                 Ok(HunkActionResult {
                     backup_path: Some(backup_path),
+                    patch_sha256: Some(patch_sha256),
                     added: built.added,
                     removed: built.removed,
                 })
@@ -1067,81 +1202,95 @@ impl<'a> GitChanges<'a> {
     }
 
     /// Re-apply a previously saved discard backup patch, verifying that it
-    /// belongs to `expected_worktree` (when given), checking cleanly before
-    /// modifying any files (never partial apply, never silent overwrite),
-    /// restoring original permissions for wholly discarded untracked files,
-    /// and marking the backup as restored until pruned.
+    /// belongs to `expected_worktree` (when given).
     pub fn restore_discard_backup_for_worktree(
         &self,
         backup_path: &Path,
         expected_worktree: Option<&str>,
     ) -> Result<RestoreDiscardResult, RestoreDiscardError> {
-        let bytes = read_discard_backup_bytes(backup_path)?;
-        let filename = backup_path.file_name().and_then(|n| n.to_str());
-        let parsed = parse_discard_backup_bytes(&bytes, filename, None)?;
-        if let Some(expected) = expected_worktree
-            && !parsed.worktree.is_empty()
-            && !worktrees_match(expected, &parsed.worktree)
-        {
-            return Err(RestoreDiscardError::WorktreeMismatch {
-                expected: expected.to_owned(),
-                actual: parsed.worktree,
-            });
-        }
+        let Some(parent_dir) = backup_path.parent() else {
+            return Err(RestoreDiscardError::InvalidBackup(
+                "Discard backup path has no parent directory.".into(),
+            ));
+        };
+        let Some(filename) = backup_path.file_name().and_then(|n| n.to_str()) else {
+            return Err(RestoreDiscardError::InvalidBackup(
+                "Discard backup path has an invalid filename.".into(),
+            ));
+        };
+        self.restore_discard_backup_checked(parent_dir, filename, expected_worktree, None)
+    }
 
-        // Dry-run check first: guarantees zero working-tree mutations if the
-        // patch no longer applies cleanly (e.g. file edited or recreated).
-        let check = self.output_with_stdin(&["apply", "--check", "--whitespace=nowarn"], &bytes)?;
-        if check.code != 0 {
-            let detail = check.stderr.trim();
-            let detail = if detail.is_empty() {
-                format!("git apply --check exited with {}", check.code)
-            } else {
-                detail.to_owned()
-            };
-            return Err(RestoreDiscardError::DoesNotApply { file_path: parsed.file_path, detail });
-        }
-
-        let applied = self.output_with_stdin(&["apply", "--whitespace=nowarn"], &bytes)?;
-        if applied.code != 0 {
-            let detail = applied.stderr.trim();
-            let detail = if detail.is_empty() {
-                format!("git apply exited with {}", applied.code)
-            } else {
-                detail.to_owned()
-            };
-            return Err(RestoreDiscardError::DoesNotApply { file_path: parsed.file_path, detail });
-        }
-
-        let mut warnings: Vec<String> = Vec::new();
-        let mut mode_restored = None;
-        if parsed.is_new_file_patch
-            && let Some(mode) = parsed.original_mode
-        {
-            match self.set_working_file_mode(&parsed.file_path, mode) {
-                Ok(()) => mode_restored = Some(mode),
-                Err(err) => warnings.push(format!(
-                    "Could not restore file permissions ({mode:04o}) on {}: {err}",
-                    parsed.file_path
-                )),
+    /// Re-apply a previously saved discard backup opened strictly relative to
+    /// the verified private `backup_dir`, requiring a matching `# Worktree:`
+    /// header when `expected_worktree` is supplied, verifying `expected_patch_sha256`
+    /// (binding the previewed patch to its exact bytes), publishing wholly
+    /// discarded untracked files exclusively at their original POSIX mode
+    /// before exposing them, binding remote restores to the recorded
+    /// `# Machine-Id:`, and marking the backup restored until pruned.
+    pub fn restore_discard_backup_checked(
+        &self,
+        backup_dir: &Path,
+        filename: &str,
+        expected_worktree: Option<&str>,
+        expected_patch_sha256: Option<&str>,
+    ) -> Result<RestoreDiscardResult, RestoreDiscardError> {
+        let bytes = read_discard_backup_bytes_in_dir(backup_dir, filename)?;
+        let parsed = parse_discard_backup_bytes(&bytes, Some(filename), None)?;
+        if let Some(expected) = expected_worktree {
+            if parsed.worktree.is_empty() {
+                return Err(RestoreDiscardError::InvalidBackup(
+                    "Discard backup is missing its Worktree header.".into(),
+                ));
+            }
+            if !worktrees_match(expected, &parsed.worktree) {
+                return Err(RestoreDiscardError::WorktreeMismatch {
+                    expected: expected.to_owned(),
+                    actual: parsed.worktree,
+                });
             }
         }
+        if let Some(expected_sha) = expected_patch_sha256
+            && parsed.patch_sha256 != expected_sha
+        {
+            return Err(RestoreDiscardError::BackupChanged);
+        }
 
+        let exclusive_bytes: Option<(Vec<u8>, u32)> = if parsed.is_new_file_patch
+            && let Some(mode) = parsed.original_mode
+        {
+            let content = extract_new_file_bytes_from_patch(&parsed.patch_body)?;
+            Some((content, mode))
+        } else {
+            None
+        };
+
+        let spec = RestorePatchSpec {
+            file_path: &parsed.file_path,
+            patch_bytes: &parsed.patch_body,
+            expected_machine_id: parsed.machine_id.as_deref(),
+            exclusive_new_file: exclusive_bytes.as_ref().map(|(b, m)| (b.as_slice(), *m)),
+        };
+
+        let mode_restored = match self.backend {
+            Backend::Local { tool, worktree } => restore_local_patch_atomic(tool, worktree, &spec)?,
+            Backend::Host(host) => host.restore_patch_atomic(&spec)?,
+        };
+
+        let backup_path = backup_dir.join(filename);
         let restored_at_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u64;
-        if let Err(err) = mark_discard_backup_restored(backup_path, restored_at_ms) {
-            warnings
-                .push(format!("Changes were restored, but could not mark backup restored: {err}"));
-        }
+        let warning = mark_discard_backup_restored(&backup_path, restored_at_ms)
+            .err()
+            .map(|err| format!("Changes were restored, but could not mark backup restored: {err}"));
 
-        let warning = (!warnings.is_empty()).then(|| warnings.join(" "));
         Ok(RestoreDiscardResult {
             file_path: parsed.file_path,
             added: parsed.added,
             removed: parsed.removed,
-            backup_path: backup_path.to_path_buf(),
+            backup_path,
             restored_at_ms,
             mode_restored,
             warning,

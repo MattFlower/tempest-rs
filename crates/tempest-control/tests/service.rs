@@ -2123,6 +2123,73 @@ fn remote_exact_send_preserves_draft_wait_refuses_unsafe_multiline_and_errors_on
         assert_eq!(sym_err.code, "multiline_unsafe", "unexpected error: {sym_err:?}");
         assert_eq!(std::fs::read_dir(&victim_dir).unwrap().count(), 0);
         std::fs::remove_file(&msgs_dir).unwrap();
+
+        // 1d. Group/world-writable `$HOME`, `.local`, or `.local/share` MUST
+        //     fail closed (`multiline_unsafe`) with zero files written!
+        std::fs::create_dir_all(&msgs_dir).unwrap();
+        let share_dir = far_home.join(".local/share");
+        let local_dir = far_home.join(".local");
+        for (label, target_dir, bad_mode, restore_mode) in [
+            ("share", &share_dir, 0o777, 0o700),
+            (".local", &local_dir, 0o775, 0o700),
+            ("HOME", &far_home, 0o775, 0o700),
+        ] {
+            std::fs::set_permissions(target_dir, std::fs::Permissions::from_mode(bad_mode))
+                .unwrap();
+            let perm_err = ctrl
+                .send(SendMessageParams {
+                    target_id: no_bp_id.to_owned(),
+                    message: "writable1\nwritable2".to_owned(),
+                    no_header: true,
+                    expected_address: Some(no_bp_term.address.clone()),
+                    expected_worktree: Some(remote_worktree.clone()),
+                    expected_kind: Some("claude".to_owned()),
+                    expected_machine_target: Some(far_machine.target.clone()),
+                    expected_machine_id: Some(far_machine.id.clone()),
+                    expected_instance: Some(no_bp_inst.to_owned()),
+                    expected_created_ms: Some(no_bp_term.created_ms),
+                    ..Default::default()
+                })
+                .unwrap_err();
+            std::fs::set_permissions(target_dir, std::fs::Permissions::from_mode(restore_mode))
+                .unwrap();
+            assert_eq!(
+                perm_err.code, "multiline_unsafe",
+                "writable {label} must fail closed: {perm_err:?}"
+            );
+            assert_eq!(
+                std::fs::read_dir(&msgs_dir).unwrap().count(),
+                0,
+                "writable {label} must write zero staged files"
+            );
+        }
+
+        // 1e. Near-limit escape-heavy multiline payload (~1.5 MiB of quotes,
+        //     backslashes, and newlines) would exceed a 5 MiB hex-of-JSON cap,
+        //     and must succeed cleanly via base64 wire framing!
+        let escape_unit = "\"\\\n";
+        let escape_heavy = escape_unit.repeat(500_000); // 1.5 MiB raw
+        ctrl.send(SendMessageParams {
+            target_id: no_bp_id.to_owned(),
+            message: escape_heavy.clone(),
+            no_header: true,
+            expected_address: Some(no_bp_term.address.clone()),
+            expected_worktree: Some(remote_worktree.clone()),
+            expected_kind: Some("claude".to_owned()),
+            expected_machine_target: Some(far_machine.target.clone()),
+            expected_machine_id: Some(far_machine.id.clone()),
+            expected_instance: Some(no_bp_inst.to_owned()),
+            expected_created_ms: Some(no_bp_term.created_ms),
+            ..Default::default()
+        })
+        .expect("1.5 MiB escape-heavy multiline payload must succeed under base64 framing");
+        let staged_heavy: Vec<_> = std::fs::read_dir(&msgs_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .collect();
+        assert_eq!(staged_heavy.len(), 1);
+        assert_eq!(std::fs::read_to_string(&staged_heavy[0]).unwrap(), escape_heavy);
     }
     let _ = scratch.client.kill(&no_bp_term.address);
 
@@ -2543,6 +2610,7 @@ while True:
     //    wire to `far2`, and ZERO files are written in `far2`'s messages dir!
     let secret_marker = "TOP_SECRET_REVIEW_LINE_1\nTOP_SECRET_REVIEW_PAYLOAD_987654321";
     let secret_hex: String = secret_marker.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
+    let secret_b64 = tempest_core::companion::store::base64_encode(secret_marker.as_bytes());
     let hook_client = scratch.client.clone();
     let link2_cmd = format!("sh {}", link2.display());
     let far2_name_hook = far2_name.clone();
@@ -2585,7 +2653,8 @@ while True:
         !wire_text.contains(secret_marker)
             && !wire_text.contains("TOP_SECRET_REVIEW_LINE_1")
             && !wire_text.contains("TOP_SECRET_REVIEW_PAYLOAD_987654321")
-            && !wire_text.contains(&secret_hex),
+            && !wire_text.contains(&secret_hex)
+            && !wire_text.contains(&secret_b64),
         "rebound host wire stream must contain ZERO review payload bytes!"
     );
     assert!(
@@ -2989,5 +3058,201 @@ fn keep_local_agent_scope_ignores_remote_same_path_and_archive_lock_blocks_launc
     }
     let _ = scratch.client.kill(&remote_term.address);
     let _ = scratch.client.remove_machine(far_machine);
+    let _ = far_client.stop_server();
+}
+
+#[cfg(unix)]
+#[test]
+fn remote_multiline_ambiguous_disconnect_preserves_staged_file() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let Some(scratch) = Scratch::start() else {
+        eprintln!("skipped: hc is not installed");
+        return;
+    };
+    let real_hc = tempest_core::config::PathResolver::default().resolve("hc", None).unwrap();
+    let far_root = tempfile::Builder::new().prefix("tca").tempdir_in("/tmp").unwrap();
+    let far_home = far_root.path().join("home");
+    let far_bin = far_root.path().join("bin");
+    std::fs::create_dir_all(&far_home).unwrap();
+    std::fs::create_dir_all(&far_bin).unwrap();
+    std::fs::set_permissions(&far_home, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    // Stub `hc` placed first in `far_name` server's PATH so ephemeral helpers
+    // spawned on `ambigbox` find it: proxies `hello` and `terminal.get` to real
+    // `hc connect`, forwards `terminal.send` so the pointer ACTUALLY reaches
+    // the agent, then exits immediately WITHOUT returning the JSON-RPC
+    // acknowledgement (simulating a mid-ack disconnect).
+    let stub_hc = far_bin.join("hc");
+    let stub_script = format!(
+        r#"#!/usr/bin/env python3
+import json, os, subprocess, sys
+real_hc = {real_hc:?}
+if len(sys.argv) < 2 or sys.argv[1] != "connect":
+    os.execv(real_hc, [real_hc] + sys.argv[1:])
+proc = subprocess.Popen(
+    [real_hc, "connect"],
+    stdin=subprocess.PIPE,
+    stdout=subprocess.PIPE,
+    bufsize=0,
+)
+for raw in sys.stdin.buffer:
+    req = json.loads(raw.decode("utf-8"))
+    proc.stdin.write(raw)
+    proc.stdin.flush()
+    reply = proc.stdout.readline()
+    if req.get("method") == "terminal.send":
+        # Pointer was delivered by real `hc connect`, now drop connection before ack!
+        sys.exit(0)
+    sys.stdout.buffer.write(reply)
+    sys.stdout.buffer.flush()
+"#,
+        real_hc = real_hc.to_string_lossy()
+    );
+    std::fs::write(&stub_hc, stub_script).unwrap();
+    std::fs::set_permissions(&stub_hc, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let far_path_env = format!("{}:{orig_path}", far_bin.display());
+    let far_name = format!("far-ambig-{}", std::process::id());
+    let started_far = std::process::Command::new(&real_hc)
+        .args(["server", "start"])
+        .env("HC_SESSION", &far_name)
+        .env("XDG_STATE_HOME", far_root.path())
+        .env("HOME", &far_home)
+        .env("PATH", &far_path_env)
+        .env_remove("XDG_RUNTIME_DIR")
+        .env_remove("HC_SOCKET")
+        .output()
+        .unwrap();
+    assert!(started_far.status.success());
+    let far_socket =
+        far_root.path().join("herdr-core").join(&far_name).join(format!("{far_name}.sock"));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let far_client = loop {
+        match HcClient::connect_socket(&far_socket) {
+            Ok(client) => break client,
+            Err(error) => assert!(Instant::now() < deadline, "{error}"),
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+
+    // Federation link uses original PATH (`real_hc`) so `hc connect` federation works,
+    // while terminals launched inside `far_name` inherit `far_path_env` (`stub_hc`).
+    let link = far_root.path().join("link.sh");
+    std::fs::write(
+        &link,
+        format!(
+            "unset XDG_RUNTIME_DIR HC_SOCKET HC_SESSION\nHOME={} XDG_STATE_HOME={} exec sh -c \"$1\"\n",
+            far_home.display(),
+            far_root.path().display(),
+        ),
+    )
+    .unwrap();
+    let machine = "ambigbox";
+    scratch
+        .client
+        .add_machine_via(&format!("sh {}", link.display()), machine, Some(&far_name))
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let far_machine = loop {
+        if let Ok(ms) = scratch.client.machines()
+            && let Some(m) = ms.into_iter().find(|m| m.name == machine && m.is_connected())
+        {
+            break m;
+        }
+        assert!(Instant::now() < deadline, "ambigbox never connected");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+
+    let paths = Paths::new(scratch.dir.path());
+    let remote_worktree = format!("ssh://{machine}/tmp");
+    let agent_id = "ambig-agent";
+    let agent_inst = "inst-ambig";
+    let prog = r#"import sys, tty
+tty.setcbreak(0)
+sys.stdout.write('AMBIG_READY\n')
+sys.stdout.flush()
+buf = b''
+while True:
+    ch = sys.stdin.buffer.read(1)
+    if not ch:
+        break
+    buf += ch
+    if ch in (b'\r', b'\n'):
+        sys.stdout.write('\nAMBIG_GOT:' + repr(buf) + '\n')
+        sys.stdout.flush()
+        buf = b''
+"#;
+    let term = scratch
+        .client
+        .run(tempest_hc::RunParams {
+            argv: vec!["python3".into(), "-c".into(), prog.into()],
+            cwd: Some("/tmp".into()),
+            labels: std::collections::BTreeMap::from([
+                (tempest_hc::labels::OWNER.to_owned(), "1".to_owned()),
+                (tempest_hc::labels::TERMINAL.to_owned(), agent_id.to_owned()),
+                (tempest_hc::labels::WORKTREE.to_owned(), remote_worktree.clone()),
+                (tempest_hc::labels::KIND.to_owned(), "claude".to_owned()),
+                (tempest_hc::labels::INSTANCE.to_owned(), agent_inst.to_owned()),
+            ]),
+            cols: 80,
+            rows: 24,
+            on: Some(machine.into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !scratch.client.read(&term.address, 20).unwrap_or_default().contains("AMBIG_READY") {
+        assert!(Instant::now() < deadline, "ambig terminal never started");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    let mut ctrl = Control::new(scratch.client.clone(), paths, Caller::default());
+    let body = "AMBIG_LINE_1\nAMBIG_LINE_2";
+    let err = ctrl
+        .send(SendMessageParams {
+            target_id: agent_id.to_owned(),
+            message: body.to_owned(),
+            no_header: true,
+            expected_address: Some(term.address.clone()),
+            expected_worktree: Some(remote_worktree.clone()),
+            expected_kind: Some("claude".to_owned()),
+            expected_machine_target: Some(far_machine.target.clone()),
+            expected_machine_id: Some(far_machine.id.clone()),
+            expected_instance: Some(agent_inst.to_owned()),
+            expected_created_ms: Some(term.created_ms),
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert!(
+        err.message.contains("Delivery status unknown"),
+        "expected ambiguous delivery error, got: {err:?}"
+    );
+
+    // The agent DID receive the pointer line, and the staged message file MUST
+    // still exist on disk with the exact body so the agent can read it!
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let out = loop {
+        let s = scratch.client.read(&term.address, 40).unwrap_or_default();
+        if s.contains("Please read and follow the instructions in ") {
+            break s;
+        }
+        assert!(Instant::now() < deadline, "agent never received pointer: {s:?}");
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    assert!(out.contains("AMBIG_GOT:"), "out={out:?}");
+    let msgs_dir = far_home.join(".local/share/tempest/messages");
+    let staged: Vec<_> =
+        std::fs::read_dir(&msgs_dir).unwrap().filter_map(Result::ok).map(|e| e.path()).collect();
+    assert_eq!(
+        staged.len(),
+        1,
+        "ambiguous post-dispatch disconnect MUST preserve the staged file on disk"
+    );
+    assert_eq!(std::fs::read_to_string(&staged[0]).unwrap(), body);
+
+    let _ = scratch.client.kill(&term.address);
+    let _ = scratch.client.remove_machine(machine);
     let _ = far_client.stop_server();
 }

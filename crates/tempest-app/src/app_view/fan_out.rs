@@ -4376,8 +4376,9 @@ mod tests {
         assert!(cx.debug_bounds("fan-out-include-missing-0").is_none());
         assert!(cx.debug_bounds("fan-out-include-missing-1").is_none());
 
-        // Inject a run where contestant 1 missed `.env.local` that contestant 0 got:
-        // verify `fan-out-include-missing-1` is called out in the Agent Runs view!
+        // Inject a run where contestant 1 skipped `.env.local` because the
+        // destination already existed: verify the discrepancy records the
+        // reason and renders the callout in Agent Runs without claiming missing.
         let mut uneven = saved_run.clone();
         uneven.contestants[0].worktree_include = Some(WorktreeIncludeReport {
             copied: vec![".env".into(), ".env.local".into()],
@@ -4389,11 +4390,15 @@ mod tests {
             copied: vec![".env".into()],
             skipped: vec![SkippedEntry {
                 path: ".env.local".into(),
-                reason: "not ignored in destination".into(),
+                reason: "destination already exists".into(),
             }],
             skipped_overflow: 0,
             limit_reached: None,
         });
+        let disc = uneven.include_discrepancies();
+        assert_eq!(disc.len(), 1);
+        assert_eq!(disc[0].not_copied[0].path, ".env.local");
+        assert_eq!(disc[0].not_copied[0].reason.as_deref(), Some("destination already exists"));
         view.update_in(cx, |app, _window, cx| {
             app.core.update(cx, |core, _| {
                 core.fan_out_runs = vec![uneven];

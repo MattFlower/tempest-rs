@@ -1129,15 +1129,26 @@ pub struct FanOutRun {
     pub contestants: Vec<FanOutContestant>,
 }
 
-/// Callout for one contestant that did not receive ignored files copied into
-/// at least one sibling contestant during the same fan-out run.
+/// One `.worktreeinclude` path that another contestant copied, which this
+/// contestant did not copy, together with any recorded skip reason (such as
+/// `"destination already exists"`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NotCopiedIncludeFile {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Callout for one contestant that did not copy ignored files that at least
+/// one sibling contestant copied during the same fan-out run.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ContestantIncludeDiscrepancy {
     pub contestant_id: String,
     pub contestant_label: String,
     pub worktree_name: String,
-    pub missing_files: Vec<String>,
+    pub not_copied: Vec<NotCopiedIncludeFile>,
 }
 
 impl FanOutRun {
@@ -1153,8 +1164,9 @@ impl FanOutRun {
     }
 
     /// Sorted list of ignored files that at least one other contestant in this
-    /// run received in `copied`, but `contestants[contestant_index]` did not.
-    pub fn missing_include_files(&self, contestant_index: usize) -> Vec<String> {
+    /// run copied, which `contestants[contestant_index]` did not copy, paired
+    /// with any skip reason recorded for that path.
+    pub fn uncopied_include_files(&self, contestant_index: usize) -> Vec<NotCopiedIncludeFile> {
         let Some(target) = self.contestants.get(contestant_index) else {
             return Vec::new();
         };
@@ -1174,22 +1186,33 @@ impl FanOutRun {
             .as_ref()
             .map(|r| r.copied.iter().map(String::as_str).collect())
             .unwrap_or_default();
-        all_copied.difference(&mine).map(|p| (*p).to_owned()).collect()
+        let skipped_reasons: BTreeMap<&str, &str> = target
+            .worktree_include
+            .as_ref()
+            .map(|r| r.skipped.iter().map(|e| (e.path.as_str(), e.reason.as_str())).collect())
+            .unwrap_or_default();
+        all_copied
+            .difference(&mine)
+            .map(|&path| NotCopiedIncludeFile {
+                path: path.to_owned(),
+                reason: skipped_reasons.get(path).map(|&r| r.to_owned()),
+            })
+            .collect()
     }
 
-    /// Every contestant in this run that is missing one or more `.worktreeinclude`
-    /// files that at least one sibling contestant received.
+    /// Every contestant in this run that did not copy one or more
+    /// `.worktreeinclude` files that at least one sibling contestant copied.
     pub fn include_discrepancies(&self) -> Vec<ContestantIncludeDiscrepancy> {
         self.contestants
             .iter()
             .enumerate()
             .filter_map(|(idx, c)| {
-                let missing = self.missing_include_files(idx);
-                (!missing.is_empty()).then(|| ContestantIncludeDiscrepancy {
+                let not_copied = self.uncopied_include_files(idx);
+                (!not_copied.is_empty()).then(|| ContestantIncludeDiscrepancy {
                     contestant_id: c.id.clone(),
                     contestant_label: c.display_label(),
                     worktree_name: c.worktree_name.clone(),
-                    missing_files: missing,
+                    not_copied,
                 })
             })
             .collect()
@@ -2678,12 +2701,24 @@ mod tests {
             ],
         };
         assert!(run.has_any_include_activity());
-        assert!(run.missing_include_files(0).is_empty());
-        assert_eq!(run.missing_include_files(1), vec![".env.local".to_owned()]);
+        assert!(run.uncopied_include_files(0).is_empty());
+        assert_eq!(
+            run.uncopied_include_files(1),
+            vec![NotCopiedIncludeFile {
+                path: ".env.local".to_owned(),
+                reason: Some("file disappeared".to_owned()),
+            }]
+        );
         let disc = run.include_discrepancies();
         assert_eq!(disc.len(), 1);
         assert_eq!(disc[0].contestant_id, "c2");
-        assert_eq!(disc[0].missing_files, vec![".env.local".to_owned()]);
+        assert_eq!(
+            disc[0].not_copied,
+            vec![NotCopiedIncludeFile {
+                path: ".env.local".to_owned(),
+                reason: Some("file disappeared".to_owned()),
+            }]
+        );
 
         // Round-trip via FanOutStore preserves `worktree_include`.
         let dir = tempfile::tempdir().unwrap();

@@ -19,6 +19,7 @@ use tempest_core::agents::{
     AgentCommand, AgentLauncher, HOST_AGENT_ARGS_ENV, HOST_FOLDER_ENV, HOST_MACHINE_ENV,
     HostAgentArgs, LaunchParams, MCP_TOOLS_ENV, probe_codex_hook_trust, terminal_context_env,
 };
+use tempest_core::companion::store::base64_encode;
 use tempest_core::config::{AppConfig, McpToolConfig, PathResolver, Paths};
 use tempest_core::fan_out::{
     FanOutContestant, FanOutError, FanOutRun, FanOutStore, WorktreeIdentity, plan_run,
@@ -51,24 +52,28 @@ const ROWS: u16 = 36;
 /// (`argv` contains ONLY this fixed script and a random nonce — ZERO review
 /// bytes!). Connects locally to that host's own `herdr-core` via `hc connect`,
 /// announces `READY:<core.id>:<nonce>;`, and waits for the Mac to verify the
-/// bound channel's `core.id` before releasing `SEND:<hex_json>\n` over that
-/// bound channel.
+/// bound channel's `core.id` before releasing
+/// `SEND:<b64_meta_json>:<b64_text>\n` over that bound channel.
 ///
 /// For single-line messages, issues `terminal.send` directly (preserving
-/// `draft_wait` and `blocked`). For multi-line messages, writes the exact text
-/// to a private `0600` file under `$HOME/.local/share/tempest/messages/`
-/// (symlink-safe via `O_DIRECTORY | O_NOFOLLOW`, pruning old Tempest message
-/// files after confirmed delivery) and submits a guaranteed single-line
-/// pointer via `terminal.send` so newlines can never trigger early submit even
-/// if bracketed paste is off or drops during `draft_wait`. Unlinks the batch
-/// file on any failure, block, timeout, or `ABORT`.
+/// `draft_wait` and `blocked`). For multi-line messages, verifies every path
+/// component from `/` through canonical `$HOME` and `.local/share/tempest/messages`
+/// via `O_DIRECTORY | O_NOFOLLOW` (refusing symlinks, foreign owners, or
+/// group/world-writable directories), writes the exact text to a private `0600`
+/// file, and submits a guaranteed single-line pointer via `terminal.send` so
+/// newlines can never trigger early submit even if bracketed paste is off or
+/// drops during `draft_wait`. Unlinks the staged file on pre-dispatch errors or
+/// definite `terminal.send` refusals, and preserves it on ambiguous post-dispatch
+/// disconnects/timeouts so an agent that received the pointer can still read it.
 ///
 /// Self-expires in 5 s if never attached (`rm: true`), and exits immediately on
 /// `ABORT` over its bound stdin channel — so the Mac never has to call `hc.kill`
 /// by mutable `alias/tN` address.
-const REMOTE_HANDSHAKE_SEND_PYTHON: &str = r#"import errno, json, os, re, select, shutil, stat, subprocess, sys, time, tty, uuid
+const REMOTE_HANDSHAKE_SEND_PYTHON: &str = r#"import base64, errno, json, os, re, select, shutil, stat, subprocess, sys, time, tty, uuid
 
 nonce = sys.argv[1]
+MAX_WIRE_BYTES = 4 * 1024 * 1024
+MAX_MSG_BYTES = 2 * 1024 * 1024
 
 def emit(line):
     os.write(1, (line + "\r\n").encode("utf-8"))
@@ -102,6 +107,20 @@ MSG_FILE_RE = re.compile(r"^[0-9]+-[0-9a-f]{32}\.md$")
 MAX_MSG_AGE_MS = 24 * 60 * 60 * 1000
 MAX_MSG_FILES = 50
 
+def check_dir_mode(st, uid, label, allow_root_sticky):
+    if not stat.S_ISDIR(st.st_mode):
+        raise ValueError(f"{label} is not a directory")
+    if allow_root_sticky:
+        if st.st_uid not in (0, uid):
+            raise PermissionError(f"{label} is owned by another user")
+        if (st.st_mode & 0o022) != 0 and not ((st.st_mode & stat.S_ISVTX) != 0 and st.st_uid == 0):
+            raise PermissionError(f"{label} is group- or world-writable")
+    else:
+        if st.st_uid != uid:
+            raise PermissionError(f"{label} is owned by another user")
+        if (st.st_mode & 0o022) != 0:
+            raise PermissionError(f"{label} is group- or world-writable")
+
 def open_private_messages_dir():
     home = os.environ.get("HOME") or os.path.expanduser("~")
     if (
@@ -110,9 +129,31 @@ def open_private_messages_dir():
         or any(ord(c) < 0x20 or ord(c) == 0x7F for c in home)
     ):
         raise ValueError("host HOME path is missing or contains unsafe characters")
-    cur = os.open(home, O_DIR)
+    real_home = os.path.realpath(home)
+    if (
+        not real_home
+        or not os.path.isabs(real_home)
+        or any(ord(c) < 0x20 or ord(c) == 0x7F for c in real_home)
+    ):
+        raise ValueError("resolved host HOME path is unsafe")
+    uid = os.geteuid()
+    cur = os.open("/", O_DIR)
     try:
-        uid = os.geteuid()
+        home_parts = [p for p in real_home.split("/") if p]
+        if not home_parts:
+            check_dir_mode(os.fstat(cur), uid, "/", False)
+        else:
+            check_dir_mode(os.fstat(cur), uid, "/", True)
+            for idx, part in enumerate(home_parts):
+                nxt = os.open(part, O_DIR | O_NOF, dir_fd=cur)
+                try:
+                    is_home_leaf = idx == len(home_parts) - 1
+                    check_dir_mode(os.fstat(nxt), uid, part, not is_home_leaf)
+                except Exception:
+                    os.close(nxt)
+                    raise
+                os.close(cur)
+                cur = nxt
         for part in (".local", "share", "tempest", "messages"):
             try:
                 nxt = os.open(part, O_DIR | O_NOF, dir_fd=cur)
@@ -126,18 +167,15 @@ def open_private_messages_dir():
                 nxt = os.open(part, O_DIR | O_NOF, dir_fd=cur)
             try:
                 st = os.fstat(nxt)
-                if not stat.S_ISDIR(st.st_mode):
-                    raise ValueError(f"{part} is not a directory")
-                if st.st_uid != uid:
-                    raise PermissionError(f"{part} is owned by another user")
-                if part in ("tempest", "messages"):
+                check_dir_mode(st, uid, part, False)
+                if part == "messages" and (st.st_mode & 0o077) != 0:
                     os.fchmod(nxt, 0o700)
             except Exception:
                 os.close(nxt)
                 raise
             os.close(cur)
             cur = nxt
-        base = home.rstrip("/") or "/"
+        base = real_home.rstrip("/") or "/"
         msg_dir = ("" if base == "/" else base) + "/.local/share/tempest/messages"
         return cur, msg_dir
     except Exception:
@@ -251,6 +289,7 @@ def rpc_line(proc, req_id, method, params):
 send_proc = start_hc()
 msg_dir_fd = None
 msg_fname = None
+dispatched = False
 
 def cleanup_written():
     global msg_fname
@@ -269,10 +308,11 @@ try:
     core_id = (hello.get("result") or {}).get("core", {}).get("id") or ""
     emit(f"READY:{core_id}:{nonce};")
 
-    # Wait for Mac to verify `core_id` and either send `SEND:<hex>\n` or `ABORT\n`.
-    # Short 5s initial wait before any bytes arrive ensures an unattached helper
-    # exits cleanly (`rm: true`) without the Mac ever issuing a mutable-address
-    # `hc.kill`; once bytes start arriving, allow up to 15s for large batches.
+    # Wait for Mac to verify `core_id` and either send `SEND:<b64_meta>:<b64_text>\n`
+    # or `ABORT\n`. Short 5s initial wait before any bytes arrive ensures an
+    # unattached helper exits cleanly (`rm: true`) without the Mac ever issuing
+    # a mutable-address `hc.kill`; once bytes start arriving, allow up to 15s
+    # for large batches.
     in_buf = bytearray()
     in_deadline = time.monotonic() + 5.0
     extended = False
@@ -291,7 +331,7 @@ try:
             in_deadline = time.monotonic() + 15.0
             extended = True
         in_buf.extend(chunk)
-        if len(in_buf) > 5 * 1024 * 1024:
+        if len(in_buf) > MAX_WIRE_BYTES:
             emit("ACK:ERR:invalid_request:message exceeds maximum size;")
             sys.exit(0)
         nl = in_buf.find(b"\n")
@@ -300,7 +340,16 @@ try:
             break
     if not line_bytes or not line_bytes.startswith(b"SEND:"):
         sys.exit(0)
-    payload = json.loads(bytes.fromhex(line_bytes[5:].decode("ascii")).decode("utf-8"))
+    parts = line_bytes[5:].split(b":", 1)
+    if len(parts) != 2:
+        emit("ACK:ERR:invalid_request:malformed send payload;")
+        sys.exit(0)
+    payload = json.loads(base64.b64decode(parts[0]).decode("utf-8"))
+    text_bytes = base64.b64decode(parts[1])
+    if len(text_bytes) > MAX_MSG_BYTES:
+        emit("ACK:ERR:invalid_request:message exceeds maximum size;")
+        sys.exit(0)
+    text = text_bytes.decode("utf-8")
 
     expected_core_id = payload.get("expected_core_id") or ""
     short_addr = payload["short_addr"]
@@ -309,7 +358,6 @@ try:
     expected_kind = payload.get("expected_kind")
     expected_instance = payload.get("expected_instance")
     expected_created_ms = payload.get("expected_created_ms")
-    text = payload["text"]
     force = bool(payload.get("force", False))
 
     if not expected_core_id or core_id != expected_core_id:
@@ -346,7 +394,7 @@ try:
     if ("\n" in text) or ("\r" in text):
         try:
             msg_dir_fd, msg_dir = open_private_messages_dir()
-            msg_fname = write_private_message(msg_dir_fd, text.encode("utf-8"))
+            msg_fname = write_private_message(msg_dir_fd, text_bytes)
             send_text = format_pointer_line(f"{msg_dir}/{msg_fname}")
         except Exception as e:
             cleanup_written()
@@ -363,12 +411,16 @@ try:
 
     # Issue real `terminal.send` on `send_proc` (preserving `draft_wait` and
     # `blocked`) while also watching stdin (fd 0) for bound-channel `ABORT`.
+    # Once `terminal.send` has been written to `send_proc`, only a definite
+    # JSON-RPC refusal may unlink the staged file; ambiguous timeouts, EOFs, or
+    # aborts keep the staged file so a delivered pointer stays readable.
     send_msg = json.dumps({
         "jsonrpc": "2.0",
         "id": 3,
         "method": "terminal.send",
         "params": {"terminal": short_addr, "text": send_text, "force": force},
     }) + "\n"
+    dispatched = True
     send_proc.stdin.write(send_msg.encode("utf-8"))
     send_proc.stdin.flush()
 
@@ -378,19 +430,16 @@ try:
     while True:
         rem = send_deadline - time.monotonic()
         if rem <= 0:
-            cleanup_written()
-            emit("ACK:ERR:send_timeout:timed out waiting for terminal.send;")
+            emit("ACK:ERR:send_timeout:Delivery status unknown: timed out waiting for confirmation;")
             sys.exit(0)
         r, _, _ = select.select([send_fd, 0], [], [], rem)
         if not r:
-            cleanup_written()
-            emit("ACK:ERR:send_timeout:timed out waiting for terminal.send;")
+            emit("ACK:ERR:send_timeout:Delivery status unknown: timed out waiting for confirmation;")
             sys.exit(0)
         if send_fd in r:
             chunk = os.read(send_fd, 65536)
             if not chunk:
-                cleanup_written()
-                emit("ACK:ERR:remote_send_failed:hc connect closed before ack;")
+                emit("ACK:ERR:remote_send_failed:Delivery status unknown: hc connect closed before confirmation;")
                 sys.exit(0)
             send_buf.extend(chunk)
             nl = send_buf.find(b"\n")
@@ -416,10 +465,10 @@ try:
             ctrl_chunk = os.read(0, 4096)
             if not ctrl_chunk or b"ABORT" in ctrl_chunk:
                 send_proc.kill()
-                cleanup_written()
                 sys.exit(0)
 except Exception as e:
-    cleanup_written()
+    if not dispatched:
+        cleanup_written()
     msg = str(e).replace(";", " ").replace("\n", " ")
     emit(f"ACK:ERR:remote_send_failed:{msg};")
 finally:
@@ -2672,7 +2721,8 @@ impl Control {
                 // Channel is bound to the exact verified remote core: release
                 // the payload over this bound channel (never crosses to a
                 // rebound host) and wait for `ACK:OK;`.
-                let payload_json = json!({
+                const MAX_REMOTE_WIRE_BYTES: usize = 4 * 1024 * 1024;
+                let meta_json = json!({
                     "expected_core_id": expected_core_id,
                     "short_addr": short_addr,
                     "target_id": target.id,
@@ -2680,13 +2730,23 @@ impl Control {
                     "expected_kind": params.expected_kind,
                     "expected_instance": params.expected_instance,
                     "expected_created_ms": params.expected_created_ms,
-                    "text": typed,
                     "force": params.now,
                 })
                 .to_string();
-                let hex_payload: String =
-                    payload_json.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
-                let wire_line = format!("SEND:{hex_payload}\n");
+                let wire_line = format!(
+                    "SEND:{}:{}\n",
+                    base64_encode(meta_json.as_bytes()),
+                    base64_encode(typed.as_bytes()),
+                );
+                if wire_line.len() > MAX_REMOTE_WIRE_BYTES {
+                    let _ = stream.write_checked(b"ABORT\n");
+                    stream.detach();
+                    return Err(ControlError::new(
+                        400,
+                        "invalid_request",
+                        "Message exceeds the 2 MB limit for remote host delivery.",
+                    ));
+                }
                 for chunk in wire_line.as_bytes().chunks(4096) {
                     if let Err(err) = stream.write_checked(chunk) {
                         stream.detach();
@@ -2702,7 +2762,10 @@ impl Control {
                         return Err(ControlError::new(
                             504,
                             "send_timeout",
-                            format!("Timed out waiting for {} to accept the message.", target.id),
+                            format!(
+                                "Delivery status unknown: timed out waiting for {} to confirm the message.",
+                                target.id
+                            ),
                         ));
                     };
                     match events.recv_timeout(rem) {
@@ -2753,7 +2816,7 @@ impl Control {
                                 502,
                                 "remote_send_failed",
                                 format!(
-                                    "Connection to {machine_name} closed before {} confirmed delivery.",
+                                    "Delivery status unknown: connection to {machine_name} closed before {} confirmed delivery.",
                                     target.id
                                 ),
                             ));

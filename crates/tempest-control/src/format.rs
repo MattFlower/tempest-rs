@@ -292,6 +292,22 @@ pub fn fan_out_run_json(run: &FanOutRun) -> serde_json::Value {
     }
 }
 
+/// Escape C0/C1/DEL control characters (including ANSI ESC, CR, LF, and TAB)
+/// before printing untrusted repository filenames or reasons to a terminal.
+fn sanitize_terminal_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if ch.is_control() {
+            for esc in ch.escape_default() {
+                out.push(esc);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 pub fn fan_out_run(run: &FanOutRun) -> String {
     let mut lines = vec![format!(
         "Fan-out run {} ({}) in {} from {} ({})",
@@ -330,8 +346,12 @@ pub fn fan_out_run(run: &FanOutRun) -> String {
             match &c.worktree_include {
                 Some(report) if !report.is_empty() => {
                     if !report.copied.is_empty() {
-                        let shown: Vec<&str> =
-                            report.copied.iter().take(10).map(String::as_str).collect();
+                        let shown: Vec<String> = report
+                            .copied
+                            .iter()
+                            .take(10)
+                            .map(|p| sanitize_terminal_text(p))
+                            .collect();
                         let mut copied_str = shown.join(", ");
                         if report.copied.len() > shown.len() {
                             copied_str.push_str(&format!(
@@ -349,7 +369,13 @@ pub fn fan_out_run(run: &FanOutRun) -> String {
                             .skipped
                             .iter()
                             .take(10)
-                            .map(|e| format!("{}: {}", e.path, e.reason))
+                            .map(|e| {
+                                format!(
+                                    "{}: {}",
+                                    sanitize_terminal_text(&e.path),
+                                    sanitize_terminal_text(&e.reason)
+                                )
+                            })
                             .collect();
                         let mut skip_str = shown.join("; ");
                         if total_skipped > shown.len() {
@@ -358,7 +384,7 @@ pub fn fan_out_run(run: &FanOutRun) -> String {
                         parts.push(format!("skipped {total_skipped} ({skip_str})"));
                     }
                     if let Some(limit) = &report.limit_reached {
-                        parts.push(format!("stopped ({limit})"));
+                        parts.push(format!("stopped ({})", sanitize_terminal_text(limit)));
                     }
                 }
                 _ => parts.push("none".to_owned()),
@@ -369,11 +395,26 @@ pub fn fan_out_run(run: &FanOutRun) -> String {
                 c.worktree_name,
                 parts.join("; ")
             ));
-            let missing = run.missing_include_files(idx);
-            if !missing.is_empty() {
+            let not_copied = run.uncopied_include_files(idx);
+            if !not_copied.is_empty() {
+                let items: Vec<String> = not_copied
+                    .iter()
+                    .map(|item| match &item.reason {
+                        Some(reason) => format!(
+                            "{} ({})",
+                            sanitize_terminal_text(&item.path),
+                            sanitize_terminal_text(reason)
+                        ),
+                        None => sanitize_terminal_text(&item.path),
+                    })
+                    .collect();
+                let all_already_exist = not_copied
+                    .iter()
+                    .all(|item| item.reason.as_deref() == Some("destination already exists"));
+                let prefix = if all_already_exist { "Note" } else { "WARNING" };
                 lines.push(format!(
-                    "    WARNING: missing files other contestants received: {}",
-                    missing.join(", ")
+                    "    {prefix}: not copied here (copied into other contestants): {}",
+                    items.join(", ")
                 ));
             }
         }
@@ -793,7 +834,9 @@ mod tests {
         assert!(text.contains("../escape.txt: path escapes repository"), "text={text}");
         assert!(text.contains(".env.local: not ignored in destination"), "text={text}");
         assert!(
-            text.contains("WARNING: missing files other contestants received: .env.local"),
+            text.contains(
+                "WARNING: not copied here (copied into other contestants): .env.local (not ignored in destination)"
+            ),
             "text={text}"
         );
 
@@ -801,6 +844,45 @@ mod tests {
         assert_eq!(json_val["ok"], true);
         assert_eq!(json_val["run"]["contestants"][0]["worktreeInclude"]["copied"][0], ".env");
         assert_eq!(json_val["includeDiscrepancies"][0]["contestantId"], "c2");
-        assert_eq!(json_val["includeDiscrepancies"][0]["missingFiles"][0], ".env.local");
+        assert_eq!(json_val["includeDiscrepancies"][0]["notCopied"][0]["path"], ".env.local");
+        assert_eq!(
+            json_val["includeDiscrepancies"][0]["notCopied"][0]["reason"],
+            "not ignored in destination"
+        );
+
+        // Existing destination files use a neutral `Note:` with the reason rather
+        // than falsely claiming the file is missing, and control characters / ANSI
+        // escapes in filenames are neutralized in terminal output (while raw in JSON).
+        let mut tricky = run.clone();
+        tricky.contestants[0].worktree_include = Some(WorktreeIncludeReport {
+            copied: vec!["bad\n\x1b[31mfile\u{9b}2J".into()],
+            skipped: Vec::new(),
+            skipped_overflow: 0,
+            limit_reached: None,
+        });
+        tricky.contestants[1].worktree_include = Some(WorktreeIncludeReport {
+            copied: Vec::new(),
+            skipped: vec![SkippedEntry {
+                path: "bad\n\x1b[31mfile\u{9b}2J".into(),
+                reason: "destination already exists".into(),
+            }],
+            skipped_overflow: 0,
+            limit_reached: None,
+        });
+        let safe_text = fan_out_run(&tricky);
+        assert!(
+            !safe_text.contains('\x1b') && !safe_text.contains('\u{9b}'),
+            "raw ANSI/C1 escape sequences must be neutralized in CLI text: {safe_text:?}"
+        );
+        assert!(
+            safe_text.contains("Note: not copied here (copied into other contestants): "),
+            "existing destination should not be labelled missing: {safe_text}"
+        );
+        assert!(safe_text.contains("(destination already exists)"), "safe_text={safe_text}");
+        let tricky_json = fan_out_run_json(&tricky);
+        assert_eq!(
+            tricky_json["includeDiscrepancies"][0]["notCopied"][0]["path"],
+            "bad\n\x1b[31mfile\u{9b}2J"
+        );
     }
 }

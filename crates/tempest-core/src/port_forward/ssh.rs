@@ -6,13 +6,14 @@
 //! listener, bound strictly to loopback with `GatewayPorts=no`,
 //! `ExitOnForwardFailure=yes`, and `BatchMode=yes`.
 
+use std::collections::{HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::thread::{self, JoinHandle};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use super::ForwardError;
@@ -20,6 +21,106 @@ use crate::hosts::is_valid_ssh_destination;
 
 const MAX_STDERR_LINES: usize = 64;
 const MAX_STDERR_LINE_BYTES: usize = 512;
+const STDERR_JOIN_TIMEOUT: Duration = Duration::from_millis(150);
+const PROBE_CONFIRM_TIMEOUT: Duration = Duration::from_secs(3);
+
+const PROBE_PENDING: u8 = 0;
+const PROBE_CONFIRMED: u8 = 1;
+const PROBE_REFUSED: u8 = 2;
+const PROBE_PROHIBITED: u8 = 3;
+
+/// Shared registry of every live `ssh -N -L` child process group spawned by
+/// Tempest — including children still in the middle of SSH authentication or
+/// teardown — so app quit can cancel and reap every single child without
+/// orphaning any listener.
+#[derive(Default)]
+pub struct TunnelProcessTracker {
+    pids: Mutex<HashSet<u32>>,
+}
+
+impl TunnelProcessTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn register(&self, pid: u32) {
+        if let Ok(mut guard) = self.pids.lock() {
+            guard.insert(pid);
+        }
+    }
+
+    pub fn unregister(&self, pid: u32) {
+        if let Ok(mut guard) = self.pids.lock() {
+            guard.remove(&pid);
+        }
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.pids.lock().map(|g| g.len()).unwrap_or(0)
+    }
+
+    /// Non-blocking emergency termination (`SIGKILL` to each child's process
+    /// group) used as a last-resort `Drop` safety net.
+    pub fn kill_all_now(&self) {
+        let pids: Vec<u32> =
+            self.pids.lock().map(|g| g.iter().copied().collect()).unwrap_or_default();
+        for pid in pids {
+            signal_process_group(pid, true);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn signal_process_group(pid: u32, force: bool) {
+    let pgid = pid as libc::pid_t;
+    if pgid <= 0 {
+        return;
+    }
+    let sig = if force { libc::SIGKILL } else { libc::SIGTERM };
+    // SAFETY: `pid` was spawned by us with `process_group(0)`, so `-pgid`
+    // addresses strictly that child and its own subprocesses.
+    unsafe {
+        let _ = libc::kill(-pgid, sig);
+        let _ = libc::kill(pgid, sig);
+    }
+}
+
+#[cfg(not(unix))]
+fn signal_process_group(_pid: u32, _force: bool) {}
+
+/// Bounded stderr ring buffer with a monotonic sequence counter so
+/// `poll_runtime_error` never stops observing new errors once the ring wraps.
+#[derive(Default)]
+struct StderrRing {
+    entries: VecDeque<(u64, String)>,
+    next_seq: u64,
+}
+
+impl StderrRing {
+    fn push(&mut self, line: String) {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+        if self.entries.len() >= MAX_STDERR_LINES {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((seq, line));
+    }
+
+    fn take_since(&self, cursor: &mut u64) -> String {
+        let mut out = Vec::new();
+        for (seq, line) in &self.entries {
+            if *seq >= *cursor {
+                out.push(line.as_str());
+            }
+        }
+        *cursor = self.next_seq;
+        out.join("\n")
+    }
+
+    fn snapshot(&self) -> String {
+        self.entries.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>().join("\n")
+    }
+}
 
 /// Configuration for spawning one `ssh -N -L` tunnel.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -149,7 +250,7 @@ pub fn build_ssh_args(
         "-o".to_owned(),
         "ControlPersist=no".to_owned(),
         "-o".to_owned(),
-        "LogLevel=DEBUG1".to_owned(),
+        "LogLevel=DEBUG2".to_owned(),
         "-L".to_owned(),
         format!("127.0.0.1:{}:127.0.0.1:{}", config.local_port, config.remote_port),
     ];
@@ -263,9 +364,11 @@ fn summarize_stderr(stderr: &str) -> String {
 /// and reaps the child so no orphan `ssh` process is left behind.
 pub struct SshTunnel {
     child: Child,
-    stderr_lines: Arc<Mutex<Vec<String>>>,
-    stderr_cursor: usize,
-    stderr_thread: Option<JoinHandle<()>>,
+    pid: u32,
+    tracker: Option<Arc<TunnelProcessTracker>>,
+    stderr_ring: Arc<Mutex<StderrRing>>,
+    stderr_cursor: u64,
+    stderr_done: Arc<(Mutex<bool>, Condvar)>,
     pub local_port: u16,
     pub ipv6_bound: bool,
 }
@@ -278,12 +381,41 @@ impl SshTunnel {
         config: &SshForwardConfig,
         startup_timeout: Duration,
     ) -> Result<Self, ForwardError> {
-        match Self::start(host, config, startup_timeout) {
+        Self::start_with_fallback_cancellable(
+            host,
+            config,
+            startup_timeout,
+            Arc::new(AtomicBool::new(false)),
+            None,
+        )
+    }
+
+    /// Cancellable variant of [`Self::start_with_fallback`] that registers the
+    /// spawned child immediately in `tracker` and aborts cleanly if `cancel`
+    /// flips to `true` before readiness.
+    pub fn start_with_fallback_cancellable(
+        host: &str,
+        config: &SshForwardConfig,
+        startup_timeout: Duration,
+        cancel: Arc<AtomicBool>,
+        tracker: Option<Arc<TunnelProcessTracker>>,
+    ) -> Result<Self, ForwardError> {
+        match Self::start_cancellable(
+            host,
+            config,
+            startup_timeout,
+            Arc::clone(&cancel),
+            tracker.clone(),
+        ) {
             Ok(tunnel) => Ok(tunnel),
-            Err(err) if config.bind_ipv6 && is_ipv6_unavailable_stderr(&err.to_string()) => {
+            Err(err)
+                if !cancel.load(Ordering::Acquire)
+                    && config.bind_ipv6
+                    && is_ipv6_unavailable_stderr(&err.to_string()) =>
+            {
                 let mut v4_only = config.clone();
                 v4_only.bind_ipv6 = false;
-                Self::start(host, &v4_only, startup_timeout)
+                Self::start_cancellable(host, &v4_only, startup_timeout, cancel, tracker)
             }
             Err(err) => Err(err),
         }
@@ -296,6 +428,26 @@ impl SshTunnel {
         config: &SshForwardConfig,
         startup_timeout: Duration,
     ) -> Result<Self, ForwardError> {
+        Self::start_cancellable(
+            host,
+            config,
+            startup_timeout,
+            Arc::new(AtomicBool::new(false)),
+            None,
+        )
+    }
+
+    /// Cancellable variant of [`Self::start`].
+    pub fn start_cancellable(
+        host: &str,
+        config: &SshForwardConfig,
+        startup_timeout: Duration,
+        cancel: Arc<AtomicBool>,
+        tracker: Option<Arc<TunnelProcessTracker>>,
+    ) -> Result<Self, ForwardError> {
+        if cancel.load(Ordering::Acquire) {
+            return Err(ForwardError::Cancelled);
+        }
         let args = build_ssh_args(host, config)?;
         let mut cmd = Command::new(&config.ssh_binary);
         cmd.args(&args)
@@ -305,69 +457,143 @@ impl SshTunnel {
             .env("SSH_ASKPASS_REQUIRE", "never")
             .env_remove("SSH_ASKPASS")
             .env_remove("DISPLAY");
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt as _;
+            cmd.process_group(0);
+        }
 
         let mut child = cmd.spawn().map_err(|err| ForwardError::Other {
             detail: format!("could not run {}: {err}", config.ssh_binary.display()),
         })?;
+        let pid = child.id();
+        if let Some(t) = &tracker {
+            t.register(pid);
+        }
 
-        let stderr_lines = Arc::new(Mutex::new(Vec::<String>::new()));
-        let local_bound = Arc::new(AtomicBool::new(false));
+        let stderr_ring = Arc::new(Mutex::new(StderrRing::default()));
+        let stderr_done = Arc::new((Mutex::new(false), Condvar::new()));
+        let v4_bound = Arc::new(AtomicBool::new(false));
+        let v6_bound = Arc::new(AtomicBool::new(false));
         let session_ready = Arc::new(AtomicBool::new(false));
-        let expected_bind_marker =
+        let probe_outcome = Arc::new(AtomicU8::new(PROBE_PENDING));
+        let expected_v4_marker =
             format!("Local forwarding listening on 127.0.0.1 port {}.", config.local_port);
-        let stderr_thread = child.stderr.take().and_then(|stderr| {
-            let sink = Arc::clone(&stderr_lines);
-            let bound_flag = Arc::clone(&local_bound);
+        let expected_v6_marker =
+            format!("Local forwarding listening on ::1 port {}.", config.local_port);
+
+        if let Some(stderr) = child.stderr.take() {
+            let sink = Arc::clone(&stderr_ring);
+            let done_pair = Arc::clone(&stderr_done);
+            let v4_flag = Arc::clone(&v4_bound);
+            let v6_flag = Arc::clone(&v6_bound);
             let ready_flag = Arc::clone(&session_ready);
-            thread::Builder::new()
-                .name("tempest-ssh-fwd-stderr".into())
-                .spawn(move || {
+            let outcome_flag = Arc::clone(&probe_outcome);
+            let spawned =
+                thread::Builder::new().name("tempest-ssh-fwd-stderr".into()).spawn(move || {
                     let reader = BufReader::new(stderr);
                     for line in reader.lines().map_while(Result::ok) {
-                        if line.contains(&expected_bind_marker) {
-                            bound_flag.store(true, Ordering::Release);
+                        if line.contains(&expected_v4_marker) {
+                            v4_flag.store(true, Ordering::Release);
+                        }
+                        if line.contains(&expected_v6_marker) {
+                            v6_flag.store(true, Ordering::Release);
                         }
                         if line.contains("Entering interactive session.") {
                             ready_flag.store(true, Ordering::Release);
                         }
+                        let lower = line.to_ascii_lowercase();
+                        if lower.contains("open confirm") {
+                            let _ = outcome_flag.compare_exchange(
+                                PROBE_PENDING,
+                                PROBE_CONFIRMED,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            );
+                        } else if lower.contains("administratively prohibited") {
+                            outcome_flag.store(PROBE_PROHIBITED, Ordering::Release);
+                        } else if lower.contains("open failed: connect failed")
+                            || (lower.contains("open failed")
+                                && lower.contains("connection refused"))
+                            || (lower.contains("channel") && lower.contains("open failed"))
+                        {
+                            let _ = outcome_flag.compare_exchange(
+                                PROBE_PENDING,
+                                PROBE_REFUSED,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            );
+                        }
+
                         let trimmed = line.trim();
-                        // Keep error/warning lines in the bounded stderr ring; skip noisy
-                        // debug1 trace lines unless they mention forwarding/bind errors.
-                        let keep = !trimmed.starts_with("debug1:")
-                            || trimmed.to_ascii_lowercase().contains("forward")
-                            || trimmed.to_ascii_lowercase().contains("cannot listen")
-                            || trimmed.to_ascii_lowercase().contains("address already in use")
-                            || trimmed.to_ascii_lowercase().contains("cannot assign");
+                        let is_debug = trimmed.starts_with("debug1:")
+                            || trimmed.starts_with("debug2:")
+                            || trimmed.starts_with("debug3:");
+                        let keep = !is_debug
+                            || lower.contains("cannot listen")
+                            || lower.contains("address already in use")
+                            || lower.contains("cannot assign")
+                            || lower.contains("open failed")
+                            || lower.contains("administratively prohibited");
                         if keep {
                             let truncated: String =
                                 line.chars().take(MAX_STDERR_LINE_BYTES).collect();
                             if let Ok(mut guard) = sink.lock() {
-                                if guard.len() >= MAX_STDERR_LINES {
-                                    guard.remove(0);
-                                }
                                 guard.push(truncated);
                             }
                         }
                     }
-                })
-                .ok()
-        });
+                    let (lock, cvar) = &*done_pair;
+                    if let Ok(mut done) = lock.lock() {
+                        *done = true;
+                        cvar.notify_all();
+                    }
+                });
+            if spawned.is_err() {
+                let (lock, cvar) = &*stderr_done;
+                if let Ok(mut done) = lock.lock() {
+                    *done = true;
+                    cvar.notify_all();
+                }
+            }
+        } else {
+            let (lock, cvar) = &*stderr_done;
+            if let Ok(mut done) = lock.lock() {
+                *done = true;
+                cvar.notify_all();
+            }
+        }
 
         let mut tunnel = Self {
             child,
-            stderr_lines,
+            pid,
+            tracker,
+            stderr_ring,
             stderr_cursor: 0,
-            stderr_thread,
+            stderr_done,
             local_port: config.local_port,
-            ipv6_bound: config.bind_ipv6,
+            ipv6_bound: false,
         };
+
+        // Re-check cancellation immediately after spawning so a quit race
+        // between the pre-spawn check and `spawn()` never leaves a child behind.
+        if cancel.load(Ordering::Acquire) {
+            tunnel.stop();
+            return Err(ForwardError::Cancelled);
+        }
 
         let deadline = Instant::now() + startup_timeout;
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, config.local_port));
 
         loop {
+            if cancel.load(Ordering::Acquire) {
+                tunnel.stop();
+                return Err(ForwardError::Cancelled);
+            }
+
             if let Ok(Some(_)) = tunnel.child.try_wait() {
-                tunnel.join_stderr_briefly();
+                tunnel.wait_stderr_bounded();
+                tunnel.unregister_pid();
                 let stderr = tunnel.stderr_snapshot();
                 if config.bind_ipv6 && is_ipv6_unavailable_stderr(&stderr) {
                     return Err(ForwardError::Other { detail: stderr });
@@ -381,42 +607,141 @@ impl SshTunnel {
             }
 
             // Wait until OUR ssh child confirms it bound `127.0.0.1:<local_port>`
-            // and entered its forwarding session (prevents racing with an
-            // unrelated Mac process already listening on `local_port`).
-            if local_bound.load(Ordering::Acquire)
+            // (and `[::1]` when requested) and entered its forwarding session.
+            let v4_ok = v4_bound.load(Ordering::Acquire);
+            let v6_ok = !config.bind_ipv6 || v6_bound.load(Ordering::Acquire);
+            if v4_ok
+                && v6_ok
                 && session_ready.load(Ordering::Acquire)
                 && let Ok(mut stream) =
                     TcpStream::connect_timeout(&addr, Duration::from_millis(250))
             {
-                // `ssh` has bound our local port. Peek briefly without sending
-                // bytes: if nothing is listening on the remote host's
-                // `127.0.0.1:<remote_port>`, `sshd` rejects the channel
-                // immediately and `ssh` closes `stream` with EOF + stderr
-                // `open failed: connect failed: Connection refused`.
-                let _ = stream.set_read_timeout(Some(Duration::from_millis(220)));
+                // Keep the probe stream open until OpenSSH reports an
+                // affirmative `open confirm` or an `open failed` /
+                // `administratively prohibited` channel decision on stderr.
+                let _ = stream.set_nonblocking(true);
+                let probe_deadline = deadline.min(Instant::now() + PROBE_CONFIRM_TIMEOUT);
                 let mut byte = [0u8; 1];
-                let got_eof = matches!(stream.read(&mut byte), Ok(0));
-                drop(stream);
-                if got_eof {
-                    thread::sleep(Duration::from_millis(40));
-                    let stderr = tunnel.stderr_snapshot();
-                    let lower = stderr.to_ascii_lowercase();
-                    if lower.contains("administratively prohibited") {
+                let mut got_eof = false;
+                loop {
+                    if cancel.load(Ordering::Acquire) {
+                        drop(stream);
                         tunnel.stop();
-                        return Err(ForwardError::HostForwardingDisabled {
-                            host: host.to_owned(),
-                            detail: summarize_stderr(&stderr),
-                        });
+                        return Err(ForwardError::Cancelled);
                     }
-                    if lower.contains("open failed") || lower.contains("connect failed") {
-                        tunnel.stop();
-                        return Err(ForwardError::NothingListening {
-                            host: host.to_owned(),
-                            remote_port: config.remote_port,
-                        });
+                    match probe_outcome.load(Ordering::Acquire) {
+                        PROBE_CONFIRMED => {
+                            drop(stream);
+                            tunnel.ipv6_bound = v6_bound.load(Ordering::Acquire);
+                            tunnel.stderr_cursor = tunnel.stderr_seq();
+                            return Ok(tunnel);
+                        }
+                        PROBE_PROHIBITED => {
+                            drop(stream);
+                            thread::sleep(Duration::from_millis(20));
+                            let stderr = tunnel.stderr_snapshot();
+                            tunnel.stop();
+                            return Err(ForwardError::HostForwardingDisabled {
+                                host: host.to_owned(),
+                                detail: summarize_stderr(&stderr),
+                            });
+                        }
+                        PROBE_REFUSED => {
+                            drop(stream);
+                            tunnel.stop();
+                            return Err(ForwardError::NothingListening {
+                                host: host.to_owned(),
+                                remote_port: config.remote_port,
+                            });
+                        }
+                        _ => {}
                     }
+                    match stream.read(&mut byte) {
+                        Ok(0) => {
+                            got_eof = true;
+                            // Give ssh a brief window to flush its `open failed` stderr line.
+                            let flush_until = Instant::now() + Duration::from_millis(120);
+                            while Instant::now() < flush_until {
+                                match probe_outcome.load(Ordering::Acquire) {
+                                    PROBE_PROHIBITED => {
+                                        drop(stream);
+                                        let stderr = tunnel.stderr_snapshot();
+                                        tunnel.stop();
+                                        return Err(ForwardError::HostForwardingDisabled {
+                                            host: host.to_owned(),
+                                            detail: summarize_stderr(&stderr),
+                                        });
+                                    }
+                                    PROBE_REFUSED => {
+                                        drop(stream);
+                                        tunnel.stop();
+                                        return Err(ForwardError::NothingListening {
+                                            host: host.to_owned(),
+                                            remote_port: config.remote_port,
+                                        });
+                                    }
+                                    PROBE_CONFIRMED => break,
+                                    _ => thread::sleep(Duration::from_millis(10)),
+                                }
+                            }
+                            break;
+                        }
+                        Ok(_) => {
+                            // Remote server sent banner bytes immediately — definitely listening.
+                            drop(stream);
+                            tunnel.ipv6_bound = v6_bound.load(Ordering::Acquire);
+                            tunnel.stderr_cursor = tunnel.stderr_seq();
+                            return Ok(tunnel);
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                        Err(_) => break,
+                    }
+                    if let Ok(Some(_)) = tunnel.child.try_wait() {
+                        drop(stream);
+                        tunnel.wait_stderr_bounded();
+                        tunnel.unregister_pid();
+                        let stderr = tunnel.stderr_snapshot();
+                        return Err(classify_ssh_stderr(
+                            host,
+                            config.local_port,
+                            config.remote_port,
+                            &stderr,
+                        ));
+                    }
+                    if Instant::now() >= probe_deadline {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(15));
                 }
-                tunnel.stderr_cursor = tunnel.stderr_count();
+                drop(stream);
+                let stderr = tunnel.stderr_snapshot();
+                let lower = stderr.to_ascii_lowercase();
+                if lower.contains("administratively prohibited") {
+                    tunnel.stop();
+                    return Err(ForwardError::HostForwardingDisabled {
+                        host: host.to_owned(),
+                        detail: summarize_stderr(&stderr),
+                    });
+                }
+                if lower.contains("open failed") || lower.contains("connect failed") {
+                    tunnel.stop();
+                    return Err(ForwardError::NothingListening {
+                        host: host.to_owned(),
+                        remote_port: config.remote_port,
+                    });
+                }
+                if got_eof && probe_outcome.load(Ordering::Acquire) == PROBE_PENDING {
+                    // Closed immediately with no `open confirm` — treat as remote refusal.
+                    tunnel.stop();
+                    return Err(ForwardError::NothingListening {
+                        host: host.to_owned(),
+                        remote_port: config.remote_port,
+                    });
+                }
+                // Fallback if a non-OpenSSH client never emits `debug2: open confirm`
+                // yet accepted and held the TCP stream open for the full probe window.
+                tunnel.ipv6_bound = v6_bound.load(Ordering::Acquire);
+                tunnel.stderr_cursor = tunnel.stderr_seq();
                 return Ok(tunnel);
             }
 
@@ -446,7 +771,8 @@ impl SshTunnel {
     pub fn try_poll_exit(&mut self, host: &str, remote_port: u16) -> Option<ForwardError> {
         match self.child.try_wait() {
             Ok(Some(_)) => {
-                self.join_stderr_briefly();
+                self.wait_stderr_bounded();
+                self.unregister_pid();
                 let stderr = self.stderr_snapshot();
                 Some(classify_ssh_stderr(host, self.local_port, remote_port, &stderr))
             }
@@ -456,74 +782,83 @@ impl SshTunnel {
     }
 
     /// Inspect new stderr lines emitted while running (e.g. if the remote dev
-    /// server stopped listening after the tunnel came up).
+    /// server stopped listening after the tunnel came up). Uses a monotonic
+    /// sequence cursor so errors are never lost after the 64-line ring wraps.
     pub fn poll_runtime_error(&mut self, host: &str, remote_port: u16) -> Option<ForwardError> {
         let new_lines = {
-            let guard = self.stderr_lines.lock().ok()?;
-            if guard.len() <= self.stderr_cursor {
+            let guard = self.stderr_ring.lock().ok()?;
+            let text = guard.take_since(&mut self.stderr_cursor);
+            if text.is_empty() {
                 return None;
             }
-            let slice = guard[self.stderr_cursor..].join("\n");
-            self.stderr_cursor = guard.len();
-            slice
+            text
         };
-        let lower = new_lines.to_ascii_lowercase();
-        if lower.contains("administratively prohibited") {
-            return Some(ForwardError::HostForwardingDisabled {
-                host: host.to_owned(),
-                detail: summarize_stderr(&new_lines),
-            });
-        }
-        if lower.contains("open failed: connect failed")
-            || (lower.contains("channel") && lower.contains("connect failed"))
-        {
-            return Some(ForwardError::NothingListening { host: host.to_owned(), remote_port });
-        }
-        None
+        classify_runtime_stderr(host, remote_port, &new_lines)
     }
 
-    /// Cleanly terminate and reap the `ssh` child process.
+    /// Cleanly terminate and reap the `ssh` child process group with bounded
+    /// waits so teardown can never hang indefinitely.
     pub fn stop(&mut self) {
         if let Ok(Some(_)) = self.child.try_wait() {
-            self.join_stderr_briefly();
+            self.unregister_pid();
+            self.wait_stderr_bounded();
             return;
         }
-        #[cfg(unix)]
-        {
-            let pid = self.child.id() as libc::pid_t;
-            if pid > 0 {
-                // SAFETY: sending SIGTERM to our own child process.
-                unsafe {
-                    libc::kill(pid, libc::SIGTERM);
-                }
+        signal_process_group(self.pid, false);
+        let deadline = Instant::now() + Duration::from_millis(350);
+        while Instant::now() < deadline {
+            if let Ok(Some(_)) = self.child.try_wait() {
+                self.unregister_pid();
+                self.wait_stderr_bounded();
+                return;
             }
-            let deadline = Instant::now() + Duration::from_millis(400);
-            while Instant::now() < deadline {
-                if let Ok(Some(_)) = self.child.try_wait() {
-                    self.join_stderr_briefly();
-                    return;
-                }
-                thread::sleep(Duration::from_millis(15));
-            }
+            thread::sleep(Duration::from_millis(15));
         }
+        signal_process_group(self.pid, true);
         let _ = self.child.kill();
         let _ = self.child.wait();
-        self.join_stderr_briefly();
+        self.unregister_pid();
+        self.wait_stderr_bounded();
     }
 
-    fn stderr_count(&self) -> usize {
-        self.stderr_lines.lock().map(|g| g.len()).unwrap_or(0)
+    fn unregister_pid(&self) {
+        if let Some(t) = &self.tracker {
+            t.unregister(self.pid);
+        }
+    }
+
+    fn stderr_seq(&self) -> u64 {
+        self.stderr_ring.lock().map(|g| g.next_seq).unwrap_or(0)
     }
 
     fn stderr_snapshot(&self) -> String {
-        self.stderr_lines.lock().map(|g| g.join("\n")).unwrap_or_default()
+        self.stderr_ring.lock().map(|g| g.snapshot()).unwrap_or_default()
     }
 
-    fn join_stderr_briefly(&mut self) {
-        if let Some(handle) = self.stderr_thread.take() {
-            let _ = handle.join();
+    fn wait_stderr_bounded(&self) {
+        let (lock, cvar) = &*self.stderr_done;
+        if let Ok(guard) = lock.lock()
+            && !*guard
+        {
+            let _ = cvar.wait_timeout_while(guard, STDERR_JOIN_TIMEOUT, |done| !*done);
         }
     }
+}
+
+fn classify_runtime_stderr(host: &str, remote_port: u16, new_lines: &str) -> Option<ForwardError> {
+    let lower = new_lines.to_ascii_lowercase();
+    if lower.contains("administratively prohibited") {
+        return Some(ForwardError::HostForwardingDisabled {
+            host: host.to_owned(),
+            detail: summarize_stderr(new_lines),
+        });
+    }
+    if lower.contains("open failed: connect failed")
+        || (lower.contains("channel") && lower.contains("connect failed"))
+    {
+        return Some(ForwardError::NothingListening { host: host.to_owned(), remote_port });
+    }
+    None
 }
 
 impl Drop for SshTunnel {
@@ -617,5 +952,27 @@ mod tests {
             ),
             ForwardError::HostUnreachable { .. }
         ));
+    }
+
+    #[test]
+    fn stderr_ring_detects_runtime_errors_after_wrap() {
+        let mut ring = StderrRing::default();
+        let mut cursor = 0u64;
+        // Fill past MAX_STDERR_LINES (64) to wrap the ring buffer.
+        for i in 0..(MAX_STDERR_LINES + 25) {
+            ring.push(format!("unrelated warning {i}"));
+        }
+        let initial = ring.take_since(&mut cursor);
+        assert!(classify_runtime_stderr("box", 3000, &initial).is_none());
+
+        // Subsequent failure after the ring has wrapped MUST still be observed.
+        ring.push("channel 9: open failed: connect failed: Connection refused".to_owned());
+        let after = ring.take_since(&mut cursor);
+        assert!(matches!(
+            classify_runtime_stderr("box", 3000, &after),
+            Some(ForwardError::NothingListening { remote_port: 3000, .. })
+        ));
+        // Second read with no new lines returns empty.
+        assert!(ring.take_since(&mut cursor).is_empty());
     }
 }

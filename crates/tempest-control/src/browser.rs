@@ -10,12 +10,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tempest_core::browser::protocol::{
-    ActionResponse, BrowserCaller, BrowserError, BrowserRequest, CloseResponse, ConsoleResponse,
-    EvalResponse, ForwardResponse, ForwardsResponse, MAX_RPC_LINE_BYTES, MAX_RPC_RESPONSE_BYTES,
-    NavigateResponse, OpenResponse, REMOTE_RPC_MAX_CHUNKS, RequestUserResponse, RpcRequest,
-    RpcResponse, ScreenshotResponse, SnapshotResponse, TabsResponse, UnforwardResponse,
-    WaitResponse, base64_decode, format_remote_rpc_label, remote_rpc_chunk_doc,
-    remote_rpc_request_doc, remote_rpc_response_doc,
+    ActionResponse, BROWSER_TOKEN_ENV, BrowserCaller, BrowserError, BrowserRequest, CloseResponse,
+    ConsoleResponse, EvalResponse, ForwardResponse, ForwardsResponse, MAX_RPC_LINE_BYTES,
+    MAX_RPC_RESPONSE_BYTES, NavigateResponse, OpenResponse, REMOTE_RPC_MAX_CHUNKS,
+    RequestUserResponse, RpcRequest, RpcResponse, ScreenshotResponse, SignedRemoteRpcEnvelope,
+    SnapshotResponse, TabsResponse, UnforwardResponse, WaitResponse, base64_decode,
+    compute_remote_rpc_mac, format_remote_rpc_label, parse_remote_browser_token,
+    remote_rpc_chunk_doc, remote_rpc_request_doc, remote_rpc_response_doc,
 };
 use tempest_core::browser::snapshot::{
     UNTRUSTED_CONTENT_NOTICE, quote_untrusted_error, quote_untrusted_text,
@@ -366,6 +367,27 @@ impl BrowserClient {
                 )
             })?;
 
+        let raw_token = self
+            .caller
+            .auth_token
+            .as_deref()
+            .map(str::to_owned)
+            .or_else(|| std::env::var(BROWSER_TOKEN_ENV).ok().filter(|s| !s.trim().is_empty()))
+            .ok_or_else(|| {
+                ControlError::new(
+                    401,
+                    "unauthorized",
+                    "Browser tools on an SSH host require a Tempest-issued session capability (TEMPEST_BROWSER_TOKEN). Start a new agent or shell tab in this host worktree.",
+                )
+            })?;
+        let (grant_id, secret_hex) = parse_remote_browser_token(&raw_token).ok_or_else(|| {
+            ControlError::new(
+                401,
+                "unauthorized",
+                "Invalid TEMPEST_BROWSER_TOKEN for SSH host browser control. Start a new agent or shell tab in this host worktree.",
+            )
+        })?;
+
         let client = HcClient::connect_socket(&socket).map_err(|err| {
             ControlError::new(
                 503,
@@ -378,13 +400,21 @@ impl BrowserClient {
         let req_doc = remote_rpc_request_doc(&req_id);
         let resp_doc = remote_rpc_response_doc(&req_id);
 
-        let envelope = RpcRequest::new(1, self.caller.clone(), request);
-        let serialized = serde_json::to_string(&envelope)
+        // Strip raw `auth_token` before writing into the host `herdr-core` doc so
+        // no sibling client on the same host core can ever sniff the secret;
+        // authenticate this request with a single-use HMAC-SHA256 bound to
+        // `(req_id, canonical_payload)`.
+        let mut caller_for_wire = self.caller.clone();
+        caller_for_wire.auth_token = None;
+        let envelope = RpcRequest::new(1, caller_for_wire, request);
+        let payload = serde_json::to_string(&envelope)
             .map_err(|err| ControlError::bad_request(format!("Serialize failed: {err}")))?;
-        if serialized.len() > MAX_RPC_LINE_BYTES {
+        if payload.len() > MAX_RPC_LINE_BYTES {
             return Err(ControlError::bad_request("Browser RPC request exceeded size limit."));
         }
-        let req_value: Value = serde_json::from_str(&serialized)
+        let mac = compute_remote_rpc_mac(secret_hex, &req_id, &payload);
+        let signed = SignedRemoteRpcEnvelope { grant_id: grant_id.to_owned(), mac, payload };
+        let req_value = serde_json::to_value(&signed)
             .map_err(|err| ControlError::bad_request(format!("Serialize failed: {err}")))?;
 
         let (tx, rx) = mpsc::channel();
@@ -430,11 +460,27 @@ impl BrowserClient {
         let mut acked = false;
         let mut last_version = 0u64;
 
-        let cleanup_req = |c: &HcClient| {
+        let cleanup_docs = |c: &HcClient| {
             if let Ok((val, ver)) = c.doc_get(None, &req_doc)
                 && !val.is_null()
             {
                 let _ = c.doc_set(None, &req_doc, Value::Null, ver);
+            }
+            if let Ok((val, ver)) = c.doc_get(None, &resp_doc)
+                && !val.is_null()
+            {
+                if let Some(chunk_count) = val.get("chunks").and_then(Value::as_u64) {
+                    let count = (chunk_count as usize).min(REMOTE_RPC_MAX_CHUNKS);
+                    for i in 0..count {
+                        let cname = remote_rpc_chunk_doc(&req_id, i);
+                        if let Ok((cval, cver)) = c.doc_get(None, &cname)
+                            && !cval.is_null()
+                        {
+                            let _ = c.doc_set(None, &cname, Value::Null, cver);
+                        }
+                    }
+                }
+                let _ = c.doc_set(None, &resp_doc, Value::Null, ver);
             }
         };
 
@@ -522,7 +568,7 @@ impl BrowserClient {
             let now = Instant::now();
             let deadline = if acked { full_deadline } else { ack_deadline.min(full_deadline) };
             let Some(remaining) = deadline.checked_duration_since(now) else {
-                cleanup_req(&client);
+                cleanup_docs(&client);
                 if !acked {
                     return Err(ControlError::new(
                         503,
@@ -553,7 +599,7 @@ impl BrowserClient {
                 }
                 Ok(_) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    cleanup_req(&client);
+                    cleanup_docs(&client);
                     return Err(ControlError::new(
                         503,
                         "browser_socket_closed",
@@ -1011,6 +1057,15 @@ mod tests {
         let mut client = BrowserClient::new(&paths, BrowserCaller::default(), true);
         client.hc_socket_override = Some(dir.path().join("missing.sock"));
         client.hc_terminal_override = Some("t1".into());
+        // Without a Mac-issued TEMPEST_BROWSER_TOKEN, host RPC fails closed as unauthorized.
+        let unauth = client.tabs().unwrap_err();
+        assert_eq!(unauth.code, "unauthorized");
+        assert_eq!(unauth.status, 401);
+
+        // With a valid capability token format and an unreachable host socket, reports app_not_running.
+        let (gid, sec) = tempest_core::browser::protocol::generate_remote_browser_token();
+        client.caller.auth_token =
+            Some(tempest_core::browser::protocol::format_remote_browser_token(&gid, &sec));
         let err = client.tabs().unwrap_err();
         assert_eq!(err.code, "app_not_running");
         assert_eq!(err.status, 503);

@@ -231,7 +231,7 @@ impl AppCore {
                 BrowserViewEvent::Changed if is_browser => {
                     let (url, label) = {
                         let view = view.read(cx);
-                        (view.url().to_owned(), view.label())
+                        (view.persisted_url(), view.label())
                     };
                     core.browser_moved(&tab_id, url, label, cx);
                 }
@@ -819,6 +819,7 @@ impl AppCore {
     /// or finished terminal so surviving child processes lose browser access.
     pub(super) fn revoke_terminal_browser_grant(&mut self, terminal_id: &str) {
         self.browser_tokens.retain(|_, grant| grant.terminal_id != terminal_id);
+        self.remote_browser_grants.retain(|_, grant| grant.terminal_id != terminal_id);
         self.trusted_terminal_worktrees.remove(terminal_id);
     }
 
@@ -1358,9 +1359,25 @@ impl AppView {
                             let control = tempest_core::browser::control::ControlState::Revoked {
                                 worktree: wt.clone(),
                             };
-                            cx.new(|cx| {
-                                BrowserView::new_agent(&url, control, automation, wt, window, cx)
-                            })
+                            if let (Some(machine), Some(parsed)) = (
+                                host_machine.as_ref(),
+                                tempest_core::port_forward::parse_loopback_url(&url),
+                            ) {
+                                // Never load a persisted loopback URL immediately on a
+                                // restored host agent tab (the old local port may now belong
+                                // to an unrelated Mac service); open blank and offer Forward & Open.
+                                deferred_host_offer =
+                                    Some((machine.clone(), parsed.port, url.clone()));
+                                cx.new(|cx| {
+                                    BrowserView::new_agent("", control, automation, wt, window, cx)
+                                })
+                            } else {
+                                cx.new(|cx| {
+                                    BrowserView::new_agent(
+                                        &url, control, automation, wt, window, cx,
+                                    )
+                                })
+                            }
                         }
                         None => {
                             if let (Some(machine), Some(wt), Some(parsed)) = (
@@ -1422,6 +1439,21 @@ impl AppView {
                         view.show_forward_offer(machine, port, req_url, cx);
                     }
                 });
+                if let Some(wt) = self.selected.clone()
+                    && host_machine.is_some()
+                {
+                    let endpoints = self
+                        .core
+                        .read(cx)
+                        .port_forwards
+                        .allowed_loopback_endpoints_for_worktree(&wt);
+                    view.update(cx, |v, _| {
+                        if v.control_state().is_isolated_agent_tab() || v.forward_badge().is_some()
+                        {
+                            v.set_allowed_loopback_endpoints(Some(endpoints));
+                        }
+                    });
+                }
             }
             let tab_id = tab.id.clone();
             self.core.update(cx, |core, cx| {
@@ -2184,8 +2216,39 @@ impl AppView {
                         let rewritten = parsed.rewrite_for_forward(fwd.local_port, fwd.ipv6_bound);
                         let badge = super::port_forwards::forward_badge_of(&fwd);
                         let opened = this.update_in(cx, |app, window, cx| {
+                            // Revalidate per-host opt-out after the async start finishes so
+                            // toggling agent forwards off mid-flight never opens a tab.
+                            let still_allowed = app
+                                .core
+                                .read(cx)
+                                .host_folders
+                                .allows_agent_port_forwards(&machine);
+                            if !still_allowed {
+                                return Err(BrowserError::forbidden(
+                                    "agent_port_forwards_disabled",
+                                    format!(
+                                        "Agent port forwarding is disabled for {machine} in Settings → SSH Hosts."
+                                    ),
+                                ));
+                            }
+                            let is_active = app.core.read(cx).port_forwards.get(&fwd.id).is_some_and(
+                                |f| matches!(f.state, tempest_core::port_forward::ForwardState::Active),
+                            );
+                            if !is_active {
+                                return Err(BrowserError::new(
+                                    503,
+                                    "forward_cancelled",
+                                    "Port forward stopped before the tab could open.",
+                                ));
+                            }
                             let opened = app.open_agent_browser_tab(
-                                &resolved, &rewritten, focus, ephemeral, window, cx,
+                                &resolved,
+                                &rewritten,
+                                Some(&requested_url),
+                                focus,
+                                ephemeral,
+                                window,
+                                cx,
                             )?;
                             app.core.update(cx, |core, cx| {
                                 core.port_forwards.attach_tab(
@@ -2193,11 +2256,11 @@ impl AppView {
                                     &opened.tab_id,
                                     std::time::Instant::now(),
                                 );
-                                let allowed_ports = core
+                                let allowed_endpoints = core
                                     .port_forwards
-                                    .allowed_loopback_ports_for_worktree(&resolved.worktree);
+                                    .allowed_loopback_endpoints_for_worktree(&resolved.worktree);
                                 opened.view.update(cx, |v, cx| {
-                                    v.set_allowed_loopback_ports(Some(allowed_ports));
+                                    v.set_allowed_loopback_endpoints(Some(allowed_endpoints));
                                     v.set_forward_badge(Some(badge), cx);
                                 });
                                 core.sync_worktree_browser_forwards(&resolved.worktree, cx);
@@ -2269,21 +2332,21 @@ impl AppView {
                     self.core
                         .read(cx)
                         .port_forwards
-                        .allowed_loopback_ports_for_worktree(&resolved.worktree)
+                        .allowed_loopback_endpoints_for_worktree(&resolved.worktree)
                 });
                 if let tempest_core::browser::policy::OriginDecision::Denied { reason } =
                     tempest_core::browser::policy::check_agent_origin_with_loopback_scope(
                         &url,
                         &empty_grants,
                         self.core.read(cx).config.browser_automation.as_ref(),
-                        loopback_scope.as_ref(),
+                        loopback_scope.as_deref(),
                     )
                 {
                     let _ = reply.send(Err(BrowserError::forbidden("origin_not_allowed", reason)));
                     return;
                 }
                 let opened = match self
-                    .open_agent_browser_tab(&resolved, &url, focus, ephemeral, window, cx)
+                    .open_agent_browser_tab(&resolved, &url, None, focus, ephemeral, window, cx)
                 {
                     Ok(v) => v,
                     Err(err) => {
@@ -2291,11 +2354,6 @@ impl AppView {
                         return;
                     }
                 };
-                if let Some(allowed_ports) = loopback_scope {
-                    opened.view.update(cx, |v, _| {
-                        v.set_allowed_loopback_ports(Some(allowed_ports));
-                    });
-                }
                 let OpenedAgentTab { tab_id, view, load_rx } = opened;
                 let worktree_path = resolved.worktree;
                 cx.spawn_in(window, async move |_, cx| {
@@ -2387,23 +2445,58 @@ impl AppView {
                         };
                         let rewritten = parsed.rewrite_for_forward(fwd.local_port, fwd.ipv6_bound);
                         let badge = super::port_forwards::forward_badge_of(&fwd);
-                        let _ = this.update(cx, |app, cx| {
+                        let gate_check = this.update(cx, |app, cx| {
+                            if !app.core.read(cx).host_folders.allows_agent_port_forwards(&machine)
+                            {
+                                return Err(BrowserError::forbidden(
+                                    "agent_port_forwards_disabled",
+                                    format!(
+                                        "Agent port forwarding is disabled for {machine} in Settings → SSH Hosts."
+                                    ),
+                                ));
+                            }
+                            let is_active = app.core.read(cx).port_forwards.get(&fwd.id).is_some_and(
+                                |f| matches!(f.state, tempest_core::port_forward::ForwardState::Active),
+                            );
+                            if !is_active {
+                                return Err(BrowserError::new(
+                                    503,
+                                    "forward_cancelled",
+                                    "Port forward stopped before navigation could start.",
+                                ));
+                            }
                             app.core.update(cx, |core, cx| {
                                 core.port_forwards.attach_tab(
                                     &fwd.id,
                                     &tab_id,
                                     std::time::Instant::now(),
                                 );
-                                let allowed_ports = core
+                                let allowed_endpoints = core
                                     .port_forwards
-                                    .allowed_loopback_ports_for_worktree(&resolved.worktree);
+                                    .allowed_loopback_endpoints_for_worktree(&resolved.worktree);
                                 view.update(cx, |v, cx| {
-                                    v.set_allowed_loopback_ports(Some(allowed_ports));
+                                    v.set_allowed_loopback_endpoints(Some(allowed_endpoints));
                                     v.set_forward_badge(Some(badge), cx);
                                 });
                                 core.sync_worktree_browser_forwards(&resolved.worktree, cx);
                             });
+                            Ok(())
                         });
+                        match gate_check {
+                            Ok(Ok(())) => {}
+                            Ok(Err(err)) => {
+                                let _ = reply.send(Err(err));
+                                return;
+                            }
+                            Err(_) => {
+                                let _ = reply.send(Err(BrowserError::new(
+                                    503,
+                                    "window_closed",
+                                    "Window closed before navigation could start.",
+                                )));
+                                return;
+                            }
+                        }
                         let res = crate::browser_view::run_agent_navigate(
                             view,
                             tab_id,
@@ -2923,10 +3016,12 @@ impl AppView {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn open_agent_browser_tab(
         &mut self,
         caller: &ResolvedBrowserCaller,
         url: &str,
+        persisted_url_override: Option<&str>,
         focus: bool,
         ephemeral: bool,
         window: &mut Window,
@@ -2935,59 +3030,69 @@ impl AppView {
         use tempest_core::browser::control::ControlState;
         use tempest_core::browser::protocol::BrowserError;
 
-        let (tab_id, automation, repo_path, bookmarks_dir, downloads, captures_dir) =
-            self.core.update(cx, |core, cx| {
-                let Some(tree) = core.trees.get(&caller.worktree).cloned() else {
-                    return Err(BrowserError::forbidden(
-                        "worktree_not_found",
-                        format!("Worktree '{}' is not open in Tempest.", caller.worktree),
-                    ));
-                };
+        let persisted_url = persisted_url_override.unwrap_or(url);
+        let (
+            tab_id,
+            automation,
+            repo_path,
+            bookmarks_dir,
+            downloads,
+            captures_dir,
+            allowed_endpoints,
+        ) = self.core.update(cx, |core, cx| {
+            let Some(tree) = core.trees.get(&caller.worktree).cloned() else {
+                return Err(BrowserError::forbidden(
+                    "worktree_not_found",
+                    format!("Worktree '{}' is not open in Tempest.", caller.worktree),
+                ));
+            };
 
-                let panes = tree.all_panes();
-                let beside = caller.terminal_id.as_deref().and_then(|tid| {
-                    panes
-                        .iter()
-                        .find(|p| !p.tabs.iter().any(|t| t.terminal_id.as_deref() == Some(tid)))
-                });
-                let Some(target_pane) = beside.or_else(|| panes.first()) else {
-                    return Err(BrowserError::new(500, "no_pane", "Worktree has no panes."));
-                };
-                let pane_id = target_pane.id.clone();
-                let show_in_front = beside.is_some() || focus;
+            let panes = tree.all_panes();
+            let beside = caller.terminal_id.as_deref().and_then(|tid| {
+                panes.iter().find(|p| !p.tabs.iter().any(|t| t.terminal_id.as_deref() == Some(tid)))
+            });
+            let Some(target_pane) = beside.or_else(|| panes.first()) else {
+                return Err(BrowserError::new(500, "no_pane", "Worktree has no panes."));
+            };
+            let pane_id = target_pane.id.clone();
+            let show_in_front = beside.is_some() || focus;
 
-                let mut tab = PaneTab::new(PaneTabKind::Browser, "Agent Browser");
-                tab.browser_url = Some(url.to_owned());
-                tab.browser_isolated = Some(true);
-                tab.browser_ephemeral = ephemeral;
-                let tab_id = tab.id.clone();
+            let mut tab = PaneTab::new(PaneTabKind::Browser, "Agent Browser");
+            tab.browser_url = Some(persisted_url.to_owned());
+            tab.browser_isolated = Some(true);
+            tab.browser_ephemeral = ephemeral;
+            let tab_id = tab.id.clone();
 
-                let updated = tree.updating_pane(&pane_id, &|pane| {
-                    let mut pane = pane.clone();
-                    pane.tabs.push(tab.clone());
-                    if show_in_front {
-                        pane.selected_tab_id = Some(tab.id.clone());
-                    }
-                    pane
-                });
-                core.trees.insert(caller.worktree.clone(), updated);
-                core.save_tree(&caller.worktree, cx);
+            let updated = tree.updating_pane(&pane_id, &|pane| {
+                let mut pane = pane.clone();
+                pane.tabs.push(tab.clone());
+                if show_in_front {
+                    pane.selected_tab_id = Some(tab.id.clone());
+                }
+                pane
+            });
+            core.trees.insert(caller.worktree.clone(), updated);
+            core.save_tree(&caller.worktree, cx);
 
-                let repo_path = core
-                    .worktrees
-                    .values()
-                    .flatten()
-                    .find(|w| w.path == caller.worktree)
-                    .map(|w| w.repo_path.clone());
-                Ok((
-                    tab_id,
-                    core.config.browser_automation.clone(),
-                    repo_path,
-                    core.paths.bookmarks_dir(),
-                    core.browser_downloads.clone(),
-                    core.paths.browser_captures_dir(),
-                ))
-            })?;
+            let repo_path = core
+                .worktrees
+                .values()
+                .flatten()
+                .find(|w| w.path == caller.worktree)
+                .map(|w| w.repo_path.clone());
+            let allowed_endpoints = caller.machine.as_ref().map(|_| {
+                core.port_forwards.allowed_loopback_endpoints_for_worktree(&caller.worktree)
+            });
+            Ok((
+                tab_id,
+                core.config.browser_automation.clone(),
+                repo_path,
+                core.paths.bookmarks_dir(),
+                core.browser_downloads.clone(),
+                core.paths.browser_captures_dir(),
+                allowed_endpoints,
+            ))
+        })?;
 
         let control = ControlState::agent_driving(
             caller.agent_id.clone(),
@@ -2996,8 +3101,22 @@ impl AppView {
             ephemeral,
         );
         let wt_path = caller.worktree.clone();
-        let view =
-            cx.new(|cx| BrowserView::new_agent(url, control, automation, wt_path, window, cx));
+        // On SSH host worktrees, install the confirmed active loopback scope
+        // BEFORE initiating navigation so WebKit's `NavigationGate` and
+        // `WKContentRuleList` allow the forwarded endpoint while confining all others.
+        let view = if let Some(endpoints) = allowed_endpoints {
+            let v =
+                cx.new(|cx| BrowserView::new_agent("", control, automation, wt_path, window, cx));
+            v.update(cx, |b, cx| {
+                b.set_allowed_loopback_endpoints(Some(endpoints));
+                if !url.is_empty() {
+                    b.navigate_direct(url, window, cx);
+                }
+            });
+            v
+        } else {
+            cx.new(|cx| BrowserView::new_agent(url, control, automation, wt_path, window, cx))
+        };
 
         if let Some(repo_path) = repo_path {
             view.update(cx, |v, cx| v.set_bookmark_store(bookmarks_dir, repo_path, cx));

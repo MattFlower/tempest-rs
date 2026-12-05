@@ -14,12 +14,164 @@ use super::control::ControlStateKind;
 pub const MAX_RPC_LINE_BYTES: usize = 256 * 1024;
 /// Maximum response line length (16 MiB — accommodates base64 PNG screenshots).
 pub const MAX_RPC_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
-/// Maximum serialized byte size for one herdr-core `doc.set` payload (herdr-core
-/// caps docs at 1 MiB; keep headroom for JSON wrapper overhead).
-pub const REMOTE_RPC_CHUNK_BYTES: usize = 700 * 1024;
+/// Maximum JSON-encoded byte size for one herdr-core `doc.set` chunk payload
+/// (herdr-core caps docs at 1 MiB; keep headroom for RPC envelope overhead).
+pub const REMOTE_RPC_MAX_ENCODED_DOC_BYTES: usize = 900 * 1024;
 /// Maximum number of chunks allowed for a chunked remote browser RPC response
-/// (`24 * 700 KiB ≈ 16.8 MiB`, matching `MAX_RPC_RESPONSE_BYTES`).
-pub const REMOTE_RPC_MAX_CHUNKS: usize = 24;
+/// (accommodates up to `MAX_RPC_RESPONSE_BYTES` even with heavy JSON escaping).
+pub const REMOTE_RPC_MAX_CHUNKS: usize = 48;
+/// Environment variable holding a Tempest-minted per-terminal browser capability.
+pub const BROWSER_TOKEN_ENV: &str = "TEMPEST_BROWSER_TOKEN";
+
+/// Signed envelope written to `tempest-brq-<req_id>` on an SSH host core.
+///
+/// The raw capability secret from `TEMPEST_BROWSER_TOKEN` NEVER leaves the
+/// terminal's process environment; `hc` docs only carry the public `grant_id`,
+/// the canonical JSON `payload`, and a single-use `HMAC-SHA256` over
+/// `"{req_id}\n{payload}"`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SignedRemoteRpcEnvelope {
+    pub grant_id: String,
+    pub mac: String,
+    pub payload: String,
+}
+
+fn hex_encode_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn hex_decode(raw: &str) -> Option<Vec<u8>> {
+    if !raw.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(raw.len() / 2);
+    let bytes = raw.as_bytes();
+    for pair in bytes.as_chunks::<2>().0 {
+        let hi = hex_nibble(pair[0])?;
+        let lo = hex_nibble(pair[1])?;
+        out.push((hi << 4) | lo);
+    }
+    Some(out)
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Generate a fresh `(grant_id, secret_hex)` capability pair for a remote host
+/// terminal using the OS CSPRNG (`ring::rand::SystemRandom`).
+pub fn generate_remote_browser_token() -> (String, String) {
+    use ring::rand::{SecureRandom as _, SystemRandom};
+    let rng = SystemRandom::new();
+    let mut id_bytes = [0u8; 8];
+    let mut secret_bytes = [0u8; 32];
+    if rng.fill(&mut id_bytes).is_err() || rng.fill(&mut secret_bytes).is_err() {
+        // Fallback to v4 UUID randomness if OS RNG reports transient error.
+        id_bytes.copy_from_slice(&uuid::Uuid::new_v4().as_bytes()[..8]);
+        secret_bytes[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+        secret_bytes[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+    }
+    (hex_encode_lower(&id_bytes), hex_encode_lower(&secret_bytes))
+}
+
+/// Format `(grant_id, secret_hex)` for `TEMPEST_BROWSER_TOKEN`.
+pub fn format_remote_browser_token(grant_id: &str, secret_hex: &str) -> String {
+    format!("{grant_id}.{secret_hex}")
+}
+
+/// Parse a remote `TEMPEST_BROWSER_TOKEN` (`<16-hex-grant-id>.<64-hex-secret>`).
+pub fn parse_remote_browser_token(raw: &str) -> Option<(&str, &str)> {
+    let trimmed = raw.trim();
+    let (grant_id, secret) = trimmed.split_once('.')?;
+    if !is_valid_remote_rpc_id(grant_id) {
+        return None;
+    }
+    if secret.len() != 64 || !secret.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some((grant_id, secret))
+}
+
+/// Compute `HMAC-SHA256(secret, "{req_id}\n{payload}")` as lowercase hex.
+pub fn compute_remote_rpc_mac(secret_hex: &str, req_id: &str, payload: &str) -> String {
+    use ring::hmac;
+    let key = hmac::Key::new(hmac::HMAC_SHA256, secret_hex.as_bytes());
+    let mut ctx = hmac::Context::with_key(&key);
+    ctx.update(req_id.as_bytes());
+    ctx.update(b"\n");
+    ctx.update(payload.as_bytes());
+    hex_encode_lower(ctx.sign().as_ref())
+}
+
+/// Constant-time verification of `HMAC-SHA256(secret, "{req_id}\n{payload}")`.
+pub fn verify_remote_rpc_mac(secret_hex: &str, req_id: &str, payload: &str, mac_hex: &str) -> bool {
+    use ring::hmac;
+    let Some(tag) = hex_decode(mac_hex) else {
+        return false;
+    };
+    let key = hmac::Key::new(hmac::HMAC_SHA256, secret_hex.as_bytes());
+    let mut msg = Vec::with_capacity(req_id.len() + 1 + payload.len());
+    msg.extend_from_slice(req_id.as_bytes());
+    msg.push(b'\n');
+    msg.extend_from_slice(payload.as_bytes());
+    hmac::verify(&key, &msg, &tag).is_ok()
+}
+
+/// Split `serialized` into UTF-8 chunks such that EVERY chunk's JSON-encoded
+/// string representation (`serde_json::to_string(&Value::String(chunk)).len()`)
+/// is `<= max_encoded_bytes`, preventing escape-heavy payloads from overflowing
+/// `herdr-core`'s 1 MiB document size limit.
+pub fn chunk_remote_rpc_json(serialized: &str, max_encoded_bytes: usize) -> Option<Vec<String>> {
+    // At least quotes + one worst-case escaped char (`\u0000` = 6 bytes).
+    if max_encoded_bytes < 16 || serialized.is_empty() {
+        return None;
+    }
+    let mut chunks = Vec::new();
+    let mut cur = String::new();
+    let mut cur_encoded_bytes: usize = 2; // opening + closing '"'
+    for ch in serialized.chars() {
+        let extra = json_escaped_char_len(ch);
+        if cur_encoded_bytes + extra > max_encoded_bytes {
+            if cur.is_empty() {
+                return None;
+            }
+            chunks.push(std::mem::take(&mut cur));
+            if chunks.len() >= REMOTE_RPC_MAX_CHUNKS {
+                return None;
+            }
+            cur_encoded_bytes = 2;
+        }
+        cur.push(ch);
+        cur_encoded_bytes += extra;
+    }
+    if !cur.is_empty() {
+        chunks.push(cur);
+    }
+    if chunks.is_empty() || chunks.len() > REMOTE_RPC_MAX_CHUNKS {
+        return None;
+    }
+    Some(chunks)
+}
+
+fn json_escaped_char_len(ch: char) -> usize {
+    match ch {
+        '"' | '\\' | '\x08' | '\x0c' | '\n' | '\r' | '\t' => 2,
+        c if (c as u32) < 0x20 => 6, // `\u00XX`
+        c => c.len_utf8(),
+    }
+}
 
 /// Validate a remote browser RPC request id (strictly 16 lowercase hex chars).
 pub fn is_valid_remote_rpc_id(id: &str) -> bool {
@@ -647,5 +799,36 @@ mod tests {
         assert_eq!(base64_encode(b"fo"), "Zm8=");
         assert_eq!(base64_encode(b"foo"), "Zm9v");
         assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn remote_rpc_hmac_and_escape_safe_chunking() {
+        let (grant_id, secret) = generate_remote_browser_token();
+        let formatted = format_remote_browser_token(&grant_id, &secret);
+        assert_eq!(
+            parse_remote_browser_token(&formatted),
+            Some((grant_id.as_str(), secret.as_str()))
+        );
+        assert_eq!(parse_remote_browser_token("not-a-valid-token"), None);
+
+        let req_id = "0123456789abcdef";
+        let payload = r#"{"method":"browser.forwards"}"#;
+        let mac = compute_remote_rpc_mac(&secret, req_id, payload);
+        assert!(verify_remote_rpc_mac(&secret, req_id, payload, &mac));
+        // Wrong req_id, wrong payload, or wrong secret must fail.
+        assert!(!verify_remote_rpc_mac(&secret, "fedcba9876543210", payload, &mac));
+        assert!(!verify_remote_rpc_mac(&secret, req_id, r#"{"method":"browser.open"}"#, &mac));
+        let (_, other_secret) = generate_remote_browser_token();
+        assert!(!verify_remote_rpc_mac(&other_secret, req_id, payload, &mac));
+
+        // Escape-heavy string (every char escapes to 2 bytes `\"` or 6 bytes `\u0001`).
+        let escape_heavy = "\"\\\x01".repeat(400);
+        let chunks = chunk_remote_rpc_json(&escape_heavy, 512).unwrap();
+        assert!(chunks.len() > 1);
+        for chunk in &chunks {
+            let encoded = serde_json::to_string(&Value::String(chunk.clone())).unwrap();
+            assert!(encoded.len() <= 512, "encoded chunk {} exceeded 512", encoded.len());
+        }
+        assert_eq!(chunks.concat(), escape_heavy);
     }
 }

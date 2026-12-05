@@ -646,7 +646,7 @@ impl AppCore {
         let mut expected_machine_target: Option<String> = None;
         let mut launch_guard: Option<(std::sync::Arc<AtomicU64>, u64)> = None;
         let launch_key = (worktree_path.to_owned(), id.to_owned());
-        let (kind, command, env, labels) = match tab.kind {
+        let (kind, command, mut env, labels) = match tab.kind {
             PaneTabKind::Shell => {
                 let mut env = BTreeMap::from([
                     ("TERM".to_owned(), "xterm-256color".to_owned()),
@@ -950,6 +950,25 @@ impl AppCore {
             }
             _ => return None,
         };
+        if !attach_only && kind != "editor" {
+            let target = expected_machine_target
+                .clone()
+                .or_else(|| self.machine_target(machine).map(str::to_owned));
+            if expected_machine_target.is_none() {
+                expected_machine_target = target.clone();
+            }
+            if let Some(target_str) = target {
+                let token = self.mint_remote_browser_grant(
+                    machine,
+                    &target_str,
+                    worktree_path,
+                    id,
+                    kind,
+                    tab.label.clone(),
+                );
+                env.insert(tempest_core::browser::protocol::BROWSER_TOKEN_ENV.to_owned(), token);
+            }
+        }
         let size = TermSize::new(120, 40);
         let spec = OpenSpec {
             terminal_id: id.to_owned(),
@@ -1679,23 +1698,30 @@ impl AppView {
             if !worktree_forwards.is_empty() {
                 menu = menu.separator();
                 for fwd in &worktree_forwards {
-                    let open_v = ports_view.clone();
-                    let open_id = fwd.id.clone();
+                    let is_active =
+                        matches!(fwd.state, tempest_core::port_forward::ForwardState::Active);
                     let label = format!(
                         "{} → {} ({})",
                         fwd.remote_port,
                         fwd.local_url(),
                         fwd.state.display_label()
                     );
-                    menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
-                        let open_v = open_v.clone();
-                        let open_id = open_id.clone();
-                        window.defer(cx, move |window, cx| {
-                            let _ = open_v.update(cx, |this, cx| {
-                                this.open_forwarded_in_browser(&open_id, window, cx)
-                            });
-                        });
-                    }));
+                    if is_active {
+                        let open_v = ports_view.clone();
+                        let open_id = fwd.id.clone();
+                        menu =
+                            menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                                let open_v = open_v.clone();
+                                let open_id = open_id.clone();
+                                window.defer(cx, move |window, cx| {
+                                    let _ = open_v.update(cx, |this, cx| {
+                                        this.open_forwarded_in_browser(&open_id, window, cx)
+                                    });
+                                });
+                            }));
+                    } else {
+                        menu = menu.item(PopupMenuItem::new(label).disabled(true));
+                    }
                     let stop_v = ports_view.clone();
                     let stop_id = fwd.id.clone();
                     menu = menu.item(
@@ -2851,10 +2877,11 @@ fn hosts_field(view: &WeakEntity<AppView>, cx: &App) -> AnyElement {
                     .on_click(move |_, _, cx| {
                         let _ = pf_view.update(cx, |this, cx| {
                             this.core.update(cx, |core, cx| {
-                                core.host_folders.set_allow_agent_port_forwards(
-                                    &pf_machine,
-                                    !allow_agent_forwards,
-                                );
+                                let next = !allow_agent_forwards;
+                                core.host_folders.set_allow_agent_port_forwards(&pf_machine, next);
+                                if !next {
+                                    core.on_agent_port_forwards_disabled(&pf_machine, cx);
+                                }
                                 core.save_host_folders(cx);
                                 cx.notify();
                             });

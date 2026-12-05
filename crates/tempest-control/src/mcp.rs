@@ -1586,7 +1586,10 @@ mod tests {
         let body: Value =
             serde_json::from_str(lines[1]["result"]["content"][0]["text"].as_str().unwrap())
                 .unwrap();
-        assert_eq!(body["code"], "app_not_running");
+        assert!(
+            matches!(body["code"].as_str(), Some("app_not_running" | "unauthorized")),
+            "unexpected host browser error code: {body}"
+        );
 
         let args = json!({ "html": "<p>remote</p>", "title": "R" }).as_object().unwrap().clone();
         let err = show_webpage(dir.path(), &Args(&args), true, &mut |_| Some(false)).unwrap_err();

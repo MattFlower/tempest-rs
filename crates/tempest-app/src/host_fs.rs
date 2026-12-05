@@ -1827,7 +1827,7 @@ pub(crate) mod test_support {
             }
         }
 
-        fn far_socket(&self) -> PathBuf {
+        pub fn far_socket(&self) -> PathBuf {
             self.far_state
                 .path()
                 .join("herdr-core")

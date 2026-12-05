@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use crate::browser::policy::AllowedLoopbackEndpoint;
 use crate::hosts::parse_host_path;
 
 /// Lowest TCP port an agent is allowed to forward automatically (unprivileged
@@ -178,6 +179,19 @@ pub fn local_base_url(local_port: u16, ipv6_bound: bool) -> String {
         format!("http://localhost:{local_port}")
     } else {
         format!("http://127.0.0.1:{local_port}")
+    }
+}
+
+/// Convert a live forwarded local URL back into the logical remote loopback URL
+/// (`http(s)://localhost:<remote_port><suffix>`) for session persistence so a
+/// remapped Mac local port is never saved as if it were the host's port.
+pub fn rewrite_to_logical_remote_url(local_url: &str, remote_port: u16) -> Option<String> {
+    let parsed = parse_loopback_url(local_url)?;
+    let default_port = if parsed.scheme == "https" { 443 } else { 80 };
+    if remote_port == default_port {
+        Some(format!("{}://localhost{}", parsed.scheme, parsed.suffix))
+    } else {
+        Some(format!("{}://localhost:{remote_port}{}", parsed.scheme, parsed.suffix))
     }
 }
 
@@ -373,8 +387,10 @@ pub enum ForwardError {
     AuthRequired { host: String, detail: String },
     LocalPortTaken { local_port: u16, detail: String },
     HostForwardingDisabled { host: String, detail: String },
+    DisabledForHost { host: String },
     UnsupportedTransport { host: String, detail: String },
     InvalidDestination { host: String, detail: String },
+    Cancelled,
     Other { detail: String },
 }
 
@@ -386,8 +402,10 @@ impl ForwardError {
             Self::AuthRequired { .. } => "ssh_auth_required",
             Self::LocalPortTaken { .. } => "local_port_taken",
             Self::HostForwardingDisabled { .. } => "host_forwarding_disabled",
+            Self::DisabledForHost { .. } => "agent_port_forwards_disabled",
             Self::UnsupportedTransport { .. } => "unsupported_transport",
             Self::InvalidDestination { .. } => "invalid_ssh_destination",
+            Self::Cancelled => "forward_cancelled",
             Self::Other { .. } => "forward_failed",
         }
     }
@@ -395,8 +413,10 @@ impl ForwardError {
     pub fn status(&self) -> u16 {
         match self {
             Self::NothingListening { .. } | Self::HostUnreachable { .. } => 502,
-            Self::AuthRequired { .. } | Self::HostForwardingDisabled { .. } => 403,
-            Self::LocalPortTaken { .. } => 409,
+            Self::AuthRequired { .. }
+            | Self::HostForwardingDisabled { .. }
+            | Self::DisabledForHost { .. } => 403,
+            Self::LocalPortTaken { .. } | Self::Cancelled => 409,
             Self::UnsupportedTransport { .. } | Self::InvalidDestination { .. } => 400,
             Self::Other { .. } => 500,
         }
@@ -440,12 +460,16 @@ impl fmt::Display for ForwardError {
                     write!(f, "SSH host {host} refused TCP port forwarding: {detail}")
                 }
             }
+            Self::DisabledForHost { host } => {
+                write!(f, "Agent port forwarding is disabled for {host} in Settings → SSH Hosts.")
+            }
             Self::UnsupportedTransport { host, detail } => {
                 write!(f, "Port forwarding is not supported for host {host}: {detail}")
             }
             Self::InvalidDestination { host, detail } => {
                 write!(f, "Invalid SSH destination for host {host}: {detail}")
             }
+            Self::Cancelled => write!(f, "Port forward was cancelled."),
             Self::Other { detail } => write!(f, "Port forward failed: {detail}"),
         }
     }
@@ -517,6 +541,9 @@ pub struct PortForward {
     pub idle_since: Option<Instant>,
     /// Optional non-fatal runtime warning (e.g. remote server stopped listening while tunnel stayed up).
     pub runtime_warning: Option<String>,
+    /// Monotonic attempt generation bumped on every start/disconnect/reconnect so
+    /// stale background completions from earlier attempts are always discarded.
+    pub attempt_id: u64,
 }
 
 impl PortForward {
@@ -543,6 +570,7 @@ impl PortForward {
 pub struct PortForwardTable {
     forwards: BTreeMap<String, PortForward>,
     next_seq: u64,
+    next_attempt_id: u64,
 }
 
 impl PortForwardTable {
@@ -595,23 +623,19 @@ impl PortForwardTable {
             .collect()
     }
 
-    /// Active/starting local ports belonging specifically to `worktree`.
-    /// Used by `NavigationGate` so an agent tab on a host worktree can reach
-    /// ONLY its own forwarded local addresses (never unforwarded Mac ports or
-    /// another host's forwards).
-    pub fn allowed_loopback_ports_for_worktree(&self, worktree: &str) -> BTreeSet<u16> {
+    /// Confirmed ACTIVE local forwarded endpoints belonging strictly to `worktree`.
+    ///
+    /// Never includes `Starting`, `Reconnecting`, `HostDisconnected`, or `Broken`
+    /// entries (a tentative or stale port could belong to an unrelated Mac service),
+    /// and carries exact confirmed address-family bindings (`ipv4`, `ipv6`).
+    pub fn allowed_loopback_endpoints_for_worktree(
+        &self,
+        worktree: &str,
+    ) -> Vec<AllowedLoopbackEndpoint> {
         self.forwards
             .values()
-            .filter(|f| {
-                f.worktree == worktree
-                    && matches!(
-                        f.state,
-                        ForwardState::Starting
-                            | ForwardState::Active
-                            | ForwardState::Reconnecting { .. }
-                    )
-            })
-            .map(|f| f.local_port)
+            .filter(|f| f.worktree == worktree && matches!(f.state, ForwardState::Active))
+            .map(|f| AllowedLoopbackEndpoint::new(f.local_port, true, f.ipv6_bound))
             .collect()
     }
 
@@ -698,7 +722,9 @@ impl PortForwardTable {
         };
 
         self.next_seq = self.next_seq.saturating_add(1);
+        self.next_attempt_id = self.next_attempt_id.saturating_add(1);
         let id = format!("pf-{}", self.next_seq);
+        let attempt_id = self.next_attempt_id;
         let mut tabs = BTreeSet::new();
         if let Some(tid) = tab_id {
             tabs.insert(tid.to_owned());
@@ -719,36 +745,100 @@ impl PortForwardTable {
                 manual,
                 idle_since: None,
                 runtime_warning: None,
+                attempt_id,
             },
         );
         Ok((id, false))
     }
 
-    pub fn update_local_port(&mut self, id: &str, local_port: u16) {
-        if let Some(f) = self.forwards.get_mut(id) {
+    pub fn update_local_port(&mut self, id: &str, attempt_id: u64, local_port: u16) -> bool {
+        if let Some(f) = self.forwards.get_mut(id)
+            && f.attempt_id == attempt_id
+        {
             f.local_port = local_port;
+            return true;
         }
+        false
     }
 
-    pub fn mark_active(&mut self, id: &str, local_port: u16, ipv6_bound: bool) {
-        if let Some(f) = self.forwards.get_mut(id) {
+    /// Mark forward `id` active iff `attempt_id` still matches the entry's current
+    /// generation. Starts the idle grace timer immediately for non-manual forwards
+    /// that do not yet have any attached tab so abandoned openings never leak.
+    pub fn mark_active(
+        &mut self,
+        id: &str,
+        attempt_id: u64,
+        local_port: u16,
+        ipv6_bound: bool,
+        now: Instant,
+    ) -> bool {
+        if let Some(f) = self.forwards.get_mut(id)
+            && f.attempt_id == attempt_id
+        {
             f.local_port = local_port;
             f.ipv6_bound = ipv6_bound;
             f.state = ForwardState::Active;
             f.runtime_warning = None;
+            if !f.manual && f.tabs.is_empty() {
+                f.idle_since.get_or_insert(now);
+            } else {
+                f.idle_since = None;
+            }
+            return true;
         }
+        false
     }
 
-    pub fn mark_reconnecting(&mut self, id: &str, attempt: u32) {
-        if let Some(f) = self.forwards.get_mut(id) {
-            f.state = ForwardState::Reconnecting { attempt };
+    /// Transition forward `id` to `Reconnecting { attempt }`, bumping its
+    /// `attempt_id` and returning the new generation (or `None` if `expected_attempt_id`
+    /// is stale).
+    pub fn mark_reconnecting(
+        &mut self,
+        id: &str,
+        expected_attempt_id: u64,
+        attempt: u32,
+    ) -> Option<u64> {
+        let f = self.forwards.get_mut(id)?;
+        if f.attempt_id != expected_attempt_id {
+            return None;
         }
+        self.next_attempt_id = self.next_attempt_id.saturating_add(1);
+        let next = self.next_attempt_id;
+        f.attempt_id = next;
+        f.state = ForwardState::Reconnecting { attempt };
+        f.runtime_warning = None;
+        Some(next)
     }
 
-    pub fn mark_broken(&mut self, id: &str, error: ForwardError) {
-        if let Some(f) = self.forwards.get_mut(id) {
+    /// Mark forward `id` broken iff `expected_attempt_id` still matches.
+    pub fn mark_broken(&mut self, id: &str, expected_attempt_id: u64, error: ForwardError) -> bool {
+        if let Some(f) = self.forwards.get_mut(id)
+            && f.attempt_id == expected_attempt_id
+        {
             f.state = ForwardState::Broken { error };
+            return true;
         }
+        false
+    }
+
+    /// Remove any in-flight `Starting` agent-initiated forwards for `machine`
+    /// when the per-host "Allow agents to forward ports" switch is turned off,
+    /// leaving manual / user-initiated forwards intact.
+    pub fn cancel_pending_agent_starts(&mut self, machine: &str) -> Vec<String> {
+        let ids: Vec<String> = self
+            .forwards
+            .values()
+            .filter(|f| {
+                f.machine == machine
+                    && matches!(f.state, ForwardState::Starting)
+                    && matches!(f.started_by, ForwardInitiator::Agent { .. })
+            })
+            .map(|f| f.id.clone())
+            .collect();
+        for id in &ids {
+            self.forwards.remove(id);
+        }
+        ids
     }
 
     pub fn set_runtime_warning(&mut self, id: &str, warning: Option<String>) {
@@ -822,6 +912,8 @@ impl PortForwardTable {
             let has_tabs = self.forwards.get(&id).is_some_and(|f| !f.tabs.is_empty());
             if has_tabs {
                 if let Some(f) = self.forwards.get_mut(&id) {
+                    self.next_attempt_id = self.next_attempt_id.saturating_add(1);
+                    f.attempt_id = self.next_attempt_id;
                     f.state = ForwardState::HostDisconnected;
                     f.runtime_warning = None;
                 }
@@ -837,18 +929,21 @@ impl PortForwardTable {
     /// Called when `machine` reconnects in herdr-core with `target`.
     ///
     /// Transitions `HostDisconnected` forwards that still have open tabs back
-    /// to `Starting` and returns their IDs so the supervisor can respawn them.
-    pub fn on_host_reconnected(&mut self, machine: &str, target: &str) -> Vec<String> {
+    /// to `Starting` with a fresh `attempt_id` and returns `(id, attempt_id)`
+    /// pairs so the supervisor can respawn them cleanly.
+    pub fn on_host_reconnected(&mut self, machine: &str, target: &str) -> Vec<(String, u64)> {
         let mut to_restart = Vec::new();
         for f in self.forwards.values_mut() {
             if f.machine == machine
                 && matches!(f.state, ForwardState::HostDisconnected)
                 && !f.tabs.is_empty()
             {
+                self.next_attempt_id = self.next_attempt_id.saturating_add(1);
+                f.attempt_id = self.next_attempt_id;
                 f.target = target.to_owned();
                 f.state = ForwardState::Starting;
                 f.runtime_warning = None;
-                to_restart.push(f.id.clone());
+                to_restart.push((f.id.clone(), f.attempt_id));
             }
         }
         to_restart
@@ -1053,14 +1148,41 @@ mod tests {
         assert_eq!(id_a2, id_a);
         assert_eq!(table.get(&id_a).unwrap().tabs.len(), 2);
 
-        // Allowed loopback ports are strictly isolated per worktree.
+        // Starting entries must NOT be granted in the loopback allowlist yet
+        // (tentative local port could belong to an unrelated Mac service).
+        assert!(table.allowed_loopback_endpoints_for_worktree("ssh://box-a/repo").is_empty());
+        assert!(table.allowed_loopback_endpoints_for_worktree("ssh://box-b/repo").is_empty());
+
+        let now = Instant::now();
+        let attempt_a = table.get(&id_a).unwrap().attempt_id;
+        let attempt_b = table.get(&id_b).unwrap().attempt_id;
+        assert!(table.mark_active(&id_a, attempt_a, 3000, true, now));
+        assert!(table.mark_active(&id_b, attempt_b, port_b, false, now));
+
+        // Confirmed Active endpoints are strictly isolated per worktree and preserve family.
         assert_eq!(
-            table.allowed_loopback_ports_for_worktree("ssh://box-a/repo"),
-            BTreeSet::from([3000])
+            table.allowed_loopback_endpoints_for_worktree("ssh://box-a/repo"),
+            vec![AllowedLoopbackEndpoint::new(3000, true, true)]
         );
         assert_eq!(
-            table.allowed_loopback_ports_for_worktree("ssh://box-b/repo"),
-            BTreeSet::from([port_b])
+            table.allowed_loopback_endpoints_for_worktree("ssh://box-b/repo"),
+            vec![AllowedLoopbackEndpoint::new(port_b, true, false)]
+        );
+
+        // Reconnecting immediately revokes the endpoint until the replacement is active.
+        let new_attempt_a = table.mark_reconnecting(&id_a, attempt_a, 1).unwrap();
+        assert!(table.allowed_loopback_endpoints_for_worktree("ssh://box-a/repo").is_empty());
+        // Stale completion from the previous attempt is discarded.
+        assert!(!table.mark_broken(
+            &id_a,
+            attempt_a,
+            ForwardError::Other { detail: "stale".into() }
+        ));
+        assert_eq!(table.get(&id_a).unwrap().state, ForwardState::Reconnecting { attempt: 1 });
+        assert!(table.mark_active(&id_a, new_attempt_a, 18099, false, now));
+        assert_eq!(
+            table.allowed_loopback_endpoints_for_worktree("ssh://box-a/repo"),
+            vec![AllowedLoopbackEndpoint::new(18099, true, false)]
         );
     }
 
@@ -1093,8 +1215,31 @@ mod tests {
                 |_| true,
             )
             .unwrap();
-        table.mark_active(&tab_fwd, 3000, true);
-        table.mark_active(&manual_fwd, 4000, true);
+        // Non-manual forward started without a tab yet (e.g. browser_open before tab creation)
+        // immediately arms its grace timer on becoming Active so failed tab creation doesn't leak.
+        let (unclaimed_fwd, _) = table
+            .reserve(
+                "ssh://box/app",
+                "box",
+                "box",
+                5000,
+                ForwardInitiator::Agent { label: "Claude".into() },
+                false,
+                None,
+                |_| true,
+            )
+            .unwrap();
+        let a_tab = table.get(&tab_fwd).unwrap().attempt_id;
+        let a_man = table.get(&manual_fwd).unwrap().attempt_id;
+        let a_unc = table.get(&unclaimed_fwd).unwrap().attempt_id;
+        assert!(table.mark_active(&tab_fwd, a_tab, 3000, true, t0));
+        assert!(table.mark_active(&manual_fwd, a_man, 4000, true, t0));
+        assert!(table.mark_active(&unclaimed_fwd, a_unc, 5000, true, t0));
+        assert_eq!(
+            table.expired_idle_ids(t0 + Duration::from_secs(16), DEFAULT_GRACE_PERIOD),
+            vec![unclaimed_fwd.clone()]
+        );
+        table.remove(&unclaimed_fwd);
 
         // Detaching tab-1 starts grace period on tab_fwd, not manual_fwd.
         table.detach_tab("tab-1", t0);
@@ -1118,10 +1263,14 @@ mod tests {
         assert_eq!(removed, vec![manual_fwd.clone()]);
         assert_eq!(table.get(&tab_fwd).unwrap().state, ForwardState::HostDisconnected);
         assert!(table.get(&manual_fwd).is_none());
+        // Stale pre-disconnect attempt cannot mark it broken or active.
+        assert!(!table.mark_active(&tab_fwd, a_tab, 3000, true, t0));
 
-        // Host reconnect: tab-backed forward transitions back to Starting for respawn.
+        // Host reconnect: tab-backed forward transitions back to Starting with a new attempt_id.
         let restart = table.on_host_reconnected("box", "box-new");
-        assert_eq!(restart, vec![tab_fwd.clone()]);
+        assert_eq!(restart.len(), 1);
+        assert_eq!(restart[0].0, tab_fwd);
+        assert_ne!(restart[0].1, a_tab);
         assert_eq!(table.get(&tab_fwd).unwrap().state, ForwardState::Starting);
         assert_eq!(table.get(&tab_fwd).unwrap().target, "box-new");
 
@@ -1129,5 +1278,43 @@ mod tests {
         let archived = table.remove_worktree("ssh://box/app");
         assert_eq!(archived, vec![tab_fwd]);
         assert!(table.is_empty());
+
+        // Logical remote URL rewriting for persistence preserves path/query/fragment.
+        assert_eq!(
+            rewrite_to_logical_remote_url("http://127.0.0.1:18050/dash?x=1#top", 3000).as_deref(),
+            Some("http://localhost:3000/dash?x=1#top")
+        );
+    }
+
+    #[test]
+    fn cancelling_pending_agent_starts_preserves_user_forwards() {
+        let mut table = PortForwardTable::new();
+        let (user_id, _) = table
+            .reserve(
+                "ssh://box/app",
+                "box",
+                "box",
+                3000,
+                ForwardInitiator::User,
+                true,
+                None,
+                |_| true,
+            )
+            .unwrap();
+        let (agent_id, _) = table
+            .reserve(
+                "ssh://box/app",
+                "box",
+                "box",
+                4000,
+                ForwardInitiator::Agent { label: "Claude".into() },
+                false,
+                None,
+                |_| true,
+            )
+            .unwrap();
+        let cancelled = table.cancel_pending_agent_starts("box");
+        assert_eq!(cancelled, vec![agent_id]);
+        assert!(table.get(&user_id).is_some());
     }
 }

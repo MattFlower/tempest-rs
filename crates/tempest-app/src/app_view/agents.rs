@@ -576,13 +576,7 @@ impl AppCore {
                 if let Some((_counter, req_id)) = remote_browser_rpc
                     && let Some(machine) = address.split('/').next()
                 {
-                    self.handle_remote_browser_rpc(
-                        machine.to_owned(),
-                        worktree,
-                        id.clone(),
-                        req_id,
-                        cx,
-                    );
+                    self.handle_remote_browser_rpc(machine.to_owned(), req_id, cx);
                 }
             }
             _ => return,
@@ -1952,7 +1946,7 @@ impl AppView {
         };
         if host.is_none() && dirty_snapshots.is_empty() {
             // Without herdr-core and with no unsaved editors, quit immediately.
-            self.core.update(cx, |core, _| core.stop_all_port_forwards());
+            // `cx.on_app_quit` reaps port forwards asynchronously off the main thread.
             cx.quit();
             return;
         }
@@ -2196,8 +2190,7 @@ impl AppView {
                 if edited_during_notify {
                     continue;
                 }
-                core_entity.update(cx, |core, cx| {
-                    core.stop_all_port_forwards();
+                core_entity.update(cx, |_, cx| {
                     cx.quit();
                 });
                 return;

@@ -273,11 +273,17 @@ the host's herdr-core via `HC_TERMINAL_SOCKET`, stores its data under
     `browser_eval`, `browser_close`, `browser_forward`, `browser_forwards`,
     `browser_unforward`) and matching `tempest browser …` CLI commands: relayed
     over the existing `herdr-core` link via short-lived docs
-    (`tempest-brq-<id>` / `tempest-brp-<id>`, chunked when > 700 KiB) and the
-    calling terminal's `tempest.browser-rpc` label (giving `Tempest.app`
-    transport-verified machine + terminal + worktree identity without opening
-    any extra socket or reverse tunnel). Loopback URLs automatically set up or
-    reuse a port forward from the worktree's host.
+    (`tempest-brq-<id>` / `tempest-brp-<id>`, with escape-safe JSON chunking
+    bounded below `herdr-core`'s 1 MiB doc cap) and the calling terminal's
+    `tempest.browser-rpc` label without opening any extra socket or reverse
+    tunnel. Every host terminal or agent launched by Tempest receives a
+    Mac-minted per-terminal capability in `TEMPEST_BROWSER_TOKEN`
+    (`<grant_id>.<secret>`, held only in process `env`, never in `hc` labels or
+    docs); requests carry a single-use `HMAC-SHA256` over `(req_id, payload)`
+    with replay protection and target-pinned response publication so neither a
+    sibling worktree on the same host core nor a machine alias rebind can cross
+    boundaries. Loopback URLs automatically set up or reuse a port forward from
+    the worktree's host.
 - **Refused with a clear error (`unsupported_on_host`)**:
   - `list_repos`, `list_worktrees` (`list_workspaces`), `create_worktree`
     (`create_workspace`): host folders are opened individually and have no
@@ -293,17 +299,27 @@ supervises the user's own `ssh -N -L` to `Machine.target` off the main thread
 (`tempest-core::port_forward`, `tempest-app/src/app_view/port_forwards.rs`):
 
 - **No listening socket in `Tempest.app`**: `ssh` itself owns the local
-  listener, invoked with `-N -T -o BatchMode=yes -o ExitOnForwardFailure=yes
-  -o GatewayPorts=no -o ControlMaster=no -o ControlPath=none -o ControlPersist=no
-  -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o ConnectTimeout=10
-  -o LogLevel=DEBUG1` and explicit loopback forwards `-L 127.0.0.1:<local>:127.0.0.1:<remote>`
+  listener, invoked in its own process group with `-N -T -o BatchMode=yes
+  -o ExitOnForwardFailure=yes -o GatewayPorts=no -o ControlMaster=no
+  -o ControlPath=none -o ControlPersist=no -o ServerAliveInterval=15
+  -o ServerAliveCountMax=3 -o ConnectTimeout=10 -o LogLevel=DEBUG2` and
+  explicit loopback forwards `-L 127.0.0.1:<local>:127.0.0.1:<remote>`
   (plus `-L [::1]:<local>:127.0.0.1:<remote>` when IPv6 loopback is available).
   Local port probing uses short non-listening `connect()` checks before letting
-  `ssh` bind authoritatively, and readiness waits for `ssh`'s own
-  `Local forwarding listening on 127.0.0.1 port <local>.` + `Entering interactive session.`
-  markers so a pre-existing Mac listener can never be mistaken for our tunnel.
-  The remote target is always `127.0.0.1:<port>` on the host — never another
-  host on the remote network.
+  `ssh` bind authoritatively; readiness confirms our child bound `127.0.0.1`
+  (and records whether `::1` actually bound) and waits for an affirmative
+  `open confirm` vs `open failed` / `administratively prohibited` channel
+  decision on a probe connection. The remote target is always `127.0.0.1:<port>`
+  on the host — never another host on the remote network.
+- **WebKit loopback confinement**: host-worktree isolated agent tabs (and
+  forwarded host tabs) confine ALL loopback and unspecified addresses (including
+  alternative IPv4/IPv6/decimal/hex/octal/mapped spellings, even under
+  `OriginPolicy::Any`) strictly to that worktree's confirmed active
+  `(family, port)` listeners, enforced across main frames, subframes, redirects,
+  and subresources (`fetch`, XHR, images, scripts, WebSockets) via both
+  `WKNavigationDelegate` and `WKContentRuleList`. Grants are revoked before
+  teardown, and both ordinary and persistent isolated host tabs persist logical
+  remote URLs and restore blank with the **Forward & Open** banner.
 - **Local port choice**: prefers `remote_port` so `localhost:3000` stays
   consistent in links and redirects; if taken on this Mac or claimed by another
   forward, picks a free unprivileged port (`>= 1024`) and surfaces the remapping

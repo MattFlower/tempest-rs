@@ -13,7 +13,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use tempest_core::port_forward::ForwardError;
-use tempest_core::port_forward::ssh::{SshForwardConfig, SshTunnel};
+use tempest_core::port_forward::ssh::{SshForwardConfig, SshTunnel, TunnelProcessTracker};
 
 struct ScratchSshd {
     port: u16,
@@ -312,6 +312,53 @@ fn forwards_http_over_real_ssh_and_classifies_errors() {
         "expected LocalPortTaken, got: {err:?}"
     );
     drop(blocker);
+
+    // 5. IPv4-only tunnel reports `ipv6_bound == false` and only binds 127.0.0.1.
+    let v4_local = free_loopback_port();
+    let mut cfg_v4 = sshd.config_for(v4_local, remote_port);
+    cfg_v4.bind_ipv6 = false;
+    let tracker = Arc::new(TunnelProcessTracker::new());
+    let v4_tunnel = SshTunnel::start_cancellable(
+        "scratch-host",
+        &cfg_v4,
+        Duration::from_secs(10),
+        Arc::new(AtomicBool::new(false)),
+        Some(Arc::clone(&tracker)),
+    )
+    .expect("IPv4-only tunnel should start");
+    assert!(!v4_tunnel.ipv6_bound, "IPv4-only tunnel must not claim ipv6_bound");
+    assert_eq!(tracker.active_count(), 1);
+    drop(v4_tunnel);
+    assert_eq!(tracker.active_count(), 0, "dropping tunnel must unregister its PID");
+
+    // 6. Cancelling during startup aborts cleanly and leaves zero tracked children.
+    let slow_cancel = Arc::new(AtomicBool::new(false));
+    let cancel_trigger = Arc::clone(&slow_cancel);
+    let cancel_tracker = Arc::new(TunnelProcessTracker::new());
+    let cancel_local = free_loopback_port();
+    let mut cfg_slow = sshd.config_for(cancel_local, remote_port);
+    // Use ProxyCommand sleep so ssh stays mid-handshake until cancelled.
+    cfg_slow.extra_args.push("-o".into());
+    cfg_slow.extra_args.push("ProxyCommand=sleep 30".into());
+    let trigger_thread = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(120));
+        cancel_trigger.store(true, Ordering::Release);
+    });
+    let cancel_err = SshTunnel::start_cancellable(
+        "scratch-host",
+        &cfg_slow,
+        Duration::from_secs(10),
+        slow_cancel,
+        Some(Arc::clone(&cancel_tracker)),
+    )
+    .err()
+    .expect("cancelled startup must return Cancelled");
+    let _ = trigger_thread.join();
+    assert!(
+        matches!(cancel_err, ForwardError::Cancelled),
+        "expected Cancelled, got: {cancel_err:?}"
+    );
+    assert_eq!(cancel_tracker.active_count(), 0, "cancelled startup must reap child");
 
     stop_server.store(true, Ordering::Relaxed);
     let _ = server_thread.join();

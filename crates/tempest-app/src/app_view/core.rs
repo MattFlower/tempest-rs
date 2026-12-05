@@ -371,10 +371,15 @@ pub(crate) struct AppCore {
     pub(super) port_forward_handles:
         Arc<Mutex<HashMap<String, Box<dyn super::port_forwards::PortForwardHandle>>>>,
     pub(super) port_forward_backend: Arc<dyn super::port_forwards::PortForwardBackend>,
+    pub(super) port_forward_tracker: Arc<tempest_core::port_forward::ssh::TunnelProcessTracker>,
+    pub(super) port_forward_start_cancels:
+        HashMap<String, (u64, Arc<std::sync::atomic::AtomicBool>)>,
+    pub(super) port_forward_stopping: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>,
     #[allow(clippy::type_complexity)]
     pub(super) port_forward_waiters: HashMap<
         String,
         Vec<(
+            u64,
             futures::channel::oneshot::Sender<
                 Result<
                     (tempest_core::port_forward::PortForward, bool),
@@ -386,8 +391,15 @@ pub(crate) struct AppCore {
     >,
     pub(super) port_forward_reconnect_attempts: HashMap<String, u32>,
     pub(super) port_forward_grace: Duration,
+    /// Mac-minted per-terminal capabilities for remote SSH host browser RPCs,
+    /// keyed by public `grant_id`.
+    pub(super) remote_browser_grants: HashMap<String, super::port_forwards::RemoteBrowserGrant>,
     pub(super) remote_browser_rpc_seen: HashMap<String, std::collections::VecDeque<String>>,
-    pub(super) remote_browser_rpc_cancel: HashMap<String, Vec<Arc<std::sync::atomic::AtomicBool>>>,
+    pub(super) remote_browser_rpc_cancel:
+        HashMap<String, HashMap<String, Arc<std::sync::atomic::AtomicBool>>>,
+    /// Recent response docs written to remote host cores `(req_id, chunk_count, created_at)`
+    /// so abandoned/timed-out callers' response docs are swept cleanly.
+    pub(super) remote_browser_rpc_responses: HashMap<String, Vec<(String, usize, Instant)>>,
     pub(super) phone: super::phone::Phone,
     pub(super) core_install_declined: bool,
     pub(super) updates: updates::Updates,
@@ -647,11 +659,18 @@ impl AppCore {
             port_forwards: tempest_core::port_forward::PortForwardTable::new(),
             port_forward_handles: Arc::new(Mutex::new(HashMap::new())),
             port_forward_backend: Arc::new(super::port_forwards::SshPortForwardBackend),
+            port_forward_tracker: Arc::new(
+                tempest_core::port_forward::ssh::TunnelProcessTracker::new(),
+            ),
+            port_forward_start_cancels: HashMap::new(),
+            port_forward_stopping: Arc::new(Mutex::new(Vec::new())),
             port_forward_waiters: HashMap::new(),
             port_forward_reconnect_attempts: HashMap::new(),
             port_forward_grace: tempest_core::port_forward::DEFAULT_GRACE_PERIOD,
+            remote_browser_grants: HashMap::new(),
             remote_browser_rpc_seen: HashMap::new(),
             remote_browser_rpc_cancel: HashMap::new(),
+            remote_browser_rpc_responses: HashMap::new(),
             phone: Default::default(),
             core_install_declined: false,
             updates: updates::Updates::default(),
@@ -1544,17 +1563,14 @@ impl AppCore {
         let Some((handle, view)) =
             self.active_or_first_window().map(|w| (w.handle, w.view.clone()))
         else {
-            self.stop_all_port_forwards();
             cx.quit();
             return;
         };
-        let core_entity = cx.entity().downgrade();
         cx.defer(move |cx| {
             let asked = handle.update(cx, |_, window, cx| {
                 let _ = view.update(cx, |view, cx| view.request_quit(window, cx));
             });
             if asked.is_err() {
-                let _ = core_entity.update(cx, |core, _| core.stop_all_port_forwards());
                 cx.quit();
             }
         });
@@ -2409,7 +2425,9 @@ impl AppCore {
             let comments_save = this.diff_comments_for_quit();
             let stop = (this.sessions_on_quit == SessionsOnQuit::Stop).then(|| this.host.clone());
             let swap = this.update_swap_on_quit();
+            let stop_forwards = this.take_port_forwards_for_quit();
             cx.background_executor().spawn(async move {
+                let forwards_thread = std::thread::spawn(stop_forwards);
                 if let Some(swap) = swap {
                     let log = tempest_core::update::swap_log();
                     let started = log
@@ -2439,6 +2457,7 @@ impl AppCore {
                 if let Some(servers) = servers {
                     let _ = servers.join();
                 }
+                let _ = forwards_thread.join();
             })
         })
         .detach();
@@ -3121,6 +3140,6 @@ impl AppCore {
 
 impl Drop for AppCore {
     fn drop(&mut self) {
-        self.stop_all_port_forwards();
+        self.kill_port_forwards_on_drop();
     }
 }

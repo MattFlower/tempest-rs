@@ -80,10 +80,13 @@ pub enum CodeReviewEvent {
     ShowWorktree(String),
     /// Make a worktree for reviewing a pull request of this repository.
     CheckOut { repo_id: String, slug: String, number: u64 },
-    /// Ask an agent in the pull request's worktree. The session already
-    /// started for this pull request (`pr`, as `review_sessions::pr_key`
-    /// makes it) is sent `follow_up`, or resumed with it; a new one, or
-    /// any when `fresh`, is started with `prompt`.
+    /// Ask an agent in the pull request's worktree. When `link_session` is
+    /// true, the session already started for this pull request (`pr`, as
+    /// `review_sessions::pr_key` makes it) is sent `follow_up`, or resumed
+    /// with it, and any new session becomes the pull request's linked
+    /// session. When `fresh` is true a new session always starts with
+    /// `prompt`; when `link_session` is false it neither reuses nor replaces
+    /// the pull request's linked session.
     AskAgent {
         worktree: String,
         kind: PaneTabKind,
@@ -92,6 +95,7 @@ pub enum CodeReviewEvent {
         prompt: String,
         follow_up: String,
         fresh: bool,
+        link_session: bool,
     },
     /// Open a file from the PR's local worktree in Tempest's editor.
     OpenFile { worktree: String, path: String, line: Option<usize> },
@@ -3182,6 +3186,7 @@ impl CodeReviewView {
                                     prompt,
                                     follow_up,
                                     fresh: this.ask_fresh,
+                                    link_session: true,
                                 });
                             })),
                     );

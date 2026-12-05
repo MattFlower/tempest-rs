@@ -257,6 +257,9 @@ pub enum ContainedFileBytes {
         executable: bool,
         /// Raw POSIX permission bits (`st_mode & 0o777`) on Unix.
         mode: Option<u32>,
+        /// Owning POSIX group ID (`st_gid`) on Unix, captured so group-scoped
+        /// private files (e.g. `0640`) never change group on external staging.
+        gid: Option<u32>,
     },
     /// Confirmed absent (`NotFound`) under an ancestor inside the worktree.
     NotFound,
@@ -435,6 +438,7 @@ fn read_contained_regular_file_bytes_inner(
         // while preserving the full 9-bit POSIX mode so whole-file untracked
         // discard backups can restore private permissions (e.g. `0600`).
         let raw_mode = meta.permissions().mode() & 0o777;
+        let raw_gid = std::os::unix::fs::MetadataExt::gid(&meta);
         let executable = raw_mode & 0o100 != 0;
         let mut buf = Vec::with_capacity((meta.len() as usize).min(max_bytes as usize));
         file.take(max_bytes + 1)
@@ -446,7 +450,12 @@ fn read_contained_regular_file_bytes_inner(
                 (max_bytes / (1024 * 1024)).max(1)
             ));
         }
-        Ok(ContainedFileBytes::Contents { bytes: buf, executable, mode: Some(raw_mode) })
+        Ok(ContainedFileBytes::Contents {
+            bytes: buf,
+            executable,
+            mode: Some(raw_mode),
+            gid: Some(raw_gid),
+        })
     }
 
     #[cfg(not(unix))]
@@ -489,7 +498,12 @@ fn read_contained_regular_file_bytes_inner(
                         (max_bytes / (1024 * 1024)).max(1)
                     ));
                 }
-                Ok(ContainedFileBytes::Contents { bytes: buf, executable: false, mode: None })
+                Ok(ContainedFileBytes::Contents {
+                    bytes: buf,
+                    executable: false,
+                    mode: None,
+                    gid: None,
+                })
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 Ok(ContainedFileBytes::NotFound)
@@ -611,6 +625,15 @@ pub fn set_contained_regular_file_mode(
         let _ = (worktree, rel_path, mode);
         Ok(())
     }
+}
+
+/// True if `mode` grants any permission bit to `group` that is NOT also
+/// granted to `other` (meaning changing the inode's `st_gid` could disclose
+/// or alter access to the wrong group, e.g. `0640` or `0750`).
+pub fn group_bits_affect_access(mode: u32) -> bool {
+    let g = (mode >> 3) & 0o7;
+    let o = mode & 0o7;
+    (g & !o) != 0
 }
 
 /// True if `component` is a Git or Jujutsu metadata directory name or a
@@ -921,6 +944,7 @@ pub fn write_contained_exclusive_file_with_mode(
     rel_path: &str,
     bytes: &[u8],
     mode: u32,
+    expected_gid: Option<u32>,
 ) -> Result<(), std::io::Error> {
     use std::io::{Error, ErrorKind, Write as _};
 
@@ -1042,6 +1066,33 @@ pub fn write_contained_exclusive_file_with_mode(
         let prep_res = (|| -> std::io::Result<()> {
             tmp_file.write_all(bytes)?;
             let target_mode = (mode & 0o777) as libc::mode_t;
+            if group_bits_affect_access(mode) {
+                let required_gid = expected_gid.unwrap_or(dst_st.st_gid);
+                let mut tmp_st: libc::stat = unsafe { std::mem::zeroed() };
+                if unsafe { libc::fstat(tmp_file.as_raw_fd(), &mut tmp_st) } != 0 {
+                    return Err(Error::last_os_error());
+                }
+                if tmp_st.st_gid != required_gid {
+                    // Best-effort fchown to the required group; re-fstat and fail
+                    // closed if the staged inode still belongs to a different group.
+                    unsafe {
+                        libc::fchown(
+                            tmp_file.as_raw_fd(),
+                            (!0u32) as libc::uid_t,
+                            required_gid as libc::gid_t,
+                        );
+                    }
+                    if unsafe { libc::fstat(tmp_file.as_raw_fd(), &mut tmp_st) } != 0 {
+                        return Err(Error::last_os_error());
+                    }
+                    if tmp_st.st_gid != required_gid {
+                        return Err(Error::new(
+                            ErrorKind::PermissionDenied,
+                            "Refusing to publish group-accessible file because staging group does not match required group.",
+                        ));
+                    }
+                }
+            }
             // SAFETY: `tmp_file` is our newly created private regular file descriptor.
             if unsafe { libc::fchmod(tmp_file.as_raw_fd(), target_mode) } != 0 {
                 return Err(Error::last_os_error());
@@ -1090,7 +1141,7 @@ pub fn write_contained_exclusive_file_with_mode(
 
     #[cfg(not(unix))]
     {
-        let _ = mode;
+        let _ = (mode, expected_gid);
         let full = worktree.join(rel);
         if let Some(parent) = full.parent() {
             std::fs::create_dir_all(parent)?;

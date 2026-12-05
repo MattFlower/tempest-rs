@@ -2736,6 +2736,116 @@ while True:
         "ID-only CLI/MCP rebind must transmit ZERO payload bytes to far2"
     );
 
+    // 3c. Rebind BETWEEN ID lookup (`self.agent`) and machine-ID lookup
+    //     (`machine_id_for_address`) on an ID-only send: even though `far2`
+    //     passes the core handshake, Phase 1 `VERIFY` fails on `far2` BEFORE
+    //     Phase 2 `BODY` is ever sent — asserting ZERO message body bytes on `far2`!
+    scratch.client.remove_machine(machine).unwrap();
+    scratch
+        .client
+        .add_machine_via(&format!("sh {}", link1.display()), machine, Some(&far1_name))
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !scratch.client.machines().unwrap().iter().any(|m| m.name == machine && m.is_connected())
+    {
+        assert!(Instant::now() < deadline, "far1 never reconnected before step 3c");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let mid_lookup_secret = "MID_LOOKUP_SECRET_LINE_1\nMID_LOOKUP_SECRET_PAYLOAD_777";
+    let mid_lookup_secret_b64 =
+        tempest_core::companion::store::base64_encode(mid_lookup_secret.as_bytes());
+    let hook_client_mid = scratch.client.clone();
+    let link2_cmd_mid = format!("sh {}", link2.display());
+    let far2_name_mid = far2_name.clone();
+    ctrl.set_before_machine_id_lookup_hook(Some(std::sync::Arc::new(move || {
+        hook_client_mid.remove_machine(machine).unwrap();
+        hook_client_mid.add_machine_via(&link2_cmd_mid, machine, Some(&far2_name_mid)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !hook_client_mid
+            .machines()
+            .unwrap()
+            .iter()
+            .any(|m| m.name == machine && m.is_connected())
+        {
+            assert!(Instant::now() < deadline, "far2 never connected in mid-lookup hook");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    })));
+    let mid_lookup_err = ctrl
+        .send(SendMessageParams {
+            target_id: drop_id.to_owned(),
+            message: mid_lookup_secret.to_owned(),
+            no_header: true,
+            ..Default::default()
+        })
+        .unwrap_err();
+    ctrl.set_before_machine_id_lookup_hook(None);
+    assert!(
+        matches!(mid_lookup_err.code.as_str(), "target_changed" | "agent_not_running"),
+        "expected refusal on mid-lookup rebind, got: {mid_lookup_err:?}"
+    );
+    let wire_after_mid = String::from_utf8_lossy(&std::fs::read(&wire_log).unwrap()).into_owned();
+    assert!(
+        !wire_after_mid.contains("MID_LOOKUP_SECRET_LINE_1")
+            && !wire_after_mid.contains("MID_LOOKUP_SECRET_PAYLOAD_777")
+            && !wire_after_mid.contains(&mid_lookup_secret_b64),
+        "rebind between ID lookup and machine-ID lookup must transmit ZERO body bytes to far2!"
+    );
+
+    // 3d. Rebind AFTER remote `ACK:OK;` and BEFORE post-send bookkeeping:
+    //     sender label is already stamped on `far1` (never `far2`), and the
+    //     inbox record must be written under `far1`'s verified `core_id` key!
+    scratch.client.remove_machine(machine).unwrap();
+    scratch
+        .client
+        .add_machine_via(&format!("sh {}", link1.display()), machine, Some(&far1_name))
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !scratch.client.machines().unwrap().iter().any(|m| m.name == machine && m.is_connected())
+    {
+        assert!(Instant::now() < deadline, "far1 never reconnected before step 3d");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let post_ack_msg = "POST_ACK_BOOKKEEPING_LINE_1\nPOST_ACK_BOOKKEEPING_LINE_2";
+    let hook_client_ack = scratch.client.clone();
+    let link2_cmd_ack = format!("sh {}", link2.display());
+    let far2_name_ack = far2_name.clone();
+    ctrl.set_after_remote_ack_hook(Some(std::sync::Arc::new(move || {
+        hook_client_ack.remove_machine(machine).unwrap();
+        hook_client_ack.add_machine_via(&link2_cmd_ack, machine, Some(&far2_name_ack)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !hook_client_ack
+            .machines()
+            .unwrap()
+            .iter()
+            .any(|m| m.name == machine && m.is_connected())
+        {
+            assert!(Instant::now() < deadline, "far2 never connected in post-ack hook");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    })));
+    ctrl.send(SendMessageParams {
+        target_id: drop_id.to_owned(),
+        message: post_ack_msg.to_owned(),
+        no_header: true,
+        ..Default::default()
+    })
+    .expect("post-ack rebind should still complete delivery cleanly");
+    ctrl.set_after_remote_ack_hook(None);
+    let far1_inbox_key = tempest_control::inbox::scoped_key(&tempest_control::inbox::InboxScope {
+        agent_id: drop_id,
+        worktree: &remote_worktree,
+        address: &drop_term.address,
+        machine_id: Some(&far1_machine.id),
+        instance: Some(drop_inst),
+        created_ms: drop_term.created_ms,
+    });
+    let far1_inbox_msgs = tempest_control::inbox::read(&paths, &far1_inbox_key);
+    assert!(
+        far1_inbox_msgs.iter().any(|m| m.text == post_ack_msg),
+        "post-ack bookkeeping must record under far1's verified core_id inbox key: {far1_inbox_msgs:?}"
+    );
+
     // 4. Rebind AFTER helper creation and BEFORE `attach_checked`, with a LIVE
     //    decoy terminal at the EXACT SAME short address on `far2`: cleanup
     //    must NEVER call `hc.kill` by mutable alias/tN, so the live decoy

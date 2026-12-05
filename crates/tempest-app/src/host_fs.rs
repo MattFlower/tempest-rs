@@ -19,7 +19,7 @@ use parking_lot::{Mutex, RwLock};
 use serde_json::{Value, json};
 use tempest_core::companion::store::{base64_decode, base64_encode};
 use tempest_core::diff_comments::{
-    ContainedFileBytes, ContainedFileRead, is_protected_vcs_component,
+    ContainedFileBytes, ContainedFileRead, group_bits_affect_access, is_protected_vcs_component,
 };
 use tempest_core::file_tree::{self, DirEntry, FsError};
 use tempest_core::files::MAX_FILES;
@@ -269,7 +269,7 @@ def create_private_stage_dir(root_fd, real_wt, dst_dev):
         os.close(gfd)
     raise PermissionError("No VCS-invisible same-filesystem staging directory available.")
 
-def write_exclusive_with_mode(root_path, rel_path, data, mode):
+def write_exclusive_with_mode(root_path, rel_path, data, mode, expected_gid):
     parts = rel_path.split("/")
     if not parts or any(p in ("", ".", "..") or "\x00" in p or is_protected_vcs_component(p) for p in parts):
         raise ValueError("Refusing unsafe or protected VCS metadata path.")
@@ -296,7 +296,8 @@ def write_exclusive_with_mode(root_path, rel_path, data, mode):
                     raise
             os.close(cur)
             cur = nxt
-        dst_dev = os.fstat(cur).st_dev
+        dst_st = os.fstat(cur)
+        dst_dev = dst_st.st_dev
         stage_parent_fd, stage_name, stage_fd = create_private_stage_dir(root_fd, root_path, dst_dev)
         leaf = parts[-1]
         tmp_name = f"restore-{uuid.uuid4().hex[:12]}.tmp"
@@ -311,7 +312,18 @@ def write_exclusive_with_mode(root_path, rel_path, data, mode):
                 if n <= 0:
                     raise OSError("short write")
                 written += n
-            os.fchmod(fd, mode & 0o777)
+            mode_clean = mode & 0o777
+            if (((mode_clean >> 3) & 0o7) & ~(mode_clean & 0o7)) != 0:
+                req_gid = int(expected_gid) if expected_gid is not None else dst_st.st_gid
+                cur_gid = os.fstat(fd).st_gid
+                if cur_gid != req_gid:
+                    try:
+                        os.fchown(fd, -1, req_gid)
+                    except OSError:
+                        pass
+                    if os.fstat(fd).st_gid != req_gid:
+                        raise PermissionError("Refusing to publish group-accessible file because staging group does not match required group.")
+            os.fchmod(fd, mode_clean)
             os.fsync(fd)
             try:
                 os.link(tmp_name, leaf, src_dir_fd=stage_fd, dst_dir_fd=cur)
@@ -400,6 +412,7 @@ try:
     worktree = meta.get("worktree") or ""
     file_path = meta.get("file_path") or ""
     exclusive_mode = meta.get("exclusive_mode")
+    exclusive_gid = meta.get("exclusive_gid")
 
     if not worktree or not os.path.isabs(worktree):
         emit("ACK:ERR:vcs_error:Invalid remote worktree path.;")
@@ -445,7 +458,7 @@ try:
             emit(f"ACK:ERR:vcs_error:{clean_msg(tracked.stderr.decode('utf-8', 'replace') or 'git ls-files failed')};")
             sys.exit(0)
         mode_int = int(exclusive_mode) & 0o777
-        if not write_exclusive_with_mode(real_wt, file_path, body, mode_int):
+        if not write_exclusive_with_mode(real_wt, file_path, body, mode_int, exclusive_gid):
             emit("ACK:ERR:does_not_apply:File already exists in the working tree.;")
             sys.exit(0)
         emit(f"ACK:OK:{mode_int:04o};")
@@ -672,7 +685,7 @@ def read_contained_file(root_path, rel_path, max_bytes):
                 nxt = os.open(d, O_DIR | O_NOF, dir_fd=cur)
             except OSError as e:
                 if e.errno == errno.ENOENT:
-                    return False, b"", None
+                    return False, b"", None, None
                 if e.errno in (errno.ELOOP, errno.ENOTDIR):
                     raise ValueError("Refusing to read through a symbolic link.")
                 raise
@@ -682,7 +695,7 @@ def read_contained_file(root_path, rel_path, max_bytes):
             fd = os.open(parts[-1], os.O_RDONLY | O_NOF | O_NONB | O_CLO, dir_fd=cur)
         except OSError as e:
             if e.errno == errno.ENOENT:
-                return False, b"", None
+                return False, b"", None, None
             if e.errno == errno.ELOOP:
                 raise ValueError("Refusing to read through a symbolic link.")
             raise
@@ -702,7 +715,7 @@ def read_contained_file(root_path, rel_path, max_bytes):
                 if total > max_bytes:
                     raise ValueError(f"{rel_path} is too large to diff.")
                 chunks.append(b)
-            return True, b"".join(chunks), st.st_mode & 0o777
+            return True, b"".join(chunks), st.st_mode & 0o777, st.st_gid
         finally:
             os.close(fd)
     finally:
@@ -742,7 +755,7 @@ try:
         emit("READ_ERR:Remote folder is not the Git repository root.;")
         sys.exit(0)
 
-    found, file_bytes, mode = read_contained_file(real_wt, file_path, max_bytes)
+    found, file_bytes, mode, gid = read_contained_file(real_wt, file_path, max_bytes)
     if untracked:
         st_res = run_git(real_wt, ["status", "--porcelain=v2", "--untracked-files=all", "-z", "--", file_path])
         if st_res.returncode != 0:
@@ -777,6 +790,7 @@ try:
             "attr_z_b64": base64.b64encode(attr_res.stdout).decode("ascii"),
             "bytes_b64": base64.b64encode(file_bytes).decode("ascii") if found else "",
             "mode": mode,
+            "gid": gid,
             "raw_hash": raw_hash,
             "clean_hash": clean_hash,
             "lf_hash": lf_hash,
@@ -1578,7 +1592,6 @@ pub struct RemoteGit {
     machine: String,
     worktree: String,
     verified_root: Arc<Mutex<bool>>,
-    pinned_machine_id: Arc<Mutex<Option<String>>>,
     #[cfg(test)]
     before_remote_restore_hook: TestRestoreHook,
     #[cfg(test)]
@@ -1596,7 +1609,6 @@ impl RemoteGit {
             machine: machine.into(),
             worktree: worktree.into(),
             verified_root: Arc::new(Mutex::new(false)),
-            pinned_machine_id: Arc::new(Mutex::new(None)),
             #[cfg(test)]
             before_remote_restore_hook: Arc::new(Mutex::new(None)),
             #[cfg(test)]
@@ -1645,7 +1657,6 @@ impl RemoteGit {
     pub fn rebind_client(&self, client: HcClient) {
         *self.client.write() = client;
         *self.verified_root.lock() = false;
-        *self.pinned_machine_id.lock() = None;
     }
 
     pub(crate) fn client(&self) -> HcClient {
@@ -1714,15 +1725,6 @@ impl RemoteGit {
             )));
         }
         *self.verified_root.lock() = true;
-        if self.pinned_machine_id.lock().is_none()
-            && let Some(mid) = self.client().machines().ok().and_then(|list| {
-                list.into_iter()
-                    .find(|m| m.name == self.machine && m.is_connected() && !m.id.is_empty())
-                    .map(|m| m.id)
-            })
-        {
-            *self.pinned_machine_id.lock() = Some(mid);
-        }
         Ok(())
     }
 
@@ -1790,7 +1792,13 @@ impl RemoteGit {
     fn discard_hunk_atomic_inner(
         &self,
         req: &HunkActionRequest<'_>,
+        expected_machine_id: Option<&str>,
     ) -> Result<HunkActionResult, HunkActionError> {
+        let Some(expected_id) = expected_machine_id.filter(|s| !s.is_empty()) else {
+            return Err(HunkActionError::vcs(
+                "Missing verified SSH host identity for this diff; refresh and try again.",
+            ));
+        };
         let Some(backup_dir) = req.backup_dir else {
             return Err(HunkActionError::vcs(
                 "Cannot discard without a backup directory configured.",
@@ -1806,7 +1814,6 @@ impl RemoteGit {
             hook();
         }
 
-        let pinned_id = self.pinned_machine_id.lock().clone();
         let nonce = uuid::Uuid::new_v4().simple().to_string();
         let client = self.client();
         let helper = client
@@ -1883,9 +1890,7 @@ impl RemoteGit {
             }
         };
 
-        if let Some(expected_id) = pinned_id.as_deref()
-            && core_id != expected_id
-        {
+        if core_id != expected_id {
             let _ = stream.write_checked(b"ABORT\n");
             stream.detach();
             return Err(HunkActionError::vcs(format!(
@@ -1965,6 +1970,7 @@ impl RemoteGit {
                 let bytes = base64_decode(resp["bytes_b64"].as_str().unwrap_or_default())
                     .unwrap_or_default();
                 let mode = resp["mode"].as_u64().map(|m| (m as u32) & 0o777);
+                let gid = resp["gid"].as_u64().map(|g| g as u32);
                 let executable = mode.is_some_and(|m| m & 0o100 != 0);
                 let git_mode = if executable { "100755" } else { "100644" };
                 let attr_z = base64_decode(resp["attr_z_b64"].as_str().unwrap_or_default())
@@ -1976,6 +1982,10 @@ impl RemoteGit {
                     resp["lf_hash"].as_str().unwrap_or_default(),
                 );
                 build_untracked_file_patch_with_unix_mode(req.path, &bytes, git_mode, mode, &attrs)
+                    .map(|mut parsed| {
+                        parsed.untracked_unix_gid = gid;
+                        parsed
+                    })
             }
         } else {
             let diff_bytes =
@@ -2042,10 +2052,16 @@ impl RemoteGit {
         };
         let original_mode =
             if built.removes_whole_untracked_file { live.untracked_unix_mode } else { None };
+        let original_gid = if original_mode.is_some_and(group_bits_affect_access) {
+            live.untracked_unix_gid
+        } else {
+            None
+        };
         let patch_sha256 = compute_discard_backup_digest(
             req.worktree_label,
             Some(&core_id),
             original_mode,
+            original_gid,
             &built.bytes,
         );
         let backup_path = match save_discard_backup_with_options(
@@ -2058,6 +2074,7 @@ impl RemoteGit {
                 added: built.added,
                 removed: built.removed,
                 original_mode,
+                original_gid,
             },
         ) {
             Ok(path) => path,
@@ -2197,6 +2214,7 @@ impl GitHost for RemoteGit {
                     bytes: out.stdout[4..].to_vec(),
                     executable,
                     mode: Some(raw_mode),
+                    gid: None,
                 })
             }
             Some(2) => Ok(ContainedFileBytes::NotFound),
@@ -2326,14 +2344,32 @@ impl GitHost for RemoteGit {
         }
     }
 
+    fn current_machine_id(&self) -> Result<Option<String>, VcsError> {
+        let machines = self
+            .client()
+            .machines()
+            .map_err(|error| VcsError::new(hc_error(&self.machine, error)))?;
+        let Some(found) = machines
+            .into_iter()
+            .find(|m| m.name == self.machine && m.is_connected() && !m.id.is_empty())
+        else {
+            return Err(VcsError::new(format!(
+                "Could not verify SSH host identity for {}.",
+                self.machine
+            )));
+        };
+        Ok(Some(found.id))
+    }
+
     fn discard_hunk_atomic(
         &self,
         req: &HunkActionRequest<'_>,
+        expected_machine_id: Option<&str>,
     ) -> Option<Result<HunkActionResult, HunkActionError>> {
         if req.action != HunkAction::Discard || req.staged {
             return None;
         }
-        Some(self.discard_hunk_atomic_inner(req))
+        Some(self.discard_hunk_atomic_inner(req, expected_machine_id))
     }
 
     fn restore_patch_atomic(
@@ -2357,9 +2393,9 @@ impl GitHost for RemoteGit {
                 "Refusing to restore into protected VCS metadata path: {relative}"
             )));
         }
-        let (body_bytes, exclusive_mode) = match spec.exclusive_new_file {
-            Some((bytes, mode)) => (bytes, Some(mode & 0o777)),
-            None => (spec.patch_bytes, None),
+        let (body_bytes, exclusive_mode, exclusive_gid) = match spec.exclusive_new_file {
+            Some((bytes, mode, gid)) => (bytes, Some(mode & 0o777), gid),
+            None => (spec.patch_bytes, None, None),
         };
         if body_bytes.len() > MAX_REMOTE_BYTES {
             return Err(RestoreDiscardError::Vcs(VcsError::new(
@@ -2371,6 +2407,7 @@ impl GitHost for RemoteGit {
             "worktree": self.worktree,
             "file_path": relative,
             "exclusive_mode": exclusive_mode,
+            "exclusive_gid": exclusive_gid,
         })
         .to_string();
         let wire_line = format!(
@@ -3637,18 +3674,21 @@ mod tests {
         let host_label = tempest_core::hosts::host_path(&host.machine, &repo_str).unwrap();
         let pre_discard = changes.file_patch("notes.txt", None, false, false).unwrap();
         let discard_res = changes
-            .apply_hunk_action(&tempest_core::vcs::git_changes::HunkActionRequest {
-                path: "notes.txt",
-                old_path: None,
-                staged: false,
-                untracked: false,
-                hunk_index: 0,
-                selected_lines: None,
-                action: tempest_core::vcs::git_patch::HunkAction::Discard,
-                expected_fingerprint: &pre_discard.fingerprint,
-                backup_dir: Some(backups.path()),
-                worktree_label: &host_label,
-            })
+            .apply_hunk_action_with_machine(
+                &tempest_core::vcs::git_changes::HunkActionRequest {
+                    path: "notes.txt",
+                    old_path: None,
+                    staged: false,
+                    untracked: false,
+                    hunk_index: 0,
+                    selected_lines: None,
+                    action: tempest_core::vcs::git_patch::HunkAction::Discard,
+                    expected_fingerprint: &pre_discard.fingerprint,
+                    backup_dir: Some(backups.path()),
+                    worktree_label: &host_label,
+                },
+                pre_discard.source_machine_id.as_deref(),
+            )
             .unwrap();
         assert_eq!(std::fs::read_to_string(repo.join("notes.txt")).unwrap(), "one\ntwo\n");
         let backup_path = discard_res.backup_path.unwrap();
@@ -3674,18 +3714,21 @@ mod tests {
         let secret_patch = changes.file_patch("remote_secret.env", None, false, true).unwrap();
         assert_eq!(secret_patch.untracked_unix_mode, Some(0o600));
         let secret_discard = changes
-            .apply_hunk_action(&tempest_core::vcs::git_changes::HunkActionRequest {
-                path: "remote_secret.env",
-                old_path: None,
-                staged: false,
-                untracked: true,
-                hunk_index: 0,
-                selected_lines: None,
-                action: tempest_core::vcs::git_patch::HunkAction::Discard,
-                expected_fingerprint: &secret_patch.fingerprint,
-                backup_dir: Some(backups.path()),
-                worktree_label: &host_label,
-            })
+            .apply_hunk_action_with_machine(
+                &tempest_core::vcs::git_changes::HunkActionRequest {
+                    path: "remote_secret.env",
+                    old_path: None,
+                    staged: false,
+                    untracked: true,
+                    hunk_index: 0,
+                    selected_lines: None,
+                    action: tempest_core::vcs::git_patch::HunkAction::Discard,
+                    expected_fingerprint: &secret_patch.fingerprint,
+                    backup_dir: Some(backups.path()),
+                    worktree_label: &host_label,
+                },
+                secret_patch.source_machine_id.as_deref(),
+            )
             .unwrap();
         assert!(!secret_remote.exists());
         let secret_backup = secret_discard.backup_path.unwrap();
@@ -4156,7 +4199,9 @@ mod tests {
 
         // 1. Discard a modified hunk and a private `0600` untracked file on `far1`.
         let pre = changes.file_patch("notes.txt", None, false, false).unwrap();
-        let discard_mod = changes
+        assert!(pre.source_machine_id.is_some(), "remote preview must carry immutable machine_id");
+        // Missing `expected_machine_id` must fail closed BEFORE touching the network.
+        let missing_id_err = changes
             .apply_hunk_action(&tempest_core::vcs::git_changes::HunkActionRequest {
                 path: "notes.txt",
                 old_path: None,
@@ -4169,6 +4214,27 @@ mod tests {
                 backup_dir: Some(backups.path()),
                 worktree_label: &host_label,
             })
+            .unwrap_err();
+        assert!(
+            missing_id_err.to_string().contains("Missing verified SSH host identity"),
+            "missing machine_id on remote discard must fail closed: {missing_id_err}"
+        );
+        let discard_mod = changes
+            .apply_hunk_action_with_machine(
+                &tempest_core::vcs::git_changes::HunkActionRequest {
+                    path: "notes.txt",
+                    old_path: None,
+                    staged: false,
+                    untracked: false,
+                    hunk_index: 0,
+                    selected_lines: None,
+                    action: tempest_core::vcs::git_patch::HunkAction::Discard,
+                    expected_fingerprint: &pre.fingerprint,
+                    backup_dir: Some(backups.path()),
+                    worktree_label: &host_label,
+                },
+                pre.source_machine_id.as_deref(),
+            )
             .unwrap();
         let mod_backup = discard_mod.backup_path.unwrap();
         let mod_backup_text = std::fs::read_to_string(&mod_backup).unwrap();
@@ -4183,18 +4249,21 @@ mod tests {
         std::fs::set_permissions(&secret_file, std::fs::Permissions::from_mode(0o600)).unwrap();
         let sec_patch = changes.file_patch("sub/secret.key", None, false, true).unwrap();
         let discard_sec = changes
-            .apply_hunk_action(&tempest_core::vcs::git_changes::HunkActionRequest {
-                path: "sub/secret.key",
-                old_path: None,
-                staged: false,
-                untracked: true,
-                hunk_index: 0,
-                selected_lines: None,
-                action: tempest_core::vcs::git_patch::HunkAction::Discard,
-                expected_fingerprint: &sec_patch.fingerprint,
-                backup_dir: Some(backups.path()),
-                worktree_label: &host_label,
-            })
+            .apply_hunk_action_with_machine(
+                &tempest_core::vcs::git_changes::HunkActionRequest {
+                    path: "sub/secret.key",
+                    old_path: None,
+                    staged: false,
+                    untracked: true,
+                    hunk_index: 0,
+                    selected_lines: None,
+                    action: tempest_core::vcs::git_patch::HunkAction::Discard,
+                    expected_fingerprint: &sec_patch.fingerprint,
+                    backup_dir: Some(backups.path()),
+                    worktree_label: &host_label,
+                },
+                sec_patch.source_machine_id.as_deref(),
+            )
             .unwrap();
         let sec_backup = discard_sec.backup_path.unwrap();
         assert!(!secret_file.exists());
@@ -4229,18 +4298,21 @@ mod tests {
         std::fs::set_permissions(&wild_file, std::fs::Permissions::from_mode(0o600)).unwrap();
         let wild_patch = changes.file_patch("a*.txt", None, false, true).unwrap();
         let wild_discard = changes
-            .apply_hunk_action(&tempest_core::vcs::git_changes::HunkActionRequest {
-                path: "a*.txt",
-                old_path: None,
-                staged: false,
-                untracked: true,
-                hunk_index: 0,
-                selected_lines: None,
-                action: tempest_core::vcs::git_patch::HunkAction::Discard,
-                expected_fingerprint: &wild_patch.fingerprint,
-                backup_dir: Some(backups.path()),
-                worktree_label: &host_label,
-            })
+            .apply_hunk_action_with_machine(
+                &tempest_core::vcs::git_changes::HunkActionRequest {
+                    path: "a*.txt",
+                    old_path: None,
+                    staged: false,
+                    untracked: true,
+                    hunk_index: 0,
+                    selected_lines: None,
+                    action: tempest_core::vcs::git_patch::HunkAction::Discard,
+                    expected_fingerprint: &wild_patch.fingerprint,
+                    backup_dir: Some(backups.path()),
+                    worktree_label: &host_label,
+                },
+                wild_patch.source_machine_id.as_deref(),
+            )
             .unwrap();
         let wild_backup = wild_discard.backup_path.unwrap();
         assert!(!wild_file.exists());
@@ -4277,6 +4349,36 @@ mod tests {
             "expected InvalidBackup for remote .GIT alias, got {bad_remote_err:?}"
         );
         assert!(!repo.join(".git/hooks/pwn").exists());
+
+        // 2c. Group-accessible (`0640`) remote restore whose required GID differs
+        //     from the staging GID and cannot be fchowned (e.g. root GID 0 when
+        //     unprivileged) MUST fail closed without publishing the file!
+        if unsafe { libc::geteuid() } != 0 {
+            let unchownable_gid = if unsafe { libc::getegid() } == 0 { 1u32 } else { 0u32 };
+            let bad_gid_patch = format!(
+                "# Worktree: {host_label}\n# Machine-Id: {far1_machine_id}\n\
+                 # Original-Mode: 0640\n# Original-Gid: {unchownable_gid}\n\
+                 diff --git a/group_secret.env b/group_secret.env\n\
+                 new file mode 100644\n\
+                 --- /dev/null\n\
+                 +++ b/group_secret.env\n\
+                 @@ -0,0 +1 @@\n\
+                 +GROUP_SECRET=1\n"
+            );
+            let bad_gid_path = backups.path().join("1700000000011-badgid-deadbeef.patch");
+            std::fs::write(&bad_gid_path, bad_gid_patch).unwrap();
+            let gid_err = changes
+                .restore_discard_backup_for_worktree(&bad_gid_path, Some(&host_label))
+                .unwrap_err();
+            assert!(
+                matches!(gid_err, RestoreDiscardError::Vcs(_)),
+                "expected Vcs refusal for mismatched un-chownable remote group, got {gid_err:?}"
+            );
+            assert!(
+                !repo.join("group_secret.env").exists(),
+                "mismatched remote group must fail closed without publishing"
+            );
+        }
 
         // 3. Legacy remote backup missing `# Machine-Id:` fails closed BEFORE
         //    touching the network (0 wire bytes).
@@ -4403,18 +4505,21 @@ mod tests {
             }
         });
         let pre_rebind_err = changes
-            .apply_hunk_action(&tempest_core::vcs::git_changes::HunkActionRequest {
-                path: "notes.txt",
-                old_path: None,
-                staged: false,
-                untracked: false,
-                hunk_index: 0,
-                selected_lines: None,
-                action: tempest_core::vcs::git_patch::HunkAction::Discard,
-                expected_fingerprint: &discard_preview.fingerprint,
-                backup_dir: Some(mid_backups.path()),
-                worktree_label: &host_label,
-            })
+            .apply_hunk_action_with_machine(
+                &tempest_core::vcs::git_changes::HunkActionRequest {
+                    path: "notes.txt",
+                    old_path: None,
+                    staged: false,
+                    untracked: false,
+                    hunk_index: 0,
+                    selected_lines: None,
+                    action: tempest_core::vcs::git_patch::HunkAction::Discard,
+                    expected_fingerprint: &discard_preview.fingerprint,
+                    backup_dir: Some(mid_backups.path()),
+                    worktree_label: &host_label,
+                },
+                discard_preview.source_machine_id.as_deref(),
+            )
             .unwrap_err();
         assert!(
             pre_rebind_err.to_string().contains("changed"),
@@ -4447,18 +4552,21 @@ mod tests {
             }
         });
         let mid_err = changes
-            .apply_hunk_action(&tempest_core::vcs::git_changes::HunkActionRequest {
-                path: "notes.txt",
-                old_path: None,
-                staged: false,
-                untracked: false,
-                hunk_index: 0,
-                selected_lines: None,
-                action: tempest_core::vcs::git_patch::HunkAction::Discard,
-                expected_fingerprint: &discard_preview.fingerprint,
-                backup_dir: Some(mid_backups.path()),
-                worktree_label: &host_label,
-            })
+            .apply_hunk_action_with_machine(
+                &tempest_core::vcs::git_changes::HunkActionRequest {
+                    path: "notes.txt",
+                    old_path: None,
+                    staged: false,
+                    untracked: false,
+                    hunk_index: 0,
+                    selected_lines: None,
+                    action: tempest_core::vcs::git_patch::HunkAction::Discard,
+                    expected_fingerprint: &discard_preview.fingerprint,
+                    backup_dir: Some(mid_backups.path()),
+                    worktree_label: &host_label,
+                },
+                discard_preview.source_machine_id.as_deref(),
+            )
             .unwrap_err();
         assert!(
             mid_err.to_string().contains("backup kept at"),
@@ -4482,6 +4590,81 @@ mod tests {
             !far2_wire_after.contains("DISCARD_REBIND_SECRET_99")
                 && !far2_wire_after.contains(&mid_secret_b64),
             "mid-discard rebind must send ZERO patch bytes to replacement host far2!"
+        );
+
+        // 5c. Missing/failed machine-ID lookup + matching-diff alias replacement
+        //     (`far2` sees the exact same `repo/notes.txt` diff!) MUST fail closed
+        //     BEFORE READ, `file_patch` MUST fail closed when the machine cannot be
+        //     resolved, and `rebind_client` MUST NOT authorize discarding an old
+        //     `far1` preview against `far2`.
+        remote_git.clear_test_hooks();
+        let no_id_backups = tempfile::tempdir().unwrap();
+        // Currently connected to `far2`, which has the exact same matching diff
+        // in `repo/notes.txt` as `discard_preview`.
+        let missing_id_err = changes
+            .apply_hunk_action_with_machine(
+                &tempest_core::vcs::git_changes::HunkActionRequest {
+                    path: "notes.txt",
+                    old_path: None,
+                    staged: false,
+                    untracked: false,
+                    hunk_index: 0,
+                    selected_lines: None,
+                    action: tempest_core::vcs::git_patch::HunkAction::Discard,
+                    expected_fingerprint: &discard_preview.fingerprint,
+                    backup_dir: Some(no_id_backups.path()),
+                    worktree_label: &host_label,
+                },
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            missing_id_err.to_string().contains("verified SSH host identity"),
+            "missing expected_machine_id must fail closed before READ: {missing_id_err}"
+        );
+        assert_eq!(std::fs::read_dir(no_id_backups.path()).unwrap().count(), 0);
+        assert_eq!(
+            std::fs::read_to_string(repo.join("notes.txt")).unwrap(),
+            "one\nDISCARD_REBIND_SECRET_99\n"
+        );
+
+        // `rebind_client` does NOT drop the immutable machine ID on `discard_preview`,
+        // so discarding that old preview against matching-diff `far2` still refuses.
+        remote_git.rebind_client(host.client.clone());
+        let after_rebind_err = changes
+            .apply_hunk_action_with_machine(
+                &tempest_core::vcs::git_changes::HunkActionRequest {
+                    path: "notes.txt",
+                    old_path: None,
+                    staged: false,
+                    untracked: false,
+                    hunk_index: 0,
+                    selected_lines: None,
+                    action: tempest_core::vcs::git_patch::HunkAction::Discard,
+                    expected_fingerprint: &discard_preview.fingerprint,
+                    backup_dir: Some(no_id_backups.path()),
+                    worktree_label: &host_label,
+                },
+                discard_preview.source_machine_id.as_deref(),
+            )
+            .unwrap_err();
+        assert!(
+            after_rebind_err.to_string().contains("changed"),
+            "old far1 preview must fail closed after rebind_client onto matching-diff far2: {after_rebind_err}"
+        );
+        assert_eq!(std::fs::read_dir(no_id_backups.path()).unwrap().count(), 0);
+        assert_eq!(
+            std::fs::read_to_string(repo.join("notes.txt")).unwrap(),
+            "one\nDISCARD_REBIND_SECRET_99\n"
+        );
+
+        // When the machine is absent/unresolvable, `file_patch` fails closed
+        // instead of returning an unpinned preview (`source_machine_id: None`).
+        host.client.remove_machine(&host.machine).unwrap();
+        let failed_pin_err = changes.file_patch("notes.txt", None, false, false).unwrap_err();
+        assert!(
+            failed_pin_err.0.contains("verify SSH host identity"),
+            "failed machine-ID lookup must fail closed on preview: {failed_pin_err:?}"
         );
 
         let far2_sock = far2_state

@@ -249,6 +249,13 @@ pub struct ParsedFilePatch {
     /// Raw POSIX permission bits (`st_mode & 0o777`) of an untracked file on Unix
     /// so wholly discarding it can restore private permissions (e.g. `0600`).
     pub untracked_unix_mode: Option<u32>,
+    /// Owning POSIX group ID (`st_gid`) of an untracked file on Unix so
+    /// group-scoped private files (e.g. `0640`) restore to their original group.
+    pub untracked_unix_gid: Option<u32>,
+    /// Verified permanent herdr-core machine ID when this patch was loaded from
+    /// an SSH host, threaded immutably into discard requests so an alias rebind
+    /// cannot discard another host's matching diff.
+    pub source_machine_id: Option<String>,
     pub old_mode: Option<String>,
     pub new_mode: Option<String>,
     pub hunks: Vec<PatchHunk>,
@@ -349,6 +356,7 @@ pub fn compute_discard_backup_digest(
     worktree: &str,
     machine_id: Option<&str>,
     original_mode: Option<u32>,
+    original_gid: Option<u32>,
     patch_body: &[u8],
 ) -> String {
     let mut hasher = Sha256::new();
@@ -361,6 +369,8 @@ pub fn compute_discard_backup_digest(
     feed(&mut hasher, b"mid:", machine_id.unwrap_or("").as_bytes());
     let mode_str = original_mode.map(|m| format!("{:04o}", m & 0o777)).unwrap_or_default();
     feed(&mut hasher, b"mode:", mode_str.as_bytes());
+    let gid_str = original_gid.map(|g| g.to_string()).unwrap_or_default();
+    feed(&mut hasher, b"gid:", gid_str.as_bytes());
     feed(&mut hasher, b"body:", patch_body);
     let digest = hasher.finalize();
     let mut out = String::with_capacity(64);
@@ -549,6 +559,8 @@ pub fn build_untracked_file_patch_with_unix_mode(
             whole_file_only_reason: None,
             file_mode: Some(mode.to_owned()),
             untracked_unix_mode: unix_mode,
+            untracked_unix_gid: None,
+            source_machine_id: None,
             old_mode: None,
             new_mode: None,
             hunks: Vec::new(),
@@ -571,6 +583,8 @@ pub fn build_untracked_file_patch_with_unix_mode(
             whole_file_only_reason: Some(reason.clone()),
             file_mode: Some(mode.to_owned()),
             untracked_unix_mode: unix_mode,
+            untracked_unix_gid: None,
+            source_machine_id: None,
             old_mode: None,
             new_mode: None,
             hunks: Vec::new(),
@@ -593,6 +607,8 @@ pub fn build_untracked_file_patch_with_unix_mode(
             whole_file_only_reason: None,
             file_mode: Some(mode.to_owned()),
             untracked_unix_mode: unix_mode,
+            untracked_unix_gid: None,
+            source_machine_id: None,
             old_mode: None,
             new_mode: None,
             hunks: Vec::new(),
@@ -615,6 +631,8 @@ pub fn build_untracked_file_patch_with_unix_mode(
             whole_file_only_reason: None,
             file_mode: Some(mode.to_owned()),
             untracked_unix_mode: unix_mode,
+            untracked_unix_gid: None,
+            source_machine_id: None,
             old_mode: None,
             new_mode: None,
             hunks: vec![PatchHunk {
@@ -660,6 +678,8 @@ pub fn build_untracked_file_patch_with_unix_mode(
         whole_file_only_reason: None,
         file_mode: Some(mode.to_owned()),
         untracked_unix_mode: unix_mode,
+        untracked_unix_gid: None,
+        source_machine_id: None,
         old_mode: None,
         new_mode: None,
         hunks: vec![PatchHunk {
@@ -698,6 +718,8 @@ pub fn parse_file_patch_bytes(
             whole_file_only_reason: None,
             file_mode: None,
             untracked_unix_mode: None,
+            untracked_unix_gid: None,
+            source_machine_id: None,
             old_mode: None,
             new_mode: None,
             hunks: Vec::new(),
@@ -732,6 +754,8 @@ pub fn parse_file_patch_checked(
             whole_file_only_reason: None,
             file_mode: None,
             untracked_unix_mode: None,
+            untracked_unix_gid: None,
+            source_machine_id: None,
             old_mode: None,
             new_mode: None,
             hunks: Vec::new(),
@@ -767,6 +791,8 @@ pub fn parse_file_patch_checked(
             whole_file_only_reason: None,
             file_mode: None,
             untracked_unix_mode: None,
+            untracked_unix_gid: None,
+            source_machine_id: None,
             old_mode: None,
             new_mode: None,
             hunks: Vec::new(),
@@ -967,6 +993,8 @@ pub fn parse_file_patch_checked(
         whole_file_only_reason: None,
         file_mode,
         untracked_unix_mode: None,
+        untracked_unix_gid: None,
+        source_machine_id: None,
         old_mode,
         new_mode,
         hunks,
@@ -990,6 +1018,8 @@ pub fn parse_file_patch(raw_diff: &str, target_path: &str) -> ParsedFilePatch {
         whole_file_only_reason: None,
         file_mode: None,
         untracked_unix_mode: None,
+        untracked_unix_gid: None,
+        source_machine_id: None,
         old_mode: None,
         new_mode: None,
         hunks: Vec::new(),
@@ -1968,6 +1998,9 @@ pub struct DiscardBackupOptions<'a> {
     /// Original POSIX mode (`st_mode & 0o777`) when wholly discarding an
     /// untracked file, so restoring it can preserve non-Git modes like `0600`.
     pub original_mode: Option<u32>,
+    /// Original POSIX group ID (`st_gid`) when group permissions affect access
+    /// (e.g. `0640`), so external staging restores the exact group or fails closed.
+    pub original_gid: Option<u32>,
 }
 
 /// Parsed contents of a saved discard backup file.
@@ -1980,6 +2013,7 @@ pub struct ParsedDiscardBackup {
     pub added: usize,
     pub removed: usize,
     pub original_mode: Option<u32>,
+    pub original_gid: Option<u32>,
     pub machine_id: Option<String>,
     /// Exact patch body bytes starting at `diff --git `.
     pub patch_body: Vec<u8>,
@@ -2084,6 +2118,9 @@ pub fn save_discard_backup_with_options(
     );
     if let Some(mode) = options.original_mode {
         header.push_str(&format!("# Original-Mode: {:04o}\n", mode & 0o777));
+    }
+    if let Some(gid) = options.original_gid {
+        header.push_str(&format!("# Original-Gid: {gid}\n"));
     }
     if let Some(machine_id) = options.restore_target.and_then(RestoreTarget::machine_id) {
         header.push_str(&format!("# Machine-Id: {}\n", sanitize_comment_line(machine_id)));
@@ -2250,6 +2287,7 @@ pub fn parse_discard_backup_bytes(
     let mut restored_at_ms: Option<u64> = None;
     let mut header_lines: Option<(usize, usize)> = None;
     let mut original_mode: Option<u32> = None;
+    let mut original_gid: Option<u32> = None;
     let mut machine_id: Option<String> = None;
 
     let mut patch_offset = text.len();
@@ -2291,6 +2329,14 @@ pub fn parse_discard_backup_bytes(
                     && parsed_mode <= 0o777
                 {
                     original_mode = Some(parsed_mode);
+                }
+            } else if let Some(val) = rest.strip_prefix("Original-Gid: ") {
+                let trimmed_gid = val.trim();
+                if !trimmed_gid.is_empty()
+                    && trimmed_gid.bytes().all(|b| b.is_ascii_digit())
+                    && let Ok(parsed_gid) = trimmed_gid.parse::<u32>()
+                {
+                    original_gid = Some(parsed_gid);
                 }
             }
         }
@@ -2370,6 +2416,7 @@ pub fn parse_discard_backup_bytes(
         &worktree_str,
         machine_id.as_deref(),
         original_mode,
+        original_gid,
         &patch_body_bytes,
     );
 
@@ -2381,6 +2428,7 @@ pub fn parse_discard_backup_bytes(
         added,
         removed,
         original_mode,
+        original_gid,
         machine_id,
         patch_body: patch_body_bytes,
         patch_sha256,
@@ -5281,5 +5329,80 @@ mod tests {
             !non_repo.path().join("secret.env").exists(),
             "fatal ls-files error must not create the file"
         );
+
+        // 3. External staging MUST verify/preserve GID when group permissions
+        //    affect access (e.g. 0640), failing closed when the required GID
+        //    cannot be reproduced, and binding `# Original-Gid:` into the digest.
+        if unsafe { libc::geteuid() } != 0 {
+            let unchownable_gid = if unsafe { libc::getegid() } == 0 { 1u32 } else { 0u32 };
+            let gid_patch = format!(
+                "# Worktree: {wt_label}\n# Original-Mode: 0640\n# Original-Gid: {unchownable_gid}\n\
+                 diff --git a/group_only.env b/group_only.env\n\
+                 new file mode 100644\n\
+                 --- /dev/null\n\
+                 +++ b/group_only.env\n\
+                 @@ -0,0 +1 @@\n\
+                 +GROUP=1\n"
+            );
+            let gid_name = "1700000000007-gidfail-abcdef01.patch";
+            std::fs::write(repo.backups.path().join(gid_name), &gid_patch).unwrap();
+            let listed = list_discard_backups(repo.backups.path(), Some(&wt_label)).unwrap();
+            let entry = listed.iter().find(|b| b.id == gid_name).unwrap();
+            // Tampering only `# Original-Gid:` must invalidate the preview digest.
+            let gid_tampered = gid_patch
+                .replace(&format!("Original-Gid: {unchownable_gid}"), "Original-Gid: 99999");
+            std::fs::write(repo.backups.path().join(gid_name), gid_tampered).unwrap();
+            let tamper_err = changes
+                .restore_discard_backup_checked(
+                    repo.backups.path(),
+                    gid_name,
+                    Some(&wt_label),
+                    Some(&entry.patch_sha256),
+                )
+                .unwrap_err();
+            assert!(matches!(tamper_err, RestoreDiscardError::BackupChanged));
+
+            // Unmodified un-chownable GID for 0640 must fail closed without creating the file.
+            std::fs::write(repo.backups.path().join(gid_name), &gid_patch).unwrap();
+            let gid_err = changes
+                .restore_discard_backup_checked(
+                    repo.backups.path(),
+                    gid_name,
+                    Some(&wt_label),
+                    Some(&entry.patch_sha256),
+                )
+                .unwrap_err();
+            assert!(
+                matches!(gid_err, RestoreDiscardError::Vcs(_)),
+                "mismatched un-chownable GID for 0640 must fail closed, got {gid_err:?}"
+            );
+            assert!(
+                !repo.dir.path().join("group_only.env").exists(),
+                "failed group verification must not publish the file"
+            );
+
+            // In contrast, mode 0600 has no group bits (`group_bits_affect_access == false`),
+            // so a differing staging GID does NOT block restore.
+            let priv_patch = format!(
+                "# Worktree: {wt_label}\n# Original-Mode: 0600\n# Original-Gid: {unchownable_gid}\n\
+                 diff --git a/owner_only.env b/owner_only.env\n\
+                 new file mode 100644\n\
+                 --- /dev/null\n\
+                 +++ b/owner_only.env\n\
+                 @@ -0,0 +1 @@\n\
+                 +OWNER=1\n"
+            );
+            let priv_name = "1700000000008-owneronly-abcdef02.patch";
+            std::fs::write(repo.backups.path().join(priv_name), &priv_patch).unwrap();
+            changes
+                .restore_discard_backup_checked(
+                    repo.backups.path(),
+                    priv_name,
+                    Some(&wt_label),
+                    None,
+                )
+                .unwrap();
+            assert_eq!(repo.read_bytes("owner_only.env"), b"OWNER=1\n");
+        }
     }
 }

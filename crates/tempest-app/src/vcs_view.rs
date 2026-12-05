@@ -122,6 +122,7 @@ pub(crate) struct ShownPatch {
     pub is_conflict: bool,
     pub whole_file_only_reason: Option<String>,
     pub fingerprint: String,
+    pub source_machine_id: Option<String>,
     pub hunks: Arc<Vec<PatchHunk>>,
     pub row_meta: Arc<Vec<PatchRowMeta>>,
     pub split_meta: Arc<Vec<SplitRowMeta>>,
@@ -649,6 +650,7 @@ pub(crate) fn lay_out_patch(patch: ParsedFilePatch, staged: bool, untracked: boo
         is_conflict: patch.is_conflict,
         whole_file_only_reason: patch.whole_file_only_reason,
         fingerprint: patch.fingerprint,
+        source_machine_id: patch.source_machine_id,
         hunks: Arc::new(patch.hunks),
         row_meta: Arc::new(row_meta),
         split_meta: Arc::new(split_meta),
@@ -847,6 +849,14 @@ impl GitView {
     pub fn rebind_host(&mut self, client: tempest_hc::HcClient, cx: &mut Context<Self>) {
         if let Some(remote) = &self.remote_git {
             remote.rebind_client(client);
+            // Invalidate any displayed or in-flight diff preview from before
+            // reconnect so hunk actions cannot run against a stale preview.
+            self.diff_request += 1;
+            self.diff = None;
+            self.diff_error = None;
+            self.active_hunk = 0;
+            self.selected_lines.clear();
+            self.line_anchor = None;
             self.refresh(cx);
         }
     }
@@ -2187,6 +2197,7 @@ impl GitView {
         let staged = patch.staged;
         let untracked = patch.untracked;
         let expected_fingerprint = patch.fingerprint.clone();
+        let expected_machine_id = patch.source_machine_id.clone();
         let backup_dir = self.discard_backups_dir.clone();
         let worktree_label = self.worktree.clone();
         let selected_only = chosen_lines.is_some();
@@ -2207,7 +2218,7 @@ impl GitView {
                     backup_dir: (action == HunkAction::Discard).then_some(backup_dir.as_path()),
                     worktree_label: &worktree_label,
                 };
-                git.apply_hunk_action(&req)
+                git.apply_hunk_action_with_machine(&req, expected_machine_id.as_deref())
             },
             move |this, result, cx| {
                 this.hunk_busy = false;

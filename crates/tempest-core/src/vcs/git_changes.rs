@@ -16,8 +16,9 @@ use super::git_patch::{
 };
 use super::{Output, Tool, VcsError};
 use crate::diff_comments::{
-    ContainedFileBytes, is_protected_vcs_component, read_contained_regular_file_bytes,
-    set_contained_regular_file_mode, write_contained_exclusive_file_with_mode,
+    ContainedFileBytes, group_bits_affect_access, is_protected_vcs_component,
+    read_contained_regular_file_bytes, set_contained_regular_file_mode,
+    write_contained_exclusive_file_with_mode,
 };
 use crate::files::infer_language;
 use crate::pane::DiffScope;
@@ -332,9 +333,10 @@ pub struct RestorePatchSpec<'a> {
     /// Originating herdr-core `core.id` recorded in the backup header (`# Machine-Id:`).
     pub expected_machine_id: Option<&'a str>,
     /// Present for wholly discarded untracked files with a saved POSIX mode:
-    /// stage in a private `0600` temp file, `fchmod` on that descriptor, and
-    /// publish exclusively without ever exposing a looser mode or overwriting.
-    pub exclusive_new_file: Option<(&'a [u8], u32)>,
+    /// stage in a private `0600` temp file inside a VCS-invisible dir, verify
+    /// and apply optional `expected_gid` when group bits affect access, apply
+    /// `fchmod` on that descriptor, and publish exclusively via `linkat`.
+    pub exclusive_new_file: Option<(&'a [u8], u32, Option<u32>)>,
 }
 
 /// Where git runs and where working-copy files are read or removed.
@@ -385,15 +387,23 @@ pub trait GitHost: Send + Sync {
     fn restore_target(&self) -> Option<RestoreTarget> {
         None
     }
+    /// Current verified permanent machine ID when this backend talks to an SSH
+    /// host (`Ok(None)` for local Git). Remote backends MUST fail closed with
+    /// `Err` if the connected machine identity cannot be verified.
+    fn current_machine_id(&self) -> Result<Option<String>, VcsError> {
+        Ok(None)
+    }
+
     /// Optional single-session atomic discard hook implemented by remote SSH
     /// backends so the live source read, permanent `Machine-Id` backup stamping,
     /// durable local backup write, and reverse apply are all bound to one
-    /// verified core without touching mutable SSH aliases between steps.
+    /// verified core matching `expected_machine_id`.
     fn discard_hunk_atomic(
         &self,
         req: &HunkActionRequest<'_>,
+        expected_machine_id: Option<&str>,
     ) -> Option<Result<HunkActionResult, HunkActionError>> {
-        let _ = req;
+        let _ = (req, expected_machine_id);
         None
     }
 
@@ -484,7 +494,7 @@ fn restore_local_patch_atomic(
     worktree: &Path,
     spec: &RestorePatchSpec<'_>,
 ) -> Result<Option<u32>, RestoreDiscardError> {
-    if let Some((content_bytes, mode)) = spec.exclusive_new_file {
+    if let Some((content_bytes, mode, expected_gid)) = spec.exclusive_new_file {
         // Refuse if the path is already tracked in the index so we never shadow a tracked file.
         let tracked = tool.output(
             &[
@@ -525,6 +535,7 @@ fn restore_local_patch_atomic(
             spec.file_path,
             content_bytes,
             mode,
+            expected_gid,
         ) {
             Ok(()) => return Ok(Some(mode & 0o777)),
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -1054,6 +1065,19 @@ impl<'a> GitChanges<'a> {
         if let Some(old) = old_path {
             validate_relative_path(old)?;
         }
+        let source_machine_id = match self.backend {
+            Backend::Local { .. } => None,
+            Backend::Host(host) => host.current_machine_id()?,
+        };
+        let verify_source_machine = || -> Result<(), VcsError> {
+            if let Backend::Host(host) = self.backend {
+                let after = host.current_machine_id()?;
+                if after != source_machine_id {
+                    return Err(VcsError("SSH host changed while loading diff; retry.".into()));
+                }
+            }
+            Ok(())
+        };
         if !staged {
             // Verify containment, regular-file status (refusing symlinks and
             // FIFOs without blocking), and byte cap on the live working file
@@ -1071,16 +1095,28 @@ impl<'a> GitChanges<'a> {
                     f.path == file_path && f.change_type == ChangeType::Untracked && !f.staged
                 });
                 if !still_untracked {
-                    return parse_file_patch_bytes(b"", file_path);
+                    verify_source_machine()?;
+                    let mut parsed = parse_file_patch_bytes(b"", file_path)?;
+                    parsed.source_machine_id = source_machine_id;
+                    return Ok(parsed);
                 }
                 return match checked {
-                    ContainedFileBytes::NotFound => parse_file_patch_bytes(b"", file_path),
-                    ContainedFileBytes::Contents { bytes, executable, mode } => {
+                    ContainedFileBytes::NotFound => {
+                        verify_source_machine()?;
+                        let mut parsed = parse_file_patch_bytes(b"", file_path)?;
+                        parsed.source_machine_id = source_machine_id;
+                        Ok(parsed)
+                    }
+                    ContainedFileBytes::Contents { bytes, executable, mode, gid } => {
                         let git_mode = if executable { "100755" } else { "100644" };
                         let attrs = self.untracked_patch_options(file_path, &bytes)?;
-                        build_untracked_file_patch_with_unix_mode(
+                        verify_source_machine()?;
+                        let mut parsed = build_untracked_file_patch_with_unix_mode(
                             file_path, &bytes, git_mode, mode, &attrs,
-                        )
+                        )?;
+                        parsed.untracked_unix_gid = gid;
+                        parsed.source_machine_id = source_machine_id;
+                        Ok(parsed)
                     }
                 };
             }
@@ -1119,7 +1155,10 @@ impl<'a> GitChanges<'a> {
                 MAX_PATCH_BYTES,
             )?
         };
-        parse_file_patch_bytes(&raw_bytes, file_path)
+        verify_source_machine()?;
+        let mut parsed = parse_file_patch_bytes(&raw_bytes, file_path)?;
+        parsed.source_machine_id = source_machine_id;
+        Ok(parsed)
     }
 
     /// Stage, unstage, or discard a single hunk (or selected lines inside it)
@@ -1129,6 +1168,18 @@ impl<'a> GitChanges<'a> {
     pub fn apply_hunk_action(
         &self,
         req: &HunkActionRequest<'_>,
+    ) -> Result<HunkActionResult, HunkActionError> {
+        self.apply_hunk_action_with_machine(req, None)
+    }
+
+    /// Variant of [`Self::apply_hunk_action`] that threads the immutable
+    /// `expected_machine_id` captured when the diff preview was loaded (required
+    /// for remote SSH host discards so an alias rebind cannot discard another
+    /// host's matching diff).
+    pub fn apply_hunk_action_with_machine(
+        &self,
+        req: &HunkActionRequest<'_>,
+        expected_machine_id: Option<&str>,
     ) -> Result<HunkActionResult, HunkActionError> {
         match req.action {
             HunkAction::Stage | HunkAction::Discard if req.staged => {
@@ -1144,7 +1195,7 @@ impl<'a> GitChanges<'a> {
 
         if req.action == HunkAction::Discard
             && let Backend::Host(host) = self.backend
-            && let Some(result) = host.discard_hunk_atomic(req)
+            && let Some(result) = host.discard_hunk_atomic(req, expected_machine_id)
         {
             return result;
         }
@@ -1190,10 +1241,16 @@ impl<'a> GitChanges<'a> {
                 } else {
                     None
                 };
+                let original_gid = if original_mode.is_some_and(group_bits_affect_access) {
+                    live.untracked_unix_gid
+                } else {
+                    None
+                };
                 let patch_sha256 = compute_discard_backup_digest(
                     req.worktree_label,
                     target.as_ref().and_then(RestoreTarget::machine_id),
                     original_mode,
+                    original_gid,
                     &built.bytes,
                 );
                 let backup_path = save_discard_backup_with_options(
@@ -1206,6 +1263,7 @@ impl<'a> GitChanges<'a> {
                         added: built.added,
                         removed: built.removed,
                         original_mode,
+                        original_gid,
                     },
                 )?;
                 if let Err(err) = self
@@ -1294,11 +1352,11 @@ impl<'a> GitChanges<'a> {
             return Err(RestoreDiscardError::BackupChanged);
         }
 
-        let exclusive_bytes: Option<(Vec<u8>, u32)> = if parsed.is_new_file_patch
+        let exclusive_bytes: Option<(Vec<u8>, u32, Option<u32>)> = if parsed.is_new_file_patch
             && let Some(mode) = parsed.original_mode
         {
             let content = extract_new_file_bytes_from_patch(&parsed.patch_body)?;
-            Some((content, mode))
+            Some((content, mode, parsed.original_gid))
         } else {
             None
         };
@@ -1307,7 +1365,7 @@ impl<'a> GitChanges<'a> {
             file_path: &parsed.file_path,
             patch_bytes: &parsed.patch_body,
             expected_machine_id: parsed.machine_id.as_deref(),
-            exclusive_new_file: exclusive_bytes.as_ref().map(|(b, m)| (b.as_slice(), *m)),
+            exclusive_new_file: exclusive_bytes.as_ref().map(|(b, m, g)| (b.as_slice(), *m, *g)),
         };
 
         let mode_restored = match self.backend {

@@ -150,6 +150,21 @@ cargo run --release -p tempest-core --example review_eval -- \
   and `--ids` keep a run small; reports are saved as they finish, so a stopped
   run resumes, and `--grade-only` regrades what is saved without running
   anything. The whole dev split is 49 cases.
+- **A finding at no recorded defect is not thereby wrong.** The cases record
+  serious defects and few small ones, and a "clean" case is clean of serious
+  ones only: read closely, six clean cases held ten real minor defects.
+  `--labels FILE` gives the grader judgements made by reading the code
+  (`eval::Judgement`: file, lines, verdict, severity, whether the change
+  brought it, and the titles of findings known to make that claim). With them
+  every finding is counted by what it turned out to be and by where the
+  report put it, which keeps apart a finding where there is no defect, a
+  small defect rated as a serious one, and a serious one rated too low. A
+  finding nobody judged counts as not judged. Several claims often sit on the
+  same lines with different verdicts, and then only a judgement that names the
+  finding's title settles it: judge findings, not places.
+- **Other ways to review** can be measured on the same cases: `--agent
+  antigravity`, and `--raw codex-review` or `--raw claude-code-review` for
+  those commands as they ship, graded by their own ratings.
 
 ### What the dev split showed (2026-12-04)
 

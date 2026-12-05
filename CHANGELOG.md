@@ -19,6 +19,8 @@ here. `PORTING.md` has the full account of what was carried over and how.
 
 ### Changed
 
+- Antigravity now only reads when it writes a pull request guide, answers a question in Code Review or reviews a change: it runs in its plan mode, with a short list of read-only shell commands allowed.
+
 ### Removed
 
 ## [0.33.0] - 2026-12-04

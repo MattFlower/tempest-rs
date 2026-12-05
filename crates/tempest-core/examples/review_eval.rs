@@ -5,8 +5,20 @@
 //! cargo run --release -p tempest-core --example review_eval -- \
 //!     --cases ~/code/limitless/evals/review/cases.json --repo ~/code/limitless --out DIR \
 //!     [--split dev|legacy] [--kind real|clean] [--ids id,id] [--limit N] \
-//!     [--repeats N] [--jobs N] [--agent claude|codex]... [--grade-only]
+//!     [--repeats N] [--jobs N] [--agent claude|codex|antigravity]... \
+//!     [--raw codex-review|claude-code-review] \
+//!     [--labels FILE] [--grade-only]
 //! ```
+//!
+//! `--labels` names a file of judgements (`eval::Judgement`), by case id:
+//! what a claim about a case turned out to be when someone read the code.
+//! With it, findings are also counted by that.
+//!
+//! `--raw` measures an agent's own review command instead of Change Review:
+//! it is run on the case as shipped (no request, no prompt of ours), and what
+//! it reports is graded as it rates it. Its top ratings stand for Must fix
+//! (Codex P0 and P1; Claude "important" and above), its lowest for withheld
+//! (Codex P3; Claude "nit"), the rest for Worth a look.
 //!
 //! Every review runs two real agents for several minutes: `--limit` and
 //! `--ids` keep a run small, and a run that is stopped picks up where it left
@@ -39,7 +51,17 @@ struct Options {
     repeats: usize,
     jobs: usize,
     agents: Vec<ReviewAgentKind>,
+    raw: Option<Raw>,
+    /// Judgements of what findings turned out to be.
+    labels: Option<PathBuf>,
     grade_only: bool,
+}
+
+/// An agent's own review command.
+#[derive(Clone, Copy)]
+enum Raw {
+    CodexReview,
+    ClaudeCodeReview,
 }
 
 fn options() -> Result<Options, String> {
@@ -68,8 +90,19 @@ fn options() -> Result<Options, String> {
             "--agent" => options.agents.push(match value()?.as_str() {
                 "claude" => ReviewAgentKind::Claude,
                 "codex" => ReviewAgentKind::Codex,
-                other => return Err(format!("--agent is claude or codex, not '{other}'")),
+                "antigravity" => ReviewAgentKind::Antigravity,
+                other => {
+                    return Err(format!("--agent is claude, codex or antigravity, not '{other}'"));
+                }
             }),
+            "--raw" => {
+                options.raw = Some(match value()?.as_str() {
+                    "codex-review" => Raw::CodexReview,
+                    "claude-code-review" => Raw::ClaudeCodeReview,
+                    other => return Err(format!("Unknown --raw '{other}'")),
+                })
+            }
+            "--labels" => options.labels = Some(PathBuf::from(value()?)),
             "--grade-only" => options.grade_only = true,
             other => return Err(format!("Unknown option {other}")),
         }
@@ -131,6 +164,11 @@ fn review(options: &Options, case: &EvalCase, repeat: usize) -> Result<ReviewRep
     let _ = std::fs::remove_dir_all(&case_dir);
     let dir = case_dir.join("repo");
     scratch_repository(&options.repo, case, &dir)?;
+    if let Some(raw) = options.raw {
+        let reviewed = raw_review(raw, &case_dir, &dir);
+        let _ = std::fs::remove_dir_all(&case_dir);
+        return reviewed;
+    }
     let (config, resolver) = (AppConfig::default(), PathResolver::default());
     let context = AgentContext {
         config: &config,
@@ -148,6 +186,121 @@ fn review(options: &Options, case: &EvalCase, repeat: usize) -> Result<ReviewRep
         change_review::run_review(&context, &Paths::new(options.out.join("data")), &dir, &request);
     let _ = std::fs::remove_dir_all(&case_dir);
     reviewed
+}
+
+/// Run a command in `dir`, its output going to a file, for at most twenty
+/// minutes.
+fn run_to_file(dir: &Path, program: &str, args: &[&str], out: &Path) -> Result<String, String> {
+    let file = std::fs::File::create(out).map_err(|error| error.to_string())?;
+    let mut child = Command::new(program)
+        .args(args)
+        .current_dir(dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(file)
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|error| format!("Cannot start {program}: {error}"))?;
+    let started = std::time::Instant::now();
+    loop {
+        match child.try_wait().map_err(|error| error.to_string())? {
+            Some(status) if status.success() => break,
+            Some(status) => return Err(format!("{program} ended with {status}")),
+            None if started.elapsed() > std::time::Duration::from_secs(20 * 60) => {
+                let _ = child.kill();
+                return Err(format!("{program} took more than twenty minutes"));
+            }
+            None => std::thread::sleep(std::time::Duration::from_millis(500)),
+        }
+    }
+    std::fs::read_to_string(out).map_err(|error| error.to_string())
+}
+
+/// `(file, line, title, tier)` for each finding in `codex review`'s output:
+/// `- [P2] Title — /path/to/file.rs:960-960`.
+fn codex_findings(output: &str, repo: &Path) -> Vec<(String, usize, String, &'static str)> {
+    let mut findings = Vec::new();
+    for line in output.lines() {
+        let Some(rest) = line.strip_prefix("- [P") else { continue };
+        let Some((priority, rest)) = rest.split_once("] ") else { continue };
+        let Some((title, place)) = rest.rsplit_once(" — ") else { continue };
+        let (path, lines) = place.rsplit_once(':').unwrap_or((place, "0"));
+        let first = lines.split('-').next().and_then(|n| n.trim().parse().ok()).unwrap_or(0);
+        let path = Path::new(path.trim());
+        let path = path.strip_prefix(repo).unwrap_or(path).to_string_lossy().into_owned();
+        let tier = match priority {
+            "0" | "1" => "must_fix",
+            "2" => "worth_a_look",
+            _ => "withheld",
+        };
+        findings.push((path, first, title.trim().to_owned(), tier));
+    }
+    findings
+}
+
+/// The same for Claude's `/code-review`, which answers with a JSON list.
+fn claude_findings(
+    output: &str,
+    repo: &Path,
+) -> Result<Vec<(String, usize, String, &'static str)>, String> {
+    let (Some(from), Some(to)) = (output.find('['), output.rfind(']')) else {
+        // Prose and no list: it found nothing to report.
+        return Ok(Vec::new());
+    };
+    let list: Vec<serde_json::Value> = serde_json::from_str(&output[from..=to])
+        .map_err(|error| format!("/code-review's answer could not be read: {error}"))?;
+    Ok(list
+        .iter()
+        .map(|finding| {
+            let text = |key: &str| finding[key].as_str().unwrap_or_default().to_owned();
+            let path = text("file");
+            let path = Path::new(&path);
+            let path = path.strip_prefix(repo).unwrap_or(path).to_string_lossy().into_owned();
+            let tier = match text("severity").to_lowercase().as_str() {
+                "nit" | "low" | "minor" | "trivial" | "style" => "withheld",
+                "important" | "critical" | "blocker" | "high" | "major" => "must_fix",
+                _ => "worth_a_look",
+            };
+            (path, finding["line"].as_u64().unwrap_or(0) as usize, text("summary"), tier)
+        })
+        .collect())
+}
+
+/// What an agent's own review command reports, as a report to grade.
+fn raw_review(raw: Raw, case_dir: &Path, repo: &Path) -> Result<ReviewReport, String> {
+    let out = case_dir.join("raw-output.txt");
+    let (agent, findings) = match raw {
+        Raw::CodexReview => {
+            let printed = run_to_file(repo, "codex", &["review", "--base", "main"], &out)?;
+            ("codex review", codex_findings(&printed, repo))
+        }
+        Raw::ClaudeCodeReview => {
+            let args = ["-p", "/code-review medium main", "--permission-mode", "plan"];
+            let printed = run_to_file(repo, "claude", &args, &out)?;
+            ("claude /code-review", claude_findings(&printed, repo)?)
+        }
+    };
+    let reported = findings.len();
+    let findings: Vec<serde_json::Value> = findings
+        .into_iter()
+        .enumerate()
+        .map(|(index, (file, line, title, tier))| {
+            serde_json::json!({
+                "id": format!("F{}", index + 1), "tier": tier, "severity": "major",
+                "title": title, "file": file, "line": line, "failureScenario": "",
+                "consequence": "unclear", "trigger": "unclear", "origin": "unclear",
+                "evidence": "", "rule": "", "security": false, "reviewers": [agent],
+                "corroborated": false, "grounded": false, "why": "as the command rated it",
+            })
+        })
+        .collect();
+    serde_json::from_value(serde_json::json!({
+        "schemaVersion": 1, "id": change_review::new_review_id(),
+        "worktree": repo.to_string_lossy(), "baseName": "main", "base": "", "head": "",
+        "createdAtMs": 0, "filesChanged": 0, "additions": 0, "deletions": 0,
+        "reviewers": [{ "agent": agent, "summary": "", "reported": reported }],
+        "findings": findings, "notes": [],
+    }))
+    .map_err(|error| error.to_string())
 }
 
 fn run(options: &Options, cases: &[EvalCase]) {
@@ -224,7 +377,22 @@ fn main() {
             }
         }
     }
-    let (grades, summary) = eval::grade_all(&cases, &reports);
+    let labels = match &options.labels {
+        None => eval::Labels::new(),
+        Some(path) => {
+            match std::fs::read_to_string(path)
+                .map_err(|error| format!("Cannot read {}: {error}", path.display()))
+                .and_then(|text| eval::load_labels(&text))
+            {
+                Ok(labels) => labels,
+                Err(error) => {
+                    eprintln!("{error}");
+                    std::process::exit(2);
+                }
+            }
+        }
+    };
+    let (grades, summary) = eval::grade_all(&cases, &labels, &reports);
     for grade in &grades {
         println!(
             "{:<12} {:<5} required {} | must-fix {} shown {} reported {} || must fix {} shown {} (at nothing known {}) withheld {}{}",

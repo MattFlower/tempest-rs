@@ -17,6 +17,15 @@
 //! - across repeats of one case, whether the same defect gets the same
 //!   severity.
 //!
+//! A finding that points at no recorded defect is not thereby wrong: the
+//! cases record the serious defects and few of the small ones. So a second
+//! file, of judgements made by reading the code, says what such a place turned
+//! out to be, and every finding is counted by that and by where the report put
+//! it. That keeps three things apart that one "false positive" figure merges:
+//! a finding where there is no defect, a small defect rated as a serious one,
+//! and a serious one rated too low. A finding nobody has judged is counted as
+//! not judged, never as wrong.
+//!
 //! Cases marked `heldout` are never run: they exist to check a decision once
 //! it is made, and anything tuned on them stops being a check.
 
@@ -89,6 +98,203 @@ impl EvalCase {
     }
 }
 
+/// What reading the code showed a claim to be.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Verdict {
+    Real,
+    NotReal,
+    /// The code does what is claimed; whether that is a defect is a matter
+    /// of opinion.
+    Debatable,
+}
+
+/// One claim about a case's change, judged.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct Judgement {
+    pub file: String,
+    pub lines: (usize, usize),
+    pub verdict: Verdict,
+    /// `blocker`, `major`, `minor` or `nit`, for one that is real.
+    #[serde(default)]
+    pub severity: String,
+    /// Whether the change brought it, rather than finding it there.
+    #[serde(default = "yes")]
+    pub introduced: bool,
+    #[serde(default)]
+    pub summary: String,
+    /// Titles of findings known to make this claim. Several claims can sit
+    /// on the same lines, and only the words tell them apart.
+    #[serde(default)]
+    pub titles: Vec<String>,
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// Each case's judgements, by case id.
+pub type Labels = BTreeMap<String, Vec<Judgement>>;
+
+pub fn load_labels(text: &str) -> Result<Labels, String> {
+    #[derive(Deserialize)]
+    struct File {
+        cases: Labels,
+    }
+    serde_json::from_str::<File>(text)
+        .map(|file| file.cases)
+        .map_err(|error| format!("Cannot read the judgements: {error}"))
+}
+
+/// What a finding turned out to be.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Truth {
+    /// A blocker or a major defect the change brought.
+    Serious,
+    /// A minor one, or a nit.
+    Small,
+    /// Real, and there before the change.
+    PreExisting,
+    Debatable,
+    NotADefect,
+    /// Nobody has judged it, or the judgements where it points disagree and
+    /// none names it.
+    Unjudged,
+}
+
+impl Truth {
+    pub const ALL: [Truth; 6] = [
+        Truth::Serious,
+        Truth::Small,
+        Truth::PreExisting,
+        Truth::Debatable,
+        Truth::NotADefect,
+        Truth::Unjudged,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Truth::Serious => "Serious defect",
+            Truth::Small => "Small defect",
+            Truth::PreExisting => "Real, not from the change",
+            Truth::Debatable => "Judgement call",
+            Truth::NotADefect => "Not a defect",
+            Truth::Unjudged => "Not judged",
+        }
+    }
+}
+
+fn serious(severity: &str) -> bool {
+    matches!(severity, "blocker" | "major")
+}
+
+impl Judgement {
+    fn truth(&self) -> Truth {
+        match self.verdict {
+            Verdict::NotReal => Truth::NotADefect,
+            Verdict::Debatable => Truth::Debatable,
+            Verdict::Real if !self.introduced => Truth::PreExisting,
+            Verdict::Real if serious(&self.severity) => Truth::Serious,
+            Verdict::Real => Truth::Small,
+        }
+    }
+}
+
+fn near(finding: &Finding, file: &str, (first, last): (usize, usize)) -> bool {
+    finding.file == file
+        && finding.line > 0
+        && finding.line + LINE_SLACK >= first
+        && finding.line <= last + LINE_SLACK
+}
+
+/// What `finding` turned out to be. A judgement that names its title
+/// settles it. Otherwise the case's recorded defects and the judgements near
+/// where it points do, when they all say the same.
+pub fn truth_of(case: &EvalCase, judged: &[Judgement], finding: &Finding) -> Truth {
+    if let Some(named) = judged.iter().find(|judgement| {
+        judgement.file == finding.file && judgement.titles.contains(&finding.title)
+    }) {
+        return named.truth();
+    }
+    let recorded = case
+        .defects
+        .iter()
+        .filter(|defect| points_at(finding, defect))
+        .map(|defect| if serious(&defect.severity) { Truth::Serious } else { Truth::Small });
+    let judged = judged
+        .iter()
+        .filter(|judgement| near(finding, &judgement.file, judgement.lines))
+        .map(Judgement::truth);
+    let mut said: Vec<Truth> = recorded.chain(judged).collect();
+    said.sort();
+    said.dedup();
+    match said.as_slice() {
+        [one] => *one,
+        _ => Truth::Unjudged,
+    }
+}
+
+/// Findings counted by what they turned out to be (in `Truth::ALL`'s order)
+/// and by where the report put them (Must fix, Worth a look, withheld).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Outcomes(pub [[usize; 3]; 6]);
+
+impl Outcomes {
+    fn add(&mut self, truth: Truth, tier: Tier) {
+        let column = match tier {
+            Tier::MustFix => 0,
+            Tier::WorthALook => 1,
+            Tier::Withheld => 2,
+        };
+        self.0[truth as usize][column] += 1;
+    }
+
+    fn merge(&mut self, other: &Outcomes) {
+        for (row, theirs) in self.0.iter_mut().zip(other.0) {
+            for (count, more) in row.iter_mut().zip(theirs) {
+                *count += more;
+            }
+        }
+    }
+
+    /// `[must fix, worth a look, withheld]` for one kind.
+    pub fn of(&self, truth: Truth) -> [usize; 3] {
+        self.0[truth as usize]
+    }
+
+    /// The table, and the three figures it is kept for.
+    pub fn text(&self) -> String {
+        let shown = |truth: Truth| self.of(truth)[0] + self.of(truth)[1];
+        let all_shown: usize = Truth::ALL.iter().map(|truth| shown(*truth)).sum();
+        let judged_shown = all_shown - shown(Truth::Unjudged);
+        let mut lines = vec![
+            format!(
+                "Findings, by what they turned out to be ({judged_shown} of the {all_shown} shown are judged):"
+            ),
+            format!("  {:<27}{:>8}{:>14}{:>10}", "", "Must fix", "Worth a look", "Withheld"),
+        ];
+        for truth in Truth::ALL {
+            let [must, look, withheld] = self.of(truth);
+            lines.push(format!("  {:<27}{must:>8}{look:>14}{withheld:>10}", truth.label()));
+        }
+        let small = self.of(Truth::Small);
+        let serious = self.of(Truth::Serious);
+        lines.push(format!(
+            "  Shown where there is no defect:            {} of the shown that are judged",
+            share(shown(Truth::NotADefect), judged_shown)
+        ));
+        lines.push(format!(
+            "  Small defects rated as Must fix:           {} of the small defects shown",
+            share(small[0], small[0] + small[1])
+        ));
+        lines.push(format!(
+            "  Serious defects not under Must fix:        {} of the serious defects reported",
+            share(serious[1] + serious[2], serious.iter().sum())
+        ));
+        lines.join("\n")
+    }
+}
+
 /// The cases in a cases file, held-out ones left out.
 pub fn load_cases(text: &str) -> Result<Vec<EvalCase>, String> {
     #[derive(Deserialize)]
@@ -132,9 +338,14 @@ pub struct CaseGrade {
     pub withheld: usize,
     /// How many reviewers did not finish.
     pub reviewers_failed: usize,
+    pub outcomes: Outcomes,
 }
 
-pub fn grade(case: &EvalCase, report: &ReviewReport) -> CaseGrade {
+pub fn grade(case: &EvalCase, judged: &[Judgement], report: &ReviewReport) -> CaseGrade {
+    let mut outcomes = Outcomes::default();
+    for finding in &report.findings {
+        outcomes.add(truth_of(case, judged, finding), finding.tier);
+    }
     let shown = |finding: &&Finding| finding.tier != Tier::Withheld;
     let found = |keep: &dyn Fn(&&Finding) -> bool| {
         case.defects
@@ -160,6 +371,7 @@ pub fn grade(case: &EvalCase, report: &ReviewReport) -> CaseGrade {
             .count(),
         withheld: report.in_tier(Tier::Withheld).count(),
         reviewers_failed: report.reviewers.iter().filter(|run| run.error.is_some()).count(),
+        outcomes,
     }
 }
 
@@ -214,6 +426,8 @@ pub struct Summary {
     pub half_reviews: usize,
     pub severity_pairs_agreeing: usize,
     pub severity_pairs: usize,
+    /// Every finding of every review, clean cases and real ones together.
+    pub outcomes: Outcomes,
 }
 
 pub fn summarize(grades: &[CaseGrade], agreement: (usize, usize)) -> Summary {
@@ -224,6 +438,7 @@ pub fn summarize(grades: &[CaseGrade], agreement: (usize, usize)) -> Summary {
     };
     for grade in grades {
         summary.half_reviews += usize::from(grade.reviewers_failed > 0);
+        summary.outcomes.merge(&grade.outcomes);
         if grade.clean {
             summary.clean_reviews += 1;
             summary.clean_blocked += usize::from(grade.must_fix > 0);
@@ -295,6 +510,7 @@ impl Summary {
                 "Same severity for the same defect across repeats: {}",
                 share(self.severity_pairs_agreeing, self.severity_pairs)
             ),
+            self.outcomes.text(),
         ];
         if self.half_reviews > 0 {
             lines.push(format!(
@@ -306,16 +522,20 @@ impl Summary {
     }
 }
 
-/// Grade saved reports: `reports` holds each case's repeats.
+/// Grade saved reports: `reports` holds each case's repeats, `labels` the
+/// judgements there are (none is fine: findings then count as not judged
+/// unless they point at a recorded defect).
 pub fn grade_all(
     cases: &[EvalCase],
+    labels: &Labels,
     reports: &BTreeMap<String, Vec<ReviewReport>>,
 ) -> (Vec<CaseGrade>, Summary) {
     let mut grades = Vec::new();
     let mut agreement = (0, 0);
     for case in cases {
         let Some(repeats) = reports.get(&case.id) else { continue };
-        grades.extend(repeats.iter().map(|report| grade(case, report)));
+        let judged = labels.get(&case.id).map_or(&[][..], Vec::as_slice);
+        grades.extend(repeats.iter().map(|report| grade(case, judged, report)));
         let (agree, compared) = severity_agreement(case, repeats);
         agreement = (agreement.0 + agree, agreement.1 + compared);
     }
@@ -403,7 +623,7 @@ mod tests {
             // About the file as a whole: points at nothing.
             ("src/a.rs", 0, "worth_a_look", "major"),
         ]);
-        let graded = grade(case, &review);
+        let graded = grade(case, &[], &review);
         assert_eq!(
             (graded.required, graded.found_must_fix, graded.found_shown, graded.found_reported),
             (2, 1, 1, 2)
@@ -411,6 +631,66 @@ mod tests {
         assert_eq!((graded.must_fix, graded.shown, graded.withheld), (1, 4, 1));
         assert_eq!(graded.shown_unmatched, 2);
         assert_eq!(graded.reviewers_failed, 1);
+    }
+
+    #[test]
+    fn a_wrong_finding_and_a_wrong_rating_are_counted_apart() {
+        let cases = cases();
+        let labels = load_labels(
+            &json!({ "cases": { "clean-1": [
+                { "file": "x.rs", "lines": [10, 12], "verdict": "real", "severity": "minor" },
+                { "file": "x.rs", "lines": [40, 40], "verdict": "not_real" },
+                { "file": "x.rs", "lines": [70, 70], "verdict": "real", "severity": "major",
+                  "introduced": false },
+                // Two claims on the same lines: only a title tells them apart.
+                { "file": "y.rs", "lines": [5, 5], "verdict": "debatable" },
+                { "file": "y.rs", "lines": [5, 5], "verdict": "real", "severity": "nit",
+                  "titles": ["Named"] },
+            ] } })
+            .to_string(),
+        )
+        .unwrap();
+        let mut review = report(&[
+            // A small defect, rated too high.
+            ("x.rs", 11, "must_fix", "major"),
+            // The same one, shown lower, and once withheld.
+            ("x.rs", 12, "worth_a_look", "major"),
+            ("x.rs", 10, "withheld", "minor"),
+            // Nothing is wrong here.
+            ("x.rs", 40, "worth_a_look", "major"),
+            // Real, and older than the change.
+            ("x.rs", 70, "must_fix", "major"),
+            // Judgements disagree here and none names it.
+            ("y.rs", 5, "worth_a_look", "major"),
+            // One names this.
+            ("y.rs", 6, "worth_a_look", "major"),
+            // Nobody looked.
+            ("z.rs", 1, "must_fix", "major"),
+        ]);
+        review.findings[6].title = "Named".to_owned();
+        let graded = grade(&cases[1], &labels["clean-1"], &review);
+        assert_eq!(graded.outcomes.of(Truth::Small), [1, 2, 1]);
+        assert_eq!(graded.outcomes.of(Truth::NotADefect), [0, 1, 0]);
+        assert_eq!(graded.outcomes.of(Truth::PreExisting), [1, 0, 0]);
+        assert_eq!(graded.outcomes.of(Truth::Debatable), [0, 0, 0]);
+        assert_eq!(graded.outcomes.of(Truth::Unjudged), [1, 1, 0]);
+
+        // A recorded defect is a judgement too, by its severity.
+        let real = report(&[
+            ("src/a.rs", 21, "worth_a_look", "major"),
+            ("src/b.rs", 7, "withheld", "minor"),
+            ("src/a.rs", 92, "must_fix", "major"),
+        ]);
+        let real = grade(&cases[0], &[], &real);
+        assert_eq!(real.outcomes.of(Truth::Serious), [0, 1, 1]);
+        assert_eq!(real.outcomes.of(Truth::Small), [1, 0, 0]);
+
+        let summary = summarize(&[graded, real], (0, 0));
+        let text = summary.text();
+        assert!(text.contains("(7 of the 9 shown are judged)"), "{text}");
+        assert!(text.contains("Shown where there is no defect:            1/7 (14%)"), "{text}");
+        assert!(text.contains("Small defects rated as Must fix:           2/4 (50%)"), "{text}");
+        assert!(text.contains("Serious defects not under Must fix:        2/2 (100%)"), "{text}");
     }
 
     #[test]
@@ -438,7 +718,7 @@ mod tests {
                 report(&[("x.rs", 1, "withheld", "nit")]),
             ],
         );
-        let (grades, summary) = grade_all(&cases, &reports);
+        let (grades, summary) = grade_all(&cases, &Labels::new(), &reports);
         assert_eq!(grades.len(), 5);
         assert_eq!((summary.real_reviews, summary.clean_reviews), (3, 2));
         assert_eq!(

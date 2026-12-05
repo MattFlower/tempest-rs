@@ -1503,6 +1503,13 @@ impl CommandRunner for ProcessRunner {
     }
 }
 
+/// Headless, agy cannot ask for permission: a shell command that is not
+/// allowed is denied, and the run then ends having printed nothing. So the
+/// commands a reader needs are allowed for the session, and the prompt says
+/// which they are.
+const ANTIGRAVITY_HEADLESS_SETTINGS: &str = r#"{"permissions":{"allow":["command(git)","command(rg)","command(grep)","command(ls)","command(cat)","command(sed)","command(head)","command(tail)","command(wc)","command(find)"]}}"#;
+const ANTIGRAVITY_SHELL_NOTE: &str = "About your shell: you may run only git, rg, grep, ls, cat, sed, head, tail, wc and find, one at a time, with no pipes, redirections, `&&` or subshells. Any other command is denied and ends this run with nothing printed. Do not run tests or builds, and do not change anything with git.";
+
 /// Environment variables that would make a nested agent think it runs
 /// inside another agent's session.
 const STRIPPED_ENV: &[&str] = &["CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"];
@@ -1534,10 +1541,14 @@ pub fn agent_invocation(
             owned(&["exec", "--sandbox", "read-only", "--skip-git-repo-check", "-"]),
             Some(prompt.to_owned()),
         ),
-        // agy takes its prompt as the argument to `--print`.
+        // agy takes its prompt as the value of `--print`, attached, so that
+        // a prompt is never taken for another flag. Plan mode holds it to
+        // reading: without it, an installation set to accept edits could
+        // change the files it was asked about.
         ReviewAgentKind::Antigravity => {
-            let mut command = owned(&["--print"]);
-            command.push(prompt.to_owned());
+            let mut command =
+                owned(&["--mode", "plan", "--settings", ANTIGRAVITY_HEADLESS_SETTINGS]);
+            command.push(format!("--print={prompt}\n\n{ANTIGRAVITY_SHELL_NOTE}"));
             (command, None)
         }
     };
@@ -2782,7 +2793,13 @@ Binary files a/assets/logo.png and b/assets/logo.png differ
         )
         .unwrap();
         assert_eq!(raw, "plain words");
-        assert_eq!(bin.read("agy.args"), "--print\nthe prompt\n");
+        // Held to reading, with the prompt attached to its flag.
+        let args = bin.read("agy.args");
+        assert!(args.starts_with("--mode\nplan\n--settings\n{\"permissions\""), "{args}");
+        assert!(
+            args.contains("\n--print=the prompt\n\nAbout your shell: you may run only git"),
+            "{args}"
+        );
         assert_eq!(bin.read("agy.stdin"), "");
     }
 

@@ -279,7 +279,23 @@ impl PrReviewState {
         removed
     }
 
-    /// Clear all queued draft inline review comments (e.g. after submitting).
+    /// Remove only the queued draft inline review comments whose ids are in `ids`
+    /// (e.g. after submitting a snapshot of pending comments while newer ones may
+    /// have been queued in the meantime). Returns how many comments were removed.
+    pub fn remove_pending_comments(&mut self, ids: &HashSet<String>, now_ms: u64) -> usize {
+        if ids.is_empty() {
+            return 0;
+        }
+        let before = self.pending_comments.len();
+        self.pending_comments.retain(|c| !ids.contains(&c.id));
+        let removed = before - self.pending_comments.len();
+        if removed > 0 {
+            self.updated_at_ms = now_ms;
+        }
+        removed
+    }
+
+    /// Clear all queued draft inline review comments (e.g. when discarding drafts).
     pub fn clear_pending_comments(&mut self, now_ms: u64) {
         if !self.pending_comments.is_empty() {
             self.pending_comments.clear();
@@ -859,6 +875,41 @@ mod tests {
                       "last_seen_head_oid":null,"updated_at_ms":5}"#;
         let parsed: PrReviewState = serde_json::from_str(old).unwrap();
         assert!(parsed.pinned_notes.is_empty());
+    }
+
+    #[test]
+    fn remove_pending_comments_removes_only_matching_ids() {
+        use crate::pr::review::DiffSide;
+
+        let mut state = PrReviewState::new("acme", "app", 7);
+        let comment = |id: &str, line: u64, body: &str| PendingReviewComment {
+            id: id.to_owned(),
+            path: "src/lib.rs".to_owned(),
+            side: DiffSide::Right,
+            line,
+            body: body.to_owned(),
+        };
+        state.add_pending_comment(comment("c1", 10, "First"), 100);
+        state.add_pending_comment(comment("c2", 20, "Second"), 110);
+        state.add_pending_comment(comment("c3", 30, "Queued during submit"), 120);
+
+        // Empty id set is a no-op and does not advance updated_at_ms.
+        assert_eq!(state.remove_pending_comments(&HashSet::new(), 150), 0);
+        assert_eq!(state.updated_at_ms, 120);
+        assert_eq!(state.pending_comments.len(), 3);
+
+        // Unmatched ids are also a no-op.
+        let missing = HashSet::from(["unknown".to_owned()]);
+        assert_eq!(state.remove_pending_comments(&missing, 160), 0);
+        assert_eq!(state.updated_at_ms, 120);
+
+        // Removing the submitted ids leaves comments added afterwards intact.
+        let sent = HashSet::from(["c1".to_owned(), "c2".to_owned()]);
+        assert_eq!(state.remove_pending_comments(&sent, 200), 2);
+        assert_eq!(state.updated_at_ms, 200);
+        assert_eq!(state.pending_comments.len(), 1);
+        assert_eq!(state.pending_comments[0].id, "c3");
+        assert_eq!(state.pending_comments[0].body, "Queued during submit");
     }
 
     #[test]

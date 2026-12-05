@@ -18,6 +18,8 @@ here. `PORTING.md` has the full account of what was carried over and how.
 
 ### Fixed
 
+- Submitting a review in Code Review used to wipe any line comments queued with **Add to review** or text added to the review summary (including from an **AI Critique** finding's **Add to Review**) while the submission was still running. Submitting now removes only the queued comments that were actually sent, and leaves the summary and **Submit Review** bar open whenever the summary changed in the meantime; if submission fails, nothing is lost.
+
 ### Changed
 
 ### Removed

@@ -370,7 +370,8 @@ Antigravity). Its fields:
   `permission`).
 - `statusSince`.
 - `reportsStatus` (from 0.34): whether it has reported a status since it
-  started. The sidebar draws no dot for one that has not.
+  started. Once true it stays true, after it exits too. The sidebar draws
+  no dot for one that has not.
 - `exitCode` (from 0.34): how its program ended, once `exited`, if known.
 - `worktreePath`, plus `worktreeId` and `worktreeName` when Tempest knows
   the worktree.
@@ -387,8 +388,10 @@ agent. It has the agent's fields where they apply (`id`, `label`,
 `host`, `createdAt`, `placement`) and a `kind` string: `shell`, or another
 word to show as a terminal. Its `label` falls back to `Shell`. A shell
 that reports nothing is `idle` with `reportsStatus` false. The Run pane's
-terminals are not in herdr-core and are not listed. See
-`fixtures/terminals.json`.
+terminals are not in herdr-core and are not listed. An id names an agent
+or a terminal, never both at once: where herdr-core holds two terminals
+with one id, the running one wins, then the newer, whichever kinds they
+are. See `fixtures/terminals.json`.
 
 **Statuses:**
 
@@ -425,15 +428,29 @@ is closed the file holds the tabs it had when it quit, which it shows
 again when it opens, so `inTab` then means a tab will show it, and an
 agent started meanwhile (`tempest agent launch`, Scheduled Work) stays
 `noTab`. The daemon only reads this file; it never writes or moves it.
+It counts only the tabs Tempest would restore from it, as Tempest reads
+it: none of a local worktree whose folder is gone, nor any from a file a
+later Tempest wrote (placement is then null). A terminal on an SSH host
+is `inTab` only for a tab of its own host folder, never for a local tab
+that happens to hold the same id, as in the app.
 
-A **worktree** carries `status`, the dot the sidebar shows beside it
-(`Activity::summary`): over its *running* agents and terminals *that have
-reported a status*, the first of `needsInput`, `working`,
-`finishedUnseen`, `idle` that any of them has. So it is `working` while
-any still is, and `finishedUnseen` only once none is. One exception:
-Antigravity and Pi never report `needsInput` and may be stopped at a
-prompt while `working`, so their `working` comes after `finishedUnseen`.
-It is null when none counts (no dot), and since 0.34 never `exited`.
+A **worktree** carries two summaries:
+
+- `status`, one status for all its agents: the first of `needsInput`,
+  `working`, `finishedUnseen`, `idle`, `exited` that any of them has;
+  null with no agents. This is what it has meant since 0.33.
+- `dot` (from 0.34), the dot the sidebar shows beside it
+  (`Activity::summary`): over its *running* agents and terminals *that
+  report a status now*, the first of `needsInput`, `working`,
+  `finishedUnseen`, `idle` that any of them has. It is null when none
+  counts (no dot), and never `exited`. Shells that report count;
+  agents that have ended or not yet reported do not. Use it to draw what
+  the sidebar draws.
+
+In both, it is `working` while anything still is, and `finishedUnseen`
+only once nothing is, with one exception: Antigravity and Pi never report
+`needsInput` and may be stopped at a prompt while `working`, so their
+`working` comes after `finishedUnseen`.
 `hidden` says whether the user hid it from the sidebar.
 
 **SSH host folders** are worktrees too (from 0.34): `host` names the

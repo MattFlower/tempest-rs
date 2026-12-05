@@ -1,6 +1,6 @@
 {
   "type": "snapshot",
-  "seq": 17,
+  "seq": 18,
   "epoch": "5e1f0c9a3b7d",
   "worktrees": [
     {
@@ -10,6 +10,7 @@
       "repoId": "repo-1",
       "repoName": "app",
       "status": "idle",
+      "dot": "idle",
       "host": null,
       "hidden": false
     }

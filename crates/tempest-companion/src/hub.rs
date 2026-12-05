@@ -21,7 +21,7 @@ use tempest_hc::{HcClient, HcNotice, labels};
 use tokio::sync::broadcast;
 
 use crate::api::{Agent, Event, Terminal, Worktree};
-use crate::model::{KnownWorktree, Model, SavedTabs};
+use crate::model::{KnownWorktree, Model, SavedTabs, View};
 
 /// How many past events are kept for a phone resuming with `since`.
 const HISTORY: usize = 1024;
@@ -144,9 +144,7 @@ impl Hub {
     /// Work the phone's view out again and announce what changed. With
     /// `fresh`, announce it as one snapshot instead (after a resync).
     fn publish(&self, state: &mut State, fresh: bool) {
-        let agents = state.model.agents();
-        let terminals = state.model.plain_terminals();
-        let worktrees = state.model.worktrees(&agents, &terminals);
+        let View { agents, terminals, worktrees } = state.model.view();
         if fresh {
             state.agents = agents;
             state.terminals = terminals;

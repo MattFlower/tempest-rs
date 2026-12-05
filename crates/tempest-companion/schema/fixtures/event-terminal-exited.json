@@ -1,6 +1,6 @@
 {
   "type": "terminal",
-  "seq": 22,
+  "seq": 25,
   "terminal": {
     "id": "shell-1",
     "kind": "shell",

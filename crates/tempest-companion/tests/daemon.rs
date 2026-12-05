@@ -304,7 +304,10 @@ async fn phones_see_agents_change_status_live() {
         "launch: the call returned after {launch_returned:?}; the phone heard of the agent \
          after {heard_of_launch:?}, and of it at its prompt after {heard_idle:?}"
     );
-    assert!(heard_of_launch < Duration::from_secs(1), "{heard_of_launch:?}");
+    // The core has the terminal by the time the launch returns, however
+    // long the launcher took: the daemon answers for what comes after.
+    let after_launch = heard_of_launch.saturating_sub(launch_returned);
+    assert!(after_launch < Duration::from_secs(1), "{after_launch:?} after the launch returned");
     let Event::Agent { agent, .. } = &idle else { unreachable!() };
     assert_eq!(agent.label, "Worker");
     assert_eq!(agent.worktree_path, scratch.repo());

@@ -64,15 +64,18 @@ impl AgentStatus {
         }
     }
 
-    /// The app's activity, for a program still running.
-    pub fn activity(self) -> Option<tempest_core::attention::Activity> {
-        use tempest_core::attention::Activity;
+    /// How soon it needs the person, lowest first, for a worktree's
+    /// `status`. A kind that never reports `needsInput` (Antigravity, Pi):
+    /// the person may be stopped at a prompt while `working`, so its
+    /// `working` comes after a finished turn.
+    pub fn urgency(self, kind: AgentKind) -> u8 {
         match self {
-            AgentStatus::NeedsInput => Some(Activity::NeedsInput),
-            AgentStatus::Working => Some(Activity::Working),
-            AgentStatus::FinishedUnseen => Some(Activity::DoneUnseen),
-            AgentStatus::Idle => Some(Activity::Idle),
-            AgentStatus::Exited => None,
+            AgentStatus::NeedsInput => 0,
+            AgentStatus::Working if kind.reports_needing_input() => 1,
+            AgentStatus::FinishedUnseen => 2,
+            AgentStatus::Working => 3,
+            AgentStatus::Idle => 4,
+            AgentStatus::Exited => 5,
         }
     }
 }
@@ -171,9 +174,10 @@ pub struct Agent {
     /// How its program ended, once `exited`, if known.
     #[serde(default)]
     pub exit_code: Option<i32>,
-    /// Whether the agent has reported a status since it started. Tempest's
-    /// sidebar draws no dot for one that has not (it is `idle` here). Null
-    /// from daemons older than Tempest 0.34.
+    /// Whether the agent has reported a status since it started; once
+    /// true it stays true, after it exits too. Tempest's sidebar draws no
+    /// dot for one that has not (it is `idle` here). Null from daemons
+    /// older than Tempest 0.34.
     #[serde(default)]
     pub reports_status: Option<bool>,
 }
@@ -197,8 +201,9 @@ pub struct Terminal {
     /// nothing is `idle`, and has no dot in Tempest's sidebar
     /// (`reportsStatus`).
     pub status: AgentStatus,
-    /// Whether what runs in it has reported a status. Tempest's sidebar
-    /// draws a dot only for a terminal that has.
+    /// Whether what runs in it has reported a status since it started;
+    /// once true it stays true, after it exits too. Tempest's sidebar draws
+    /// a dot only for a terminal that has.
     pub reports_status: bool,
     /// When `status` last changed, in milliseconds since 1970, if known.
     pub status_since: Option<u64>,
@@ -229,14 +234,19 @@ pub struct Worktree {
     pub path: String,
     pub repo_id: String,
     pub repo_name: String,
-    /// One status for its terminals, as the dot beside it in Tempest's
-    /// sidebar: the first of `needsInput`, `working`, `finishedUnseen`,
-    /// `idle` that any of its running agents and terminals reports, except
-    /// that `working` from a kind that never reports `needsInput`
-    /// (Antigravity, Pi) comes after `finishedUnseen`. Only running ones
-    /// that have reported a status count, so it is never `exited`, and null
-    /// when none has (no dot).
+    /// One status for all its agents: the first of `needsInput`, `working`,
+    /// `finishedUnseen`, `idle`, `exited` that any of them has, except that
+    /// `working` from a kind that never reports `needsInput` (Antigravity,
+    /// Pi) comes after `finishedUnseen`; null with no agents. Not quite
+    /// the sidebar's dot: see `dot`.
     pub status: Option<AgentStatus>,
+    /// The dot beside it in Tempest's sidebar: the first of `needsInput`,
+    /// `working`, `finishedUnseen`, `idle` that any of its running agents
+    /// and terminals reports now, in the order `status` uses. Only running
+    /// ones that report a status count, so it is never `exited`, and null
+    /// when none does (no dot). Null from daemons older than Tempest 0.34.
+    #[serde(default)]
+    pub dot: Option<AgentStatus>,
     /// For a folder on an SSH host, the machine's name. Such a folder has
     /// no repository: its `id` is its `path` (`ssh://host/path`), its
     /// `repoId` is `ssh://host` and its `repoName` the machine's name, so

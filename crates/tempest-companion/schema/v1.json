@@ -126,7 +126,19 @@
               "type": "null"
             }
           ],
-          "description": "One status for its terminals, as the dot beside it in Tempest's\nsidebar: the first of `needsInput`, `working`, `finishedUnseen`,\n`idle` that any of its running agents and terminals reports, except\nthat `working` from a kind that never reports `needsInput`\n(Antigravity, Pi) comes after `finishedUnseen`. Only running ones\nthat have reported a status count, so it is never `exited`, and null\nwhen none has (no dot)."
+          "description": "One status for all its agents: the first of `needsInput`, `working`,\n`finishedUnseen`, `idle`, `exited` that any of them has, except that\n`working` from a kind that never reports `needsInput` (Antigravity,\nPi) comes after `finishedUnseen`; null with no agents. Not quite\nthe sidebar's dot: see `dot`."
+        },
+        "dot": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AgentStatus"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The dot beside it in Tempest's sidebar: the first of `needsInput`,\n`working`, `finishedUnseen`, `idle` that any of its running agents\nand terminals reports now, in the order `status` uses. Only running\nones that report a status count, so it is never `exited`, and null\nwhen none does (no dot). Null from daemons older than Tempest 0.34.",
+          "default": null
         },
         "host": {
           "type": [
@@ -295,7 +307,7 @@
             "boolean",
             "null"
           ],
-          "description": "Whether the agent has reported a status since it started. Tempest's\nsidebar draws no dot for one that has not (it is `idle` here). Null\nfrom daemons older than Tempest 0.34.",
+          "description": "Whether the agent has reported a status since it started; once\ntrue it stays true, after it exits too. Tempest's sidebar draws no\ndot for one that has not (it is `idle` here). Null from daemons\nolder than Tempest 0.34.",
           "default": null
         }
       },
@@ -374,7 +386,7 @@
         },
         "reportsStatus": {
           "type": "boolean",
-          "description": "Whether what runs in it has reported a status. Tempest's sidebar\ndraws a dot only for a terminal that has."
+          "description": "Whether what runs in it has reported a status since it started;\nonce true it stays true, after it exits too. Tempest's sidebar draws\na dot only for a terminal that has."
         },
         "statusSince": {
           "type": [

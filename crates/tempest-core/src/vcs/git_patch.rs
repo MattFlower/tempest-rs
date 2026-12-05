@@ -340,6 +340,37 @@ pub fn validate_relative_path(path: &str) -> Result<(), VcsError> {
 }
 
 /// SHA-256 hex digest of raw bytes, used for stale-diff fingerprints.
+/// Compute a canonical SHA-256 digest binding the security-relevant discard
+/// backup fields — worktree, originating remote `Machine-Id`, `Original-Mode`,
+/// and exact patch body — while excluding only mutable bookkeeping such as
+/// `Restored-At`. Any tamper of host identity, permissions, worktree, or patch
+/// bytes invalidates this digest immediately.
+pub fn compute_discard_backup_digest(
+    worktree: &str,
+    machine_id: Option<&str>,
+    original_mode: Option<u32>,
+    patch_body: &[u8],
+) -> String {
+    let mut hasher = Sha256::new();
+    let feed = |hasher: &mut Sha256, tag: &[u8], data: &[u8]| {
+        hasher.update(tag);
+        hasher.update((data.len() as u64).to_be_bytes());
+        hasher.update(data);
+    };
+    feed(&mut hasher, b"wt:", worktree.as_bytes());
+    feed(&mut hasher, b"mid:", machine_id.unwrap_or("").as_bytes());
+    let mode_str = original_mode.map(|m| format!("{:04o}", m & 0o777)).unwrap_or_default();
+    feed(&mut hasher, b"mode:", mode_str.as_bytes());
+    feed(&mut hasher, b"body:", patch_body);
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
 pub fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     let mut out = String::with_capacity(digest.len() * 2);
@@ -2334,10 +2365,16 @@ pub fn parse_discard_backup_bytes(
     let _ = header_file;
 
     let patch_body_bytes = patch_body.as_bytes().to_vec();
-    let patch_sha256 = sha256_hex(&patch_body_bytes);
+    let worktree_str = worktree.unwrap_or_default();
+    let patch_sha256 = compute_discard_backup_digest(
+        &worktree_str,
+        machine_id.as_deref(),
+        original_mode,
+        &patch_body_bytes,
+    );
 
     Ok(ParsedDiscardBackup {
-        worktree: worktree.unwrap_or_default(),
+        worktree: worktree_str,
         file_path: patch_file_path,
         created_at_ms,
         restored_at_ms,
@@ -5086,12 +5123,20 @@ mod tests {
 
         // 2. A backup missing its `# Worktree:` header must NOT match a worktree filter
         //    in `list_discard_backups` AND must be refused by `restore_discard_backup_checked`.
+        //    First verify a production-shaped filename WITH `# Worktree:` DOES appear.
         let raw = std::fs::read_to_string(&backup_path).unwrap();
+        let no_wt_name = "1700000000001-nowt-deadbeef.patch";
+        let no_wt_path = repo.backups.path().join(no_wt_name);
+        std::fs::write(&no_wt_path, &raw).unwrap();
+        let listed_with_wt = list_discard_backups(repo.backups.path(), Some(&wt_label)).unwrap();
+        assert!(
+            listed_with_wt.iter().any(|b| b.id == no_wt_name),
+            "production-shaped backup WITH # Worktree: header must appear in worktree listing"
+        );
         let stripped: String =
             raw.lines().filter(|l| !l.starts_with("# Worktree:")).collect::<Vec<_>>().join("\n")
                 + "\n";
-        let no_wt_name = "1700000000001-nowt.patch";
-        std::fs::write(repo.backups.path().join(no_wt_name), &stripped).unwrap();
+        std::fs::write(&no_wt_path, &stripped).unwrap();
         let listed = list_discard_backups(repo.backups.path(), Some(&wt_label)).unwrap();
         assert!(
             !listed.iter().any(|b| b.id == no_wt_name),
@@ -5104,9 +5149,42 @@ mod tests {
             matches!(no_wt_err, RestoreDiscardError::InvalidBackup(_)),
             "backup without # Worktree: must be refused when worktree is checked: {no_wt_err:?}"
         );
-        std::fs::remove_file(repo.backups.path().join(no_wt_name)).unwrap();
+        std::fs::remove_file(&no_wt_path).unwrap();
 
-        // 3. Tampering with the backup patch body after listing/preview must be refused
+        // 3. Header-only tampering (changing `# Original-Mode:` or `# Machine-Id:`
+        //    without touching the patch body) MUST invalidate the digest (`BackupChanged`),
+        //    while marking `# Restored-At:` leaves the digest valid.
+        let header_tampered = format!("# Machine-Id: forged-core-id\n{raw}");
+        std::fs::write(&backup_path, &header_tampered).unwrap();
+        let mid_err = changes
+            .restore_discard_backup_checked(
+                repo.backups.path(),
+                &filename,
+                Some(&wt_label),
+                Some(&original_sha),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(mid_err, RestoreDiscardError::BackupChanged),
+            "header-only Machine-Id tamper must return BackupChanged, got {mid_err:?}"
+        );
+        let mode_tampered = format!("# Original-Mode: 0777\n{raw}");
+        std::fs::write(&backup_path, &mode_tampered).unwrap();
+        let mode_err = changes
+            .restore_discard_backup_checked(
+                repo.backups.path(),
+                &filename,
+                Some(&wt_label),
+                Some(&original_sha),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(mode_err, RestoreDiscardError::BackupChanged),
+            "header-only Original-Mode tamper must return BackupChanged, got {mode_err:?}"
+        );
+        assert_eq!(repo.read_bytes("file.txt"), b"one\ntwo\n");
+
+        // 4. Tampering with the backup patch body after listing/preview must be refused
         //    with `BackupChanged` without modifying the working tree.
         let tampered = raw.replace("+TWO", "+TAMPERED");
         std::fs::write(&backup_path, tampered).unwrap();
@@ -5126,6 +5204,82 @@ mod tests {
             repo.read_bytes("file.txt"),
             b"one\ntwo\n",
             "tampered backup must not modify working tree"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exclusive_restore_refuses_vcs_metadata_aliases_and_git_fatal_errors() {
+        let repo = ScratchRepo::new();
+        repo.write_bytes("base.txt", b"init\n");
+        repo.commit_all("init");
+        let wt_label = repo.dir.path().to_string_lossy().into_owned();
+        let changes = repo.changes();
+
+        // 1. Direct new-file exclusive restore must refuse case/HFS+/NTFS aliases of .git and .jj.
+        for bad_path in [
+            ".GIT/hooks/pwn",
+            ".Git./config",
+            ".git /config",
+            "git~1/config",
+            ".g\u{200c}it/config",
+            ".JJ/repo",
+        ] {
+            let patch = format!(
+                "# Worktree: {wt_label}\n# Original-Mode: 0600\n\
+                 diff --git a/{bad_path} b/{bad_path}\n\
+                 new file mode 100644\n\
+                 --- /dev/null\n\
+                 +++ b/{bad_path}\n\
+                 @@ -0,0 +1 @@\n\
+                 +evil\n"
+            );
+            let name = "1700000000005-bad-cafebabe.patch";
+            std::fs::write(repo.backups.path().join(name), patch).unwrap();
+            let err = changes
+                .restore_discard_backup_checked(repo.backups.path(), name, Some(&wt_label), None)
+                .unwrap_err();
+            assert!(
+                matches!(err, RestoreDiscardError::InvalidBackup(_)),
+                "expected InvalidBackup for protected path {bad_path:?}, got {err:?}"
+            );
+            assert!(
+                !repo.dir.path().join(".git/hooks/pwn").exists(),
+                "must never write into .git metadata for {bad_path:?}"
+            );
+        }
+
+        // 2. Local exclusive restore must NOT treat fatal git exit (128, non-repo)
+        //    as untracked: it must surface the VcsError without writing the file.
+        let non_repo = tempfile::tempdir().unwrap();
+        let non_repo_label = non_repo.path().to_string_lossy().into_owned();
+        let non_repo_changes = GitChanges::new(&repo.tool, non_repo.path());
+        let valid_patch = format!(
+            "# Worktree: {non_repo_label}\n# Original-Mode: 0600\n\
+             diff --git a/secret.env b/secret.env\n\
+             new file mode 100644\n\
+             --- /dev/null\n\
+             +++ b/secret.env\n\
+             @@ -0,0 +1 @@\n\
+             +SECRET=1\n"
+        );
+        let fatal_name = "1700000000006-fatal-12345678.patch";
+        std::fs::write(repo.backups.path().join(fatal_name), valid_patch).unwrap();
+        let fatal_err = non_repo_changes
+            .restore_discard_backup_checked(
+                repo.backups.path(),
+                fatal_name,
+                Some(&non_repo_label),
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(fatal_err, RestoreDiscardError::Vcs(_)),
+            "fatal git ls-files exit 128 must surface Vcs error, got {fatal_err:?}"
+        );
+        assert!(
+            !non_repo.path().join("secret.env").exists(),
+            "fatal ls-files error must not create the file"
         );
     }
 }

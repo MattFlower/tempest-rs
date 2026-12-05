@@ -408,9 +408,10 @@ pub fn fan_out_run(run: &FanOutRun) -> String {
                         None => sanitize_terminal_text(&item.path),
                     })
                     .collect();
-                let all_already_exist = not_copied
-                    .iter()
-                    .all(|item| item.reason.as_deref() == Some("destination already exists"));
+                let all_already_exist = not_copied.iter().all(|item| {
+                    item.reason.as_deref()
+                        == Some(tempest_core::worktree_include::SKIP_REASON_ALREADY_EXISTS)
+                });
                 let prefix = if all_already_exist { "Note" } else { "WARNING" };
                 lines.push(format!(
                     "    {prefix}: not copied here (copied into other contestants): {}",
@@ -864,7 +865,7 @@ mod tests {
             copied: Vec::new(),
             skipped: vec![SkippedEntry {
                 path: "bad\n\x1b[31mfile\u{9b}2J".into(),
-                reason: "destination already exists".into(),
+                reason: tempest_core::worktree_include::SKIP_REASON_ALREADY_EXISTS.into(),
             }],
             skipped_overflow: 0,
             limit_reached: None,
@@ -878,7 +879,13 @@ mod tests {
             safe_text.contains("Note: not copied here (copied into other contestants): "),
             "existing destination should not be labelled missing: {safe_text}"
         );
-        assert!(safe_text.contains("(destination already exists)"), "safe_text={safe_text}");
+        assert!(
+            safe_text.contains(&format!(
+                "({})",
+                tempest_core::worktree_include::SKIP_REASON_ALREADY_EXISTS
+            )),
+            "safe_text={safe_text}"
+        );
         let tricky_json = fan_out_run_json(&tricky);
         assert_eq!(
             tricky_json["includeDiscrepancies"][0]["notCopied"][0]["path"],

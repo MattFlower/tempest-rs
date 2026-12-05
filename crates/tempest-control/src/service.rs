@@ -2476,7 +2476,7 @@ impl Control {
             )
         };
 
-        if exact_identity && address.contains('/') {
+        if address.contains('/') {
             let Some((machine_name, short_addr)) = address.split_once('/') else {
                 return Err(ControlError::new(
                     409,
@@ -2484,6 +2484,39 @@ impl Control {
                     format!("Invalid remote terminal address: {address}"),
                 ));
             };
+            // Always pin the resolved remote identity (whether the caller
+            // supplied explicit `expected_*` fields from the UI or resolved
+            // the agent by ID via CLI/MCP) so every remote send verifies the
+            // bound core before releasing payload bytes and routes multiline
+            // messages safely through a private host file.
+            let expected_core_id = params
+                .expected_machine_id
+                .clone()
+                .or_else(|| machine_id_for_address(&self.hc, address))
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| {
+                    ControlError::new(
+                        409,
+                        "target_changed",
+                        format!(
+                            "Could not verify remote host identity for {machine_name}; send refused."
+                        ),
+                    )
+                })?;
+            let expected_worktree = params
+                .expected_worktree
+                .clone()
+                .or_else(|| target.terminal.labels.get(labels::WORKTREE).cloned());
+            let expected_kind = params
+                .expected_kind
+                .clone()
+                .or_else(|| target.terminal.labels.get(labels::KIND).cloned());
+            let expected_instance = params
+                .expected_instance
+                .clone()
+                .or_else(|| target.terminal.labels.get(labels::INSTANCE).cloned());
+            let expected_created_ms =
+                params.expected_created_ms.or(Some(target.terminal.created_ms));
 
             if params.raw || !enter {
                 // Raw / no-Enter exact remote write: verify bound terminal +
@@ -2512,16 +2545,16 @@ impl Control {
                     || bound.address != address
                     || bound.labels.get(labels::TERMINAL).map(String::as_str)
                         != Some(target.id.as_str())
-                    || params.expected_worktree.as_deref().is_some_and(|wt| {
+                    || expected_worktree.as_deref().is_some_and(|wt| {
                         bound.labels.get(labels::WORKTREE).map(String::as_str) != Some(wt)
                     })
-                    || params.expected_kind.as_deref().is_some_and(|k| {
+                    || expected_kind.as_deref().is_some_and(|k| {
                         bound.labels.get(labels::KIND).map(String::as_str) != Some(k)
                     })
-                    || params.expected_instance.as_deref().is_some_and(|inst| {
+                    || expected_instance.as_deref().is_some_and(|inst| {
                         bound.labels.get(labels::INSTANCE).map(String::as_str) != Some(inst)
                     })
-                    || params.expected_created_ms.is_some_and(|ts| bound.created_ms != ts)
+                    || expected_created_ms.is_some_and(|ts| bound.created_ms != ts)
                 {
                     return Err(reject_bound(
                         stream,
@@ -2628,8 +2661,6 @@ impl Control {
                     hook();
                 }
                 let nonce = uuid::Uuid::new_v4().simple().to_string();
-                let expected_core_id =
-                    params.expected_machine_id.as_deref().unwrap_or_default().to_owned();
                 let helper = self
                     .hc
                     .run_ephemeral(RunParams {
@@ -2726,10 +2757,10 @@ impl Control {
                     "expected_core_id": expected_core_id,
                     "short_addr": short_addr,
                     "target_id": target.id,
-                    "expected_worktree": params.expected_worktree,
-                    "expected_kind": params.expected_kind,
-                    "expected_instance": params.expected_instance,
-                    "expected_created_ms": params.expected_created_ms,
+                    "expected_worktree": expected_worktree,
+                    "expected_kind": expected_kind,
+                    "expected_instance": expected_instance,
+                    "expected_created_ms": expected_created_ms,
                     "force": params.now,
                 })
                 .to_string();

@@ -9,15 +9,15 @@ use std::path::{Path, PathBuf};
 use super::git_patch::{
     DiscardBackupOptions, HunkAction, HunkActionError, MAX_PATCH_BYTES, ParsedFilePatch,
     RestoreDiscardError, RestoreDiscardResult, RestoreTarget, UntrackedPatchOptions, build_patch,
-    build_untracked_file_patch_with_unix_mode, extract_new_file_bytes_from_patch,
-    mark_discard_backup_restored, parse_discard_backup_bytes, parse_file_patch_bytes,
-    prune_discard_backups, read_discard_backup_bytes_in_dir, save_discard_backup_with_options,
-    sha256_hex, validate_relative_path, worktrees_match,
+    build_untracked_file_patch_with_unix_mode, compute_discard_backup_digest,
+    extract_new_file_bytes_from_patch, mark_discard_backup_restored, parse_discard_backup_bytes,
+    parse_file_patch_bytes, prune_discard_backups, read_discard_backup_bytes_in_dir,
+    save_discard_backup_with_options, validate_relative_path, worktrees_match,
 };
 use super::{Output, Tool, VcsError};
 use crate::diff_comments::{
-    ContainedFileBytes, read_contained_regular_file_bytes, set_contained_regular_file_mode,
-    write_contained_exclusive_file_with_mode,
+    ContainedFileBytes, is_protected_vcs_component, read_contained_regular_file_bytes,
+    set_contained_regular_file_mode, write_contained_exclusive_file_with_mode,
 };
 use crate::files::infer_language;
 use crate::pane::DiffScope;
@@ -385,6 +385,18 @@ pub trait GitHost: Send + Sync {
     fn restore_target(&self) -> Option<RestoreTarget> {
         None
     }
+    /// Optional single-session atomic discard hook implemented by remote SSH
+    /// backends so the live source read, permanent `Machine-Id` backup stamping,
+    /// durable local backup write, and reverse apply are all bound to one
+    /// verified core without touching mutable SSH aliases between steps.
+    fn discard_hunk_atomic(
+        &self,
+        req: &HunkActionRequest<'_>,
+    ) -> Option<Result<HunkActionResult, HunkActionError>> {
+        let _ = req;
+        None
+    }
+
     /// Atomically verify and restore a discard backup patch (or exclusively
     /// publish a wholly discarded untracked file with its exact POSIX mode).
     /// Remote implementations MUST bind the entire operation to
@@ -493,6 +505,20 @@ fn restore_local_patch_atomic(
                 file_path: spec.file_path.to_owned(),
                 detail: format!("{} is already tracked in the index", spec.file_path),
             });
+        }
+        if tracked.code != 1 {
+            let detail = tracked.stderr.trim();
+            return Err(RestoreDiscardError::Vcs(VcsError::new(if detail.is_empty() {
+                format!("git ls-files failed with exit code {}", tracked.code)
+            } else {
+                detail.to_owned()
+            })));
+        }
+        if spec.file_path.split('/').any(is_protected_vcs_component) {
+            return Err(RestoreDiscardError::InvalidBackup(format!(
+                "Refusing to restore into protected VCS metadata path: {}",
+                spec.file_path
+            )));
         }
         match write_contained_exclusive_file_with_mode(
             worktree,
@@ -1116,6 +1142,13 @@ impl<'a> GitChanges<'a> {
             _ => {}
         }
 
+        if req.action == HunkAction::Discard
+            && let Backend::Host(host) = self.backend
+            && let Some(result) = host.discard_hunk_atomic(req)
+        {
+            return result;
+        }
+
         let live = self.file_patch(req.path, req.old_path, req.staged, req.untracked)?;
         if live.fingerprint != req.expected_fingerprint {
             return Err(HunkActionError::StaleDiff);
@@ -1157,7 +1190,12 @@ impl<'a> GitChanges<'a> {
                 } else {
                     None
                 };
-                let patch_sha256 = sha256_hex(&built.bytes);
+                let patch_sha256 = compute_discard_backup_digest(
+                    req.worktree_label,
+                    target.as_ref().and_then(RestoreTarget::machine_id),
+                    original_mode,
+                    &built.bytes,
+                );
                 let backup_path = save_discard_backup_with_options(
                     backup_dir,
                     req.worktree_label,

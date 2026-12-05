@@ -2662,6 +2662,80 @@ while True:
         "rebound host must never receive any staged message file"
     );
 
+    // 3b. Default ID-only CLI/MCP send (`expected_*` all `None`) to a running
+    //     remote agent MUST also route through the verified private-file helper:
+    //     multiline delivery uses a single-line pointer + 0600 file, AND a
+    //     rebind before send is refused with `target_changed` + zero bytes to far2!
+    scratch.client.remove_machine(machine).unwrap();
+    scratch
+        .client
+        .add_machine_via(&format!("sh {}", link1.display()), machine, Some(&far1_name))
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !scratch.client.machines().unwrap().iter().any(|m| m.name == machine && m.is_connected())
+    {
+        assert!(Instant::now() < deadline, "far1 never reconnected before step 3b");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let cli_body = "CLI_ID_ONLY_LINE_1\nCLI_ID_ONLY_LINE_2";
+    ctrl.send(SendMessageParams {
+        target_id: drop_id.to_owned(),
+        message: cli_body.to_owned(),
+        no_header: true,
+        ..Default::default()
+    })
+    .expect("ID-only CLI/MCP multiline send to remote agent must succeed");
+    let far1_cli_files: Vec<_> =
+        std::fs::read_dir(&far1_msgs).unwrap().filter_map(Result::ok).map(|e| e.path()).collect();
+    assert!(
+        far1_cli_files.iter().any(|p| std::fs::read_to_string(p).ok().as_deref() == Some(cli_body)),
+        "ID-only CLI/MCP multiline send must stage exact body in private host file"
+    );
+    let drop_out_after_cli = scratch.client.read(&drop_term.address, 60).unwrap_or_default();
+    assert!(
+        !drop_out_after_cli.contains("CLI_ID_ONLY_LINE_1"),
+        "ID-only CLI/MCP multiline send must not type raw newlines into PTY: {drop_out_after_cli:?}"
+    );
+
+    let cli_secret = "CLI_ID_ONLY_SECRET_1\nCLI_ID_ONLY_SECRET_2";
+    let cli_secret_b64 = tempest_core::companion::store::base64_encode(cli_secret.as_bytes());
+    let hook_client_cli = scratch.client.clone();
+    let link2_cmd_cli = format!("sh {}", link2.display());
+    let far2_name_cli = far2_name.clone();
+    ctrl.set_before_remote_send_hook(Some(std::sync::Arc::new(move || {
+        hook_client_cli.remove_machine(machine).unwrap();
+        hook_client_cli.add_machine_via(&link2_cmd_cli, machine, Some(&far2_name_cli)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !hook_client_cli
+            .machines()
+            .unwrap()
+            .iter()
+            .any(|m| m.name == machine && m.is_connected())
+        {
+            assert!(Instant::now() < deadline, "far2 never connected in CLI rebind hook");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    })));
+    let cli_rebind_err = ctrl
+        .send(SendMessageParams {
+            target_id: drop_id.to_owned(),
+            message: cli_secret.to_owned(),
+            no_header: true,
+            ..Default::default()
+        })
+        .unwrap_err();
+    ctrl.set_before_remote_send_hook(None);
+    assert_eq!(
+        cli_rebind_err.code, "target_changed",
+        "unexpected CLI rebind err: {cli_rebind_err:?}"
+    );
+    let wire_after_cli = String::from_utf8_lossy(&std::fs::read(&wire_log).unwrap()).into_owned();
+    assert!(
+        !wire_after_cli.contains("CLI_ID_ONLY_SECRET_1")
+            && !wire_after_cli.contains(&cli_secret_b64),
+        "ID-only CLI/MCP rebind must transmit ZERO payload bytes to far2"
+    );
+
     // 4. Rebind AFTER helper creation and BEFORE `attach_checked`, with a LIVE
     //    decoy terminal at the EXACT SAME short address on `far2`: cleanup
     //    must NEVER call `hc.kill` by mutable alias/tN, so the live decoy

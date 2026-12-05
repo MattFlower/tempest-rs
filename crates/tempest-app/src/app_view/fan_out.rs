@@ -4390,7 +4390,7 @@ mod tests {
             copied: vec![".env".into()],
             skipped: vec![SkippedEntry {
                 path: ".env.local".into(),
-                reason: "destination already exists".into(),
+                reason: tempest_core::worktree_include::SKIP_REASON_ALREADY_EXISTS.into(),
             }],
             skipped_overflow: 0,
             limit_reached: None,
@@ -4398,7 +4398,10 @@ mod tests {
         let disc = uneven.include_discrepancies();
         assert_eq!(disc.len(), 1);
         assert_eq!(disc[0].not_copied[0].path, ".env.local");
-        assert_eq!(disc[0].not_copied[0].reason.as_deref(), Some("destination already exists"));
+        assert_eq!(
+            disc[0].not_copied[0].reason.as_deref(),
+            Some(tempest_core::worktree_include::SKIP_REASON_ALREADY_EXISTS)
+        );
         view.update_in(cx, |app, _window, cx| {
             app.core.update(cx, |core, _| {
                 core.fan_out_runs = vec![uneven];

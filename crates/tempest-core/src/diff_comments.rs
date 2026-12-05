@@ -613,17 +613,309 @@ pub fn set_contained_regular_file_mode(
     }
 }
 
+/// True if `component` is a Git or Jujutsu metadata directory name or a
+/// case-insensitive / HFS+ / NTFS alias that Git itself refuses to write into
+/// a working tree (such as `.git`, `.GIT`, `.Git.`, `.git `, `git~1`,
+/// HFS+-ignorable Unicode variants of `.git`, or `.jj`).
+pub fn is_protected_vcs_component(component: &str) -> bool {
+    let stripped: String = component
+        .chars()
+        .filter(|&c| {
+            !matches!(
+                c as u32,
+                0x200C..=0x200F | 0x202A..=0x202E | 0x206A..=0x206F | 0xFEFF | 0x00AD
+            )
+        })
+        .collect();
+    let trimmed = stripped.trim_end_matches(['.', ' ']);
+    if trimmed.eq_ignore_ascii_case(".git") || trimmed.eq_ignore_ascii_case(".jj") {
+        return true;
+    }
+    if trimmed.len() >= 5
+        && trimmed.is_char_boundary(4)
+        && trimmed[..4].eq_ignore_ascii_case("git~")
+        && trimmed[4..].bytes().all(|b| b.is_ascii_digit())
+    {
+        return true;
+    }
+    false
+}
+
+#[cfg(unix)]
+mod restore_stage {
+    use std::ffi::CString;
+    use std::io::{self, Read as _};
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::path::{Component, Path, PathBuf};
+
+    pub(super) struct RestoreStageDir {
+        parent_fd: OwnedFd,
+        name: CString,
+        pub(super) fd: OwnedFd,
+    }
+
+    impl Drop for RestoreStageDir {
+        fn drop(&mut self) {
+            // SAFETY: `parent_fd` is a valid open directory fd and `name` is NUL-terminated.
+            unsafe {
+                libc::unlinkat(self.parent_fd.as_raw_fd(), self.name.as_ptr(), libc::AT_REMOVEDIR);
+            }
+        }
+    }
+
+    fn fstat_fd(fd: RawFd) -> io::Result<libc::stat> {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(fd, &mut st) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(st)
+    }
+
+    fn openat_dir_nofollow(dir_fd: RawFd, name: &CString) -> io::Result<OwnedFd> {
+        let raw = unsafe {
+            libc::openat(
+                dir_fd,
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if raw < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+    }
+
+    fn dup_cloexec(fd: RawFd) -> io::Result<OwnedFd> {
+        let raw = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+        if raw < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+    }
+
+    fn dir_has_vcs_marker(dir_fd: RawFd) -> io::Result<bool> {
+        for marker in [c".git", c".jj"] {
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            let rc = unsafe {
+                libc::fstatat(dir_fd, marker.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW)
+            };
+            if rc == 0 {
+                return Ok(true);
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::NotFound && err.raw_os_error() != Some(libc::ENOTDIR) {
+                return Err(err);
+            }
+        }
+        Ok(false)
+    }
+
+    fn is_inside_any_vcs(dir_fd: RawFd, fallback_canon: Option<&Path>) -> bool {
+        let Ok(mut cur) = dup_cloexec(dir_fd) else {
+            return true;
+        };
+        let dotdot = CString::new("..").unwrap();
+        loop {
+            match dir_has_vcs_marker(cur.as_raw_fd()) {
+                Ok(true) | Err(_) => return true,
+                Ok(false) => {}
+            }
+            let Ok(cur_st) = fstat_fd(cur.as_raw_fd()) else {
+                return true;
+            };
+            match openat_dir_nofollow(cur.as_raw_fd(), &dotdot) {
+                Ok(parent) => {
+                    let Ok(parent_st) = fstat_fd(parent.as_raw_fd()) else {
+                        return true;
+                    };
+                    if parent_st.st_dev == cur_st.st_dev && parent_st.st_ino == cur_st.st_ino {
+                        return false;
+                    }
+                    cur = parent;
+                }
+                Err(err) if matches!(err.raw_os_error(), Some(libc::EACCES | libc::EPERM)) => {
+                    let Some(canon) = fallback_canon else {
+                        return true;
+                    };
+                    for anc in canon.ancestors().skip(1) {
+                        for marker in [".git", ".jj"] {
+                            match std::fs::symlink_metadata(anc.join(marker)) {
+                                Ok(_) => return true,
+                                Err(e)
+                                    if e.kind() == io::ErrorKind::NotFound
+                                        || e.raw_os_error() == Some(libc::ENOTDIR) => {}
+                                Err(_) => return true,
+                            }
+                        }
+                    }
+                    return false;
+                }
+                Err(_) => return true,
+            }
+        }
+    }
+
+    fn open_git_admin_dir_same_dev(
+        root_fd: RawFd,
+        worktree: &Path,
+        dst_dev: libc::dev_t,
+    ) -> Option<OwnedFd> {
+        let dot_git = CString::new(".git").unwrap();
+        if let Ok(git_fd) = openat_dir_nofollow(root_fd, &dot_git)
+            && fstat_fd(git_fd.as_raw_fd()).is_ok_and(|st| st.st_dev == dst_dev)
+        {
+            return Some(git_fd);
+        }
+        let raw_file = unsafe {
+            libc::openat(
+                root_fd,
+                dot_git.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        if raw_file < 0 {
+            return None;
+        }
+        let git_file = unsafe { std::fs::File::from_raw_fd(raw_file) };
+        if !git_file.metadata().ok()?.is_file() {
+            return None;
+        }
+        let mut text = String::new();
+        git_file.take(4096).read_to_string(&mut text).ok()?;
+        let raw_gitdir = text.lines().next()?.strip_prefix("gitdir:")?.trim();
+        if raw_gitdir.is_empty() {
+            return None;
+        }
+        let base = std::fs::canonicalize(worktree).ok()?;
+        let candidate = if Path::new(raw_gitdir).is_absolute() {
+            PathBuf::from(raw_gitdir)
+        } else {
+            base.join(raw_gitdir)
+        };
+        let canon = std::fs::canonicalize(&candidate).ok()?;
+        if !canon.components().any(|c| matches!(c, Component::Normal(s) if s == ".git")) {
+            return None;
+        }
+        let c_canon = CString::new(canon.as_os_str().as_bytes()).ok()?;
+        let raw = unsafe {
+            libc::open(
+                c_canon.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if raw < 0 {
+            return None;
+        }
+        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        if fstat_fd(fd.as_raw_fd()).is_ok_and(|st| st.st_dev == dst_dev) { Some(fd) } else { None }
+    }
+
+    fn create_in_owned(parent_fd: OwnedFd) -> io::Result<RestoreStageDir> {
+        let pid = std::process::id();
+        let euid = unsafe { libc::geteuid() };
+        for _ in 0..32 {
+            let suffix = &uuid::Uuid::new_v4().simple().to_string()[..12];
+            let name = CString::new(format!(".tempest-restore-stage-{pid}-{suffix}")).unwrap();
+            let rc = unsafe { libc::mkdirat(parent_fd.as_raw_fd(), name.as_ptr(), 0o700) };
+            if rc == 0 {
+                let fd = match openat_dir_nofollow(parent_fd.as_raw_fd(), &name) {
+                    Ok(fd) => fd,
+                    Err(err) => {
+                        unsafe {
+                            libc::unlinkat(
+                                parent_fd.as_raw_fd(),
+                                name.as_ptr(),
+                                libc::AT_REMOVEDIR,
+                            );
+                        }
+                        return Err(err);
+                    }
+                };
+                let st = fstat_fd(fd.as_raw_fd())?;
+                if st.st_uid != euid || (st.st_mode as u32 & 0o077) != 0 {
+                    drop(fd);
+                    unsafe {
+                        libc::unlinkat(parent_fd.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR);
+                    }
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "staging directory permissions were not private",
+                    ));
+                }
+                return Ok(RestoreStageDir { parent_fd, name, fd });
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::AlreadyExists {
+                return Err(err);
+            }
+        }
+        Err(io::Error::new(io::ErrorKind::AlreadyExists, "could not allocate staging directory"))
+    }
+
+    pub(super) fn create_for_worktree(
+        root_fd: RawFd,
+        worktree: &Path,
+        dst_dev: libc::dev_t,
+    ) -> io::Result<RestoreStageDir> {
+        let dotdot = CString::new("..").unwrap();
+        let worktree_canon = std::fs::canonicalize(worktree).ok();
+        if let Ok(parent_fd) = openat_dir_nofollow(root_fd, &dotdot)
+            && fstat_fd(parent_fd.as_raw_fd()).is_ok_and(|st| st.st_dev == dst_dev)
+            && !is_inside_any_vcs(
+                parent_fd.as_raw_fd(),
+                worktree_canon.as_deref().and_then(Path::parent),
+            )
+            && let Ok(stage) = create_in_owned(parent_fd)
+        {
+            return Ok(stage);
+        }
+        if let Ok(tmp_canon) = std::fs::canonicalize(std::env::temp_dir())
+            && let Ok(c_tmp) = CString::new(tmp_canon.as_os_str().as_bytes())
+        {
+            let raw = unsafe {
+                libc::open(
+                    c_tmp.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if raw >= 0 {
+                let tmp_fd = unsafe { OwnedFd::from_raw_fd(raw) };
+                if fstat_fd(tmp_fd.as_raw_fd()).is_ok_and(|st| st.st_dev == dst_dev)
+                    && !is_inside_any_vcs(tmp_fd.as_raw_fd(), Some(&tmp_canon))
+                    && let Ok(stage) = create_in_owned(tmp_fd)
+                {
+                    return Ok(stage);
+                }
+            }
+        }
+        if let Some(git_admin_fd) = open_git_admin_dir_same_dev(root_fd, worktree, dst_dev)
+            && let Ok(stage) = create_in_owned(git_admin_fd)
+        {
+            return Ok(stage);
+        }
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "No VCS-invisible same-filesystem staging directory available.",
+        ))
+    }
+}
+
 /// Atomically create a new worktree-contained regular file with exact `bytes`
 /// and POSIX `mode` (`mode & 0o777`) WITHOUT ever exposing it under a looser
-/// mode or overwriting an existing destination.
+/// mode, placing a temp file inside the working tree, or overwriting an
+/// existing destination.
 ///
-/// On Unix: walks intermediate directories from the worktree root with
+/// On Unix: rejects Git/jj metadata components (including case/HFS+/NTFS
+/// aliases), walks intermediate directories from the worktree root with
 /// `O_DIRECTORY | O_NOFOLLOW` (creating missing intermediate dirs safely),
-/// opens a unique private `0600` temp sibling via `openat(O_CREAT | O_EXCL |
-/// O_NOFOLLOW)`, writes all bytes, applies `fchmod(fd, mode & 0o777)` on that
-/// exact descriptor, `fsync`s it, publishes exclusively with `linkat` (failing
-/// with `AlreadyExists` if the destination exists), unlinks the temp sibling,
-/// and `fsync`s the parent directory.
+/// creates a private `0700` VCS-invisible same-filesystem staging directory,
+/// stages the file there with `0600` (`O_CREAT | O_EXCL | O_NOFOLLOW`), writes
+/// all bytes, applies `fchmod(fd, mode & 0o777)` on that exact descriptor,
+/// `fsync`s it, publishes exclusively from the pinned staging directory via
+/// `linkat` (failing with `AlreadyExists` if the destination exists), unlinks
+/// the staging file, removes the staging dir, and `fsync`s the destination
+/// parent directory.
 pub fn write_contained_exclusive_file_with_mode(
     worktree: &Path,
     rel_path: &str,
@@ -643,10 +935,10 @@ pub fn write_contained_exclusive_file_with_mode(
                 let s = name
                     .to_str()
                     .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "Invalid UTF-8 path."))?;
-                if s.is_empty() || s.contains('\0') || s == ".git" {
+                if s.is_empty() || s.contains('\0') || is_protected_vcs_component(s) {
                     return Err(Error::new(
                         ErrorKind::InvalidInput,
-                        "Refusing unsafe path component.",
+                        "Refusing unsafe or protected VCS metadata path component.",
                     ));
                 }
                 parts.push(s.to_owned());
@@ -676,30 +968,32 @@ pub fn write_contained_exclusive_file_with_mode(
             return Err(Error::last_os_error());
         }
         // SAFETY: `root_raw` is a newly opened valid directory fd.
-        let mut cur_dir = unsafe { OwnedFd::from_raw_fd(root_raw) };
+        let root_dir = unsafe { OwnedFd::from_raw_fd(root_raw) };
 
+        let mut cur_dir: Option<OwnedFd> = None;
         let (dirs, file_part) = parts.split_at(parts.len() - 1);
         for dir_name in dirs {
+            let parent_raw = cur_dir.as_ref().map_or(root_dir.as_raw_fd(), |d| d.as_raw_fd());
             let c_name = CString::new(dir_name.as_str())
                 .map_err(|_| Error::new(ErrorKind::InvalidInput, "Invalid path component."))?;
-            // SAFETY: `cur_dir` and `c_name` are valid.
+            // SAFETY: `parent_raw` and `c_name` are valid.
             let mut next_raw = unsafe {
                 libc::openat(
-                    cur_dir.as_raw_fd(),
+                    parent_raw,
                     c_name.as_ptr(),
                     libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
                 )
             };
             if next_raw < 0 && Error::last_os_error().raw_os_error() == Some(libc::ENOENT) {
-                // SAFETY: `cur_dir` and `c_name` are valid.
-                let mk = unsafe { libc::mkdirat(cur_dir.as_raw_fd(), c_name.as_ptr(), 0o755) };
+                // SAFETY: `parent_raw` and `c_name` are valid.
+                let mk = unsafe { libc::mkdirat(parent_raw, c_name.as_ptr(), 0o755) };
                 if mk != 0 && Error::last_os_error().raw_os_error() != Some(libc::EEXIST) {
                     return Err(Error::last_os_error());
                 }
-                // SAFETY: `cur_dir` and `c_name` are valid.
+                // SAFETY: `parent_raw` and `c_name` are valid.
                 next_raw = unsafe {
                     libc::openat(
-                        cur_dir.as_raw_fd(),
+                        parent_raw,
                         c_name.as_ptr(),
                         libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
                     )
@@ -709,24 +1003,32 @@ pub fn write_contained_exclusive_file_with_mode(
                 return Err(Error::last_os_error());
             }
             // SAFETY: `next_raw` is a newly opened valid directory fd.
-            cur_dir = unsafe { OwnedFd::from_raw_fd(next_raw) };
+            cur_dir = Some(unsafe { OwnedFd::from_raw_fd(next_raw) });
         }
+
+        let dst_parent_raw = cur_dir.as_ref().map_or(root_dir.as_raw_fd(), |d| d.as_raw_fd());
+        let mut dst_st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(dst_parent_raw, &mut dst_st) } != 0 {
+            return Err(Error::last_os_error());
+        }
+
+        // Stage inside a private `0700` VCS-invisible same-filesystem directory
+        // outside the working tree so neither concurrent `git add -A` nor a
+        // shared writable worktree directory can see or swap the staged file.
+        let stage_dir =
+            restore_stage::create_for_worktree(root_dir.as_raw_fd(), worktree, dst_st.st_dev)?;
 
         let leaf = &file_part[0];
         let c_leaf = CString::new(leaf.as_str())
             .map_err(|_| Error::new(ErrorKind::InvalidInput, "Invalid path component."))?;
-        let tmp_name =
-            format!(".tempest-restore-{}.tmp", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+        let tmp_name = format!("restore-{}.tmp", &uuid::Uuid::new_v4().simple().to_string()[..12]);
         let c_tmp = CString::new(tmp_name.as_str())
             .map_err(|_| Error::new(ErrorKind::InvalidInput, "Invalid temp name."))?;
 
-        // Always create the staging sibling with mode 0600 (never looser!),
-        // write contents, apply exact target mode on the same open fd, fsync,
-        // and publish exclusively via `linkat`.
-        // SAFETY: `cur_dir` and `c_tmp` are valid.
+        // SAFETY: `stage_dir.fd` is a private `0700` dir owned by euid.
         let tmp_raw = unsafe {
             libc::openat(
-                cur_dir.as_raw_fd(),
+                stage_dir.fd.as_raw_fd(),
                 c_tmp.as_ptr(),
                 libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
                 0o600 as libc::c_uint,
@@ -747,38 +1049,37 @@ pub fn write_contained_exclusive_file_with_mode(
             tmp_file.sync_all()?;
             Ok(())
         })();
-        drop(tmp_file);
         if let Err(err) = prep_res {
-            // SAFETY: `cur_dir` and `c_tmp` are valid.
+            drop(tmp_file);
             unsafe {
-                libc::unlinkat(cur_dir.as_raw_fd(), c_tmp.as_ptr(), 0);
+                libc::unlinkat(stage_dir.fd.as_raw_fd(), c_tmp.as_ptr(), 0);
             }
             return Err(err);
         }
 
-        // Publish exclusively: `linkat` fails with `EEXIST` if `c_leaf` already
-        // exists (regular file, symlink, or directory), never overwriting it.
-        // SAFETY: `cur_dir`, `c_tmp`, and `c_leaf` are valid.
+        // Publish exclusively from our pinned private staging directory while
+        // keeping `tmp_file` open: `linkat` fails with `EEXIST` if `c_leaf`
+        // already exists (regular file, symlink, or directory).
         let linked = unsafe {
             libc::linkat(
-                cur_dir.as_raw_fd(),
+                stage_dir.fd.as_raw_fd(),
                 c_tmp.as_ptr(),
-                cur_dir.as_raw_fd(),
+                dst_parent_raw,
                 c_leaf.as_ptr(),
                 0,
             )
         };
         let link_err = (linked != 0).then(Error::last_os_error);
-        // Always unlink our staging sibling.
-        // SAFETY: `cur_dir` and `c_tmp` are valid.
         unsafe {
-            libc::unlinkat(cur_dir.as_raw_fd(), c_tmp.as_ptr(), 0);
+            libc::unlinkat(stage_dir.fd.as_raw_fd(), c_tmp.as_ptr(), 0);
         }
+        drop(tmp_file);
+        drop(stage_dir);
         if let Some(err) = link_err {
             return Err(err);
         }
-        // SAFETY: `cur_dir` is a valid open directory fd.
-        if unsafe { libc::fsync(cur_dir.as_raw_fd()) } != 0 {
+        // SAFETY: `dst_parent_raw` is a valid open directory fd.
+        if unsafe { libc::fsync(dst_parent_raw) } != 0 {
             let err = Error::last_os_error();
             if !matches!(err.raw_os_error(), Some(libc::EINVAL | libc::ENOTSUP)) {
                 return Err(err);

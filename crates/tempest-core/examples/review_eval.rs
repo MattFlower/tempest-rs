@@ -105,12 +105,17 @@ fn scratch_repository(repo: &Path, case: &EvalCase, dir: &Path) -> Result<(), St
         if !sha.chars().all(|c| c.is_ascii_hexdigit()) || sha.is_empty() {
             return Err(format!("'{sha}' is not a commit id"));
         }
-        // Everything but .git goes, then the commit's files come in.
+        // Everything but .git goes, then the commit's files come in. The
+        // commit is checked for first: a pipe hides `git archive` failing,
+        // and what is left then is an empty tree that reads as "the change
+        // deletes everything".
         Ok(format!(
-            "find . -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {{}} + && git -C '{}' archive {sha} | tar -x -f - && rm -rf evals && git add -A",
-            repo.display()
+            "git -C '{repo}' cat-file -e '{sha}^{{commit}}' && find . -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {{}} + && git -C '{repo}' archive {sha} > ../tree.tar && tar -x -f ../tree.tar && rm -f ../tree.tar && rm -rf evals && git add -A",
+            repo = repo.display()
         ))
     };
+    // The repository is a folder inside the case's own, which also holds
+    // the archive while it is unpacked.
     std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
     sh(dir, "git init -q -b main")?;
     sh(dir, &format!("{} && {commit} -m base", tree(&case.base)?))?;
@@ -122,8 +127,9 @@ fn report_path(out: &Path, id: &str, repeat: usize) -> PathBuf {
 }
 
 fn review(options: &Options, case: &EvalCase, repeat: usize) -> Result<ReviewReport, String> {
-    let dir = options.out.join("work").join(format!("{}.{repeat}", case.id));
-    let _ = std::fs::remove_dir_all(&dir);
+    let case_dir = options.out.join("work").join(format!("{}.{repeat}", case.id));
+    let _ = std::fs::remove_dir_all(&case_dir);
+    let dir = case_dir.join("repo");
     scratch_repository(&options.repo, case, &dir)?;
     let (config, resolver) = (AppConfig::default(), PathResolver::default());
     let context = AgentContext {
@@ -140,7 +146,7 @@ fn review(options: &Options, case: &EvalCase, repeat: usize) -> Result<ReviewRep
     };
     let reviewed =
         change_review::run_review(&context, &Paths::new(options.out.join("data")), &dir, &request);
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&case_dir);
     reviewed
 }
 

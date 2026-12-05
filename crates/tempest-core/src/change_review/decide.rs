@@ -108,6 +108,8 @@ pub struct Assessed {
     pub severity: Severity,
     /// Tied to a line the change touches.
     pub in_change: bool,
+    /// Tied to a line the change wrote, not only to one beside it.
+    pub on_written_line: bool,
     /// The code it quotes is in the file it names.
     pub grounded: bool,
     pub rule_verified: bool,
@@ -170,6 +172,8 @@ pub fn assess(
     let cause = relative_path(worktree, &raw.caused_by_file);
     let in_change = cause.as_deref().is_some_and(|path| scope.touches(path, raw.caused_by_line))
         || file.as_deref().is_some_and(|path| scope.touches(path, raw.line));
+    let written = cause.as_deref().is_some_and(|path| scope.writes(path, raw.caused_by_line))
+        || file.as_deref().is_some_and(|path| scope.writes(path, raw.line));
     let grounded = [file.as_deref(), cause.as_deref()].into_iter().flatten().any(|path| {
         sources.text(path).is_some_and(|text| quoted_code_is_there(&raw.evidence, text))
     });
@@ -196,7 +200,18 @@ pub fn assess(
     } else {
         None
     };
-    Assessed { raw, reviewer, file, severity, in_change, grounded, rule_verified, withheld }
+    Assessed {
+        raw,
+        reviewer,
+        file,
+        severity,
+        in_change,
+        // What a request names may lie anywhere.
+        on_written_line: written || asked_for,
+        grounded,
+        rule_verified,
+        withheld,
+    }
 }
 
 fn words(finding: &RawFinding) -> HashSet<String> {
@@ -278,6 +293,15 @@ fn report_one(group: &[&Assessed], reviewer_names: &[String]) -> Finding {
         (Tier::WorthALook, None, format!("the reviewers disagree on how much it matters{why}"))
     } else if corroborated {
         (Tier::WorthALook, None, "the code it quotes was not found in the file".to_owned())
+    } else if !lead.on_written_line {
+        // Measured on Limitless's dev cases: one reviewer's finding on a
+        // line the change wrote was a known defect 18% of the time, and
+        // one on the unchanged lines around it 4% (AI_DOCS/change-review.md).
+        (
+            Tier::Withheld,
+            Some(WithheldAs::BesideChange),
+            "one reviewer only, and on a line the change did not write".to_owned(),
+        )
     } else {
         (Tier::WorthALook, None, "one reviewer only".to_owned())
     };
@@ -590,6 +614,38 @@ mod tests {
         assert!(cut[0].why.contains("past the first"), "{}", cut[0].why);
         let ids: Vec<&str> = report.iter().map(|f| f.id.as_str()).collect();
         assert_eq!(ids[..3], ["F1", "F2", "F3"]);
+    }
+
+    #[test]
+    fn one_reviewers_word_counts_only_on_a_line_the_change_wrote() {
+        let dir = repository();
+        let scope = scope(dir.path());
+        // Line 20 was rewritten; 19 is shown beside it and was not.
+        assert!(scope.writes("src/lib.rs", 20) && !scope.writes("src/lib.rs", 19));
+        assert!(scope.touches("src/lib.rs", 19));
+        assert!(scope.writes("src/new.rs", 1) && !scope.writes("src/lib.rs", 0));
+        let mut sources = Sources::new(&scope);
+        let beside = || RawFinding {
+            line: 19,
+            caused_by_line: 19,
+            ..finding(Consequence::WrongResult, Trigger::NormalUse)
+        };
+        let alone = vec![assess(&mut sources, beside(), 0, true)];
+        let report = decide(&alone, &[], &[], &names());
+        assert_eq!(report[0].tier, Tier::Withheld);
+        assert_eq!(report[0].withheld_as, Some(WithheldAs::BesideChange));
+        assert!(report[0].why.contains("did not write"), "{}", report[0].why);
+
+        // Caused by a written line, it is the change's wherever it shows.
+        let caused =
+            RawFinding { caused_by_file: "src/lib.rs".to_owned(), caused_by_line: 20, ..beside() };
+        let alone = vec![assess(&mut sources, caused, 0, true)];
+        assert_eq!(decide(&alone, &[], &[], &names())[0].tier, Tier::WorthALook);
+
+        // Two reviewers saying so is enough, on a written line or beside one.
+        let a = vec![assess(&mut sources, beside(), 0, true)];
+        let b = vec![assess(&mut sources, beside(), 1, true)];
+        assert_ne!(decide(&a, &b, &[(0, 0)], &names())[0].tier, Tier::Withheld);
     }
 
     #[test]

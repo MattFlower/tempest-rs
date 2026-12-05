@@ -395,7 +395,9 @@ pub fn change_review(report: &ReviewReport, all: bool) -> String {
     if !counts.is_empty() {
         lines.push(String::new());
         // What was cut for length is unconfirmed, not unimportant.
-        let cut = counts.iter().any(|(kind, _)| *kind == WithheldAs::Unconfirmed);
+        let cut = counts
+            .iter()
+            .any(|(kind, _)| matches!(kind, WithheldAs::Unconfirmed | WithheldAs::BesideChange));
         if all {
             lines.push(
                 "Withheld: minor, pre-existing, not part of this change, or one reviewer's word past the limit."

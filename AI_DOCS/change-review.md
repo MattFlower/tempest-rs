@@ -151,6 +151,46 @@ cargo run --release -p tempest-core --example review_eval -- \
   run resumes, and `--grade-only` regrades what is saved without running
   anything. The whole dev split is 49 cases.
 
+### What the dev split showed (2026-12-04)
+
+All 49 dev cases, one review each (Claude and Codex), before the rule below:
+
+| | Result |
+|---|---|
+| Required defects reported by a reviewer | 38 of 51 (75%) |
+| Required defects shown at all | 22 of 51 (43%) |
+| Required defects under Must fix | 13 of 51 (25%) |
+| Clean changes with a Must fix | 2 of 16 |
+| Findings shown per clean change | 1.2 |
+| Findings shown at no known defect, per defective change | 5.1 |
+
+Codex found every defect that was found; Claude found half of them and none
+that Codex missed, so Claude's part is confirmation. Replaying other rules
+over the saved reports (no new agent runs):
+
+- **Reordering the cap does nothing.** No recorded feature of a one-reviewer
+  finding (severity, consequence, trigger, origin, reviewer, security,
+  evidence length) predicts a known defect: all sit near 15%, and every
+  ordering tried landed inside the range of a random shuffle (19 to 28 of 51).
+- **Where it points does.** A one-reviewer finding on a line the change added
+  was a known defect 36 times in 197 (18%); on the unchanged lines a diff
+  shows around a change, 3 in 70 (4%). Hence the rule now in `decide.rs`: one
+  reviewer's finding is withheld (`beside_change`) unless it, or its cause,
+  is on a line the change wrote. Replayed, that gave 23 of 51 shown, 0.9
+  shown per clean change and 4.2 unlabelled per defective one. It has not
+  been confirmed by a fresh run, and the replay could not see `caused_by`
+  lines, which the rule also accepts.
+- **Rejected on the numbers:** no cap (30 of 51 shown, 8.5 unlabelled per
+  review); letting an "unusual" trigger keep its severity (5 of 16 clean
+  changes blocked); rating unmet requirements with an unusual trigger minor
+  (one false block fewer, one real defect fewer).
+
+Not yet measured: severity agreement across repeats (`--repeats`).
+
+A case whose commit is missing from `--repo` is refused. Some dev cases'
+heads are pull-request commits that a plain checkout does not have: fetch
+them by id into a scratch `git clone --shared` and point `--repo` at that.
+
 ## Not built yet
 
 Re-review of only the fix, actions on a finding in the app (open its line,

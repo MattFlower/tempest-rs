@@ -131,11 +131,20 @@ pub enum WithheldAs {
     OutOfScope,
     /// Only one reviewer reported it, and enough of those are shown already.
     Unconfirmed,
+    /// Only one reviewer reported it, and it is on a line the change left
+    /// as it was, beside one it wrote.
+    BesideChange,
 }
 
 impl WithheldAs {
-    pub const ALL: [WithheldAs; 5] =
-        [Self::Unconfirmed, Self::Minor, Self::Nit, Self::PreExisting, Self::OutOfScope];
+    pub const ALL: [WithheldAs; 6] = [
+        Self::Unconfirmed,
+        Self::BesideChange,
+        Self::Minor,
+        Self::Nit,
+        Self::PreExisting,
+        Self::OutOfScope,
+    ];
 
     /// As a count is worded: "3 minor", "1 not tied to the change".
     pub fn label(self) -> &'static str {
@@ -145,6 +154,7 @@ impl WithheldAs {
             Self::PreExisting => "pre-existing",
             Self::OutOfScope => "not tied to the change",
             Self::Unconfirmed => "more from one reviewer only",
+            Self::BesideChange => "from one reviewer, beside the change",
         }
     }
 }

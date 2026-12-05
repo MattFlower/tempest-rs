@@ -2,7 +2,7 @@
 //! left trunk, the lines that diff touches, and the rules the repository
 //! had written down before the change.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
@@ -43,6 +43,9 @@ struct Touched {
     /// The new-side line ranges of its hunks, context included, so a line
     /// beside a changed one counts as the change's.
     ranges: Vec<(usize, usize)>,
+    /// The lines the change wrote: those it added, and the line that now
+    /// stands where it removed some.
+    written: BTreeSet<usize>,
 }
 
 fn git(worktree: &Path, git_binary: &Path, args: &[&str]) -> Result<String, String> {
@@ -102,10 +105,19 @@ pub fn relative_path(worktree: &Path, path: &str) -> Option<String> {
 fn touched(file: &DiffFile) -> Touched {
     let mut touched = Touched { whole: file.status == ChangeType::Added, ..Default::default() };
     let mut current: Option<(usize, usize)> = None;
+    let mut after_removal = false;
     for row in &file.rows {
         match (row.kind, row.new_line) {
-            (RowKind::Gap, _) => touched.ranges.extend(current.take()),
-            (_, Some(line)) => {
+            (RowKind::Removed, _) => after_removal = true,
+            (RowKind::Gap, _) => {
+                after_removal = false;
+                touched.ranges.extend(current.take());
+            }
+            (kind, Some(line)) => {
+                if kind == RowKind::Added || after_removal {
+                    touched.written.insert(line);
+                }
+                after_removal = false;
                 current =
                     Some(current.map_or((line, line), |(from, to)| (from.min(line), to.max(line))));
             }
@@ -207,6 +219,13 @@ impl ChangeScope {
         touched.whole
             || line == 0
             || touched.ranges.iter().any(|(from, to)| (*from..=*to).contains(&line))
+    }
+
+    /// Whether the change wrote `line` of `path`: added it, or removed what
+    /// stood just before it. Stricter than [`Self::touches`], which also
+    /// counts the unchanged lines a diff shows around a change.
+    pub fn writes(&self, path: &str, line: usize) -> bool {
+        self.lines.get(path).is_some_and(|touched| touched.whole || touched.written.contains(&line))
     }
 
     pub fn additions(&self) -> usize {

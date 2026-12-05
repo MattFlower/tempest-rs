@@ -526,20 +526,25 @@ impl CodeReviewView {
         let fallback_cwd = self.agent_cwd();
         cx.spawn(async move |this, cx| {
             for (idx, (owner, repo, number)) in candidates.into_iter().enumerate() {
-                let keep_going = this
+                // `None` stops; `Some(true)` skips one whose repository was
+                // ignored since the candidates were chosen.
+                let step = this
                     .update(cx, |this, cx| {
                         if this.workbench.prebuild_gen != gen_id
                             || this.config.pr_guide_prebuild != Some(true)
                         {
-                            return false;
+                            return None;
                         }
                         this.workbench.prebuild_progress = Some((idx + 1, total));
                         cx.notify();
-                        true
+                        Some(this.list_scope().is_ignored(&owner, &repo))
                     })
-                    .unwrap_or(false);
-                if !keep_going {
-                    break;
+                    .ok()
+                    .flatten();
+                match step {
+                    None => break,
+                    Some(true) => continue,
+                    Some(false) => {}
                 }
                 let (tools, repos, config, runner, paths, fallback_cwd) = (
                     tools.clone(),

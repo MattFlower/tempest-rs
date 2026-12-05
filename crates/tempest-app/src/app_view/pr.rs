@@ -625,6 +625,14 @@ impl AppView {
                                 core.save_config(cx);
                             });
                         }
+                        CodeReviewEvent::SetListScope { ignored_repos, recent_only } => {
+                            this.core.update(cx, |core, cx| {
+                                core.config.pr_review_ignored_repos =
+                                    (!ignored_repos.is_empty()).then(|| ignored_repos.clone());
+                                core.config.pr_review_recent_only = recent_only.then_some(true);
+                                core.save_config(cx);
+                            });
+                        }
                     }
                 })
                 .detach();

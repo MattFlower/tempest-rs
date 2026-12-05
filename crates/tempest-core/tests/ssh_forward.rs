@@ -384,19 +384,61 @@ fn forwards_http_over_real_ssh_and_classifies_errors() {
         thread::sleep(Duration::from_millis(25));
     }
 
-    // 8. Tracker admission closure blocks new spawns and waits for in-flight start guards.
+    // 8. Tracker spawn-to-registration barrier waits EVEN BEYOND the
+    //    `close_and_wait` timeout until the delayed worker registers its child
+    //    PID, then immediately kills that child and rejects further starts.
     let gate_tracker = Arc::new(TunnelProcessTracker::new());
     let guard = gate_tracker.begin_start().expect("admit start before close");
     let t_bg = Arc::clone(&gate_tracker);
-    let releaser = thread::spawn(move || {
-        thread::sleep(Duration::from_millis(80));
-        drop(guard);
+    let delayed_worker = thread::spawn(move || {
+        // Hold the spawn barrier longer than close_and_wait's 50 ms drain timeout.
+        thread::sleep(Duration::from_millis(180));
+        let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let pid = child.id();
+        let was_closed = t_bg.register_from_guard(pid, guard);
+        assert!(was_closed, "register_from_guard must report shutdown already closed");
+        let _ = child.wait();
+        t_bg.unregister(pid);
     });
-    gate_tracker.close_and_wait(Duration::from_secs(2));
-    let _ = releaser.join();
+    let close_started = Instant::now();
+    gate_tracker.close_and_wait(Duration::from_millis(50));
+    assert!(
+        close_started.elapsed() >= Duration::from_millis(150),
+        "close_and_wait must wait on spawn barrier beyond the 50 ms drain timeout"
+    );
+    let _ = delayed_worker.join();
     assert!(gate_tracker.begin_start().is_none(), "closed tracker must reject new starts");
-    assert_eq!(t_bg.in_flight_starts(), 0);
+    assert_eq!(gate_tracker.in_flight_starts(), 0);
+    assert_eq!(gate_tracker.active_count(), 0);
+
+    // 9. Promptly-closing remote server (accept + immediate EOF) still confirms
+    //    channel open and succeeds instead of misclassifying as NothingListening.
+    let prompt_eof_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let prompt_eof_port = prompt_eof_listener.local_addr().unwrap().port();
+    prompt_eof_listener.set_nonblocking(true).unwrap();
+    let stop_eof = Arc::clone(&stop_server);
+    let eof_thread = thread::spawn(move || {
+        while !stop_eof.load(Ordering::Relaxed) {
+            match prompt_eof_listener.accept() {
+                Ok((stream, _)) => {
+                    // Close immediately without writing a banner so ssh delivers EOF right after open confirm.
+                    drop(stream);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    let eof_local = free_loopback_port();
+    let cfg_eof = sshd.config_for(eof_local, prompt_eof_port);
+    let eof_tunnel =
+        SshTunnel::start_with_fallback("scratch-host", &cfg_eof, Duration::from_secs(10))
+            .expect("promptly closing remote service must still confirm channel open");
+    drop(eof_tunnel);
 
     stop_server.store(true, Ordering::Relaxed);
+    let _ = eof_thread.join();
     let _ = server_thread.join();
 }

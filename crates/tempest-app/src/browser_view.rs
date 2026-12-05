@@ -694,7 +694,7 @@ impl BrowserView {
             cx.subscribe_in(&address, window, |this, input, event: &InputEvent, window, cx| {
                 if let InputEvent::PressEnter { .. } = event {
                     let typed = input.read(cx).value().to_string();
-                    this.navigate(&resolve_omnibox_input(&typed), window, cx);
+                    this.navigate_from_address_bar(&resolve_omnibox_input(&typed), window, cx);
                 }
             });
         // The page says nothing when it moves; it is asked. Dispatch through
@@ -888,7 +888,7 @@ impl BrowserView {
                 cx.subscribe_in(&address, window, |this, input, event: &InputEvent, window, cx| {
                     if let InputEvent::PressEnter { .. } = event {
                         let typed = input.read(cx).value().to_string();
-                        this.navigate(&resolve_omnibox_input(&typed), window, cx);
+                        this.navigate_from_address_bar(&resolve_omnibox_input(&typed), window, cx);
                     }
                 });
         }
@@ -1142,10 +1142,35 @@ impl BrowserView {
         }
     }
 
+    /// Explicit human navigation submitted via the address bar (`Enter`).
+    ///
+    /// Unlike page-originated navigations (such as `target="_blank"` or
+    /// `window.open` routed through `go()`), typing a non-loopback URL into an
+    /// ordinary host tab explicitly releases worktree loopback confinement.
+    fn navigate_from_address_bar(
+        &mut self,
+        url: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.control.is_isolated_agent_tab()
+            && self.confined_to_worktree
+            && parse_loopback_url(url).is_none()
+            && !url.trim().eq_ignore_ascii_case("about:blank")
+        {
+            self.set_confined_to_worktree(false);
+        }
+        self.go_inner(url, None, false, window, cx);
+    }
+
     /// Synchronously revoke live network access on this tab BEFORE tearing down
     /// an SSH listener: installs the pre-compiled default-deny rule list, stops
     /// any in-flight loads, and (when `blank_page` is true) navigates to
     /// `about:blank` while preserving `suspended_remote_url` for recovery.
+    ///
+    /// If the cached `DENY_ALL_RULE_LIST` is unavailable, fails closed by
+    /// synchronously detaching and disposing of the live `WKWebView` instead of
+    /// removing its existing rules.
     pub(crate) fn revoke_and_suspend_now(&mut self, blank_page: bool) {
         if blank_page {
             if let Some(badge) = &self.forward_badge {
@@ -1167,8 +1192,20 @@ impl BrowserView {
             }
             self.navigation.set(self.navigation.get() + 1);
         }
-        if let Some(page) = &self.page {
-            page.revoke_and_stop_now(blank_page);
+        let installed_deny_all =
+            self.page.as_ref().is_none_or(|page| page.revoke_and_stop_now(blank_page));
+        if !installed_deny_all {
+            // Pre-compiled deny-all rule list was unavailable: fail closed by
+            // synchronously detaching and dropping the live WKWebView so the
+            // old document cannot keep executing while SSH releases the port.
+            self.navigation.set(self.navigation.get().wrapping_add(1));
+            self.provisional_loading = false;
+            self.state.loading = false;
+            self.state.url = "about:blank".to_owned();
+            self.committed_url.clear();
+            let disposed = self.page.take();
+            drop(disposed);
+            self.pending_disposed_reload = Some("about:blank".to_owned());
         }
     }
 
@@ -1387,14 +1424,16 @@ impl BrowserView {
         {
             self.forward_badge = None;
             self.suspended_remote_url = None;
-            if !self.control.is_isolated_agent_tab() && parse_loopback_url(url).is_none() {
-                // Human explicitly navigated an ordinary host tab to a non-loopback
-                // URL via the address bar; release host loopback confinement so
-                // stale rules do not linger or block regular browsing.
-                self.confined_to_worktree = false;
-                self.set_allowed_loopback_endpoints(None);
-            }
             cx.emit(BrowserViewEvent::NavigatedAwayFromForward);
+        }
+        // If the previous WKWebView was synchronously disposed during revocation
+        // fallback, recreate a fresh confined WKWebView before loading `url`.
+        if self.page.is_none() && self.pending_disposed_reload.is_some() {
+            self.page = self.spawn_page(window, cx);
+            if self.page.is_some() {
+                self.pending_disposed_reload = None;
+                self.sync_overlay_and_gate();
+            }
         }
         self.refused = None;
         self.failure = None;
@@ -5803,24 +5842,30 @@ mod native {
         /// installed synchronously on revocation before SSH listener teardown.
         static DENY_ALL_RULE_LIST: RefCell<Option<Retained<AnyObject>>> =
             const { RefCell::new(None) };
-        static DENY_ALL_COMPILE_STARTED: Cell<bool> = const { Cell::new(false) };
+        static DENY_ALL_COMPILE_IN_FLIGHT: Cell<bool> = const { Cell::new(false) };
     }
 
     fn ensure_deny_all_rule_list() {
-        let already = DENY_ALL_COMPILE_STARTED.with(|c| {
-            let started = c.get();
+        let already_ready = DENY_ALL_RULE_LIST.with(|slot| slot.borrow().is_some());
+        if already_ready {
+            return;
+        }
+        let in_flight = DENY_ALL_COMPILE_IN_FLIGHT.with(|c| {
+            let busy = c.get();
             c.set(true);
-            started
+            busy
         });
-        if already {
+        if in_flight {
             return;
         }
         let (Some(ns_id), Some(ns_json)) =
             (ns_string("tempest-loopback-deny-all"), ns_string(WEBKIT_DENY_ALL_RULE_LIST_JSON))
         else {
+            DENY_ALL_COMPILE_IN_FLIGHT.with(|c| c.set(false));
             return;
         };
         let block = RcBlock::new(move |rule_list: *mut AnyObject, err: *mut AnyObject| {
+            DENY_ALL_COMPILE_IN_FLIGHT.with(|c| c.set(false));
             if !rule_list.is_null() && err.is_null() {
                 // SAFETY: WebKit invokes the completion handler on the main thread
                 // with a live `WKContentRuleList`.
@@ -5847,6 +5892,8 @@ mod native {
                     encodedContentRuleList: &*ns_json,
                     completionHandler: &*block
                 ];
+            } else {
+                DENY_ALL_COMPILE_IN_FLIGHT.with(|c| c.set(false));
             }
         }
     }
@@ -7637,12 +7684,24 @@ mod native {
         }
 
         /// Synchronously install the cached default-deny `WKContentRuleList`,
-        /// stop any in-flight loads, and (when `blank_page` is true or the
-        /// deny-all rule list has not yet compiled) navigate to `about:blank`.
-        /// Called BEFORE tearing down an SSH listener so no network request can
-        /// race WebKit's async rule-list compiler.
-        pub fn revoke_and_stop_now(&self, blank_page: bool) {
-            let deny_all = DENY_ALL_RULE_LIST.with(|slot| slot.borrow().clone());
+        /// stop any in-flight loads, and (when `blank_page` is true) navigate
+        /// to `about:blank`.
+        ///
+        /// Returns `true` if `DENY_ALL_RULE_LIST` was installed synchronously.
+        /// If `DENY_ALL_RULE_LIST` is not yet compiled, leaves existing rules
+        /// untouched, triggers a pre-compile retry, stops loading, and returns
+        /// `false` so the caller synchronously disposes of the `WKWebView`.
+        pub fn revoke_and_stop_now(&self, blank_page: bool) -> bool {
+            let Some(deny_all) = DENY_ALL_RULE_LIST.with(|slot| slot.borrow().clone()) else {
+                ensure_deny_all_rule_list();
+                // SAFETY: WebKit main-thread stopLoading call; do NOT remove
+                // existing rule lists when deny-all is unavailable.
+                unsafe {
+                    let _: () = msg_send![&*self.web_view, stopLoading];
+                }
+                self.rule_list.borrow_mut().pending_url = None;
+                return false;
+            };
             // SAFETY: WebKit main-thread calls on a live WKWebView.
             unsafe {
                 let configuration: *mut AnyObject = msg_send![&*self.web_view, configuration];
@@ -7650,9 +7709,7 @@ mod native {
                     let content: *mut AnyObject = msg_send![configuration, userContentController];
                     if !content.is_null() {
                         let _: () = msg_send![content, removeAllContentRuleLists];
-                        if let Some(ref rule_list) = deny_all {
-                            let _: () = msg_send![content, addContentRuleList: &**rule_list];
-                        }
+                        let _: () = msg_send![content, addContentRuleList: &*deny_all];
                     }
                 }
                 let _: () = msg_send![&*self.web_view, stopLoading];
@@ -7660,17 +7717,14 @@ mod native {
             {
                 let mut st = self.rule_list.borrow_mut();
                 st.desired_gen = st.desired_gen.saturating_add(1);
+                st.applied_gen = st.desired_gen;
                 st.pending_url = None;
-                if deny_all.is_some() {
-                    st.applied_gen = st.desired_gen;
-                    st.last_json = Some(WEBKIT_DENY_ALL_RULE_LIST_JSON.to_owned());
-                } else {
-                    st.last_json = None;
-                }
+                st.last_json = Some(WEBKIT_DENY_ALL_RULE_LIST_JSON.to_owned());
             }
-            if blank_page || deny_all.is_none() {
+            if blank_page {
                 Self::load_url_immediate(&self.web_view, &self.delegate, "about:blank");
             }
+            true
         }
 
         /// Install or remove a strict default-deny WebKit `WKContentRuleList`
@@ -8387,7 +8441,9 @@ mod native {
             gpui_kit::div().into_any_element()
         }
         pub fn set_pane_kind(&self, _: tempest_core::browser::PaneKind) {}
-        pub fn revoke_and_stop_now(&self, _: bool) {}
+        pub fn revoke_and_stop_now(&self, _: bool) -> bool {
+            true
+        }
         pub fn set_loopback_rule_list(
             &self,
             _: Option<&[tempest_core::browser::policy::AllowedLoopbackEndpoint]>,

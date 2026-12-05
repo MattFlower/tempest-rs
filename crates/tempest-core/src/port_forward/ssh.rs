@@ -37,14 +37,19 @@ struct TrackerState {
 }
 
 /// RAII guard held across the entire `Command::spawn()` -> PID registration
-/// window so shutdown cannot observe an empty tracker while a startup worker is
-/// mid-spawn.
+/// RAII barrier held strictly across the `Command::spawn()` -> PID registration
+/// critical section so shutdown waits for every spawned child to be accounted
+/// for in `pids` before applying bounded termination escalation.
 pub struct StartGuard {
     tracker: Arc<TunnelProcessTracker>,
+    consumed: bool,
 }
 
 impl Drop for StartGuard {
     fn drop(&mut self) {
+        if self.consumed {
+            return;
+        }
         if let Ok(mut guard) = self.tracker.state.lock() {
             guard.in_flight_starts = guard.in_flight_starts.saturating_sub(1);
             self.tracker.changed.notify_all();
@@ -53,9 +58,8 @@ impl Drop for StartGuard {
 }
 
 /// Shared registry of every live `ssh -N -L` child process group spawned by
-/// Tempest — including admission control and in-flight startup guards — so app
-/// quit can close admission, cancel, and wait for every child through exit/reaping
-/// without orphaning any listener.
+/// Tempest — including admission control and a spawn-to-registration shutdown
+/// barrier — so app quit accounts for every spawned child before signaling.
 #[derive(Default)]
 pub struct TunnelProcessTracker {
     state: Mutex<TrackerState>,
@@ -67,21 +71,49 @@ impl TunnelProcessTracker {
         Self::default()
     }
 
-    /// Admit a new startup attempt. Returns `None` once shutdown has closed
-    /// admission so no new `ssh` process can ever spawn after quit begins.
+    /// Admit a new spawn-to-registration critical section. Returns `None` once
+    /// shutdown has closed admission so no new `ssh` process can spawn after
+    /// quit begins.
     pub fn begin_start(self: &Arc<Self>) -> Option<StartGuard> {
         let mut guard = self.state.lock().ok()?;
         if guard.closed {
             return None;
         }
         guard.in_flight_starts = guard.in_flight_starts.saturating_add(1);
-        Some(StartGuard { tracker: Arc::clone(self) })
+        Some(StartGuard { tracker: Arc::clone(self), consumed: false })
+    }
+
+    /// Atomically register `pid` and release `start_guard` under the tracker
+    /// lock. Returns `true` if shutdown has already closed admission (in which
+    /// case `SIGKILL` is sent to `pid`'s process group immediately and the
+    /// caller must reap `child` and abort).
+    pub fn register_from_guard(&self, pid: u32, mut start_guard: StartGuard) -> bool {
+        let was_closed = if let Ok(mut guard) = self.state.lock() {
+            guard.pids.insert(pid);
+            guard.in_flight_starts = guard.in_flight_starts.saturating_sub(1);
+            start_guard.consumed = true;
+            let closed = guard.closed;
+            self.changed.notify_all();
+            closed
+        } else {
+            false
+        };
+        if was_closed {
+            signal_process_group(pid, true);
+        }
+        was_closed
     }
 
     pub fn register(&self, pid: u32) {
-        if let Ok(mut guard) = self.state.lock() {
+        let was_closed = if let Ok(mut guard) = self.state.lock() {
             guard.pids.insert(pid);
             self.changed.notify_all();
+            guard.closed
+        } else {
+            false
+        };
+        if was_closed {
+            signal_process_group(pid, true);
         }
     }
 
@@ -109,16 +141,20 @@ impl TunnelProcessTracker {
         }
     }
 
-    /// Close admission so no further starts may spawn, wait up to `timeout` for
-    /// all in-flight starts and tracked children to finish reaping, and fall
-    /// back to `SIGKILL` on any remaining tracked process groups.
+    /// Close admission, wait unconditionally on the spawn-to-registration
+    /// barrier until every admitted spawn has accounted for its child PID,
+    /// then wait up to `timeout` for all tracked children to exit/reap before
+    /// sending `SIGKILL` to every remaining tracked process group.
     pub fn close_and_wait(&self, timeout: Duration) {
-        let deadline = Instant::now() + timeout;
         if let Ok(mut guard) = self.state.lock() {
             guard.closed = true;
-            while (guard.in_flight_starts > 0 || !guard.pids.is_empty())
-                && Instant::now() < deadline
-            {
+            // Phase 1: shutdown barrier across `Command::spawn()` -> PID registration.
+            while guard.in_flight_starts > 0 {
+                guard = self.changed.wait(guard).unwrap_or_else(|e| e.into_inner());
+            }
+            // Phase 2: bounded graceful drain now that every spawned PID is in `pids`.
+            let deadline = Instant::now() + timeout;
+            while !guard.pids.is_empty() && Instant::now() < deadline {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 let (g, _) =
                     self.changed.wait_timeout(guard, remaining).unwrap_or_else(|e| e.into_inner());
@@ -522,9 +558,10 @@ impl SshTunnel {
         cancel: Arc<AtomicBool>,
         tracker: Option<Arc<TunnelProcessTracker>>,
     ) -> Result<Self, ForwardError> {
-        // Hold an admission guard across the entire spawn -> PID registration
-        // window so quit cannot observe zero active PIDs while we are mid-spawn.
-        let _start_guard = match &tracker {
+        // Hold the spawn-to-registration barrier strictly across `Command::spawn()`
+        // -> `register_from_guard(pid)` so quit waits for every spawned child to
+        // be registered before applying bounded termination escalation.
+        let start_guard = match &tracker {
             Some(t) => Some(t.begin_start().ok_or(ForwardError::Cancelled)?),
             None => None,
         };
@@ -550,8 +587,14 @@ impl SshTunnel {
             detail: format!("could not run {}: {err}", config.ssh_binary.display()),
         })?;
         let pid = child.id();
-        if let Some(t) = &tracker {
-            t.register(pid);
+        if let (Some(t), Some(guard)) = (&tracker, start_guard)
+            && t.register_from_guard(pid, guard)
+        {
+            // Shutdown already closed admission while we were mid-spawn:
+            // `register_from_guard` has signaled SIGKILL; reap immediately.
+            let _ = child.wait();
+            t.unregister(pid);
+            return Err(ForwardError::Cancelled);
         }
 
         let stderr_ring = Arc::new(Mutex::new(StderrRing::default()));
@@ -763,9 +806,20 @@ impl SshTunnel {
                                             remote_port: config.remote_port,
                                         });
                                     }
-                                    PROBE_CONFIRMED => break,
+                                    PROBE_CONFIRMED => {
+                                        drop(stream);
+                                        tunnel.ipv6_bound = v6_bound.load(Ordering::Acquire);
+                                        tunnel.stderr_cursor = tunnel.stderr_seq();
+                                        return Ok(tunnel);
+                                    }
                                     _ => thread::sleep(Duration::from_millis(10)),
                                 }
+                            }
+                            if probe_outcome.load(Ordering::Acquire) == PROBE_CONFIRMED {
+                                drop(stream);
+                                tunnel.ipv6_bound = v6_bound.load(Ordering::Acquire);
+                                tunnel.stderr_cursor = tunnel.stderr_seq();
+                                return Ok(tunnel);
                             }
                             break;
                         }
@@ -797,6 +851,11 @@ impl SshTunnel {
                     thread::sleep(Duration::from_millis(15));
                 }
                 drop(stream);
+                if probe_outcome.load(Ordering::Acquire) == PROBE_CONFIRMED {
+                    tunnel.ipv6_bound = v6_bound.load(Ordering::Acquire);
+                    tunnel.stderr_cursor = tunnel.stderr_seq();
+                    return Ok(tunnel);
+                }
                 let stderr = tunnel.stderr_snapshot();
                 let lower = stderr.to_ascii_lowercase();
                 if lower.contains("administratively prohibited") {
@@ -805,6 +864,14 @@ impl SshTunnel {
                         host: host.to_owned(),
                         detail: summarize_stderr(&stderr),
                     });
+                }
+                if lower.contains("open confirm")
+                    && !lower.contains("open failed")
+                    && !lower.contains("connect failed")
+                {
+                    tunnel.ipv6_bound = v6_bound.load(Ordering::Acquire);
+                    tunnel.stderr_cursor = tunnel.stderr_seq();
+                    return Ok(tunnel);
                 }
                 if lower.contains("open failed") || lower.contains("connect failed") || got_eof {
                     tunnel.stop();

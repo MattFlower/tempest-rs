@@ -48,6 +48,16 @@ const MAX_PORT_BIND_ATTEMPTS: usize = 5;
 const MAX_REQUESTS_PER_GRANT: usize = 10_000;
 const REMOTE_RPC_RESPONSE_TTL: Duration = Duration::from_secs(60);
 
+/// One remote `herdr-core` doc scheduled for cleanup, carrying the exact CAS
+/// version and/or AEAD ciphertext we wrote so a sweep can NEVER delete a
+/// replacement document written by another caller or core.
+#[derive(Clone, Debug)]
+pub(super) struct CleanupDocTarget {
+    pub(super) name: String,
+    pub(super) expected_ver: Option<u64>,
+    pub(super) expected_ct: Option<String>,
+}
+
 /// Pending cleanup record for remote `herdr-core` response/chunk docs, bound
 /// to the exact `(machine, expected_target, expected_machine_id)` registration
 /// that originally wrote them so offline cleanup is retried after reconnect
@@ -57,7 +67,7 @@ pub(super) struct PendingRemoteRpcCleanup {
     pub(super) machine: String,
     pub(super) expected_target: String,
     pub(super) expected_machine_id: String,
-    pub(super) docs: Vec<String>,
+    pub(super) docs: Vec<CleanupDocTarget>,
     pub(super) created_at: Instant,
     pub(super) immediate: bool,
 }
@@ -245,7 +255,7 @@ fn start_with_port_retry(
 }
 
 /// Verify on `herdr-core` that `machine` is still connected with BOTH the exact
-/// `expected_target` AND permanent `expected_machine_id` (when known) before
+/// `expected_target` AND non-empty permanent `expected_machine_id` before
 /// publishing or sweeping any remote browser RPC document or chunk.
 fn verify_machine_registration_live(
     client: &tempest_hc::HcClient,
@@ -253,6 +263,9 @@ fn verify_machine_registration_live(
     expected_target: &str,
     expected_machine_id: &str,
 ) -> bool {
+    if expected_machine_id.is_empty() {
+        return false;
+    }
     client
         .machines()
         .map(|list| {
@@ -260,7 +273,7 @@ fn verify_machine_registration_live(
                 m.name == machine
                     && m.is_connected()
                     && m.target == expected_target
-                    && (expected_machine_id.is_empty() || m.id == expected_machine_id)
+                    && m.id == expected_machine_id
             })
         })
         .unwrap_or(false)
@@ -1164,8 +1177,9 @@ impl AppCore {
                 // Machine removed permanently: drop cleanup record.
                 continue;
             };
-            let same_registration = m.target == rec.expected_target
-                && (rec.expected_machine_id.is_empty() || m.id == rec.expected_machine_id);
+            let same_registration = !rec.expected_machine_id.is_empty()
+                && m.target == rec.expected_target
+                && m.id == rec.expected_machine_id;
             if !same_registration {
                 // Machine was rebound to a different host/core: never touch it.
                 continue;
@@ -1205,27 +1219,51 @@ impl AppCore {
                             continue;
                         }
                         let mut remaining = Vec::new();
-                        for doc_name in rec.docs.drain(..) {
-                            match client.doc_get(Some(&rec.machine), &doc_name) {
+                        for doc in rec.docs.drain(..) {
+                            match client.doc_get(Some(&rec.machine), &doc.name) {
                                 Ok((val, ver)) if !val.is_null() => {
+                                    // Verify BOTH exact CAS version (when known) AND
+                                    // AEAD ciphertext ownership (when recorded) so we
+                                    // NEVER delete a replacement value we didn't write.
+                                    if let Some(exp_ver) = doc.expected_ver
+                                        && ver != exp_ver
+                                    {
+                                        continue;
+                                    }
+                                    if let Some(exp_ct) = doc.expected_ct.as_deref() {
+                                        if val.get("ct").and_then(Value::as_str) != Some(exp_ct) {
+                                            continue;
+                                        }
+                                    } else if doc.expected_ver.is_none() {
+                                        // Neither version nor ciphertext can be verified: refrain.
+                                        continue;
+                                    }
                                     if !verify_machine_registration_live(
                                         client,
                                         &rec.machine,
                                         &rec.expected_target,
                                         &rec.expected_machine_id,
                                     ) {
-                                        remaining.push(doc_name);
+                                        remaining.push(doc);
                                         continue;
                                     }
-                                    if client
-                                        .doc_set(Some(&rec.machine), &doc_name, Value::Null, ver)
-                                        .is_err()
-                                    {
-                                        remaining.push(doc_name);
+                                    let delete_ver = doc.expected_ver.unwrap_or(ver);
+                                    if let Err(err) = client.doc_set(
+                                        Some(&rec.machine),
+                                        &doc.name,
+                                        Value::Null,
+                                        delete_ver,
+                                    ) {
+                                        // Only retry on transport errors; a CAS conflict
+                                        // means the doc was already replaced/removed.
+                                        let msg = err.to_string().to_ascii_lowercase();
+                                        if !msg.contains("conflict") && !msg.contains("version") {
+                                            remaining.push(doc);
+                                        }
                                     }
                                 }
                                 Ok(_) => {}
-                                Err(_) => remaining.push(doc_name),
+                                Err(_) => remaining.push(doc),
                             }
                         }
                         if !remaining.is_empty() {
@@ -1441,17 +1479,21 @@ impl AppCore {
         let Some((expected_target, expected_machine_id)) = self
             .machines
             .iter()
-            .find(|m| m.name == machine && m.is_connected())
+            .find(|m| m.name == machine && m.is_connected() && !m.id.is_empty())
             .map(|m| (m.target.clone(), m.id.clone()))
         else {
             return;
         };
 
+        // Reserve the in-flight cancellation slot once per live `req_id` so a
+        // duplicate label event cannot overwrite or detach the original live
+        // request's disconnect cancellation flag.
+        let cancel_map = self.remote_browser_rpc_cancel.entry(machine.clone()).or_default();
+        if cancel_map.contains_key(&req_id) {
+            return;
+        }
         let cancelled = Arc::new(AtomicBool::new(false));
-        self.remote_browser_rpc_cancel
-            .entry(machine.clone())
-            .or_default()
-            .insert(req_id.clone(), Arc::clone(&cancelled));
+        cancel_map.insert(req_id.clone(), Arc::clone(&cancelled));
 
         cx.spawn(async move |this, cx| {
             let req_doc = remote_rpc_request_doc(&req_id);
@@ -1495,7 +1537,7 @@ impl AppCore {
 
             let Some(enc_req) = fetched else {
                 let _ = this.update(cx, |core, _| {
-                    core.finish_remote_rpc_bookkeeping(&machine, &req_id, None);
+                    core.finish_remote_rpc_bookkeeping(&machine, &req_id, &cancelled, None);
                 });
                 return;
             };
@@ -1532,7 +1574,8 @@ impl AppCore {
                         m.name == machine
                             && m.is_connected()
                             && m.target == expected_target
-                            && (expected_machine_id.is_empty() || m.id == expected_machine_id)
+                            && !expected_machine_id.is_empty()
+                            && m.id == expected_machine_id
                     });
                     if !still_same_machine {
                         return AuthStep::Drop;
@@ -1543,9 +1586,8 @@ impl AppCore {
                     };
                     if grant.machine != machine
                         || grant.machine_target != expected_target
-                        || (!grant.machine_id.is_empty()
-                            && !expected_machine_id.is_empty()
-                            && grant.machine_id != expected_machine_id)
+                        || grant.machine_id.is_empty()
+                        || grant.machine_id != expected_machine_id
                     {
                         return AuthStep::Drop;
                     }
@@ -1640,19 +1682,20 @@ impl AppCore {
                         req_id.clone(),
                         resp_doc,
                         0,
+                        None,
                         resp,
                         Arc::clone(&cancelled),
                         cx,
                     )
                     .await;
                     let _ = this.update(cx, |core, _| {
-                        core.finish_remote_rpc_bookkeeping(&machine, &req_id, cleanup);
+                        core.finish_remote_rpc_bookkeeping(&machine, &req_id, &cancelled, cleanup);
                     });
                     return;
                 }
                 AuthStep::Drop => {
                     let _ = this.update(cx, |core, _| {
-                        core.finish_remote_rpc_bookkeeping(&machine, &req_id, None);
+                        core.finish_remote_rpc_bookkeeping(&machine, &req_id, &cancelled, None);
                     });
                     return;
                 }
@@ -1661,7 +1704,7 @@ impl AppCore {
             // Step 3: Publish an AEAD-encrypted ACK with strict CAS version 0.
             // If CAS fails (e.g. pre-existing doc collision/tampering or
             // disconnect), fail closed and do NOT dispatch the browser RPC.
-            let ack_ver: Option<u64> = {
+            let ack_result: Option<(u64, String)> = {
                 let host_ack = host.clone();
                 let machine_ack = machine.clone();
                 let target_ack = expected_target.clone();
@@ -1699,7 +1742,7 @@ impl AppCore {
                             json!({ "ct": ack_ct }),
                             0,
                         ) {
-                            Ok(ver) => Some(ver),
+                            Ok(ver) => Some((ver, ack_ct)),
                             Err(err) => {
                                 eprintln!(
                                     "tempest: remote browser RPC ACK CAS failed (failing closed): {err}"
@@ -1711,9 +1754,9 @@ impl AppCore {
                     .await
             };
 
-            let Some(ack_ver) = ack_ver else {
+            let Some((ack_ver, ack_ct)) = ack_result else {
                 let _ = this.update(cx, |core, _| {
-                    core.finish_remote_rpc_bookkeeping(&machine, &req_id, None);
+                    core.finish_remote_rpc_bookkeeping(&machine, &req_id, &cancelled, None);
                 });
                 return;
             };
@@ -1733,13 +1776,19 @@ impl AppCore {
                             req_id.clone(),
                             resp_doc,
                             ack_ver,
+                            Some(ack_ct),
                             resp,
                             Arc::clone(&cancelled),
                             cx,
                         )
                         .await;
                         let _ = this.update(cx, |core, _| {
-                            core.finish_remote_rpc_bookkeeping(&machine, &req_id, cleanup);
+                            core.finish_remote_rpc_bookkeeping(
+                                &machine,
+                                &req_id,
+                                &cancelled,
+                                cleanup,
+                            );
                         });
                         return;
                     }
@@ -1801,13 +1850,14 @@ impl AppCore {
                 req_id.clone(),
                 resp_doc,
                 ack_ver,
+                Some(ack_ct),
                 rpc_resp,
                 Arc::clone(&cancelled),
                 cx,
             )
             .await;
             let _ = this.update(cx, |core, _| {
-                core.finish_remote_rpc_bookkeeping(&machine, &req_id, cleanup);
+                core.finish_remote_rpc_bookkeeping(&machine, &req_id, &cancelled, cleanup);
             });
         })
         .detach();
@@ -1817,10 +1867,13 @@ impl AppCore {
         &mut self,
         machine: &str,
         req_id: &str,
+        owner_cancel: &Arc<AtomicBool>,
         cleanup: Option<PendingRemoteRpcCleanup>,
     ) {
         if let Some(map) = self.remote_browser_rpc_cancel.get_mut(machine) {
-            map.remove(req_id);
+            if map.get(req_id).is_some_and(|cur| Arc::ptr_eq(cur, owner_cancel)) {
+                map.remove(req_id);
+            }
             if map.is_empty() {
                 self.remote_browser_rpc_cancel.remove(machine);
             }
@@ -1838,9 +1891,10 @@ impl AppCore {
 /// `(machine, expected_target, expected_machine_id)` registration before EVERY
 /// write so a slow response can never leak onto a rebound replacement machine.
 ///
-/// Returns a [`PendingRemoteRpcCleanup`] covering any published (or partially
-/// written) docs so abandoned callers or interrupted chunk publications are
-/// swept cleanly once the original host registration is reachable.
+/// Returns a [`PendingRemoteRpcCleanup`] carrying exact CAS versions and/or
+/// AEAD ciphertexts for every published (or uncertainly committed) doc so
+/// abandoned callers or interrupted chunk publications are swept cleanly
+/// without ever deleting a replacement doc we did not write.
 #[allow(clippy::too_many_arguments)]
 async fn write_remote_rpc_response(
     host: tempest_term::hosted::SessionHost,
@@ -1852,22 +1906,30 @@ async fn write_remote_rpc_response(
     req_id: String,
     resp_doc: String,
     ack_ver: u64,
+    ack_ct: Option<String>,
     rpc_resp: RpcResponse,
     cancelled: Arc<AtomicBool>,
     cx: &mut gpui_kit::AsyncApp,
 ) -> Option<PendingRemoteRpcCleanup> {
     cx.background_executor()
         .spawn(async move {
-            let make_cleanup = |docs: Vec<String>, immediate: bool| PendingRemoteRpcCleanup {
-                machine: machine.clone(),
-                expected_target: expected_target.clone(),
-                expected_machine_id: expected_machine_id.clone(),
-                docs,
-                created_at: Instant::now(),
-                immediate,
+            let make_cleanup =
+                |docs: Vec<CleanupDocTarget>, immediate: bool| PendingRemoteRpcCleanup {
+                    machine: machine.clone(),
+                    expected_target: expected_target.clone(),
+                    expected_machine_id: expected_machine_id.clone(),
+                    docs,
+                    created_at: Instant::now(),
+                    immediate,
+                };
+            let ack_target = || {
+                (ack_ver > 0).then(|| CleanupDocTarget {
+                    name: resp_doc.clone(),
+                    expected_ver: Some(ack_ver),
+                    expected_ct: ack_ct.clone(),
+                })
             };
-            let ack_only_cleanup =
-                || (ack_ver > 0).then(|| make_cleanup(vec![resp_doc.clone()], true));
+            let ack_only_cleanup = || ack_target().map(|t| make_cleanup(vec![t], true));
 
             if cancelled.load(Ordering::Acquire) {
                 return ack_only_cleanup();
@@ -1909,13 +1971,33 @@ async fn write_remote_rpc_response(
                 {
                     return ack_only_cleanup();
                 }
-                if let Err(err) =
-                    client.doc_set(Some(&machine), &resp_doc, json!({ "ct": ct }), ack_ver)
-                {
-                    eprintln!("tempest: failed writing remote browser RPC reply: {err}");
-                    return ack_only_cleanup();
+                match client.doc_set(Some(&machine), &resp_doc, json!({ "ct": ct }), ack_ver) {
+                    Ok(ver) => {
+                        return Some(make_cleanup(
+                            vec![CleanupDocTarget {
+                                name: resp_doc,
+                                expected_ver: Some(ver),
+                                expected_ct: Some(ct),
+                            }],
+                            false,
+                        ));
+                    }
+                    Err(err) => {
+                        eprintln!("tempest: failed writing remote browser RPC reply: {err}");
+                        // Transport outcome uncertain: track both the ack doc and
+                        // the possibly-committed response ciphertext for verified sweep.
+                        let mut targets = Vec::new();
+                        if let Some(t) = ack_target() {
+                            targets.push(t);
+                        }
+                        targets.push(CleanupDocTarget {
+                            name: resp_doc,
+                            expected_ver: None,
+                            expected_ct: Some(ct),
+                        });
+                        return Some(make_cleanup(targets, true));
+                    }
                 }
-                return Some(make_cleanup(vec![resp_doc], false));
             }
 
             // AEAD chunking: each plaintext slice <= 640 KiB -> base64 ciphertext
@@ -1948,13 +2030,23 @@ async fn write_remote_rpc_response(
                         &raw,
                     )
                 {
-                    let _ = client.doc_set(Some(&machine), &resp_doc, json!({ "ct": ct }), ack_ver);
-                    return Some(make_cleanup(vec![resp_doc], false));
+                    let ver = client
+                        .doc_set(Some(&machine), &resp_doc, json!({ "ct": ct }), ack_ver)
+                        .ok();
+                    return Some(make_cleanup(
+                        vec![CleanupDocTarget {
+                            name: resp_doc,
+                            expected_ver: ver,
+                            expected_ct: Some(ct),
+                        }],
+                        ver.is_none(),
+                    ));
                 }
                 return ack_only_cleanup();
             };
 
-            let mut written_chunks: Vec<(String, u64)> = Vec::with_capacity(chunks.len());
+            let mut written_chunks: Vec<(String, u64, String)> = Vec::with_capacity(chunks.len());
+            let mut uncertain_chunk: Option<CleanupDocTarget> = None;
             let mut write_failed: Option<String> = None;
             for (idx, chunk) in chunks.iter().enumerate() {
                 if cancelled.load(Ordering::Acquire)
@@ -1966,12 +2058,18 @@ async fn write_remote_rpc_response(
                     )
                 {
                     // Disconnected/cancelled mid-publication: record every written
-                    // chunk (+ ack doc) for immediate cleanup once the original
-                    // host registration reconnects (never touching a replacement).
-                    let mut stranded: Vec<String> =
-                        written_chunks.into_iter().map(|(name, _)| name).collect();
-                    if ack_ver > 0 {
-                        stranded.push(resp_doc);
+                    // chunk (+ ack doc) with exact CAS versions for immediate cleanup
+                    // once the original host registration reconnects.
+                    let mut stranded: Vec<CleanupDocTarget> = written_chunks
+                        .into_iter()
+                        .map(|(name, ver, ct)| CleanupDocTarget {
+                            name,
+                            expected_ver: Some(ver),
+                            expected_ct: Some(ct),
+                        })
+                        .collect();
+                    if let Some(t) = ack_target() {
+                        stranded.push(t);
                     }
                     return (!stranded.is_empty()).then(|| make_cleanup(stranded, true));
                 }
@@ -1988,8 +2086,16 @@ async fn write_remote_rpc_response(
                 };
                 let cname = remote_rpc_chunk_doc(&req_id, idx);
                 match client.doc_set(Some(&machine), &cname, json!({ "ct": chunk_ct }), 0) {
-                    Ok(ver) => written_chunks.push((cname, ver)),
+                    Ok(ver) => written_chunks.push((cname, ver, chunk_ct)),
                     Err(err) => {
+                        // A transport error may occur after the remote core already
+                        // committed this chunk: record its expected ciphertext so
+                        // cleanup verifies ownership and removes it safely.
+                        uncertain_chunk = Some(CleanupDocTarget {
+                            name: cname,
+                            expected_ver: None,
+                            expected_ct: Some(chunk_ct),
+                        });
                         write_failed = Some(format!("chunk {idx} failed: {err}"));
                         break;
                     }
@@ -1998,7 +2104,10 @@ async fn write_remote_rpc_response(
 
             if let Some(reason) = write_failed {
                 eprintln!("tempest: remote browser RPC chunk publication failed ({reason})");
-                let mut stranded = Vec::new();
+                let mut stranded: Vec<CleanupDocTarget> = Vec::new();
+                if let Some(u) = uncertain_chunk {
+                    stranded.push(u);
+                }
                 if !cancelled.load(Ordering::Acquire)
                     && verify_machine_registration_live(
                         client,
@@ -2007,9 +2116,13 @@ async fn write_remote_rpc_response(
                         &expected_machine_id,
                     )
                 {
-                    for (cname, ver) in written_chunks {
+                    for (cname, ver, ct) in written_chunks {
                         if client.doc_set(Some(&machine), &cname, Value::Null, ver).is_err() {
-                            stranded.push(cname);
+                            stranded.push(CleanupDocTarget {
+                                name: cname,
+                                expected_ver: Some(ver),
+                                expected_ct: Some(ct),
+                            });
                         }
                     }
                     let err_resp = RpcResponse::err(
@@ -2030,15 +2143,24 @@ async fn write_remote_rpc_response(
                             &raw,
                         )
                     {
-                        let _ =
-                            client.doc_set(Some(&machine), &resp_doc, json!({ "ct": ct }), ack_ver);
+                        let ver = client
+                            .doc_set(Some(&machine), &resp_doc, json!({ "ct": ct }), ack_ver)
+                            .ok();
+                        stranded.push(CleanupDocTarget {
+                            name: resp_doc,
+                            expected_ver: ver,
+                            expected_ct: Some(ct),
+                        });
+                    } else if let Some(t) = ack_target() {
+                        stranded.push(t);
                     }
-                    stranded.push(resp_doc);
-                    return Some(make_cleanup(stranded, false));
+                    return (!stranded.is_empty()).then(|| make_cleanup(stranded, false));
                 }
-                stranded.extend(written_chunks.into_iter().map(|(n, _)| n));
-                if ack_ver > 0 {
-                    stranded.push(resp_doc);
+                stranded.extend(written_chunks.into_iter().map(|(name, ver, ct)| {
+                    CleanupDocTarget { name, expected_ver: Some(ver), expected_ct: Some(ct) }
+                }));
+                if let Some(t) = ack_target() {
+                    stranded.push(t);
                 }
                 return (!stranded.is_empty()).then(|| make_cleanup(stranded, true));
             }
@@ -2051,10 +2173,16 @@ async fn write_remote_rpc_response(
                     &expected_machine_id,
                 )
             {
-                let mut stranded: Vec<String> =
-                    written_chunks.into_iter().map(|(name, _)| name).collect();
-                if ack_ver > 0 {
-                    stranded.push(resp_doc);
+                let mut stranded: Vec<CleanupDocTarget> = written_chunks
+                    .into_iter()
+                    .map(|(name, ver, ct)| CleanupDocTarget {
+                        name,
+                        expected_ver: Some(ver),
+                        expected_ct: Some(ct),
+                    })
+                    .collect();
+                if let Some(t) = ack_target() {
+                    stranded.push(t);
                 }
                 return (!stranded.is_empty()).then(|| make_cleanup(stranded, true));
             }
@@ -2070,40 +2198,71 @@ async fn write_remote_rpc_response(
                 0,
                 &manifest_bytes,
             );
-            let manifest_written = match manifest_ct {
+            let manifest_written = match manifest_ct.as_deref() {
                 Some(ct) => client
                     .doc_set(Some(&machine), &resp_doc, json!({ "ct": ct }), ack_ver)
                     .map_err(|e| e.to_string()),
                 None => Err("manifest encryption failed".to_owned()),
             };
-            if let Err(err) = manifest_written {
-                eprintln!("tempest: failed writing chunked remote browser RPC manifest: {err}");
-                let mut stranded = Vec::new();
-                if !cancelled.load(Ordering::Acquire)
-                    && verify_machine_registration_live(
-                        client,
-                        &machine,
-                        &expected_target,
-                        &expected_machine_id,
-                    )
-                {
-                    for (cname, ver) in written_chunks {
-                        if client.doc_set(Some(&machine), &cname, Value::Null, ver).is_err() {
-                            stranded.push(cname);
+            match manifest_written {
+                Err(err) => {
+                    eprintln!("tempest: failed writing chunked remote browser RPC manifest: {err}");
+                    let mut stranded: Vec<CleanupDocTarget> = Vec::new();
+                    if !cancelled.load(Ordering::Acquire)
+                        && verify_machine_registration_live(
+                            client,
+                            &machine,
+                            &expected_target,
+                            &expected_machine_id,
+                        )
+                    {
+                        for (cname, ver, ct) in written_chunks {
+                            if client.doc_set(Some(&machine), &cname, Value::Null, ver).is_err() {
+                                stranded.push(CleanupDocTarget {
+                                    name: cname,
+                                    expected_ver: Some(ver),
+                                    expected_ct: Some(ct),
+                                });
+                            }
                         }
+                    } else {
+                        stranded.extend(written_chunks.into_iter().map(|(name, ver, ct)| {
+                            CleanupDocTarget {
+                                name,
+                                expected_ver: Some(ver),
+                                expected_ct: Some(ct),
+                            }
+                        }));
                     }
-                } else {
-                    stranded.extend(written_chunks.into_iter().map(|(n, _)| n));
+                    if let Some(t) = ack_target() {
+                        stranded.push(t);
+                    }
+                    if let Some(ct) = manifest_ct {
+                        stranded.push(CleanupDocTarget {
+                            name: resp_doc,
+                            expected_ver: None,
+                            expected_ct: Some(ct),
+                        });
+                    }
+                    (!stranded.is_empty()).then(|| make_cleanup(stranded, true))
                 }
-                if ack_ver > 0 {
-                    stranded.push(resp_doc);
+                Ok(manifest_ver) => {
+                    let mut all_docs: Vec<CleanupDocTarget> = written_chunks
+                        .into_iter()
+                        .map(|(name, ver, ct)| CleanupDocTarget {
+                            name,
+                            expected_ver: Some(ver),
+                            expected_ct: Some(ct),
+                        })
+                        .collect();
+                    all_docs.push(CleanupDocTarget {
+                        name: resp_doc,
+                        expected_ver: Some(manifest_ver),
+                        expected_ct: manifest_ct,
+                    });
+                    Some(make_cleanup(all_docs, false))
                 }
-                return (!stranded.is_empty()).then(|| make_cleanup(stranded, true));
             }
-            let mut all_docs: Vec<String> =
-                written_chunks.into_iter().map(|(name, _)| name).collect();
-            all_docs.push(resp_doc);
-            Some(make_cleanup(all_docs, false))
         })
         .await
 }
@@ -3443,6 +3602,7 @@ mod tests {
                             rebind_req_id,
                             rebind_resp_doc,
                             0,
+                            None,
                             big_resp,
                             cancelled,
                             &mut cx,
@@ -3460,6 +3620,34 @@ mod tests {
                 .doc_get(Some(&machine), &remote_rpc_chunk_doc(&rebind_req_id, 0))
                 .unwrap();
             assert!(chunk0.is_null(), "rebound machine must receive zero leaked chunks");
+        }
+        // 6. Duplicate label delivery for an already in-flight `req_id` does NOT
+        //    overwrite or detach the original live request's cancellation flag.
+        {
+            let dup_req_id = "1122334455667788".to_owned();
+            let live_flag = Arc::new(AtomicBool::new(false));
+            view.update(cx, |app, cx| {
+                app.core.update(cx, |core, cx| {
+                    core.remote_browser_rpc_cancel
+                        .entry(machine.clone())
+                        .or_default()
+                        .insert(dup_req_id.clone(), Arc::clone(&live_flag));
+                    core.handle_remote_browser_rpc(machine.clone(), dup_req_id.clone(), cx);
+                });
+            });
+            cx.run_until_parked();
+            view.read_with(cx, |app, cx| {
+                let cur = app
+                    .core
+                    .read(cx)
+                    .remote_browser_rpc_cancel
+                    .get(&machine)
+                    .and_then(|m| m.get(&dup_req_id));
+                assert!(
+                    cur.is_some_and(|f| Arc::ptr_eq(f, &live_flag)),
+                    "duplicate label delivery must never replace or remove an in-flight request's cancellation flag"
+                );
+            });
         }
         let _ = host.client.kill(&remote_term.address);
         let _ = host.client.remove(&remote_term.address);
@@ -3636,6 +3824,19 @@ mod tests {
                 assert!(
                     b1.is_confined_to_worktree(),
                     "stopped ordinary host tab remains confined (no stale allowlist retained)"
+                );
+            });
+        });
+
+        // Page-originated navigation (`navigate`, shared by `PageEvent::NewWindow`)
+        // onto a non-loopback URL must NOT release host worktree confinement!
+        view.update_in(cx, |app, window, cx| {
+            let b1 = app.core.read(cx).browsers.get(&attached_tab_id).unwrap().clone();
+            b1.update(cx, |v, cx| {
+                v.navigate("https://example.com/", window, cx);
+                assert!(
+                    v.is_confined_to_worktree(),
+                    "page-originated navigation must retain worktree confinement on host tabs"
                 );
             });
         });

@@ -121,11 +121,11 @@ paths! {
     diff_comments_file => "diff-comments.json";
     /// Persistent per-PR review state (viewed hunk hashes, interdiff snapshots).
     review_state_dir => "review-state";
-    /// Which agent session Code Review started for each pull request.
+    /// Which agent session PR Review started for each pull request.
     review_sessions_file => "review-sessions.json";
     /// Cached verified PR understanding guides keyed by commit range.
     review_cache_dir => "review-cache";
-    /// Local-only beta telemetry for Code Review comprehension work.
+    /// Local-only beta telemetry for PR Review comprehension work.
     review_telemetry_file => "review-telemetry.jsonl";
     /// Reverse patches saved before discarding hunks or lines in the Git view.
     discard_backups_dir => "discard-backups";

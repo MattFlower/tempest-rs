@@ -1,4 +1,4 @@
-//! Code Review: the pull requests waiting on the user across GitHub,
+//! PR Review: the pull requests waiting on the user across GitHub,
 //! what each one is, and acting on it (review, merge, mark ready, ask
 //! for a reviewer), all through `gh`.
 //!
@@ -16,7 +16,7 @@ use super::unified_diff::DiffFile;
 use super::{Tools, parse_github_remote};
 use crate::config::home_dir;
 use crate::diff::{Row, RowKind};
-use crate::time::parse_iso8601;
+use crate::time::{iso8601, parse_iso8601};
 use crate::types::VcsType;
 use crate::vcs::git_changes::ChangeType;
 use crate::vcs::{Output, VcsError};
@@ -517,22 +517,100 @@ pub fn parse_search_results(stdout: &str) -> Vec<ListedPr> {
     found
 }
 
-fn search(tools: &Tools, query: &[&str]) -> Result<Vec<ListedPr>, String> {
+/// How many days back "recent" pull requests reach.
+pub const RECENT_DAYS: u64 = 7;
+
+/// How many ignored repositories are named in a search. GitHub does not
+/// count qualifiers towards its 256-character limit on a query, and 40
+/// (some 1,900 characters) were tried and worked; any beyond are left out
+/// of what comes back instead.
+const MAX_EXCLUDED_REPOS: usize = 40;
+
+/// Which pull requests the lists leave out: those in repositories the user
+/// ignores, and, for recent ones only, those not updated lately. They are
+/// asked not to be found where the search allows it, and dropped from what
+/// comes back in any case, so nothing more is fetched about them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ListScope {
+    /// `owner/repo`, lower case.
+    ignored: Vec<String>,
+    /// Milliseconds since the epoch.
+    updated_since: Option<u64>,
+}
+
+impl ListScope {
+    /// `ignored` as the settings hold it (`owner/repo`, any case); with
+    /// `recent_only`, pull requests not updated in [`RECENT_DAYS`] before
+    /// `now_ms` are left out.
+    pub fn new(ignored: &[String], recent_only: bool, now_ms: u64) -> Self {
+        let mut keys: Vec<String> = Vec::new();
+        for slug in ignored {
+            if let Some(key) = repo_key(slug)
+                && !keys.contains(&key)
+            {
+                keys.push(key);
+            }
+        }
+        let updated_since =
+            recent_only.then(|| now_ms.saturating_sub(RECENT_DAYS * 24 * 60 * 60 * 1000));
+        Self { ignored: keys, updated_since }
+    }
+
+    pub fn is_ignored(&self, owner: &str, repo: &str) -> bool {
+        let key = format!("{owner}/{repo}").to_ascii_lowercase();
+        self.ignored.contains(&key)
+    }
+
+    /// Whether a pull request belongs in the lists.
+    pub fn admits(&self, pr: &ListedPr) -> bool {
+        if self.is_ignored(&pr.owner, &pr.repo) {
+            return false;
+        }
+        match self.updated_since {
+            // One whose time cannot be read is kept rather than lost.
+            Some(since) => parse_iso8601(&pr.updated_at).is_none_or(|at| at >= since as i64),
+            None => true,
+        }
+    }
+
+    /// Search terms that keep GitHub from returning what is left out.
+    fn qualifiers(&self) -> Vec<String> {
+        // By day: the exact time is checked on what comes back.
+        let since = self.updated_since.map(|since| format!("updated:>={}", &iso8601(since)[..10]));
+        let excluded =
+            self.ignored.iter().take(MAX_EXCLUDED_REPOS).map(|key| format!("-repo:{key}"));
+        since.into_iter().chain(excluded).collect()
+    }
+}
+
+/// `owner/repo` in lower case, if `slug` is a repository's name. A
+/// repository's name may start with `.`, as `.github` does.
+pub fn repo_key(slug: &str) -> Option<String> {
+    let (owner, repo) = slug.trim().split_once('/')?;
+    (is_name(owner) && is_safe_slug(repo) && repo != "." && repo != "..")
+        .then(|| format!("{owner}/{repo}").to_ascii_lowercase())
+}
+
+fn search(tools: &Tools, query: &[&str], scope: &ListScope) -> Result<Vec<ListedPr>, String> {
+    let qualifiers = scope.qualifiers();
     let mut args =
         vec!["search", "prs", "--state=open", "--json", SEARCH_FIELDS, "--limit", "100", "--"];
     args.extend_from_slice(query);
+    args.extend(qualifiers.iter().map(String::as_str));
     let output = gh(tools, &args)?;
     if output.code != 0 {
         return Err(gh_error(&output, &format!("gh search failed for '{}'", query.join(" "))));
     }
-    Ok(parse_search_results(&output.stdout))
+    let mut found = parse_search_results(&output.stdout);
+    found.retain(|pr| scope.admits(pr));
+    Ok(found)
 }
 
 /// The user's open pull requests, and those waiting on a review from
-/// them or from one of their teams.
-pub fn fetch_lists(tools: &Tools) -> Lists {
+/// them or from one of their teams, within `scope`.
+pub fn fetch_lists(tools: &Tools, scope: &ListScope) -> Lists {
     let mut lists = Lists::default();
-    let mut take = |query: &[&str]| match search(tools, query) {
+    let mut take = |query: &[&str]| match search(tools, query, scope) {
         Ok(found) => found,
         Err(error) => {
             lists.error.get_or_insert(error);
@@ -543,6 +621,16 @@ pub fn fetch_lists(tools: &Tools) -> Lists {
     let needs_my_review = take(&["user-review-requested:@me"]);
     let needs_team_review = take(&["review-requested:@me", "-user-review-requested:@me"]);
     Lists { authored, needs_my_review, needs_team_review, ..lists }
+}
+
+impl Lists {
+    /// Drop what `scope` leaves out, for a change of scope before the lists
+    /// are fetched again.
+    pub fn retain_in(&mut self, scope: &ListScope) {
+        for list in [&mut self.authored, &mut self.needs_my_review, &mut self.needs_team_review] {
+            list.retain(|pr| scope.admits(pr));
+        }
+    }
 }
 
 fn is_safe_slug(part: &str) -> bool {
@@ -1011,7 +1099,7 @@ pub fn find_local(tools: &Tools, repos: &[LocalRepo], detail: &Detail) -> Option
                     .find(|(_, _, branch)| branch.as_deref().is_some_and(matches_branch))
             })
             .or_else(|| {
-                // Code Review can open before `sidebar_info` has populated each
+                // PR Review can open before `sidebar_info` has populated each
                 // worktree's branch, or `sidebar_info` can hold a jj display
                 // string (markers / multiple bookmarks). Query exact names.
                 repo.worktrees.iter().find(|(_, path, _)| {
@@ -2629,6 +2717,55 @@ mod tests {
         );
         assert!(parse_search_results("not json").is_empty());
         assert!(parse_search_results("{}").is_empty());
+    }
+
+    #[test]
+    fn the_scope_leaves_out_ignored_repositories_and_old_pull_requests() {
+        let now = parse_iso8601("2026-12-04T12:00:00Z").unwrap() as u64;
+        let pr = |owner: &str, repo: &str, updated_at: &str| ListedPr {
+            owner: owner.into(),
+            repo: repo.into(),
+            number: 1,
+            title: String::new(),
+            url: String::new(),
+            author: String::new(),
+            is_draft: false,
+            created_at: String::new(),
+            updated_at: updated_at.into(),
+        };
+        let ignored = ["Acme/Web".to_owned(), "not a repo".to_owned(), "acme/web".to_owned()];
+        let all = ListScope::new(&ignored, false, now);
+        assert!(all.is_ignored("acme", "WEB"));
+        assert!(!all.admits(&pr("ACME", "web", "2026-12-04T00:00:00Z")));
+        assert!(all.admits(&pr("acme", "api", "2020-01-01T00:00:00Z")));
+        assert_eq!(all.qualifiers(), ["-repo:acme/web"]);
+
+        let recent = ListScope::new(&ignored, true, now);
+        assert!(recent.admits(&pr("acme", "api", "2026-11-27T12:00:00Z")));
+        assert!(!recent.admits(&pr("acme", "api", "2026-11-27T11:59:59Z")));
+        assert!(recent.admits(&pr("acme", "api", "")), "an unreadable time is kept");
+        assert_eq!(recent.qualifiers(), ["updated:>=2026-11-27", "-repo:acme/web"]);
+
+        // Exclusions stop at a number that is known to work; the rest are dropped afterwards.
+        let many: Vec<String> = (0..50).map(|n| format!("some-owner/repository-{n}")).collect();
+        let crowded = ListScope::new(&many, true, now);
+        assert_eq!(crowded.qualifiers().len(), 1 + MAX_EXCLUDED_REPOS);
+        assert!(!crowded.admits(&pr("some-owner", "repository-49", "2026-12-04T00:00:00Z")));
+
+        // A repository named with a leading dot can be ignored; a path cannot.
+        assert_eq!(repo_key(" Acme/.github ").as_deref(), Some("acme/.github"));
+        for bad in ["acme/..", "https://github.com/acme/web", "acme/web/", "acme /web", "acme"] {
+            assert_eq!(repo_key(bad), None, "{bad}");
+        }
+
+        let mut lists = Lists {
+            authored: vec![pr("acme", "web", "2026-12-04T00:00:00Z")],
+            needs_my_review: vec![pr("acme", "api", "2026-12-04T00:00:00Z")],
+            ..Lists::default()
+        };
+        lists.retain_in(&all);
+        assert!(lists.authored.is_empty());
+        assert_eq!(lists.needs_my_review.len(), 1);
     }
 
     #[test]

@@ -44,7 +44,7 @@ scripts/bundle.sh                                      # target/bundle/Tempest D
 cargo fmt --all && cargo clippy --workspace --all-targets
 # Smoke runs: TEMPEST_NO_ACTIVATE=1 keeps the window from taking the keyboard; TEMPEST_OPEN_FILE=path[:line] opens a file, TEMPEST_OPEN_URL=address a browser tab
 # A window macOS counts as hidden is not drawn: add TEMPEST_SMOKE_FRONT=1 to put it in front (still without the keyboard) for a screenshot
-# TEMPEST_RUN_COMMANDS=pr-dashboard with TEMPEST_REVIEW_SELECT=owner/repo#12 (and TEMPEST_REVIEW_PAGE=changes, TEMPEST_REVIEW_SPLIT=1 for two columns, TEMPEST_REVIEW_BAR=1 for the Submit Review bar) opens a pull request in Code Review
+# TEMPEST_RUN_COMMANDS=pr-dashboard with TEMPEST_REVIEW_SELECT=owner/repo#12 (and TEMPEST_REVIEW_PAGE=changes, TEMPEST_REVIEW_SPLIT=1 for two columns, TEMPEST_REVIEW_BAR=1 for the Submit Review bar) opens a pull request in PR Review
 # TEMPEST_RUN_COMMANDS=history with TEMPEST_HISTORY_SELECT=1 opens the first session (and TEMPEST_HISTORY_OPEN_CALLS=1 its first tool calls in full)
 # TEMPEST_SMOKE_CLOSE=seconds presses the window's close button that long after startup (which quits)
 # TEMPEST_SMOKE_NOTIFY=seconds posts a notification about a terminal tab that long after startup (from a bundle, clicking it brings that tab forward)
@@ -60,7 +60,7 @@ cargo fmt --all && cargo clippy --workspace --all-targets
 # TEMPEST_UPDATE_FEED=address (file:// works) is where a released build looks for its latest release; `cargo run -p tempest-core --example update_check -- DIR` checks, downloads and verifies the latest into DIR
 # packaging/install.sh is the curl installer (served as gotempest.net/install.sh); try it with TEMPEST_INSTALL_DIR and TEMPEST_BIN_DIR in a scratch folder, never on /Applications
 # TEMPEST_RUN_COMMANDS=vcs-view with TEMPEST_VCS_SELECT=path, TEMPEST_VCS_SPLIT=1 or TEMPEST_VCS_SCOPE=commit|trunk sets up the Git view
-# TEMPEST_VCS_MARKDOWN=1 (Git and jj views) and TEMPEST_REVIEW_MARKDOWN=1 (Code Review) start with Markdown files shown rendered
+# TEMPEST_VCS_MARKDOWN=1 (Git and jj views) and TEMPEST_REVIEW_MARKDOWN=1 (PR Review) start with Markdown files shown rendered
 ```
 
 Tests can drive the whole app: `app_view/test_support.rs` makes it on a scratch

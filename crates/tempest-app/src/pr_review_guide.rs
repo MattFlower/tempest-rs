@@ -2,7 +2,7 @@
 //!
 //! Each piece is a plain function of a verified [`ReviewGuideV1`] (or a part
 //! of one), some view state, and callbacks. Nothing here owns state: the
-//! Code Review view keeps the depth, the open tab and the quiz answers, and
+//! PR Review view keeps the depth, the open tab and the quiz answers, and
 //! the callbacks tell it what the reviewer did.
 
 use std::collections::{HashMap, HashSet};

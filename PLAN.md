@@ -214,7 +214,7 @@ Git view (status, stage/unstage, commit/amend, scopes, commit picker, pull/push/
 
 ### Phase 9: history, PRs, the rest (L)
 
-History viewer (four stores, parsers, metadata caches, ripgrep search, resume in new tab), Open PR / update PR, PR monitor with drafts and the `tempest-pr` channel server, Code Review view, PR review workspaces.
+History viewer (four stores, parsers, metadata caches, ripgrep search, resume in new tab), Open PR / update PR, PR monitor with drafts and the `tempest-pr` channel server, PR Review view, PR review workspaces.
 
 ### Phase 10: packaging and cutover (M)
 

@@ -84,7 +84,7 @@ const SCROLLBACK_SAVE_INTERVAL: Duration = Duration::from_secs(30);
 /// How many lines of each terminal are kept for the next launch.
 const SCROLLBACK_LINES: usize = 200;
 
-/// Commands that act on what Code Review covers, and so put it away first.
+/// Commands that act on what PR Review covers, and so put it away first.
 const COVERED_COMMANDS: &[&str] = &[
     "vcs-view",
     "vcs.add-comment",
@@ -467,13 +467,13 @@ pub struct AppView {
     vcs_mode: HashSet<String>,
     git_views: HashMap<String, Entity<crate::vcs_view::GitView>>,
     jj_views: HashMap<String, Entity<crate::jj_view::JjView>>,
-    /// The Code Review view, made the first time it is shown.
-    code_review: Option<Entity<crate::code_review_view::CodeReviewView>>,
-    /// Whether Code Review covers the window: everything right of the
+    /// The PR Review view, made the first time it is shown.
+    pr_review: Option<Entity<crate::pr_review_view::PrReviewView>>,
+    /// Whether PR Review covers the window: everything right of the
     /// activity bar, sidebar, toolbar, Session panel and Run pane included.
-    code_review_open: bool,
-    /// Whether Code Review was showing at the last paint.
-    code_review_shown: bool,
+    pr_review_open: bool,
+    /// Whether PR Review was showing at the last paint.
+    pr_review_shown: bool,
     /// The Session panel, once it has been shown, and whether it is showing.
     session_panel: Option<Entity<crate::session_panel::SessionPanel>>,
     session_panel_visible: bool,
@@ -504,7 +504,7 @@ pub struct AppView {
     recording_key: Option<&'static str>,
     /// The agent tab the panel was last about, by worktree.
     session_panel_tabs: HashMap<String, String>,
-    /// A pull request Code Review is to show the changes of when it next comes up.
+    /// A pull request PR Review is to show the changes of when it next comes up.
     pending_review: Option<(String, String, u64)>,
     /// What the sidebar shows.
     sidebar_mode: SidebarMode,
@@ -705,9 +705,9 @@ impl AppView {
             vcs_mode: HashSet::new(),
             git_views: HashMap::new(),
             jj_views: HashMap::new(),
-            code_review: None,
-            code_review_open: false,
-            code_review_shown: false,
+            pr_review: None,
+            pr_review_open: false,
+            pr_review_shown: false,
             session_panel: None,
             session_panel_visible,
             run_pane_drag: None,
@@ -1313,9 +1313,9 @@ impl AppView {
     /// only for the active (key) window.
     fn release_hidden_terminals(&mut self, window_active: bool, cx: &mut Context<Self>) {
         let visible_ids: Vec<String> = match self.current_tree(cx) {
-            // Code Review, Worktree Manager, Compare Agent Runs and Scheduled
+            // PR Review, Worktree Manager, Compare Agent Runs and Scheduled
             // Work cover every pane, the Git view the worktree's.
-            _ if self.code_review_open
+            _ if self.pr_review_open
                 || self.managing.is_some()
                 || self.fan_out_view.is_some()
                 || self.scheduled_work.is_some() =>
@@ -1360,8 +1360,8 @@ impl AppView {
     }
 
     fn focus_current_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // Nor behind Code Review or Scheduled Work, which have inputs of their own.
-        if self.palette.is_some() || self.code_review_open || self.scheduled_work.is_some() {
+        // Nor behind PR Review or Scheduled Work, which have inputs of their own.
+        if self.palette.is_some() || self.pr_review_open || self.scheduled_work.is_some() {
             return;
         }
         // Nothing behind a manager or Compare Agent Runs may take the keys.
@@ -1687,7 +1687,7 @@ impl AppView {
             || self.settings_open
             || self.palette.is_some()
             || self.find.is_some()
-            || self.code_review_open
+            || self.pr_review_open
             || self.managing.is_some()
             || self.fan_out_view.is_some()
             || self.scheduled_work.is_some()
@@ -1719,7 +1719,7 @@ impl AppView {
             || self.settings_open
             || self.palette.is_some()
             || self.find.is_some()
-            || self.code_review_open
+            || self.pr_review_open
             || self.managing.is_some()
             || self.fan_out_view.is_some()
             || self.scheduled_work.is_some()
@@ -1747,15 +1747,15 @@ impl AppView {
             return;
         }
         // What a command shows in the worktree's place, its sidebar or Run
-        // pane would be hidden behind Code Review. ⌘5 with no worktree
+        // pane would be hidden behind PR Review. ⌘5 with no worktree
         // shows nothing.
-        let was_reviewing = self.code_review_open
+        let was_reviewing = self.pr_review_open
             && (command_id == "close-tab"
                 || (COVERED_COMMANDS.contains(&command_id)
                     && !(command_id == "vcs-view" && self.selected.is_none())));
         if was_reviewing {
-            self.set_code_review_open(false, window, cx);
-            // ⌘W puts Code Review away; it must not close a tab hidden
+            self.set_pr_review_open(false, window, cx);
+            // ⌘W puts PR Review away; it must not close a tab hidden
             // behind it.
             if command_id == "close-tab" {
                 return;
@@ -1814,14 +1814,14 @@ impl AppView {
             "history" => self.show_single_tab(PaneTabKind::HistoryViewer, window, cx),
             "new-browser" => self.open_in_browser_tab("", window, cx),
             "open-repo-in-browser" => self.open_repo_in_browser(window, cx),
-            // Kept for tempest2's id (and smoke runs): it shows Code
+            // Kept for tempest2's id (and smoke runs): it shows PR
             // Review rather than toggling it.
-            "pr-dashboard" => self.set_code_review_open(true, window, cx),
+            "pr-dashboard" => self.set_pr_review_open(true, window, cx),
             "view-pr-in-browser" => self.view_pr_in_browser(window, cx),
             "pr.create" => self.open_pr_dialog(false, window, cx),
             "pr.link" => self.open_link_pr(window, cx),
             "pr.review" => self.open_review_pr(window, cx),
-            // Out of Code Review or the Worktree Manager into a panel it was
+            // Out of PR Review or the Worktree Manager into a panel it was
             // hiding: that is the panel asked for, so it stays.
             "session-panel.toggle"
                 if (was_managing || was_reviewing) && self.session_panel_visible =>
@@ -1906,7 +1906,7 @@ impl AppView {
             "run-pane.toggle" => self.toggle_run_pane(cx),
             "find-in-files" => self.toggle_find(window, cx),
             "vcs-view" if self.selected.is_none() => {}
-            // Out of Code Review or the Worktree Manager into a VCS view
+            // Out of PR Review or the Worktree Manager into a VCS view
             // it was hiding: that is the view asked for, so it stays.
             "vcs-view"
                 if (was_managing || was_reviewing)
@@ -1991,7 +1991,7 @@ impl AppView {
                 }
             }
             "sidebar.workspaces" => {
-                self.set_code_review_open(false, window, cx);
+                self.set_pr_review_open(false, window, cx);
                 self.sidebar_visible = true;
                 self.sidebar_mode = SidebarMode::Worktrees;
                 cx.notify();
@@ -2000,16 +2000,16 @@ impl AppView {
                 // The same command again goes back to the worktrees.
                 let showing = self.sidebar_visible
                     && self.sidebar_mode == SidebarMode::Attention
-                    && !self.code_review_open
+                    && !self.pr_review_open
                     && !was_managing;
-                self.set_code_review_open(false, window, cx);
+                self.set_pr_review_open(false, window, cx);
                 self.sidebar_mode =
                     if showing { SidebarMode::Worktrees } else { SidebarMode::Attention };
                 self.sidebar_visible = true;
                 cx.notify();
             }
             "sidebar.files" => {
-                self.set_code_review_open(false, window, cx);
+                self.set_pr_review_open(false, window, cx);
                 self.sidebar_mode = SidebarMode::Files;
                 self.sidebar_visible = true;
                 self.show_files(cx);
@@ -2027,12 +2027,12 @@ impl AppView {
             "check-for-updates" => self.check_for_updates_now(window, cx),
             "about" => self.open_about(window, cx),
             "dashboard-view" => {
-                let open = !self.code_review_open;
-                self.set_code_review_open(open, window, cx)
+                let open = !self.pr_review_open;
+                self.set_pr_review_open(open, window, cx)
             }
-            // Back from Code Review or the Git or jj view to the worktree's tabs.
+            // Back from PR Review or the Git or jj view to the worktree's tabs.
             "terminal-view" => {
-                self.set_code_review_open(false, window, cx);
+                self.set_pr_review_open(false, window, cx);
                 if self.selected.as_ref().is_some_and(|path| self.vcs_mode.contains(path)) {
                     self.toggle_vcs_view(window, cx);
                 }
@@ -2464,7 +2464,7 @@ impl AppView {
             return;
         }
         // A file is opened to be seen.
-        self.set_code_review_open(false, window, cx);
+        self.set_pr_review_open(false, window, cx);
         self.managing = None;
         self.fan_out_view = None;
         self.scheduled_work = None;
@@ -2624,7 +2624,7 @@ impl AppView {
             worktree_path: request.workspace_path.clone(),
         };
 
-        self.set_code_review_open(false, window, cx);
+        self.set_pr_review_open(false, window, cx);
         self.managing = None;
         self.fan_out_view = None;
         self.scheduled_work = None;
@@ -4590,7 +4590,7 @@ impl AppView {
         )
     }
 
-    /// The window right of the activity bar when neither Code Review nor
+    /// The window right of the activity bar when neither PR Review nor
     /// the Worktree Manager is covering it: the sidebar, the worktree's
     /// panes (or its Git view) with its toolbar and Run pane, and the
     /// Session panel.
@@ -4918,9 +4918,9 @@ fn tree_without_tab(tree: &PaneNode, pane_id: &str, tab_id: &str) -> PaneNode {
     })
 }
 
-/// A tree without the Code Review tabs an earlier build kept: Code Review
-/// covers the window now, and is not a tab.
-fn without_code_review_tabs(mut tree: PaneNode) -> PaneNode {
+/// A tree without the PR Review (`PrDashboard`) tabs an earlier build
+/// kept: PR Review covers the window now, and is not a tab.
+fn without_pr_review_tabs(mut tree: PaneNode) -> PaneNode {
     loop {
         let found = tree.all_panes().into_iter().find_map(|pane| {
             let tab = pane.tabs.iter().find(|tab| tab.kind == PaneTabKind::PrDashboard)?;
@@ -4951,7 +4951,7 @@ impl Render for AppView {
         self.sync_history(window, cx);
         self.sync_session_panel(window, cx);
         self.ensure_scripts(cx);
-        self.sync_code_review(window, cx);
+        self.sync_pr_review(window, cx);
         self.sync_worktree_manager(cx);
         self.sync_fan_out_view(cx);
         self.sync_scheduled_work(cx);
@@ -5005,7 +5005,7 @@ impl Render for AppView {
             deferred(anchored().position(point(left, px(90.))).child(list)).with_priority(1)
         });
 
-        let review = self.code_review.clone().filter(|_| self.code_review_open);
+        let review = self.pr_review.clone().filter(|_| self.pr_review_open);
         let covering = review
             .map(IntoElement::into_any_element)
             .or_else(|| self.managing.as_ref().map(worktree_manager::Managing::element))
@@ -5013,7 +5013,7 @@ impl Render for AppView {
             .or_else(|| self.scheduled_work.clone().map(IntoElement::into_any_element));
         let body = div().flex_1().min_h_0().w_full().flex().child(self.render_activity_bar(cx));
         let body = match covering {
-            // Code Review and the Worktree Manager cover all but the
+            // PR Review and the Worktree Manager cover all but the
             // activity bar, which still leads back out of them.
             Some(cover) => body
                 .child(div().flex_1().min_w_0().min_h_0().h_full().overflow_hidden().child(cover)),
@@ -5243,7 +5243,7 @@ mod tests {
     }
 
     #[test]
-    fn code_review_tabs_of_an_earlier_build_are_not_restored() {
+    fn dashboard_tabs_of_an_earlier_build_are_not_restored() {
         let review = || default_worktree_tab(Some(PaneTabKind::PrDashboard));
         let shell = default_worktree_tab(Some(PaneTabKind::Shell));
         let mut pane = Pane::new(Some(review()));
@@ -5251,7 +5251,7 @@ mod tests {
         pane.selected_tab_id = Some(pane.tabs[0].id.clone());
         let alone = Pane::new(Some(review()));
         let tree = PaneNode::Leaf(pane.clone()).adding_pane(&alone, &pane.id);
-        let tree = without_code_review_tabs(tree);
+        let tree = without_pr_review_tabs(tree);
         let panes = tree.all_panes();
         assert_eq!(panes.len(), 1);
         assert_eq!(panes[0].tabs.len(), 1);

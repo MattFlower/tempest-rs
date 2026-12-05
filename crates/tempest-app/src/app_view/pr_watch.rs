@@ -821,7 +821,7 @@ impl AppView {
         .detach();
     }
 
-    /// Show a pull request's changes in Code Review.
+    /// Show a pull request's changes in PR Review.
     pub(super) fn view_pr_changes(
         &mut self,
         url: &str,
@@ -832,7 +832,7 @@ impl AppView {
             return;
         };
         self.pending_review = Some(pr);
-        self.set_code_review_open(true, window, cx);
+        self.set_pr_review_open(true, window, cx);
     }
 }
 

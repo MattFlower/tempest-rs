@@ -15,7 +15,7 @@ One process-wide `Entity<AppCore>` (`crates/tempest-app/src/app_view/core.rs`) o
 Each window is an `Entity<AppView>` (`crates/tempest-app/src/app_view.rs`) holding only per-window UI state:
 
 - `window_id`, `window_handle`, `detached` flag, `selected` worktree, `focused_panes`, `maximized_panes`.
-- Per-window chrome and overlays: sidebar visibility/width/mode, Session panel visibility/width, command palette, dialogs, Code Review, Worktree Manager, Agent Runs (`fan_out_view`), Session Manager, Scheduled Work, Find in Files, VCS view, tab drag state, and focus handle.
+- Per-window chrome and overlays: sidebar visibility/width/mode, Session panel visibility/width, command palette, dialogs, PR Review, Worktree Manager, Agent Runs (`fan_out_view`), Session Manager, Scheduled Work, Find in Files, VCS view, tab drag state, and focus handle.
 - `AppView` observes `Entity<AppCore>` so shared mutations repaint every window, while `AppCore` background loops start strictly once per process.
 
 ### GPUI entity re-entrancy rule

@@ -68,17 +68,17 @@ impl AppCore {
     }
 
     /// Write `review-sessions.json` off the main thread, a later state
-    /// never overwritten by an earlier one, and tell every open Code Review.
+    /// never overwritten by an earlier one, and tell every open PR Review.
     pub(super) fn save_review_sessions(&mut self, cx: &mut Context<Self>) {
         let sessions = self.review_sessions.clone();
         let sessions_for_views = sessions.clone();
         let views: Vec<_> = self.windows.iter().map(|w| w.view.clone()).collect();
         cx.defer(move |cx| {
             for view in views {
-                let cr = view.upgrade().and_then(|v| v.read(cx).code_review.clone());
-                if let Some(cr) = cr {
+                let review = view.upgrade().and_then(|v| v.read(cx).pr_review.clone());
+                if let Some(review) = review {
                     let sessions = sessions_for_views.clone();
-                    cr.update(cx, |view, cx| view.set_review_sessions(sessions, cx));
+                    review.update(cx, |view, cx| view.set_review_sessions(sessions, cx));
                 }
             }
         });
@@ -458,18 +458,18 @@ impl AppView {
         .detach();
     }
 
-    /// Show Code Review over the window, or put it away and go back to
+    /// Show PR Review over the window, or put it away and go back to
     /// the worktree's tabs.
-    pub(super) fn set_code_review_open(
+    pub(super) fn set_pr_review_open(
         &mut self,
         open: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.code_review_open == open {
+        if self.pr_review_open == open {
             return;
         }
-        self.code_review_open = open;
+        self.pr_review_open = open;
         if open {
             // These cover the same place: one at a time.
             self.fan_out_view = None;
@@ -478,7 +478,7 @@ impl AppView {
             // Out of the tab behind, which would go on taking the keys.
             self.focus.focus(window, cx);
         } else {
-            if let Some(view) = &self.code_review {
+            if let Some(view) = &self.pr_review {
                 view.update(cx, |view, cx| view.closed(cx));
             }
             // On the next paint, after whatever comes next (another
@@ -488,18 +488,18 @@ impl AppView {
         cx.notify();
     }
 
-    /// Make the Code Review view when it is shown, and keep it told about
+    /// Make the PR Review view when it is shown, and keep it told about
     /// the worktrees here.
-    pub(super) fn sync_code_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        use crate::code_review_view::{CodeReviewEvent, CodeReviewView};
-        if !self.code_review_open {
-            self.code_review_shown = false;
+    pub(super) fn sync_pr_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::pr_review_view::{PrReviewEvent, PrReviewView};
+        if !self.pr_review_open {
+            self.pr_review_shown = false;
             return;
         }
         let repos = self.core.read(cx).local_repos();
-        let newly_shown = !std::mem::replace(&mut self.code_review_shown, true);
+        let newly_shown = !std::mem::replace(&mut self.pr_review_shown, true);
         let pending = self.pending_review.take();
-        match &self.code_review {
+        match &self.pr_review {
             Some(view) => {
                 let (config, lsp) = {
                     let core = self.core.read(cx);
@@ -533,7 +533,7 @@ impl AppView {
                     )
                 };
                 let view = cx.new(|cx| {
-                    let view = CodeReviewView::new(tools, repos, window, cx)
+                    let view = PrReviewView::new(tools, repos, window, cx)
                         .with_paths(paths)
                         .with_history(history)
                         .with_config(config);
@@ -542,28 +542,28 @@ impl AppView {
                         None => view,
                     }
                 });
-                cx.subscribe_in(&view, window, |this, _, event: &CodeReviewEvent, window, cx| {
+                cx.subscribe_in(&view, window, |this, _, event: &PrReviewEvent, window, cx| {
                     match event {
-                        // What is opened from Code Review is shown in
+                        // What is opened from PR Review is shown in
                         // place of it.
-                        CodeReviewEvent::OpenUrl(url) => {
+                        PrReviewEvent::OpenUrl(url) => {
                             // Without a pane it opens in the default browser,
-                            // and Code Review stays.
+                            // and PR Review stays.
                             if this.current_pane(cx).is_some() {
-                                this.set_code_review_open(false, window, cx);
+                                this.set_pr_review_open(false, window, cx);
                             }
                             this.open_in_browser_tab(&url.clone(), window, cx)
                         }
-                        CodeReviewEvent::ShowWorktree(path) => {
+                        PrReviewEvent::ShowWorktree(path) => {
                             let path = path.clone();
-                            this.set_code_review_open(false, window, cx);
+                            this.set_pr_review_open(false, window, cx);
                             this.select_worktree(&path, window, cx);
                         }
-                        CodeReviewEvent::CheckOut { repo_id, slug, number } => {
+                        PrReviewEvent::CheckOut { repo_id, slug, number } => {
                             let slug = Some(slug.clone());
                             this.check_out_pr(repo_id.clone(), slug, *number, window, cx)
                         }
-                        CodeReviewEvent::AskAgent {
+                        PrReviewEvent::AskAgent {
                             worktree,
                             kind,
                             label,
@@ -585,24 +585,24 @@ impl AppView {
                             };
                             this.ask_about_pr(ask, window, cx);
                         }
-                        CodeReviewEvent::OpenFile { worktree, path, line } => {
+                        PrReviewEvent::OpenFile { worktree, path, line } => {
                             let full = PathBuf::from(worktree).join(path);
                             let worktree = worktree.clone();
                             let line = line.map(|n| n as u32);
-                            this.set_code_review_open(false, window, cx);
+                            this.set_pr_review_open(false, window, cx);
                             this.select_worktree(&worktree, window, cx);
                             this.open_file(&full.to_string_lossy(), line, None, window, cx);
                         }
-                        CodeReviewEvent::OpenMermaid { title, diagram } => {
+                        PrReviewEvent::OpenMermaid { title, diagram } => {
                             // Written off the main thread, then shown as
-                            // any address from Code Review is.
+                            // any address from PR Review is.
                             let (paths, title, diagram) =
                                 (this.core.read(cx).paths.clone(), title.clone(), diagram.clone());
                             cx.spawn_in(window, async move |this, cx| {
                                 let written = cx
                                     .background_executor()
                                     .spawn(async move {
-                                        crate::code_review_view::write_mermaid_page(
+                                        crate::pr_review_view::write_mermaid_page(
                                             &paths, &title, &diagram,
                                         )
                                     })
@@ -610,7 +610,7 @@ impl AppView {
                                 let _ = this.update_in(cx, |this, window, cx| match written {
                                     Ok(url) => {
                                         if this.current_pane(cx).is_some() {
-                                            this.set_code_review_open(false, window, cx);
+                                            this.set_pr_review_open(false, window, cx);
                                         }
                                         this.open_in_browser_tab(&url, window, cx);
                                     }
@@ -619,9 +619,17 @@ impl AppView {
                             })
                             .detach();
                         }
-                        CodeReviewEvent::SetGuidePrebuild(enabled) => {
+                        PrReviewEvent::SetGuidePrebuild(enabled) => {
                             this.core.update(cx, |core, cx| {
                                 core.config.pr_guide_prebuild = Some(*enabled);
+                                core.save_config(cx);
+                            });
+                        }
+                        PrReviewEvent::SetListScope { ignored_repos, recent_only } => {
+                            this.core.update(cx, |core, cx| {
+                                core.config.pr_review_ignored_repos =
+                                    (!ignored_repos.is_empty()).then(|| ignored_repos.clone());
+                                core.config.pr_review_recent_only = recent_only.then_some(true);
                                 core.save_config(cx);
                             });
                         }
@@ -635,7 +643,7 @@ impl AppView {
                 if newly_shown {
                     view.focus_handle(cx).focus(window, cx);
                 }
-                self.code_review = Some(view);
+                self.pr_review = Some(view);
             }
         }
     }
@@ -647,7 +655,7 @@ impl AppView {
     /// Making the worktree runs the repository's prepare script in the
     /// pull request's files, which may be anyone's: when there is such a
     /// script the user is asked first, wherever the check-out was asked
-    /// for (Code Review's Check Out, or the Session panel's Review…).
+    /// for (PR Review's Check Out, or the Session panel's Review…).
     pub(super) fn check_out_pr(
         &mut self,
         repo_id: String,
@@ -772,7 +780,7 @@ impl AppView {
                     core.notice = notice;
                     cx.notify();
                 });
-                self.set_code_review_open(false, window, cx);
+                self.set_pr_review_open(false, window, cx);
                 self.select_worktree(&path, window, cx);
                 cx.notify();
             }
@@ -786,7 +794,7 @@ impl AppView {
     }
 }
 
-/// A question for an agent about a pull request, from Code Review.
+/// A question for an agent about a pull request, from PR Review.
 pub(super) struct ReviewAsk {
     pub worktree: String,
     pub kind: PaneTabKind,
@@ -807,18 +815,54 @@ pub(super) struct ReviewAsk {
 
 impl AppView {
     /// Ask an agent about a pull request in its worktree. When
-    /// `ask.link_session` is set, the session Code Review started for it
+    /// `ask.link_session` is set, the session PR Review started for it
     /// before is sent the question while it runs, or resumed with it once
     /// its tab has gone; otherwise a new session starts, and is remembered
     /// for the next question only when `ask.link_session` is set.
+    /// When another window shows that worktree, the question is asked there.
     pub(super) fn ask_about_pr(
         &mut self,
         ask: ReviewAsk,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.set_code_review_open(false, window, cx);
+        self.set_pr_review_open(false, window, cx);
+        let owner = self
+            .core
+            .read(cx)
+            .primary_window_for(&ask.worktree)
+            .filter(|w| w.id != self.window_id)
+            .map(|w| (w.handle, w.view.clone()));
+        if let Some((handle, view)) = owner {
+            // This window cannot show that worktree (one owner each): the
+            // window that does starts the session, in its own panes.
+            cx.defer(move |cx| {
+                let _ = handle.update(cx, |_, window, cx| {
+                    window.activate_window();
+                    let _ = view.update(cx, |app, cx| app.ask_about_pr_here(ask, window, cx));
+                });
+            });
+            return;
+        }
+        self.ask_about_pr_here(ask, window, cx);
+    }
+
+    /// `ask_about_pr` in this window, which shows (or can show) the
+    /// pull request's worktree.
+    fn ask_about_pr_here(&mut self, ask: ReviewAsk, window: &mut Window, cx: &mut Context<Self>) {
         self.select_worktree(&ask.worktree, window, cx);
+        if self.selected.as_deref() != Some(ask.worktree.as_str()) {
+            // Another window took the worktree meanwhile: never start the
+            // agent in whatever this window shows instead.
+            self.core.update(cx, |core, cx| {
+                core.notice = Some(format!(
+                    "{} was not asked: its worktree is open in another window. Ask again from there.",
+                    ask.label
+                ));
+                cx.notify();
+            });
+            return;
+        }
         let link = (!ask.fresh && ask.link_session)
             .then(|| {
                 self.core.read(cx).review_sessions.find(&ask.pr, ask.kind, &ask.worktree).cloned()
@@ -1050,7 +1094,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn code_review_covers_the_sidebar_session_panel_and_run_pane(cx: &mut TestAppContext) {
+    fn pr_review_covers_the_sidebar_session_panel_and_run_pane(cx: &mut TestAppContext) {
         let (_scratch, view, cx) = app_on_repo(cx);
         let worktree_id = view.read_with(cx, |app, cx| {
             app.core.read(cx).worktrees.values().flatten().next().unwrap().id.clone()
@@ -1078,7 +1122,7 @@ mod tests {
         for id in [row, "session-panel", "run-pane-edge"] {
             assert!(!shown(cx, id), "{id} is covered");
         }
-        view.read_with(cx, |app, _| assert!(app.code_review_open && app.code_review.is_some()));
+        view.read_with(cx, |app, _| assert!(app.pr_review_open && app.pr_review.is_some()));
         // Not a tab.
         assert_eq!(tabs(cx), before);
 
@@ -1089,27 +1133,27 @@ mod tests {
         view.update_in(cx, |app, window, cx| app.run_command("dashboard-view", window, cx));
         view.update_in(cx, |app, window, cx| app.run_command("sidebar.files", window, cx));
         cx.run_until_parked();
-        view.read_with(cx, |app, _| assert!(!app.code_review_open));
+        view.read_with(cx, |app, _| assert!(!app.pr_review_open));
         // ⌘W puts it away, and closes no tab hidden behind it.
         view.update_in(cx, |app, window, cx| app.run_command("dashboard-view", window, cx));
         view.update_in(cx, |app, window, cx| app.run_command("close-tab", window, cx));
-        view.read_with(cx, |app, _| assert!(!app.code_review_open));
+        view.read_with(cx, |app, _| assert!(!app.pr_review_open));
         assert_eq!(tabs(cx), before);
         // A new tab is not made behind it.
         view.update_in(cx, |app, window, cx| app.run_command("dashboard-view", window, cx));
         view.update_in(cx, |app, window, cx| app.run_command("help.keymap", window, cx));
-        view.read_with(cx, |app, _| assert!(!app.code_review_open));
+        view.read_with(cx, |app, _| assert!(!app.pr_review_open));
         assert_eq!(tabs(cx), before + 1);
         // It and the Worktree Manager cover the same place: one at a time.
         view.update_in(cx, |app, window, cx| app.run_command("worktree-manager", window, cx));
         view.update_in(cx, |app, window, cx| app.run_command("dashboard-view", window, cx));
-        view.read_with(cx, |app, _| assert!(app.code_review_open && app.managing.is_none()));
+        view.read_with(cx, |app, _| assert!(app.pr_review_open && app.managing.is_none()));
         view.update_in(cx, |app, window, cx| app.run_command("worktree-manager", window, cx));
-        view.read_with(cx, |app, _| assert!(!app.code_review_open && app.managing.is_some()));
+        view.read_with(cx, |app, _| assert!(!app.pr_review_open && app.managing.is_some()));
         view.update_in(cx, |app, window, cx| app.run_command("dashboard-view", window, cx));
         view.update_in(cx, |app, window, cx| app.run_command("vcs-view", window, cx));
         view.read_with(cx, |app, _| {
-            assert!(!app.code_review_open);
+            assert!(!app.pr_review_open);
             assert!(app.vcs_mode.contains(app.selected.as_ref().unwrap()));
         });
     }
@@ -1171,7 +1215,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn code_review_ask_agent_starts_stand_in_tab_with_prompt(cx: &mut TestAppContext) {
+    fn pr_review_ask_agent_starts_stand_in_tab_with_prompt(cx: &mut TestAppContext) {
         use std::os::unix::fs::PermissionsExt;
         use tempest_core::types::PaneTabKind;
 
@@ -1191,13 +1235,13 @@ mod tests {
                 core.config.gh_path = Some("/usr/bin/false".to_owned());
                 core.config.claude_path = Some(standin.to_string_lossy().into_owned());
             });
-            app.set_code_review_open(true, window, cx);
-            app.sync_code_review(window, cx);
+            app.set_pr_review_open(true, window, cx);
+            app.sync_pr_review(window, cx);
         });
-        let review = view.read_with(cx, |app, _| app.code_review.clone().expect("review view"));
+        let review = view.read_with(cx, |app, _| app.pr_review.clone().expect("review view"));
         let worktree = scratch.worktree.clone();
         review.update(cx, |_, cx| {
-            cx.emit(crate::code_review_view::CodeReviewEvent::AskAgent {
+            cx.emit(crate::pr_review_view::PrReviewEvent::AskAgent {
                 worktree: worktree.clone(),
                 kind: PaneTabKind::Claude,
                 label: "PR #1".to_owned(),
@@ -1209,9 +1253,9 @@ mod tests {
             });
         });
 
-        eventually(cx, "Code Review closed and opened PR #1 agent tab", |cx| {
+        eventually(cx, "PR Review closed and opened PR #1 agent tab", |cx| {
             view.read_with(cx, |app, cx| {
-                !app.code_review_open
+                !app.pr_review_open
                     && app.current_pane(cx).is_some_and(|pane| {
                         pane.tabs
                             .iter()
@@ -1265,14 +1309,14 @@ mod tests {
                 core.config.gh_path = Some("/usr/bin/false".to_owned());
                 core.config.claude_path = Some(claude);
             });
-            app.set_code_review_open(true, window, cx);
-            app.sync_code_review(window, cx);
+            app.set_pr_review_open(true, window, cx);
+            app.sync_pr_review(window, cx);
         });
-        let review = view.read_with(cx, |app, _| app.code_review.clone().expect("review view"));
+        let review = view.read_with(cx, |app, _| app.pr_review.clone().expect("review view"));
 
         // With no existing Ask link: starting a fix session leaves the PR unlinked.
         review.update(cx, |_, cx| {
-            cx.emit(crate::code_review_view::CodeReviewEvent::AskAgent {
+            cx.emit(crate::pr_review_view::PrReviewEvent::AskAgent {
                 worktree: worktree.clone(),
                 kind: PaneTabKind::Claude,
                 label: "PR #1 fix".to_owned(),
@@ -1395,7 +1439,7 @@ mod tests {
         (standin.to_string_lossy().into_owned(), captured)
     }
 
-    /// A running Claude tab that Code Review started for me/project#7, with
+    /// A running Claude tab that PR Review started for me/project#7, with
     /// `recorder` standing in for herdr-core.
     fn running_review_session(
         view: &gpui_kit::Entity<AppView>,
@@ -1409,7 +1453,7 @@ mod tests {
             app.core.update(cx, |core, _| {
                 let post: Arc<dyn super::super::browser::AgentPost> = recorder.clone();
                 core.pick_post = Some(post);
-                // The session Code Review started earlier, still running.
+                // The session PR Review started earlier, still running.
                 let tree = core.trees[&worktree].updating_pane(&pane_id, &|pane| {
                     let mut pane = pane.clone();
                     let mut tab = PaneTab::new(PaneTabKind::Claude, "PR #7");
@@ -1563,6 +1607,92 @@ mod tests {
                 .unwrap();
             assert_eq!(link.terminal_id.as_str(), tabs[0].terminal_id.as_deref().unwrap());
             assert_eq!(link.session_id.as_deref(), Some("sess-7"));
+        });
+    }
+
+    /// A second window, opened with `window.new` on a worktree of its own,
+    /// with the handle to update it through.
+    fn second_window(
+        view: &gpui_kit::Entity<AppView>,
+        cx: &mut gpui_kit::VisualTestContext,
+    ) -> (gpui_kit::AnyWindowHandle, gpui_kit::Entity<AppView>) {
+        view.update_in(cx, |app, window, cx| app.run_command("window.new", window, cx));
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        eventually(cx, "a second window opened", |cx| {
+            core.read_with(cx, |core, _| core.windows.len() == 2)
+        });
+        core.read_with(cx, |core, _| {
+            let second = &core.windows[1];
+            (second.handle, second.view.upgrade().unwrap())
+        })
+    }
+
+    #[gpui_kit::test]
+    fn asking_from_another_window_starts_the_session_in_the_window_showing_the_worktree(
+        cx: &mut TestAppContext,
+    ) {
+        let (scratch, view1, cx) = app_on_repo(cx);
+        let worktree = scratch.worktree.clone();
+        let other = super::super::test_support::add_second_worktree(&scratch, "b", &view1, cx);
+        let (claude, captured) = standin_claude(&scratch.config);
+        view1.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| core.config.claude_path = Some(claude))
+        });
+        let (handle2, view2) = second_window(&view1, cx);
+        assert_eq!(view2.read_with(cx, |app, _| app.selected.clone()), Some(other.clone()));
+
+        // PR Review in Window 2, about the worktree Window 1 shows.
+        let _ = cx.update_window(handle2, |_, window, cx| {
+            view2.update(cx, |app, cx| app.ask_about_pr(ask(&worktree, false), window, cx))
+        });
+        eventually(cx, "the session got its prompt", |_| {
+            std::fs::read_to_string(&captured)
+                .is_ok_and(|text| text.contains("You are looking at pull request me/project#7"))
+        });
+        // Its tab is in the pull request's worktree, in front in Window 1;
+        // Window 2 still shows its own worktree, with no agent in it.
+        view1.read_with(cx, |app, cx| {
+            let tabs = claude_tabs(app, &worktree, cx);
+            assert_eq!(tabs.len(), 1);
+            let front = app.current_pane(cx).and_then(|pane| pane.selected_tab()).unwrap();
+            assert_eq!(front.terminal_id, tabs[0].terminal_id);
+            assert!(claude_tabs(app, &other, cx).is_empty());
+        });
+        assert_eq!(view2.read_with(cx, |app, _| app.selected.clone()), Some(other));
+    }
+
+    #[gpui_kit::test]
+    fn asking_again_from_another_window_reaches_the_running_review_session(
+        cx: &mut TestAppContext,
+    ) {
+        let (scratch, view1, cx) = app_on_repo(cx);
+        let worktree = scratch.worktree.clone();
+        let other = super::super::test_support::add_second_worktree(&scratch, "b", &view1, cx);
+        let recorder = Arc::new(Recorder::default());
+        running_review_session(&view1, &worktree, &recorder, cx);
+        // Something else in front of it in Window 1.
+        view1.update_in(cx, |app, window, cx| {
+            let pane = app.current_pane(cx).unwrap();
+            let (pane_id, shell) = (pane.id.clone(), pane.tabs[1].id.clone());
+            app.select_tab(&pane_id, &shell, window, cx);
+        });
+        let (handle2, view2) = second_window(&view1, cx);
+
+        let _ = cx.update_window(handle2, |_, window, cx| {
+            view2.update(cx, |app, cx| app.ask_about_pr(ask(&worktree, false), window, cx))
+        });
+        eventually(cx, "the question went to the running session", |_| {
+            recorder.posted.lock().clone()
+                == vec![("review-claude".to_owned(), "Please merge main.".to_owned(), true)]
+        });
+        view1.read_with(cx, |app, cx| {
+            assert_eq!(claude_tabs(app, &worktree, cx).len(), 1);
+            let front = app.current_pane(cx).and_then(|pane| pane.selected_tab()).unwrap();
+            assert_eq!(front.terminal_id.as_deref(), Some("review-claude"));
+        });
+        view2.read_with(cx, |app, cx| {
+            assert_eq!(app.selected.as_deref(), Some(other.as_str()));
+            assert!(claude_tabs(app, &other, cx).is_empty());
         });
     }
 

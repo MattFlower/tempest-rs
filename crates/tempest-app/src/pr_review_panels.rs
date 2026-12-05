@@ -1,7 +1,7 @@
 //! GPUI components for in-place Ask drawer, pinned hunk notes, and 1-hop LSP/text blast radius.
 //!
 //! Each panel is a plain function from state to an element: the view that
-//! owns the state (Code Review) keeps it and hands in callbacks, so nothing
+//! owns the state (PR Review) keeps it and hands in callbacks, so nothing
 //! here holds an entity of its own. [`query_lsp_blast_radius_for_file`] is
 //! the one piece that does I/O, and it blocks: call it on a background
 //! executor.
@@ -81,7 +81,7 @@ pub struct AskCallbacks {
 }
 
 /// The drawer that asks an agent about a selection and shows its answer,
-/// read-only, without leaving Code Review. `last_question` is the question
+/// read-only, without leaving PR Review. `last_question` is the question
 /// the shown answer (or failure) is to; `can_comment` whether the reviewer
 /// can leave review comments on this pull request.
 pub fn render_ask_drawer(

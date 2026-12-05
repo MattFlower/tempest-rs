@@ -35,7 +35,7 @@ use super::{
     AppView, Loaded, PendingScrollback, SAVE_DELAY, SCROLLBACK_LINES, SCROLLBACK_SAVE_INTERVAL,
     SIDEBAR_REFRESH, SessionWrite, agents, browser, connect_session_host, diff_comments, files,
     hosts, layout, new_worktree_tree, pr_watch, run, running_matches_worktree, tree_without_tab,
-    updates, without_code_review_tabs,
+    updates, without_pr_review_tabs,
 };
 use crate::editor_view::EditorView;
 use crate::lsp::LspNotice;
@@ -2509,7 +2509,7 @@ impl AppCore {
                 consumed.push(old_id.clone());
             }
         });
-        let tree = without_code_review_tabs(PaneNode::from_state(&state));
+        let tree = without_pr_review_tabs(PaneNode::from_state(&state));
         if !consumed.is_empty()
             && let Some(store) = self.scrollback_store.clone()
         {

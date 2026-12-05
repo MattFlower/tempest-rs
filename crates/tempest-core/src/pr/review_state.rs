@@ -1,5 +1,5 @@
 //! Persistent per-PR review progress, content-hashed hunk interdiffs,
-//! and local-only beta telemetry for Code Review.
+//! and local-only beta telemetry for PR Review.
 //!
 //! Everything here touches disk directly and blocks; callers run it on
 //! a background executor.
@@ -577,7 +577,7 @@ pub fn append_telemetry(paths: &Paths, event: &ReviewTelemetryEvent) -> Result<(
 /// so the debrief is safe to share outside a corporate environment.
 pub fn summarize_telemetry_markdown(path: &Path, redact_names: bool) -> String {
     let Ok(text) = std::fs::read_to_string(path) else {
-        return "No Code Review telemetry recorded yet.".to_owned();
+        return "No PR Review telemetry recorded yet.".to_owned();
     };
     let mut events = Vec::new();
     for line in text.lines() {
@@ -586,7 +586,7 @@ pub fn summarize_telemetry_markdown(path: &Path, redact_names: bool) -> String {
         }
     }
     if events.is_empty() {
-        return "No Code Review telemetry recorded yet.".to_owned();
+        return "No PR Review telemetry recorded yet.".to_owned();
     }
 
     let mut pr_ids: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
@@ -693,7 +693,7 @@ pub fn summarize_telemetry_markdown(path: &Path, redact_names: bool) -> String {
     };
 
     let mut out = String::new();
-    out.push_str("# Tempest Code Review Beta Debrief\n\n");
+    out.push_str("# Tempest PR Review Beta Debrief\n\n");
     out.push_str(&format!(
         "- PRs inspected: {opened} ({} distinct)\n\
          - Lines: {logic_lines} logic / {total_lines} total ({reduced_pct:.0}% mechanical or pure-move folded)\n\

@@ -436,9 +436,9 @@ pub const DEFAULT_PANE_OPTIONS: [DefaultPaneOption; 9] = {
         ),
         option(
             PaneTabKind::PrDashboard,
-            "Code Review",
-            "Open the pull request code review view.",
-            "Code Review",
+            "PR Review",
+            "Open the pull request review view.",
+            "PR Review",
         ),
         option(PaneTabKind::KeymapHelp, "Keymap", "Open the keymap reference.", "Keymap"),
     ]
@@ -1010,7 +1010,7 @@ mod tests {
 
         // Not offered as a default, so it falls back to Claude.
         assert_eq!(default_pane_option(Some(PaneTabKind::Editor)).kind, PaneTabKind::Claude);
-        assert_eq!(default_pane_option(Some(PaneTabKind::PrDashboard)).tab_label, "Code Review");
+        assert_eq!(default_pane_option(Some(PaneTabKind::PrDashboard)).tab_label, "PR Review");
         let kinds: Vec<_> = DEFAULT_PANE_OPTIONS.iter().map(|o| o.kind).collect();
         assert_eq!(kinds, PaneTabKind::DEFAULT_WORKTREE_KINDS);
     }

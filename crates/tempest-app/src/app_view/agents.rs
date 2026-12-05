@@ -1315,7 +1315,7 @@ impl AppCore {
         session: &str,
         cx: &mut Context<Self>,
     ) {
-        // A session Code Review started for a pull request: asking about
+        // A session PR Review started for a pull request: asking about
         // that pull request again goes to it, even once its tab is closed.
         if self.review_sessions.record_session(terminal_id, expected_worktree, session) {
             self.save_review_sessions(cx);
@@ -1605,7 +1605,7 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.set_code_review_open(false, window, cx);
+        self.set_pr_review_open(false, window, cx);
         self.managing = None;
         self.fan_out_view = None;
         self.scheduled_work = None;
@@ -1729,7 +1729,7 @@ impl AppView {
             }
             // The worktree is there, but no tab shows this terminal.
             (None, Some(path)) if self.core.read(cx).trees.contains_key(&path) => {
-                self.set_code_review_open(false, window, cx);
+                self.set_pr_review_open(false, window, cx);
                 self.managing = None;
                 self.fan_out_view = None;
                 self.scheduled_work = None;

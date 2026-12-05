@@ -93,6 +93,7 @@ const COVERED_COMMANDS: &[&str] = &[
     "vcs.stage-hunk",
     "vcs.unstage-hunk",
     "vcs.discard-hunk",
+    "vcs.restore-discarded",
     "vcs.stage-lines",
     "vcs.unstage-lines",
     "vcs.discard-lines",
@@ -156,6 +157,7 @@ pub(crate) const AVAILABLE_COMMANDS: &[&str] = &[
     "vcs.stage-hunk",
     "vcs.unstage-hunk",
     "vcs.discard-hunk",
+    "vcs.restore-discarded",
     "vcs.stage-lines",
     "vcs.unstage-lines",
     "vcs.discard-lines",
@@ -1649,6 +1651,19 @@ impl AppView {
             cx.stop_propagation();
             return;
         }
+        if event.keystroke.key == "escape"
+            && !event.keystroke.modifiers.platform
+            && !event.keystroke.modifiers.control
+            && !event.keystroke.modifiers.alt
+            && !event.keystroke.modifiers.shift
+            && let Some(selected) = self.selected.clone()
+            && self.vcs_mode.contains(&selected)
+            && let Some(view) = self.git_views.get(&selected).cloned()
+            && view.update(cx, |view, cx| view.dismiss_restore_modal(cx))
+        {
+            cx.stop_propagation();
+            return;
+        }
         let Some(chord) = chord_from_event(event) else {
             return;
         };
@@ -1919,6 +1934,7 @@ impl AppView {
             "vcs.add-comment" => self.command_add_diff_comment(window, cx),
             "vcs.comments-tray" => self.command_toggle_comments_tray(window, cx),
             "vcs.send-comments" => self.command_send_diff_comments(window, cx),
+            "vcs.restore-discarded" => self.command_vcs_restore_discarded(window, cx),
             "vcs.stage-hunk" | "vcs.unstage-hunk" | "vcs.discard-hunk" | "vcs.stage-lines"
             | "vcs.unstage-lines" | "vcs.discard-lines" | "vcs.next-hunk" | "vcs.prev-hunk" => {
                 self.command_vcs_hunk(command_id, window, cx)

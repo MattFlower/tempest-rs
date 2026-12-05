@@ -252,7 +252,12 @@ pub enum ContainedFileRead {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ContainedFileBytes {
     /// Confirmed regular file inside the worktree, read up to `max_bytes`.
-    Contents { bytes: Vec<u8>, executable: bool },
+    Contents {
+        bytes: Vec<u8>,
+        executable: bool,
+        /// Raw POSIX permission bits (`st_mode & 0o777`) on Unix.
+        mode: Option<u32>,
+    },
     /// Confirmed absent (`NotFound`) under an ancestor inside the worktree.
     NotFound,
 }
@@ -426,8 +431,11 @@ fn read_contained_regular_file_bytes_inner(
                 (max_bytes / (1024 * 1024)).max(1)
             ));
         }
-        // Match Git's own executable-bit semantics (owner execute `0o100`).
-        let executable = meta.permissions().mode() & 0o100 != 0;
+        // Match Git's own executable-bit semantics (owner execute `0o100`),
+        // while preserving the full 9-bit POSIX mode so whole-file untracked
+        // discard backups can restore private permissions (e.g. `0600`).
+        let raw_mode = meta.permissions().mode() & 0o777;
+        let executable = raw_mode & 0o100 != 0;
         let mut buf = Vec::with_capacity((meta.len() as usize).min(max_bytes as usize));
         file.take(max_bytes + 1)
             .read_to_end(&mut buf)
@@ -438,7 +446,7 @@ fn read_contained_regular_file_bytes_inner(
                 (max_bytes / (1024 * 1024)).max(1)
             ));
         }
-        Ok(ContainedFileBytes::Contents { bytes: buf, executable })
+        Ok(ContainedFileBytes::Contents { bytes: buf, executable, mode: Some(raw_mode) })
     }
 
     #[cfg(not(unix))]
@@ -481,13 +489,127 @@ fn read_contained_regular_file_bytes_inner(
                         (max_bytes / (1024 * 1024)).max(1)
                     ));
                 }
-                Ok(ContainedFileBytes::Contents { bytes: buf, executable: false })
+                Ok(ContainedFileBytes::Contents { bytes: buf, executable: false, mode: None })
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 Ok(ContainedFileBytes::NotFound)
             }
             Err(err) => Err(format!("Could not inspect file: {err}")),
         }
+    }
+}
+
+/// Apply a POSIX mode (`mode & 0o777`) to a worktree-contained regular file
+/// without following ancestor or final symlinks.
+pub fn set_contained_regular_file_mode(
+    worktree: &Path,
+    rel_path: &str,
+    mode: u32,
+) -> Result<(), String> {
+    if rel_path.is_empty() || rel_path.contains('\0') {
+        return Err("Invalid empty path.".to_owned());
+    }
+    let rel = Path::new(rel_path);
+    let mut parts: Vec<String> = Vec::new();
+    for component in rel.components() {
+        match component {
+            Component::Normal(name) => {
+                let s = name.to_str().ok_or_else(|| "Invalid UTF-8 path component.".to_owned())?;
+                if s.is_empty() || s.contains('\0') {
+                    return Err("Invalid path component.".to_owned());
+                }
+                parts.push(s.to_owned());
+            }
+            _ => return Err("Path escapes the worktree.".to_owned()),
+        }
+    }
+    if parts.is_empty() {
+        return Err("Invalid empty path.".to_owned());
+    }
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let root_cstr = CString::new(worktree.as_os_str().as_bytes())
+            .map_err(|_| "Worktree path contains a NUL byte.".to_owned())?;
+        // SAFETY: `root_cstr` is a valid NUL-terminated path.
+        let root_raw = unsafe {
+            libc::open(root_cstr.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC)
+        };
+        if root_raw < 0 {
+            return Err(format!(
+                "Worktree path is unavailable: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        // SAFETY: `root_raw` is a newly opened valid directory fd.
+        let mut cur_dir = unsafe { OwnedFd::from_raw_fd(root_raw) };
+
+        let (dirs, file_part) = parts.split_at(parts.len() - 1);
+        for dir_name in dirs {
+            let c_name = CString::new(dir_name.as_str())
+                .map_err(|_| "Invalid path component.".to_owned())?;
+            // SAFETY: `cur_dir` is a valid open directory fd and `c_name` is NUL-terminated.
+            let next_raw = unsafe {
+                libc::openat(
+                    cur_dir.as_raw_fd(),
+                    c_name.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if next_raw < 0 {
+                let err = std::io::Error::last_os_error();
+                return match err.raw_os_error() {
+                    Some(libc::ELOOP | libc::ENOTDIR) => {
+                        Err("Path traverses a symbolic link or non-directory inside the worktree."
+                            .to_owned())
+                    }
+                    _ => Err(format!("Could not open parent directory: {err}")),
+                };
+            }
+            // SAFETY: `next_raw` is a newly opened valid directory fd.
+            cur_dir = unsafe { OwnedFd::from_raw_fd(next_raw) };
+        }
+
+        let c_file = CString::new(file_part[0].as_str())
+            .map_err(|_| "Invalid path component.".to_owned())?;
+        // SAFETY: `cur_dir` is a valid open directory fd anchored to the worktree root.
+        let file_raw = unsafe {
+            libc::openat(
+                cur_dir.as_raw_fd(),
+                c_file.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        if file_raw < 0 {
+            let err = std::io::Error::last_os_error();
+            return match err.raw_os_error() {
+                Some(libc::ELOOP) => Err("Refusing to chmod a symbolic link.".to_owned()),
+                _ => Err(format!("Could not open file to restore permissions: {err}")),
+            };
+        }
+        // SAFETY: `file_raw` is a newly opened valid file descriptor.
+        let file = unsafe { std::fs::File::from_raw_fd(file_raw) };
+        let meta = file.metadata().map_err(|e| format!("Could not inspect file: {e}"))?;
+        if !meta.is_file() {
+            return Err("Refusing to chmod a non-regular file.".to_owned());
+        }
+        let target_mode = (mode & 0o777) as libc::mode_t;
+        // SAFETY: `file` is a valid open regular file descriptor.
+        if unsafe { libc::fchmod(file.as_raw_fd(), target_mode) } != 0 {
+            return Err(format!(
+                "Could not restore permissions on {rel_path}: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (worktree, rel_path, mode);
+        Ok(())
     }
 }
 

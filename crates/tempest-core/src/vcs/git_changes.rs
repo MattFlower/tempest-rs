@@ -7,13 +7,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use super::git_patch::{
-    HunkAction, HunkActionError, MAX_PATCH_BYTES, ParsedFilePatch, RestoreTarget,
-    UntrackedPatchOptions, build_patch, build_untracked_file_patch, parse_file_patch_bytes,
-    prune_discard_backups, read_discard_backup_bytes, save_discard_backup_with_target,
-    validate_relative_path,
+    DiscardBackupOptions, HunkAction, HunkActionError, MAX_PATCH_BYTES, ParsedFilePatch,
+    RestoreDiscardError, RestoreDiscardResult, RestoreTarget, UntrackedPatchOptions, build_patch,
+    build_untracked_file_patch_with_unix_mode, mark_discard_backup_restored,
+    parse_discard_backup_bytes, parse_file_patch_bytes, prune_discard_backups,
+    read_discard_backup_bytes, save_discard_backup_with_options, validate_relative_path,
+    worktrees_match,
 };
 use super::{Output, Tool, VcsError};
-use crate::diff_comments::{ContainedFileBytes, read_contained_regular_file_bytes};
+use crate::diff_comments::{
+    ContainedFileBytes, read_contained_regular_file_bytes, set_contained_regular_file_mode,
+};
 use crate::files::infer_language;
 use crate::pane::DiffScope;
 
@@ -354,6 +358,13 @@ pub trait GitHost: Send + Sync {
         Err(VcsError::new("Checked working-tree file reads are not supported on this Git backend."))
     }
     fn remove_file(&self, relative: &str) -> Result<(), VcsError>;
+    /// Restore raw POSIX permission bits (`mode & 0o777`) on a worktree-contained
+    /// regular file without following symlinks (used after restoring a wholly
+    /// discarded untracked file).
+    fn set_working_file_mode(&self, relative: &str, mode: u32) -> Result<(), VcsError> {
+        let _ = (relative, mode);
+        Ok(())
+    }
     /// Optional verified recovery target recorded in discard backup headers
     /// so remote SSH worktrees never guess `ssh <alias>`.
     fn restore_target(&self) -> Option<RestoreTarget> {
@@ -410,6 +421,10 @@ impl GitHost for LocalGit {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(VcsError::new(format!("Could not remove {relative}: {error}"))),
         }
+    }
+
+    fn set_working_file_mode(&self, relative: &str, mode: u32) -> Result<(), VcsError> {
+        set_contained_regular_file_mode(&self.worktree, relative, mode).map_err(VcsError::new)
     }
 
     fn restore_target(&self) -> Option<RestoreTarget> {
@@ -487,6 +502,15 @@ impl<'a> GitChanges<'a> {
                     .map_err(VcsError::new)
             }
             Backend::Host(host) => host.read_working_file_checked(relative, max_bytes),
+        }
+    }
+
+    fn set_working_file_mode(&self, relative: &str, mode: u32) -> Result<(), VcsError> {
+        match self.backend {
+            Backend::Local { worktree, .. } => {
+                set_contained_regular_file_mode(worktree, relative, mode).map_err(VcsError::new)
+            }
+            Backend::Host(host) => host.set_working_file_mode(relative, mode),
         }
     }
 
@@ -894,10 +918,12 @@ impl<'a> GitChanges<'a> {
                 }
                 return match checked {
                     ContainedFileBytes::NotFound => parse_file_patch_bytes(b"", file_path),
-                    ContainedFileBytes::Contents { bytes, executable } => {
-                        let mode = if executable { "100755" } else { "100644" };
+                    ContainedFileBytes::Contents { bytes, executable, mode } => {
+                        let git_mode = if executable { "100755" } else { "100644" };
                         let attrs = self.untracked_patch_options(file_path, &bytes)?;
-                        build_untracked_file_patch(file_path, &bytes, mode, &attrs)
+                        build_untracked_file_patch_with_unix_mode(
+                            file_path, &bytes, git_mode, mode, &attrs,
+                        )
                     }
                 };
             }
@@ -993,12 +1019,22 @@ impl<'a> GitChanges<'a> {
                     ));
                 };
                 let target = self.restore_target();
-                let backup_path = save_discard_backup_with_target(
+                let original_mode = if built.removes_whole_untracked_file {
+                    live.untracked_unix_mode
+                } else {
+                    None
+                };
+                let backup_path = save_discard_backup_with_options(
                     backup_dir,
                     req.worktree_label,
-                    target.as_ref(),
                     req.path,
                     &built.bytes,
+                    DiscardBackupOptions {
+                        restore_target: target.as_ref(),
+                        added: built.added,
+                        removed: built.removed,
+                        original_mode,
+                    },
                 )?;
                 if let Err(err) = self
                     .run_with_stdin(&["apply", "--whitespace=nowarn", "--reverse"], &built.bytes)
@@ -1023,10 +1059,93 @@ impl<'a> GitChanges<'a> {
 
     /// Re-apply a previously saved discard backup patch directly through this
     /// backend's verified transport (`LocalGit` or `RemoteGit` over herdr-core).
-    pub fn restore_discard_backup(&self, backup_path: &Path) -> Result<(), VcsError> {
+    pub fn restore_discard_backup(
+        &self,
+        backup_path: &Path,
+    ) -> Result<RestoreDiscardResult, RestoreDiscardError> {
+        self.restore_discard_backup_for_worktree(backup_path, None)
+    }
+
+    /// Re-apply a previously saved discard backup patch, verifying that it
+    /// belongs to `expected_worktree` (when given), checking cleanly before
+    /// modifying any files (never partial apply, never silent overwrite),
+    /// restoring original permissions for wholly discarded untracked files,
+    /// and marking the backup as restored until pruned.
+    pub fn restore_discard_backup_for_worktree(
+        &self,
+        backup_path: &Path,
+        expected_worktree: Option<&str>,
+    ) -> Result<RestoreDiscardResult, RestoreDiscardError> {
         let bytes = read_discard_backup_bytes(backup_path)?;
-        self.run_with_stdin(&["apply", "--whitespace=nowarn"], &bytes)?;
-        Ok(())
+        let filename = backup_path.file_name().and_then(|n| n.to_str());
+        let parsed = parse_discard_backup_bytes(&bytes, filename, None)?;
+        if let Some(expected) = expected_worktree
+            && !parsed.worktree.is_empty()
+            && !worktrees_match(expected, &parsed.worktree)
+        {
+            return Err(RestoreDiscardError::WorktreeMismatch {
+                expected: expected.to_owned(),
+                actual: parsed.worktree,
+            });
+        }
+
+        // Dry-run check first: guarantees zero working-tree mutations if the
+        // patch no longer applies cleanly (e.g. file edited or recreated).
+        let check = self.output_with_stdin(&["apply", "--check", "--whitespace=nowarn"], &bytes)?;
+        if check.code != 0 {
+            let detail = check.stderr.trim();
+            let detail = if detail.is_empty() {
+                format!("git apply --check exited with {}", check.code)
+            } else {
+                detail.to_owned()
+            };
+            return Err(RestoreDiscardError::DoesNotApply { file_path: parsed.file_path, detail });
+        }
+
+        let applied = self.output_with_stdin(&["apply", "--whitespace=nowarn"], &bytes)?;
+        if applied.code != 0 {
+            let detail = applied.stderr.trim();
+            let detail = if detail.is_empty() {
+                format!("git apply exited with {}", applied.code)
+            } else {
+                detail.to_owned()
+            };
+            return Err(RestoreDiscardError::DoesNotApply { file_path: parsed.file_path, detail });
+        }
+
+        let mut warnings: Vec<String> = Vec::new();
+        let mut mode_restored = None;
+        if parsed.is_new_file_patch
+            && let Some(mode) = parsed.original_mode
+        {
+            match self.set_working_file_mode(&parsed.file_path, mode) {
+                Ok(()) => mode_restored = Some(mode),
+                Err(err) => warnings.push(format!(
+                    "Could not restore file permissions ({mode:04o}) on {}: {err}",
+                    parsed.file_path
+                )),
+            }
+        }
+
+        let restored_at_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        if let Err(err) = mark_discard_backup_restored(backup_path, restored_at_ms) {
+            warnings
+                .push(format!("Changes were restored, but could not mark backup restored: {err}"));
+        }
+
+        let warning = (!warnings.is_empty()).then(|| warnings.join(" "));
+        Ok(RestoreDiscardResult {
+            file_path: parsed.file_path,
+            added: parsed.added,
+            removed: parsed.removed,
+            backup_path: backup_path.to_path_buf(),
+            restored_at_ms,
+            mode_restored,
+            warning,
+        })
     }
 
     /// The most recent commits, newest first, and the current branch.

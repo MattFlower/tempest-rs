@@ -342,9 +342,9 @@ try:
 finally:
     os.close(cur)";
 
-/// Variant of [`CONTAINED_READ_PYTHON`] that prefixes stdout with a single
-/// ASCII byte (`b'1'` if any execute permission bit is set on the file, else
-/// `b'0'`) followed by the exact raw file bytes.
+/// Variant of [`CONTAINED_READ_PYTHON`] that prefixes stdout with 4 ASCII octal
+/// digits encoding `st_mode & 0o777` (e.g. `b"0600"` or `b"0755"`) followed by
+/// the exact raw file bytes.
 pub const CONTAINED_READ_WITH_MODE_PYTHON: &str = "\
 import errno, os, stat, sys
 root, rel, limit = sys.argv[1], sys.argv[2], int(sys.argv[3])
@@ -402,8 +402,70 @@ try:
             out.extend(chunk)
         if len(out) > limit:
             sys.exit(27)
-        sys.stdout.buffer.write(b'1' if (st.st_mode & 0o100) else b'0')
+        sys.stdout.buffer.write(f'{st.st_mode & 0o777:04o}'.encode('ascii'))
         sys.stdout.buffer.write(out)
+    finally:
+        os.close(fd)
+finally:
+    os.close(cur)";
+
+/// Symlink-safe, worktree-contained `fchmod` of a regular file (`argv`:
+/// `[root, rel_path, octal_mode]`). Refuses ancestor or final symlinks and
+/// non-regular files.
+pub const CONTAINED_CHMOD_PYTHON: &str = "\
+import errno, os, stat, sys
+root, rel, mode_str = sys.argv[1], sys.argv[2], sys.argv[3]
+parts = rel.split('/')
+if not rel or '\\x00' in rel or any(p in ('', '.', '..') for p in parts):
+    sys.exit(22)
+try:
+    mode = int(mode_str, 8)
+except ValueError:
+    sys.exit(22)
+if mode < 0 or mode > 0o777:
+    sys.exit(22)
+O_DIR = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | getattr(os, 'O_CLOEXEC', 0)
+O_NOF = getattr(os, 'O_NOFOLLOW', 0)
+O_NB = getattr(os, 'O_NONBLOCK', 0)
+O_CLO = getattr(os, 'O_CLOEXEC', 0)
+def err_exit(e):
+    if e.errno == errno.ENOENT:
+        sys.exit(2)
+    if e.errno in (errno.EACCES, errno.EPERM):
+        sys.exit(13)
+    if e.errno == errno.ELOOP:
+        sys.exit(18)
+    if e.errno == errno.ENOTDIR:
+        sys.exit(21)
+    sys.stderr.write(str(e))
+    sys.exit(1)
+try:
+    cur = os.open(root, O_DIR)
+except OSError as e:
+    err_exit(e)
+try:
+    for part in parts[:-1]:
+        try:
+            nxt = os.open(part, O_DIR | O_NOF, dir_fd=cur)
+        except OSError as e:
+            if e.errno == errno.ENOTDIR:
+                try:
+                    if stat.S_ISLNK(os.lstat(part, dir_fd=cur).st_mode):
+                        sys.exit(18)
+                except OSError:
+                    pass
+            err_exit(e)
+        os.close(cur)
+        cur = nxt
+    try:
+        fd = os.open(parts[-1], os.O_RDONLY | O_NOF | O_NB | O_CLO, dir_fd=cur)
+    except OSError as e:
+        err_exit(e)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            sys.exit(21)
+        os.fchmod(fd, mode)
     finally:
         os.close(fd)
 finally:

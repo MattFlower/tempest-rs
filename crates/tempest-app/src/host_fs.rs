@@ -20,9 +20,10 @@ use tempest_core::diff_comments::{ContainedFileBytes, ContainedFileRead};
 use tempest_core::file_tree::{self, DirEntry, FsError};
 use tempest_core::files::MAX_FILES;
 use tempest_core::hosts::{
-    self, CONTAINED_DELETE_SCRIPT, CONTAINED_READ_PYTHON, CONTAINED_READ_WITH_MODE_PYTHON,
-    CREATE_DIR_SCRIPT, CREATE_EXCLUSIVE_PYTHON, CREATE_FILE_SCRIPT, GIT_TOPLEVEL_SCRIPT,
-    LIST_DIR_SCRIPT, LIST_FILES_SCRIPT, PRE_SAVE_CHECK_SCRIPT, STAT_SCRIPT,
+    self, CONTAINED_CHMOD_PYTHON, CONTAINED_DELETE_SCRIPT, CONTAINED_READ_PYTHON,
+    CONTAINED_READ_WITH_MODE_PYTHON, CREATE_DIR_SCRIPT, CREATE_EXCLUSIVE_PYTHON,
+    CREATE_FILE_SCRIPT, GIT_TOPLEVEL_SCRIPT, LIST_DIR_SCRIPT, LIST_FILES_SCRIPT,
+    PRE_SAVE_CHECK_SCRIPT, STAT_SCRIPT,
 };
 use tempest_core::vcs::git_changes::GitHost;
 use tempest_core::vcs::{self, VcsError};
@@ -824,16 +825,25 @@ impl GitHost for RemoteGit {
         match out.code {
             Some(0) => {
                 if out.truncated
-                    || out.stdout.is_empty()
-                    || (out.stdout.len() - 1) as u64 > max_bytes
+                    || out.stdout.len() < 4
+                    || (out.stdout.len() - 4) as u64 > max_bytes
                 {
                     return Err(VcsError::new(format!(
                         "{relative} is too large to diff (exceeds {} MB).",
                         (max_bytes / (1024 * 1024)).max(1)
                     )));
                 }
-                let executable = out.stdout[0] == b'1';
-                Ok(ContainedFileBytes::Contents { bytes: out.stdout[1..].to_vec(), executable })
+                let mode_str = std::str::from_utf8(&out.stdout[..4])
+                    .map_err(|_| VcsError::new("Malformed file mode header from remote host."))?;
+                let raw_mode = u32::from_str_radix(mode_str, 8)
+                    .map_err(|_| VcsError::new("Malformed octal file mode from remote host."))?
+                    & 0o777;
+                let executable = raw_mode & 0o100 != 0;
+                Ok(ContainedFileBytes::Contents {
+                    bytes: out.stdout[4..].to_vec(),
+                    executable,
+                    mode: Some(raw_mode),
+                })
             }
             Some(2) => Ok(ContainedFileBytes::NotFound),
             Some(13) => Err(VcsError::new(format!(
@@ -893,6 +903,43 @@ impl GitHost for RemoteGit {
                 let reason = String::from_utf8_lossy(&out.stderr).trim().to_owned();
                 Err(VcsError::new(if reason.is_empty() {
                     format!("Could not remove {relative}")
+                } else {
+                    reason
+                }))
+            }
+        }
+    }
+
+    fn set_working_file_mode(&self, relative: &str, mode: u32) -> Result<(), VcsError> {
+        self.ensure_repo_root()?;
+        let Some(relative) = self.safe_relative(relative) else {
+            return Err(VcsError::new("Path escapes the worktree."));
+        };
+        let mode_str = format!("{:04o}", mode & 0o777);
+        let argv = ["python3", "-c", CONTAINED_CHMOD_PYTHON, &self.worktree, relative, &mode_str];
+        let out = self
+            .client()
+            .exec_argv(Some(&self.machine), &argv, None, &BTreeMap::new(), None, FS_TIMEOUT)
+            .map_err(|error| VcsError::new(hc_error(&self.machine, error)))?;
+        if out.timed_out {
+            return Err(VcsError::new(format!(
+                "Timed out restoring permissions on {relative} on {}.",
+                self.machine
+            )));
+        }
+        match out.code {
+            Some(0) => Ok(()),
+            Some(18) => Err(VcsError::new("Refusing to chmod through a symbolic link.")),
+            Some(21) => Err(VcsError::new("Refusing to chmod a non-regular file.")),
+            Some(22) => Err(VcsError::new("Path escapes the worktree.")),
+            Some(127) => Err(VcsError::new(format!(
+                "python3 is required on {} to restore file permissions.",
+                self.machine
+            ))),
+            _ => {
+                let reason = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                Err(VcsError::new(if reason.is_empty() {
+                    format!("Could not restore permissions on {relative} on {}.", self.machine)
                 } else {
                     reason
                 }))
@@ -2039,8 +2086,46 @@ mod tests {
         // ScratchHost connects via custom `via` transport, so header must not guess `ssh 'box'`.
         assert!(!backup_contents.contains("ssh 'box'"), "backup_contents={backup_contents}");
         // Re-apply the backup through the verified `RemoteGit` transport (`machine.exec` stdin)!
-        changes.restore_discard_backup(&backup_path).unwrap();
+        let restored =
+            changes.restore_discard_backup_for_worktree(&backup_path, Some(&host_label)).unwrap();
+        assert_eq!(restored.file_path, "notes.txt");
         assert_eq!(std::fs::read_to_string(repo.join("notes.txt")).unwrap(), "one\nTWO\n");
+        let listed_remote =
+            tempest_core::vcs::git_patch::list_discard_backups(backups.path(), Some(&host_label))
+                .unwrap();
+        assert_eq!(listed_remote.len(), 1);
+        assert!(listed_remote[0].restored_at_ms.is_some());
+
+        // Wholly discarding a private `0600` untracked file on a remote host and
+        // restoring it through `RemoteGit` preserves its exact `0600` mode.
+        let secret_remote = repo.join("remote_secret.env");
+        std::fs::write(&secret_remote, "TOKEN=abc\n").unwrap();
+        std::fs::set_permissions(&secret_remote, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let secret_patch = changes.file_patch("remote_secret.env", None, false, true).unwrap();
+        assert_eq!(secret_patch.untracked_unix_mode, Some(0o600));
+        let secret_discard = changes
+            .apply_hunk_action(&tempest_core::vcs::git_changes::HunkActionRequest {
+                path: "remote_secret.env",
+                old_path: None,
+                staged: false,
+                untracked: true,
+                hunk_index: 0,
+                selected_lines: None,
+                action: tempest_core::vcs::git_patch::HunkAction::Discard,
+                expected_fingerprint: &secret_patch.fingerprint,
+                backup_dir: Some(backups.path()),
+                worktree_label: &host_label,
+            })
+            .unwrap();
+        assert!(!secret_remote.exists());
+        let secret_backup = secret_discard.backup_path.unwrap();
+        let secret_restored =
+            changes.restore_discard_backup_for_worktree(&secret_backup, Some(&host_label)).unwrap();
+        assert_eq!(secret_restored.mode_restored, Some(0o600));
+        assert_eq!(std::fs::read_to_string(&secret_remote).unwrap(), "TOKEN=abc\n");
+        let restored_mode = std::fs::metadata(&secret_remote).unwrap().permissions().mode() & 0o777;
+        assert_eq!(restored_mode, 0o600);
+        std::fs::remove_file(&secret_remote).unwrap();
 
         // Remote checked reads distinguish confirmed absence from binary errors,
         // and `write_file_checked(..., Some("MISSING"))` refuses to overwrite a

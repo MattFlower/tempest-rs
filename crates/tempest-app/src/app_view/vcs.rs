@@ -58,6 +58,21 @@ impl AppView {
         self.open_file(file, None, None, window, cx);
     }
 
+    /// Leave the VCS view to show a local discard backup `.patch` file in the
+    /// built-in editor (works for both local worktrees and SSH host folders).
+    fn open_patch_from_vcs(
+        &mut self,
+        file: &std::path::Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(path) = self.selected.clone() {
+            self.vcs_mode.remove(&path);
+        }
+        let path_str = file.to_string_lossy().into_owned();
+        self.open_file(&path_str, None, Some(tempest_core::pane::EditorType::BuiltIn), window, cx);
+    }
+
     pub(super) fn show_vcs_view(
         &mut self,
         path: &str,
@@ -102,6 +117,9 @@ impl AppView {
                         window,
                         move |this, _, event: &GitViewEvent, window, cx| match event {
                             GitViewEvent::OpenFile(file) => this.open_from_vcs(file, window, cx),
+                            GitViewEvent::OpenPatchFile(file) => {
+                                this.open_patch_from_vcs(file, window, cx)
+                            }
                             GitViewEvent::ListWidth(width) => {
                                 let w = *width;
                                 this.core.update(cx, |core, cx| {
@@ -193,6 +211,9 @@ impl AppView {
                         window,
                         move |this, _, event: &GitViewEvent, window, cx| match event {
                             GitViewEvent::OpenFile(file) => this.open_from_vcs(file, window, cx),
+                            GitViewEvent::OpenPatchFile(file) => {
+                                this.open_patch_from_vcs(file, window, cx)
+                            }
                             GitViewEvent::ListWidth(width) => {
                                 let w = *width;
                                 this.core.update(cx, |core, cx| {
@@ -358,6 +379,29 @@ impl AppView {
                     editor.refresh_after_vcs_change(working_tree_modified, window, cx);
                 });
             }
+        }
+    }
+
+    pub(super) fn command_vcs_restore_discarded(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(path) = self.selected.clone() else {
+            self.notice =
+                Some("Select a Git worktree first to restore discarded changes.".to_owned());
+            cx.notify();
+            return;
+        };
+        if !hosts::is_host_path(&path) && self.worktree_vcs(&path, cx) == VcsType::Jj {
+            self.notice =
+                Some("Restore Discarded Changes is only available in Git repositories.".to_owned());
+            cx.notify();
+            return;
+        }
+        self.show_vcs_view(&path, window, cx);
+        if let Some(view) = self.git_views.get(&path).cloned() {
+            view.update(cx, |view, cx| view.open_restore_backups(cx));
         }
     }
 
@@ -889,6 +933,143 @@ mod tests {
         view.update_in(cx, |app, window, cx| app.run_command("vcs.stage-hunk", window, cx));
         eventually(cx, "a.txt staged once visible", |cx| {
             git_view.read_with(cx, |gv, _| gv.has_status_file_for_test("a.txt", true))
+        });
+    }
+
+    #[gpui_kit::test]
+    fn discard_undo_toast_and_restore_modal_round_trip_and_stale_refusal(cx: &mut TestAppContext) {
+        assert!(get_command("vcs.restore-discarded").is_some());
+        assert!(AVAILABLE_COMMANDS.contains(&"vcs.restore-discarded"));
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let file_path = scratch.repo.join("notes.txt");
+        std::fs::write(&file_path, "one\ntwo\nthree\nfour\n").unwrap();
+        git(&scratch.repo, &["add", "notes.txt"]);
+        git(&scratch.repo, &["commit", "-q", "-m", "base"]);
+        std::fs::write(&file_path, "one\nTWO_EDIT\nthree\nfour\n").unwrap();
+
+        // Open notes.txt in the built-in editor so we verify reload on restore.
+        let file_str = file_path.to_string_lossy().into_owned();
+        view.update_in(cx, |app, window, cx| {
+            app.open_file(
+                &file_str,
+                None,
+                Some(tempest_core::pane::EditorType::BuiltIn),
+                window,
+                cx,
+            );
+        });
+        eventually(cx, "editor ready on notes.txt", |cx| {
+            view.read_with(cx, |app, cx| {
+                app.core
+                    .read(cx)
+                    .editors
+                    .values()
+                    .any(|ed| ed.read(cx).path() == file_path && ed.read(cx).is_ready())
+            })
+        });
+
+        let git_view = open_git_view(&view, &scratch.worktree, cx);
+        eventually(cx, "notes.txt listed", |cx| {
+            git_view.read_with(cx, |gv, _| gv.has_status_file_for_test("notes.txt", false))
+        });
+        git_view.update(cx, |gv, cx| gv.select_file_for_test("notes.txt", false, cx));
+        eventually(cx, "notes.txt diff loaded", |cx| {
+            git_view.read_with(cx, |gv, _| gv.hunk_count_for_test() == 1)
+        });
+
+        // 1. Discard hunk -> toast appears WITH Undo; clicking Undo restores
+        //    both disk and the open editor buffer, and marks backup restored.
+        view.update_in(cx, |app, window, cx| app.run_command("vcs.discard-hunk", window, cx));
+        cx.run_until_parked();
+        cx.simulate_prompt_answer("Discard");
+        eventually(cx, "discarded with Undo toast", |cx| {
+            std::fs::read_to_string(&file_path).unwrap() == "one\ntwo\nthree\nfour\n"
+                && git_view.read_with(cx, |gv, _| gv.toast_has_undo_for_test())
+        });
+        cx.run_until_parked();
+        click(cx, "git-toast-undo", Modifiers::default());
+        eventually(cx, "Undo restored working tree and reloaded open editor", |cx| {
+            std::fs::read_to_string(&file_path).unwrap() == "one\nTWO_EDIT\nthree\nfour\n"
+                && view.read_with(cx, |app, cx| {
+                    app.core.read(cx).editors.values().any(|ed| {
+                        let e = ed.read(cx);
+                        e.path() == file_path && e.text(cx) == "one\nTWO_EDIT\nthree\nfour\n"
+                    })
+                })
+        });
+
+        // 2. Discard again, leave Git view, then open Restore Discarded Changes
+        //    from the command palette (`vcs.restore-discarded`) and restore via modal.
+        eventually(cx, "notes.txt re-listed after Undo", |cx| {
+            git_view.read_with(cx, |gv, _| {
+                gv.has_status_file_for_test("notes.txt", false) && gv.hunk_count_for_test() == 1
+            })
+        });
+        view.update_in(cx, |app, window, cx| app.run_command("vcs.discard-hunk", window, cx));
+        cx.run_until_parked();
+        cx.simulate_prompt_answer("Discard");
+        eventually(cx, "second discard completed", |_cx| {
+            std::fs::read_to_string(&file_path).unwrap() == "one\ntwo\nthree\nfour\n"
+        });
+
+        view.update_in(cx, |app, window, cx| app.run_command("terminal-view", window, cx));
+        cx.run_until_parked();
+        view.update_in(cx, |app, window, cx| {
+            app.run_command("vcs.restore-discarded", window, cx);
+        });
+        eventually(cx, "restore modal loaded newest-first backups", |cx| {
+            git_view.read_with(cx, |gv, _| {
+                gv.restore_modal_open_for_test() && gv.restore_modal_backups_for_test().len() == 2
+            })
+        });
+        let backups = git_view.read_with(cx, |gv, _| gv.restore_modal_backups_for_test());
+        assert!(backups[0].restored_at_ms.is_none(), "newest backup should not be restored yet");
+        assert!(
+            backups[1].restored_at_ms.is_some(),
+            "earlier undone backup must remain listed and marked restored"
+        );
+
+        cx.run_until_parked();
+        click(cx, "restore-apply-btn", Modifiers::default());
+        eventually(cx, "modal restore put changes back on disk", |cx| {
+            std::fs::read_to_string(&file_path).unwrap() == "one\nTWO_EDIT\nthree\nfour\n"
+                && !git_view.read_with(cx, |gv, _| gv.restore_modal_open_for_test())
+        });
+
+        // 3. Stale-backup refusal in modal: overwrite file with conflicting newer
+        //    edits, try to restore an old backup -> refused with clear message,
+        //    newer edits untouched, and Open Patch File opens the patch in editor.
+        std::fs::write(&file_path, "one\nCONFLICTING_NEWER_WORK\nthree\nfour\n").unwrap();
+        view.update_in(cx, |app, window, cx| {
+            app.run_command("vcs.restore-discarded", window, cx);
+        });
+        eventually(cx, "restore modal reopened", |cx| {
+            git_view.read_with(cx, |gv, _| {
+                gv.restore_modal_open_for_test() && gv.restore_modal_backups_for_test().len() == 2
+            })
+        });
+        cx.run_until_parked();
+        click(cx, "restore-apply-btn", Modifiers::default());
+        eventually(cx, "stale restore refused with inline error", |cx| {
+            git_view.read_with(cx, |gv, _| {
+                gv.restore_modal_error_for_test()
+                    .is_some_and(|e| e.contains("no longer applies cleanly"))
+            })
+        });
+        assert_eq!(
+            std::fs::read_to_string(&file_path).unwrap(),
+            "one\nCONFLICTING_NEWER_WORK\nthree\nfour\n",
+            "refused restore must not modify newer edits on disk"
+        );
+        cx.run_until_parked();
+        click(cx, "restore-open-patch-error", Modifiers::default());
+        eventually(cx, "Open Patch File opened backup in built-in editor", |cx| {
+            view.read_with(cx, |app, cx| {
+                app.core.read(cx).editors.values().any(|ed| {
+                    ed.read(cx).path().extension().and_then(|e| e.to_str()) == Some("patch")
+                })
+            })
         });
     }
 }

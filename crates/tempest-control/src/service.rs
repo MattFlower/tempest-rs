@@ -52,10 +52,21 @@ const ROWS: u16 = 36;
 /// bytes!). Connects locally to that host's own `herdr-core` via `hc connect`,
 /// announces `READY:<core.id>:<nonce>;`, and waits for the Mac to verify the
 /// bound channel's `core.id` before releasing `SEND:<hex_json>\n` over that
-/// bound channel. Self-expires in 5 s if never attached (`rm: true`), and
-/// exits immediately on `ABORT` over its bound stdin channel — so the Mac
-/// never has to call `hc.kill` by mutable `alias/tN` address.
-const REMOTE_HANDSHAKE_SEND_PYTHON: &str = r#"import json, os, select, shutil, subprocess, sys, time, tty
+/// bound channel.
+///
+/// For single-line messages, issues `terminal.send` directly (preserving
+/// `draft_wait` and `blocked`). For multi-line messages, writes the exact text
+/// to a private `0600` file under `$HOME/.local/share/tempest/messages/`
+/// (symlink-safe via `O_DIRECTORY | O_NOFOLLOW`, pruning old Tempest message
+/// files after confirmed delivery) and submits a guaranteed single-line
+/// pointer via `terminal.send` so newlines can never trigger early submit even
+/// if bracketed paste is off or drops during `draft_wait`. Unlinks the batch
+/// file on any failure, block, timeout, or `ABORT`.
+///
+/// Self-expires in 5 s if never attached (`rm: true`), and exits immediately on
+/// `ABORT` over its bound stdin channel — so the Mac never has to call `hc.kill`
+/// by mutable `alias/tN` address.
+const REMOTE_HANDSHAKE_SEND_PYTHON: &str = r#"import errno, json, os, re, select, shutil, stat, subprocess, sys, time, tty, uuid
 
 nonce = sys.argv[1]
 
@@ -84,6 +95,140 @@ if not hc:
 env = os.environ.copy()
 env.pop("HC_TERMINAL_SOCKET", None)
 
+O_DIR = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
+O_NOF = getattr(os, "O_NOFOLLOW", 0)
+O_CLO = getattr(os, "O_CLOEXEC", 0)
+MSG_FILE_RE = re.compile(r"^[0-9]+-[0-9a-f]{32}\.md$")
+MAX_MSG_AGE_MS = 24 * 60 * 60 * 1000
+MAX_MSG_FILES = 50
+
+def open_private_messages_dir():
+    home = os.environ.get("HOME") or os.path.expanduser("~")
+    if (
+        not home
+        or not os.path.isabs(home)
+        or any(ord(c) < 0x20 or ord(c) == 0x7F for c in home)
+    ):
+        raise ValueError("host HOME path is missing or contains unsafe characters")
+    cur = os.open(home, O_DIR)
+    try:
+        uid = os.geteuid()
+        for part in (".local", "share", "tempest", "messages"):
+            try:
+                nxt = os.open(part, O_DIR | O_NOF, dir_fd=cur)
+            except OSError as e:
+                if e.errno != errno.ENOENT:
+                    raise
+                try:
+                    os.mkdir(part, 0o700, dir_fd=cur)
+                except FileExistsError:
+                    pass
+                nxt = os.open(part, O_DIR | O_NOF, dir_fd=cur)
+            try:
+                st = os.fstat(nxt)
+                if not stat.S_ISDIR(st.st_mode):
+                    raise ValueError(f"{part} is not a directory")
+                if st.st_uid != uid:
+                    raise PermissionError(f"{part} is owned by another user")
+                if part in ("tempest", "messages"):
+                    os.fchmod(nxt, 0o700)
+            except Exception:
+                os.close(nxt)
+                raise
+            os.close(cur)
+            cur = nxt
+        base = home.rstrip("/") or "/"
+        msg_dir = ("" if base == "/" else base) + "/.local/share/tempest/messages"
+        return cur, msg_dir
+    except Exception:
+        os.close(cur)
+        raise
+
+def prune_messages_dir(dir_fd, keep_name):
+    now_ms = int(time.time() * 1000)
+    kept = []
+    try:
+        names = os.listdir(dir_fd)
+    except OSError:
+        return
+    for name in names:
+        if name == keep_name or not MSG_FILE_RE.match(name):
+            continue
+        try:
+            st = os.lstat(name, dir_fd=dir_fd)
+        except OSError:
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        try:
+            created_ms = int(name.split("-", 1)[0])
+        except ValueError:
+            created_ms = int(st.st_mtime * 1000)
+        if now_ms - created_ms > MAX_MSG_AGE_MS:
+            try:
+                os.unlink(name, dir_fd=dir_fd)
+            except OSError:
+                pass
+            continue
+        kept.append((created_ms, name))
+    limit = MAX_MSG_FILES - 1
+    if len(kept) > limit:
+        kept.sort(reverse=True)
+        for _, old_name in kept[limit:]:
+            try:
+                os.unlink(old_name, dir_fd=dir_fd)
+            except OSError:
+                pass
+
+def write_private_message(dir_fd, text_bytes):
+    now_ms = int(time.time() * 1000)
+    fname = f"{now_ms}-{uuid.uuid4().hex}.md"
+    fd = os.open(
+        fname,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOF | O_CLO,
+        0o600,
+        dir_fd=dir_fd,
+    )
+    try:
+        view = memoryview(text_bytes)
+        written = 0
+        while written < len(view):
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                raise OSError("short write")
+            written += n
+        os.fsync(fd)
+    except Exception:
+        os.close(fd)
+        try:
+            os.unlink(fname, dir_fd=dir_fd)
+        except OSError:
+            pass
+        raise
+    os.close(fd)
+    return fname
+
+def format_pointer_line(msg_path):
+    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in msg_path):
+        raise ValueError("message path contains control characters")
+    quoted = json.dumps(msg_path) if any(c in " \t'\"`" for c in msg_path) else msg_path
+    return f"Please read and follow the instructions in {quoted}"
+
+def reported_state(term):
+    status_obj = term.get("status")
+    own = status_obj.get("state") if isinstance(status_obj, dict) else None
+    own_ms = term.get("status_ms") or 0
+    labels = term.get("labels") or {}
+    raw_lbl = labels.get("tempest.status") or ""
+    lbl_state = raw_lbl.split(":", 1)[0] if raw_lbl else ""
+    try:
+        lbl_at = int(labels.get("tempest.status-at") or "0")
+    except ValueError:
+        lbl_at = 0
+    if lbl_state and (own is None or lbl_at > own_ms):
+        return lbl_state
+    return own
+
 def start_hc():
     return subprocess.Popen(
         [hc, "connect"],
@@ -104,6 +249,18 @@ def rpc_line(proc, req_id, method, params):
     return json.loads(line.decode("utf-8"))
 
 send_proc = start_hc()
+msg_dir_fd = None
+msg_fname = None
+
+def cleanup_written():
+    global msg_fname
+    if msg_dir_fd is not None and msg_fname is not None:
+        try:
+            os.unlink(msg_fname, dir_fd=msg_dir_fd)
+        except OSError:
+            pass
+        msg_fname = None
+
 try:
     hello = rpc_line(send_proc, 1, "hello", {"version": "0.1.0"})
     if "error" in hello:
@@ -113,10 +270,12 @@ try:
     emit(f"READY:{core_id}:{nonce};")
 
     # Wait for Mac to verify `core_id` and either send `SEND:<hex>\n` or `ABORT\n`.
-    # Short 5s self-expiry ensures an unattached helper exits cleanly (`rm: true`)
-    # without the Mac ever issuing a mutable-address `hc.kill`.
+    # Short 5s initial wait before any bytes arrive ensures an unattached helper
+    # exits cleanly (`rm: true`) without the Mac ever issuing a mutable-address
+    # `hc.kill`; once bytes start arriving, allow up to 15s for large batches.
     in_buf = bytearray()
     in_deadline = time.monotonic() + 5.0
+    extended = False
     line_bytes = None
     while True:
         rem = in_deadline - time.monotonic()
@@ -128,7 +287,13 @@ try:
         chunk = os.read(0, 65536)
         if not chunk:
             sys.exit(0)
+        if not extended:
+            in_deadline = time.monotonic() + 15.0
+            extended = True
         in_buf.extend(chunk)
+        if len(in_buf) > 5 * 1024 * 1024:
+            emit("ACK:ERR:invalid_request:message exceeds maximum size;")
+            sys.exit(0)
         nl = in_buf.find(b"\n")
         if nl != -1:
             line_bytes = bytes(in_buf[:nl]).strip()
@@ -149,10 +314,6 @@ try:
 
     if not expected_core_id or core_id != expected_core_id:
         emit("ACK:ERR:target_changed:remote core id mismatch;")
-        sys.exit(0)
-
-    if ("\n" in text) or ("\r" in text):
-        emit("ACK:ERR:multiline_unsafe:multiline auto-submit is not safely supported on remote terminals;")
         sys.exit(0)
 
     got = rpc_line(send_proc, 2, "terminal.get", {"terminal": short_addr})
@@ -178,13 +339,35 @@ try:
         emit("ACK:ERR:target_changed:remote terminal identity mismatch;")
         sys.exit(0)
 
+    if not force and reported_state(term) == "blocked":
+        emit("ACK:ERR:agent_needs_input:blocked;")
+        sys.exit(0)
+
+    if ("\n" in text) or ("\r" in text):
+        try:
+            msg_dir_fd, msg_dir = open_private_messages_dir()
+            msg_fname = write_private_message(msg_dir_fd, text.encode("utf-8"))
+            send_text = format_pointer_line(f"{msg_dir}/{msg_fname}")
+        except Exception as e:
+            cleanup_written()
+            msg = str(e).replace(";", " ").replace("\n", " ")
+            emit(f"ACK:ERR:multiline_unsafe:could not stage private message file on host ({msg});")
+            sys.exit(0)
+    else:
+        send_text = text
+
+    if ("\n" in send_text) or ("\r" in send_text):
+        cleanup_written()
+        emit("ACK:ERR:multiline_unsafe:refusing to send raw newlines to remote terminal;")
+        sys.exit(0)
+
     # Issue real `terminal.send` on `send_proc` (preserving `draft_wait` and
     # `blocked`) while also watching stdin (fd 0) for bound-channel `ABORT`.
     send_msg = json.dumps({
         "jsonrpc": "2.0",
         "id": 3,
         "method": "terminal.send",
-        "params": {"terminal": short_addr, "text": text, "force": force},
+        "params": {"terminal": short_addr, "text": send_text, "force": force},
     }) + "\n"
     send_proc.stdin.write(send_msg.encode("utf-8"))
     send_proc.stdin.flush()
@@ -195,15 +378,18 @@ try:
     while True:
         rem = send_deadline - time.monotonic()
         if rem <= 0:
+            cleanup_written()
             emit("ACK:ERR:send_timeout:timed out waiting for terminal.send;")
             sys.exit(0)
         r, _, _ = select.select([send_fd, 0], [], [], rem)
         if not r:
+            cleanup_written()
             emit("ACK:ERR:send_timeout:timed out waiting for terminal.send;")
             sys.exit(0)
         if send_fd in r:
             chunk = os.read(send_fd, 65536)
             if not chunk:
+                cleanup_written()
                 emit("ACK:ERR:remote_send_failed:hc connect closed before ack;")
                 sys.exit(0)
             send_buf.extend(chunk)
@@ -211,6 +397,7 @@ try:
             if nl != -1:
                 sent = json.loads(bytes(send_buf[:nl]).decode("utf-8"))
                 if "error" in sent:
+                    cleanup_written()
                     kind = (sent["error"].get("data") or {}).get("kind")
                     if kind == "blocked":
                         emit("ACK:ERR:agent_needs_input:blocked;")
@@ -220,17 +407,27 @@ try:
                         msg = str(sent["error"].get("message", "send failed")).replace(";", " ").replace("\n", " ")
                         emit(f"ACK:ERR:remote_send_failed:{msg};")
                 else:
+                    if msg_dir_fd is not None and msg_fname is not None:
+                        prune_messages_dir(msg_dir_fd, msg_fname)
+                        msg_fname = None
                     emit("ACK:OK;")
                 sys.exit(0)
         if 0 in r:
             ctrl_chunk = os.read(0, 4096)
             if not ctrl_chunk or b"ABORT" in ctrl_chunk:
                 send_proc.kill()
+                cleanup_written()
                 sys.exit(0)
 except Exception as e:
+    cleanup_written()
     msg = str(e).replace(";", " ").replace("\n", " ")
     emit(f"ACK:ERR:remote_send_failed:{msg};")
 finally:
+    if msg_dir_fd is not None:
+        try:
+            os.close(msg_dir_fd)
+        except OSError:
+            pass
     if send_proc is not None:
         try:
             send_proc.kill()
@@ -2349,20 +2546,14 @@ impl Control {
                 }
                 stream.detach();
             } else {
-                // `herdr-core`'s `terminal.send` does not expose an atomic
-                // bracketed-paste precondition at the actual PTY write after
-                // `draft_wait`. Decline multiline auto-submit up front before
-                // touching any remote PTY so concurrent draft release and
-                // mode-off can never split lines or disagree with reported
-                // delivery state.
-                if typed.contains('\n') || typed.contains('\r') {
+                // Enforce a reasonable upper bound before transmitting over the
+                // bound helper PTY channel.
+                const MAX_REMOTE_MESSAGE_BYTES: usize = 2 * 1024 * 1024;
+                if typed.len() > MAX_REMOTE_MESSAGE_BYTES {
                     return Err(ControlError::new(
-                        409,
-                        "multiline_unsafe",
-                        format!(
-                            "Cannot safely auto-submit a multiline batch to remote agent {}: herdr-core cannot enforce bracketed-paste mode atomically at PTY write time.",
-                            target.id
-                        ),
+                        400,
+                        "invalid_request",
+                        "Message exceeds the 2 MB limit for remote host delivery.",
                     ));
                 }
                 // Zero-disclosure bound-channel handshake send:
@@ -2373,11 +2564,16 @@ impl Control {
                 //    via `READY:...;`.
                 // 3. ONLY AFTER the bound channel is proven to belong to the
                 //    exact remote core, release the payload onto that bound
-                //    channel and wait for `ACK:OK;` from `terminal.send`.
+                //    channel. Single-line messages go straight to `terminal.send`;
+                //    multi-line messages are written atomically to a private
+                //    `0600` file under `$HOME/.local/share/tempest/messages/` on
+                //    that verified host and delivered via a guaranteed single-line
+                //    pointer through `terminal.send` (preserving `draft_wait`,
+                //    `blocked`, and zero early-submit even without bracketed paste).
                 // 4. NEVER call `hc.kill(&helper.address)` (mutable alias/tN):
                 //    unattached helpers self-expire (`rm: true`), and verified
                 //    attached helpers are cancelled over their bound channel via
-                //    `ABORT\n`.
+                //    `ABORT\n` (which also unlinks any staged message file).
                 if let Some(hook) = &self.before_remote_send_hook {
                     hook();
                 }

@@ -1856,9 +1856,12 @@ fn remote_exact_send_preserves_draft_wait_refuses_unsafe_multiline_and_errors_on
     };
     let hc_bin = tempest_core::config::PathResolver::default().resolve("hc", None).unwrap();
     let far_root = tempfile::Builder::new().prefix("tcd").tempdir_in("/tmp").unwrap();
+    let far_home = far_root.path().join("home");
+    std::fs::create_dir_all(&far_home).unwrap();
     let far_name = format!("far-draft-{}", std::process::id());
     let started_far = std::process::Command::new(&hc_bin)
         .args(["server", "start"])
+        .env("HOME", &far_home)
         .env("HC_SESSION", &far_name)
         .env("XDG_STATE_HOME", far_root.path())
         .env_remove("XDG_RUNTIME_DIR")
@@ -1880,7 +1883,8 @@ fn remote_exact_send_preserves_draft_wait_refuses_unsafe_multiline_and_errors_on
     std::fs::write(
         &link,
         format!(
-            "unset XDG_RUNTIME_DIR HC_SOCKET HC_SESSION\nXDG_STATE_HOME={} exec sh -c \"$1\"\n",
+            "unset XDG_RUNTIME_DIR HC_SOCKET HC_SESSION\nHOME={} XDG_STATE_HOME={} exec sh -c \"$1\"\n",
+            far_home.display(),
             far_root.path().display(),
         ),
     )
@@ -1905,8 +1909,8 @@ fn remote_exact_send_preserves_draft_wait_refuses_unsafe_multiline_and_errors_on
     let remote_worktree = format!("ssh://{machine}/tmp");
     let mut ctrl = Control::new(scratch.client.clone(), paths.clone(), Caller::default());
 
-    // 1. Absent bracketed-paste mode: a multiline review MUST be refused with
-    //    `multiline_unsafe` and deliver ZERO bytes.
+    // 1a. Absent bracketed-paste mode on paste-without-Enter (`enter: Some(false)`):
+    //     MUST still be refused with `multiline_unsafe` and deliver ZERO bytes.
     let no_bp_id = "remote-no-bp";
     let no_bp_inst = "inst-no-bp";
     let no_bp_term = scratch
@@ -1942,6 +1946,7 @@ fn remote_exact_send_preserves_draft_wait_refuses_unsafe_multiline_and_errors_on
             target_id: no_bp_id.to_owned(),
             message: "first line\nsecond line".to_owned(),
             no_header: true,
+            enter: Some(false),
             expected_address: Some(no_bp_term.address.clone()),
             expected_worktree: Some(remote_worktree.clone()),
             expected_kind: Some("claude".to_owned()),
@@ -1956,13 +1961,145 @@ fn remote_exact_send_preserves_draft_wait_refuses_unsafe_multiline_and_errors_on
     let no_bp_out = scratch.client.read(&no_bp_term.address, 20).unwrap_or_default();
     assert!(
         !no_bp_out.contains("NOBP:"),
-        "refused multiline send must write zero bytes: {no_bp_out:?}"
+        "refused multiline paste must write zero bytes: {no_bp_out:?}"
     );
+
+    // 1b. Blocked agent (`tempest.status=blocked`): multiline auto-submit MUST
+    //     refuse with `agent_needs_input`, write ZERO bytes to the PTY, and
+    //     leave ZERO files in `$HOME/.local/share/tempest/messages/`.
+    scratch
+        .client
+        .label(
+            &no_bp_term.address,
+            &std::collections::BTreeMap::from([
+                (tempest_hc::labels::STATUS.to_owned(), "blocked:permission".to_owned()),
+                (tempest_hc::labels::STATUS_AT.to_owned(), "9999999999999".to_owned()),
+            ]),
+        )
+        .unwrap();
+    let blocked_err = ctrl
+        .send(SendMessageParams {
+            target_id: no_bp_id.to_owned(),
+            message: "blocked line 1\nblocked line 2".to_owned(),
+            no_header: true,
+            expected_address: Some(no_bp_term.address.clone()),
+            expected_worktree: Some(remote_worktree.clone()),
+            expected_kind: Some("claude".to_owned()),
+            expected_machine_target: Some(far_machine.target.clone()),
+            expected_machine_id: Some(far_machine.id.clone()),
+            expected_instance: Some(no_bp_inst.to_owned()),
+            expected_created_ms: Some(no_bp_term.created_ms),
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert_eq!(blocked_err.code, "agent_needs_input", "unexpected error: {blocked_err:?}");
+    let msgs_dir = far_home.join(".local/share/tempest/messages");
+    assert!(
+        !msgs_dir.exists() || std::fs::read_dir(&msgs_dir).unwrap().count() == 0,
+        "blocked send must leave zero staged message files"
+    );
+    let no_bp_out = scratch.client.read(&no_bp_term.address, 20).unwrap_or_default();
+    assert!(!no_bp_out.contains("NOBP:"), "blocked send must type zero bytes: {no_bp_out:?}");
+
+    // Clear blocked status -> multiline auto-submit now succeeds safely via
+    // private 0600 file + single-line pointer (even without bracketed paste!),
+    // while pruning expired message files and preserving foreign files.
+    scratch
+        .client
+        .label(
+            &no_bp_term.address,
+            &std::collections::BTreeMap::from([
+                (tempest_hc::labels::STATUS.to_owned(), "idle".to_owned()),
+                (tempest_hc::labels::STATUS_AT.to_owned(), "9999999999999".to_owned()),
+            ]),
+        )
+        .unwrap();
+    std::fs::create_dir_all(&msgs_dir).unwrap();
+    let expired_msg = msgs_dir.join("1000-0123456789abcdef0123456789abcdef.md");
+    let foreign_file = msgs_dir.join("user-note.md");
+    std::fs::write(&expired_msg, "old batch\n").unwrap();
+    std::fs::write(&foreign_file, "keep me\n").unwrap();
+
+    let large_body = format!(
+        "Please address these review comments:\n- line 1\n- line 2\n{}",
+        "comment detail line\n".repeat(400)
+    );
+    ctrl.send(SendMessageParams {
+        target_id: no_bp_id.to_owned(),
+        message: large_body.clone(),
+        no_header: true,
+        expected_address: Some(no_bp_term.address.clone()),
+        expected_worktree: Some(remote_worktree.clone()),
+        expected_kind: Some("claude".to_owned()),
+        expected_machine_target: Some(far_machine.target.clone()),
+        expected_machine_id: Some(far_machine.id.clone()),
+        expected_instance: Some(no_bp_inst.to_owned()),
+        expected_created_ms: Some(no_bp_term.created_ms),
+        ..Default::default()
+    })
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let delivered_out = loop {
+        let out = scratch.client.read(&no_bp_term.address, 40).unwrap_or_default();
+        if out.contains("NOBP:Please read and follow the instructions in ") {
+            break out;
+        }
+        assert!(Instant::now() < deadline, "never saw single-line pointer: {out:?}");
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    let nobp_lines: Vec<&str> = delivered_out.lines().filter(|l| l.starts_with("NOBP:")).collect();
+    assert_eq!(nobp_lines.len(), 1, "expected exactly one line typed: {nobp_lines:?}");
+    assert!(!expired_msg.exists(), "expired Tempest message file must be pruned");
+    assert!(foreign_file.exists(), "foreign file in messages/ must never be pruned");
+    let staged_files: Vec<std::path::PathBuf> = std::fs::read_dir(&msgs_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p != &foreign_file)
+        .collect();
+    assert_eq!(staged_files.len(), 1, "expected 1 staged message file: {staged_files:?}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&staged_files[0]).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "staged remote batch file must have mode 0600");
+        let dir_mode = std::fs::metadata(&msgs_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700, "messages directory must have mode 0700");
+    }
+    assert_eq!(std::fs::read_to_string(&staged_files[0]).unwrap(), large_body);
+
+    // 1c. Symlinked messages dir MUST fail closed (`multiline_unsafe`) with
+    //     zero bytes written to symlink target or PTY.
+    #[cfg(unix)]
+    {
+        let victim_dir = far_root.path().join("victim");
+        std::fs::create_dir_all(&victim_dir).unwrap();
+        std::fs::remove_dir_all(&msgs_dir).unwrap();
+        std::os::unix::fs::symlink(&victim_dir, &msgs_dir).unwrap();
+        let sym_err = ctrl
+            .send(SendMessageParams {
+                target_id: no_bp_id.to_owned(),
+                message: "sym1\nsym2".to_owned(),
+                no_header: true,
+                expected_address: Some(no_bp_term.address.clone()),
+                expected_worktree: Some(remote_worktree.clone()),
+                expected_kind: Some("claude".to_owned()),
+                expected_machine_target: Some(far_machine.target.clone()),
+                expected_machine_id: Some(far_machine.id.clone()),
+                expected_instance: Some(no_bp_inst.to_owned()),
+                expected_created_ms: Some(no_bp_term.created_ms),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert_eq!(sym_err.code, "multiline_unsafe", "unexpected error: {sym_err:?}");
+        assert_eq!(std::fs::read_dir(&victim_dir).unwrap().count(), 0);
+        std::fs::remove_file(&msgs_dir).unwrap();
+    }
     let _ = scratch.client.kill(&no_bp_term.address);
 
-    // 2. Preexisting user draft on a bracketed-paste-capable remote agent:
-    //    `terminal.send` waits until the viewer clears/submits their draft,
-    //    then submits the multiline review cleanly wrapped in bracketed paste.
+    // 2. Preexisting user draft on a remote agent: `terminal.send` waits until
+    //    the viewer clears/submits their draft, then submits a multiline batch
+    //    safely via private file + single-line pointer without tramping the draft.
     let bp_id = "remote-bp-agent";
     let bp_inst = "inst-bp-agent";
     let bp_prog = r#"import sys, tty
@@ -2013,7 +2150,7 @@ while True:
     let bg_paths = paths.clone();
     let send_params = SendMessageParams {
         target_id: bp_id.to_owned(),
-        message: "review single line prompt".to_owned(),
+        message: "review line 1\nreview line 2".to_owned(),
         no_header: true,
         expected_address: Some(bp_term.address.clone()),
         expected_worktree: Some(remote_worktree.clone()),
@@ -2048,15 +2185,17 @@ while True:
     let deadline = Instant::now() + Duration::from_secs(5);
     let bp_out = loop {
         let out = scratch.client.read(&bp_term.address, 40).unwrap_or_default();
-        if out.contains("review single line prompt") {
+        if out.contains("Please read and follow the instructions in ") {
             break out;
         }
-        assert!(Instant::now() < deadline, "never saw review delivered: {out:?}");
+        assert!(Instant::now() < deadline, "never saw review pointer delivered: {out:?}");
         std::thread::sleep(Duration::from_millis(25));
     };
     assert!(
-        bp_out.contains("my-partial-draft") && bp_out.contains("review single line prompt"),
-        "expected draft and review delivered separately: {bp_out:?}"
+        bp_out.contains("my-partial-draft")
+            && bp_out.contains("Please read and follow the instructions in ")
+            && !bp_out.contains("review line 1"),
+        "expected draft and single-line pointer delivered separately without raw multiline typing: {bp_out:?}"
     );
 
     // 3. Disconnect before submit: type a blocking draft so `terminal.send`
@@ -2102,9 +2241,12 @@ fn remote_send_zero_disclosure_on_rebind_continuous_output_mode_drop_and_wait_un
     let hc_bin = tempest_core::config::PathResolver::default().resolve("hc", None).unwrap();
     let start_far = |prefix: &str, suffix: &str| {
         let root = tempfile::Builder::new().prefix(prefix).tempdir_in("/tmp").unwrap();
+        let home = root.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
         let name = format!("{suffix}-{}", std::process::id());
         let started = std::process::Command::new(&hc_bin)
             .args(["server", "start"])
+            .env("HOME", &home)
             .env("HC_SESSION", &name)
             .env("XDG_STATE_HOME", root.path())
             .env_remove("XDG_RUNTIME_DIR")
@@ -2121,18 +2263,19 @@ fn remote_send_zero_disclosure_on_rebind_continuous_output_mode_drop_and_wait_un
             }
             std::thread::sleep(Duration::from_millis(50));
         };
-        (root, name, client)
+        (root, home, name, client)
     };
 
-    let (far1_root, far1_name, far1_client) = start_far("rz1", "f1z");
-    let (far2_root, far2_name, far2_client) = start_far("rz2", "f2z");
+    let (far1_root, far1_home, far1_name, far1_client) = start_far("rz1", "f1z");
+    let (far2_root, far2_home, far2_name, far2_client) = start_far("rz2", "f2z");
     let wire_log = far2_root.path().join("far2_wire.log");
 
     let link1 = far1_root.path().join("link.sh");
     std::fs::write(
         &link1,
         format!(
-            "unset XDG_RUNTIME_DIR HC_SOCKET HC_SESSION\nXDG_STATE_HOME={} exec sh -c \"$1\"\n",
+            "unset XDG_RUNTIME_DIR HC_SOCKET HC_SESSION\nHOME={} XDG_STATE_HOME={} exec sh -c \"$1\"\n",
+            far1_home.display(),
             far1_root.path().display(),
         ),
     )
@@ -2143,8 +2286,9 @@ fn remote_send_zero_disclosure_on_rebind_continuous_output_mode_drop_and_wait_un
     std::fs::write(
         &link2,
         format!(
-            "unset XDG_RUNTIME_DIR HC_SOCKET HC_SESSION\ntee -a {} | XDG_STATE_HOME={} sh -c \"$1\"\n",
+            "unset XDG_RUNTIME_DIR HC_SOCKET HC_SESSION\ntee -a {} | HOME={} XDG_STATE_HOME={} sh -c \"$1\"\n",
             wire_log.display(),
+            far2_home.display(),
             far2_root.path().display(),
         ),
     )
@@ -2244,10 +2388,10 @@ while True:
     let _ = scratch.client.kill(&noisy_term.address);
 
     // 2. Concurrent draft release + bracketed-paste mode-off (`\x1b[?2004l`) on
-    //    multiline auto-submit: because `herdr-core` cannot enforce bracketed
-    //    paste atomically at PTY write time, multiline auto-submit MUST be
-    //    declined (`multiline_unsafe`), delivering ZERO review bytes while the
-    //    user's draft submits normally (actual input matches reported status!).
+    //    multiline auto-submit: file-based delivery writes the multiline batch
+    //    to a private 0600 file and sends ONLY a single-line pointer through
+    //    `terminal.send`, so the user's draft submits untouched and raw
+    //    newlines are NEVER split into the PTY even when ?2004l drops mid-draft!
     let drop_flag = far1_root.path().join("drop_bp.flag");
     let drop_id = "drop-bp-agent";
     let drop_inst = "inst-drop-1";
@@ -2307,7 +2451,7 @@ while True:
     let bg_paths = paths.clone();
     let drop_params = SendMessageParams {
         target_id: drop_id.to_owned(),
-        message: "CANCELLED_MULTILINE_1\nCANCELLED_MULTILINE_2".to_owned(),
+        message: "SAFE_MULTILINE_1\nSAFE_MULTILINE_2".to_owned(),
         no_header: true,
         expected_address: Some(drop_term.address.clone()),
         expected_worktree: Some(remote_worktree.clone()),
@@ -2335,32 +2479,40 @@ while True:
     barrier.wait();
     viewer.write(b"\r");
 
-    let drop_err = rx
+    let drop_res = rx
         .recv_timeout(Duration::from_secs(10))
-        .expect("multiline remote auto-submit must refuse promptly")
-        .unwrap_err();
-    assert_eq!(drop_err.code, "multiline_unsafe", "unexpected error: {drop_err:?}");
+        .expect("multiline remote auto-submit must complete cleanly");
+    assert!(drop_res.is_ok(), "unexpected error: {drop_res:?}");
     let deadline = Instant::now() + Duration::from_secs(5);
     let drop_out = loop {
         let out = scratch.client.read(&drop_term.address, 40).unwrap_or_default();
-        if out.contains("GOT_DROP:") && out.contains("BP_DISABLED") {
+        if out.contains("draft-before-drop")
+            && out.contains("BP_DISABLED")
+            && out.contains("Please read and follow the instructions in ")
+        {
             break out;
         }
-        assert!(Instant::now() < deadline, "never saw draft & BP_DISABLED: {out:?}");
+        assert!(Instant::now() < deadline, "never saw draft, BP_DISABLED & pointer: {out:?}");
         std::thread::sleep(Duration::from_millis(25));
     };
     assert!(
-        drop_out.contains("draft-before-drop")
-            && !drop_out.contains("CANCELLED_MULTILINE_1")
-            && !drop_out.contains("CANCELLED_MULTILINE_2"),
-        "actual PTY input must match refused delivery state (only draft, zero review bytes): {drop_out:?}"
+        !drop_out.contains("SAFE_MULTILINE_1") && !drop_out.contains("SAFE_MULTILINE_2"),
+        "raw multiline lines must never be typed directly into PTY: {drop_out:?}"
+    );
+    let far1_msgs = far1_home.join(".local/share/tempest/messages");
+    let far1_files: Vec<_> =
+        std::fs::read_dir(&far1_msgs).unwrap().filter_map(Result::ok).map(|e| e.path()).collect();
+    assert_eq!(far1_files.len(), 1);
+    assert_eq!(
+        std::fs::read_to_string(&far1_files[0]).unwrap(),
+        "SAFE_MULTILINE_1\nSAFE_MULTILINE_2"
     );
     viewer.detach();
 
-    // 3. Rebind immediately before remote dispatch: assert ZERO payload bytes
-    //    (plaintext OR hex-encoded) ever cross the wire to `far2`, with a
-    //    positive control confirming `far2_wire.log` captured actual traffic!
-    let secret_marker = "TOP_SECRET_REVIEW_PAYLOAD_987654321";
+    // 3. Rebind immediately before remote dispatch with a MULTILINE secret:
+    //    assert ZERO payload bytes (plaintext OR hex-encoded) ever cross the
+    //    wire to `far2`, and ZERO files are written in `far2`'s messages dir!
+    let secret_marker = "TOP_SECRET_REVIEW_LINE_1\nTOP_SECRET_REVIEW_PAYLOAD_987654321";
     let secret_hex: String = secret_marker.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
     let hook_client = scratch.client.clone();
     let link2_cmd = format!("sh {}", link2.display());
@@ -2401,8 +2553,15 @@ while True:
         "positive control failed: far2 wire log did not capture helper launch traffic: {wire_text:?}"
     );
     assert!(
-        !wire_text.contains(secret_marker) && !wire_text.contains(&secret_hex),
+        !wire_text.contains(secret_marker)
+            && !wire_text.contains("TOP_SECRET_REVIEW_LINE_1")
+            && !wire_text.contains("TOP_SECRET_REVIEW_PAYLOAD_987654321")
+            && !wire_text.contains(&secret_hex),
         "rebound host wire stream must contain ZERO review payload bytes!"
+    );
+    assert!(
+        !far2_home.join(".local/share/tempest/messages").exists(),
+        "rebound host must never receive any staged message file"
     );
 
     // 4. Rebind AFTER helper creation and BEFORE `attach_checked`, with a LIVE

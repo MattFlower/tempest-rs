@@ -17,6 +17,8 @@ here. `PORTING.md` has the full account of what was carried over and how.
 
 ### Changed
 
+- Code Review is now called **PR Review**: in the activity bar tooltip (⌘4), the command palette (**Toggle PR Review View**) and its own messages. It works as before.
+
 ### Removed
 
 ## [0.33.0] - 2026-12-04

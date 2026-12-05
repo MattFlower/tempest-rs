@@ -86,7 +86,7 @@ connection drops and pick up where they were when it comes back.
 - **Git and Jujutsu**: stage, commit, push, merge and rebase from one view,
   with syntax-coloured diffs. AI Context shows which agent session touched
   each file.
-- **Code Review**: pull requests waiting on you or your team, and your own, in
+- **PR Review**: pull requests waiting on you or your team, and your own, in
   one list. You can read them, check them out into a worktree, or open them
   on GitHub.
 - **Browser and viewers**: WebKit tabs with bookmarks, a markdown viewer that

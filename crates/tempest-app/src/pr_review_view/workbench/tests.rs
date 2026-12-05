@@ -1,5 +1,5 @@
-//! The workbench driven through the whole Code Review view, against a
-//! stand-in `gh` (see `code_review_view::tests::FakeGh`), a scratch data
+//! The workbench driven through the whole PR Review view, against a
+//! stand-in `gh` (see `pr_review_view::tests::FakeGh`), a scratch data
 //! folder and a stand-in agent.
 
 use std::cell::RefCell;
@@ -20,10 +20,10 @@ use tempest_core::pr::understanding::{
 use tempest_core::types::VcsType;
 
 use super::super::tests::{FakeGh, eventually};
-use super::super::{CodeReviewView, InlineComposer, Page};
+use super::super::{InlineComposer, Page, PrReviewView};
 use super::SidebarMode;
-use crate::code_review_guide::PostPassTab;
-use crate::code_review_panels::AskStatus;
+use crate::pr_review_guide::PostPassTab;
+use crate::pr_review_panels::AskStatus;
 
 /// The head commit `FakeGh` serves.
 const HEAD: &str = "0123456789abcdef0123";
@@ -148,13 +148,13 @@ fn guide() -> ReviewGuideV1 {
     }
 }
 
-/// A Code Review view with a scratch data folder holding a cached guide.
+/// A PR Review view with a scratch data folder holding a cached guide.
 fn open_view<'a>(
     cx: &'a mut TestAppContext,
     gh: &FakeGh,
     paths: &Paths,
     runner: Option<Arc<CannedAgent>>,
-) -> (Entity<CodeReviewView>, &'a mut VisualTestContext) {
+) -> (Entity<PrReviewView>, &'a mut VisualTestContext) {
     cx.update(gpui_kit::init);
     understanding::save_cached_guide(paths, &guide()).unwrap();
     let (tools, paths) = (gh.tools.clone(), paths.clone());
@@ -165,9 +165,8 @@ fn open_view<'a>(
             claude_path: Some(gh_path),
             ..Default::default()
         };
-        let mut view = CodeReviewView::new(tools, Vec::new(), window, cx)
-            .with_paths(paths)
-            .with_config(config);
+        let mut view =
+            PrReviewView::new(tools, Vec::new(), window, cx).with_paths(paths).with_config(config);
         if let Some(runner) = runner {
             view.agent_runner = runner;
         }
@@ -468,10 +467,10 @@ fn the_blast_radius_strip_lists_callers_and_tests_from_a_local_checkout(cx: &mut
 }
 
 #[gpui_kit::test]
-fn guide_diagram_renders_inline_and_expands_without_leaving_code_review(
+fn guide_diagram_renders_inline_and_expands_without_leaving_pr_review(
     cx: &mut gpui_kit::TestAppContext,
 ) {
-    use crate::code_review_guide::InlineDiagram;
+    use crate::pr_review_guide::InlineDiagram;
     use tempest_core::pr::understanding::{ChapterDiagram, DiagramNodeLink};
 
     let gh = FakeGh::new(false);
@@ -500,7 +499,7 @@ fn guide_diagram_renders_inline_and_expands_without_leaving_code_review(
     });
 
     // Inject a rendered PNG image to verify the inline image surface and
-    // in-place expand toggle without navigating away from Code Review.
+    // in-place expand toggle without navigating away from PR Review.
     view.update(cx, |view, cx| {
         view.workbench.diagram_render =
             InlineDiagram::Ready { image: crate::assets::app_icon(), width: 640., height: 600. };
@@ -511,7 +510,7 @@ fn guide_diagram_renders_inline_and_expands_without_leaving_code_review(
     let compact = cx.debug_bounds("guide-diagram-inline").expect("inline diagram drawn");
     assert!(cx.debug_bounds("guide-diagram-expand").is_some());
 
-    // Clicking the diagram expands it inline instead of leaving Code Review.
+    // Clicking the diagram expands it inline instead of leaving PR Review.
     click(cx, "guide-diagram-inline");
     view.read_with(cx, |view, _| {
         assert!(view.workbench.diagram_expanded);
@@ -599,7 +598,7 @@ fn stale_guide_updates_incrementally_via_interdiff_and_prebuild_caches_ready_prs
 
 #[gpui_kit::test]
 fn a_critique_finding_is_added_to_the_review_or_handed_to_a_new_session(cx: &mut TestAppContext) {
-    use super::super::CodeReviewEvent;
+    use super::super::PrReviewEvent;
     use tempest_core::types::PaneTabKind;
 
     let gh = FakeGh::new(false);
@@ -623,8 +622,8 @@ fn a_critique_finding_is_added_to_the_review_or_handed_to_a_new_session(cx: &mut
     let asked: Rc<RefCell<Vec<Asked>>> = Rc::default();
     let sink = asked.clone();
     let _subscription = cx.update(|_, cx| {
-        cx.subscribe(&view, move |_, event: &CodeReviewEvent, _| {
-            if let CodeReviewEvent::AskAgent { kind, label, prompt, fresh, .. } = event {
+        cx.subscribe(&view, move |_, event: &PrReviewEvent, _| {
+            if let PrReviewEvent::AskAgent { kind, label, prompt, fresh, .. } = event {
                 sink.borrow_mut().push((*kind, label.clone(), prompt.clone(), *fresh));
             }
         })

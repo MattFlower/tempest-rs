@@ -278,7 +278,7 @@ fn colour_lines_for_theme(path: &str, text: &str, is_light: bool) -> Vec<LineCol
     lines
 }
 
-/// Colour a diff patch when only its hunks are available (Code Review).
+/// Colour a diff patch when only its hunks are available (PR Review).
 /// Each hunk's old and new sides are reconstructed with their context lines
 /// and run independently through the editor's highlighter within byte and hunk
 /// caps so an unclosed delimiter in one hunk cannot leak into another.
@@ -433,7 +433,7 @@ fn prepare_rows_and_pairs(
     PreparedParts { rows: prepared_rows, pairs: prepared_pairs, max_cols, is_light }
 }
 
-/// Prepare a single Code Review patch file off the main thread: word marks,
+/// Prepare a single PR Review patch file off the main thread: word marks,
 /// aligned split pairs, patch syntax colours, visual tab expansion, and
 /// pre-merged text highlight runs.
 pub(crate) fn prepare_patch_diff(
@@ -3079,7 +3079,7 @@ pub(crate) fn render_diff_rows(
 
 /// Wrap a diff list with horizontal wheel scrolling and a bottom scrollbar
 /// when lines overflow the viewport. `extra_gutter` is any width taken beside
-/// the diff rows (such as Code Review's line-comment buttons).
+/// the diff rows (such as PR Review's line-comment buttons).
 pub(crate) fn wrap_diff_h_scroll(
     body: AnyElement,
     scroll: DiffScroll,

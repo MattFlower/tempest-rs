@@ -1,4 +1,4 @@
-//! The shapes Code Review's toolbars are built from, so that every bar on
+//! The shapes PR Review's toolbars are built from, so that every bar on
 //! the screen uses the same few: a page tab, a status item, a toolbar
 //! button and a toggle, a divider between groups, and a segmented pill.
 

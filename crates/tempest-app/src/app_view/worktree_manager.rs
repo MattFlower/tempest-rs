@@ -1,5 +1,5 @@
 //! The Worktree Manager and the Session Manager, which cover all but the
-//! activity bar as Code Review does, one at a time: opening the Worktree
+//! activity bar as PR Review does, one at a time: opening the Worktree
 //! Manager on every repository, keeping it on their worktrees, and acting on
 //! what is clicked in it. The Session Manager's own part is in
 //! `session_manager.rs`.
@@ -49,10 +49,10 @@ pub(super) fn keeps_worktree_manager(command_id: &str) -> bool {
 }
 
 impl AppView {
-    /// Whether Code Review, a manager, Compare Agent Runs, or Scheduled Work
+    /// Whether PR Review, a manager, Compare Agent Runs, or Scheduled Work
     /// covers the sidebar, the worktree, the Session panel and the Run pane.
     pub(super) fn is_window_covered(&self) -> bool {
-        self.code_review_open
+        self.pr_review_open
             || self.managing.is_some()
             || self.fan_out_view.is_some()
             || self.scheduled_work.is_some()

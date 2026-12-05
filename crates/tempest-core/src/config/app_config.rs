@@ -480,7 +480,7 @@ pub struct AppConfig {
     /// place when Tempest quits, without asking. Off unless `true`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub install_updates_on_quit: Option<bool>,
-    /// Whether Code Review automatically pre-builds PR comprehension guides
+    /// Whether PR Review automatically pre-builds PR comprehension guides
     /// in the background for triage-ready PRs waiting on your review.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pr_guide_prebuild: Option<bool>,

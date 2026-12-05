@@ -955,7 +955,7 @@ impl AppView {
             return;
         };
         // Putting other window-covering overlays away first.
-        self.set_code_review_open(false, window, cx);
+        self.set_pr_review_open(false, window, cx);
         self.managing = None;
         self.scheduled_work = None;
 

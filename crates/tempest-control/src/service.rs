@@ -1677,6 +1677,7 @@ impl Control {
                 agent_id,
                 prepare_error: created.prepare_error,
                 launch_error,
+                worktree_include: created.include_report.filter(|r| !r.is_empty()),
             });
             if let Err(save_err) = FanOutStore::checkpoint_run(&self.paths, run.clone(), is_initial)
             {

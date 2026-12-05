@@ -1159,6 +1159,20 @@ sleep 30
     settings.prepare_script = "echo prepared > .prepared-marker".to_owned();
     setup_ctrl.manager().save_repo_settings(&repo_path, &settings).unwrap();
 
+    // Configure `.worktreeinclude` with one ignored file (`.env`) and one refused pattern.
+    let repo_dir = Path::new(&repo_path);
+    std::fs::write(repo_dir.join(".gitignore"), ".env\n.prepared-marker\n.launched-args\n")
+        .unwrap();
+    std::fs::write(repo_dir.join(".worktreeinclude"), ".env\n../escape.txt\n").unwrap();
+    for args in
+        [&["add", ".gitignore", ".worktreeinclude"][..], &["commit", "-q", "-m", "include"][..]]
+    {
+        let status =
+            std::process::Command::new("git").args(args).current_dir(repo_dir).status().unwrap();
+        assert!(status.success());
+    }
+    std::fs::write(repo_dir.join(".env"), "TOKEN=demo\n").unwrap();
+
     // Helper to run the `tempest` CLI entry point against this scratch core.
     let run_cli = |args: &[&str]| -> (i32, String, String) {
         let owned: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
@@ -1264,6 +1278,21 @@ sleep 30
     assert_eq!(exit, 0);
     let show_json: serde_json::Value = serde_json::from_str(&show_out).unwrap();
     assert_eq!(show_json["run"]["name"], "dark-mode");
+    assert_eq!(show_json["run"]["contestants"][0]["worktreeInclude"]["copied"][0], ".env");
+    assert!(
+        show_json["run"]["contestants"][0]["worktreeInclude"]["skipped"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["path"].as_str() == Some("../escape.txt")),
+        "skipped entry missing in run show --json: {show_json}"
+    );
+
+    let (exit, show_text, _) = run_cli(&["run", "show", &run_id]);
+    assert_eq!(exit, 0);
+    assert!(show_text.contains(".worktreeinclude:"), "show_text={show_text}");
+    assert!(show_text.contains("copied 1 (.env)"), "show_text={show_text}");
+    assert!(show_text.contains("../escape.txt"), "show_text={show_text}");
 
     // SSH host context refuses fan-out clearly.
     let host_caller = Caller {

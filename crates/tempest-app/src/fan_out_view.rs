@@ -639,6 +639,107 @@ impl FanOutView {
                 .into_any_element()
         };
 
+        let include_block = run.has_any_include_activity().then(|| {
+            let missing = run.missing_include_files(index);
+            let mut block = div()
+                .id(SharedString::from(format!("fan-out-include-{index}")))
+                .debug_selector(move || format!("fan-out-include-{index}"))
+                .p_2()
+                .rounded_md()
+                .bg(theme::crust())
+                .border_1()
+                .border_color(if missing.is_empty() {
+                    theme::surface0()
+                } else {
+                    theme::yellow().opacity(0.65)
+                })
+                .flex()
+                .flex_col()
+                .gap_1();
+
+            if !missing.is_empty() {
+                block = block.child(
+                    div()
+                        .id(SharedString::from(format!("fan-out-include-missing-{index}")))
+                        .debug_selector(move || format!("fan-out-include-missing-{index}"))
+                        .p_1p5()
+                        .rounded_sm()
+                        .bg(theme::yellow().opacity(0.14))
+                        .text_size(px(11.))
+                        .text_color(theme::yellow())
+                        .child(format!(
+                            "Missing ignored files other contestants got: {}",
+                            missing.join(", ")
+                        )),
+                );
+            }
+
+            match &contestant.worktree_include {
+                Some(report) if !report.is_empty() => {
+                    if !report.copied.is_empty() {
+                        let shown: Vec<&str> =
+                            report.copied.iter().take(8).map(String::as_str).collect();
+                        let mut summary = shown.join(", ");
+                        if report.copied.len() > shown.len() {
+                            summary.push_str(&format!(
+                                ", +{} more",
+                                report.copied.len() - shown.len()
+                            ));
+                        }
+                        block = block.child(
+                            div().text_size(px(11.)).text_color(theme::subtext1()).child(format!(
+                                ".worktreeinclude copied ({}): {summary}",
+                                report.copied.len()
+                            )),
+                        );
+                    } else {
+                        block = block.child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(theme::overlay())
+                                .child(".worktreeinclude copied: none"),
+                        );
+                    }
+                    let total_skipped = report.total_skipped();
+                    if total_skipped > 0 {
+                        for entry in report.skipped.iter().take(6) {
+                            block = block.child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(theme::yellow())
+                                    .child(format!("Skipped {}: {}", entry.path, entry.reason)),
+                            );
+                        }
+                        if total_skipped > 6 {
+                            block = block.child(
+                                div()
+                                    .text_size(px(10.))
+                                    .text_color(theme::overlay())
+                                    .child(format!("+{} more skipped", total_skipped - 6)),
+                            );
+                        }
+                    }
+                    if let Some(limit) = &report.limit_reached {
+                        block = block.child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(theme::yellow())
+                                .child(format!("Stopped: {limit}")),
+                        );
+                    }
+                }
+                _ => {
+                    block = block.child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(theme::overlay())
+                            .child(".worktreeinclude: no files copied"),
+                    );
+                }
+            }
+            block.into_any_element()
+        });
+
         div()
             .id(SharedString::from(format!("fan-out-card-{index}")))
             .debug_selector(move || format!("fan-out-card-{index}"))
@@ -721,6 +822,8 @@ impl FanOutView {
                     .text_color(theme::yellow())
                     .child(err.clone())
             }))
+            // .worktreeinclude copied/skipped report & sibling discrepancy callout
+            .children(include_block)
             // Diff stats & changed files
             .child(stats_block)
             // Cheaply known PR checks (only when present; never invented)

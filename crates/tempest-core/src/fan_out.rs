@@ -4,7 +4,7 @@
 //!
 //! Pure domain logic and persistence — no UI dependency.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::File;
 #[cfg(not(unix))]
 use std::fs::OpenOptions;
@@ -18,6 +18,7 @@ use crate::config::Paths;
 use crate::types::AgentKind;
 use crate::vcs::BaseSpec;
 use crate::worktree::is_valid_worktree_name;
+use crate::worktree_include::WorktreeIncludeReport;
 
 /// Minimum contestants allowed in one fan-out run.
 pub const MIN_CONTESTANTS: usize = 2;
@@ -1078,6 +1079,9 @@ pub struct FanOutContestant {
     pub prepare_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch_error: Option<String>,
+    /// `.worktreeinclude` copy/skip report recorded when this contestant's worktree was created.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_include: Option<WorktreeIncludeReport>,
 }
 
 impl FanOutContestant {
@@ -1125,10 +1129,70 @@ pub struct FanOutRun {
     pub contestants: Vec<FanOutContestant>,
 }
 
+/// Callout for one contestant that did not receive ignored files copied into
+/// at least one sibling contestant during the same fan-out run.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContestantIncludeDiscrepancy {
+    pub contestant_id: String,
+    pub contestant_label: String,
+    pub worktree_name: String,
+    pub missing_files: Vec<String>,
+}
+
 impl FanOutRun {
     /// Short form of the base commit hash for display (UTF-8 char-boundary safe).
     pub fn short_base_commit(&self) -> String {
         self.base_commit.chars().take(8).collect()
+    }
+
+    /// True if any contestant recorded `.worktreeinclude` copied files, skipped
+    /// entries, or a limit warning.
+    pub fn has_any_include_activity(&self) -> bool {
+        self.contestants.iter().any(|c| c.worktree_include.as_ref().is_some_and(|r| !r.is_empty()))
+    }
+
+    /// Sorted list of ignored files that at least one other contestant in this
+    /// run received in `copied`, but `contestants[contestant_index]` did not.
+    pub fn missing_include_files(&self, contestant_index: usize) -> Vec<String> {
+        let Some(target) = self.contestants.get(contestant_index) else {
+            return Vec::new();
+        };
+        let mut all_copied: BTreeSet<&str> = BTreeSet::new();
+        for c in &self.contestants {
+            if let Some(report) = &c.worktree_include {
+                for path in &report.copied {
+                    all_copied.insert(path.as_str());
+                }
+            }
+        }
+        if all_copied.is_empty() {
+            return Vec::new();
+        }
+        let mine: BTreeSet<&str> = target
+            .worktree_include
+            .as_ref()
+            .map(|r| r.copied.iter().map(String::as_str).collect())
+            .unwrap_or_default();
+        all_copied.difference(&mine).map(|p| (*p).to_owned()).collect()
+    }
+
+    /// Every contestant in this run that is missing one or more `.worktreeinclude`
+    /// files that at least one sibling contestant received.
+    pub fn include_discrepancies(&self) -> Vec<ContestantIncludeDiscrepancy> {
+        self.contestants
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, c)| {
+                let missing = self.missing_include_files(idx);
+                (!missing.is_empty()).then(|| ContestantIncludeDiscrepancy {
+                    contestant_id: c.id.clone(),
+                    contestant_label: c.display_label(),
+                    worktree_name: c.worktree_name.clone(),
+                    missing_files: missing,
+                })
+            })
+            .collect()
     }
 }
 
@@ -1973,6 +2037,7 @@ mod tests {
                 agent_id: Some("agent-1".into()),
                 prepare_error: None,
                 launch_error: None,
+                worktree_include: None,
             }],
         };
         assert_eq!(run.short_base_commit(), "αβγδεζηθ");
@@ -2016,6 +2081,7 @@ mod tests {
             agent_id: Some("agent-2".into()),
             prepare_error: None,
             launch_error: None,
+            worktree_include: None,
         });
         let merged = FanOutStore::checkpoint_run(&cp_paths, second_stage.clone(), false).unwrap();
         assert_eq!(merged.runs[0].contestants.len(), 2);
@@ -2518,5 +2584,112 @@ mod tests {
             )
             .unwrap();
         assert!(!Path::new(&wt2.worktree.path).exists());
+    }
+
+    #[test]
+    fn fan_out_include_report_round_trip_legacy_compat_and_discrepancies() {
+        use crate::worktree_include::{SkippedEntry, WorktreeIncludeReport};
+
+        // Older `fan-out-runs.json` without `worktreeInclude` must load cleanly.
+        let legacy_json = r#"{
+            "runs": [{
+                "id": "r-old",
+                "name": "legacy-run",
+                "repoId": "repo-1",
+                "repoPath": "/tmp/repo",
+                "repoName": "repo",
+                "prompt": "hi",
+                "baseLabel": "main",
+                "baseCommit": "abcdef123456",
+                "createdAtMs": 1700000000000,
+                "contestants": [{
+                    "id": "c1",
+                    "agent": "claude",
+                    "worktreeId": "w1",
+                    "worktreeName": "legacy-claude",
+                    "worktreePath": "/tmp/w1",
+                    "branchName": "legacy-claude"
+                }]
+            }]
+        }"#;
+        let parsed: FanOutStore = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed.runs.len(), 1);
+        assert_eq!(parsed.runs[0].contestants[0].worktree_include, None);
+        assert!(!parsed.runs[0].has_any_include_activity());
+        assert!(parsed.runs[0].include_discrepancies().is_empty());
+
+        // Discrepancy detection: contestant 0 got `.env` + `.env.local`,
+        // contestant 1 only got `.env` (with `.env.local` skipped).
+        let run = FanOutRun {
+            id: "r-new".into(),
+            name: "inc-run".into(),
+            repo_id: "repo-1".into(),
+            repo_path: "/tmp/repo".into(),
+            repo_name: "repo".into(),
+            prompt: "test".into(),
+            base_label: "main".into(),
+            base_commit: "1234567890".into(),
+            created_at_ms: 1_700_000_000_000,
+            kept_worktree_path: None,
+            contestants: vec![
+                FanOutContestant {
+                    id: "c1".into(),
+                    agent: AgentKind::Claude,
+                    model: None,
+                    effort: None,
+                    worktree_id: "w1".into(),
+                    worktree_name: "inc-claude".into(),
+                    worktree_path: "/tmp/w1".into(),
+                    branch_name: "inc-claude".into(),
+                    worktree_identity: None,
+                    agent_id: None,
+                    prepare_error: None,
+                    launch_error: None,
+                    worktree_include: Some(WorktreeIncludeReport {
+                        copied: vec![".env".into(), ".env.local".into()],
+                        skipped: Vec::new(),
+                        skipped_overflow: 0,
+                        limit_reached: None,
+                    }),
+                },
+                FanOutContestant {
+                    id: "c2".into(),
+                    agent: AgentKind::Codex,
+                    model: None,
+                    effort: None,
+                    worktree_id: "w2".into(),
+                    worktree_name: "inc-codex".into(),
+                    worktree_path: "/tmp/w2".into(),
+                    branch_name: "inc-codex".into(),
+                    worktree_identity: None,
+                    agent_id: None,
+                    prepare_error: None,
+                    launch_error: None,
+                    worktree_include: Some(WorktreeIncludeReport {
+                        copied: vec![".env".into()],
+                        skipped: vec![SkippedEntry {
+                            path: ".env.local".into(),
+                            reason: "file disappeared".into(),
+                        }],
+                        skipped_overflow: 0,
+                        limit_reached: None,
+                    }),
+                },
+            ],
+        };
+        assert!(run.has_any_include_activity());
+        assert!(run.missing_include_files(0).is_empty());
+        assert_eq!(run.missing_include_files(1), vec![".env.local".to_owned()]);
+        let disc = run.include_discrepancies();
+        assert_eq!(disc.len(), 1);
+        assert_eq!(disc[0].contestant_id, "c2");
+        assert_eq!(disc[0].missing_files, vec![".env.local".to_owned()]);
+
+        // Round-trip via FanOutStore preserves `worktree_include`.
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path());
+        FanOutStore::append_run(&paths, run.clone()).unwrap();
+        let reloaded = FanOutStore::load(&paths);
+        assert_eq!(reloaded.runs[0], run);
     }
 }

@@ -60,6 +60,7 @@ cargo fmt --all && cargo clippy --workspace --all-targets
 # TEMPEST_UPDATE_FEED=address (file:// works) is where a released build looks for its latest release; `cargo run -p tempest-core --example update_check -- DIR` checks, downloads and verifies the latest into DIR
 # packaging/install.sh is the curl installer (served as gotempest.net/install.sh); try it with TEMPEST_INSTALL_DIR and TEMPEST_BIN_DIR in a scratch folder, never on /Applications
 # TEMPEST_RUN_COMMANDS=vcs-view with TEMPEST_VCS_SELECT=path, TEMPEST_VCS_SPLIT=1 or TEMPEST_VCS_SCOPE=commit|trunk sets up the Git view
+# TEMPEST_VCS_MARKDOWN=1 (Git and jj views) and TEMPEST_REVIEW_MARKDOWN=1 (PR Review) start with Markdown files shown rendered
 ```
 
 Tests can drive the whole app: `app_view/test_support.rs` makes it on a scratch

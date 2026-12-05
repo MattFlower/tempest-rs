@@ -484,6 +484,14 @@ pub struct AppConfig {
     /// in the background for triage-ready PRs waiting on your review.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pr_guide_prebuild: Option<bool>,
+    /// Repositories (`owner/repo`) PR Review leaves out of its lists and
+    /// fetches nothing about.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pr_review_ignored_repos: Option<Vec<String>>,
+    /// Whether PR Review lists only pull requests updated in the last
+    /// week. Off unless `true`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pr_review_recent_only: Option<bool>,
     /// Global cap on concurrently running agents when starting a multi-agent
     /// fan-out run. Defaults to [`crate::fan_out::DEFAULT_MAX_CONCURRENT_AGENTS`].
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -495,6 +503,10 @@ pub struct AppConfig {
     /// What new pull requests are watched for.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pr_defaults: Option<PrDefaultsConfig>,
+    /// When this Mac counts as too busy for a new worktree, which then
+    /// goes to an SSH host that takes work.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub placement: Option<crate::placement::PlacementConfig>,
     /// Top-level keys this version does not interpret, written back as read.
     #[serde(flatten)]
     pub unknown: Map<String, Value>,
@@ -535,9 +547,12 @@ impl Default for AppConfig {
             check_for_updates: None,
             install_updates_on_quit: None,
             pr_guide_prebuild: None,
+            pr_review_ignored_repos: None,
+            pr_review_recent_only: None,
             max_concurrent_agents: None,
             worktree_include_disabled: None,
             pr_defaults: None,
+            placement: None,
             unknown: Map::new(),
         }
     }
@@ -588,9 +603,12 @@ const KNOWN_KEYS: &[&str] = &[
     "checkForUpdates",
     "installUpdatesOnQuit",
     "prGuidePrebuild",
+    "prReviewIgnoredRepos",
+    "prReviewRecentOnly",
     "maxConcurrentAgents",
     "worktreeIncludeDisabled",
     "prDefaults",
+    "placement",
 ];
 
 fn string(object: &Map<String, Value>, key: &str) -> Option<String> {
@@ -831,6 +849,19 @@ pub fn normalize_config(raw: &Value) -> AppConfig {
     config.check_for_updates = boolean(raw, "checkForUpdates");
     config.install_updates_on_quit = boolean(raw, "installUpdatesOnQuit");
     config.pr_guide_prebuild = boolean(raw, "prGuidePrebuild");
+    config.pr_review_ignored_repos =
+        raw.get("prReviewIgnoredRepos").and_then(Value::as_array).map(|items| {
+            let mut unique: Vec<String> = Vec::new();
+            for slug in items.iter().filter_map(Value::as_str).map(str::trim) {
+                if crate::pr::review::repo_key(slug).is_some()
+                    && !unique.iter().any(|seen| seen.eq_ignore_ascii_case(slug))
+                {
+                    unique.push(slug.to_owned());
+                }
+            }
+            unique
+        });
+    config.pr_review_recent_only = boolean(raw, "prReviewRecentOnly");
     config.max_concurrent_agents = raw
         .get("maxConcurrentAgents")
         .and_then(Value::as_u64)
@@ -838,6 +869,8 @@ pub fn normalize_config(raw: &Value) -> AppConfig {
         .filter(|&n| n >= 1);
     config.worktree_include_disabled = boolean(raw, "worktreeIncludeDisabled");
     config.pr_defaults = section(raw, "prDefaults").and_then(normalize_pr_defaults);
+    config.placement =
+        raw.get("placement").and_then(|value| serde_json::from_value(value.clone()).ok());
 
     config.unknown = raw
         .iter()
@@ -1000,6 +1033,23 @@ mod tests {
         assert_eq!(normalized.pi_path, None);
         assert_eq!(normalized.codex_args, None);
         assert_eq!(normalized.sessions_on_quit, None);
+    }
+
+    #[test]
+    fn pr_review_scope_round_trips() {
+        let normalized = normalize_config(&json!({
+            "prReviewIgnoredRepos": ["acme/web", " ACME/Web ", "nope", 5, "o/api", "https://github.com/a/b"],
+            "prReviewRecentOnly": true,
+        }));
+        assert_eq!(
+            normalized.pr_review_ignored_repos,
+            Some(vec!["acme/web".to_owned(), "o/api".to_owned()])
+        );
+        assert_eq!(normalized.pr_review_recent_only, Some(true));
+        let saved = normalized.on_disk();
+        assert_eq!(saved["prReviewIgnoredRepos"], json!(["acme/web", "o/api"]));
+        assert_eq!(saved["prReviewRecentOnly"], json!(true));
+        assert!(normalize_config(&saved).unknown.is_empty());
     }
 
     #[test]

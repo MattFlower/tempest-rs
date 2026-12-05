@@ -20,6 +20,7 @@ mod history_view;
 mod host_fs;
 mod jj_view;
 mod lsp;
+mod markdown_diff_view;
 mod mermaid_render;
 mod native;
 mod palette;

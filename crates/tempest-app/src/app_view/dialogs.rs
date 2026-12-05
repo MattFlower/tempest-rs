@@ -153,6 +153,8 @@ pub(super) struct NewWorktreeFrom {
     pub issues: IssuePickerState,
     pub start_agent: bool,
     pub agent_kind: tempest_core::types::PaneTabKind,
+    /// Where a blank worktree is made, when there is a host it could go to.
+    pub place: Option<super::host_repos::PlaceState>,
 }
 
 pub(super) enum Dialog {
@@ -230,6 +232,13 @@ pub(super) enum Dialog {
     },
     /// A folder on a host to work in.
     AddHostFolder { machine: String, path: Entity<InputState> },
+    /// A new worktree of a repository on a host (its main checkout there).
+    NewHostWorktree {
+        machine: String,
+        repo: String,
+        name: Entity<InputState>,
+        branch: Entity<InputState>,
+    },
     /// The address of an existing pull request, to make it the worktree's.
     LinkPr { worktree: String, url: Entity<InputState> },
     /// The number of a pull request of this repository (or one named in
@@ -317,6 +326,10 @@ impl AppView {
             Dialog::LinkPr { url, .. } => Some(url.clone()),
             Dialog::AddHost { target, .. } => Some(target.clone()),
             Dialog::AddHostFolder { path, .. } => Some(path.clone()),
+            Dialog::NewHostWorktree { name, branch, .. } => {
+                self.submit_on_enter(branch, window, cx);
+                Some(name.clone())
+            }
             Dialog::ReviewPr { number, .. } => Some(number.clone()),
             Dialog::Clone { url, path, .. } => {
                 self.submit_on_enter(path, window, cx);
@@ -604,9 +617,11 @@ impl AppView {
             issues: IssuePickerState::Idle,
             start_agent,
             agent_kind,
+            place: self.initial_place(&repo, cx),
         };
         let dialog = Dialog::New { repo, name, branch, branches: Vec::new(), from };
         self.open_dialog(dialog, window, cx);
+        self.measure_place(cx);
 
         // Fill in the branch list when the VCS answers.
         let Some(manager) = manager else {
@@ -885,6 +900,15 @@ impl AppView {
     }
 
     pub(super) fn submit_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A worktree that is to be made on another machine.
+        if self.dialog.as_ref().is_some_and(|state| !state.busy)
+            && let Some(request) = self.host_worktree_request(cx)
+        {
+            return match request {
+                Ok(request) => self.start_host_worktree(request, window, cx),
+                Err(error) => self.fail_dialog(error, cx),
+            };
+        }
         let Some(manager) = self.core.read(cx).manager.clone() else {
             return;
         };
@@ -1300,6 +1324,8 @@ impl AppView {
                 let (machine, path) = (machine.clone(), path.read(cx).value().trim().to_owned());
                 self.submit_add_host_folder(machine, path, window, cx);
             }
+            // Taken above: it is always made on its host.
+            Dialog::NewHostWorktree { .. } => {}
             Dialog::LinkPr { worktree, url } => {
                 let url = url.read(cx).value().trim().to_owned();
                 // An address, or `owner/repo#12`; kept as the address.
@@ -1801,6 +1827,11 @@ impl AppView {
                                 )
                                 .child(field(branch))
                                 .children(branch_suggestions(branches, typed, branch, cx))
+                                .children(
+                                    from.place
+                                        .as_ref()
+                                        .map(|place| self.render_place(place, busy, cx)),
+                                )
                                 .into_any_element(),
                             "Create",
                         )
@@ -2831,6 +2862,21 @@ impl AppView {
                     .child(field(path))
                     .into_any_element();
                 (format!("Add a Folder on {machine}").into(), body, "Add")
+            }
+            Dialog::NewHostWorktree { machine, repo, name, branch } => {
+                let body = div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(label("Name"))
+                    .child(field(name))
+                    .child(label("Branch"))
+                    .child(field(branch))
+                    .child(div().text_size(px(11.)).text_color(theme::overlay()).child(format!(
+                        "A worktree of {repo}, made by git on {machine}. A new branch takes the worktree's name and starts from the remote's default branch."
+                    )))
+                    .into_any_element();
+                (format!("New Worktree on {machine}").into(), body, "Create")
             }
             Dialog::LinkPr { url, .. } => {
                 let body = div()
@@ -4315,6 +4361,10 @@ impl AppView {
                                 core.forget_run_pane(path, cx);
                             }
                             core.repos = repos;
+                            // Its counterparts on hosts are listed under their hosts again.
+                            if core.host_folders.unlink_local_repo(&repo.path) {
+                                core.save_host_folders(cx);
+                            }
                             let other_views: Vec<_> = core
                                 .windows
                                 .iter()

@@ -59,7 +59,10 @@ fn main() {
         .ok_or_else(|| "no pull request".to_owned()),
         // `worktree` is not used by these two; pass any directory.
         "lists" => {
-            let lists = tempest_core::pr::review::fetch_lists(&tools);
+            let lists = tempest_core::pr::review::fetch_lists(
+                &tools,
+                &tempest_core::pr::review::ListScope::default(),
+            );
             let line = |name: &str, prs: &[tempest_core::pr::review::ListedPr]| {
                 let titles: Vec<String> = prs
                     .iter()

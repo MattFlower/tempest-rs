@@ -22,6 +22,7 @@ mod fan_out;
 mod files;
 mod find;
 mod history;
+mod host_repos;
 mod hosts;
 #[cfg(test)]
 mod language_tests;
@@ -3877,6 +3878,17 @@ impl AppView {
             for worktree in shown {
                 list = list.child(self.render_worktree_row(worktree, cx));
             }
+            // The same project's worktrees on other machines, with its own.
+            let on_hosts: Vec<_> = {
+                let kept = &self.core.read(cx).host_folders;
+                kept.repos_linked_to(&repo.path)
+                    .flat_map(|there| kept.worktrees_of(there))
+                    .cloned()
+                    .collect()
+            };
+            for folder in &on_hosts {
+                list = list.child(self.render_host_folder(folder, true, px(26.), cx));
+            }
             if hidden.is_empty() {
                 continue;
             }
@@ -4906,7 +4918,7 @@ fn tree_without_tab(tree: &PaneNode, pane_id: &str, tab_id: &str) -> PaneNode {
     })
 }
 
-/// A tree without the Code Review (`PrDashboard`) tabs an earlier build
+/// A tree without the PR Review (`PrDashboard`) tabs an earlier build
 /// kept: PR Review covers the window now, and is not a tab.
 fn without_pr_review_tabs(mut tree: PaneNode) -> PaneNode {
     loop {

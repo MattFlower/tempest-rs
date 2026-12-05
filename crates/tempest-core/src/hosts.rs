@@ -670,6 +670,15 @@ pub struct HostFolder {
     pub path: String,
     /// What the sidebar calls it.
     pub name: String,
+    /// The repository there that this is a working copy of: the path of
+    /// its main checkout on that machine (this folder's own path when it
+    /// is the main checkout). None for a plain folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    /// The branch it had out when the machine was last asked, for the
+    /// sidebar while the machine is out of reach.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
 }
 
 impl HostFolder {
@@ -677,6 +686,46 @@ impl HostFolder {
     pub fn worktree_path(&self) -> String {
         host_path(&self.machine, &self.path).unwrap_or_default()
     }
+
+    /// Whether this is the main checkout of its repository, which is
+    /// never removed from the machine by Tempest.
+    pub fn is_main_checkout(&self) -> bool {
+        self.repo.as_deref() == Some(self.path.as_str())
+    }
+}
+
+/// A repository on another machine: its main checkout, whose worktrees
+/// are folders with [`HostFolder::repo`] naming it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostRepo {
+    /// herdr-core's name for the machine.
+    pub machine: String,
+    /// Absolute path of the main checkout there.
+    pub path: String,
+    /// What the sidebar calls it.
+    pub name: String,
+    /// The repository on this Mac that it is the same project as (its
+    /// path here), so that its worktrees are listed with that
+    /// repository's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_repo: Option<String>,
+    /// Where it was cloned from, as the machine's git says (`origin`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    /// Whether Tempest made the clone, rather than being shown one that
+    /// was there.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub managed: bool,
+}
+
+/// A working copy a machine's git lists for a repository.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListedHostWorktree {
+    /// Absolute path there.
+    pub path: String,
+    /// The branch it has out; none when detached.
+    pub branch: Option<String>,
 }
 
 /// Per-host preferences stored in `hosts.json` (never secrets or passwords).
@@ -688,6 +737,11 @@ pub struct HostSettings {
     /// `false` so no secret leaves this Mac without explicit per-host consent.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub forward_keys: bool,
+    /// Whether a new worktree may be started on this host instead of this
+    /// Mac when the Mac is busy. Off until the user says so: it clones the
+    /// repository there with that machine's own access.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub takes_work: bool,
     /// Exact herdr-core `Machine.target` (SSH destination) approved when
     /// `forward_keys` was enabled, so replacing a machine registration under
     /// the same name with a different target never inherits the old grant.
@@ -701,6 +755,10 @@ pub struct HostSettings {
 #[serde(rename_all = "camelCase", default)]
 pub struct HostFolders {
     pub folders: Vec<HostFolder>,
+    /// The repositories on other machines whose worktrees are among the
+    /// folders.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repos: Vec<HostRepo>,
     /// What tells this installation's terminals on a host from those of
     /// another Tempest that logs in to the same account: it names the
     /// herdr-core session used there. Made when the first host is added.
@@ -723,6 +781,17 @@ impl HostFolders {
             .and_then(|raw| serde_json::from_slice(&raw).ok())
             .unwrap_or_default();
         folders.folders.retain(|folder| host_path(&folder.machine, &folder.path).is_some());
+        folders.repos.retain(|repo| host_path(&repo.machine, &repo.path).is_some());
+        // A worktree whose repository is no longer kept is a plain folder.
+        let repos = folders.repos.clone();
+        for folder in &mut folders.folders {
+            let kept = folder.repo.as_ref().is_some_and(|path| {
+                repos.iter().any(|repo| repo.machine == folder.machine && repo.path == *path)
+            });
+            if !kept {
+                folder.repo = None;
+            }
+        }
         folders.host_settings.retain(|machine, _| is_machine_name(machine));
         folders
     }
@@ -819,9 +888,180 @@ impl HostFolders {
                 machine: machine.to_owned(),
                 path: trimmed.to_owned(),
                 name,
+                repo: None,
+                branch: None,
             });
         }
         Some(worktree)
+    }
+
+    /// Whether new worktrees may be sent to `machine` when this Mac is busy.
+    pub fn takes_work(&self, machine: &str) -> bool {
+        self.host_settings.get(machine).is_some_and(|settings| settings.takes_work)
+    }
+
+    pub fn set_takes_work(&mut self, machine: &str, takes: bool) {
+        if !is_machine_name(machine) {
+            return;
+        }
+        if takes {
+            self.host_settings.entry(machine.to_owned()).or_default().takes_work = true;
+        } else if let Some(settings) = self.host_settings.get_mut(machine) {
+            settings.takes_work = false;
+            if *settings == HostSettings::default() {
+                self.host_settings.remove(machine);
+            }
+        }
+    }
+
+    /// Keep a repository on a machine, by its main checkout. One already
+    /// kept is updated: it keeps its name, and its link to a repository
+    /// here unless a new one is given.
+    pub fn add_repo(&mut self, repo: HostRepo) -> Option<&HostRepo> {
+        host_path(&repo.machine, &repo.path)?;
+        let at = self
+            .repos
+            .iter()
+            .position(|kept| kept.machine == repo.machine && kept.path == repo.path);
+        let at = match at {
+            Some(at) => {
+                let kept = &mut self.repos[at];
+                kept.origin = repo.origin.or(kept.origin.take());
+                kept.local_repo = repo.local_repo.or(kept.local_repo.take());
+                kept.managed |= repo.managed;
+                at
+            }
+            None => {
+                self.repos.push(repo);
+                self.repos.len() - 1
+            }
+        };
+        self.repos.get(at)
+    }
+
+    /// The repository a folder is a working copy of.
+    pub fn repo_of(&self, worktree_path: &str) -> Option<&HostRepo> {
+        let folder = self.find(worktree_path)?;
+        let repo = folder.repo.as_deref()?;
+        self.repo_at(&folder.machine, repo)
+    }
+
+    pub fn repo_at(&self, machine: &str, path: &str) -> Option<&HostRepo> {
+        self.repos.iter().find(|repo| repo.machine == machine && repo.path == path)
+    }
+
+    /// The repositories on other machines that are the same project as
+    /// the one at `local_repo` here.
+    pub fn repos_linked_to<'a>(
+        &'a self,
+        local_repo: &'a str,
+    ) -> impl Iterator<Item = &'a HostRepo> {
+        self.repos.iter().filter(move |repo| repo.local_repo.as_deref() == Some(local_repo))
+    }
+
+    /// The working copies of a repository on a machine, its main checkout
+    /// first.
+    pub fn worktrees_of<'a>(&'a self, repo: &'a HostRepo) -> Vec<&'a HostFolder> {
+        let mut found: Vec<&HostFolder> = self
+            .folders
+            .iter()
+            .filter(|folder| {
+                folder.machine == repo.machine && folder.repo.as_deref() == Some(&repo.path)
+            })
+            .collect();
+        found.sort_by_key(|folder| !folder.is_main_checkout());
+        found
+    }
+
+    /// Make the folders kept for a repository those its machine's git
+    /// lists: new ones are added, ones no longer there are forgotten, and
+    /// branches are brought up to date. Returns the worktree paths that
+    /// were forgotten, and whether anything changed.
+    pub fn sync_worktrees(
+        &mut self,
+        machine: &str,
+        repo_path: &str,
+        listed: &[ListedHostWorktree],
+    ) -> (Vec<String>, bool) {
+        if self.repo_at(machine, repo_path).is_none() {
+            return (Vec::new(), false);
+        }
+        let mut changed = false;
+        let mut gone = Vec::new();
+        self.folders.retain(|folder| {
+            let ours = folder.machine == machine && folder.repo.as_deref() == Some(repo_path);
+            let kept = !ours || listed.iter().any(|worktree| worktree.path == folder.path);
+            if !kept {
+                gone.push(folder.worktree_path());
+                changed = true;
+            }
+            kept
+        });
+        for worktree in listed {
+            if host_path(machine, &worktree.path).is_none() {
+                continue;
+            }
+            let at = self
+                .folders
+                .iter()
+                .position(|folder| folder.machine == machine && folder.path == worktree.path);
+            match at {
+                Some(at) => {
+                    let folder = &mut self.folders[at];
+                    if folder.repo.as_deref() != Some(repo_path) || folder.branch != worktree.branch
+                    {
+                        folder.repo = Some(repo_path.to_owned());
+                        folder.branch.clone_from(&worktree.branch);
+                        changed = true;
+                    }
+                }
+                None => {
+                    let name = worktree
+                        .path
+                        .rsplit('/')
+                        .find(|part| !part.is_empty())
+                        .unwrap_or("/")
+                        .to_owned();
+                    self.folders.push(HostFolder {
+                        machine: machine.to_owned(),
+                        path: worktree.path.clone(),
+                        name,
+                        repo: Some(repo_path.to_owned()),
+                        branch: worktree.branch.clone(),
+                    });
+                    changed = true;
+                }
+            }
+        }
+        (gone, changed)
+    }
+
+    /// Stop keeping a repository; its working copies leave with it.
+    /// Returns their worktree paths. Nothing on the machine is touched.
+    pub fn remove_repo(&mut self, machine: &str, repo_path: &str) -> Vec<String> {
+        self.repos.retain(|repo| !(repo.machine == machine && repo.path == repo_path));
+        let mut gone = Vec::new();
+        self.folders.retain(|folder| {
+            let ours = folder.machine == machine && folder.repo.as_deref() == Some(repo_path);
+            if ours {
+                gone.push(folder.worktree_path());
+            }
+            !ours
+        });
+        gone
+    }
+
+    /// Forget the link to a repository here, when that repository is
+    /// removed from Tempest.
+    pub fn unlink_local_repo(&mut self, local_repo: &str) -> bool {
+        let mut changed = false;
+        for repo in &mut self.repos {
+            if repo.local_repo.as_deref() == Some(local_repo) {
+                repo.local_repo = None;
+                changed = true;
+            }
+        }
+        changed
     }
 
     pub fn remove(&mut self, worktree_path: &str) {
@@ -833,6 +1073,7 @@ impl HostFolders {
     /// `forward_keys`.
     pub fn remove_machine(&mut self, machine: &str) {
         self.folders.retain(|folder| folder.machine != machine);
+        self.repos.retain(|repo| repo.machine != machine);
         self.host_settings.remove(machine);
     }
 
@@ -2091,5 +2332,94 @@ mod tests {
                 "unreadable sessions subtree must exit 2, not 1 (confirmed miss)"
             );
         }
+    }
+
+    #[test]
+    fn a_repository_on_a_host_keeps_its_worktrees_as_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path().to_path_buf());
+        let mut kept = HostFolders::default();
+        // A plain folder, added before the repository was known.
+        kept.add("box", "/srv/app");
+        kept.add("box", "/srv/notes");
+        let repo = HostRepo {
+            machine: "box".into(),
+            path: "/srv/app".into(),
+            name: "app".into(),
+            local_repo: Some("/Users/me/code/app".into()),
+            origin: Some("git@example.com:team/app.git".into()),
+            managed: false,
+        };
+        assert!(kept.add_repo(repo.clone()).is_some());
+        let listed = |paths: &[(&str, Option<&str>)]| -> Vec<ListedHostWorktree> {
+            paths
+                .iter()
+                .map(|(path, branch)| ListedHostWorktree {
+                    path: (*path).to_owned(),
+                    branch: branch.map(str::to_owned),
+                })
+                .collect()
+        };
+        let (gone, changed) = kept.sync_worktrees(
+            "box",
+            "/srv/app",
+            &listed(&[("/srv/wt/fix", Some("fix")), ("/srv/app", Some("main"))]),
+        );
+        assert!(changed && gone.is_empty());
+        let repo = kept.repo_at("box", "/srv/app").unwrap().clone();
+        let names: Vec<(&str, Option<&str>, bool)> = kept
+            .worktrees_of(&repo)
+            .iter()
+            .map(|folder| {
+                (folder.name.as_str(), folder.branch.as_deref(), folder.is_main_checkout())
+            })
+            .collect();
+        // The main checkout first, and the folder that was there is the same one.
+        assert_eq!(names, vec![("app", Some("main"), true), ("fix", Some("fix"), false)]);
+        assert_eq!(kept.folders.len(), 3);
+        assert_eq!(kept.repo_of("ssh://box/srv/wt/fix").map(|r| r.path.as_str()), Some("/srv/app"));
+        assert_eq!(kept.repo_of("ssh://box/srv/notes"), None);
+        assert_eq!(kept.repos_linked_to("/Users/me/code/app").count(), 1);
+
+        // Asked again with nothing new: nothing changes.
+        let same = listed(&[("/srv/app", Some("main")), ("/srv/wt/fix", Some("fix"))]);
+        assert_eq!(kept.sync_worktrees("box", "/srv/app", &same), (Vec::new(), false));
+        // A worktree removed there leaves; a branch changed there is seen.
+        let (gone, changed) =
+            kept.sync_worktrees("box", "/srv/app", &listed(&[("/srv/app", Some("next"))]));
+        assert_eq!((gone, changed), (vec!["ssh://box/srv/wt/fix".to_owned()], true));
+        // A repository that is not kept is not synced.
+        assert_eq!(kept.sync_worktrees("box", "/srv/other", &same), (Vec::new(), false));
+
+        // Read back as written; adding the same repository again keeps its link.
+        kept.save(&paths).unwrap();
+        assert_eq!(HostFolders::load(&paths), kept);
+        kept.add_repo(HostRepo { local_repo: None, origin: None, managed: true, ..repo.clone() });
+        let again = kept.repo_at("box", "/srv/app").unwrap();
+        assert_eq!(again.local_repo.as_deref(), Some("/Users/me/code/app"));
+        assert!(again.managed && again.origin.is_some());
+
+        // Whether a host takes work is off until said, and goes with the machine.
+        assert!(!kept.takes_work("box"));
+        kept.set_takes_work("box", true);
+        assert!(kept.takes_work("box"));
+        kept.set_takes_work("box", false);
+        assert!(kept.host_settings.is_empty());
+        kept.set_takes_work("box", true);
+
+        assert!(kept.unlink_local_repo("/Users/me/code/app"));
+        assert_eq!(kept.repos_linked_to("/Users/me/code/app").count(), 0);
+        assert_eq!(kept.remove_repo("box", "/srv/app"), vec!["ssh://box/srv/app".to_owned()]);
+        assert_eq!(kept.folders.len(), 1);
+        kept.remove_machine("box");
+        assert!(kept.folders.is_empty() && kept.repos.is_empty() && !kept.takes_work("box"));
+
+        // A worktree whose repository is not in the file is a plain folder.
+        std::fs::write(
+            dir.path().join("hosts.json"),
+            r#"{"folders":[{"machine":"box","path":"/srv/wt/x","name":"x","repo":"/srv/app"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(HostFolders::load(&paths).folders[0].repo, None);
     }
 }

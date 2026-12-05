@@ -571,6 +571,7 @@ impl AppView {
                             prompt,
                             follow_up,
                             fresh,
+                            link_session,
                         } => {
                             let ask = ReviewAsk {
                                 worktree: worktree.clone(),
@@ -580,6 +581,7 @@ impl AppView {
                                 prompt: prompt.clone(),
                                 follow_up: follow_up.clone(),
                                 fresh: *fresh,
+                                link_session: *link_session,
                             };
                             this.ask_about_pr(ask, window, cx);
                         }
@@ -620,6 +622,14 @@ impl AppView {
                         PrReviewEvent::SetGuidePrebuild(enabled) => {
                             this.core.update(cx, |core, cx| {
                                 core.config.pr_guide_prebuild = Some(*enabled);
+                                core.save_config(cx);
+                            });
+                        }
+                        PrReviewEvent::SetListScope { ignored_repos, recent_only } => {
+                            this.core.update(cx, |core, cx| {
+                                core.config.pr_review_ignored_repos =
+                                    (!ignored_repos.is_empty()).then(|| ignored_repos.clone());
+                                core.config.pr_review_recent_only = recent_only.then_some(true);
                                 core.save_config(cx);
                             });
                         }
@@ -797,13 +807,18 @@ pub(super) struct ReviewAsk {
     pub follow_up: String,
     /// Start a new session even if there is one.
     pub fresh: bool,
+    /// Link this session as the pull request's review session so later Ask
+    /// questions continue it; `false` for one-off sessions such as fixing a
+    /// critique finding.
+    pub link_session: bool,
 }
 
 impl AppView {
-    /// Ask an agent about a pull request in its worktree. The session
-    /// PR Review started for it before is sent the question while it
-    /// runs, or resumed with it once its tab has gone; otherwise a new
-    /// session starts, and is remembered for the next question.
+    /// Ask an agent about a pull request in its worktree. When
+    /// `ask.link_session` is set, the session PR Review started for it
+    /// before is sent the question while it runs, or resumed with it once
+    /// its tab has gone; otherwise a new session starts, and is remembered
+    /// for the next question only when `ask.link_session` is set.
     pub(super) fn ask_about_pr(
         &mut self,
         ask: ReviewAsk,
@@ -812,7 +827,7 @@ impl AppView {
     ) {
         self.set_pr_review_open(false, window, cx);
         self.select_worktree(&ask.worktree, window, cx);
-        let link = (!ask.fresh)
+        let link = (!ask.fresh && ask.link_session)
             .then(|| {
                 self.core.read(cx).review_sessions.find(&ask.pr, ask.kind, &ask.worktree).cloned()
             })
@@ -839,15 +854,17 @@ impl AppView {
         tab.session_id = resumed.clone();
         self.core.update(cx, |core, cx| {
             core.first_prompts.insert((ask.worktree.clone(), terminal.clone()), first);
-            core.review_sessions.link(
-                &ask.pr,
-                ask.kind,
-                &ask.worktree,
-                &terminal,
-                resumed,
-                now_ms(),
-            );
-            core.save_review_sessions(cx);
+            if ask.link_session {
+                core.review_sessions.link(
+                    &ask.pr,
+                    ask.kind,
+                    &ask.worktree,
+                    &terminal,
+                    resumed,
+                    now_ms(),
+                );
+                core.save_review_sessions(cx);
+            }
         });
         self.add_tab(&pane_id, tab, window, cx);
     }
@@ -1196,6 +1213,7 @@ mod tests {
                 prompt: "Review pull request #1 carefully.".to_owned(),
                 follow_up: "Review pull request #1 carefully.".to_owned(),
                 fresh: false,
+                link_session: true,
             });
         });
 
@@ -1244,6 +1262,94 @@ mod tests {
         });
     }
 
+    #[gpui_kit::test]
+    fn unlinked_critique_fix_session_does_not_replace_pr_review_session(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let worktree = scratch.worktree.clone();
+        let (claude, captured) = standin_claude(&scratch.config);
+
+        view.update_in(cx, |app, window, cx| {
+            app.core.update(cx, |core, _| {
+                core.config.gh_path = Some("/usr/bin/false".to_owned());
+                core.config.claude_path = Some(claude);
+            });
+            app.set_pr_review_open(true, window, cx);
+            app.sync_pr_review(window, cx);
+        });
+        let review = view.read_with(cx, |app, _| app.pr_review.clone().expect("review view"));
+
+        // With no existing Ask link: starting a fix session leaves the PR unlinked.
+        review.update(cx, |_, cx| {
+            cx.emit(crate::pr_review_view::PrReviewEvent::AskAgent {
+                worktree: worktree.clone(),
+                kind: PaneTabKind::Claude,
+                label: "PR #1 fix".to_owned(),
+                pr: "me/project#1".to_owned(),
+                prompt: "Fix finding on PR #1.".to_owned(),
+                follow_up: String::new(),
+                fresh: true,
+                link_session: false,
+            });
+        });
+        eventually(cx, "fix tab opened with its prompt", |_| {
+            std::fs::read_to_string(&captured)
+                .is_ok_and(|text| text.contains("Fix finding on PR #1."))
+        });
+        view.read_with(cx, |app, cx| {
+            assert!(
+                app.core
+                    .read(cx)
+                    .review_sessions
+                    .find("me/project#1", PaneTabKind::Claude, &worktree)
+                    .is_none(),
+                "a fix session must not create a PR review-session link"
+            );
+        });
+
+        // With an existing Ask link: starting a fix session leaves the PR's
+        // review-session link intact so later Ask questions still go there.
+        let recorder = Arc::new(Recorder::default());
+        running_review_session(&view, &worktree, &recorder, cx);
+        std::fs::remove_file(&captured).unwrap();
+        view.update_in(cx, |app, window, cx| {
+            app.ask_about_pr(
+                ReviewAsk {
+                    worktree: worktree.clone(),
+                    kind: PaneTabKind::Claude,
+                    label: "PR #7 fix".to_owned(),
+                    pr: "me/project#7".to_owned(),
+                    prompt: "Fix finding on PR #7.".to_owned(),
+                    follow_up: String::new(),
+                    fresh: true,
+                    link_session: false,
+                },
+                window,
+                cx,
+            );
+        });
+        eventually(cx, "PR #7 fix tab started with its prompt", |_| {
+            std::fs::read_to_string(&captured)
+                .is_ok_and(|text| text.contains("Fix finding on PR #7."))
+        });
+        view.read_with(cx, |app, cx| {
+            let link = app
+                .core
+                .read(cx)
+                .review_sessions
+                .find("me/project#7", PaneTabKind::Claude, &worktree)
+                .expect("existing PR review link is preserved");
+            assert_eq!(link.terminal_id, "review-claude");
+            assert_eq!(link.session_id.as_deref(), Some("sess-7"));
+        });
+
+        // A later non-fresh Ask question still goes to the original review session.
+        view.update_in(cx, |app, window, cx| app.ask_about_pr(ask(&worktree, false), window, cx));
+        eventually(cx, "later Ask still went to the original review session", |_| {
+            recorder.posted.lock().clone()
+                == vec![("review-claude".to_owned(), "Please merge main.".to_owned(), true)]
+        });
+    }
+
     #[derive(Default)]
     struct Recorder {
         posted: parking_lot::Mutex<Vec<(String, String, bool)>>,
@@ -1270,6 +1376,7 @@ mod tests {
             prompt: "You are looking at pull request me/project#7. Please merge main.".to_owned(),
             follow_up: "Please merge main.".to_owned(),
             fresh,
+            link_session: true,
         }
     }
 

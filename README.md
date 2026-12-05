@@ -75,7 +75,9 @@ one's branch, its changes and how its agents are doing.
 
 **Other machines, too.** Add an ssh host, then a folder on it. Its shells and
 agents sit in the sidebar beside your local work. They keep running when the
-connection drops and pick up where they were when it comes back.
+connection drops and pick up where they were when it comes back. A repository
+there has its worktrees listed with your local ones, and when this Mac is
+busy a new worktree can start on a host instead.
 
 ## What's inside
 

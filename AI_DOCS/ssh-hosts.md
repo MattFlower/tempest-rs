@@ -16,11 +16,12 @@ and a terminal there is an ordinary hosted terminal whose address is
 | `tempest-core::host_helpers` | `HostTarget`, `HostHelperPaths`, `HostHelpersStatus`, `PROBE_HOST_HELPERS_SCRIPT`, `resolve_helper_binaries` (local copy / verified release download + SHA-256), chunked staging scripts, remote session-id and `SHOW` label validators | Finding, verifying, and staging `tempest` and `tempest-hook` for remote hosts. |
 | `tempest-core::vcs::git_changes` | `GitHost`, `LocalGit`, `GitChanges::on_host` | Backend-neutral Git operations shared between local worktrees and hosts. |
 | `tempest-app/src/host_fs.rs` | `HostFs`, `RemoteGit`, `probe_host_helpers`, `install_host_helpers`, `fetch_remote_mcp_page`, `prepare_host_agent_launch` | Remote directory listing, symlink-safe create/delete, paged `file.read`/`file.write` with pre-save checksum checks, stat polling, Git execution, helper installation, and host agent preparation over `HcClient` (rebindable across core reconnects). |
-| `tempest-app/src/app_view/hosts.rs` | sidebar section, toolbar, helper banner, dialogs, Settings page (helpers + opt-in Keychain toggle), `host_terminal_for` | The app's side. |
+| `tempest-app/src/app_view/hosts.rs` | sidebar section, toolbar, helper banner, dialogs, Settings page (helpers, opt-in Keychain toggle, which hosts take new worktrees and the busy limits), `host_terminal_for` | The app's side. |
 
 Tempest keeps no list of machines: herdr-core's is the list (`machine.list`,
 asked every three seconds). Tempest keeps only the folders the user added on
-them, in `hosts.json` beside the settings.
+them and the repositories those turned out to be, in `hosts.json` beside
+the settings.
 
 ## A folder on a host is a worktree
 
@@ -37,7 +38,8 @@ On the host Tempest uses an hc session of its own, `tempest-<client id>`
 `hosts.json`). Another Tempest logging in to the same account has another,
 so neither sees nor ends the other's terminals.
 
-Host worktrees are not in `AppView::worktrees` and have no repository.
+Host worktrees are not in `AppView::worktrees` and have no local repository
+(one may have a repository on its host: see the next section).
 Code that looks a worktree up there finds nothing, which is what keeps
 local-only features away from them; `refused_on_host` turns the commands
 that are still local-only (`LOCAL_ONLY`: scripts, pull requests, Find in
@@ -50,6 +52,66 @@ they start: `refresh_scripts`, `find_changed`, the Session panel
 `SessionStateStore::load` drops saved worktrees whose directory is gone; a
 host path is exempt, and goes when the folder is removed
 (`forget_worktree`).
+
+## Repositories and worktrees on a host
+
+A folder on a host that is the top of a Git working copy is kept as a
+repository: `HostRepo` in `hosts.json` (`repos`), named by its main
+checkout, and its working copies are ordinary host folders whose `repo`
+field names it. Everything above still holds for them: they are worktrees
+with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
+
+| Part | Where | Does |
+| --- | --- | --- |
+| `tempest-core::hosts` | `HostRepo`, `HostFolder::{repo, branch}`, `HostFolders::{add_repo, sync_worktrees, worktrees_of, repos_linked_to, remove_repo, takes_work}` | The model. `sync_worktrees` makes the kept folders those git lists. |
+| `tempest-core::host_worktrees` | `HostRunner`, `probe_repo`, `list_worktrees`, `ensure_clone`, `create_worktree`, `remove_worktree`, `run_prepare_script`, `start_worktree`, `normalize_remote_url` | What git is asked on the machine. No UI and no herdr-core: the tests' runner runs the same calls here, against real repositories in a scratch home. |
+| `tempest-core::placement` | `PlacementConfig` (`config.json`, `placement`), `MachineLoad`, `local_load`, `LOAD_SCRIPT` / `parse_load`, `choose` | When a machine is busy, and which host gets the work. |
+| `tempest-app/src/app_view/host_repos.rs` | `HcRunner`, `PlaceState`, `host_worktree_request`, `start_host_worktree`, `sync_host_repos`, `remove_host_worktree`, `remove_host_repo`, `render_host_repo`, `render_place` | The app's side. |
+
+- **Finding them.** `sync_host_repos(machine, probe)` asks each kept
+  repository for `git worktree list --porcelain`. With `probe` (when the
+  line comes up, and when a folder is added) it also asks each plain
+  folder whether it is the top of a working copy (`probe_repo`); one that
+  is becomes a repository, with all of its worktrees. Without `probe` it
+  runs every 30 s for connected machines (`SYNC_EVERY_TICKS`), which is
+  how worktrees made or removed outside Tempest are followed. A listing
+  that fails changes nothing: out of reach is not gone.
+- **Paths are git's.** `probe_repo` reports the main checkout as git names
+  it (`--git-common-dir` without `/.git`), and `create_worktree` and
+  `start_worktree` return paths with links resolved (`pwd -P`), because
+  `git worktree list` does: a home behind a link would otherwise give one
+  folder two names. Bare repositories and submodules are plain folders.
+- **Linking to a repository here.** A host repository whose remote is a
+  local repository's (`normalize_remote_url`: `host/owner/repo`, whichever
+  of the scp, `ssh://` and `https://` forms each side has, read from
+  `remote.<name>.url` as configured rather than as `insteadOf` rewrites
+  it) gets `local_repo`, and is drawn under that repository in the sidebar
+  (`is_linked_host_repo`, `render_host_folder(.., tagged)`), not under
+  Hosts. A path on the machine itself is not a remote two machines share.
+  Removing the local repository clears the link.
+- **Making one.** `start_worktree`: if no checkout is known, clone the
+  local repository's remote to `~/tempest/repos/<name>` with the host's
+  own git and access (a directory already there is used only if it is a
+  main checkout of the same remote); fetch `origin` (a failure is a
+  warning); `git worktree add` under `~/tempest/worktrees/<repo
+  slug>/<name>`, a new branch from the remote's default branch, or an
+  existing branch by name; then the linked local repository's prepare
+  script through the login shell. Nothing of a repository is sent from
+  this Mac, so unpushed commits are not there. herdr-core stops a program
+  without a terminal after 600 s (`NETWORK`), which bounds a clone.
+- **Removing.** A worktree's × deletes it on the host
+  (`git worktree remove`, forced when there are uncommitted changes, which
+  the question says; the branch too if asked), after its tabs are closed.
+  The main checkout's × takes the repository and its worktrees out of the
+  sidebar and touches nothing on the host. A plain folder's × is as before.
+- **Placement.** The New Worktree dialog (Blank mode, Git repositories, a
+  connected host) carries a `PlaceState`: Automatic, This Mac, or a host.
+  `measure_place` reads this Mac's load (`getloadavg`) and each host's
+  (`LOAD_SCRIPT` over `machine.exec`), with the count of agents whose
+  status is `working` on each. Automatic is `placement::choose`: here
+  unless this Mac is over a limit and a host with `takesWork` is under
+  both, then the one with the least load for each core.
+  `host_worktree_request` is what `submit_dialog` consults first.
 
 ## Files, editor and Git over herdr-core
 
@@ -319,8 +381,14 @@ loop --session tempest3-smoke-far`, write a `hosts.json` naming a folder on
 ## Not built
 
 From the design agreed for tempest2's `ssh-remotes` workspace (its
-`AI_DOCS/ssh-hosts.md`): managed clones and real worktrees on hosts, Find in
-Files, jj view, external formatters and LSP over the line, scripts and pull
-requests for host folders, a machine pool with automatic placement, moving
-a session between machines, port forwarding into browser panes, history and
-AI Context for host sessions.
+`AI_DOCS/ssh-hosts.md`): Find in Files, jj view, external formatters and LSP
+over the line, scripts and pull requests for host folders, moving a session
+between machines, port forwarding into browser panes, history and AI
+Context for host sessions.
+
+Of worktrees on hosts and placement, which are built: the command line and
+the MCP tools still make worktrees on this Mac only (`create_worktree`,
+`list_worktrees`, `launch_agent` from the Mac do not know host worktrees),
+as do From Issue, From PR, fan-out runs and Scheduled Work; `.worktreeinclude`
+and archive scripts are not run on a host; titles, hiding and the Worktree
+Manager do not cover host worktrees; Jujutsu repositories are not placed.

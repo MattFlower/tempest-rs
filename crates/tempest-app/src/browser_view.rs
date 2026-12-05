@@ -183,6 +183,15 @@ pub(crate) enum PageEvent {
         reason: String,
         navigation: u64,
     },
+    /// Compiling a `WKContentRuleList` failed on a confined host tab; when
+    /// `dispose_page` is true (cached `DENY_ALL_RULE_LIST` unavailable), the
+    /// owner synchronously detaches and disposes of the live `WKWebView`.
+    ConfinementCompileFailed {
+        url: String,
+        reason: String,
+        navigation: u64,
+        dispose_page: bool,
+    },
     /// A JS `alert`/`confirm`/`prompt` was auto-dismissed on an agent tab.
     JsDialog {
         kind: &'static str,
@@ -1145,22 +1154,86 @@ impl BrowserView {
     /// Explicit human navigation submitted via the address bar (`Enter`).
     ///
     /// Unlike page-originated navigations (such as `target="_blank"` or
-    /// `window.open` routed through `go()`), typing a non-loopback URL into an
-    /// ordinary host tab explicitly releases worktree loopback confinement.
-    fn navigate_from_address_bar(
+    /// `window.open` routed through `go()`), typing a valid, navigable
+    /// non-loopback URL into an ordinary host tab explicitly releases worktree
+    /// loopback confinement AFTER validating the destination and synchronously
+    /// disposing of the old confined `WKWebView` so the old forwarded document
+    /// never executes unrestricted.
+    pub(crate) fn navigate_from_address_bar(
         &mut self,
         url: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let trimmed = url.trim();
+        let confined_file = self.confined_file_url.borrow().clone();
+        let valid_unrestricted_dest = !trimmed.is_empty()
+            && is_navigable(trimmed)
+            && page_may_go_to_confined(trimmed, confined_file.as_deref())
+            && !trimmed.eq_ignore_ascii_case("about:blank")
+            && parse_loopback_url(trimmed).is_none();
         if !self.control.is_isolated_agent_tab()
             && self.confined_to_worktree
-            && parse_loopback_url(url).is_none()
-            && !url.trim().eq_ignore_ascii_case("about:blank")
+            && valid_unrestricted_dest
         {
-            self.set_confined_to_worktree(false);
+            self.release_confinement_with_fresh_page(window, cx);
         }
         self.go_inner(url, None, false, window, cx);
+    }
+
+    /// Synchronously dispose of the old confined `WKWebView` BEFORE lifting
+    /// worktree confinement and spawning a fresh unrestricted `WKWebView`, so
+    /// an already-loaded forwarded document never runs without confinement.
+    fn release_confinement_with_fresh_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.control.is_isolated_agent_tab() && self.host_machine.is_some() {
+            return;
+        }
+        let had_page = self.page.take().is_some();
+        self.confined_to_worktree = false;
+        self.nav_gate.borrow_mut().allowed_loopback_endpoints = None;
+        if had_page {
+            self.navigation.set(self.navigation.get().wrapping_add(1));
+            self.provisional_loading = false;
+            self.state.loading = false;
+            self.committed_url.clear();
+            self.page = self.spawn_page(window, cx);
+            if self.page.is_some() {
+                self.pending_disposed_reload = None;
+                self.sync_overlay_and_gate();
+            } else {
+                self.pending_disposed_reload = Some("about:blank".to_owned());
+            }
+        }
+    }
+
+    /// Fail closed when `WKContentRuleList` compilation fails on a confined
+    /// host tab: if `dispose_page` is true (cached `DENY_ALL_RULE_LIST` was
+    /// unavailable), synchronously detach and dispose of the live `WKWebView`
+    /// while preserving `confined_to_worktree = true`.
+    pub(crate) fn handle_confinement_compile_failure(
+        &mut self,
+        url: String,
+        reason: String,
+        navigation: u64,
+        dispose_page: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.provisional_loading = false;
+        self.state.loading = false;
+        if dispose_page {
+            self.navigation.set(self.navigation.get().wrapping_add(1));
+            self.state.url = "about:blank".to_owned();
+            self.committed_url.clear();
+            let disposed = self.page.take();
+            drop(disposed);
+            self.pending_disposed_reload = Some("about:blank".to_owned());
+        }
+        self.console.push_system_entry(
+            ConsoleLevel::Error,
+            format!("Confinement rule compile failed for {url}: {reason}"),
+        );
+        self.resolve_load_waiters_for(navigation, Err(format!("origin_not_allowed:{reason}")));
+        cx.notify();
     }
 
     /// Synchronously revoke live network access on this tab BEFORE tearing down
@@ -1677,6 +1750,9 @@ impl BrowserView {
                     Err(format!("origin_not_allowed:{reason}")),
                 );
                 cx.notify();
+            }
+            PageEvent::ConfinementCompileFailed { url, reason, navigation, dispose_page } => {
+                self.handle_confinement_compile_failure(url, reason, navigation, dispose_page, cx);
             }
             PageEvent::JsDialog { kind, message } => {
                 self.console.push_system_entry(
@@ -4323,7 +4399,9 @@ impl BrowserView {
                                     .label("Open on This Mac")
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.clear_forward_offer(cx);
-                                        this.set_confined_to_worktree(false);
+                                        if this.confined_to_worktree {
+                                            this.release_confinement_with_fresh_page(window, cx);
+                                        }
                                         this.navigate_direct(&local_url, window, cx);
                                     })),
                             )
@@ -7828,32 +7906,44 @@ mod native {
                             "WebKit returned a nil content rule list.".to_owned()
                         };
                         eprintln!("tempest: WKContentRuleList compile failed: {detail}");
-                        // Fail closed: install cached deny-all list if available and stop loading.
+                        // Fail closed: ONLY replace installed lists when the
+                        // cached deny-all rule list is ready. When unavailable,
+                        // preserve existing rules, stop loading, trigger a
+                        // pre-compile retry, and ask the owner to synchronously
+                        // dispose of the live WKWebView.
                         let deny_all = DENY_ALL_RULE_LIST.with(|slot| slot.borrow().clone());
-                        unsafe {
-                            let configuration: *mut AnyObject =
-                                msg_send![&*web_view, configuration];
-                            if !configuration.is_null() {
-                                let content: *mut AnyObject =
-                                    msg_send![configuration, userContentController];
-                                if !content.is_null() {
-                                    let _: () = msg_send![content, removeAllContentRuleLists];
-                                    if let Some(ref rl) = deny_all {
+                        let dispose_page = if let Some(ref rl) = deny_all {
+                            unsafe {
+                                let configuration: *mut AnyObject =
+                                    msg_send![&*web_view, configuration];
+                                if !configuration.is_null() {
+                                    let content: *mut AnyObject =
+                                        msg_send![configuration, userContentController];
+                                    if !content.is_null() {
+                                        let _: () = msg_send![content, removeAllContentRuleLists];
                                         let _: () = msg_send![content, addContentRuleList: &**rl];
                                     }
                                 }
+                                let _: () = msg_send![&*web_view, stopLoading];
                             }
-                            let _: () = msg_send![&*web_view, stopLoading];
-                        }
+                            false
+                        } else {
+                            ensure_deny_all_rule_list();
+                            unsafe {
+                                let _: () = msg_send![&*web_view, stopLoading];
+                            }
+                            true
+                        };
                         st.failed = true;
                         let failed_url = st.pending_url.take().unwrap_or_default();
                         drop(st);
-                        delegate.tell(PageEvent::OriginBlocked {
+                        delegate.tell(PageEvent::ConfinementCompileFailed {
                             url: failed_url,
                             reason: format!(
                                 "Failed to compile browser confinement rules: {detail}"
                             ),
                             navigation: delegate.ivars().navigations.get(),
+                            dispose_page,
                         });
                         return;
                     }

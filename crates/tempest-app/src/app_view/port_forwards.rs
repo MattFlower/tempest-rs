@@ -1704,7 +1704,9 @@ impl AppCore {
             // Step 3: Publish an AEAD-encrypted ACK with strict CAS version 0.
             // If CAS fails (e.g. pre-existing doc collision/tampering or
             // disconnect), fail closed and do NOT dispatch the browser RPC.
-            let ack_result: Option<(u64, String)> = {
+            // If a non-conflict transport error occurred after the ACK may have
+            // committed, queue a ciphertext-verified cleanup record.
+            let ack_outcome: Result<(u64, String), Option<PendingRemoteRpcCleanup>> = {
                 let host_ack = host.clone();
                 let machine_ack = machine.clone();
                 let target_ack = expected_target.clone();
@@ -1717,7 +1719,7 @@ impl AppCore {
                 cx.background_executor()
                     .spawn(async move {
                         if cancel_ack.load(Ordering::Acquire) {
-                            return None;
+                            return Err(None);
                         }
                         let client = host_ack.client();
                         if !verify_machine_registration_live(
@@ -1726,39 +1728,62 @@ impl AppCore {
                             &target_ack,
                             &id_ack,
                         ) {
-                            return None;
+                            return Err(None);
                         }
-                        let ack_ct = seal_remote_rpc_doc(
+                        let Some(ack_ct) = seal_remote_rpc_doc(
                             &secret_ack,
                             &grant_ack,
                             &req_ack,
                             RemoteRpcDirection::Ack,
                             0,
                             br#"{"status":"ack"}"#,
-                        )?;
+                        ) else {
+                            return Err(None);
+                        };
                         match client.doc_set(
                             Some(&machine_ack),
                             &resp_doc_ack,
                             json!({ "ct": ack_ct }),
                             0,
                         ) {
-                            Ok(ver) => Some((ver, ack_ct)),
+                            Ok(ver) => Ok((ver, ack_ct)),
                             Err(err) => {
                                 eprintln!(
                                     "tempest: remote browser RPC ACK CAS failed (failing closed): {err}"
                                 );
-                                None
+                                let msg = err.to_string().to_ascii_lowercase();
+                                let uncertain = !msg.contains("conflict") && !msg.contains("version");
+                                Err(uncertain.then(|| PendingRemoteRpcCleanup {
+                                    machine: machine_ack,
+                                    expected_target: target_ack,
+                                    expected_machine_id: id_ack,
+                                    docs: vec![CleanupDocTarget {
+                                        name: resp_doc_ack,
+                                        expected_ver: None,
+                                        expected_ct: Some(ack_ct),
+                                    }],
+                                    created_at: Instant::now(),
+                                    immediate: true,
+                                }))
                             }
                         }
                     })
                     .await
             };
 
-            let Some((ack_ver, ack_ct)) = ack_result else {
-                let _ = this.update(cx, |core, _| {
-                    core.finish_remote_rpc_bookkeeping(&machine, &req_id, &cancelled, None);
-                });
-                return;
+            let (ack_ver, ack_ct) = match ack_outcome {
+                Ok(pair) => pair,
+                Err(uncertain_cleanup) => {
+                    let _ = this.update(cx, |core, _| {
+                        core.finish_remote_rpc_bookkeeping(
+                            &machine,
+                            &req_id,
+                            &cancelled,
+                            uncertain_cleanup,
+                        );
+                    });
+                    return;
+                }
             };
 
             let request =
@@ -2117,7 +2142,15 @@ async fn write_remote_rpc_response(
                     )
                 {
                     for (cname, ver, ct) in written_chunks {
-                        if client.doc_set(Some(&machine), &cname, Value::Null, ver).is_err() {
+                        if cancelled.load(Ordering::Acquire)
+                            || !verify_machine_registration_live(
+                                client,
+                                &machine,
+                                &expected_target,
+                                &expected_machine_id,
+                            )
+                            || client.doc_set(Some(&machine), &cname, Value::Null, ver).is_err()
+                        {
                             stranded.push(CleanupDocTarget {
                                 name: cname,
                                 expected_ver: Some(ver),
@@ -3829,14 +3862,44 @@ mod tests {
         });
 
         // Page-originated navigation (`navigate`, shared by `PageEvent::NewWindow`)
-        // onto a non-loopback URL must NOT release host worktree confinement!
+        // AND empty/rejected address-bar submissions must NEVER release host worktree
+        // confinement on an ordinary forwarded tab!
         view.update_in(cx, |app, window, cx| {
             let b1 = app.core.read(cx).browsers.get(&attached_tab_id).unwrap().clone();
             b1.update(cx, |v, cx| {
+                // Re-attach confinement and test empty / rejected address-bar submits first.
+                v.set_confined_to_worktree(true);
+                v.navigate_from_address_bar("", window, cx);
+                assert!(
+                    v.is_confined_to_worktree(),
+                    "empty address-bar Enter must NEVER release worktree confinement"
+                );
+                v.navigate_from_address_bar("javascript:alert(1)", window, cx);
+                assert!(
+                    v.is_confined_to_worktree(),
+                    "rejected scheme in address bar must NEVER release worktree confinement"
+                );
                 v.navigate("https://example.com/", window, cx);
                 assert!(
                     v.is_confined_to_worktree(),
                     "page-originated navigation must retain worktree confinement on host tabs"
+                );
+                // Confinement rule compile failure without cached deny-all fails closed:
+                // disposes/blanks the previously loaded page while keeping confinement.
+                v.handle_confinement_compile_failure(
+                    "http://127.0.0.1:3000/home".to_owned(),
+                    "simulated compile error".to_owned(),
+                    1,
+                    true,
+                    cx,
+                );
+                assert_eq!(v.url(), "about:blank");
+                assert!(v.is_confined_to_worktree());
+                // Explicit valid non-loopback address-bar navigation releases confinement cleanly.
+                v.navigate_from_address_bar("https://example.com/", window, cx);
+                assert!(
+                    !v.is_confined_to_worktree(),
+                    "valid explicit non-loopback address-bar navigation releases ordinary host tab confinement"
                 );
             });
         });

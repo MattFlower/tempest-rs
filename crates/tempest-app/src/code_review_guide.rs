@@ -115,6 +115,15 @@ pub struct NoteCallbacks {
     pub on_rate: Rate,
 }
 
+/// Why "Address in New Session" cannot run when `on_address` is `None`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AddressDisabledReason {
+    /// The pull request is not checked out locally.
+    NotCheckedOut,
+    /// The local checkout is behind the pull request's latest commit.
+    CheckoutBehind,
+}
+
 #[derive(Clone)]
 pub struct PostPassCallbacks {
     pub on_select_tab: SelectTab,
@@ -128,13 +137,31 @@ pub struct PostPassCallbacks {
     /// head, or it is closed).
     pub on_add_to_review: Option<CritiqueAction>,
     /// Start an agent in the pull request's worktree to address a finding;
-    /// `None` until the pull request is checked out.
+    /// `None` until the pull request is checked out and up to date.
     pub on_address: Option<CritiqueAction>,
+    /// Why `on_address` is disabled when it is `None`.
+    pub address_disabled: Option<AddressDisabledReason>,
     /// The agent `on_address` starts, as it is named.
     pub address_agent: SharedString,
 }
 
 // --- Rules the components follow (kept pure, so they are tested) ---
+
+/// Tooltip for the "Address in New Session" button on a critique finding.
+pub fn address_critique_tooltip(agent: &str, disabled: Option<AddressDisabledReason>) -> String {
+    match disabled {
+        None => format!(
+            "Starts a new {agent} session in the pull request's worktree to check and fix this"
+        ),
+        Some(AddressDisabledReason::NotCheckedOut) => {
+            "Check out the pull request to have an agent address this".to_owned()
+        }
+        Some(AddressDisabledReason::CheckoutBehind) => {
+            "This checkout is behind the pull request — update it before having an agent address this"
+                .to_owned()
+        }
+    }
+}
 
 /// Whether the guide was built for a commit other than the PR's head. An
 /// unknown head (empty) is never stale.
@@ -1432,17 +1459,17 @@ fn critique_actions(
     let review_tip = if callbacks.on_add_to_review.is_some() {
         "Opens a review comment with this finding, to edit and add to your review"
     } else {
-        "Comments can be left only on the pull request's latest commit while it is open"
+        "Comments can be left only while the pull request is open"
     };
-    let address_tip: SharedString = if callbacks.on_address.is_some() {
-        format!(
-            "Starts a new {} session in the pull request's worktree to check and fix this",
-            callbacks.address_agent
-        )
-        .into()
-    } else {
-        "Check out the pull request to have an agent address this".into()
-    };
+    let address_tip: SharedString = address_critique_tooltip(
+        &callbacks.address_agent,
+        if callbacks.on_address.is_some() {
+            None
+        } else {
+            Some(callbacks.address_disabled.unwrap_or(AddressDisabledReason::NotCheckedOut))
+        },
+    )
+    .into();
     let add = callbacks.on_add_to_review.clone();
     let address = callbacks.on_address.clone();
     let (for_add, for_address) = (finding.clone(), finding.clone());
@@ -1702,6 +1729,21 @@ mod tests {
         assert!(!is_stale(&guide, ""));
         assert!(!is_stale(&guide, "abc"));
         assert!(is_stale(&guide, "def"));
+    }
+
+    #[test]
+    fn address_critique_tooltip_explains_when_disabled() {
+        assert!(address_critique_tooltip("Claude", None).contains("Starts a new Claude session"));
+        assert!(
+            address_critique_tooltip("Claude", Some(AddressDisabledReason::NotCheckedOut))
+                .contains("Check out the pull request")
+        );
+        let behind =
+            address_critique_tooltip("Claude", Some(AddressDisabledReason::CheckoutBehind));
+        assert!(
+            behind.contains("behind the pull request") && behind.contains("update"),
+            "{behind}"
+        );
     }
 
     #[test]

@@ -1,6 +1,6 @@
 {
   "type": "worktrees",
-  "seq": 9,
+  "seq": 11,
   "worktrees": [
     {
       "id": "repo-1",
@@ -8,7 +8,9 @@
       "path": "/Users/demo/code/app",
       "repoId": "repo-1",
       "repoName": "app",
-      "status": "needsInput"
+      "status": "needsInput",
+      "host": null,
+      "hidden": false
     }
   ]
 }

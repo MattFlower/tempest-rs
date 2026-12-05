@@ -46,7 +46,7 @@ come first.
    - The phone app vendors the schema and fixtures at a pinned Tempest
      version, and its tests decode every one.
 7. **Phone-shaped, not herdr-shaped.**
-   - The API speaks of worktrees, agents and their status.
+   - The API speaks of worktrees, agents, terminals and their status.
    - The status is worked out on the Mac (`tempest-companion/src/model.rs`,
      using `tempest-core::attention::Activity::from_report`, the rule the
      sidebar's dots use). No phone ever reads a herdr-core label.
@@ -346,6 +346,7 @@ All replies are JSON. Times are milliseconds since 1970.
 | `POST /v1/auth/session` | no (a signature) | Takes `SessionRequest`; a session token | `SessionReply` |
 | `GET /v1/worktrees` | yes | `{ "worktrees": [Worktree] }` | `WorktreeList` |
 | `GET /v1/agents` | yes | `{ "agents": [Agent] }` | `AgentList` |
+| `GET /v1/terminals` | yes | `{ "terminals": [Terminal] }` (feature `terminals`) | `TerminalList` |
 | `GET /v1/events` | yes | WebSocket of `Event` messages | `Event` |
 
 Request bodies are JSON (`Content-Type: application/json`), at most
@@ -355,42 +356,92 @@ Request bodies are JSON (`Content-Type: application/json`), at most
 
 ```json
 { "name": "tempest-companion", "version": "0.29.0",
-  "apiVersions": ["v1"], "features": ["worktrees", "agents", "events", "pairing"] }
+  "apiVersions": ["v1"],
+  "features": ["worktrees", "agents", "events", "pairing", "terminals"] }
 ```
 
 An **agent** is a coding-agent terminal of Tempest's (Claude, Codex, Pi,
-Antigravity). Plain shell terminals are not listed yet. Its fields:
+Antigravity). Its fields:
 
 - `id`: the agent id that `tempest agent list` shows.
-- `kind` and `label`.
+- `kind` and `label`. The label is the tab's title as Tempest last saved
+  it, else the one given at launch, else the kind's name.
 - `status`, and `needs` (what a `needsInput` agent waits on, such as
   `permission`).
 - `statusSince`.
+- `reportsStatus` (from 0.34): whether it has reported a status since it
+  started. The sidebar draws no dot for one that has not.
+- `exitCode` (from 0.34): how its program ended, once `exited`, if known.
 - `worktreePath`, plus `worktreeId` and `worktreeName` when Tempest knows
   the worktree.
 - `host`: the SSH host it runs on, or null on this Mac.
 - `parentId` and `createdAt`.
+- `placement` (from 0.34): whether a tab shows it (below).
 
 See `fixtures/agents.json` for a full example.
 
+A **terminal** (from 0.34, feature `terminals`) is any other terminal of
+Tempest's in herdr-core: a shell, or a kind the daemon does not know as an
+agent. It has the agent's fields where they apply (`id`, `label`,
+`status`, `reportsStatus`, `statusSince`, `exitCode`, the worktree fields,
+`host`, `createdAt`, `placement`) and a `kind` string: `shell`, or another
+word to show as a terminal. Its `label` falls back to `Shell`. A shell
+that reports nothing is `idle` with `reportsStatus` false. The Run pane's
+terminals are not in herdr-core and are not listed. See
+`fixtures/terminals.json`.
+
 **Statuses:**
 
-| Status | Meaning |
-|---|---|
-| `working` | Running a turn |
-| `needsInput` | Waiting for the person: a permission prompt or a question |
-| `finishedUnseen` | Finished a turn nobody has looked at (its turn count is past `tempest.seen`) |
-| `idle` | Waiting for a prompt, nothing unseen; also an agent that has reported nothing yet |
-| `exited` | Its program ended; listed until the terminal is removed |
-| *(client only)* `unknown` | Any value the client does not know |
+| Status | Meaning | The sidebar's dot |
+|---|---|---|
+| `working` | Running a turn | green |
+| `needsInput` | Waiting for the person: a permission prompt or a question | red |
+| `finishedUnseen` | Finished a turn nobody has looked at (its turn count is past `tempest.seen`) | blue |
+| `idle` | Waiting for a prompt, nothing unseen; also one that has reported nothing yet (`reportsStatus` false) | grey, none if `reportsStatus` is false |
+| `exited` | Its program ended; listed until the terminal is removed | none |
+| *(client only)* `unknown` | Any value the client does not know | grey |
 
-A **worktree** carries `status`, one status for all its agents: the first
-of `needsInput`, `working`, `finishedUnseen`, `idle`, `exited` that any of
-them has. So it is `working` while any agent still is, and `finishedUnseen`
-only once none is. One exception: Antigravity and Pi never report
-`needsInput` and may be stopped at a prompt while `working`, so their
-`working` comes after `finishedUnseen`. It is null when the worktree has no
-agents.
+The desktop's Attention list (⌘⇧A) is the agents that are `needsInput`,
+then those `finishedUnseen`, each oldest `statusSince` first.
+
+**Placement** says whether Tempest's window has a tab for an agent or
+terminal, as its Session Manager says:
+
+| `placement` | Meaning | Session Manager |
+|---|---|---|
+| `inTab` | A tab shows it | "In a tab" |
+| `noTab` | Running in the background: in a worktree or host folder Tempest has, but no tab shows it. Tempest gives it a tab when that worktree is next opened | "No tab open" |
+| `orphaned` | Nothing in Tempest can show it: its worktree is not one Tempest has, or it ended with no tab | "Orphaned" |
+| null | The daemon could not read Tempest's saved tabs | |
+| *(client only)* unknown | Treat as `noTab` | |
+
+The daemon reads it from the tabs the app saves, `session-state.json` in
+the data folder (main and detached windows alike), looking every quarter
+second. The app saves within half a second of a change, so a tab it opens
+reaches the phone within a second. An agent started from outside the
+window is `noTab` from its first event until the app has given it a tab
+and saved, which is under a second while Tempest is open. While Tempest
+is closed the file holds the tabs it had when it quit, which it shows
+again when it opens, so `inTab` then means a tab will show it, and an
+agent started meanwhile (`tempest agent launch`, Scheduled Work) stays
+`noTab`. The daemon only reads this file; it never writes or moves it.
+
+A **worktree** carries `status`, the dot the sidebar shows beside it
+(`Activity::summary`): over its *running* agents and terminals *that have
+reported a status*, the first of `needsInput`, `working`,
+`finishedUnseen`, `idle` that any of them has. So it is `working` while
+any still is, and `finishedUnseen` only once none is. One exception:
+Antigravity and Pi never report `needsInput` and may be stopped at a
+prompt while `working`, so their `working` comes after `finishedUnseen`.
+It is null when none counts (no dot), and since 0.34 never `exited`.
+`hidden` says whether the user hid it from the sidebar.
+
+**SSH host folders** are worktrees too (from 0.34): `host` names the
+machine, `id` is the folder's path (`ssh://host/path`), `repoId` is
+`ssh://host` and `repoName` the machine's name, so that grouping by
+repository puts each folder under its host, as the sidebar does. Agents
+and terminals there carry that path as `worktreePath` and `worktreeId`.
+The folders come from `hosts.json` in the data folder.
 
 The lists are answered from the daemon's own up-to-date view, not by
 asking herdr-core for each request. While herdr-core is not running,
@@ -403,10 +454,12 @@ sends text messages, one JSON `Event` each, tagged by `type`:
 
 | `type` | Fields | Meaning |
 |---|---|---|
-| `snapshot` | `seq`, `epoch`, `worktrees`, `agents` | Everything as it is now; replaces all the client knew |
+| `snapshot` | `seq`, `epoch`, `worktrees`, `agents`, `terminals` | Everything as it is now; replaces all the client knew. `terminals` is absent from daemons before 0.34 |
 | `agent` | `seq`, `agent` | An agent appeared or changed; replace the one with that `id` |
 | `agentRemoved` | `seq`, `id` | Its terminal was removed |
 | `worktrees` | `seq`, `worktrees` | The worktree list or a worktree's summary changed |
+| `terminal` | `seq`, `terminal` | A terminal appeared or changed; replace the one with that `id` (from 0.34) |
+| `terminalRemoved` | `seq`, `id` | Its terminal was removed (from 0.34) |
 | `heartbeat` | `seq` | Sent every 15 s; `seq` is the last change sent on this connection |
 
 Rules:
@@ -424,6 +477,11 @@ Rules:
 - **A rebuilt view.** When herdr-core restarts or the daemon falls behind
   it, the daemon lists everything again and sends every client a
   `snapshot`.
+- **How soon.** A change herdr-core announces reaches the stream in
+  milliseconds: on a scratch core, an agent's exit within 15 ms, and a
+  launched agent as soon as `tempest agent launch` returns (about
+  150 ms after it was asked). New worktrees are looked for every 10 s;
+  saved tabs and host folders every quarter second.
 - **Messages from the client** are ignored on this stream for now, apart
   from closing it.
 - **The daemon closes the stream with code 4401** when the session it
@@ -562,5 +620,4 @@ These come in later sessions of the mobile plan, as growth:
 - `launch` and `worktree create`;
 - the terminal stream;
 - the notification key and push (session 11);
-- plain terminals in the lists;
 - the daemon's own connection state on the event stream.

@@ -13,7 +13,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tempest_companion::api::{
     AgentList, ChallengeReply, ErrorReply, Event, Hello, PairReply, PairRequest, PairingCode,
-    SessionReply, SessionRequest, WorktreeList,
+    SessionReply, SessionRequest, TerminalList, WorktreeList,
 };
 use tempest_companion::schema;
 use tempest_core::companion::store::{
@@ -76,6 +76,7 @@ fn every_fixture_decodes() {
             "hello.json" => round_trip::<Hello>(&name, &fixture),
             "worktrees.json" => round_trip::<WorktreeList>(&name, &fixture),
             "agents.json" => round_trip::<AgentList>(&name, &fixture),
+            "terminals.json" => round_trip::<TerminalList>(&name, &fixture),
             "pairing-code.json" => round_trip::<PairingCode>(&name, &fixture),
             "pair-request.json" => round_trip::<PairRequest>(&name, &fixture),
             "pair-reply.json" => round_trip::<PairReply>(&name, &fixture),

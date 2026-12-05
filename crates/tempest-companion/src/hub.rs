@@ -2,9 +2,10 @@
 //!
 //! `tempest-hc` blocks, so herdr-core is followed on plain threads: one
 //! holds the event subscription, another looks for new worktrees now and
-//! then. Each change is turned into phone events, numbered, kept in a
-//! short history for resuming, and broadcast. Async code only reads the
-//! hub; it never calls herdr-core.
+//! then, and a third follows the tabs and host folders the app saves.
+//! Each change is turned into phone events, numbered, kept in a short
+//! history for resuming, and broadcast. Async code only reads the hub; it
+//! never calls herdr-core.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
@@ -14,12 +15,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
 use tempest_core::config::{PathResolver, Paths};
+use tempest_core::hosts::{HostFolder, HostFolders};
 use tempest_core::worktree::WorktreeManager;
 use tempest_hc::{HcClient, HcNotice, labels};
 use tokio::sync::broadcast;
 
-use crate::api::{Agent, Event, Worktree};
-use crate::model::{KnownWorktree, Model};
+use crate::api::{Agent, Event, Terminal, Worktree};
+use crate::model::{KnownWorktree, Model, SavedTabs};
 
 /// How many past events are kept for a phone resuming with `since`.
 const HISTORY: usize = 1024;
@@ -37,6 +39,7 @@ struct State {
     connected: bool,
     seq: u64,
     agents: BTreeMap<String, Agent>,
+    terminals: BTreeMap<String, Terminal>,
     worktrees: Vec<Worktree>,
     history: VecDeque<Event>,
 }
@@ -63,6 +66,7 @@ impl Hub {
                 connected: false,
                 seq: 0,
                 agents: BTreeMap::new(),
+                terminals: BTreeMap::new(),
                 worktrees: Vec::new(),
                 history: VecDeque::new(),
             }),
@@ -86,6 +90,10 @@ impl Hub {
         self.state.lock().agents.values().cloned().collect()
     }
 
+    pub fn terminals(&self) -> Vec<Terminal> {
+        self.state.lock().terminals.values().cloned().collect()
+    }
+
     pub fn worktrees(&self) -> Vec<Worktree> {
         self.state.lock().worktrees.clone()
     }
@@ -106,17 +114,19 @@ impl Hub {
             Some((_, seq)) => {
                 state.history.iter().filter(|event| event.seq() > seq).cloned().collect()
             }
-            None => vec![self.snapshot_of(&state)],
+            None => vec![self.snapshot_of(&state, state.seq)],
         };
         Subscription { backlog, live }
     }
 
-    fn snapshot_of(&self, state: &State) -> Event {
+    /// Everything, as it is now, numbered `seq`.
+    fn snapshot_of(&self, state: &State, seq: u64) -> Event {
         Event::Snapshot {
-            seq: state.seq,
+            seq,
             epoch: self.epoch.clone(),
             worktrees: state.worktrees.clone(),
             agents: state.agents.values().cloned().collect(),
+            terminals: state.terminals.values().cloned().collect(),
         }
     }
 
@@ -135,17 +145,13 @@ impl Hub {
     /// `fresh`, announce it as one snapshot instead (after a resync).
     fn publish(&self, state: &mut State, fresh: bool) {
         let agents = state.model.agents();
-        let worktrees = state.model.worktrees(&agents);
+        let terminals = state.model.plain_terminals();
+        let worktrees = state.model.worktrees(&agents, &terminals);
         if fresh {
             state.agents = agents;
+            state.terminals = terminals;
             state.worktrees = worktrees;
-            let snapshot_seq = state.seq + 1;
-            let snapshot = Event::Snapshot {
-                seq: snapshot_seq,
-                epoch: self.epoch.clone(),
-                worktrees: state.worktrees.clone(),
-                agents: state.agents.values().cloned().collect(),
-            };
+            let snapshot = self.snapshot_of(state, state.seq + 1);
             self.emit(state, |_| snapshot);
             return;
         }
@@ -159,10 +165,21 @@ impl Hub {
                 self.emit(state, |seq| Event::Agent { seq, agent: agent.clone() });
             }
         }
+        let gone: Vec<String> =
+            state.terminals.keys().filter(|id| !terminals.contains_key(*id)).cloned().collect();
+        for id in gone {
+            self.emit(state, |seq| Event::TerminalRemoved { seq, id: id.clone() });
+        }
+        for (id, terminal) in &terminals {
+            if state.terminals.get(id) != Some(terminal) {
+                self.emit(state, |seq| Event::Terminal { seq, terminal: terminal.clone() });
+            }
+        }
         if worktrees != state.worktrees {
             self.emit(state, |seq| Event::Worktrees { seq, worktrees: worktrees.clone() });
         }
         state.agents = agents;
+        state.terminals = terminals;
         state.worktrees = worktrees;
     }
 
@@ -186,6 +203,14 @@ impl Hub {
     pub fn set_worktrees(&self, worktrees: Vec<KnownWorktree>) {
         let mut state = self.state.lock();
         state.model.set_worktrees(worktrees);
+        self.publish(&mut state, false);
+    }
+
+    /// What the app saved of its tabs, and its folders on SSH hosts.
+    pub fn set_saved(&self, tabs: Option<SavedTabs>, host_folders: &[HostFolder]) {
+        let mut state = self.state.lock();
+        state.model.set_tabs(tabs);
+        state.model.set_host_folders(host_folders);
         self.publish(&mut state, false);
     }
 }
@@ -270,7 +295,35 @@ pub fn known_worktrees(paths: &Paths) -> Vec<KnownWorktree> {
                 path: worktree.path,
                 repo_id: repo.id.clone(),
                 repo_name: repo.name.clone(),
+                host: None,
             })
         })
         .collect()
+}
+
+/// Follow the files the app keeps its tabs and host folders in, looking
+/// every `every` for a change (a file's size or time). The app writes its
+/// tabs within half a second of a change, so a short `every` keeps a phone
+/// within a second of the window.
+pub fn follow_saved(hub: Arc<Hub>, paths: Paths, every: Duration) {
+    std::thread::Builder::new()
+        .name("companion-saved".into())
+        .spawn(move || {
+            let tabs_file = paths.session_state_file();
+            let hosts_file = paths.root().join("hosts.json");
+            let stamp = |file: &std::path::Path| {
+                std::fs::metadata(file).ok().map(|meta| (meta.len(), meta.modified().ok()))
+            };
+            let mut last = None;
+            loop {
+                let now = (stamp(&tabs_file), stamp(&hosts_file));
+                if last.as_ref() != Some(&now) {
+                    let tabs = SavedTabs::read(&tabs_file);
+                    hub.set_saved(tabs, &HostFolders::load(&paths).folders);
+                    last = Some(now);
+                }
+                std::thread::sleep(every);
+            }
+        })
+        .expect("start the saved-tabs thread");
 }

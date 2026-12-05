@@ -1,6 +1,6 @@
 {
   "type": "agent",
-  "seq": 17,
+  "seq": 20,
   "agent": {
     "id": "0b6f1d2e-8c4a-4f3b-9e7d-5a2c1b0e9f84",
     "kind": "claude",
@@ -13,6 +13,9 @@
     "worktreeName": "default",
     "host": null,
     "parentId": null,
-    "createdAt": 1796000000000
+    "createdAt": 1796000000000,
+    "placement": "inTab",
+    "exitCode": null,
+    "reportsStatus": false
   }
 }

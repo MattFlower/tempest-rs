@@ -6,7 +6,9 @@
       "path": "/Users/demo/code/app",
       "repoId": "repo-1",
       "repoName": "app",
-      "status": "needsInput"
+      "status": "needsInput",
+      "host": null,
+      "hidden": false
     }
   ]
 }

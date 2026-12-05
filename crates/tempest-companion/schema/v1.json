@@ -15,6 +15,10 @@
       "reply": "#/$defs/AgentList",
       "auth": true
     },
+    "GET /v1/terminals": {
+      "reply": "#/$defs/TerminalList",
+      "auth": true
+    },
     "GET /v1/events": {
       "websocket": true,
       "message": "#/$defs/Event",
@@ -69,7 +73,7 @@
           "items": {
             "type": "string"
           },
-          "description": "What this daemon can do: `worktrees`, `agents`, `events`, and later\nothers. Unknown names are ignored."
+          "description": "What this daemon can do: `worktrees`, `agents`, `events`, `pairing`,\n`terminals` (`GET /v1/terminals`, and terminals in the events), and\nlater others. Unknown names are ignored."
         }
       },
       "required": [
@@ -122,7 +126,20 @@
               "type": "null"
             }
           ],
-          "description": "One status for all its agents: the first of `needsInput`, `working`,\n`finishedUnseen`, `idle`, `exited` that any of them has, except that\n`working` from a kind that never reports `needsInput` (Antigravity,\nPi) comes after `finishedUnseen`; null with no agents."
+          "description": "One status for its terminals, as the dot beside it in Tempest's\nsidebar: the first of `needsInput`, `working`, `finishedUnseen`,\n`idle` that any of its running agents and terminals reports, except\nthat `working` from a kind that never reports `needsInput`\n(Antigravity, Pi) comes after `finishedUnseen`. Only running ones\nthat have reported a status count, so it is never `exited`, and null\nwhen none has (no dot)."
+        },
+        "host": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "For a folder on an SSH host, the machine's name. Such a folder has\nno repository: its `id` is its `path` (`ssh://host/path`), its\n`repoId` is `ssh://host` and its `repoName` the machine's name, so\nthat it sits under its host, as in Tempest's sidebar. Null for a\nworktree on this Mac.",
+          "default": null
+        },
+        "hidden": {
+          "type": "boolean",
+          "description": "Whether the user hid it from Tempest's sidebar.",
+          "default": false
         }
       },
       "required": [
@@ -251,6 +268,35 @@
           "format": "uint64",
           "minimum": 0,
           "description": "When it started, in milliseconds since 1970."
+        },
+        "placement": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Placement"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Whether a tab in Tempest shows it. Null when the daemon could not\nread Tempest's saved tabs; absent from daemons older than\nTempest 0.34.",
+          "default": null
+        },
+        "exitCode": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int32",
+          "description": "How its program ended, once `exited`, if known.",
+          "default": null
+        },
+        "reportsStatus": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "description": "Whether the agent has reported a status since it started. Tempest's\nsidebar draws no dot for one that has not (it is `idle` here). Null\nfrom daemons older than Tempest 0.34.",
+          "default": null
         }
       },
       "required": [
@@ -271,6 +317,136 @@
         "antigravity"
       ],
       "description": "Which coding agent it is. A phone must treat a value it does not know\nas a generic agent, since new kinds may be added."
+    },
+    "Placement": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "inTab",
+          "description": "A tab in Tempest shows it (Session Manager: \"In a tab\")."
+        },
+        {
+          "type": "string",
+          "const": "noTab",
+          "description": "It runs in the background: it is in a worktree Tempest has, but no\ntab shows it. Tempest gives it a tab when that worktree is next\nopened (Session Manager: \"No tab open\")."
+        },
+        {
+          "type": "string",
+          "const": "orphaned",
+          "description": "Nothing in Tempest can show it: its worktree is not one Tempest has,\nor it has ended with no tab (Session Manager: \"Orphaned\")."
+        }
+      ],
+      "description": "Whether Tempest's window has a tab for a terminal, as its Session\nManager says. A phone must treat a value it does not know as `noTab`,\nsince new values may be added.\n\nThe daemon reads this from the tabs Tempest saves in its data folder\n(`session-state.json`), which the app rewrites within about a second of\nany change. While Tempest is closed, the file holds the tabs it had when\nit quit, which it shows again when it opens: so `inTab` then means a tab\nwill show it."
+    },
+    "TerminalList": {
+      "type": "object",
+      "properties": {
+        "terminals": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Terminal"
+          }
+        }
+      },
+      "required": [
+        "terminals"
+      ],
+      "description": "`GET /v1/terminals`: Tempest's terminals that run no coding agent."
+    },
+    "Terminal": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "The terminal's id, the one Tempest's tab refers to it by. Stable for\nthe terminal's life."
+        },
+        "kind": {
+          "type": "string",
+          "description": "`shell` for a shell. Other words may appear; show them as a\nterminal."
+        },
+        "label": {
+          "type": "string",
+          "description": "The tab's title in Tempest, as it was last saved, or `Shell`."
+        },
+        "status": {
+          "$ref": "#/$defs/AgentStatus",
+          "description": "`exited` once its program has ended; otherwise what the program in\nit reports, by the same rules as an agent's. A shell that reports\nnothing is `idle`, and has no dot in Tempest's sidebar\n(`reportsStatus`)."
+        },
+        "reportsStatus": {
+          "type": "boolean",
+          "description": "Whether what runs in it has reported a status. Tempest's sidebar\ndraws a dot only for a terminal that has."
+        },
+        "statusSince": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0,
+          "description": "When `status` last changed, in milliseconds since 1970, if known."
+        },
+        "exitCode": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int32",
+          "description": "How its program ended, once `exited`, if known."
+        },
+        "worktreePath": {
+          "type": "string",
+          "description": "The folder of the worktree it belongs to. On an SSH host, a host\nfolder (`ssh://host/path`)."
+        },
+        "worktreeId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The worktree's id, when Tempest knows the worktree."
+        },
+        "worktreeName": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "host": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The machine it runs on, for a terminal on an SSH host; null on this\nMac."
+        },
+        "createdAt": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0,
+          "description": "When it started, in milliseconds since 1970."
+        },
+        "placement": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Placement"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Whether a tab in Tempest shows it. Null when the daemon could not\nread Tempest's saved tabs."
+        }
+      },
+      "required": [
+        "id",
+        "kind",
+        "label",
+        "status",
+        "reportsStatus",
+        "worktreePath"
+      ],
+      "description": "A terminal of Tempest's that runs no coding agent: a shell, or a kind\nof terminal this daemon does not know as an agent. Its id never names\nan agent."
     },
     "Event": {
       "oneOf": [
@@ -301,6 +477,14 @@
               "items": {
                 "$ref": "#/$defs/Agent"
               }
+            },
+            "terminals": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/Terminal"
+              },
+              "description": "Absent from daemons that do not offer `terminals`.",
+              "default": []
             }
           },
           "required": [
@@ -383,6 +567,52 @@
             "worktrees"
           ],
           "description": "The list of worktrees changed (or their summaries did)."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "terminal"
+            },
+            "seq": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "terminal": {
+              "$ref": "#/$defs/Terminal"
+            }
+          },
+          "required": [
+            "type",
+            "seq",
+            "terminal"
+          ],
+          "description": "A terminal appeared or changed. Replace any terminal with the same id."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "terminalRemoved"
+            },
+            "seq": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "seq",
+            "id"
+          ],
+          "description": "A terminal was removed."
         },
         {
           "type": "object",

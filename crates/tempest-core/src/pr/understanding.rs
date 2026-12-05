@@ -220,11 +220,10 @@ impl ReviewAgentKind {
         }
     }
 
-    /// The Keychain variables the user gives this agent. Claude has no
-    /// such setting (it signs in on its own), so it gets none.
+    /// The Keychain variables the user gives this agent.
     fn env_var_names(self, config: &AppConfig) -> Option<&Vec<String>> {
         match self {
-            Self::Claude => None,
+            Self::Claude => config.claude_env_var_names.as_ref(),
             Self::Codex => config.codex_env_var_names.as_ref(),
             Self::Antigravity => config.antigravity_env_var_names.as_ref(),
         }

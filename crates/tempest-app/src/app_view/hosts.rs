@@ -87,10 +87,14 @@ impl HostHelperUiState {
 /// all agents (names only, never values).
 fn configured_key_names(config: &tempest_core::config::AppConfig) -> Vec<String> {
     let mut names = Vec::new();
-    for list in
-        [&config.codex_env_var_names, &config.pi_env_var_names, &config.antigravity_env_var_names]
-            .into_iter()
-            .flatten()
+    for list in [
+        &config.claude_env_var_names,
+        &config.codex_env_var_names,
+        &config.pi_env_var_names,
+        &config.antigravity_env_var_names,
+    ]
+    .into_iter()
+    .flatten()
     {
         for name in list {
             if !names.contains(name) {

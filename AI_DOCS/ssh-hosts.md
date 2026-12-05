@@ -375,6 +375,14 @@ supervises the user's own `ssh -N -L` to `Machine.target` off the main thread
   passed only in `RunParams.env` (never on the command line or in any file on
   disk), together with `TEMPEST_AGENT_ENV_NAMES` so `tempest` on the host
   strips them before running child tools.
+- **Claude on a macOS host.** Over ssh the host's login Keychain is locked
+  (`security` says "User interaction is not allowed"), so Claude Code falls
+  back to `~/.claude/.credentials.json` there. That file goes stale once the
+  Keychain copy's refresh token rotates, and Claude then reports "Remote
+  managed settings failed to load (authentication rejected (401))". The
+  cure is a `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`) in
+  Settings → Environment → Claude (`claudeEnvVarNames`), forwarded with
+  this checkbox.
 - **Current `herdr-core` (`hc 0.1.22`) transport limit**: Tempest verifies the
   live `Machine.target` and atomic launch-epoch guard immediately before
   dispatching `terminal.run` and before every `machine.exec` stage during helper

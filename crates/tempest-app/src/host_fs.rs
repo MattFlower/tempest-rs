@@ -3387,6 +3387,7 @@ pub fn prepare_host_agent_launch(
         && let Some(secrets) = req.secrets
     {
         let names = match req.kind {
+            "claude" => req.config.claude_env_var_names.as_deref(),
             "codex" => req.config.codex_env_var_names.as_deref(),
             "pi" => req.config.pi_env_var_names.as_deref(),
             "antigravity" => req.config.antigravity_env_var_names.as_deref(),

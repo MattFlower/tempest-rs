@@ -43,7 +43,7 @@ use tempest_core::pr::unified_diff::{DiffFile, parse_unified_diff_raw};
 use tempest_core::time::{now_ms, parse_iso8601};
 use tempest_core::types::PaneTabKind;
 
-use tempest_core::pr::understanding::{CommandRunner, ProcessRunner};
+use tempest_core::pr::understanding::{CommandRunner, CritiqueFinding, ProcessRunner};
 
 use crate::ai_context_view::{self, AiContext, History};
 use crate::code_review_guide::NoteCallbacks;
@@ -80,10 +80,13 @@ pub enum CodeReviewEvent {
     ShowWorktree(String),
     /// Make a worktree for reviewing a pull request of this repository.
     CheckOut { repo_id: String, slug: String, number: u64 },
-    /// Ask an agent in the pull request's worktree. The session already
-    /// started for this pull request (`pr`, as `review_sessions::pr_key`
-    /// makes it) is sent `follow_up`, or resumed with it; a new one, or
-    /// any when `fresh`, is started with `prompt`.
+    /// Ask an agent in the pull request's worktree. When `link_session` is
+    /// true, the session already started for this pull request (`pr`, as
+    /// `review_sessions::pr_key` makes it) is sent `follow_up`, or resumed
+    /// with it, and any new session becomes the pull request's linked
+    /// session. When `fresh` is true a new session always starts with
+    /// `prompt`; when `link_session` is false it neither reuses nor replaces
+    /// the pull request's linked session.
     AskAgent {
         worktree: String,
         kind: PaneTabKind,
@@ -92,6 +95,7 @@ pub enum CodeReviewEvent {
         prompt: String,
         follow_up: String,
         fresh: bool,
+        link_session: bool,
     },
     /// Open a file from the PR's local worktree in Tempest's editor.
     OpenFile { worktree: String, path: String, line: Option<usize> },
@@ -277,8 +281,12 @@ pub struct CodeReviewView {
     show_ai_context: bool,
     /// Active `(pr_slug, file_path, started_at)` for local-only dwell telemetry.
     dwell: Option<(String, String, Instant)>,
-    /// Pending line to scroll to once a target file finishes preparing (e.g. from move jump).
-    pending_scroll_line: Option<(usize, usize)>,
+    /// Pending `(file, line, side)` to scroll to once a target file finishes
+    /// preparing (e.g. from move jump). With no side, the new side's line is
+    /// preferred.
+    pending_scroll_line: Option<(usize, usize, Option<DiffSide>)>,
+    /// A critique finding to add to the review once the diff has loaded.
+    pending_critique: Option<CritiqueFinding>,
     /// Compact bar for jotting beta notes & copying a redacted debrief from a work machine.
     feedback_open: bool,
     feedback_note: Entity<InputState>,
@@ -509,6 +517,7 @@ impl CodeReviewView {
             show_ai_context: false,
             dwell: None,
             pending_scroll_line: None,
+            pending_critique: None,
             feedback_open: false,
             feedback_note,
             review_bar_open: false,
@@ -721,6 +730,7 @@ impl CodeReviewView {
         self.show_ai_context = false;
         self.ai.stale();
         self.pending_scroll_line = None;
+        self.pending_critique = None;
         self.workbench.reset();
         if !self.workbench.agents_resolved {
             self.workbench.agents_resolved = true;
@@ -1514,6 +1524,7 @@ impl CodeReviewView {
                     }
                     Err(error) => {
                         this.diff = Some(Err(error));
+                        this.pending_critique = None;
                     }
                 }
                 this.showing_orphaned = false;
@@ -1528,6 +1539,23 @@ impl CodeReviewView {
                 this.apply_pending_jump(cx);
                 cx.notify();
             });
+            // A critique finding the reviewer added before the diff was
+            // there: add it now (which needs the window, for its text).
+            let window = this
+                .update(cx, |this, _| this.pending_critique.is_some().then_some(this.window))
+                .ok()
+                .flatten();
+            if let Some(window) = window {
+                let _ = cx.update_window(window, |_, window, cx| {
+                    let _ = this.update(cx, |this, cx| {
+                        if matches!(this.diff, Some(Ok(_)))
+                            && let Some(finding) = this.pending_critique.take()
+                        {
+                            this.add_critique_to_review(finding, window, cx);
+                        }
+                    });
+                });
+            }
         })
         .detach();
     }
@@ -1861,7 +1889,7 @@ impl CodeReviewView {
         line: Option<usize>,
         cx: &mut Context<Self>,
     ) {
-        self.pending_scroll_line = line.map(|l| (file_index, l));
+        self.pending_scroll_line = line.map(|l| (file_index, l, None));
         let already_selected =
             matches!(&self.diff, Some(Ok(s)) if !self.showing_orphaned && s.selected == file_index);
         if !already_selected {
@@ -1872,7 +1900,7 @@ impl CodeReviewView {
     }
 
     fn apply_pending_scroll_line(&mut self) {
-        let Some((target_file, target_line)) = self.pending_scroll_line else {
+        let Some((target_file, target_line, side)) = self.pending_scroll_line else {
             return;
         };
         let Some(Ok(shown)) = &self.diff else {
@@ -1882,9 +1910,12 @@ impl CodeReviewView {
             return;
         }
         self.ensure_thread_cache();
-        let item = self
-            .item_for_line_anchor(DiffSide::Right, target_line)
-            .or_else(|| self.item_for_line_anchor(DiffSide::Left, target_line));
+        let item = match side {
+            Some(side) => self.item_for_line_anchor(side, target_line),
+            None => self
+                .item_for_line_anchor(DiffSide::Right, target_line)
+                .or_else(|| self.item_for_line_anchor(DiffSide::Left, target_line)),
+        };
         if let Some(item_ix) = item {
             self.diff_list.scroll_to(ListOffset { item_ix, offset_in_item: px(0.) });
         }
@@ -2433,8 +2464,15 @@ impl CodeReviewView {
                     // Preserve scroll position on theme-only recolouring when
                     // the item count did not change.
                     let expected = this.diff_item_count();
-                    if this.diff_list.item_count() != expected {
+                    let reset = this.diff_list.item_count() != expected;
+                    if reset {
                         this.diff_list.reset(expected);
+                    }
+                    // A comment box opened while the file was preparing
+                    // finds its row now.
+                    this.composer_item = this.resolve_composer_item();
+                    if !reset && let Some(item) = this.composer_item {
+                        this.remeasure_diff_item(item);
                     }
                     this.apply_pending_scroll_line();
                     if this.diff_search_open {
@@ -3229,6 +3267,7 @@ impl CodeReviewView {
                                     prompt,
                                     follow_up,
                                     fresh: this.ask_fresh,
+                                    link_session: true,
                                 });
                             })),
                     );

@@ -1,5 +1,5 @@
 //! Compare Agent Runs: side-by-side view of multi-agent fan-out runs,
-//! covering the window as Worktree Manager and Code Review do.
+//! covering the window as Worktree Manager and PR Review do.
 //!
 //! Diff stats, changed file lists, uncommitted-change checks, and optional
 //! contestant-vs-contestant file diffs all run off the main thread; this view

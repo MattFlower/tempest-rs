@@ -1,4 +1,4 @@
-//! Code Review: the pull requests waiting on the user across GitHub,
+//! PR Review: the pull requests waiting on the user across GitHub,
 //! what each one is, and acting on it (review, merge, mark ready, ask
 //! for a reviewer), all through `gh`.
 //!
@@ -1099,7 +1099,7 @@ pub fn find_local(tools: &Tools, repos: &[LocalRepo], detail: &Detail) -> Option
                     .find(|(_, _, branch)| branch.as_deref().is_some_and(matches_branch))
             })
             .or_else(|| {
-                // Code Review can open before `sidebar_info` has populated each
+                // PR Review can open before `sidebar_info` has populated each
                 // worktree's branch, or `sidebar_info` can hold a jj display
                 // string (markers / multiple bookmarks). Query exact names.
                 repo.worktrees.iter().find(|(_, path, _)| {

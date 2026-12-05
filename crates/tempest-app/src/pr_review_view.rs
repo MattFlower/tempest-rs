@@ -1,4 +1,4 @@
-//! Code Review: the pull requests waiting on the user across GitHub, and
+//! PR Review: the pull requests waiting on the user across GitHub, and
 //! for the one that is chosen its summary, its changes, and the means to
 //! review, merge or hand it on.
 //!
@@ -46,12 +46,12 @@ use tempest_core::types::PaneTabKind;
 use tempest_core::pr::understanding::{CommandRunner, CritiqueFinding, ProcessRunner};
 
 use crate::ai_context_view::{self, AiContext, History};
-use crate::code_review_guide::NoteCallbacks;
 use crate::diff_comments_ui::{
     comment_card_frame, gutter_add_button, gutter_spacer, inline_composer_inner_with_action,
     inline_composer_outer, unplaced_banner,
 };
 use crate::markdown_diff_view;
+use crate::pr_review_guide::NoteCallbacks;
 use crate::theme;
 use crate::vcs_view::{
     DiffScroll, PreparedDiff, PreparedRow, button, file_row, prepare_patch_diff, section,
@@ -73,7 +73,7 @@ const TOAST_TIME: Duration = Duration::from_secs(4);
 /// Minimum time on a file before recording a dwell telemetry event.
 const MIN_DWELL: Duration = Duration::from_millis(500);
 
-pub enum CodeReviewEvent {
+pub enum PrReviewEvent {
     /// Open this address in a browser.
     OpenUrl(String),
     /// Go to the worktree that has the pull request checked out.
@@ -187,7 +187,7 @@ enum InlineComposer {
     Reply { thread_id: String, comment_id: u64 },
 }
 
-pub struct CodeReviewView {
+pub struct PrReviewView {
     tools: Tools,
     paths: Option<Paths>,
     window: AnyWindowHandle,
@@ -313,9 +313,9 @@ pub struct CodeReviewView {
     weak_self: WeakEntity<Self>,
 }
 
-impl EventEmitter<CodeReviewEvent> for CodeReviewView {}
+impl EventEmitter<PrReviewEvent> for PrReviewView {}
 
-impl Focusable for CodeReviewView {
+impl Focusable for PrReviewView {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus.clone()
     }
@@ -384,7 +384,7 @@ enum Typed {
     Reviewer,
 }
 
-impl CodeReviewView {
+impl PrReviewView {
     pub fn new(
         tools: Tools,
         repos: Vec<LocalRepo>,
@@ -568,7 +568,7 @@ impl CodeReviewView {
         self
     }
 
-    /// The sessions started from Code Review, as they now are.
+    /// The sessions started from PR Review, as they now are.
     pub fn set_review_sessions(&mut self, sessions: ReviewSessions, cx: &mut Context<Self>) {
         if self.review_sessions != sessions {
             self.review_sessions = sessions;
@@ -639,7 +639,7 @@ impl CodeReviewView {
         self.config.pr_review_ignored_repos =
             (!ignored_repos.is_empty()).then(|| ignored_repos.clone());
         self.config.pr_review_recent_only = recent_only.then_some(true);
-        cx.emit(CodeReviewEvent::SetListScope { ignored_repos, recent_only });
+        cx.emit(PrReviewEvent::SetListScope { ignored_repos, recent_only });
         self.apply_list_scope(&before, cx);
     }
 
@@ -668,7 +668,7 @@ impl CodeReviewView {
         self.lsp = registry;
     }
 
-    /// Called when the Code Review overlay is hidden; flushes any active dwell timing.
+    /// Called when the PR Review overlay is hidden; flushes any active dwell timing.
     pub fn closed(&mut self, cx: &mut Context<Self>) {
         self.flush_dwell(cx);
     }
@@ -2154,7 +2154,7 @@ impl CodeReviewView {
                 cx,
             );
         }
-        cx.emit(CodeReviewEvent::OpenFile { worktree, path: file.path.clone(), line });
+        cx.emit(PrReviewEvent::OpenFile { worktree, path: file.path.clone(), line });
     }
 
     fn recompute_diff_search(&mut self, cx: &mut Context<Self>) {
@@ -3121,7 +3121,7 @@ impl CodeReviewView {
                         } else {
                             this.maybe_start_prebuild(cx);
                         }
-                        cx.emit(CodeReviewEvent::SetGuidePrebuild(next));
+                        cx.emit(PrReviewEvent::SetGuidePrebuild(next));
                         cx.notify();
                     })),
             )
@@ -3322,7 +3322,7 @@ impl CodeReviewView {
             if let Some(path) = local.worktree_path.clone() {
                 let shown = path.clone();
                 row = row.child(button("review-worktree", "Go to Worktree").on_click(cx.listener(
-                    move |_, _, _, cx| cx.emit(CodeReviewEvent::ShowWorktree(shown.clone())),
+                    move |_, _, _, cx| cx.emit(PrReviewEvent::ShowWorktree(shown.clone())),
                 )));
                 // An agent can be asked once the work is here to look at.
                 let mut ask = div().flex().items_center().gap_2().child(
@@ -3361,7 +3361,7 @@ impl CodeReviewView {
                                     .update(cx, |input, cx| input.set_value("", window, cx));
                                 let prompt = review::agent_prompt(&detail, &question);
                                 let follow_up = review::agent_follow_up(&question);
-                                cx.emit(CodeReviewEvent::AskAgent {
+                                cx.emit(PrReviewEvent::AskAgent {
                                     worktree: worktree.clone(),
                                     kind,
                                     label: format!("PR #{}", detail.number),
@@ -3393,7 +3393,7 @@ impl CodeReviewView {
                 let slug = format!("{}/{}", detail.owner, detail.repo);
                 row = row.child(button("review-check-out", "Check Out").on_click(cx.listener(
                     move |_, _, _, cx| {
-                        cx.emit(CodeReviewEvent::CheckOut {
+                        cx.emit(PrReviewEvent::CheckOut {
                             repo_id: repo_id.clone(),
                             slug: slug.clone(),
                             number,
@@ -3497,9 +3497,10 @@ impl CodeReviewView {
                             .map(|workflow| div().text_color(theme::overlay()).child(workflow)),
                     );
                 if let Some(url) = check.url.clone() {
-                    row = row.cursor_pointer().on_click(cx.listener(move |_, _, _, cx| {
-                        cx.emit(CodeReviewEvent::OpenUrl(url.clone()))
-                    }));
+                    row =
+                        row.cursor_pointer().on_click(cx.listener(move |_, _, _, cx| {
+                            cx.emit(PrReviewEvent::OpenUrl(url.clone()))
+                        }));
                 }
                 checks = checks.child(row);
             }
@@ -5092,9 +5093,10 @@ impl CodeReviewView {
                             .map(|workflow| div().text_color(theme::overlay()).child(workflow)),
                     );
                 if let Some(url) = check.url.clone() {
-                    row = row.cursor_pointer().hover(|s| s.underline()).on_click(cx.listener(
-                        move |_, _, _, cx| cx.emit(CodeReviewEvent::OpenUrl(url.clone())),
-                    ));
+                    row =
+                        row.cursor_pointer().hover(|s| s.underline()).on_click(cx.listener(
+                            move |_, _, _, cx| cx.emit(PrReviewEvent::OpenUrl(url.clone())),
+                        ));
                 }
                 list = list.child(row);
             }
@@ -5350,7 +5352,7 @@ impl CodeReviewView {
                     "review-beta-feedback",
                     IconName::MessageSquare,
                     None,
-                    "Beta feedback about Code Review",
+                    "Beta feedback about PR Review",
                 )
                 .selected(self.feedback_open)
                 .on_click(cx.listener(|this, _, window, cx| {
@@ -5364,9 +5366,11 @@ impl CodeReviewView {
             )
             .child(
                 chrome::tool_button("review-open", IconName::ExternalLink, None, "Open in browser")
-                    .on_click(cx.listener(move |_, _, _, cx| {
-                        cx.emit(CodeReviewEvent::OpenUrl(url.clone()))
-                    })),
+                    .on_click(
+                        cx.listener(move |_, _, _, cx| {
+                            cx.emit(PrReviewEvent::OpenUrl(url.clone()))
+                        }),
+                    ),
             )
             .children(self.render_merge_button(detail, cx))
             .when(open, |row| {
@@ -5533,7 +5537,7 @@ impl CodeReviewView {
     }
 }
 
-impl Render for CodeReviewView {
+impl Render for PrReviewView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_light = theme::is_light();
         if self.theme_light != is_light {
@@ -5623,7 +5627,7 @@ fn scroll_handle_to_edge(handle: &ScrollHandle, bottom: bool) {
 fn render_folded_move_row(
     file_index: usize,
     span: &MovedSpan,
-    view: &WeakEntity<CodeReviewView>,
+    view: &WeakEntity<PrReviewView>,
 ) -> AnyElement {
     let verb = match span.direction {
         MoveDirection::MovedTo => "Moved verbatim →",
@@ -5691,7 +5695,7 @@ struct DiffRenderContext {
     busy: bool,
     h_scroll: f32,
     now: u64,
-    view: WeakEntity<CodeReviewView>,
+    view: WeakEntity<PrReviewView>,
     /// The guide's notes for this file, by the row they sit on.
     notes: Rc<HashMap<usize, Vec<PlacedNote>>>,
     unplaced_notes: Rc<Vec<PlacedNote>>,
@@ -5706,7 +5710,7 @@ fn comment_gutter_button(
     target: InlineComposer,
     item_index: usize,
     active: bool,
-    view: WeakEntity<CodeReviewView>,
+    view: WeakEntity<PrReviewView>,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     gutter_add_button(id, active, false).on_click(move |_, window, cx| {
         let target = target.clone();
@@ -5723,7 +5727,7 @@ fn ask_gutter_button(
     row_index: usize,
     side: DiffSide,
     line: usize,
-    view: WeakEntity<CodeReviewView>,
+    view: WeakEntity<PrReviewView>,
 ) -> AnyElement {
     let id = format!("review-ask-{row_index}-{}", side.as_str());
     let selector = id.clone();
@@ -5768,7 +5772,7 @@ fn note_cards(row_index: usize, ctx: &DiffRenderContext) -> Vec<AnyElement> {
             notes
                 .iter()
                 .map(|(id, note)| {
-                    crate::code_review_guide::render_anchored_note_card(
+                    crate::pr_review_guide::render_anchored_note_card(
                         id.clone(),
                         note,
                         &ctx.note_callbacks,
@@ -5790,7 +5794,7 @@ fn render_unplaced_threads(ctx: &DiffRenderContext) -> AnyElement {
     };
     let mut box_div = unplaced_banner(heading);
     for (id, note) in ctx.unplaced_notes.iter() {
-        box_div = box_div.child(crate::code_review_guide::render_anchored_note_card(
+        box_div = box_div.child(crate::pr_review_guide::render_anchored_note_card(
             id.clone(),
             note,
             &ctx.note_callbacks,
@@ -6321,7 +6325,7 @@ mod tests {
             gh: Tool::new("gh", Some("/nonexistent/gh".into()), resolver),
         };
         let (view, cx) =
-            cx.add_window_view(|window, cx| CodeReviewView::new(tools, Vec::new(), window, cx));
+            cx.add_window_view(|window, cx| PrReviewView::new(tools, Vec::new(), window, cx));
         cx.run_until_parked();
 
         // A new file's patch holds all of it; an edited one needs the rest
@@ -6428,9 +6432,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn code_review_diff_colours_patches_and_scrolls_horizontally(
-        cx: &mut gpui_kit::TestAppContext,
-    ) {
+    fn pr_review_diff_colours_patches_and_scrolls_horizontally(cx: &mut gpui_kit::TestAppContext) {
         use gpui_kit::{Modifiers, ScrollDelta, ScrollEvent, ScrollSource, TouchPhase, point};
         use tempest_core::config::PathResolver;
         use tempest_core::vcs::Tool;
@@ -6443,7 +6445,7 @@ mod tests {
             gh: Tool::new("gh", Some("/nonexistent/gh".into()), resolver),
         };
         let (view, cx) =
-            cx.add_window_view(|window, cx| CodeReviewView::new(tools, Vec::new(), window, cx));
+            cx.add_window_view(|window, cx| PrReviewView::new(tools, Vec::new(), window, cx));
         cx.run_until_parked();
 
         let long_pad = "z".repeat(260);
@@ -6515,7 +6517,7 @@ mod tests {
         cx.run_until_parked();
 
         // File 0 overflows horizontally and scrolls on horizontal wheel.
-        let body = cx.debug_bounds("diff-body").expect("code review diff body drawn");
+        let body = cx.debug_bounds("diff-body").expect("PR review diff body drawn");
         assert!(cx.debug_bounds("diff-h-scrollbar").is_some());
         cx.simulate_event(ScrollEvent {
             position: body.center(),
@@ -6792,7 +6794,7 @@ mod tests {
         };
         let tools = Tools::new(&config, &tempest_core::config::PathResolver::default());
         let (view, cx) = cx.add_window_view(|window, cx| {
-            CodeReviewView::new(tools, Vec::new(), window, cx).with_config(config)
+            PrReviewView::new(tools, Vec::new(), window, cx).with_config(config)
         });
         let numbers = |cx: &mut gpui_kit::VisualTestContext| {
             view.read_with(cx, |view, _| {
@@ -6859,7 +6861,7 @@ mod tests {
         cx.update(gpui_kit::init);
         let gh = FakeGh::new(false);
         let (view, cx) = cx.add_window_view(|window, cx| {
-            CodeReviewView::new(gh.tools.clone(), Vec::new(), window, cx)
+            PrReviewView::new(gh.tools.clone(), Vec::new(), window, cx)
         });
         view.update(cx, |view, cx| {
             view.open_changes(("o".into(), "r".into(), 7), cx);
@@ -6944,7 +6946,7 @@ mod tests {
         cx.update(gpui_kit::init);
         let gh = FakeGh::new(true);
         let (view, cx) = cx.add_window_view(|window, cx| {
-            CodeReviewView::new(gh.tools.clone(), Vec::new(), window, cx)
+            PrReviewView::new(gh.tools.clone(), Vec::new(), window, cx)
         });
         view.update(cx, |view, cx| {
             view.open_changes(("o".into(), "r".into(), 7), cx);
@@ -7019,7 +7021,7 @@ mod tests {
         std::fs::write(&threads_path, threads_json.to_string()).unwrap();
 
         let (view, cx) = cx.add_window_view(|window, cx| {
-            CodeReviewView::new(gh.tools.clone(), Vec::new(), window, cx)
+            PrReviewView::new(gh.tools.clone(), Vec::new(), window, cx)
         });
         view.update(cx, |view, cx| {
             view.side_by_side = true;
@@ -7065,7 +7067,7 @@ mod tests {
         cx.update(gpui_kit::init);
         let gh = FakeGh::new(false);
         let (view, cx) = cx.add_window_view(|window, cx| {
-            CodeReviewView::new(gh.tools.clone(), Vec::new(), window, cx)
+            PrReviewView::new(gh.tools.clone(), Vec::new(), window, cx)
         });
         view.update(cx, |view, cx| {
             view.open_changes(("o".into(), "r".into(), 7), cx);
@@ -7116,7 +7118,7 @@ mod tests {
         cx.update(gpui_kit::init);
         let gh = FakeGh::with_post_delay_ms(200);
         let (view, cx) = cx.add_window_view(|window, cx| {
-            CodeReviewView::new(gh.tools.clone(), Vec::new(), window, cx)
+            PrReviewView::new(gh.tools.clone(), Vec::new(), window, cx)
         });
         view.update(cx, |view, cx| {
             view.open_changes(("o".into(), "r".into(), 7), cx);
@@ -7228,7 +7230,7 @@ mod tests {
         std::fs::write(gh.dir.path().join("threads.json"), threads_json.to_string()).unwrap();
 
         let (view, cx) = cx.add_window_view(|window, cx| {
-            CodeReviewView::new(gh.tools.clone(), Vec::new(), window, cx)
+            PrReviewView::new(gh.tools.clone(), Vec::new(), window, cx)
         });
         view.update(cx, |view, cx| {
             view.open_changes(("o".into(), "r".into(), 7), cx);
@@ -7284,7 +7286,7 @@ mod tests {
         .unwrap();
 
         let (view, cx) = cx.add_window_view(|window, cx| {
-            CodeReviewView::new(gh.tools.clone(), Vec::new(), window, cx)
+            PrReviewView::new(gh.tools.clone(), Vec::new(), window, cx)
         });
         view.update(cx, |view, cx| {
             view.side_by_side = true;
@@ -7349,7 +7351,7 @@ mod tests {
         .unwrap();
 
         let (view, cx) = cx.add_window_view(|window, cx| {
-            CodeReviewView::new(gh.tools.clone(), Vec::new(), window, cx)
+            PrReviewView::new(gh.tools.clone(), Vec::new(), window, cx)
         });
         view.update(cx, |view, cx| view.open_changes(("o".into(), "r".into(), 7), cx));
         eventually(cx, "diff with pure move loads", |cx| {
@@ -7413,7 +7415,7 @@ mod tests {
         .unwrap();
 
         let (view, cx) = cx.add_window_view(|window, cx| {
-            CodeReviewView::new(gh.tools.clone(), Vec::new(), window, cx).with_paths(paths.clone())
+            PrReviewView::new(gh.tools.clone(), Vec::new(), window, cx).with_paths(paths.clone())
         });
         view.update(cx, |view, cx| {
             view.open_changes(("SecretCorp".into(), "private-app".into(), 7), cx);
@@ -7465,7 +7467,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn code_review_summary_and_changes_scroll_with_wheel_and_arrow_keys(
+    fn pr_review_summary_and_changes_scroll_with_wheel_and_arrow_keys(
         cx: &mut gpui_kit::TestAppContext,
     ) {
         use gpui_kit::{Modifiers, ScrollDelta, ScrollEvent, ScrollSource, TouchPhase};
@@ -7480,7 +7482,7 @@ mod tests {
             gh: Tool::new("gh", Some("/nonexistent/gh".into()), resolver),
         };
         let (view, cx) =
-            cx.add_window_view(|window, cx| CodeReviewView::new(tools, Vec::new(), window, cx));
+            cx.add_window_view(|window, cx| PrReviewView::new(tools, Vec::new(), window, cx));
         cx.run_until_parked();
 
         // Build a long PR summary and a tall diff so both pages overflow the viewport.
@@ -7638,7 +7640,7 @@ mod tests {
         cx.update(gpui_kit::init);
         let gh = FakeGh::new(false);
         let (view, cx) = cx.add_window_view(|window, cx| {
-            CodeReviewView::new(gh.tools.clone(), Vec::new(), window, cx)
+            PrReviewView::new(gh.tools.clone(), Vec::new(), window, cx)
         });
 
         view.update(cx, |view, cx| view.open_changes(("o".into(), "r".into(), 7), cx));
@@ -7706,7 +7708,7 @@ mod tests {
         .unwrap();
 
         let (view, cx) = cx.add_window_view(|window, cx| {
-            CodeReviewView::new(gh.tools.clone(), Vec::new(), window, cx)
+            PrReviewView::new(gh.tools.clone(), Vec::new(), window, cx)
         });
         view.update(cx, |view, cx| view.select(("o".into(), "r".into(), 7), cx));
         eventually(cx, "summary loads diff breakdown automatically", |cx| {
@@ -7767,7 +7769,7 @@ mod tests {
         cx.update(gpui_kit::init);
         let gh = FakeGh::new(false);
         let (view, cx) = cx.add_window_view(|window, cx| {
-            CodeReviewView::new(gh.tools.clone(), Vec::new(), window, cx)
+            PrReviewView::new(gh.tools.clone(), Vec::new(), window, cx)
         });
 
         view.update(cx, |view, cx| {
@@ -7874,7 +7876,7 @@ mod tests {
         .unwrap();
 
         let (view, cx) = cx.add_window_view(|window, cx| {
-            CodeReviewView::new(gh.tools.clone(), Vec::new(), window, cx)
+            PrReviewView::new(gh.tools.clone(), Vec::new(), window, cx)
         });
 
         // Seed 2 PRs in `needs_my_review`: #1 is ready & stale (5d old); #2 has failing CI.

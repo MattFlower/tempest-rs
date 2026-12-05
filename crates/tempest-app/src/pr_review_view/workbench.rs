@@ -1,9 +1,9 @@
-//! The PR Comprehension Workbench inside Code Review: the agent-built
+//! The PR Comprehension Workbench inside PR Review: the agent-built
 //! guide (orientation brief, guided chapters, line-anchored notes), Ask
 //! about a line or chapter, pinned answers, the one-hop "wired into" blast
 //! radius, and the post-pass critique and quiz.
 //!
-//! The pieces are drawn by `code_review_guide` and `code_review_panels`;
+//! The pieces are drawn by `pr_review_guide` and `pr_review_panels`;
 //! this module keeps their state on the view and carries out what their
 //! callbacks ask. Everything that runs an agent, `git grep` or a language
 //! server runs on a background executor.
@@ -32,15 +32,13 @@ use tempest_core::secrets::{MacKeychain, SecretStore};
 use tempest_core::time::now_ms;
 use tempest_core::types::PaneTabKind;
 
-use super::{CodeReviewEvent, CodeReviewView, InlineComposer, Page, PreparedDiff};
-use crate::code_review_guide::{
+use super::{InlineComposer, Page, PrReviewEvent, PrReviewView, PreparedDiff};
+use crate::mermaid_render;
+use crate::pr_review_guide::{
     self as guide_ui, BriefCallbacks, BriefDepth, InlineDiagram, NoteCallbacks, PostPassCallbacks,
     PostPassTab, QuizProgress,
 };
-use crate::code_review_panels::{
-    self as panels, AskCallbacks, AskStatus, AskTarget, BlastCallbacks,
-};
-use crate::mermaid_render;
+use crate::pr_review_panels::{self as panels, AskCallbacks, AskStatus, AskTarget, BlastCallbacks};
 use crate::theme;
 use crate::vcs_view::button;
 
@@ -274,7 +272,7 @@ fn agent_secrets() -> Option<MacKeychain> {
     MacKeychain::from_env().ok()
 }
 
-impl CodeReviewView {
+impl PrReviewView {
     // --- Agents ---
 
     /// Look, off the main thread, for the agents a guide can be built with.
@@ -387,7 +385,7 @@ impl CodeReviewView {
             return self.show_toast("The pull request has not loaded yet.", true, cx);
         };
         let Some(paths) = self.paths.clone() else {
-            return self.show_toast("Code Review has no data folder to keep a guide in.", true, cx);
+            return self.show_toast("PR Review has no data folder to keep a guide in.", true, cx);
         };
         let mut detail = detail.clone();
         let shown = match &self.diff {
@@ -712,7 +710,7 @@ impl CodeReviewView {
             return self.show_toast("The pull request has not loaded yet.", true, cx);
         };
         let Some(paths) = self.paths.clone() else {
-            return self.show_toast("Code Review has no data folder to keep a guide in.", true, cx);
+            return self.show_toast("PR Review has no data folder to keep a guide in.", true, cx);
         };
         let mut detail = detail.clone();
         // What is already here is used; what is not is fetched.
@@ -908,7 +906,7 @@ impl CodeReviewView {
         (groups, others)
     }
 
-    /// Show a file of the diff at a line, from anywhere in Code Review.
+    /// Show a file of the diff at a line, from anywhere in PR Review.
     /// A file the diff does not have is opened in the editor when the pull
     /// request is checked out here.
     pub(super) fn jump_to_path_line(
@@ -938,7 +936,7 @@ impl CodeReviewView {
     fn open_outside_diff(&mut self, path: &str, line: Option<usize>, cx: &mut Context<Self>) {
         match self.local_worktree_path() {
             Some(worktree) => {
-                cx.emit(CodeReviewEvent::OpenFile { worktree, path: path.to_owned(), line })
+                cx.emit(PrReviewEvent::OpenFile { worktree, path: path.to_owned(), line })
             }
             None => self.show_toast(format!("{path} is not in this pull request's diff"), true, cx),
         }
@@ -1569,7 +1567,7 @@ impl CodeReviewView {
             ReviewAgentKind::Codex => PaneTabKind::Codex,
             ReviewAgentKind::Antigravity => PaneTabKind::Antigravity,
         };
-        cx.emit(CodeReviewEvent::AskAgent {
+        cx.emit(PrReviewEvent::AskAgent {
             worktree,
             kind,
             label: format!("PR #{} fix", detail.number),
@@ -1815,7 +1813,7 @@ impl CodeReviewView {
                     }),
                     on_open_diagram: Rc::new(move |title, diagram, _, cx: &mut App| {
                         let _ = view.update(cx, |_, cx| {
-                            cx.emit(CodeReviewEvent::OpenMermaid { title, diagram })
+                            cx.emit(PrReviewEvent::OpenMermaid { title, diagram })
                         });
                     }),
                 };

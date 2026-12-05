@@ -43,7 +43,7 @@ gpui_kit::assets::icon_assets!(
         // Scheduled Work.
         Clock,
         Pencil,
-        // Code Review's toolbars.
+        // PR Review's toolbars.
         GitMerge,
         Users,
         Rows2,

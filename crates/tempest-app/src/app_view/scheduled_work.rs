@@ -1,5 +1,5 @@
 //! Scheduled Work overlay in `AppView`: opens over the window right of the
-//! activity bar (like Code Review and the Worktree Manager), runs schedules
+//! activity bar (like PR Review and the Worktree Manager), runs schedules
 //! off the main thread on "Run Now", and clicks through from run history to
 //! the worktree or agent tab.
 
@@ -70,7 +70,7 @@ impl AppView {
         if self.scheduled_work.is_some() {
             return;
         }
-        self.set_code_review_open(false, window, cx);
+        self.set_pr_review_open(false, window, cx);
         self.managing = None;
         self.fan_out_view = None;
 

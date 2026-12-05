@@ -99,9 +99,9 @@ pub const COMMANDS: &[Command] = &[
     command("new-shell", "New Shell Tab", Tabs, Some("cmd+enter"), true),
     command("new-browser", "Browser", Tabs, Some("cmd+shift+b"), true),
     command("history", "Chat History", Tabs, Some("cmd+shift+h"), true),
-    // tempest2's Code Review tab. Code Review is not a tab here: the app
+    // tempest2's Code Review tab. PR Review is not a tab here: the app
     // takes this id to show the view, and leaves it out of the palette.
-    command("pr-dashboard", "Show Code Review", View, None, false),
+    command("pr-dashboard", "Show PR Review", View, None, false),
     command("close-tab", "Close Tab", Tabs, Some("cmd+w"), false),
     command("tab.move-to-new-window", "Move Tab to New Window", Tabs, None, false),
     command("window.new", "New Window", App, Some("cmd+shift+n"), false),
@@ -136,7 +136,7 @@ pub const COMMANDS: &[Command] = &[
     ),
     command("notifications.toggle-silence", "Toggle Silence All Notifications", App, None, false),
     // The id predates the rename from "Dashboard"; kept so custom keybindings survive.
-    command("dashboard-view", "Toggle Code Review View", View, Some("cmd+4"), false),
+    command("dashboard-view", "Toggle PR Review View", View, Some("cmd+4"), false),
     command("vcs-view", "Toggle VCS View", View, Some("cmd+5"), false),
     command("vcs.refresh", "Refresh VCS View", View, Some("cmd+r"), false),
     command("vcs.add-comment", "Add Diff Comment", View, Some("cmd+alt+c"), false),

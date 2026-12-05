@@ -1,4 +1,4 @@
-//! Shared diff-comment UI primitives (used by Code Review, Git view and jj view)
+//! Shared diff-comment UI primitives (used by PR Review, Git view and jj view)
 //! plus the local diff comment controller, inline comment cards, range selection,
 //! pending-comments tray and "This Session" diff scope loader.
 
@@ -43,7 +43,7 @@ use crate::vcs_view::{ShownDiff, split_row, split_row_side, unified_row, wrap_di
 pub(crate) const GUTTER_WIDTH: f32 = 22.;
 const TRAY_WIDTH: f32 = 340.;
 
-// --- Shared comment UI primitives (used by Code Review + Git/jj views) ---
+// --- Shared comment UI primitives (used by PR Review + Git/jj views) ---
 
 pub(crate) fn gutter_spacer(gap: bool) -> gpui_kit::Div {
     div()
@@ -53,7 +53,7 @@ pub(crate) fn gutter_spacer(gap: bool) -> gpui_kit::Div {
         .when(gap, |spacer| spacer.bg(theme::surface0()))
 }
 
-/// Compact `+` button in a diff row gutter. Used by Code Review and local diff views.
+/// Compact `+` button in a diff row gutter. Used by PR Review and local diff views.
 pub(crate) fn gutter_add_button(
     id: String,
     active: bool,
@@ -125,7 +125,7 @@ pub(crate) fn inline_composer_outer(inner: impl IntoElement) -> AnyElement {
 }
 
 /// Shared inner inline composer (heading, textarea, Escape/Cmd+Enter handling,
-/// Cancel and Submit GPUI Kit buttons). Used by Code Review and local diff views.
+/// Cancel and Submit GPUI Kit buttons). Used by PR Review and local diff views.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn inline_composer_inner(
     id: String,
@@ -151,7 +151,7 @@ pub(crate) fn inline_composer_inner(
 }
 
 /// Shared inner inline composer with an optional extra action button placed
-/// between Cancel and Submit (used by Code Review's "Add to review").
+/// between Cancel and Submit (used by PR Review's "Add to review").
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn inline_composer_inner_with_action(
     id: String,

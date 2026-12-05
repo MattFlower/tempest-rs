@@ -1,4 +1,4 @@
-//! Which agent session Code Review started for a pull request, so that
+//! Which agent session PR Review started for a pull request, so that
 //! asking again goes to that session: typed into it while it runs, or
 //! resumed when its tab has been closed.
 //!

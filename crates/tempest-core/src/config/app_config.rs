@@ -480,15 +480,15 @@ pub struct AppConfig {
     /// place when Tempest quits, without asking. Off unless `true`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub install_updates_on_quit: Option<bool>,
-    /// Whether Code Review automatically pre-builds PR comprehension guides
+    /// Whether PR Review automatically pre-builds PR comprehension guides
     /// in the background for triage-ready PRs waiting on your review.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pr_guide_prebuild: Option<bool>,
-    /// Repositories (`owner/repo`) Code Review leaves out of its lists and
+    /// Repositories (`owner/repo`) PR Review leaves out of its lists and
     /// fetches nothing about.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pr_review_ignored_repos: Option<Vec<String>>,
-    /// Whether Code Review lists only pull requests updated in the last
+    /// Whether PR Review lists only pull requests updated in the last
     /// week. Off unless `true`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pr_review_recent_only: Option<bool>,
@@ -1036,7 +1036,7 @@ mod tests {
     }
 
     #[test]
-    fn code_review_scope_round_trips() {
+    fn pr_review_scope_round_trips() {
         let normalized = normalize_config(&json!({
             "prReviewIgnoredRepos": ["acme/web", " ACME/Web ", "nope", 5, "o/api", "https://github.com/a/b"],
             "prReviewRecentOnly": true,

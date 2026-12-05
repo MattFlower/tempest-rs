@@ -40,7 +40,7 @@ pub enum SessionPanelEvent {
     PushPr,
     /// Ask for the address of a pull request that is the worktree's.
     LinkPr,
-    /// Show a pull request's changes in Code Review.
+    /// Show a pull request's changes in PR Review.
     ViewChanges(String),
     /// Turn one of a pull request's watch options on or off.
     SetWatch { url: String, option: WatchOption, on: bool },

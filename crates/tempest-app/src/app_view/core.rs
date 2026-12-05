@@ -368,8 +368,9 @@ pub(crate) struct AppCore {
     pub(super) machines: Vec<tempest_hc::Machine>,
     pub(super) host_helpers: HashMap<String, hosts::HostHelperUiState>,
     pub(super) port_forwards: tempest_core::port_forward::PortForwardTable,
+    #[allow(clippy::type_complexity)]
     pub(super) port_forward_handles:
-        Arc<Mutex<HashMap<String, Box<dyn super::port_forwards::PortForwardHandle>>>>,
+        Arc<Mutex<HashMap<String, (u64, Box<dyn super::port_forwards::PortForwardHandle>)>>>,
     pub(super) port_forward_backend: Arc<dyn super::port_forwards::PortForwardBackend>,
     pub(super) port_forward_tracker: Arc<tempest_core::port_forward::ssh::TunnelProcessTracker>,
     pub(super) port_forward_start_cancels:
@@ -394,12 +395,12 @@ pub(crate) struct AppCore {
     /// Mac-minted per-terminal capabilities for remote SSH host browser RPCs,
     /// keyed by public `grant_id`.
     pub(super) remote_browser_grants: HashMap<String, super::port_forwards::RemoteBrowserGrant>,
-    pub(super) remote_browser_rpc_seen: HashMap<String, std::collections::VecDeque<String>>,
     pub(super) remote_browser_rpc_cancel:
         HashMap<String, HashMap<String, Arc<std::sync::atomic::AtomicBool>>>,
-    /// Recent response docs written to remote host cores `(req_id, chunk_count, created_at)`
-    /// so abandoned/timed-out callers' response docs are swept cleanly.
-    pub(super) remote_browser_rpc_responses: HashMap<String, Vec<(String, usize, Instant)>>,
+    /// Pending remote response/chunk doc cleanup records, retained across
+    /// transient disconnects until deleted from the exact original machine
+    /// registration (or dropped when that registration is removed/rebound).
+    pub(super) remote_browser_rpc_responses: Vec<super::port_forwards::PendingRemoteRpcCleanup>,
     pub(super) phone: super::phone::Phone,
     pub(super) core_install_declined: bool,
     pub(super) updates: updates::Updates,
@@ -668,9 +669,8 @@ impl AppCore {
             port_forward_reconnect_attempts: HashMap::new(),
             port_forward_grace: tempest_core::port_forward::DEFAULT_GRACE_PERIOD,
             remote_browser_grants: HashMap::new(),
-            remote_browser_rpc_seen: HashMap::new(),
             remote_browser_rpc_cancel: HashMap::new(),
-            remote_browser_rpc_responses: HashMap::new(),
+            remote_browser_rpc_responses: Vec::new(),
             phone: Default::default(),
             core_install_declined: false,
             updates: updates::Updates::default(),

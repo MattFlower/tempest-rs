@@ -692,7 +692,7 @@ fn host_mode_agent_control_launches_messages_shows_pages_and_refuses_worktree_op
     let fake_claude_bin = fake_bin_dir.path().join("claude");
     std::fs::write(
         &fake_claude_bin,
-        "#!/bin/sh\nprintf 'ARGS:%s\\n' \"$*\"\nwhile IFS= read -r line; do printf 'got: %s\\n' \"$line\"; done\n",
+        "#!/bin/sh\nprintf 'ARGS:%s\\nBTOK:<%s>\\n' \"$*\" \"${TEMPEST_BROWSER_TOKEN:-}\"\nwhile IFS= read -r line; do printf 'got: %s\\n' \"$line\"; done\n",
     )
     .unwrap();
     #[cfg(unix)]
@@ -743,6 +743,10 @@ fn host_mode_agent_control_launches_messages_shows_pages_and_refuses_worktree_op
         std::thread::sleep(Duration::from_millis(50));
     }
     assert!(seen_args.contains("ARGS:"), "fake claude on host never printed ARGS: {seen_args:?}");
+    assert!(
+        seen_args.contains("BTOK:<>"),
+        "launch_on_host must never copy parent TEMPEST_BROWSER_TOKEN into child: {seen_args:?}"
+    );
     assert!(
         !seen_args.contains("--dangerously-skip-permissions"),
         "explicit empty claude_args must not inherit --dangerously-skip-permissions: {seen_args:?}"

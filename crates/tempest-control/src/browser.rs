@@ -11,12 +11,13 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tempest_core::browser::protocol::{
     ActionResponse, BROWSER_TOKEN_ENV, BrowserCaller, BrowserError, BrowserRequest, CloseResponse,
-    ConsoleResponse, EvalResponse, ForwardResponse, ForwardsResponse, MAX_RPC_LINE_BYTES,
-    MAX_RPC_RESPONSE_BYTES, NavigateResponse, OpenResponse, REMOTE_RPC_MAX_CHUNKS,
-    RequestUserResponse, RpcRequest, RpcResponse, ScreenshotResponse, SignedRemoteRpcEnvelope,
-    SnapshotResponse, TabsResponse, UnforwardResponse, WaitResponse, base64_decode,
-    compute_remote_rpc_mac, format_remote_rpc_label, parse_remote_browser_token,
-    remote_rpc_chunk_doc, remote_rpc_request_doc, remote_rpc_response_doc,
+    ConsoleResponse, EncryptedRemoteRpcDoc, EncryptedRemoteRpcRequest, EvalResponse,
+    ForwardResponse, ForwardsResponse, MAX_RPC_LINE_BYTES, MAX_RPC_RESPONSE_BYTES,
+    NavigateResponse, OpenResponse, REMOTE_RPC_MAX_CHUNKS, RemoteRpcDirection, RequestUserResponse,
+    RpcRequest, RpcResponse, ScreenshotResponse, SnapshotResponse, TabsResponse, UnforwardResponse,
+    WaitResponse, base64_decode, format_remote_rpc_label, open_remote_rpc_doc,
+    parse_remote_browser_token, remote_rpc_chunk_doc, remote_rpc_request_doc,
+    remote_rpc_response_doc, seal_remote_rpc_doc,
 };
 use tempest_core::browser::snapshot::{
     UNTRUSTED_CONTENT_NOTICE, quote_untrusted_error, quote_untrusted_text,
@@ -412,9 +413,19 @@ impl BrowserClient {
         if payload.len() > MAX_RPC_LINE_BYTES {
             return Err(ControlError::bad_request("Browser RPC request exceeded size limit."));
         }
-        let mac = compute_remote_rpc_mac(secret_hex, &req_id, &payload);
-        let signed = SignedRemoteRpcEnvelope { grant_id: grant_id.to_owned(), mac, payload };
-        let req_value = serde_json::to_value(&signed)
+        let ct = seal_remote_rpc_doc(
+            secret_hex,
+            grant_id,
+            &req_id,
+            RemoteRpcDirection::Request,
+            0,
+            payload.as_bytes(),
+        )
+        .ok_or_else(|| {
+            ControlError::new(500, "internal_error", "Failed encrypting browser RPC.")
+        })?;
+        let encrypted_req = EncryptedRemoteRpcRequest { grant_id: grant_id.to_owned(), ct };
+        let req_value = serde_json::to_value(&encrypted_req)
             .map_err(|err| ControlError::bad_request(format!("Serialize failed: {err}")))?;
 
         let (tx, rx) = mpsc::channel();
@@ -469,7 +480,18 @@ impl BrowserClient {
             if let Ok((val, ver)) = c.doc_get(None, &resp_doc)
                 && !val.is_null()
             {
-                if let Some(chunk_count) = val.get("chunks").and_then(Value::as_u64) {
+                if let Ok(doc) = serde_json::from_value::<EncryptedRemoteRpcDoc>(val)
+                    && let Some(plain) = open_remote_rpc_doc(
+                        secret_hex,
+                        grant_id,
+                        &req_id,
+                        RemoteRpcDirection::Manifest,
+                        0,
+                        &doc.ct,
+                    )
+                    && let Ok(manifest) = serde_json::from_slice::<Value>(&plain)
+                    && let Some(chunk_count) = manifest.get("chunks").and_then(Value::as_u64)
+                {
                     let count = (chunk_count as usize).min(REMOTE_RPC_MAX_CHUNKS);
                     for i in 0..count {
                         let cname = remote_rpc_chunk_doc(&req_id, i);
@@ -499,61 +521,150 @@ impl BrowserClient {
                 return Ok(None);
             }
             *last_version = ver;
-            if val.get("status").and_then(Value::as_str) == Some("ack") {
-                *acked = true;
-                return Ok(None);
+            let enc: EncryptedRemoteRpcDoc = serde_json::from_value(val).map_err(|_| {
+                ControlError::new(
+                    502,
+                    "invalid_response",
+                    "Rejected unauthenticated or malformed remote browser reply.",
+                )
+            })?;
+
+            // 1. Check authenticated ACK.
+            if let Some(plain) = open_remote_rpc_doc(
+                secret_hex,
+                grant_id,
+                &req_id,
+                RemoteRpcDirection::Ack,
+                0,
+                &enc.ct,
+            ) {
+                if serde_json::from_slice::<Value>(&plain)
+                    .ok()
+                    .and_then(|v| v.get("status").and_then(Value::as_str).map(str::to_owned))
+                    .as_deref()
+                    == Some("ack")
+                {
+                    *acked = true;
+                    return Ok(None);
+                }
+                return Err(ControlError::new(
+                    502,
+                    "invalid_response",
+                    "Malformed authenticated ACK from Tempest.",
+                ));
             }
+
             let _ = c.doc_set(None, &resp_doc, Value::Null, ver);
-            if let Some(chunk_count) = val.get("chunks").and_then(Value::as_u64) {
-                let count = chunk_count as usize;
-                if count == 0 || count > REMOTE_RPC_MAX_CHUNKS {
+
+            // 2. Check authenticated single-document response.
+            if let Some(plain) = open_remote_rpc_doc(
+                secret_hex,
+                grant_id,
+                &req_id,
+                RemoteRpcDirection::Response,
+                0,
+                &enc.ct,
+            ) {
+                if plain.len() > MAX_RPC_RESPONSE_BYTES {
                     return Err(ControlError::new(
                         502,
-                        "invalid_response",
-                        "Remote browser response had an invalid chunk count.",
+                        "response_too_large",
+                        "Browser response exceeded maximum size limit.",
                     ));
                 }
-                let mut joined = String::new();
-                for i in 0..count {
-                    let cname = remote_rpc_chunk_doc(&req_id, i);
-                    let (cval, cver) = c.doc_get(None, &cname).map_err(|err| {
-                        ControlError::new(
-                            502,
-                            "invalid_response",
-                            format!("Missing remote browser response chunk {i}: {err}"),
-                        )
-                    })?;
-                    let _ = c.doc_set(None, &cname, Value::Null, cver);
-                    let part = cval.as_str().ok_or_else(|| {
-                        ControlError::new(
-                            502,
-                            "invalid_response",
-                            format!("Malformed remote browser response chunk {i}."),
-                        )
-                    })?;
-                    if joined.len() + part.len() > MAX_RPC_RESPONSE_BYTES {
-                        return Err(ControlError::new(
-                            502,
-                            "response_too_large",
-                            "Browser response exceeded maximum size limit.",
-                        ));
-                    }
-                    joined.push_str(part);
-                }
-                let rpc: RpcResponse = serde_json::from_str(&joined).map_err(|err| {
+                let rpc: RpcResponse = serde_json::from_slice(&plain).map_err(|err| {
                     ControlError::new(
                         502,
                         "invalid_response",
-                        format!("Malformed chunked remote browser response: {err}"),
+                        format!("Malformed remote browser response: {err}"),
                     )
                 })?;
                 return Ok(Some(rpc));
             }
-            let rpc: RpcResponse = serde_json::from_value(val).map_err(|err| {
+
+            // 3. Check authenticated chunked manifest.
+            let Some(manifest_plain) = open_remote_rpc_doc(
+                secret_hex,
+                grant_id,
+                &req_id,
+                RemoteRpcDirection::Manifest,
+                0,
+                &enc.ct,
+            ) else {
+                return Err(ControlError::new(
+                    502,
+                    "invalid_response",
+                    "Remote browser reply failed AEAD authentication.",
+                ));
+            };
+            let manifest: Value = serde_json::from_slice(&manifest_plain).map_err(|err| {
                 ControlError::new(
                     502,
                     "invalid_response",
-                    format!("Malformed remote browser response: {err}"),
+                    format!("Malformed remote browser manifest: {err}"),
+                )
+            })?;
+            let Some(chunk_count) = manifest.get("chunks").and_then(Value::as_u64) else {
+                return Err(ControlError::new(
+                    502,
+                    "invalid_response",
+                    "Remote browser manifest missing chunk count.",
+                ));
+            };
+            let count = chunk_count as usize;
+            if count == 0 || count > REMOTE_RPC_MAX_CHUNKS {
+                return Err(ControlError::new(
+                    502,
+                    "invalid_response",
+                    "Remote browser response had an invalid chunk count.",
+                ));
+            }
+            let mut joined = Vec::new();
+            for i in 0..count {
+                let cname = remote_rpc_chunk_doc(&req_id, i);
+                let (cval, cver) = c.doc_get(None, &cname).map_err(|err| {
+                    ControlError::new(
+                        502,
+                        "invalid_response",
+                        format!("Missing remote browser response chunk {i}: {err}"),
+                    )
+                })?;
+                let _ = c.doc_set(None, &cname, Value::Null, cver);
+                let cdoc: EncryptedRemoteRpcDoc = serde_json::from_value(cval).map_err(|_| {
+                    ControlError::new(
+                        502,
+                        "invalid_response",
+                        format!("Malformed remote browser response chunk {i}."),
+                    )
+                })?;
+                let Some(part) = open_remote_rpc_doc(
+                    secret_hex,
+                    grant_id,
+                    &req_id,
+                    RemoteRpcDirection::Chunk,
+                    i,
+                    &cdoc.ct,
+                ) else {
+                    return Err(ControlError::new(
+                        502,
+                        "invalid_response",
+                        format!("Remote browser response chunk {i} failed AEAD authentication."),
+                    ));
+                };
+                if joined.len() + part.len() > MAX_RPC_RESPONSE_BYTES {
+                    return Err(ControlError::new(
+                        502,
+                        "response_too_large",
+                        "Browser response exceeded maximum size limit.",
+                    ));
+                }
+                joined.extend_from_slice(&part);
+            }
+            let rpc: RpcResponse = serde_json::from_slice(&joined).map_err(|err| {
+                ControlError::new(
+                    502,
+                    "invalid_response",
+                    format!("Malformed chunked remote browser response: {err}"),
                 )
             })?;
             Ok(Some(rpc))

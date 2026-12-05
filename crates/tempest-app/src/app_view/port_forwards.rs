@@ -5,7 +5,7 @@
 //! the main thread (`cx.background_executor()`). Tempest itself never opens a
 //! listening TCP socket.
 
-use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -18,17 +18,18 @@ use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, App, Context, SharedString, WeakEntity, Window, div, px};
 use serde_json::{Value, json};
 use tempest_core::browser::protocol::{
-    BrowserError, BrowserRequest, MAX_RPC_LINE_BYTES, PortForwardSummary,
-    REMOTE_RPC_MAX_ENCODED_DOC_BYTES, RpcRequest, RpcResponse, SignedRemoteRpcEnvelope,
-    chunk_remote_rpc_json, format_remote_browser_token, generate_remote_browser_token,
-    remote_rpc_chunk_doc, remote_rpc_request_doc, remote_rpc_response_doc, verify_remote_rpc_mac,
+    BrowserError, BrowserRequest, EncryptedRemoteRpcRequest, MAX_RPC_LINE_BYTES,
+    PortForwardSummary, REMOTE_RPC_MAX_PLAINTEXT_CHUNK_BYTES, RemoteRpcDirection, RpcRequest,
+    RpcResponse, chunk_remote_rpc_plaintext, format_remote_browser_token,
+    generate_remote_browser_token, open_remote_rpc_doc, remote_rpc_chunk_doc,
+    remote_rpc_request_doc, remote_rpc_response_doc, seal_remote_rpc_doc,
 };
 use tempest_core::hosts;
 use tempest_core::port_forward::ssh::{SshForwardConfig, SshTunnel, TunnelProcessTracker};
 use tempest_core::port_forward::{
     ForwardError, ForwardInitiator, ForwardState, MAX_FORWARDS_PER_WORKTREE,
     MAX_RECONNECT_ATTEMPTS, MAX_TOTAL_FORWARDS, PortForward, choose_local_port,
-    is_local_port_unoccupied,
+    is_local_port_unoccupied, parse_loopback_url,
 };
 use tempest_core::types::PaneTabKind;
 
@@ -42,8 +43,24 @@ use crate::theme;
 const SSH_STARTUP_TIMEOUT: Duration = Duration::from_secs(12);
 const SUPERVISOR_TICK: Duration = Duration::from_secs(1);
 const MAX_PORT_BIND_ATTEMPTS: usize = 5;
-const MAX_SEEN_RPC_IDS_PER_GRANT: usize = 1024;
+/// Hard per-grant request cap (never evicting `seen_req_ids`, so old requests
+/// can never be replayed; hitting the cap revokes the grant cleanly).
+const MAX_REQUESTS_PER_GRANT: usize = 10_000;
 const REMOTE_RPC_RESPONSE_TTL: Duration = Duration::from_secs(60);
+
+/// Pending cleanup record for remote `herdr-core` response/chunk docs, bound
+/// to the exact `(machine, expected_target, expected_machine_id)` registration
+/// that originally wrote them so offline cleanup is retried after reconnect
+/// without ever touching a replacement host registration.
+#[derive(Clone, Debug)]
+pub(super) struct PendingRemoteRpcCleanup {
+    pub(super) machine: String,
+    pub(super) expected_target: String,
+    pub(super) expected_machine_id: String,
+    pub(super) docs: Vec<String>,
+    pub(super) created_at: Instant,
+    pub(super) immediate: bool,
+}
 
 /// Mac-authoritative capability grant issued when Tempest launches a terminal
 /// or agent on an SSH host. Stored strictly in memory on `AppCore` and keyed by
@@ -54,11 +71,12 @@ pub(super) struct RemoteBrowserGrant {
     pub(super) secret_hex: String,
     pub(super) machine: String,
     pub(super) machine_target: String,
+    pub(super) machine_id: String,
     pub(super) worktree: String,
     pub(super) terminal_id: String,
     pub(super) agent_id: Option<String>,
     pub(super) agent_label: String,
-    pub(super) seen_req_ids: VecDeque<String>,
+    pub(super) seen_req_ids: HashSet<String>,
 }
 
 /// Live handle to one active TCP port forward.
@@ -226,29 +244,37 @@ fn start_with_port_retry(
     Err(last_err)
 }
 
-/// Verify on `herdr-core` that `machine` is still connected with the exact
-/// `expected_target` before publishing any remote browser RPC document or chunk.
-fn verify_machine_target_live(
+/// Verify on `herdr-core` that `machine` is still connected with BOTH the exact
+/// `expected_target` AND permanent `expected_machine_id` (when known) before
+/// publishing or sweeping any remote browser RPC document or chunk.
+fn verify_machine_registration_live(
     client: &tempest_hc::HcClient,
     machine: &str,
     expected_target: &str,
+    expected_machine_id: &str,
 ) -> bool {
     client
         .machines()
         .map(|list| {
-            list.iter()
-                .any(|m| m.name == machine && m.is_connected() && m.target == expected_target)
+            list.iter().any(|m| {
+                m.name == machine
+                    && m.is_connected()
+                    && m.target == expected_target
+                    && (expected_machine_id.is_empty() || m.id == expected_machine_id)
+            })
         })
         .unwrap_or(false)
 }
 
 impl AppCore {
     /// Mint a fresh Mac-owned remote browser capability (`<grant_id>.<secret>`)
-    /// bound strictly to `(machine, machine_target, worktree, terminal_id)`.
+    /// bound strictly to `(machine, machine_target, machine_id, worktree, terminal_id)`.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn mint_remote_browser_grant(
         &mut self,
         machine: &str,
         machine_target: &str,
+        machine_id: &str,
         worktree: &str,
         terminal_id: &str,
         kind: &str,
@@ -269,11 +295,12 @@ impl AppCore {
                 secret_hex,
                 machine: machine.to_owned(),
                 machine_target: machine_target.to_owned(),
+                machine_id: machine_id.to_owned(),
                 worktree: worktree.to_owned(),
                 terminal_id: terminal_id.to_owned(),
                 agent_id: is_agent.then(|| terminal_id.to_owned()),
                 agent_label,
-                seen_req_ids: VecDeque::new(),
+                seen_req_ids: HashSet::new(),
             },
         );
         formatted
@@ -585,8 +612,10 @@ impl AppCore {
                             cx.notify();
                             return;
                         }
-                        if let Some(old) =
-                            core.port_forward_handles.lock().insert(forward_id.clone(), handle)
+                        if let Some((_, old)) = core
+                            .port_forward_handles
+                            .lock()
+                            .insert(forward_id.clone(), (attempt_id, handle))
                         {
                             core.spawn_stop_handles_tracked(vec![old]);
                         }
@@ -597,7 +626,11 @@ impl AppCore {
                             ipv6_bound,
                             Instant::now(),
                         ) {
-                            if let Some(h) = core.port_forward_handles.lock().remove(&forward_id) {
+                            let mut handles = core.port_forward_handles.lock();
+                            if handles.get(&forward_id).is_some_and(|(a, _)| *a == attempt_id)
+                                && let Some((_, h)) = handles.remove(&forward_id)
+                            {
+                                drop(handles);
                                 core.spawn_stop_handles_tracked(vec![h]);
                             }
                             return;
@@ -681,15 +714,16 @@ impl AppCore {
         self.cancel_in_flight_start(id);
         let removed = self.port_forwards.remove(id)?;
         self.port_forward_reconnect_attempts.remove(id);
-        // Revoke loopback scope and suspend open tabs BEFORE tearing down SSH.
-        self.sync_worktree_loopback_scopes_now(&removed.worktree, cx);
+        // Synchronously revoke live WebKit network access and blank affected
+        // tabs BEFORE tearing down SSH so no request can race rule compilation.
+        self.revoke_worktree_live_pages_now(&removed.worktree, Some(&removed.tabs), cx);
         self.suspend_forward_tabs(&removed.tabs, cx);
         self.sync_worktree_browser_forwards(&removed.worktree, cx);
         self.resolve_all_forward_waiters(
             id,
             Err(ForwardError::Other { detail: "Port forward was stopped.".to_owned() }),
         );
-        if let Some(handle) = self.port_forward_handles.lock().remove(id) {
+        if let Some((_, handle)) = self.port_forward_handles.lock().remove(id) {
             self.spawn_stop_handles_tracked(vec![handle]);
         }
         cx.notify();
@@ -712,7 +746,7 @@ impl AppCore {
                 id,
                 Err(ForwardError::DisabledForHost { host: machine.to_owned() }),
             );
-            if let Some(handle) = self.port_forward_handles.lock().remove(id) {
+            if let Some((_, handle)) = self.port_forward_handles.lock().remove(id) {
                 to_stop.push(handle);
             }
         }
@@ -723,9 +757,13 @@ impl AppCore {
     }
 
     /// Capture all active, starting, and stopping port forwards for asynchronous
-    /// parallel reaping inside `cx.on_app_quit` — never blocking the GPUI main
-    /// thread and never orphaning in-flight SSH children.
+    /// parallel reaping inside `cx.on_app_quit` — closing admission immediately
+    /// on the main thread, never blocking GPUI, and never orphaning in-flight
+    /// SSH children.
     pub(super) fn take_port_forwards_for_quit(&mut self) -> Box<dyn FnOnce() + Send + 'static> {
+        // Close admission immediately before returning so no background startup
+        // worker can spawn a new `ssh` process after quit begins.
+        self.port_forward_tracker.close_admission();
         let ids = self.port_forwards.clear();
         for id in ids {
             self.resolve_all_forward_waiters(
@@ -744,7 +782,7 @@ impl AppCore {
         self.remote_browser_rpc_cancel.clear();
         self.remote_browser_grants.clear();
         let handles: Vec<Box<dyn PortForwardHandle>> =
-            self.port_forward_handles.lock().drain().map(|(_, h)| h).collect();
+            self.port_forward_handles.lock().drain().map(|(_, (_, h))| h).collect();
         let stopping: Vec<std::thread::JoinHandle<()>> =
             self.port_forward_stopping.lock().drain(..).collect();
         let tracker = Arc::clone(&self.port_forward_tracker);
@@ -774,13 +812,10 @@ impl AppCore {
             for jh in stopping {
                 let _ = jh.join();
             }
-            // Wait briefly for any cancelled in-flight startups to finish reaping.
-            let deadline = Instant::now() + Duration::from_millis(600);
-            while tracker.active_count() > 0 && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            // Final safety net: SIGKILL any straggling tracked process groups.
-            tracker.kill_all_now();
+            // Wait on the admission-controlled tracker until every in-flight
+            // start guard AND tracked PID finishes reaping, then SIGKILL any
+            // stragglers.
+            tracker.close_and_wait(Duration::from_millis(800));
         })
     }
 
@@ -800,7 +835,7 @@ impl AppCore {
         // Drop remaining fake/test handles immediately; real SshTunnels were
         // already killed via process-group SIGKILL above so try_wait returns fast.
         let handles: Vec<Box<dyn PortForwardHandle>> =
-            self.port_forward_handles.lock().drain().map(|(_, h)| h).collect();
+            self.port_forward_handles.lock().drain().map(|(_, (_, h))| h).collect();
         drop(handles);
     }
 
@@ -820,16 +855,17 @@ impl AppCore {
             self.cancel_in_flight_start(id);
             self.port_forward_reconnect_attempts.remove(id);
         }
-        // Revoke allowlist and suspend open tabs BEFORE stopping SSH handles.
+        // Synchronously revoke live WebKit network access and blank tabs BEFORE
+        // stopping SSH handles.
         for wt in &affected_worktrees {
-            self.sync_worktree_loopback_scopes_now(wt, cx);
+            self.revoke_worktree_live_pages_now(wt, None, cx);
         }
         self.suspend_forward_tabs(&affected_tabs, cx);
         let mut to_stop = Vec::new();
         {
             let mut handles = self.port_forward_handles.lock();
             for id in kept.iter().chain(removed.iter()) {
-                if let Some(handle) = handles.remove(id) {
+                if let Some((_, handle)) = handles.remove(id) {
                     to_stop.push(handle);
                 }
             }
@@ -885,12 +921,12 @@ impl AppCore {
             self.cancel_in_flight_start(id);
             self.port_forward_reconnect_attempts.remove(id);
         }
-        self.sync_worktree_loopback_scopes_now(worktree, cx);
+        self.revoke_worktree_live_pages_now(worktree, None, cx);
         let mut to_stop = Vec::new();
         {
             let mut handles = self.port_forward_handles.lock();
             for id in &ids {
-                if let Some(handle) = handles.remove(id) {
+                if let Some((_, handle)) = handles.remove(id) {
                     to_stop.push(handle);
                 }
             }
@@ -916,7 +952,7 @@ impl AppCore {
             }
         }
         self.remote_browser_grants.retain(|_, g| g.machine != machine);
-        self.remote_browser_rpc_responses.remove(machine);
+        self.remote_browser_rpc_responses.retain(|rec| rec.machine != machine);
         let affected_worktrees: HashSet<String> =
             self.port_forwards.for_machine(machine).map(|f| f.worktree.clone()).collect();
         let affected_tabs: BTreeSet<String> =
@@ -927,14 +963,14 @@ impl AppCore {
             self.port_forward_reconnect_attempts.remove(id);
         }
         for wt in &affected_worktrees {
-            self.sync_worktree_loopback_scopes_now(wt, cx);
+            self.revoke_worktree_live_pages_now(wt, None, cx);
         }
         self.suspend_forward_tabs(&affected_tabs, cx);
         let mut to_stop = Vec::new();
         {
             let mut handles = self.port_forward_handles.lock();
             for id in &ids {
-                if let Some(handle) = handles.remove(id) {
+                if let Some((_, handle)) = handles.remove(id) {
                     to_stop.push(handle);
                 }
             }
@@ -1034,9 +1070,14 @@ impl AppCore {
                     let mut warnings = Vec::new();
                     let mut handles = handles_arc.lock();
                     for (id, attempt_id, worktree, machine, remote_port) in active_meta {
-                        let Some(handle) = handles.get_mut(&id) else {
+                        let Some((handle_attempt, handle)) = handles.get_mut(&id) else {
                             continue;
                         };
+                        // Verify attempt generation under the lock so a stale
+                        // poll can never inspect or remove a replacement handle.
+                        if *handle_attempt != attempt_id {
+                            continue;
+                        }
                         if let Some(err) = handle.try_poll_exit(&machine, remote_port) {
                             handles.remove(&id);
                             exited.push((id, attempt_id, worktree, machine, err));
@@ -1079,16 +1120,16 @@ impl AppCore {
                     let current_attempt =
                         core.port_forward_reconnect_attempts.get(&id).copied().unwrap_or(0);
                     let has_tabs_or_manual = !entry.tabs.is_empty() || entry.manual;
-                    // Suspend open tabs immediately while the tunnel is down so
-                    // refresh cannot hit a reassigned occupant of the old port.
-                    core.suspend_forward_tabs(&entry.tabs, cx);
                     if retryable && has_tabs_or_manual && current_attempt < MAX_RECONNECT_ATTEMPTS {
                         let next_attempt = current_attempt + 1;
                         core.port_forward_reconnect_attempts.insert(id.clone(), next_attempt);
                         if let Some(new_attempt_id) =
                             core.port_forwards.mark_reconnecting(&id, attempt_id, next_attempt)
                         {
-                            core.sync_worktree_loopback_scopes_now(&worktree, cx);
+                            // Synchronously revoke live WebKit access and blank affected
+                            // tabs while the tunnel is down.
+                            core.revoke_worktree_live_pages_now(&worktree, Some(&entry.tabs), cx);
+                            core.suspend_forward_tabs(&entry.tabs, cx);
                             // Navigate attached tabs to the confirmed replacement
                             // endpoint when recovery succeeds (handles port remap).
                             core.spawn_start_forward_task(id, new_attempt_id, true, cx);
@@ -1098,7 +1139,8 @@ impl AppCore {
                     } else {
                         core.port_forward_reconnect_attempts.remove(&id);
                         core.port_forwards.mark_broken(&id, attempt_id, err);
-                        core.sync_worktree_loopback_scopes_now(&worktree, cx);
+                        core.revoke_worktree_live_pages_now(&worktree, Some(&entry.tabs), cx);
+                        core.suspend_forward_tabs(&entry.tabs, cx);
                     }
                     touched_worktrees.insert(worktree);
                 }
@@ -1115,52 +1157,93 @@ impl AppCore {
         let Some(host) = self.host.clone() else {
             return;
         };
-        let mut stale: Vec<(String, String, String, usize)> = Vec::new();
-        for (machine, list) in &mut self.remote_browser_rpc_responses {
-            let target = self
-                .machines
-                .iter()
-                .find(|m| m.name == *machine && m.is_connected())
-                .map(|m| m.target.clone());
-            list.retain(|(req_id, chunks, created_at)| {
-                if now.saturating_duration_since(*created_at) >= REMOTE_RPC_RESPONSE_TTL {
-                    if let Some(t) = &target {
-                        stale.push((machine.clone(), t.clone(), req_id.clone(), *chunks));
-                    }
-                    false
-                } else {
-                    true
-                }
-            });
+        let mut ready: Vec<PendingRemoteRpcCleanup> = Vec::new();
+        let mut kept: Vec<PendingRemoteRpcCleanup> = Vec::new();
+        for rec in self.remote_browser_rpc_responses.drain(..) {
+            let Some(m) = self.machines.iter().find(|m| m.name == rec.machine) else {
+                // Machine removed permanently: drop cleanup record.
+                continue;
+            };
+            let same_registration = m.target == rec.expected_target
+                && (rec.expected_machine_id.is_empty() || m.id == rec.expected_machine_id);
+            if !same_registration {
+                // Machine was rebound to a different host/core: never touch it.
+                continue;
+            }
+            if !m.is_connected() {
+                // Transiently offline: KEEP the cleanup record so partial/stale
+                // docs are swept as soon as the original registration reconnects.
+                kept.push(rec);
+                continue;
+            }
+            if rec.immediate
+                || now.saturating_duration_since(rec.created_at) >= REMOTE_RPC_RESPONSE_TTL
+            {
+                ready.push(rec);
+            } else {
+                kept.push(rec);
+            }
         }
-        self.remote_browser_rpc_responses.retain(|_, list| !list.is_empty());
-        if stale.is_empty() {
+        self.remote_browser_rpc_responses = kept;
+        if ready.is_empty() {
             return;
         }
-        cx.background_executor()
-            .spawn(async move {
-                let client = host.client();
-                for (machine, expected_target, req_id, chunks) in stale {
-                    if !verify_machine_target_live(client, &machine, &expected_target) {
-                        continue;
-                    }
-                    let resp_doc = remote_rpc_response_doc(&req_id);
-                    if let Ok((val, ver)) = client.doc_get(Some(&machine), &resp_doc)
-                        && !val.is_null()
-                    {
-                        let _ = client.doc_set(Some(&machine), &resp_doc, Value::Null, ver);
-                    }
-                    for idx in 0..chunks {
-                        let cname = remote_rpc_chunk_doc(&req_id, idx);
-                        if let Ok((cval, cver)) = client.doc_get(Some(&machine), &cname)
-                            && !cval.is_null()
-                        {
-                            let _ = client.doc_set(Some(&machine), &cname, Value::Null, cver);
+        cx.spawn(async move |this, cx| {
+            let requeue: Vec<PendingRemoteRpcCleanup> = cx
+                .background_executor()
+                .spawn(async move {
+                    let client = host.client();
+                    let mut failed = Vec::new();
+                    for mut rec in ready {
+                        if !verify_machine_registration_live(
+                            client,
+                            &rec.machine,
+                            &rec.expected_target,
+                            &rec.expected_machine_id,
+                        ) {
+                            failed.push(rec);
+                            continue;
+                        }
+                        let mut remaining = Vec::new();
+                        for doc_name in rec.docs.drain(..) {
+                            match client.doc_get(Some(&rec.machine), &doc_name) {
+                                Ok((val, ver)) if !val.is_null() => {
+                                    if !verify_machine_registration_live(
+                                        client,
+                                        &rec.machine,
+                                        &rec.expected_target,
+                                        &rec.expected_machine_id,
+                                    ) {
+                                        remaining.push(doc_name);
+                                        continue;
+                                    }
+                                    if client
+                                        .doc_set(Some(&rec.machine), &doc_name, Value::Null, ver)
+                                        .is_err()
+                                    {
+                                        remaining.push(doc_name);
+                                    }
+                                }
+                                Ok(_) => {}
+                                Err(_) => remaining.push(doc_name),
+                            }
+                        }
+                        if !remaining.is_empty() {
+                            rec.docs = remaining;
+                            rec.immediate = true;
+                            failed.push(rec);
                         }
                     }
-                }
-            })
-            .detach();
+                    failed
+                })
+                .await;
+            if !requeue.is_empty() {
+                let _ = this.update(cx, |core, _| {
+                    core.remote_browser_rpc_responses.extend(requeue);
+                });
+            }
+        })
+        .detach();
     }
 
     fn browser_tab_ids_for_worktree(&self, worktree: &str) -> Vec<String> {
@@ -1182,10 +1265,47 @@ impl AppCore {
             .collect()
     }
 
+    /// Synchronously revoke live WebKit network access on every confined tab in
+    /// `worktree` BEFORE tearing down an SSH listener: installs the cached
+    /// default-deny rule list, calls `[webView stopLoading]`, blanks affected
+    /// tabs onto `about:blank`, and schedules compilation of the narrowed
+    /// allowlist.
+    pub(super) fn revoke_worktree_live_pages_now(
+        &self,
+        worktree: &str,
+        blank_tabs: Option<&BTreeSet<String>>,
+        cx: &mut Context<Self>,
+    ) {
+        if !hosts::is_host_path(worktree) {
+            return;
+        }
+        let endpoints = self.port_forwards.allowed_loopback_endpoints_for_worktree(worktree);
+        let tab_ids = self.browser_tab_ids_for_worktree(worktree);
+        for tab_id in tab_ids {
+            let Some(view) = self.browsers.get(&tab_id).cloned() else {
+                continue;
+            };
+            view.update(cx, |view, _| {
+                if !view.is_confined_to_worktree() {
+                    return;
+                }
+                let url_still_allowed = parse_loopback_url(view.url())
+                    .is_some_and(|u| endpoints.iter().any(|e| e.port == u.port));
+                let should_blank = blank_tabs.is_none()
+                    || blank_tabs.is_some_and(|set| set.contains(&tab_id))
+                    || endpoints.is_empty()
+                    || (!view.url().is_empty()
+                        && !view.url().eq_ignore_ascii_case("about:blank")
+                        && !url_still_allowed);
+                view.revoke_and_suspend_now(should_blank);
+                view.set_allowed_loopback_endpoints(Some(endpoints.clone()));
+            });
+        }
+    }
+
     /// Synchronously update `NavigationGate::allowed_loopback_endpoints` (and
-    /// schedule `WKContentRuleList` recompilation) on every `BrowserView` of
-    /// `worktree` WITHOUT notifying or re-entering `AppView`. Called BEFORE
-    /// tearing down an SSH handle so grants are strictly revoked before unbind.
+    /// schedule `WKContentRuleList` recompilation) on every confined
+    /// `BrowserView` of `worktree` WITHOUT notifying or re-entering `AppView`.
     pub(super) fn sync_worktree_loopback_scopes_now(&self, worktree: &str, cx: &mut Context<Self>) {
         if !hosts::is_host_path(worktree) {
             return;
@@ -1198,10 +1318,10 @@ impl AppCore {
             };
             let has_badge = self.port_forwards.find_for_tab(&tab_id).is_some();
             view.update(cx, |view, _| {
-                if view.control_state().is_isolated_agent_tab()
-                    || has_badge
-                    || view.forward_badge().is_some()
-                {
+                if view.is_confined_to_worktree() || has_badge || view.forward_badge().is_some() {
+                    if has_badge {
+                        view.set_confined_to_worktree(true);
+                    }
                     view.set_allowed_loopback_endpoints(Some(endpoints.clone()));
                 }
             });
@@ -1229,10 +1349,13 @@ impl AppCore {
         cx.defer(move |cx| {
             for (view, badge) in updates {
                 view.update(cx, |view, cx| {
-                    let confined = view.control_state().is_isolated_agent_tab() || badge.is_some();
-                    if is_host && confined {
+                    if badge.is_some() && is_host {
+                        view.set_confined_to_worktree(true);
+                    }
+                    if is_host && view.is_confined_to_worktree() {
                         view.set_allowed_loopback_endpoints(allowed_endpoints.clone());
                     } else if !is_host {
+                        view.set_confined_to_worktree(false);
                         view.set_allowed_loopback_endpoints(None);
                     }
                     view.set_forward_badge(badge, cx);
@@ -1302,9 +1425,10 @@ impl AppCore {
     }
 
     /// Handle an incoming `tempest.browser-rpc` label event from a remote SSH
-    /// host (`machine`), authenticating the caller strictly via a Mac-minted
-    /// HMAC-SHA256 capability (`TEMPEST_BROWSER_TOKEN`, never trusting mutable
-    /// remote `herdr-core` terminal labels for worktree or agent identity).
+    /// host (`machine`), authenticating AND encrypting all traffic strictly
+    /// via a Mac-minted `CHACHA20_POLY1305` AEAD capability
+    /// (`TEMPEST_BROWSER_TOKEN`, never trusting mutable remote `herdr-core`
+    /// terminal labels or plaintext docs).
     pub(super) fn handle_remote_browser_rpc(
         &mut self,
         machine: String,
@@ -1314,22 +1438,14 @@ impl AppCore {
         let Some(host) = self.host.clone() else {
             return;
         };
-        let Some(expected_target) = self
+        let Some((expected_target, expected_machine_id)) = self
             .machines
             .iter()
             .find(|m| m.name == machine && m.is_connected())
-            .map(|m| m.target.clone())
+            .map(|m| (m.target.clone(), m.id.clone()))
         else {
             return;
         };
-        let seen = self.remote_browser_rpc_seen.entry(machine.clone()).or_default();
-        if seen.contains(&req_id) {
-            return;
-        }
-        if seen.len() >= MAX_SEEN_RPC_IDS_PER_GRANT {
-            seen.pop_front();
-        }
-        seen.push_back(req_id.clone());
 
         let cancelled = Arc::new(AtomicBool::new(false));
         self.remote_browser_rpc_cancel
@@ -1343,62 +1459,184 @@ impl AppCore {
             let host_read = host.clone();
             let machine_read = machine.clone();
             let target_read = expected_target.clone();
+            let id_read = expected_machine_id.clone();
             let req_doc_read = req_doc.clone();
-            let resp_doc_ack = resp_doc.clone();
             let cancel_read = Arc::clone(&cancelled);
 
-            // Step 1: Fetch and delete the signed request envelope from the host core,
-            // verifying the machine target has not changed or disconnected.
-            let fetched: Result<(SignedRemoteRpcEnvelope, u64), Option<BrowserError>> = cx
+            // Step 1: Fetch and delete the encrypted request doc from the host
+            // core, verifying the exact `(target, id)` registration is live.
+            let fetched: Option<EncryptedRemoteRpcRequest> = cx
                 .background_executor()
                 .spawn(async move {
                     if cancel_read.load(Ordering::Acquire) {
-                        return Err(None);
+                        return None;
                     }
                     let client = host_read.client();
-                    if !verify_machine_target_live(client, &machine_read, &target_read) {
-                        return Err(None);
+                    if !verify_machine_registration_live(
+                        client,
+                        &machine_read,
+                        &target_read,
+                        &id_read,
+                    ) {
+                        return None;
                     }
-                    let (val, ver) =
-                        client.doc_get(Some(&machine_read), &req_doc_read).map_err(|_| None)?;
+                    let (val, ver) = client.doc_get(Some(&machine_read), &req_doc_read).ok()?;
                     if val.is_null() {
-                        return Err(None);
+                        return None;
                     }
                     let _ = client.doc_set(Some(&machine_read), &req_doc_read, Value::Null, ver);
                     let raw = serde_json::to_string(&val).unwrap_or_default();
-                    if raw.len() > MAX_RPC_LINE_BYTES + 2048 {
-                        return Err(Some(BrowserError::bad_request(
-                            "Browser RPC request exceeded size limit.",
-                        )));
+                    if raw.len() > MAX_RPC_LINE_BYTES * 2 + 4096 {
+                        return None;
                     }
-                    let signed: SignedRemoteRpcEnvelope =
-                        serde_json::from_value(val).map_err(|err| {
-                            Some(BrowserError::new(
-                                401,
-                                "unauthorized",
-                                format!("Unsigned or malformed remote browser RPC request: {err}"),
-                            ))
-                        })?;
-                    if cancel_read.load(Ordering::Acquire)
-                        || !verify_machine_target_live(client, &machine_read, &target_read)
-                    {
-                        return Err(None);
-                    }
-                    let ack_ver = client
-                        .doc_set(Some(&machine_read), &resp_doc_ack, json!({ "status": "ack" }), 0)
-                        .unwrap_or(1);
-                    Ok((signed, ack_ver))
+                    serde_json::from_value(val).ok()
                 })
                 .await;
 
-            let (signed, ack_ver) = match fetched {
-                Ok(pair) => pair,
-                Err(Some(err)) => {
+            let Some(enc_req) = fetched else {
+                let _ = this.update(cx, |core, _| {
+                    core.finish_remote_rpc_bookkeeping(&machine, &req_id, None);
+                });
+                return;
+            };
+
+            // Step 2: Cryptographically authenticate and AEAD-decrypt the
+            // request against `AppCore::remote_browser_grants` BEFORE writing
+            // any ACK or mutating `seen_req_ids`. Replays or unknown grants
+            // abort immediately without writing (zero nonce reuse).
+            enum AuthStep {
+                Ok {
+                    grant_id: String,
+                    secret_hex: String,
+                    identity: RemoteBrowserCaller,
+                    envelope: Box<RpcRequest>,
+                },
+                /// Request decrypted with a known grant (unseen `req_id`), so
+                /// we can safely return an AEAD-encrypted error response.
+                EncryptedError {
+                    grant_id: String,
+                    secret_hex: String,
+                    err: BrowserError,
+                },
+                /// Unknown grant, failed AEAD tag, replay, or disconnect: drop
+                /// silently (no shared key or must not reuse nonce).
+                Drop,
+            }
+
+            let auth_step = this
+                .update(cx, |core, _| {
+                    if cancelled.load(Ordering::Acquire) {
+                        return AuthStep::Drop;
+                    }
+                    let still_same_machine = core.machines.iter().any(|m| {
+                        m.name == machine
+                            && m.is_connected()
+                            && m.target == expected_target
+                            && (expected_machine_id.is_empty() || m.id == expected_machine_id)
+                    });
+                    if !still_same_machine {
+                        return AuthStep::Drop;
+                    }
+                    let grant_id = enc_req.grant_id.clone();
+                    let Some(grant) = core.remote_browser_grants.get_mut(&grant_id) else {
+                        return AuthStep::Drop;
+                    };
+                    if grant.machine != machine
+                        || grant.machine_target != expected_target
+                        || (!grant.machine_id.is_empty()
+                            && !expected_machine_id.is_empty()
+                            && grant.machine_id != expected_machine_id)
+                    {
+                        return AuthStep::Drop;
+                    }
+                    // Never reuse a `req_id` (both anti-replay and AEAD nonce uniqueness).
+                    if grant.seen_req_ids.contains(&req_id) {
+                        return AuthStep::Drop;
+                    }
+                    let secret_hex = grant.secret_hex.clone();
+                    let Some(plain) = open_remote_rpc_doc(
+                        &secret_hex,
+                        &grant_id,
+                        &req_id,
+                        RemoteRpcDirection::Request,
+                        0,
+                        &enc_req.ct,
+                    ) else {
+                        return AuthStep::Drop;
+                    };
+                    // Enforce hard per-grant request cap by expiring the grant
+                    // rather than evicting `seen_req_ids`.
+                    if grant.seen_req_ids.len() >= MAX_REQUESTS_PER_GRANT {
+                        core.remote_browser_grants.remove(&grant_id);
+                        return AuthStep::EncryptedError {
+                            grant_id,
+                            secret_hex,
+                            err: BrowserError::new(
+                                401,
+                                "unauthorized",
+                                "Browser session capability request limit reached. Start a new terminal session in this host worktree.",
+                            ),
+                        };
+                    }
+                    grant.seen_req_ids.insert(req_id.clone());
+                    let worktree = grant.worktree.clone();
+                    let identity = RemoteBrowserCaller {
+                        machine: grant.machine.clone(),
+                        worktree: worktree.clone(),
+                        terminal_id: grant.terminal_id.clone(),
+                        agent_id: grant.agent_id.clone(),
+                        agent_label: grant.agent_label.clone(),
+                    };
+                    if plain.len() > MAX_RPC_LINE_BYTES {
+                        return AuthStep::EncryptedError {
+                            grant_id,
+                            secret_hex,
+                            err: BrowserError::bad_request(
+                                "Browser RPC request exceeded size limit.",
+                            ),
+                        };
+                    }
+                    if core.host_folders.find(&worktree).is_none() {
+                        return AuthStep::EncryptedError {
+                            grant_id,
+                            secret_hex,
+                            err: BrowserError::forbidden(
+                                "worktree_not_found",
+                                "This SSH host worktree is no longer open in Tempest.",
+                            ),
+                        };
+                    }
+                    match serde_json::from_slice::<RpcRequest>(&plain) {
+                        Ok(envelope) => AuthStep::Ok {
+                            grant_id,
+                            secret_hex,
+                            identity,
+                            envelope: Box::new(envelope),
+                        },
+                        Err(err) => AuthStep::EncryptedError {
+                            grant_id,
+                            secret_hex,
+                            err: BrowserError::bad_request(format!(
+                                "Malformed remote browser RPC request: {err}"
+                            )),
+                        },
+                    }
+                })
+                .unwrap_or(AuthStep::Drop);
+
+            let (grant_id, secret_hex, remote_identity, envelope) = match auth_step {
+                AuthStep::Ok { grant_id, secret_hex, identity, envelope } => {
+                    (grant_id, secret_hex, identity, *envelope)
+                }
+                AuthStep::EncryptedError { grant_id, secret_hex, err } => {
                     let resp = RpcResponse::err(Value::Null, err);
-                    let chunks = write_remote_rpc_response(
+                    let cleanup = write_remote_rpc_response(
                         host,
                         machine.clone(),
                         expected_target,
+                        expected_machine_id,
+                        grant_id,
+                        secret_hex,
                         req_id.clone(),
                         resp_doc,
                         0,
@@ -1408,11 +1646,11 @@ impl AppCore {
                     )
                     .await;
                     let _ = this.update(cx, |core, _| {
-                        core.finish_remote_rpc_bookkeeping(&machine, &req_id, chunks);
+                        core.finish_remote_rpc_bookkeeping(&machine, &req_id, cleanup);
                     });
                     return;
                 }
-                Err(None) => {
+                AuthStep::Drop => {
                     let _ = this.update(cx, |core, _| {
                         core.finish_remote_rpc_bookkeeping(&machine, &req_id, None);
                     });
@@ -1420,112 +1658,64 @@ impl AppCore {
                 }
             };
 
-            // Step 2: Cryptographically verify `grant_id` + single-use HMAC-SHA256
-            // against `AppCore::remote_browser_grants` (never trusting remote labels).
-            let auth_result: Result<(RemoteBrowserCaller, RpcRequest), BrowserError> = this
-                .update(cx, |core, _| {
-                    if cancelled.load(Ordering::Acquire) {
-                        return Err(BrowserError::new(
-                            503,
-                            "host_disconnected",
-                            "SSH host disconnected before request could be processed.",
-                        ));
-                    }
-                    if core.machine_target(&machine) != Some(expected_target.as_str()) {
-                        return Err(BrowserError::new(
-                            401,
-                            "unauthorized",
-                            "SSH host registration changed; start a new terminal session.",
-                        ));
-                    }
-                    if signed.payload.len() > MAX_RPC_LINE_BYTES {
-                        return Err(BrowserError::bad_request(
-                            "Browser RPC request exceeded size limit.",
-                        ));
-                    }
-                    let Some(grant) = core.remote_browser_grants.get_mut(&signed.grant_id) else {
-                        return Err(BrowserError::new(
-                            401,
-                            "unauthorized",
-                            "Browser session capability is unknown or expired. Start a new agent or shell tab in this host worktree.",
-                        ));
-                    };
-                    if grant.machine != machine || grant.machine_target != expected_target {
-                        return Err(BrowserError::new(
-                            401,
-                            "unauthorized",
-                            "Browser session capability does not belong to this SSH host.",
-                        ));
-                    }
-                    if grant.seen_req_ids.contains(&req_id) {
-                        return Err(BrowserError::new(
-                            401,
-                            "unauthorized",
-                            "Replayed browser RPC request id rejected.",
-                        ));
-                    }
-                    if !verify_remote_rpc_mac(&grant.secret_hex, &req_id, &signed.payload, &signed.mac)
-                    {
-                        return Err(BrowserError::new(
-                            401,
-                            "unauthorized",
-                            "Invalid browser session capability signature.",
-                        ));
-                    }
-                    let worktree = grant.worktree.clone();
-                    let identity = RemoteBrowserCaller {
-                        machine: grant.machine.clone(),
-                        worktree: worktree.clone(),
-                        terminal_id: grant.terminal_id.clone(),
-                        agent_id: grant.agent_id.clone(),
-                        agent_label: grant.agent_label.clone(),
-                    };
-                    if grant.seen_req_ids.len() >= MAX_SEEN_RPC_IDS_PER_GRANT {
-                        grant.seen_req_ids.pop_front();
-                    }
-                    grant.seen_req_ids.push_back(req_id.clone());
-                    if core.host_folders.find(&worktree).is_none() {
-                        return Err(BrowserError::forbidden(
-                            "worktree_not_found",
-                            "This SSH host worktree is no longer open in Tempest.",
-                        ));
-                    }
-                    let envelope: RpcRequest = serde_json::from_str(&signed.payload).map_err(|err| {
-                        BrowserError::bad_request(format!(
-                            "Malformed remote browser RPC request: {err}"
-                        ))
-                    })?;
-                    Ok((identity, envelope))
-                })
-                .unwrap_or_else(|_| {
-                    Err(BrowserError::new(
-                        503,
-                        "app_shutting_down",
-                        "Tempest closed before processing the browser request.",
-                    ))
-                });
+            // Step 3: Publish an AEAD-encrypted ACK with strict CAS version 0.
+            // If CAS fails (e.g. pre-existing doc collision/tampering or
+            // disconnect), fail closed and do NOT dispatch the browser RPC.
+            let ack_ver: Option<u64> = {
+                let host_ack = host.clone();
+                let machine_ack = machine.clone();
+                let target_ack = expected_target.clone();
+                let id_ack = expected_machine_id.clone();
+                let grant_ack = grant_id.clone();
+                let secret_ack = secret_hex.clone();
+                let req_ack = req_id.clone();
+                let resp_doc_ack = resp_doc.clone();
+                let cancel_ack = Arc::clone(&cancelled);
+                cx.background_executor()
+                    .spawn(async move {
+                        if cancel_ack.load(Ordering::Acquire) {
+                            return None;
+                        }
+                        let client = host_ack.client();
+                        if !verify_machine_registration_live(
+                            client,
+                            &machine_ack,
+                            &target_ack,
+                            &id_ack,
+                        ) {
+                            return None;
+                        }
+                        let ack_ct = seal_remote_rpc_doc(
+                            &secret_ack,
+                            &grant_ack,
+                            &req_ack,
+                            RemoteRpcDirection::Ack,
+                            0,
+                            br#"{"status":"ack"}"#,
+                        )?;
+                        match client.doc_set(
+                            Some(&machine_ack),
+                            &resp_doc_ack,
+                            json!({ "ct": ack_ct }),
+                            0,
+                        ) {
+                            Ok(ver) => Some(ver),
+                            Err(err) => {
+                                eprintln!(
+                                    "tempest: remote browser RPC ACK CAS failed (failing closed): {err}"
+                                );
+                                None
+                            }
+                        }
+                    })
+                    .await
+            };
 
-            let (remote_identity, envelope) = match auth_result {
-                Ok(pair) => pair,
-                Err(err) => {
-                    let resp = RpcResponse::err(Value::Null, err);
-                    let chunks = write_remote_rpc_response(
-                        host,
-                        machine.clone(),
-                        expected_target,
-                        req_id.clone(),
-                        resp_doc,
-                        ack_ver,
-                        resp,
-                        Arc::clone(&cancelled),
-                        cx,
-                    )
-                    .await;
-                    let _ = this.update(cx, |core, _| {
-                        core.finish_remote_rpc_bookkeeping(&machine, &req_id, chunks);
-                    });
-                    return;
-                }
+            let Some(ack_ver) = ack_ver else {
+                let _ = this.update(cx, |core, _| {
+                    core.finish_remote_rpc_bookkeeping(&machine, &req_id, None);
+                });
+                return;
             };
 
             let request =
@@ -1533,10 +1723,13 @@ impl AppCore {
                     Ok(req) => req,
                     Err(err) => {
                         let resp = RpcResponse::err(envelope.id, err);
-                        let chunks = write_remote_rpc_response(
+                        let cleanup = write_remote_rpc_response(
                             host,
                             machine.clone(),
                             expected_target,
+                            expected_machine_id,
+                            grant_id,
+                            secret_hex,
                             req_id.clone(),
                             resp_doc,
                             ack_ver,
@@ -1546,7 +1739,7 @@ impl AppCore {
                         )
                         .await;
                         let _ = this.update(cx, |core, _| {
-                            core.finish_remote_rpc_bookkeeping(&machine, &req_id, chunks);
+                            core.finish_remote_rpc_bookkeeping(&machine, &req_id, cleanup);
                         });
                         return;
                     }
@@ -1598,10 +1791,13 @@ impl AppCore {
                 Ok(val) => RpcResponse::ok(envelope.id, val),
                 Err(err) => RpcResponse::err(envelope.id, err),
             };
-            let chunks = write_remote_rpc_response(
+            let cleanup = write_remote_rpc_response(
                 host,
                 machine.clone(),
                 expected_target,
+                expected_machine_id,
+                grant_id,
+                secret_hex,
                 req_id.clone(),
                 resp_doc,
                 ack_ver,
@@ -1611,7 +1807,7 @@ impl AppCore {
             )
             .await;
             let _ = this.update(cx, |core, _| {
-                core.finish_remote_rpc_bookkeeping(&machine, &req_id, chunks);
+                core.finish_remote_rpc_bookkeeping(&machine, &req_id, cleanup);
             });
         })
         .detach();
@@ -1621,7 +1817,7 @@ impl AppCore {
         &mut self,
         machine: &str,
         req_id: &str,
-        published_chunks: Option<usize>,
+        cleanup: Option<PendingRemoteRpcCleanup>,
     ) {
         if let Some(map) = self.remote_browser_rpc_cancel.get_mut(machine) {
             map.remove(req_id);
@@ -1629,68 +1825,103 @@ impl AppCore {
                 self.remote_browser_rpc_cancel.remove(machine);
             }
         }
-        if let Some(chunks) = published_chunks {
-            self.remote_browser_rpc_responses.entry(machine.to_owned()).or_default().push((
-                req_id.to_owned(),
-                chunks,
-                Instant::now(),
-            ));
+        if let Some(rec) = cleanup
+            && !rec.docs.is_empty()
+        {
+            self.remote_browser_rpc_responses.push(rec);
         }
     }
 }
 
-/// Publish a remote browser RPC response back to `machine`, checking BOTH the
-/// per-RPC `cancelled` flag AND the live `herdr-core` `machine -> expected_target`
-/// binding before EVERY write so a slow response can never leak onto a rebound
-/// replacement machine. Returns `Some(chunk_count)` when a response doc was
-/// published (0 for single-doc responses), or `None` if cancelled/aborted.
+/// Publish an AEAD-encrypted remote browser RPC response back to `machine`,
+/// checking BOTH the per-RPC `cancelled` flag AND the live `herdr-core`
+/// `(machine, expected_target, expected_machine_id)` registration before EVERY
+/// write so a slow response can never leak onto a rebound replacement machine.
+///
+/// Returns a [`PendingRemoteRpcCleanup`] covering any published (or partially
+/// written) docs so abandoned callers or interrupted chunk publications are
+/// swept cleanly once the original host registration is reachable.
 #[allow(clippy::too_many_arguments)]
 async fn write_remote_rpc_response(
     host: tempest_term::hosted::SessionHost,
     machine: String,
     expected_target: String,
+    expected_machine_id: String,
+    grant_id: String,
+    secret_hex: String,
     req_id: String,
     resp_doc: String,
     ack_ver: u64,
     rpc_resp: RpcResponse,
     cancelled: Arc<AtomicBool>,
     cx: &mut gpui_kit::AsyncApp,
-) -> Option<usize> {
+) -> Option<PendingRemoteRpcCleanup> {
     cx.background_executor()
         .spawn(async move {
+            let make_cleanup = |docs: Vec<String>, immediate: bool| PendingRemoteRpcCleanup {
+                machine: machine.clone(),
+                expected_target: expected_target.clone(),
+                expected_machine_id: expected_machine_id.clone(),
+                docs,
+                created_at: Instant::now(),
+                immediate,
+            };
+            let ack_only_cleanup =
+                || (ack_ver > 0).then(|| make_cleanup(vec![resp_doc.clone()], true));
+
             if cancelled.load(Ordering::Acquire) {
-                return None;
+                return ack_only_cleanup();
             }
             let client = host.client();
-            if !verify_machine_target_live(client, &machine, &expected_target) {
-                return None;
+            if !verify_machine_registration_live(
+                client,
+                &machine,
+                &expected_target,
+                &expected_machine_id,
+            ) {
+                return ack_only_cleanup();
             }
             let serialized = match serde_json::to_string(&rpc_resp) {
                 Ok(s) => s,
                 Err(err) => {
                     eprintln!("tempest: failed serializing remote browser RPC response: {err}");
-                    return None;
+                    return ack_only_cleanup();
                 }
             };
-            if serialized.len() <= REMOTE_RPC_MAX_ENCODED_DOC_BYTES {
-                if let Ok(val) = serde_json::from_str::<Value>(&serialized) {
-                    if cancelled.load(Ordering::Acquire)
-                        || !verify_machine_target_live(client, &machine, &expected_target)
-                    {
-                        return None;
-                    }
-                    if let Err(err) = client.doc_set(Some(&machine), &resp_doc, val, ack_ver) {
-                        eprintln!("tempest: failed writing remote browser RPC reply: {err}");
-                        return None;
-                    }
-                    return Some(0);
+            if serialized.len() <= REMOTE_RPC_MAX_PLAINTEXT_CHUNK_BYTES {
+                let Some(ct) = seal_remote_rpc_doc(
+                    &secret_hex,
+                    &grant_id,
+                    &req_id,
+                    RemoteRpcDirection::Response,
+                    0,
+                    serialized.as_bytes(),
+                ) else {
+                    return ack_only_cleanup();
+                };
+                if cancelled.load(Ordering::Acquire)
+                    || !verify_machine_registration_live(
+                        client,
+                        &machine,
+                        &expected_target,
+                        &expected_machine_id,
+                    )
+                {
+                    return ack_only_cleanup();
                 }
-                return None;
+                if let Err(err) =
+                    client.doc_set(Some(&machine), &resp_doc, json!({ "ct": ct }), ack_ver)
+                {
+                    eprintln!("tempest: failed writing remote browser RPC reply: {err}");
+                    return ack_only_cleanup();
+                }
+                return Some(make_cleanup(vec![resp_doc], false));
             }
 
-            // Escape-safe chunking: every chunk's JSON-encoded string size is
-            // strictly <= REMOTE_RPC_MAX_ENCODED_DOC_BYTES (< 1 MiB hc cap).
-            let Some(chunks) = chunk_remote_rpc_json(&serialized, REMOTE_RPC_MAX_ENCODED_DOC_BYTES)
+            // AEAD chunking: each plaintext slice <= 640 KiB -> base64 ciphertext
+            // <= ~853 KiB (strictly under hc's 1 MiB doc cap with zero escaping).
+            let Some(chunks) =
+                chunk_remote_rpc_plaintext(&serialized, REMOTE_RPC_MAX_PLAINTEXT_CHUNK_BYTES)
             else {
                 let fallback = RpcResponse::err(
                     rpc_resp.id,
@@ -1701,26 +1932,62 @@ async fn write_remote_rpc_response(
                     ),
                 );
                 if !cancelled.load(Ordering::Acquire)
-                    && verify_machine_target_live(client, &machine, &expected_target)
-                    && let Ok(val) = serde_json::to_value(fallback)
+                    && verify_machine_registration_live(
+                        client,
+                        &machine,
+                        &expected_target,
+                        &expected_machine_id,
+                    )
+                    && let Ok(raw) = serde_json::to_vec(&fallback)
+                    && let Some(ct) = seal_remote_rpc_doc(
+                        &secret_hex,
+                        &grant_id,
+                        &req_id,
+                        RemoteRpcDirection::Response,
+                        0,
+                        &raw,
+                    )
                 {
-                    let _ = client.doc_set(Some(&machine), &resp_doc, val, ack_ver);
-                    return Some(0);
+                    let _ = client.doc_set(Some(&machine), &resp_doc, json!({ "ct": ct }), ack_ver);
+                    return Some(make_cleanup(vec![resp_doc], false));
                 }
-                return None;
+                return ack_only_cleanup();
             };
 
             let mut written_chunks: Vec<(String, u64)> = Vec::with_capacity(chunks.len());
             let mut write_failed: Option<String> = None;
             for (idx, chunk) in chunks.iter().enumerate() {
                 if cancelled.load(Ordering::Acquire)
-                    || !verify_machine_target_live(client, &machine, &expected_target)
+                    || !verify_machine_registration_live(
+                        client,
+                        &machine,
+                        &expected_target,
+                        &expected_machine_id,
+                    )
                 {
-                    // Do NOT touch docs if the machine was rebound or disconnected.
-                    return None;
+                    // Disconnected/cancelled mid-publication: record every written
+                    // chunk (+ ack doc) for immediate cleanup once the original
+                    // host registration reconnects (never touching a replacement).
+                    let mut stranded: Vec<String> =
+                        written_chunks.into_iter().map(|(name, _)| name).collect();
+                    if ack_ver > 0 {
+                        stranded.push(resp_doc);
+                    }
+                    return (!stranded.is_empty()).then(|| make_cleanup(stranded, true));
                 }
+                let Some(chunk_ct) = seal_remote_rpc_doc(
+                    &secret_hex,
+                    &grant_id,
+                    &req_id,
+                    RemoteRpcDirection::Chunk,
+                    idx,
+                    chunk.as_bytes(),
+                ) else {
+                    write_failed = Some(format!("chunk {idx} encryption failed"));
+                    break;
+                };
                 let cname = remote_rpc_chunk_doc(&req_id, idx);
-                match client.doc_set(Some(&machine), &cname, Value::String(chunk.clone()), 0) {
+                match client.doc_set(Some(&machine), &cname, json!({ "ct": chunk_ct }), 0) {
                     Ok(ver) => written_chunks.push((cname, ver)),
                     Err(err) => {
                         write_failed = Some(format!("chunk {idx} failed: {err}"));
@@ -1731,11 +1998,19 @@ async fn write_remote_rpc_response(
 
             if let Some(reason) = write_failed {
                 eprintln!("tempest: remote browser RPC chunk publication failed ({reason})");
+                let mut stranded = Vec::new();
                 if !cancelled.load(Ordering::Acquire)
-                    && verify_machine_target_live(client, &machine, &expected_target)
+                    && verify_machine_registration_live(
+                        client,
+                        &machine,
+                        &expected_target,
+                        &expected_machine_id,
+                    )
                 {
                     for (cname, ver) in written_chunks {
-                        let _ = client.doc_set(Some(&machine), &cname, Value::Null, ver);
+                        if client.doc_set(Some(&machine), &cname, Value::Null, ver).is_err() {
+                            stranded.push(cname);
+                        }
                     }
                     let err_resp = RpcResponse::err(
                         rpc_resp.id,
@@ -1745,36 +2020,90 @@ async fn write_remote_rpc_response(
                             format!("Failed publishing browser response to host: {reason}"),
                         ),
                     );
-                    if let Ok(val) = serde_json::to_value(err_resp) {
-                        let _ = client.doc_set(Some(&machine), &resp_doc, val, ack_ver);
-                        return Some(0);
+                    if let Ok(raw) = serde_json::to_vec(&err_resp)
+                        && let Some(ct) = seal_remote_rpc_doc(
+                            &secret_hex,
+                            &grant_id,
+                            &req_id,
+                            RemoteRpcDirection::Response,
+                            0,
+                            &raw,
+                        )
+                    {
+                        let _ =
+                            client.doc_set(Some(&machine), &resp_doc, json!({ "ct": ct }), ack_ver);
                     }
+                    stranded.push(resp_doc);
+                    return Some(make_cleanup(stranded, false));
                 }
-                return None;
+                stranded.extend(written_chunks.into_iter().map(|(n, _)| n));
+                if ack_ver > 0 {
+                    stranded.push(resp_doc);
+                }
+                return (!stranded.is_empty()).then(|| make_cleanup(stranded, true));
             }
 
             if cancelled.load(Ordering::Acquire)
-                || !verify_machine_target_live(client, &machine, &expected_target)
+                || !verify_machine_registration_live(
+                    client,
+                    &machine,
+                    &expected_target,
+                    &expected_machine_id,
+                )
             {
-                return None;
+                let mut stranded: Vec<String> =
+                    written_chunks.into_iter().map(|(name, _)| name).collect();
+                if ack_ver > 0 {
+                    stranded.push(resp_doc);
+                }
+                return (!stranded.is_empty()).then(|| make_cleanup(stranded, true));
             }
-            if let Err(err) = client.doc_set(
-                Some(&machine),
-                &resp_doc,
-                json!({ "chunks": chunks.len(), "totalBytes": serialized.len() }),
-                ack_ver,
-            ) {
+            let manifest_bytes = serde_json::to_vec(
+                &json!({ "chunks": chunks.len(), "totalBytes": serialized.len() }),
+            )
+            .unwrap_or_default();
+            let manifest_ct = seal_remote_rpc_doc(
+                &secret_hex,
+                &grant_id,
+                &req_id,
+                RemoteRpcDirection::Manifest,
+                0,
+                &manifest_bytes,
+            );
+            let manifest_written = match manifest_ct {
+                Some(ct) => client
+                    .doc_set(Some(&machine), &resp_doc, json!({ "ct": ct }), ack_ver)
+                    .map_err(|e| e.to_string()),
+                None => Err("manifest encryption failed".to_owned()),
+            };
+            if let Err(err) = manifest_written {
                 eprintln!("tempest: failed writing chunked remote browser RPC manifest: {err}");
+                let mut stranded = Vec::new();
                 if !cancelled.load(Ordering::Acquire)
-                    && verify_machine_target_live(client, &machine, &expected_target)
+                    && verify_machine_registration_live(
+                        client,
+                        &machine,
+                        &expected_target,
+                        &expected_machine_id,
+                    )
                 {
                     for (cname, ver) in written_chunks {
-                        let _ = client.doc_set(Some(&machine), &cname, Value::Null, ver);
+                        if client.doc_set(Some(&machine), &cname, Value::Null, ver).is_err() {
+                            stranded.push(cname);
+                        }
                     }
+                } else {
+                    stranded.extend(written_chunks.into_iter().map(|(n, _)| n));
                 }
-                return None;
+                if ack_ver > 0 {
+                    stranded.push(resp_doc);
+                }
+                return (!stranded.is_empty()).then(|| make_cleanup(stranded, true));
             }
-            Some(chunks.len())
+            let mut all_docs: Vec<String> =
+                written_chunks.into_iter().map(|(name, _)| name).collect();
+            all_docs.push(resp_doc);
+            Some(make_cleanup(all_docs, false))
         })
         .await
 }
@@ -2864,12 +3193,13 @@ mod tests {
         let machine = host.machine.clone();
         let far_socket = host.far_socket();
         let live_machines = host.client.machines().unwrap();
-        let machine_target = live_machines
+        let live_machine = live_machines
             .iter()
             .find(|m| m.name == machine)
             .expect("scratch machine listed")
-            .target
             .clone();
+        let machine_target = live_machine.target.clone();
+        let machine_id = live_machine.id.clone();
 
         let wt_a_path = format!("ssh://{machine}/srv/wt-a");
         let wt_b_path = format!("ssh://{machine}/srv/wt-b");
@@ -2941,6 +3271,7 @@ mod tests {
                 let tok_a = core.mint_remote_browser_grant(
                     &machine,
                     &machine_target,
+                    &machine_id,
                     &wt_a,
                     "term-a",
                     "claude",
@@ -2949,6 +3280,7 @@ mod tests {
                 let tok_b = core.mint_remote_browser_grant(
                     &machine,
                     &machine_target,
+                    &machine_id,
                     &wt_b,
                     "term-b",
                     "codex",
@@ -3027,185 +3359,285 @@ mod tests {
         assert_eq!(resp_b.worktree_path, wt_b, "sibling token must never access wt_a");
         assert!(resp_b.forwards.is_empty());
 
-        // 3. Forged/unknown token with valid format is rejected with `unauthorized`.
-        let forged = format!("{}.{}", "abcdef0123456789", "0".repeat(64));
-        let jh_forged = call_forwards(forged, wt_a.clone());
-        eventually(cx, "forged token call completes", |_| jh_forged.is_finished());
-        let err_forged = jh_forged.join().unwrap().unwrap_err();
-        assert_eq!(err_forged.code, "unauthorized");
+        // 3. Forged/unknown token with valid format is dropped silently on the Mac
+        //    (no response doc written; no RPC executed).
+        {
+            let forged_req_id = "abcdef0123456789";
+            let forged_req_doc = remote_rpc_request_doc(forged_req_id);
+            let forged_resp_doc = remote_rpc_response_doc(forged_req_id);
+            let far_client = tempest_hc::HcClient::connect_socket(&far_socket).unwrap();
+            let _ = far_client
+                .doc_set(
+                    None,
+                    &forged_req_doc,
+                    json!({ "grantId": "abcdef0123456789", "ct": "AAAA" }),
+                    0,
+                )
+                .unwrap();
+            view.update(cx, |app, cx| {
+                app.core.update(cx, |core, cx| {
+                    core.handle_remote_browser_rpc(machine.clone(), forged_req_id.to_owned(), cx);
+                });
+            });
+            eventually(cx, "forged request doc deleted by Tempest", |_| {
+                far_client.doc_get(None, &forged_req_doc).map(|(v, _)| v.is_null()).unwrap_or(false)
+            });
+            let (resp_val, _) = far_client.doc_get(None, &forged_resp_doc).unwrap();
+            assert!(resp_val.is_null(), "unknown/forged grant must never receive any response doc");
+        }
 
-        // 4. Machine target rebind before response publication aborts without writing chunks.
-        let wrong_target = format!("{machine_target}-rebound");
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let rebind_req_id = "deadbeefcafebabe".to_owned();
-        let rebind_resp_doc = remote_rpc_response_doc(&rebind_req_id);
-        let big_payload = "x".repeat(REMOTE_RPC_MAX_ENCODED_DOC_BYTES + 2048);
-        let big_resp = RpcResponse::ok(Value::from(1), json!({ "blob": big_payload }));
-        let host_handle = tempest_term::hosted::SessionHost::from_client(host.client.clone());
-        let pub_res = cx
-            .spawn({
-                let machine = machine.clone();
-                let rebind_req_id = rebind_req_id.clone();
-                let rebind_resp_doc = rebind_resp_doc.clone();
-                async move |mut cx| {
-                    write_remote_rpc_response(
-                        host_handle,
-                        machine,
-                        wrong_target,
-                        rebind_req_id,
-                        rebind_resp_doc,
-                        0,
-                        big_resp,
-                        cancelled,
-                        &mut cx,
-                    )
-                    .await
+        // 4. Hard per-grant request cap (non-evicting seen_req_ids) expires the
+        //    grant cleanly rather than evicting old ids for replay.
+        let grant_b_id = token_b.split_once('.').unwrap().0.to_owned();
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                let g = core.remote_browser_grants.get_mut(&grant_b_id).unwrap();
+                for i in 0..MAX_REQUESTS_PER_GRANT {
+                    g.seen_req_ids.insert(format!("{i:016x}"));
                 }
-            })
-            .await;
-        assert!(pub_res.is_none(), "publication must abort when machine target changed");
-        let (chunk0, _) =
-            host.client.doc_get(Some(&machine), &remote_rpc_chunk_doc(&rebind_req_id, 0)).unwrap();
-        assert!(chunk0.is_null(), "rebound machine must receive zero leaked chunks");
+            });
+        });
+        let jh_b_capped = call_forwards(token_b.clone(), wt_b.clone());
+        eventually(cx, "capped grant call completes", |_| jh_b_capped.is_finished());
+        let err_b_capped = jh_b_capped.join().unwrap().unwrap_err();
+        assert_eq!(err_b_capped.code, "unauthorized");
+        assert!(
+            view.read_with(cx, |app, cx| !app
+                .core
+                .read(cx)
+                .remote_browser_grants
+                .contains_key(&grant_b_id)),
+            "grant must be removed/revoked once request cap is reached"
+        );
+
+        // 5. Machine target OR machine_id rebind before response publication aborts
+        //    without writing any chunks onto a replacement core.
+        let (grant_a_id, secret_a) = token_a.split_once('.').unwrap();
+        let wrong_target = format!("{machine_target}-rebound");
+        let wrong_id = format!("{machine_id}-replacement");
+        let big_payload = "x".repeat(REMOTE_RPC_MAX_PLAINTEXT_CHUNK_BYTES + 2048);
+        let host_handle = tempest_term::hosted::SessionHost::from_client(host.client.clone());
+        for (rebind_req_id, t, mid) in [
+            ("deadbeefcafebabe".to_owned(), wrong_target, machine_id.clone()),
+            ("deadbeefcafebabf".to_owned(), machine_target.clone(), wrong_id),
+        ] {
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let rebind_resp_doc = remote_rpc_response_doc(&rebind_req_id);
+            let big_resp = RpcResponse::ok(Value::from(1), json!({ "blob": big_payload }));
+            let pub_res = cx
+                .spawn({
+                    let host_handle = host_handle.clone();
+                    let machine = machine.clone();
+                    let grant_a_id = grant_a_id.to_owned();
+                    let secret_a = secret_a.to_owned();
+                    let rebind_req_id = rebind_req_id.clone();
+                    let rebind_resp_doc = rebind_resp_doc.clone();
+                    async move |mut cx| {
+                        write_remote_rpc_response(
+                            host_handle,
+                            machine,
+                            t,
+                            mid,
+                            grant_a_id,
+                            secret_a,
+                            rebind_req_id,
+                            rebind_resp_doc,
+                            0,
+                            big_resp,
+                            cancelled,
+                            &mut cx,
+                        )
+                        .await
+                    }
+                })
+                .await;
+            assert!(
+                pub_res.is_none(),
+                "publication must abort when machine target or core id changed"
+            );
+            let (chunk0, _) = host
+                .client
+                .doc_get(Some(&machine), &remote_rpc_chunk_doc(&rebind_req_id, 0))
+                .unwrap();
+            assert!(chunk0.is_null(), "rebound machine must receive zero leaked chunks");
+        }
         let _ = host.client.kill(&remote_term.address);
         let _ = host.client.remove(&remote_term.address);
         let _ = host.client.kill(&remote_term_b.address);
         let _ = host.client.remove(&remote_term_b.address);
     }
 
-    #[cfg(target_os = "macos")]
     #[gpui_kit::test]
-    async fn webkit_loopback_confinement_blocks_unforwarded_subresource_and_iframe(
+    async fn restored_host_tab_never_matches_remapped_local_port_and_installs_scope(
         cx: &mut TestAppContext,
     ) {
-        use std::io::{Read as _, Write as _};
-        use std::net::{Ipv4Addr, TcpListener};
-
-        // Start two real loopback HTTP listeners: one allowed, one unrelated Mac service.
-        let blocked_listener = match TcpListener::bind((Ipv4Addr::LOCALHOST, 0)) {
-            Ok(l) => l,
-            Err(_) => return, // Skip cleanly inside strict network-disabled sandboxes.
-        };
-        let blocked_port = blocked_listener.local_addr().unwrap().port();
-        blocked_listener.set_nonblocking(true).unwrap();
-        let blocked_hits = Arc::new(AtomicUsize::new(0));
-        let stop_servers = Arc::new(AtomicBool::new(false));
-        let blocked_hits_bg = Arc::clone(&blocked_hits);
-        let stop_blocked = Arc::clone(&stop_servers);
-        let blocked_thread = std::thread::spawn(move || {
-            while !stop_blocked.load(Ordering::Acquire) {
-                match blocked_listener.accept() {
-                    Ok((mut s, _)) => {
-                        blocked_hits_bg.fetch_add(1, Ordering::AcqRel);
-                        let _ = s.write_all(
-                            b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nsecret",
-                        );
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(10));
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
-
-        let allowed_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let allowed_port = allowed_listener.local_addr().unwrap().port();
-        allowed_listener.set_nonblocking(true).unwrap();
-        let allowed_hits = Arc::new(AtomicUsize::new(0));
-        let allowed_hits_bg = Arc::clone(&allowed_hits);
-        let stop_allowed = Arc::clone(&stop_servers);
-        let html = format!(
-            "<!doctype html><html><body><h1>Host App</h1>\
-             <img src=\"http://127.0.0.1:{blocked_port}/img.png\">\
-             <iframe src=\"http://127.0.0.1:{blocked_port}/frame\"></iframe>\
-             <script>fetch('http://127.0.0.1:{blocked_port}/api').catch(() => {{}});</script>\
-             </body></html>"
-        );
-        let allowed_thread = std::thread::spawn(move || {
-            while !stop_allowed.load(Ordering::Acquire) {
-                match allowed_listener.accept() {
-                    Ok((mut s, _)) => {
-                        let _ = s.set_read_timeout(Some(Duration::from_millis(300)));
-                        let mut buf = [0u8; 512];
-                        let _ = s.read(&mut buf);
-                        allowed_hits_bg.fetch_add(1, Ordering::AcqRel);
-                        let resp = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                            html.len(),
-                            html
-                        );
-                        let _ = s.write_all(resp.as_bytes());
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(10));
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
-
         let (_scratch, view, cx) = app_on_repo(cx);
         let backend = FakeBackend::new();
-        let (wt, _tab_id) = view.update_in(cx, |app, window, cx| {
-            let wt = app.core.update(cx, |core, _| {
+        // Port 3000 is busy on this Mac -> forward for remote 3000 remaps to local 3001.
+        backend.busy_ports.lock().insert(3000);
+
+        let wt = view.update_in(cx, |app, window, cx| {
+            let wt = app.core.update(cx, |core, cx| {
                 core.port_forward_backend = Arc::new(backend.clone());
                 core.machines.push(connected_machine("box", "dev@box"));
-                core.host_folders.add("box", "/srv/web").unwrap()
+                let wt = core.host_folders.add("box", "/srv/web").unwrap();
+                drop(core.ensure_port_forward(&wt, 3000, ForwardInitiator::User, true, None, cx));
+                wt
             });
             app.select_worktree(&wt, window, cx);
-            let control = tempest_core::browser::control::ControlState::agent_driving(
-                Some("agent-1".into()),
-                "Claude",
-                wt.clone(),
-                true,
-            );
-            let bv = cx.new(|cx| {
-                crate::browser_view::BrowserView::new_agent(
-                    "",
-                    control,
-                    None,
-                    wt.clone(),
-                    window,
-                    cx,
-                )
-            });
-            bv.update(cx, |v, cx| {
-                v.set_allowed_loopback_endpoints(Some(vec![
-                    tempest_core::browser::policy::AllowedLoopbackEndpoint::new(
-                        allowed_port,
-                        true,
-                        false,
-                    ),
-                ]));
-                v.navigate_direct(&format!("http://127.0.0.1:{allowed_port}/"), window, cx);
-            });
-            let tid = "webkit-confinement-tab".to_owned();
-            app.core.update(cx, |core, _| {
-                core.browsers.insert(tid.clone(), bv);
-            });
-            (wt, tid)
+            wt
         });
-        let _ = wt;
 
-        // Wait until the allowed page loads (or completes under headless test window),
-        // then give subresources/fetch/iframe a brief window to execute.
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while allowed_hits.load(Ordering::Acquire) == 0 && Instant::now() < deadline {
-            cx.run_until_parked();
-            std::thread::sleep(Duration::from_millis(25));
-        }
-        std::thread::sleep(Duration::from_millis(300));
+        eventually(cx, "remapped 3000->3001 forward becomes active", |cx| {
+            view.read_with(cx, |app, cx| {
+                app.core.read(cx).port_forwards.find(&wt, 3000).is_some_and(|f| {
+                    matches!(f.state, ForwardState::Active) && f.local_port == 3001
+                })
+            })
+        });
+
+        // 1. Restoring a tab persisted for logical remote port 3001 MUST NOT
+        //    match the remapped 3000->3001 forward; it stays blank and offers
+        //    Forward & Open for remote port 3001.
+        let (tab_3001_id, tab_3000_id) = view.update_in(cx, |app, window, cx| {
+            let pane_id = app.current_pane(cx).unwrap().id.clone();
+            let mut t3001 = tempest_core::pane::PaneTab::new(PaneTabKind::Browser, "Remote 3001");
+            t3001.browser_url = Some("http://localhost:3001/admin".to_owned());
+            let id_3001 = t3001.id.clone();
+            app.add_tab(&pane_id, t3001, window, cx);
+            app.sync_browsers(window, cx);
+
+            let mut t3000 = tempest_core::pane::PaneTab::new(PaneTabKind::Browser, "Remote 3000");
+            t3000.browser_url = Some("http://localhost:3000/dash?x=1".to_owned());
+            let id_3000 = t3000.id.clone();
+            app.add_tab(&pane_id, t3000, window, cx);
+            app.sync_browsers(window, cx);
+            (id_3001, id_3000)
+        });
         cx.run_until_parked();
 
-        assert_eq!(
-            blocked_hits.load(Ordering::Acquire),
-            0,
-            "unrelated Mac loopback listener on port {blocked_port} must receive ZERO requests from confined host tab"
-        );
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            let bv_3001 = core.browsers.get(&tab_3001_id).unwrap().read(cx);
+            assert!(
+                bv_3001.forward_badge().is_none(),
+                "logical remote port 3001 must not hijack remapped 3000->3001 forward"
+            );
+            assert!(
+                bv_3001.forward_offer().is_some_and(|o| o.remote_port == 3001),
+                "logical remote port 3001 must show Forward & Open offer for 3001"
+            );
+            assert!(bv_3001.url().is_empty(), "unforwarded restored tab must remain blank");
 
-        stop_servers.store(true, Ordering::Release);
-        let _ = blocked_thread.join();
-        let _ = allowed_thread.join();
+            let bv_3000 = core.browsers.get(&tab_3000_id).unwrap().read(cx);
+            assert!(
+                bv_3000
+                    .forward_badge()
+                    .is_some_and(|b| b.remote_port == 3000 && b.local_port == 3001),
+                "logical remote port 3000 must reuse active 3000->3001 forward"
+            );
+            assert!(bv_3000.is_confined_to_worktree(), "reused forward tab must be confined");
+            assert_eq!(bv_3000.url(), "http://localhost:3001/dash?x=1");
+            let fwd = core.port_forwards.find(&wt, 3000).unwrap();
+            assert!(
+                fwd.tabs.contains(&tab_3000_id),
+                "reused restore must attach tab_id to forward so grace timer tracks it"
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn synchronous_revocation_blanks_all_confined_tabs_and_clears_stale_rules(
+        cx: &mut TestAppContext,
+    ) {
+        let (_scratch, view, cx) = app_on_repo(cx);
+        let backend = FakeBackend::new();
+
+        let (wt, attached_tab_id, unbadged_isolated_id) = view.update_in(cx, |app, window, cx| {
+            let wt = app.core.update(cx, |core, cx| {
+                core.port_forward_backend = Arc::new(backend.clone());
+                core.machines.push(connected_machine("box", "dev@box"));
+                let wt = core.host_folders.add("box", "/srv/web").unwrap();
+                drop(core.ensure_port_forward(&wt, 3000, ForwardInitiator::User, true, None, cx));
+                wt
+            });
+            app.select_worktree(&wt, window, cx);
+            let pane_id = app.current_pane(cx).unwrap().id.clone();
+
+            // Tab 1: ordinary host tab attached to forward 3000.
+            let mut t_attached = tempest_core::pane::PaneTab::new(PaneTabKind::Browser, "App 3000");
+            t_attached.browser_url = Some("http://localhost:3000/home".to_owned());
+            let attached_id = t_attached.id.clone();
+            app.add_tab(&pane_id, t_attached, window, cx);
+            app.sync_browsers(window, cx);
+
+            // Tab 2: isolated agent tab in the SAME worktree without a forward
+            // badge of its own, pointing at the forwarded endpoint.
+            let mut t_iso = tempest_core::pane::PaneTab::new(PaneTabKind::Browser, "Agent Tab");
+            t_iso.browser_isolated = Some(true);
+            t_iso.browser_url = Some("http://127.0.0.1:3000/secret".to_owned());
+            let iso_id = t_iso.id.clone();
+            app.add_tab(&pane_id, t_iso, window, cx);
+            app.sync_browsers(window, cx);
+
+            (wt, attached_id, iso_id)
+        });
+
+        eventually(cx, "forward 3000 active", |cx| {
+            view.read_with(cx, |app, cx| {
+                app.core
+                    .read(cx)
+                    .port_forwards
+                    .find(&wt, 3000)
+                    .is_some_and(|f| matches!(f.state, ForwardState::Active))
+            })
+        });
+
+        // Attach Tab 1 and navigate both tabs onto the active forwarded endpoint.
+        let fwd_id = view.update_in(cx, |app, window, cx| {
+            let fwd = app.core.read(cx).port_forwards.find(&wt, 3000).unwrap().clone();
+            let endpoints =
+                app.core.read(cx).port_forwards.allowed_loopback_endpoints_for_worktree(&wt);
+            app.core.update(cx, |core, cx| {
+                core.port_forwards.attach_tab(&fwd.id, &attached_tab_id, Instant::now());
+                let b1 = core.browsers.get(&attached_tab_id).unwrap().clone();
+                let b2 = core.browsers.get(&unbadged_isolated_id).unwrap().clone();
+                b1.update(cx, |v, cx| {
+                    v.set_forward_badge(Some(forward_badge_of(&fwd)), cx);
+                    v.set_allowed_loopback_endpoints(Some(endpoints.clone()));
+                    v.navigate_direct("http://127.0.0.1:3000/home", window, cx);
+                });
+                b2.update(cx, |v, cx| {
+                    v.set_allowed_loopback_endpoints(Some(endpoints));
+                    v.navigate_direct("http://127.0.0.1:3000/secret", window, cx);
+                });
+            });
+            fwd.id
+        });
+        cx.run_until_parked();
+
+        // Stop the forward and verify BOTH tabs are synchronously blanked BEFORE
+        // any `cx.defer` runs!
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| {
+                core.stop_port_forward(&fwd_id, cx);
+                let b1 = core.browsers.get(&attached_tab_id).unwrap().read(cx);
+                let b2 = core.browsers.get(&unbadged_isolated_id).unwrap().read(cx);
+                assert_eq!(
+                    b1.url(),
+                    "about:blank",
+                    "attached ordinary host tab must be synchronously blanked before SSH teardown"
+                );
+                assert_eq!(
+                    b2.url(),
+                    "about:blank",
+                    "unbadged isolated host tab in same worktree must also be synchronously blanked"
+                );
+                assert!(
+                    b1.is_confined_to_worktree(),
+                    "stopped ordinary host tab remains confined (no stale allowlist retained)"
+                );
+            });
+        });
     }
 }

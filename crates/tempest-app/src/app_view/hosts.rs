@@ -958,9 +958,16 @@ impl AppCore {
                 expected_machine_target = target.clone();
             }
             if let Some(target_str) = target {
+                let machine_id = self
+                    .machines
+                    .iter()
+                    .find(|m| m.name == machine)
+                    .map(|m| m.id.clone())
+                    .unwrap_or_default();
                 let token = self.mint_remote_browser_grant(
                     machine,
                     &target_str,
+                    &machine_id,
                     worktree_path,
                     id,
                     kind,

@@ -1331,6 +1331,7 @@ impl AppView {
                 .and_then(tempest_core::hosts::parse_host_path)
                 .map(|(m, _)| m.to_owned());
             let mut deferred_host_offer: Option<(String, u16, String)> = None;
+            let mut deferred_active_url: Option<String> = None;
             let mut initial_badge: Option<crate::browser_view::ForwardBadge> = None;
             let view = match (tab.kind, &tab.markdown_file_path, &tab.image_file_path) {
                 (PaneTabKind::MarkdownViewer, Some(file), _) => {
@@ -1385,13 +1386,13 @@ impl AppView {
                                 self.selected.as_deref(),
                                 tempest_core::port_forward::parse_loopback_url(&url),
                             ) {
-                                let existing = {
-                                    let core = self.core.read(cx);
-                                    core.port_forwards
+                                // Persisted URLs store the logical remote port, never a
+                                // remapped Mac local port: look up ONLY by attached tab id
+                                // or remote port (never by local port).
+                                let existing = self.core.update(cx, |core, _| {
+                                    let fwd = core
+                                        .port_forwards
                                         .find_for_tab(&tab.id)
-                                        .or_else(|| {
-                                            core.port_forwards.find_by_local_port(wt, parsed.port)
-                                        })
                                         .or_else(|| core.port_forwards.find(wt, parsed.port))
                                         .filter(|f| {
                                             matches!(
@@ -1399,14 +1400,23 @@ impl AppView {
                                                 tempest_core::port_forward::ForwardState::Active
                                             )
                                         })
-                                        .cloned()
-                                };
+                                        .cloned()?;
+                                    core.port_forwards.attach_tab(
+                                        &fwd.id,
+                                        &tab.id,
+                                        std::time::Instant::now(),
+                                    );
+                                    Some(fwd)
+                                });
                                 if let Some(fwd) = existing {
                                     initial_badge =
                                         Some(super::port_forwards::forward_badge_of(&fwd));
-                                    let target_url =
-                                        parsed.rewrite_for_forward(fwd.local_port, fwd.ipv6_bound);
-                                    cx.new(|cx| BrowserView::new(&target_url, window, cx))
+                                    deferred_active_url = Some(
+                                        parsed.rewrite_for_forward(fwd.local_port, fwd.ipv6_bound),
+                                    );
+                                    // Construct blank first so loopback confinement rules
+                                    // are installed BEFORE navigating to the forwarded URL.
+                                    cx.new(|cx| BrowserView::new("", window, cx))
                                 } else {
                                     // Do not hit this Mac's localhost on a restored or opened
                                     // host-worktree tab; offer to forward from the host instead.
@@ -1447,10 +1457,12 @@ impl AppView {
                         .read(cx)
                         .port_forwards
                         .allowed_loopback_endpoints_for_worktree(&wt);
-                    view.update(cx, |v, _| {
-                        if v.control_state().is_isolated_agent_tab() || v.forward_badge().is_some()
-                        {
+                    view.update(cx, |v, cx| {
+                        if v.is_confined_to_worktree() {
                             v.set_allowed_loopback_endpoints(Some(endpoints));
+                        }
+                        if let Some(target_url) = deferred_active_url.take() {
+                            v.navigate_direct(&target_url, window, cx);
                         }
                     });
                 }

@@ -206,10 +206,27 @@ pub(crate) struct NavigationGate {
     pub agent_driving: bool,
     pub allowed_origins: BTreeSet<String>,
     pub automation: Option<BrowserAutomationConfig>,
-    /// When `Some`, confines ALL loopback requests (main-frame, subframe,
+    /// When `Some`, confines ALL network requests (main-frame, subframe,
     /// redirects, and subresources via `WKContentRuleList`) strictly to these
-    /// confirmed active forwarded `(family, port)` endpoints.
+    /// confirmed active forwarded `(family, port)` endpoints plus explicitly
+    /// approved non-loopback origins.
     pub allowed_loopback_endpoints: Option<Vec<AllowedLoopbackEndpoint>>,
+}
+
+impl NavigationGate {
+    /// Combined set of explicitly approved non-loopback origins from both the
+    /// active agent session (`allowed_origins`) and settings
+    /// (`browserAutomation.allowedOrigins`).
+    pub fn combined_extra_allowed_origins(&self) -> BTreeSet<String> {
+        let mut combined = self.allowed_origins.clone();
+        let resolved = BrowserAutomationConfig::resolve(self.automation.as_ref());
+        for raw in resolved.allowed_origins {
+            if let Some(origin) = Origin::parse(&raw) {
+                combined.insert(origin.canonical());
+            }
+        }
+        combined
+    }
 }
 
 /// Options controlling how a `native::Page` is initialized.
@@ -605,6 +622,11 @@ pub struct BrowserView {
     /// SSH host name when this browser tab belongs to a host worktree
     /// (`ssh://<machine>/...`); `None` for local worktrees.
     host_machine: Option<String>,
+    /// True once this tab has been confined to its SSH host worktree's active
+    /// forwarded endpoints (always true for host isolated agent tabs, and set
+    /// for ordinary host tabs displaying a forwarded page until the user
+    /// explicitly leaves the forwarded page or clicks "Open on This Mac").
+    confined_to_worktree: bool,
     /// Active/pending SSH port forward currently feeding this tab.
     forward_badge: Option<ForwardBadge>,
     /// Inline prompt/progress/error bar offering to forward a host loopback port.
@@ -767,6 +789,7 @@ impl BrowserView {
             worktree_path,
             is_ephemeral_store,
             revoked_notice_dismissed: false,
+            confined_to_worktree: agent_tab && host_machine.is_some(),
             host_machine,
             forward_badge: None,
             forward_offer: None,
@@ -1069,8 +1092,35 @@ impl BrowserView {
     /// Associate this browser tab with an SSH host worktree (`Some(machine)`)
     /// or a local worktree (`None`).
     pub fn set_host_machine(&mut self, machine: Option<String>, cx: &mut Context<Self>) {
+        if machine.is_none() {
+            self.confined_to_worktree = false;
+            self.set_allowed_loopback_endpoints(None);
+        } else if self.control.is_isolated_agent_tab() {
+            self.confined_to_worktree = true;
+        }
         self.host_machine = machine;
         cx.notify();
+    }
+
+    /// Whether this tab is confined to its SSH host worktree's active forwarded
+    /// loopback endpoints (and must be synchronously revoked/updated whenever
+    /// forwards in that worktree change).
+    pub fn is_confined_to_worktree(&self) -> bool {
+        self.confined_to_worktree
+            || (self.control.is_isolated_agent_tab() && self.host_machine.is_some())
+    }
+
+    /// Explicitly mark or clear worktree loopback confinement for this tab
+    /// (isolated host agent tabs remain confined regardless).
+    pub fn set_confined_to_worktree(&mut self, confined: bool) {
+        if self.control.is_isolated_agent_tab() && self.host_machine.is_some() {
+            self.confined_to_worktree = true;
+        } else {
+            self.confined_to_worktree = confined;
+            if !confined {
+                self.set_allowed_loopback_endpoints(None);
+            }
+        }
     }
 
     /// Update the confirmed active forwarded loopback endpoints allowed for this
@@ -1079,12 +1129,46 @@ impl BrowserView {
         &mut self,
         endpoints: Option<Vec<AllowedLoopbackEndpoint>>,
     ) {
-        if self.nav_gate.borrow().allowed_loopback_endpoints == endpoints {
-            return;
+        let (changed, extra) = {
+            let mut gate = self.nav_gate.borrow_mut();
+            let changed = gate.allowed_loopback_endpoints != endpoints;
+            gate.allowed_loopback_endpoints = endpoints.clone();
+            (changed, gate.combined_extra_allowed_origins())
+        };
+        if let Some(page) = &self.page
+            && (changed || endpoints.is_some())
+        {
+            page.set_loopback_rule_list(endpoints.as_deref(), &extra);
         }
-        self.nav_gate.borrow_mut().allowed_loopback_endpoints = endpoints.clone();
+    }
+
+    /// Synchronously revoke live network access on this tab BEFORE tearing down
+    /// an SSH listener: installs the pre-compiled default-deny rule list, stops
+    /// any in-flight loads, and (when `blank_page` is true) navigates to
+    /// `about:blank` while preserving `suspended_remote_url` for recovery.
+    pub(crate) fn revoke_and_suspend_now(&mut self, blank_page: bool) {
+        if blank_page {
+            if let Some(badge) = &self.forward_badge {
+                let cur = self.url();
+                if !cur.is_empty() && !cur.eq_ignore_ascii_case("about:blank") {
+                    let logical = rewrite_to_logical_remote_url(cur, badge.remote_port)
+                        .unwrap_or_else(|| format!("http://localhost:{}", badge.remote_port));
+                    self.suspended_remote_url = Some(logical);
+                } else if self.suspended_remote_url.is_none() {
+                    self.suspended_remote_url =
+                        Some(format!("http://localhost:{}", badge.remote_port));
+                }
+            }
+            self.state.loading = false;
+            self.provisional_loading = false;
+            self.state.url = "about:blank".to_owned();
+            if self.page.is_none() {
+                self.committed_url = "about:blank".to_owned();
+            }
+            self.navigation.set(self.navigation.get() + 1);
+        }
         if let Some(page) = &self.page {
-            page.set_loopback_rule_list(endpoints.as_deref());
+            page.revoke_and_stop_now(blank_page);
         }
     }
 
@@ -1194,6 +1278,9 @@ impl BrowserView {
         badge: Option<ForwardBadge>,
         cx: &mut Context<Self>,
     ) {
+        if badge.is_some() && self.host_machine.is_some() {
+            self.confined_to_worktree = true;
+        }
         if self.forward_badge != badge {
             self.forward_badge = badge;
             cx.notify();
@@ -1300,6 +1387,13 @@ impl BrowserView {
         {
             self.forward_badge = None;
             self.suspended_remote_url = None;
+            if !self.control.is_isolated_agent_tab() && parse_loopback_url(url).is_none() {
+                // Human explicitly navigated an ordinary host tab to a non-loopback
+                // URL via the address bar; release host loopback confinement so
+                // stale rules do not linger or block regular browsing.
+                self.confined_to_worktree = false;
+                self.set_allowed_loopback_endpoints(None);
+            }
             cx.emit(BrowserViewEvent::NavigatedAwayFromForward);
         }
         self.refused = None;
@@ -1323,9 +1417,10 @@ impl BrowserView {
         {
             self.load_confined_remote_html(window, cx);
         } else {
+            let has_loopback_scope = self.nav_gate.borrow().allowed_loopback_endpoints.is_some();
             match (&self.page, request) {
-                (Some(page), Some(request)) => page.load_request(request),
-                (Some(page), None) => page.load(url),
+                (Some(page), Some(request)) if !has_loopback_scope => page.load_request(request),
+                (Some(page), _) => page.load(url),
                 (None, _) => {}
             }
         }
@@ -3421,28 +3516,33 @@ impl BrowserView {
 
     /// Sync the shared navigation origin gate and isolated-world overlay/input shield.
     pub fn sync_overlay_and_gate(&self) {
-        let mut gate = self.nav_gate.borrow_mut();
-        gate.agent_driving = self.control.is_agent_driving();
-        gate.allowed_origins = self.control.allowed_origins().cloned().unwrap_or_default();
-        gate.automation = self.automation_config.clone();
-        drop(gate);
+        let (scope, extra) = {
+            let mut gate = self.nav_gate.borrow_mut();
+            gate.agent_driving = self.control.is_agent_driving();
+            gate.allowed_origins = self.control.allowed_origins().cloned().unwrap_or_default();
+            gate.automation = self.automation_config.clone();
+            (gate.allowed_loopback_endpoints.clone(), gate.combined_extra_allowed_origins())
+        };
 
-        if let Some(page) = &self.page
-            && self.control.is_isolated_agent_tab()
-        {
-            let active = self.control.is_agent_driving();
-            let resolved = BrowserAutomationConfig::resolve(self.automation_config.as_ref());
-            let opts = serde_json::json!({
-                "color": self.overlay_accent_hex(),
-                "label": self.control.agent_label().unwrap_or("Agent"),
-                "animations": resolved.overlay_animations,
-            });
-            let script = format!(
-                "window.__tempestAgent && window.__tempestAgent.setDriving({}, {});",
-                if active { "true" } else { "false" },
-                opts
-            );
-            page.run_tempest_script(&script);
+        if let Some(page) = &self.page {
+            if let Some(scope) = scope.as_deref() {
+                page.set_loopback_rule_list(Some(scope), &extra);
+            }
+            if self.control.is_isolated_agent_tab() {
+                let active = self.control.is_agent_driving();
+                let resolved = BrowserAutomationConfig::resolve(self.automation_config.as_ref());
+                let opts = serde_json::json!({
+                    "color": self.overlay_accent_hex(),
+                    "label": self.control.agent_label().unwrap_or("Agent"),
+                    "animations": resolved.overlay_animations,
+                });
+                let script = format!(
+                    "window.__tempestAgent && window.__tempestAgent.setDriving({}, {});",
+                    if active { "true" } else { "false" },
+                    opts
+                );
+                page.run_tempest_script(&script);
+            }
         }
     }
 
@@ -4184,6 +4284,7 @@ impl BrowserView {
                                     .label("Open on This Mac")
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.clear_forward_offer(cx);
+                                        this.set_confined_to_worktree(false);
                                         this.navigate_direct(&local_url, window, cx);
                                     })),
                             )
@@ -5669,8 +5770,9 @@ mod native {
     use tempest_core::browser::console::{CONSOLE_MESSAGE_HANDLER, MAX_CONSOLE_MESSAGE_BYTES};
     use tempest_core::browser::pick::{CONTENT_WORLD, MESSAGE_HANDLER, Rect};
     use tempest_core::browser::policy::{
-        AllowedLoopbackEndpoint, OriginDecision, check_agent_origin_with_loopback_scope,
-        check_loopback_confinement, webkit_loopback_rule_list_json,
+        AllowedLoopbackEndpoint, OriginDecision, WEBKIT_DENY_ALL_RULE_LIST_JSON,
+        check_agent_origin_with_loopback_scope, check_host_tab_destination,
+        webkit_loopback_rule_list_json,
     };
     use tempest_core::browser::{
         AGENT_OVERLAY_SCRIPT, CONSOLE_SHIM_SCRIPT, ContextHit, ContextMenuAction, ContextMenuInput,
@@ -5697,6 +5799,56 @@ mod native {
         /// tabs while Tempest is minimized or hidden (`docs/phase0-spikes.md`).
         static SNAPSHOT_HOST_WINDOW: RefCell<Option<Retained<AnyObject>>> =
             const { RefCell::new(None) };
+        /// Pre-compiled static default-deny `WKContentRuleList` (`.*` -> `block`)
+        /// installed synchronously on revocation before SSH listener teardown.
+        static DENY_ALL_RULE_LIST: RefCell<Option<Retained<AnyObject>>> =
+            const { RefCell::new(None) };
+        static DENY_ALL_COMPILE_STARTED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    fn ensure_deny_all_rule_list() {
+        let already = DENY_ALL_COMPILE_STARTED.with(|c| {
+            let started = c.get();
+            c.set(true);
+            started
+        });
+        if already {
+            return;
+        }
+        let (Some(ns_id), Some(ns_json)) =
+            (ns_string("tempest-loopback-deny-all"), ns_string(WEBKIT_DENY_ALL_RULE_LIST_JSON))
+        else {
+            return;
+        };
+        let block = RcBlock::new(move |rule_list: *mut AnyObject, err: *mut AnyObject| {
+            if !rule_list.is_null() && err.is_null() {
+                // SAFETY: WebKit invokes the completion handler on the main thread
+                // with a live `WKContentRuleList`.
+                if let Some(retained) = unsafe { Retained::retain(rule_list) } {
+                    DENY_ALL_RULE_LIST.with(|slot| {
+                        *slot.borrow_mut() = Some(retained);
+                    });
+                }
+            } else if !err.is_null() {
+                let desc = unsafe {
+                    let d: *mut AnyObject = msg_send![err, localizedDescription];
+                    text_of(d)
+                };
+                eprintln!("tempest: failed pre-compiling deny-all WKContentRuleList: {desc}");
+            }
+        });
+        // SAFETY: `WKContentRuleListStore.defaultStore` runs on the main thread.
+        unsafe {
+            let store: *mut AnyObject = msg_send![class!(WKContentRuleListStore), defaultStore];
+            if !store.is_null() {
+                let _: () = msg_send![
+                    store,
+                    compileContentRuleListForIdentifier: &*ns_id,
+                    encodedContentRuleList: &*ns_json,
+                    completionHandler: &*block
+                ];
+            }
+        }
     }
 
     struct RuleListState {
@@ -6268,8 +6420,11 @@ mod native {
                         (CANCEL, external, None)
                     } else if !address.is_empty()
                         && let Some(scope) = gate.allowed_loopback_endpoints.as_deref()
-                        && let OriginDecision::Denied { reason } =
-                            check_loopback_confinement(&address, scope)
+                        && let OriginDecision::Denied { reason } = check_host_tab_destination(
+                            &address,
+                            scope,
+                            &gate.combined_extra_allowed_origins(),
+                        )
                     {
                         (CANCEL, None, main_frame.then_some((address, reason)))
                     } else if main_frame && !address.is_empty() && gate.agent_driving {
@@ -6343,8 +6498,11 @@ mod native {
                     let gate = self.ivars().nav_gate.borrow();
                     if !resp_url.is_empty()
                         && let Some(scope) = gate.allowed_loopback_endpoints.as_deref()
-                        && let OriginDecision::Denied { reason } =
-                            check_loopback_confinement(&resp_url, scope)
+                        && let OriginDecision::Denied { reason } = check_host_tab_destination(
+                            &resp_url,
+                            scope,
+                            &gate.combined_extra_allowed_origins(),
+                        )
                     {
                         (CANCEL, main_frame.as_bool().then_some((resp_url, reason)))
                     } else if main_frame.as_bool() && !resp_url.is_empty() && gate.agent_driving {
@@ -7223,8 +7381,12 @@ mod native {
             Option<futures::channel::mpsc::Receiver<String>>,
         )> {
             let main = MainThreadMarker::new()?;
+            ensure_deny_all_rule_list();
             let (events, heard) = unbounded();
-            let initial_scope = options.nav_gate.borrow().allowed_loopback_endpoints.clone();
+            let (initial_scope, initial_extra) = {
+                let gate = options.nav_gate.borrow();
+                (gate.allowed_loopback_endpoints.clone(), gate.combined_extra_allowed_origins())
+            };
             let delegate = Delegate::new(
                 events,
                 navigations,
@@ -7379,7 +7541,7 @@ mod native {
             let page =
                 Self { view: Some(view), web_view, delegate, console_delegate, world, rule_list };
             if let Some(scope) = initial_scope.as_deref() {
-                page.set_loopback_rule_list(Some(scope));
+                page.set_loopback_rule_list(Some(scope), &initial_extra);
             }
             Some((page, heard, console_rx))
         }
@@ -7474,10 +7636,51 @@ mod native {
             }
         }
 
-        /// Install or remove a WebKit `WKContentRuleList` confining all
-        /// subresources, redirects, fetch/XHR, WebSockets, and subframes to
-        /// `scope` (blocking all unforwarded Mac loopback addresses).
-        pub fn set_loopback_rule_list(&self, scope: Option<&[AllowedLoopbackEndpoint]>) {
+        /// Synchronously install the cached default-deny `WKContentRuleList`,
+        /// stop any in-flight loads, and (when `blank_page` is true or the
+        /// deny-all rule list has not yet compiled) navigate to `about:blank`.
+        /// Called BEFORE tearing down an SSH listener so no network request can
+        /// race WebKit's async rule-list compiler.
+        pub fn revoke_and_stop_now(&self, blank_page: bool) {
+            let deny_all = DENY_ALL_RULE_LIST.with(|slot| slot.borrow().clone());
+            // SAFETY: WebKit main-thread calls on a live WKWebView.
+            unsafe {
+                let configuration: *mut AnyObject = msg_send![&*self.web_view, configuration];
+                if !configuration.is_null() {
+                    let content: *mut AnyObject = msg_send![configuration, userContentController];
+                    if !content.is_null() {
+                        let _: () = msg_send![content, removeAllContentRuleLists];
+                        if let Some(ref rule_list) = deny_all {
+                            let _: () = msg_send![content, addContentRuleList: &**rule_list];
+                        }
+                    }
+                }
+                let _: () = msg_send![&*self.web_view, stopLoading];
+            }
+            {
+                let mut st = self.rule_list.borrow_mut();
+                st.desired_gen = st.desired_gen.saturating_add(1);
+                st.pending_url = None;
+                if deny_all.is_some() {
+                    st.applied_gen = st.desired_gen;
+                    st.last_json = Some(WEBKIT_DENY_ALL_RULE_LIST_JSON.to_owned());
+                } else {
+                    st.last_json = None;
+                }
+            }
+            if blank_page || deny_all.is_none() {
+                Self::load_url_immediate(&self.web_view, &self.delegate, "about:blank");
+            }
+        }
+
+        /// Install or remove a strict default-deny WebKit `WKContentRuleList`
+        /// confining all subresources, redirects, fetch/XHR, WebSockets, and
+        /// subframes to `scope` plus explicitly approved `extra_allowed_origins`.
+        pub fn set_loopback_rule_list(
+            &self,
+            scope: Option<&[AllowedLoopbackEndpoint]>,
+            extra_allowed_origins: &std::collections::BTreeSet<String>,
+        ) {
             let Some(endpoints) = scope else {
                 {
                     let mut st = self.rule_list.borrow_mut();
@@ -7500,7 +7703,40 @@ mod native {
                 return;
             };
 
-            let json = webkit_loopback_rule_list_json(endpoints);
+            let json = webkit_loopback_rule_list_json(endpoints, extra_allowed_origins);
+            // Fast synchronous path when the rule list is pure deny-all and the
+            // static deny-all rule list is already compiled.
+            if json == WEBKIT_DENY_ALL_RULE_LIST_JSON
+                && let Some(deny_all) = DENY_ALL_RULE_LIST.with(|slot| slot.borrow().clone())
+            {
+                {
+                    let mut st = self.rule_list.borrow_mut();
+                    if st.last_json.as_deref() == Some(json.as_str())
+                        && st.applied_gen == st.desired_gen
+                        && !st.failed
+                    {
+                        return;
+                    }
+                    st.desired_gen = st.desired_gen.saturating_add(1);
+                    st.applied_gen = st.desired_gen;
+                    st.last_json = Some(json);
+                    st.failed = false;
+                }
+                // SAFETY: WebKit main-thread userContentController call.
+                unsafe {
+                    let configuration: *mut AnyObject = msg_send![&*self.web_view, configuration];
+                    if !configuration.is_null() {
+                        let content: *mut AnyObject =
+                            msg_send![configuration, userContentController];
+                        if !content.is_null() {
+                            let _: () = msg_send![content, removeAllContentRuleLists];
+                            let _: () = msg_send![content, addContentRuleList: &*deny_all];
+                        }
+                    }
+                }
+                return;
+            }
+
             let (rule_gen, list_id) = {
                 let mut st = self.rule_list.borrow_mut();
                 if st.last_json.as_deref() == Some(json.as_str())
@@ -7529,8 +7765,42 @@ mod native {
                         return;
                     }
                     if rule_list.is_null() || !err.is_null() {
+                        let detail = if !err.is_null() {
+                            unsafe {
+                                let d: *mut AnyObject = msg_send![err, localizedDescription];
+                                text_of(d)
+                            }
+                        } else {
+                            "WebKit returned a nil content rule list.".to_owned()
+                        };
+                        eprintln!("tempest: WKContentRuleList compile failed: {detail}");
+                        // Fail closed: install cached deny-all list if available and stop loading.
+                        let deny_all = DENY_ALL_RULE_LIST.with(|slot| slot.borrow().clone());
+                        unsafe {
+                            let configuration: *mut AnyObject =
+                                msg_send![&*web_view, configuration];
+                            if !configuration.is_null() {
+                                let content: *mut AnyObject =
+                                    msg_send![configuration, userContentController];
+                                if !content.is_null() {
+                                    let _: () = msg_send![content, removeAllContentRuleLists];
+                                    if let Some(ref rl) = deny_all {
+                                        let _: () = msg_send![content, addContentRuleList: &**rl];
+                                    }
+                                }
+                            }
+                            let _: () = msg_send![&*web_view, stopLoading];
+                        }
                         st.failed = true;
-                        st.pending_url = None;
+                        let failed_url = st.pending_url.take().unwrap_or_default();
+                        drop(st);
+                        delegate.tell(PageEvent::OriginBlocked {
+                            url: failed_url,
+                            reason: format!(
+                                "Failed to compile browser confinement rules: {detail}"
+                            ),
+                            navigation: delegate.ivars().navigations.get(),
+                        });
                         return;
                     }
                     // SAFETY: WebKit invokes the completion handler on the main
@@ -7592,7 +7862,14 @@ mod native {
             if !url.eq_ignore_ascii_case("about:blank") {
                 let mut st = self.rule_list.borrow_mut();
                 if st.failed {
-                    // Fail closed if loopback content rules failed to compile.
+                    drop(st);
+                    // Fail closed and surface error if loopback content rules failed to compile.
+                    self.delegate.tell(PageEvent::OriginBlocked {
+                        url: url.to_owned(),
+                        reason: "Browser confinement rules failed to compile; navigation blocked."
+                            .to_owned(),
+                        navigation: self.delegate.ivars().navigations.get(),
+                    });
                     return;
                 }
                 if st.desired_gen > st.applied_gen {
@@ -8110,9 +8387,11 @@ mod native {
             gpui_kit::div().into_any_element()
         }
         pub fn set_pane_kind(&self, _: tempest_core::browser::PaneKind) {}
+        pub fn revoke_and_stop_now(&self, _: bool) {}
         pub fn set_loopback_rule_list(
             &self,
             _: Option<&[tempest_core::browser::policy::AllowedLoopbackEndpoint]>,
+            _: &std::collections::BTreeSet<String>,
         ) {
         }
         pub fn focus(&self, _: &mut Window, _: &mut App) {}

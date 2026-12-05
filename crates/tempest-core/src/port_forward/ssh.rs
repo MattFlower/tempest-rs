@@ -29,13 +29,37 @@ const PROBE_CONFIRMED: u8 = 1;
 const PROBE_REFUSED: u8 = 2;
 const PROBE_PROHIBITED: u8 = 3;
 
+#[derive(Default)]
+struct TrackerState {
+    closed: bool,
+    in_flight_starts: usize,
+    pids: HashSet<u32>,
+}
+
+/// RAII guard held across the entire `Command::spawn()` -> PID registration
+/// window so shutdown cannot observe an empty tracker while a startup worker is
+/// mid-spawn.
+pub struct StartGuard {
+    tracker: Arc<TunnelProcessTracker>,
+}
+
+impl Drop for StartGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.tracker.state.lock() {
+            guard.in_flight_starts = guard.in_flight_starts.saturating_sub(1);
+            self.tracker.changed.notify_all();
+        }
+    }
+}
+
 /// Shared registry of every live `ssh -N -L` child process group spawned by
-/// Tempest — including children still in the middle of SSH authentication or
-/// teardown — so app quit can cancel and reap every single child without
-/// orphaning any listener.
+/// Tempest — including admission control and in-flight startup guards — so app
+/// quit can close admission, cancel, and wait for every child through exit/reaping
+/// without orphaning any listener.
 #[derive(Default)]
 pub struct TunnelProcessTracker {
-    pids: Mutex<HashSet<u32>>,
+    state: Mutex<TrackerState>,
+    changed: Condvar,
 }
 
 impl TunnelProcessTracker {
@@ -43,27 +67,78 @@ impl TunnelProcessTracker {
         Self::default()
     }
 
+    /// Admit a new startup attempt. Returns `None` once shutdown has closed
+    /// admission so no new `ssh` process can ever spawn after quit begins.
+    pub fn begin_start(self: &Arc<Self>) -> Option<StartGuard> {
+        let mut guard = self.state.lock().ok()?;
+        if guard.closed {
+            return None;
+        }
+        guard.in_flight_starts = guard.in_flight_starts.saturating_add(1);
+        Some(StartGuard { tracker: Arc::clone(self) })
+    }
+
     pub fn register(&self, pid: u32) {
-        if let Ok(mut guard) = self.pids.lock() {
-            guard.insert(pid);
+        if let Ok(mut guard) = self.state.lock() {
+            guard.pids.insert(pid);
+            self.changed.notify_all();
         }
     }
 
     pub fn unregister(&self, pid: u32) {
-        if let Ok(mut guard) = self.pids.lock() {
-            guard.remove(&pid);
+        if let Ok(mut guard) = self.state.lock() {
+            guard.pids.remove(&pid);
+            self.changed.notify_all();
         }
     }
 
     pub fn active_count(&self) -> usize {
-        self.pids.lock().map(|g| g.len()).unwrap_or(0)
+        self.state.lock().map(|g| g.pids.len()).unwrap_or(0)
+    }
+
+    pub fn in_flight_starts(&self) -> usize {
+        self.state.lock().map(|g| g.in_flight_starts).unwrap_or(0)
+    }
+
+    /// Close admission immediately without blocking so no new `ssh` process
+    /// can begin spawning once shutdown starts.
+    pub fn close_admission(&self) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.closed = true;
+            self.changed.notify_all();
+        }
+    }
+
+    /// Close admission so no further starts may spawn, wait up to `timeout` for
+    /// all in-flight starts and tracked children to finish reaping, and fall
+    /// back to `SIGKILL` on any remaining tracked process groups.
+    pub fn close_and_wait(&self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        if let Ok(mut guard) = self.state.lock() {
+            guard.closed = true;
+            while (guard.in_flight_starts > 0 || !guard.pids.is_empty())
+                && Instant::now() < deadline
+            {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let (g, _) =
+                    self.changed.wait_timeout(guard, remaining).unwrap_or_else(|e| e.into_inner());
+                guard = g;
+            }
+        }
+        self.kill_all_now();
     }
 
     /// Non-blocking emergency termination (`SIGKILL` to each child's process
-    /// group) used as a last-resort `Drop` safety net.
+    /// group + close admission) used as a last-resort `Drop` safety net.
     pub fn kill_all_now(&self) {
-        let pids: Vec<u32> =
-            self.pids.lock().map(|g| g.iter().copied().collect()).unwrap_or_default();
+        let pids: Vec<u32> = self
+            .state
+            .lock()
+            .map(|mut g| {
+                g.closed = true;
+                g.pids.iter().copied().collect()
+            })
+            .unwrap_or_default();
         for pid in pids {
             signal_process_group(pid, true);
         }
@@ -249,6 +324,8 @@ pub fn build_ssh_args(
         "ControlPath=none".to_owned(),
         "-o".to_owned(),
         "ControlPersist=no".to_owned(),
+        "-o".to_owned(),
+        "ForkAfterAuthentication=no".to_owned(),
         "-o".to_owned(),
         "LogLevel=DEBUG2".to_owned(),
         "-L".to_owned(),
@@ -445,6 +522,12 @@ impl SshTunnel {
         cancel: Arc<AtomicBool>,
         tracker: Option<Arc<TunnelProcessTracker>>,
     ) -> Result<Self, ForwardError> {
+        // Hold an admission guard across the entire spawn -> PID registration
+        // window so quit cannot observe zero active PIDs while we are mid-spawn.
+        let _start_guard = match &tracker {
+            Some(t) => Some(t.begin_start().ok_or(ForwardError::Cancelled)?),
+            None => None,
+        };
         if cancel.load(Ordering::Acquire) {
             return Err(ForwardError::Cancelled);
         }
@@ -723,26 +806,23 @@ impl SshTunnel {
                         detail: summarize_stderr(&stderr),
                     });
                 }
-                if lower.contains("open failed") || lower.contains("connect failed") {
+                if lower.contains("open failed") || lower.contains("connect failed") || got_eof {
                     tunnel.stop();
                     return Err(ForwardError::NothingListening {
                         host: host.to_owned(),
                         remote_port: config.remote_port,
                     });
                 }
-                if got_eof && probe_outcome.load(Ordering::Acquire) == PROBE_PENDING {
-                    // Closed immediately with no `open confirm` — treat as remote refusal.
-                    tunnel.stop();
-                    return Err(ForwardError::NothingListening {
-                        host: host.to_owned(),
-                        remote_port: config.remote_port,
-                    });
-                }
-                // Fallback if a non-OpenSSH client never emits `debug2: open confirm`
-                // yet accepted and held the TCP stream open for the full probe window.
-                tunnel.ipv6_bound = v6_bound.load(Ordering::Acquire);
-                tunnel.stderr_cursor = tunnel.stderr_seq();
-                return Ok(tunnel);
+                // Never treat an unconfirmed reset or timeout as Active.
+                tunnel.stop();
+                return Err(ForwardError::HostUnreachable {
+                    host: host.to_owned(),
+                    detail: format!(
+                        "remote port {} did not confirm channel open within {}s",
+                        config.remote_port,
+                        PROBE_CONFIRM_TIMEOUT.as_secs()
+                    ),
+                });
             }
 
             if Instant::now() >= deadline {

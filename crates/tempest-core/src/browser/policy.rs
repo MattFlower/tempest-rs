@@ -136,174 +136,203 @@ fn classify_loopback_host(host: &str) -> LoopbackHostKind {
     LoopbackHostKind::NotLoopback
 }
 
-/// Check whether `url` targets a loopback or unspecified host (in any standard
-/// or alternative spelling) that is NOT explicitly permitted by `scope`.
-///
-/// Non-loopback HTTP(S) URLs return `OriginDecision::Allowed` (this helper
-/// enforces loopback confinement only; combine with [`check_agent_origin_with_loopback_scope`]
-/// for full agent origin policy). Non-HTTP(S)/non-WS URLs (except `about:blank`)
-/// are denied if they carry a loopback authority.
-pub fn check_loopback_confinement(url: &str, scope: &[AllowedLoopbackEndpoint]) -> OriginDecision {
+/// Static default-deny WebKit `WKContentRuleList` JSON installed synchronously
+/// on revocation so a live page loses network access BEFORE an SSH listener is
+/// released.
+pub const WEBKIT_DENY_ALL_RULE_LIST_JSON: &str =
+    r#"[{"trigger":{"url-filter":".*"},"action":{"type":"block"}}]"#;
+
+/// Check whether `url` is permitted under a confined SSH host tab's strict
+/// destination allowlist: ONLY confirmed active forwarded loopback endpoints
+/// (`scope`) plus explicitly approved non-loopback origins (`extra_allowed_origins`)
+/// are allowed. Any other literal loopback, alternative loopback spelling, or
+/// arbitrary DNS hostname (which could resolve to Mac loopback) is denied.
+pub fn check_host_tab_destination(
+    url: &str,
+    scope: &[AllowedLoopbackEndpoint],
+    extra_allowed_origins: &BTreeSet<String>,
+) -> OriginDecision {
     let trimmed = url.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("about:blank") {
         return OriginDecision::Allowed;
     }
-    // Parse scheme + authority broadly (supports http, https, ws, wss, and
-    // tolerates userinfo so `http://user@127.0.0.1:9999/` cannot bypass).
     let Some((scheme_raw, rest)) = trimmed.split_once("://") else {
-        return OriginDecision::Allowed;
+        return OriginDecision::Denied {
+            reason: format!("Refusing unsupported address {trimmed:?} on a confined SSH host tab."),
+        };
     };
     let scheme = scheme_raw.to_ascii_lowercase();
+    if !matches!(scheme.as_str(), "http" | "https" | "ws" | "wss") {
+        return OriginDecision::Denied {
+            reason: format!(
+                "Scheme {scheme}:// is not allowed on a confined SSH host browser tab."
+            ),
+        };
+    }
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
-    let (host, port_opt) = if let Some(after_open) = host_port.strip_prefix('[') {
+    if authority.is_empty() || authority.contains('@') || authority.contains('\\') {
+        return OriginDecision::Denied {
+            reason: format!("Refusing unsafe authority in {trimmed:?}."),
+        };
+    }
+    let (host, port_opt) = if let Some(after_open) = authority.strip_prefix('[') {
         let Some((ipv6, after_close)) = after_open.split_once(']') else {
             return OriginDecision::Denied {
                 reason: format!("Refusing malformed bracketed host in {trimmed:?}."),
             };
         };
-        let port = match parse_optional_port(after_close) {
-            Some(p) => p,
-            None => {
-                return OriginDecision::Denied {
-                    reason: format!("Refusing malformed port in {trimmed:?}."),
-                };
-            }
+        let Some(port) = parse_optional_port(after_close) else {
+            return OriginDecision::Denied {
+                reason: format!("Refusing malformed port in {trimmed:?}."),
+            };
         };
         (format!("[{}]", ipv6.to_ascii_lowercase()), port)
     } else {
-        let (h, p) = match host_port.rsplit_once(':') {
-            Some((h, p)) => (h, parse_port(p)),
-            None => (host_port, None),
+        let (h, p) = match authority.rsplit_once(':') {
+            Some((h, p)) => {
+                let Some(parsed_port) = parse_port(p) else {
+                    return OriginDecision::Denied {
+                        reason: format!("Refusing malformed port in {trimmed:?}."),
+                    };
+                };
+                (h, Some(parsed_port))
+            }
+            None => (authority, None),
         };
         (h.to_ascii_lowercase(), p)
     };
 
     let kind = classify_loopback_host(&host);
-    if kind == LoopbackHostKind::NotLoopback {
-        return OriginDecision::Allowed;
-    }
-    // Any userinfo on a loopback URL is refused under confinement.
-    if authority.contains('@') {
-        return OriginDecision::Denied {
-            reason: "Loopback URLs with userinfo are not allowed on SSH host browser tabs."
-                .to_owned(),
-        };
-    }
-    if !matches!(scheme.as_str(), "http" | "https" | "ws" | "wss") {
-        return OriginDecision::Denied {
-            reason: format!(
-                "Scheme {scheme}:// is not allowed for loopback addresses on SSH host browser tabs."
-            ),
-        };
-    }
     let port =
         port_opt.unwrap_or(if matches!(scheme.as_str(), "https" | "wss") { 443 } else { 80 });
-    let allowed = match kind {
-        LoopbackHostKind::CanonicalIpv4 => scope.iter().any(|e| e.port == port && e.ipv4),
-        LoopbackHostKind::CanonicalIpv6 => scope.iter().any(|e| e.port == port && e.ipv6),
-        LoopbackHostKind::CanonicalLocalhost => {
-            scope.iter().any(|e| e.port == port && e.ipv4 && e.ipv6)
+    if kind != LoopbackHostKind::NotLoopback {
+        let allowed = match kind {
+            LoopbackHostKind::CanonicalIpv4 => scope.iter().any(|e| e.port == port && e.ipv4),
+            LoopbackHostKind::CanonicalIpv6 => scope.iter().any(|e| e.port == port && e.ipv6),
+            LoopbackHostKind::CanonicalLocalhost => {
+                scope.iter().any(|e| e.port == port && e.ipv4 && e.ipv6)
+            }
+            LoopbackHostKind::OtherLoopbackOrUnspecified => false,
+            LoopbackHostKind::NotLoopback => unreachable!(),
+        };
+        if allowed {
+            return OriginDecision::Allowed;
         }
-        LoopbackHostKind::OtherLoopbackOrUnspecified => false,
-        LoopbackHostKind::NotLoopback => true,
-    };
-    if allowed {
-        OriginDecision::Allowed
-    } else {
-        OriginDecision::Denied {
+        return OriginDecision::Denied {
             reason: format!(
                 "Loopback destination {host}:{port} is not an active forwarded listener for this SSH host worktree."
             ),
-        }
+        };
+    }
+
+    // Non-loopback host: ONLY allowed if explicitly approved in `extra_allowed_origins`
+    // so an arbitrary DNS hostname resolving to Mac loopback (e.g. localtest.me) can
+    // never bypass confinement.
+    let http_scheme = if matches!(scheme.as_str(), "https" | "wss") { "https" } else { "http" };
+    let default_port = if http_scheme == "https" { 443 } else { 80 };
+    let canon = if port == default_port {
+        format!("{http_scheme}://{host}")
+    } else {
+        format!("{http_scheme}://{host}:{port}")
+    };
+    if extra_allowed_origins.contains(&canon) {
+        return OriginDecision::Allowed;
+    }
+    OriginDecision::Denied {
+        reason: format!(
+            "Destination {canon} is not in this SSH host tab's active forwarded endpoints or approved origins (unapproved hostnames are blocked to prevent DNS-to-loopback pivots)."
+        ),
     }
 }
 
-/// Build a WebKit `WKContentRuleList` JSON document that blocks all network
-/// requests (subresources, fetch/XHR, WebSockets, redirects, subframes) to any
-/// loopback or unspecified address on this Mac EXCEPT the exact confirmed
-/// active forwarded `(family, port)` endpoints in `scope`.
-pub fn webkit_loopback_rule_list_json(scope: &[AllowedLoopbackEndpoint]) -> String {
-    let block_filters = [
-        r"^[^:]+://([^/@]+@)?localhost\.?([:/?#]|$)",
-        r"^[^:]+://([^/@]+@)?[^/?#]+\.localhost\.?([:/?#]|$)",
-        r"^[^:]+://([^/@]+@)?127\.[0-9]+\.[0-9]+\.[0-9]+([:/?#]|$)",
-        r"^[^:]+://([^/@]+@)?0\.0\.0\.0([:/?#]|$)",
-        r"^[^:]+://([^/@]+@)?\[::1?\]([:/?#]|$)",
-        r"^[^:]+://([^/@]+@)?\[0:0:0:0:0:0:0:[01]\]([:/?#]|$)",
-        r"^[^:]+://([^/@]+@)?\[::ffff:(7f[0-9a-f]{2}:[0-9a-f]{1,4}|0:0|127\.[0-9.]+|0\.0\.0\.0)\]([:/?#]|$)",
-    ];
-    let mut rules: Vec<serde_json::Value> = block_filters
-        .into_iter()
-        .map(|filter| {
-            serde_json::json!({
-                "trigger": { "url-filter": filter },
-                "action": { "type": "block" }
-            })
-        })
-        .collect();
+fn escape_webkit_filter_literal(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 8);
+    for ch in raw.chars() {
+        if matches!(ch, '.' | '[' | ']' | '(' | ')' | '+' | '*' | '?' | '^' | '$' | '\\') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Append WebKit-valid `ignore-previous-rules` entries for one exact
+/// `(scheme, host, port_suffix)` without using regex alternation (`|`) or
+/// counted repetitions (`{m,n}`), which WebKit's `URLFilterParser` rejects.
+fn push_webkit_allow_rules(
+    rules: &mut Vec<serde_json::Value>,
+    scheme: &str,
+    escaped_host: &str,
+    port_suffix: &str,
+) {
+    for tail in ["$", "/.*", "\\?.*", "#.*"] {
+        rules.push(serde_json::json!({
+            "trigger": {
+                "url-filter": format!("^{scheme}://{escaped_host}{port_suffix}{tail}")
+            },
+            "action": { "type": "ignore-previous-rules" }
+        }));
+    }
+}
+
+/// Build a strict default-deny WebKit `WKContentRuleList` JSON document using
+/// only syntax accepted by WebKit's `URLFilterParser` (no `|` alternation, no
+/// `{m,n}` repetitions).
+///
+/// Blocks ALL network requests (including DNS aliases resolving to Mac loopback)
+/// except the exact confirmed active forwarded `(family, port)` endpoints in
+/// `scope` plus any explicitly approved non-loopback origins in
+/// `extra_allowed_origins`.
+pub fn webkit_loopback_rule_list_json(
+    scope: &[AllowedLoopbackEndpoint],
+    extra_allowed_origins: &BTreeSet<String>,
+) -> String {
+    let mut rules: Vec<serde_json::Value> = vec![serde_json::json!({
+        "trigger": { "url-filter": ".*" },
+        "action": { "type": "block" }
+    })];
+
+    let mut allow_endpoint = |escaped_host: &str, port: u16| {
+        let explicit = format!(":{port}");
+        for scheme in ["http", "https", "ws", "wss"] {
+            push_webkit_allow_rules(&mut rules, scheme, escaped_host, &explicit);
+        }
+        if port == 80 {
+            push_webkit_allow_rules(&mut rules, "http", escaped_host, "");
+            push_webkit_allow_rules(&mut rules, "ws", escaped_host, "");
+        } else if port == 443 {
+            push_webkit_allow_rules(&mut rules, "https", escaped_host, "");
+            push_webkit_allow_rules(&mut rules, "wss", escaped_host, "");
+        }
+    };
 
     for ep in scope {
-        let port = ep.port;
         if ep.ipv4 {
-            rules.push(serde_json::json!({
-                "trigger": {
-                    "url-filter": format!(r"^(https?|wss?)://127\.0\.0\.1:{port}([/?#]|$)")
-                },
-                "action": { "type": "ignore-previous-rules" }
-            }));
-            if port == 80 {
-                rules.push(serde_json::json!({
-                    "trigger": { "url-filter": r"^(http|ws)://127\.0\.0\.1([/?#]|$)" },
-                    "action": { "type": "ignore-previous-rules" }
-                }));
-            } else if port == 443 {
-                rules.push(serde_json::json!({
-                    "trigger": { "url-filter": r"^(https|wss)://127\.0\.0\.1([/?#]|$)" },
-                    "action": { "type": "ignore-previous-rules" }
-                }));
-            }
+            allow_endpoint(r"127\.0\.0\.1", ep.port);
         }
         if ep.ipv6 {
-            rules.push(serde_json::json!({
-                "trigger": {
-                    "url-filter": format!(r"^(https?|wss?)://\[::1\]:{port}([/?#]|$)")
-                },
-                "action": { "type": "ignore-previous-rules" }
-            }));
-            if port == 80 {
-                rules.push(serde_json::json!({
-                    "trigger": { "url-filter": r"^(http|ws)://\[::1\]([/?#]|$)" },
-                    "action": { "type": "ignore-previous-rules" }
-                }));
-            } else if port == 443 {
-                rules.push(serde_json::json!({
-                    "trigger": { "url-filter": r"^(https|wss)://\[::1\]([/?#]|$)" },
-                    "action": { "type": "ignore-previous-rules" }
-                }));
-            }
+            allow_endpoint(r"\[::1\]", ep.port);
         }
         if ep.ipv4 && ep.ipv6 {
-            rules.push(serde_json::json!({
-                "trigger": {
-                    "url-filter": format!(r"^(https?|wss?)://localhost:{port}([/?#]|$)")
-                },
-                "action": { "type": "ignore-previous-rules" }
-            }));
-            if port == 80 {
-                rules.push(serde_json::json!({
-                    "trigger": { "url-filter": r"^(http|ws)://localhost([/?#]|$)" },
-                    "action": { "type": "ignore-previous-rules" }
-                }));
-            } else if port == 443 {
-                rules.push(serde_json::json!({
-                    "trigger": { "url-filter": r"^(https|wss)://localhost([/?#]|$)" },
-                    "action": { "type": "ignore-previous-rules" }
-                }));
-            }
+            allow_endpoint("localhost", ep.port);
         }
     }
-    serde_json::to_string(&rules).unwrap_or_else(|_| "[]".to_owned())
+
+    for raw_origin in extra_allowed_origins {
+        let Some(origin) = Origin::parse(raw_origin) else {
+            continue;
+        };
+        if classify_loopback_host(&origin.host) != LoopbackHostKind::NotLoopback {
+            continue;
+        }
+        let escaped_host = escape_webkit_filter_literal(&origin.host);
+        let port_suffix = origin.port.map(|p| format!(":{p}")).unwrap_or_default();
+        let ws_scheme = if origin.scheme == "https" { "wss" } else { "ws" };
+        push_webkit_allow_rules(&mut rules, &origin.scheme, &escaped_host, &port_suffix);
+        push_webkit_allow_rules(&mut rules, ws_scheme, &escaped_host, &port_suffix);
+    }
+
+    serde_json::to_string(&rules).unwrap_or_else(|_| WEBKIT_DENY_ALL_RULE_LIST_JSON.to_owned())
 }
 
 /// Parsed HTTP(S) origin (`scheme://host[:port]`) normalized for comparison.
@@ -485,16 +514,21 @@ pub fn check_agent_origin_with_loopback_scope(
             ),
         };
     };
-    let loopback_kind = classify_loopback_host(&origin.host);
-    if let Some(scope) = allowed_loopback
-        && loopback_kind != LoopbackHostKind::NotLoopback
-    {
-        return check_loopback_confinement(trimmed, scope);
+    let resolved = BrowserAutomationConfig::resolve(config);
+    if let Some(scope) = allowed_loopback {
+        // On confined SSH host tabs, ALWAYS enforce the strict destination
+        // allowlist (confirmed active forwarded endpoints + explicitly approved
+        // non-loopback origins) — never letting `OriginPolicy::Any` admit an
+        // arbitrary DNS hostname that could resolve to Mac loopback.
+        let mut combined = tab_allowed_origins.clone();
+        for origin in &resolved.allowed_origins {
+            combined.insert(origin.clone());
+        }
+        return check_host_tab_destination(trimmed, scope, &combined);
     }
     if origin.is_local_dev() {
         return OriginDecision::Allowed;
     }
-    let resolved = BrowserAutomationConfig::resolve(config);
     if resolved.origin_policy == BrowserOriginPolicy::Any {
         return OriginDecision::Allowed;
     }
@@ -727,8 +761,10 @@ mod tests {
             );
         }
 
-        // Alternative/non-canonical loopback spellings and unforwarded ports are
-        // ALWAYS denied — even with OriginPolicy::Any.
+        // Alternative/non-canonical loopback spellings, unforwarded ports, AND
+        // unapproved DNS aliases (e.g. localtest.me, 127.0.0.1.nip.io) are
+        // ALWAYS denied on confined host tabs — even with OriginPolicy::Any.
+        let empty = BTreeSet::new();
         for denied in [
             "http://localhost:3000/",
             "http://127.0.0.1:5432/",
@@ -746,39 +782,50 @@ mod tests {
             "http://localhost.:41000/",
             "http://sub.localhost:41000/",
             "http://0:41000/",
+            "http://localtest.me:41000/",
+            "http://127.0.0.1.nip.io:8080/",
+            "https://unapproved.example.com/docs",
         ] {
             assert!(
                 !check_agent_origin_with_loopback_scope(
                     denied,
-                    &BTreeSet::new(),
+                    &empty,
                     Some(&any_cfg),
                     Some(&dual_stack),
                 )
                 .is_allowed(),
-                "expected loopback scope to deny {denied}"
+                "expected confined host scope to deny {denied}"
             );
             assert!(
-                !check_loopback_confinement(denied, &dual_stack).is_allowed(),
-                "expected check_loopback_confinement to deny {denied}"
+                !check_host_tab_destination(denied, &dual_stack, &empty).is_allowed(),
+                "expected check_host_tab_destination to deny {denied}"
             );
         }
 
-        // Non-loopback remote origins still follow OriginPolicy::Any.
+        // Explicitly approved non-loopback origins ARE allowed in both policy and rule list.
+        let approved = BTreeSet::from(["https://example.com".to_owned()]);
         assert!(
             check_agent_origin_with_loopback_scope(
                 "https://example.com/docs",
-                &BTreeSet::new(),
+                &approved,
                 Some(&any_cfg),
                 Some(&dual_stack),
             )
             .is_allowed()
         );
 
-        // WebKit content rule list JSON serializes cleanly and includes only confirmed families.
-        let rules_json = webkit_loopback_rule_list_json(&v4_only);
+        // WebKit content rule list JSON MUST use ONLY WebKit URLFilterParser-supported
+        // syntax (zero `|` alternation and zero `{` counted repetitions) and default-deny.
+        let rules_json = webkit_loopback_rule_list_json(&v4_only, &approved);
         let parsed: serde_json::Value = serde_json::from_str(&rules_json).unwrap();
         let arr = parsed.as_array().unwrap();
-        assert!(arr.iter().any(|r| r["action"]["type"] == "block"));
+        assert_eq!(arr[0]["trigger"]["url-filter"], ".*");
+        assert_eq!(arr[0]["action"]["type"], "block");
+        for rule in arr {
+            let filter = rule["trigger"]["url-filter"].as_str().unwrap();
+            assert!(!filter.contains('|'), "WebKit rejects regex alternation `|`: {filter}");
+            assert!(!filter.contains('{'), "WebKit rejects counted repetition `{{}}`: {filter}");
+        }
         assert!(arr.iter().any(|r| {
             r["action"]["type"] == "ignore-previous-rules"
                 && r["trigger"]["url-filter"]
@@ -790,6 +837,12 @@ mod tests {
                 && r["trigger"]["url-filter"]
                     .as_str()
                     .is_some_and(|s| s.contains("localhost:42000") || s.contains("\\[::1\\]:42000"))
+        }));
+        assert!(arr.iter().any(|r| {
+            r["action"]["type"] == "ignore-previous-rules"
+                && r["trigger"]["url-filter"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("https://example\\.com"))
         }));
     }
 }

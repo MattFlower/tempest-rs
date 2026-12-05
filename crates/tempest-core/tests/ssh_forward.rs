@@ -360,6 +360,43 @@ fn forwards_http_over_real_ssh_and_classifies_errors() {
     );
     assert_eq!(cancel_tracker.active_count(), 0, "cancelled startup must reap child");
 
+    // 7. Config requesting `ForkAfterAuthentication yes` is overridden by
+    //    `-o ForkAfterAuthentication=no` so ssh cannot background itself and leak.
+    let fork_cfg_path = sshd._dir.path().join("fork_ssh_config");
+    let base_cfg = std::fs::read_to_string(&sshd.ssh_config).unwrap();
+    std::fs::write(&fork_cfg_path, format!("{base_cfg}\n  ForkAfterAuthentication yes\n")).unwrap();
+    let fork_local = free_loopback_port();
+    let mut cfg_fork = SshForwardConfig::new("scratch-host", fork_local, remote_port);
+    cfg_fork.ssh_binary = PathBuf::from("/usr/bin/ssh");
+    cfg_fork.extra_args = vec!["-F".into(), fork_cfg_path.to_string_lossy().into_owned()];
+    let fork_tunnel =
+        SshTunnel::start_with_fallback("scratch-host", &cfg_fork, Duration::from_secs(10))
+            .expect("ForkAfterAuthentication=no should keep ssh foregrounded");
+    drop(fork_tunnel);
+    let fork_dead = Instant::now() + Duration::from_secs(2);
+    while TcpStream::connect_timeout(
+        &SocketAddr::from((Ipv4Addr::LOCALHOST, fork_local)),
+        Duration::from_millis(50),
+    )
+    .is_ok()
+    {
+        assert!(Instant::now() < fork_dead, "ForkAfterAuthentication yes must not orphan listener");
+        thread::sleep(Duration::from_millis(25));
+    }
+
+    // 8. Tracker admission closure blocks new spawns and waits for in-flight start guards.
+    let gate_tracker = Arc::new(TunnelProcessTracker::new());
+    let guard = gate_tracker.begin_start().expect("admit start before close");
+    let t_bg = Arc::clone(&gate_tracker);
+    let releaser = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(80));
+        drop(guard);
+    });
+    gate_tracker.close_and_wait(Duration::from_secs(2));
+    let _ = releaser.join();
+    assert!(gate_tracker.begin_start().is_none(), "closed tracker must reject new starts");
+    assert_eq!(t_bg.in_flight_starts(), 0);
+
     stop_server.store(true, Ordering::Relaxed);
     let _ = server_thread.join();
 }

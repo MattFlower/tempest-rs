@@ -394,6 +394,22 @@ pub trait GitHost: Send + Sync {
         Ok(None)
     }
 
+    /// Optional single-session bound preview hook implemented by remote SSH
+    /// backends so the file read, status check, git attributes, CRLF
+    /// `hash-object` computation, and diff all execute inside ONE verified core
+    /// session without ever re-sending raw file bytes over a mutable SSH alias,
+    /// stamping `ParsedFilePatch.source_machine_id` directly from that session.
+    fn read_file_patch_bound(
+        &self,
+        file_path: &str,
+        old_path: Option<&str>,
+        staged: bool,
+        untracked: bool,
+    ) -> Option<Result<ParsedFilePatch, VcsError>> {
+        let _ = (file_path, old_path, staged, untracked);
+        None
+    }
+
     /// Optional single-session atomic discard hook implemented by remote SSH
     /// backends so the live source read, permanent `Machine-Id` backup stamping,
     /// durable local backup write, and reverse apply are all bound to one
@@ -1064,6 +1080,11 @@ impl<'a> GitChanges<'a> {
         validate_relative_path(file_path)?;
         if let Some(old) = old_path {
             validate_relative_path(old)?;
+        }
+        if let Backend::Host(host) = self.backend
+            && let Some(bound) = host.read_file_patch_bound(file_path, old_path, staged, untracked)
+        {
+            return bound;
         }
         let source_machine_id = match self.backend {
             Backend::Local { .. } => None,

@@ -5381,7 +5381,80 @@ mod tests {
                 "failed group verification must not publish the file"
             );
 
-            // In contrast, mode 0600 has no group bits (`group_bits_affect_access == false`),
+            // Modes where group is MORE restricted than other (`0604`, `0646`)
+            // also have `group != other` and MUST preserve/verify original GID
+            // (and capture `# Original-Gid:` at discard), failing closed when
+            // the original GID cannot be reproduced or is missing in a legacy backup!
+            for (label, mode_octal, fname, with_gid) in [
+                ("0604 mismatched gid", "0604", "deny_group.env", Some(unchownable_gid)),
+                ("0646 mismatched gid", "0646", "deny_group_write.env", Some(unchownable_gid)),
+                ("legacy 0604 missing gid", "0604", "legacy_0604.env", None),
+                ("legacy 0640 missing gid", "0640", "legacy_0640.env", None),
+            ] {
+                let gid_hdr =
+                    with_gid.map(|g| format!("# Original-Gid: {g}\n")).unwrap_or_default();
+                let patch = format!(
+                    "# Worktree: {wt_label}\n# Original-Mode: {mode_octal}\n{gid_hdr}\
+                     diff --git a/{fname} b/{fname}\n\
+                     new file mode 100644\n\
+                     --- /dev/null\n\
+                     +++ b/{fname}\n\
+                     @@ -0,0 +1 @@\n\
+                     +SENSITIVE=1\n"
+                );
+                let name = format!("1700000000010-{mode_octal}-abcdef03.patch");
+                std::fs::write(repo.backups.path().join(&name), &patch).unwrap();
+                let err = changes
+                    .restore_discard_backup_checked(
+                        repo.backups.path(),
+                        &name,
+                        Some(&wt_label),
+                        None,
+                    )
+                    .unwrap_err();
+                assert!(
+                    matches!(err, RestoreDiscardError::Vcs(_)),
+                    "{label} must fail closed, got {err:?}"
+                );
+                assert!(!repo.dir.path().join(fname).exists(), "{label} must not publish the file");
+            }
+
+            // Discarding an untracked `0604` file MUST capture `# Original-Gid:`!
+            std::fs::write(repo.dir.path().join("deny_group_discard.env"), "DENY_GROUP=1\n")
+                .unwrap();
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(
+                    repo.dir.path().join("deny_group_discard.env"),
+                    std::fs::Permissions::from_mode(0o604),
+                )
+                .unwrap();
+            }
+            let d0604_preview =
+                changes.file_patch("deny_group_discard.env", None, false, true).unwrap();
+            let d0604_res = changes
+                .apply_hunk_action(&HunkActionRequest {
+                    path: "deny_group_discard.env",
+                    old_path: None,
+                    staged: false,
+                    untracked: true,
+                    hunk_index: 0,
+                    selected_lines: None,
+                    action: HunkAction::Discard,
+                    expected_fingerprint: &d0604_preview.fingerprint,
+                    backup_dir: Some(repo.backups.path()),
+                    worktree_label: &wt_label,
+                })
+                .unwrap();
+            let d0604_backup = d0604_res.backup_path.expect("discard backup expected");
+            let d0604_raw = std::fs::read_to_string(&d0604_backup).unwrap();
+            assert!(
+                d0604_raw.contains("# Original-Mode: 0604\n")
+                    && d0604_raw.contains("# Original-Gid: "),
+                "discarding a 0604 untracked file must record both Original-Mode and Original-Gid: {d0604_raw}"
+            );
+
+            // In contrast, mode 0600 has equal group and other bits (`g == o == 0`),
             // so a differing staging GID does NOT block restore.
             let priv_patch = format!(
                 "# Worktree: {wt_label}\n# Original-Mode: 0600\n# Original-Gid: {unchownable_gid}\n\

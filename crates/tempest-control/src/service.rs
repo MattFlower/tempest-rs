@@ -354,6 +354,8 @@ try:
     expected_instance = payload.get("expected_instance")
     expected_created_ms = payload.get("expected_created_ms")
     sender_id = payload.get("sender_id")
+    sender_label_key = payload.get("sender_label_key") or ""
+    label_only = bool(payload.get("label_only", False))
     force = bool(payload.get("force", False))
 
     if not expected_core_id or core_id != expected_core_id:
@@ -381,6 +383,20 @@ try:
         or (expected_created_ms is not None and term.get("created_ms") != expected_created_ms)
     ):
         emit("ACK:ERR:target_changed:remote terminal identity mismatch;")
+        sys.exit(0)
+
+    if label_only:
+        if sender_id and sender_label_key:
+            try:
+                rpc_line(
+                    send_proc,
+                    4,
+                    "terminal.label",
+                    {"terminal": short_addr, "labels": {sender_label_key: sender_id}},
+                )
+            except Exception:
+                pass
+        emit("ACK:OK;")
         sys.exit(0)
 
     if not force and reported_state(term) == "blocked":
@@ -469,13 +485,13 @@ try:
                         msg = str(sent["error"].get("message", "send failed")).replace(";", " ").replace("\n", " ")
                         emit(f"ACK:ERR:remote_send_failed:{msg};")
                 else:
-                    if sender_id:
+                    if sender_id and sender_label_key:
                         try:
                             rpc_line(
                                 send_proc,
                                 4,
                                 "terminal.label",
-                                {"terminal": short_addr, "labels": {"tempest.last-sender": sender_id}},
+                                {"terminal": short_addr, "labels": {sender_label_key: sender_id}},
                             )
                         except Exception:
                             pass
@@ -2737,6 +2753,23 @@ impl Control {
                     return Err(reject_bound(stream, hc_error(err)));
                 }
                 stream.detach();
+                remote_labeled = true;
+                if let Some(hook) = &self.after_remote_ack_hook {
+                    hook();
+                }
+                if let Some(sender) = &sender {
+                    self.label_remote_terminal_verified(
+                        machine_name,
+                        short_addr,
+                        &expected_core_id,
+                        &target.id,
+                        expected_worktree.as_deref(),
+                        expected_kind.as_deref(),
+                        expected_instance.as_deref(),
+                        expected_created_ms,
+                        &sender.id,
+                    );
+                }
             } else {
                 // Enforce a reasonable upper bound before transmitting over the
                 // bound helper PTY channel.
@@ -2913,6 +2946,7 @@ impl Control {
                     "expected_instance": expected_instance,
                     "expected_created_ms": expected_created_ms,
                     "sender_id": sender.as_ref().map(|s| s.id.as_str()),
+                    "sender_label_key": labels::SENDER,
                     "force": params.now,
                 })
                 .to_string();
@@ -3093,6 +3127,98 @@ impl Control {
             header_attached: header.is_some(),
             reason: None,
         })
+    }
+
+    /// Best-effort core-bound update of `labels::SENDER` on a remote terminal
+    /// after a raw or no-Enter send, refusing to label if the alias rebound to
+    /// a different core or if the target terminal identity changed.
+    #[allow(clippy::too_many_arguments)]
+    fn label_remote_terminal_verified(
+        &self,
+        machine_name: &str,
+        short_addr: &str,
+        expected_core_id: &str,
+        target_id: &str,
+        expected_worktree: Option<&str>,
+        expected_kind: Option<&str>,
+        expected_instance: Option<&str>,
+        expected_created_ms: Option<u64>,
+        sender_id: &str,
+    ) {
+        let nonce = uuid::Uuid::new_v4().simple().to_string();
+        let Ok(helper) = self.hc.run_ephemeral(RunParams {
+            argv: vec![
+                "python3".to_owned(),
+                "-c".to_owned(),
+                REMOTE_HANDSHAKE_SEND_PYTHON.to_owned(),
+                nonce.clone(),
+            ],
+            cwd: None,
+            env: BTreeMap::new(),
+            labels: BTreeMap::from([("tempest.send-helper".to_owned(), nonce.clone())]),
+            cols: 200,
+            rows: 24,
+            on: Some(machine_name.to_owned()),
+        }) else {
+            return;
+        };
+        let (sink, events) = HelperSink::new();
+        let Ok((stream, bound_helper)) =
+            self.hc.attach_checked(&helper.address, 200, 24, 50, true, Box::new(sink))
+        else {
+            return;
+        };
+        if bound_helper.labels.get("tempest.send-helper").map(String::as_str)
+            != Some(nonce.as_str())
+        {
+            stream.detach();
+            return;
+        }
+        let ready_deadline = Instant::now() + Duration::from_secs(5);
+        let ready_ok = loop {
+            let Some(rem) = ready_deadline.checked_duration_since(Instant::now()) else {
+                break false;
+            };
+            match events.recv_timeout(rem) {
+                Ok(HelperEvent::Ready { core_id, nonce: got_nonce }) => {
+                    break got_nonce == nonce && !core_id.is_empty() && core_id == expected_core_id;
+                }
+                Ok(HelperEvent::AckErr { .. } | HelperEvent::Closed) | Err(_) => break false,
+                Ok(HelperEvent::AckOk | HelperEvent::Verified) => {}
+            }
+        };
+        if !ready_ok {
+            let _ = stream.write_checked(b"ABORT\n");
+            stream.detach();
+            return;
+        }
+        let meta_json = json!({
+            "expected_core_id": expected_core_id,
+            "short_addr": short_addr,
+            "target_id": target_id,
+            "expected_worktree": expected_worktree,
+            "expected_kind": expected_kind,
+            "expected_instance": expected_instance,
+            "expected_created_ms": expected_created_ms,
+            "sender_id": sender_id,
+            "sender_label_key": labels::SENDER,
+            "label_only": true,
+        })
+        .to_string();
+        let verify_line = format!("VERIFY:{}\n", base64_encode(meta_json.as_bytes()));
+        if stream.write_checked(verify_line.as_bytes()).is_err() {
+            stream.detach();
+            return;
+        }
+        let ack_deadline = Instant::now() + Duration::from_secs(5);
+        while let Some(rem) = ack_deadline.checked_duration_since(Instant::now()) {
+            match events.recv_timeout(rem) {
+                Ok(HelperEvent::AckOk | HelperEvent::AckErr { .. } | HelperEvent::Closed)
+                | Err(_) => break,
+                Ok(HelperEvent::Ready { .. } | HelperEvent::Verified) => {}
+            }
+        }
+        stream.detach();
     }
 
     /// Paste text into an agent's prompt without submitting it, as the

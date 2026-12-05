@@ -313,8 +313,10 @@ def write_exclusive_with_mode(root_path, rel_path, data, mode, expected_gid):
                     raise OSError("short write")
                 written += n
             mode_clean = mode & 0o777
-            if (((mode_clean >> 3) & 0o7) & ~(mode_clean & 0o7)) != 0:
-                req_gid = int(expected_gid) if expected_gid is not None else dst_st.st_gid
+            if ((mode_clean >> 3) & 0o7) != (mode_clean & 0o7):
+                if expected_gid is None:
+                    raise PermissionError("Refusing to publish file whose group and other permissions differ because the backup has no recorded original group ID; inspect the patch file to restore manually.")
+                req_gid = int(expected_gid)
                 cur_gid = os.fstat(fd).st_gid
                 if cur_gid != req_gid:
                     try:
@@ -322,7 +324,7 @@ def write_exclusive_with_mode(root_path, rel_path, data, mode, expected_gid):
                     except OSError:
                         pass
                     if os.fstat(fd).st_gid != req_gid:
-                        raise PermissionError("Refusing to publish group-accessible file because staging group does not match required group.")
+                        raise PermissionError("Refusing to publish file with group-dependent permissions because staging group does not match required original group.")
             os.fchmod(fd, mode_clean)
             os.fsync(fd)
             try:
@@ -736,7 +738,11 @@ try:
     req = json.loads(base64.b64decode(line1[5:]).decode("utf-8"))
     worktree = req.get("worktree") or ""
     file_path = req.get("path") or ""
+    old_path = req.get("old_path")
+    staged = bool(req.get("staged", False))
     untracked = bool(req.get("untracked", False))
+    preview_only = bool(req.get("preview_only", False))
+    pause_before_hash = bool(req.get("pause_before_hash", False))
     max_bytes = int(req.get("max_bytes", 8 * 1024 * 1024))
 
     if not worktree or not os.path.isabs(worktree):
@@ -755,8 +761,10 @@ try:
         emit("READ_ERR:Remote folder is not the Git repository root.;")
         sys.exit(0)
 
-    found, file_bytes, mode, gid = read_contained_file(real_wt, file_path, max_bytes)
-    if untracked:
+    found, file_bytes, mode, gid = (False, b"", None, None)
+    if not staged:
+        found, file_bytes, mode, gid = read_contained_file(real_wt, file_path, max_bytes)
+    if untracked and not staged:
         st_res = run_git(real_wt, ["status", "--porcelain=v2", "--untracked-files=all", "-z", "--", file_path])
         if st_res.returncode != 0:
             emit(f"READ_ERR:{clean_msg(st_res.stderr.decode('utf-8', 'replace') or 'git status failed')};")
@@ -768,7 +776,19 @@ try:
         raw_hash = ""
         clean_hash = ""
         lf_hash = ""
-        if found:
+        needs_hash = False
+        if found and (b"\r" in file_bytes) and (b"\x00" not in file_bytes):
+            try:
+                file_bytes.decode("utf-8")
+                needs_hash = True
+            except UnicodeDecodeError:
+                needs_hash = False
+        if needs_hash:
+            if pause_before_hash:
+                emit("HASH_READY:;")
+                go_line = read_line(in_buf, 10.0, 10.0)
+                if not go_line or go_line != b"HASH_GO":
+                    sys.exit(0)
             h_raw = run_git(real_wt, ["hash-object", "--stdin", "--no-filters"], file_bytes)
             h_clean = run_git(real_wt, ["hash-object", "--stdin", f"--path={file_path}"], file_bytes)
             if h_raw.returncode != 0 or h_clean.returncode != 0:
@@ -796,10 +816,14 @@ try:
             "lf_hash": lf_hash,
         }
     else:
-        diff_res = run_git(
-            real_wt,
-            ["diff", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", "-U3", "--", file_path],
-        )
+        if staged:
+            diff_args = ["diff", "--cached", "-M", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", "-U3", "--"]
+            if old_path and old_path != file_path:
+                diff_args.append(old_path)
+            diff_args.append(file_path)
+        else:
+            diff_args = ["diff", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", "-U3", "--", file_path]
+        diff_res = run_git(real_wt, diff_args)
         if diff_res.returncode != 0:
             emit(f"READ_ERR:{clean_msg(diff_res.stderr.decode('utf-8', 'replace') or 'git diff failed')};")
             sys.exit(0)
@@ -813,6 +837,8 @@ try:
 
     resp_b64 = base64.b64encode(json.dumps(resp).encode("utf-8")).decode("ascii")
     emit(f"READ_OK:{resp_b64};")
+    if preview_only:
+        sys.exit(0)
 
     # Wait on THIS SAME bound session for `APPLY:<b64_patch>\n` or `ABORT\n`.
     line2 = read_line(in_buf, 20.0, 25.0)
@@ -831,6 +857,7 @@ except Exception as e:
 
 enum DiscardHelperEvent {
     Ready { core_id: String, nonce: String },
+    HashReady,
     ReadOk { payload_b64: String },
     ReadErr { message: String },
     AckOk,
@@ -842,6 +869,7 @@ struct DiscardHelperSink {
     buf: String,
     tx: std::sync::mpsc::Sender<DiscardHelperEvent>,
     sent_ready: bool,
+    sent_hash_ready: bool,
     sent_read: bool,
     sent_ack: bool,
 }
@@ -849,7 +877,17 @@ struct DiscardHelperSink {
 impl DiscardHelperSink {
     fn new() -> (Self, std::sync::mpsc::Receiver<DiscardHelperEvent>) {
         let (tx, rx) = std::sync::mpsc::channel();
-        (Self { buf: String::new(), tx, sent_ready: false, sent_read: false, sent_ack: false }, rx)
+        (
+            Self {
+                buf: String::new(),
+                tx,
+                sent_ready: false,
+                sent_hash_ready: false,
+                sent_read: false,
+                sent_ack: false,
+            },
+            rx,
+        )
     }
 
     fn scan(&mut self) {
@@ -866,6 +904,10 @@ impl DiscardHelperSink {
                     nonce: nonce.trim().to_owned(),
                 });
             }
+        }
+        if !self.sent_hash_ready && clean.contains("HASH_READY:;") {
+            self.sent_hash_ready = true;
+            let _ = self.tx.send(DiscardHelperEvent::HashReady);
         }
         if !self.sent_read {
             if let Some(pos) = clean.find("READ_OK:")
@@ -1599,6 +1641,8 @@ pub struct RemoteGit {
     #[cfg(test)]
     before_remote_discard_apply_hook: TestRestoreHook,
     #[cfg(test)]
+    before_remote_preview_hash_hook: TestRestoreHook,
+    #[cfg(test)]
     restore_wire_observer: TestWireObserver,
 }
 
@@ -1615,6 +1659,8 @@ impl RemoteGit {
             before_remote_discard_hook: Arc::new(Mutex::new(None)),
             #[cfg(test)]
             before_remote_discard_apply_hook: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            before_remote_preview_hash_hook: Arc::new(Mutex::new(None)),
             #[cfg(test)]
             restore_wire_observer: Arc::new(Mutex::new(None)),
         }
@@ -1639,10 +1685,19 @@ impl RemoteGit {
     }
 
     #[cfg(test)]
+    pub(crate) fn set_before_remote_preview_hash_hook(
+        &self,
+        hook: impl Fn() + Send + Sync + 'static,
+    ) {
+        *self.before_remote_preview_hash_hook.lock() = Some(Arc::new(hook));
+    }
+
+    #[cfg(test)]
     pub(crate) fn clear_test_hooks(&self) {
         *self.before_remote_restore_hook.lock() = None;
         *self.before_remote_discard_hook.lock() = None;
         *self.before_remote_discard_apply_hook.lock() = None;
+        *self.before_remote_preview_hash_hook.lock() = None;
     }
 
     #[cfg(test)]
@@ -1886,7 +1941,9 @@ impl RemoteGit {
                         self.machine
                     )));
                 }
-                Ok(DiscardHelperEvent::ReadOk { .. }) | Ok(DiscardHelperEvent::AckOk) => {}
+                Ok(DiscardHelperEvent::ReadOk { .. })
+                | Ok(DiscardHelperEvent::AckOk)
+                | Ok(DiscardHelperEvent::HashReady) => {}
             }
         };
 
@@ -1941,7 +1998,9 @@ impl RemoteGit {
                         self.machine
                     )));
                 }
-                Ok(DiscardHelperEvent::Ready { .. }) | Ok(DiscardHelperEvent::AckOk) => {}
+                Ok(DiscardHelperEvent::Ready { .. })
+                | Ok(DiscardHelperEvent::AckOk)
+                | Ok(DiscardHelperEvent::HashReady) => {}
             }
         };
 
@@ -2120,7 +2179,9 @@ impl RemoteGit {
                         self.machine
                     ));
                 }
-                Ok(DiscardHelperEvent::Ready { .. }) | Ok(DiscardHelperEvent::ReadOk { .. }) => {}
+                Ok(DiscardHelperEvent::Ready { .. })
+                | Ok(DiscardHelperEvent::ReadOk { .. })
+                | Ok(DiscardHelperEvent::HashReady) => {}
             }
         };
         stream.detach();
@@ -2138,6 +2199,212 @@ impl RemoteGit {
             added: built.added,
             removed: built.removed,
         })
+    }
+
+    /// Load a single file's diff or untracked preview inside ONE identity-bound
+    /// remote helper session so raw working-tree bytes, `git status`,
+    /// `git check-attr`, and CRLF `git hash-object` all run on the SAME verified
+    /// core without ever re-transmitting file bytes over a mutable SSH alias.
+    /// Stamps `ParsedFilePatch.source_machine_id` directly from that session's
+    /// `hello.core.id`.
+    fn read_file_patch_bound_inner(
+        &self,
+        file_path: &str,
+        old_path: Option<&str>,
+        staged: bool,
+        untracked: bool,
+    ) -> Result<tempest_core::vcs::git_patch::ParsedFilePatch, VcsError> {
+        use tempest_core::vcs::git_changes::parse_status_z_bytes;
+        use tempest_core::vcs::git_patch::{
+            MAX_PATCH_BYTES, build_untracked_file_patch_with_unix_mode, parse_file_patch_bytes,
+        };
+
+        // Pre-flight check that the alias currently resolves to a connected
+        // machine with a permanent identity; the actual `source_machine_id` is
+        // stamped strictly from the bound helper's `READY:{core_id}:{nonce};`.
+        let _ = self.current_machine_id()?;
+        let client = self.client();
+        let nonce = uuid::Uuid::new_v4().simple().to_string();
+        let helper = client
+            .run_ephemeral(tempest_hc::RunParams {
+                argv: vec![
+                    "python3".to_owned(),
+                    "-c".to_owned(),
+                    REMOTE_HANDSHAKE_DISCARD_PYTHON.to_owned(),
+                    nonce.clone(),
+                ],
+                cwd: None,
+                env: BTreeMap::new(),
+                labels: BTreeMap::from([("tempest.preview-helper".to_owned(), nonce.clone())]),
+                cols: 200,
+                rows: 24,
+                on: Some(self.machine.clone()),
+            })
+            .map_err(|err| VcsError::new(hc_error(&self.machine, err)))?;
+        let (sink, events) = DiscardHelperSink::new();
+        let (stream, bound) = client
+            .attach_checked(&helper.address, 200, 24, 50, true, Box::new(sink))
+            .map_err(|err| VcsError::new(hc_error(&self.machine, err)))?;
+        if bound.labels.get("tempest.preview-helper").map(String::as_str) != Some(nonce.as_str()) {
+            stream.detach();
+            return Err(VcsError::new(format!(
+                "SSH host target for {} changed during diff preview; retry.",
+                self.machine
+            )));
+        }
+
+        let ready_deadline = Instant::now() + Duration::from_secs(10);
+        let core_id = loop {
+            let Some(rem) = ready_deadline.checked_duration_since(Instant::now()) else {
+                let _ = stream.write_checked(b"ABORT\n");
+                stream.detach();
+                return Err(VcsError::new(format!(
+                    "Timed out verifying remote host {} during diff preview.",
+                    self.machine
+                )));
+            };
+            match events.recv_timeout(rem) {
+                Ok(DiscardHelperEvent::Ready { core_id, nonce: got_nonce }) => {
+                    if got_nonce != nonce || core_id.is_empty() {
+                        let _ = stream.write_checked(b"ABORT\n");
+                        stream.detach();
+                        return Err(VcsError::new(format!(
+                            "Could not verify SSH host identity for {}.",
+                            self.machine
+                        )));
+                    }
+                    break core_id;
+                }
+                Ok(DiscardHelperEvent::ReadErr { message })
+                | Ok(DiscardHelperEvent::AckErr { message }) => {
+                    stream.detach();
+                    return Err(VcsError::new(if message.is_empty() {
+                        format!("Remote diff helper failed on {}.", self.machine)
+                    } else {
+                        message
+                    }));
+                }
+                Ok(DiscardHelperEvent::Closed) | Err(_) => {
+                    let _ = stream.write_checked(b"ABORT\n");
+                    stream.detach();
+                    return Err(VcsError::new(format!(
+                        "Remote host {} closed before verifying identity.",
+                        self.machine
+                    )));
+                }
+                Ok(DiscardHelperEvent::ReadOk { .. })
+                | Ok(DiscardHelperEvent::AckOk)
+                | Ok(DiscardHelperEvent::HashReady) => {}
+            }
+        };
+
+        #[cfg(test)]
+        let pause_before_hash = self.before_remote_preview_hash_hook.lock().is_some();
+        #[cfg(not(test))]
+        let pause_before_hash = false;
+
+        let read_req = json!({
+            "worktree": self.worktree,
+            "path": file_path,
+            "old_path": old_path,
+            "staged": staged,
+            "untracked": untracked,
+            "preview_only": true,
+            "pause_before_hash": pause_before_hash,
+            "max_bytes": MAX_PATCH_BYTES,
+        })
+        .to_string();
+        let read_line = format!("READ:{}\n", base64_encode(read_req.as_bytes()));
+        if let Err(err) = stream.write_checked(read_line.as_bytes()) {
+            stream.detach();
+            return Err(VcsError::new(hc_error(&self.machine, err)));
+        }
+
+        let read_deadline = Instant::now() + GIT_TIMEOUT;
+        let read_b64 = loop {
+            let Some(rem) = read_deadline.checked_duration_since(Instant::now()) else {
+                let _ = stream.write_checked(b"ABORT\n");
+                stream.detach();
+                return Err(VcsError::new(format!(
+                    "Timed out reading diff preview on {}.",
+                    self.machine
+                )));
+            };
+            match events.recv_timeout(rem) {
+                Ok(DiscardHelperEvent::HashReady) => {
+                    #[cfg(test)]
+                    if let Some(hook) = self.before_remote_preview_hash_hook.lock().clone() {
+                        hook();
+                    }
+                    if let Err(err) = stream.write_checked(b"HASH_GO\n") {
+                        stream.detach();
+                        return Err(VcsError::new(hc_error(&self.machine, err)));
+                    }
+                }
+                Ok(DiscardHelperEvent::ReadOk { payload_b64 }) => break payload_b64,
+                Ok(DiscardHelperEvent::ReadErr { message })
+                | Ok(DiscardHelperEvent::AckErr { message }) => {
+                    stream.detach();
+                    return Err(VcsError::new(if message.is_empty() {
+                        format!("Could not read diff on {}.", self.machine)
+                    } else {
+                        message
+                    }));
+                }
+                Ok(DiscardHelperEvent::Closed) | Err(_) => {
+                    stream.detach();
+                    return Err(VcsError::new(format!(
+                        "Connection to {} closed before diff preview finished.",
+                        self.machine
+                    )));
+                }
+                Ok(DiscardHelperEvent::Ready { .. }) | Ok(DiscardHelperEvent::AckOk) => {}
+            }
+        };
+        stream.detach();
+
+        let resp_bytes = base64_decode(&read_b64)
+            .ok_or_else(|| VcsError::new("Malformed remote diff response."))?;
+        let resp: Value = serde_json::from_slice(&resp_bytes)
+            .map_err(|_| VcsError::new("Malformed remote diff JSON."))?;
+
+        let mut parsed = if untracked && !staged {
+            let status_z = base64_decode(resp["status_z_b64"].as_str().unwrap_or_default())
+                .unwrap_or_default();
+            let still_untracked = parse_status_z_bytes(&status_z).files.iter().any(|f| {
+                f.path == file_path && f.change_type == ChangeType::Untracked && !f.staged
+            });
+            let found = resp["found"].as_bool().unwrap_or(false);
+            if !still_untracked || !found {
+                parse_file_patch_bytes(b"", file_path)?
+            } else {
+                let bytes = base64_decode(resp["bytes_b64"].as_str().unwrap_or_default())
+                    .unwrap_or_default();
+                let mode = resp["mode"].as_u64().map(|m| (m as u32) & 0o777);
+                let gid = resp["gid"].as_u64().map(|g| g as u32);
+                let executable = mode.is_some_and(|m| m & 0o100 != 0);
+                let git_mode = if executable { "100755" } else { "100644" };
+                let attr_z = base64_decode(resp["attr_z_b64"].as_str().unwrap_or_default())
+                    .unwrap_or_default();
+                let attrs = parse_untracked_options_from_raw(
+                    &attr_z,
+                    resp["raw_hash"].as_str().unwrap_or_default(),
+                    resp["clean_hash"].as_str().unwrap_or_default(),
+                    resp["lf_hash"].as_str().unwrap_or_default(),
+                );
+                let mut p = build_untracked_file_patch_with_unix_mode(
+                    file_path, &bytes, git_mode, mode, &attrs,
+                )?;
+                p.untracked_unix_gid = gid;
+                p
+            }
+        } else {
+            let diff_bytes =
+                base64_decode(resp["diff_b64"].as_str().unwrap_or_default()).unwrap_or_default();
+            parse_file_patch_bytes(&diff_bytes, file_path)?
+        };
+        parsed.source_machine_id = Some(core_id);
+        Ok(parsed)
     }
 }
 
@@ -2359,6 +2626,16 @@ impl GitHost for RemoteGit {
             )));
         };
         Ok(Some(found.id))
+    }
+
+    fn read_file_patch_bound(
+        &self,
+        file_path: &str,
+        old_path: Option<&str>,
+        staged: bool,
+        untracked: bool,
+    ) -> Option<Result<tempest_core::vcs::git_patch::ParsedFilePatch, VcsError>> {
+        Some(self.read_file_patch_bound_inner(file_path, old_path, staged, untracked))
     }
 
     fn discard_hunk_atomic(
@@ -4378,6 +4655,67 @@ mod tests {
                 !repo.join("group_secret.env").exists(),
                 "mismatched remote group must fail closed without publishing"
             );
+
+            // Modes where group is MORE restricted than other (`0604`, `0646`)
+            // and legacy backups missing `# Original-Gid:` when `group != other`
+            // MUST also fail closed on the remote backend without publishing!
+            for (label, mode_octal, fname, with_gid) in [
+                ("remote 0604 mismatched gid", "0604", "rem_deny_group.env", Some(unchownable_gid)),
+                ("remote 0646 mismatched gid", "0646", "rem_deny_gw.env", Some(unchownable_gid)),
+                ("remote legacy 0604 missing gid", "0604", "rem_leg_0604.env", None),
+                ("remote legacy 0640 missing gid", "0640", "rem_leg_0640.env", None),
+            ] {
+                let gid_hdr =
+                    with_gid.map(|g| format!("# Original-Gid: {g}\n")).unwrap_or_default();
+                let patch = format!(
+                    "# Worktree: {host_label}\n# Machine-Id: {far1_machine_id}\n\
+                     # Original-Mode: {mode_octal}\n{gid_hdr}\
+                     diff --git a/{fname} b/{fname}\n\
+                     new file mode 100644\n\
+                     --- /dev/null\n\
+                     +++ b/{fname}\n\
+                     @@ -0,0 +1 @@\n\
+                     +REMOTE_SENSITIVE=1\n"
+                );
+                let p = backups.path().join(format!("1700000000012-{fname}-deadbeef.patch"));
+                std::fs::write(&p, patch).unwrap();
+                let err =
+                    changes.restore_discard_backup_for_worktree(&p, Some(&host_label)).unwrap_err();
+                assert!(
+                    matches!(err, RestoreDiscardError::Vcs(_)),
+                    "{label} must fail closed, got {err:?}"
+                );
+                assert!(!repo.join(fname).exists(), "{label} must not publish the file");
+            }
+
+            // Remote discard of an untracked `0604` file must capture `# Original-Gid:`!
+            let d0604_file = repo.join("rem_0604_discard.env");
+            std::fs::write(&d0604_file, "REMOTE_0604=1\n").unwrap();
+            std::fs::set_permissions(&d0604_file, std::fs::Permissions::from_mode(0o604)).unwrap();
+            let d0604_pre = changes.file_patch("rem_0604_discard.env", None, false, true).unwrap();
+            let d0604_res = changes
+                .apply_hunk_action_with_machine(
+                    &tempest_core::vcs::git_changes::HunkActionRequest {
+                        path: "rem_0604_discard.env",
+                        old_path: None,
+                        staged: false,
+                        untracked: true,
+                        hunk_index: 0,
+                        selected_lines: None,
+                        action: tempest_core::vcs::git_patch::HunkAction::Discard,
+                        expected_fingerprint: &d0604_pre.fingerprint,
+                        backup_dir: Some(backups.path()),
+                        worktree_label: &host_label,
+                    },
+                    d0604_pre.source_machine_id.as_deref(),
+                )
+                .unwrap();
+            let d0604_raw = std::fs::read_to_string(d0604_res.backup_path.unwrap()).unwrap();
+            assert!(
+                d0604_raw.contains("# Original-Mode: 0604\n")
+                    && d0604_raw.contains("# Original-Gid: "),
+                "remote 0604 discard must record Original-Mode and Original-Gid: {d0604_raw}"
+            );
         }
 
         // 3. Legacy remote backup missing `# Machine-Id:` fails closed BEFORE
@@ -4656,6 +4994,51 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(repo.join("notes.txt")).unwrap(),
             "one\nDISCARD_REBIND_SECRET_99\n"
+        );
+
+        // 5d. Bound single-session remote discard preview for an untracked CRLF
+        //     file: normal preview computes hashes on the same core and stamps
+        //     `source_machine_id == far1_machine_id`; rebinding `box` from `far1`
+        //     to `far2` RIGHT BETWEEN reading the file and running `git hash-object`
+        //     MUST transmit ZERO file bytes to `far2`!
+        reconnect_far1();
+        remote_git.clear_test_hooks();
+        let crlf_secret = "line1\r\nCRLF_PREVIEW_SECRET_77\r\n";
+        std::fs::write(repo.join("crlf_secret.txt"), crlf_secret).unwrap();
+        let crlf_preview = changes.file_patch("crlf_secret.txt", None, false, true).unwrap();
+        assert_eq!(
+            crlf_preview.source_machine_id.as_deref(),
+            Some(far1_machine_id.as_str()),
+            "bound remote preview must stamp source_machine_id from the session core"
+        );
+        let rc_p = host.client.clone();
+        let rm_p = host.machine.clone();
+        let rv_p = format!("sh {}", far2_link.display());
+        let rs_p = far2_session.clone();
+        remote_git.set_before_remote_preview_hash_hook(move || {
+            rc_p.remove_machine(&rm_p).unwrap();
+            rc_p.add_machine_via(&rv_p, &rm_p, Some(&rs_p)).unwrap();
+            let dl = Instant::now() + Duration::from_secs(15);
+            while !rc_p.machines().unwrap().iter().any(|m| m.name == rm_p && m.is_connected()) {
+                assert!(Instant::now() < dl, "far2 never connected in preview hash hook");
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        });
+        let mid_preview_err = changes.file_patch("crlf_secret.txt", None, false, true).unwrap_err();
+        remote_git.clear_test_hooks();
+        assert!(
+            !mid_preview_err.0.is_empty(),
+            "rebind between file read and hash-object must fail closed cleanly"
+        );
+        let far2_wire_preview =
+            String::from_utf8_lossy(&std::fs::read(&far2_wire_log).unwrap()).into_owned();
+        let crlf_secret_b64 = base64_encode(b"CRLF_PREVIEW_SECRET_77");
+        let crlf_full_b64 = base64_encode(crlf_secret.as_bytes());
+        assert!(
+            !far2_wire_preview.contains("CRLF_PREVIEW_SECRET_77")
+                && !far2_wire_preview.contains(&crlf_secret_b64)
+                && !far2_wire_preview.contains(&crlf_full_b64),
+            "rebind between untracked file read and hash-object must send ZERO file bytes to far2!"
         );
 
         // When the machine is absent/unresolvable, `file_patch` fails closed

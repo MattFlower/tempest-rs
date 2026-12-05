@@ -2533,6 +2533,32 @@ while True:
             ..Default::default()
         })
         .unwrap();
+    let drop_short = drop_term.address.split_once('/').unwrap().1.to_owned();
+    // Allocate a live terminal on `far2` at the EXACT same short address as
+    // `drop_term` BEFORE step 3 advances `far2`'s terminal counter, so step
+    // 3d/3e can prove any alias-based `hc.label` never taints it!
+    let mut far2_same_short = None;
+    for _ in 0..8 {
+        let t = far2_client
+            .run(tempest_hc::RunParams {
+                argv: vec!["cat".into()],
+                cwd: Some("/tmp".into()),
+                labels: std::collections::BTreeMap::new(),
+                cols: 80,
+                rows: 24,
+                on: None,
+                ..Default::default()
+            })
+            .unwrap();
+        if t.address == drop_short {
+            far2_same_short = Some(t.address);
+            break;
+        }
+        let _ = far2_client.kill(&t.address);
+    }
+    let far2_same_short =
+        far2_same_short.expect("should allocate matching short address on far2 for label check");
+
     let deadline = Instant::now() + Duration::from_secs(5);
     while !scratch.client.read(&drop_term.address, 20).unwrap_or_default().contains("DROP_READY") {
         assert!(Instant::now() < deadline, "drop terminal never started");
@@ -2792,9 +2818,14 @@ while True:
         "rebind between ID lookup and machine-ID lookup must transmit ZERO body bytes to far2!"
     );
 
-    // 3d. Rebind AFTER remote `ACK:OK;` and BEFORE post-send bookkeeping:
-    //     sender label is already stamped on `far1` (never `far2`), and the
-    //     inbox record must be written under `far1`'s verified `core_id` key!
+    // 3d. Two real sender identities + canonical `labels::SENDER` (`tempest.sender`)
+    //     + post-ACK rebind:
+    //     - Sending from `sender_a` stamps `tempest.sender = sender_a`, updates
+    //       `lastSenderAgentId`, and routes `reply()` to `sender_a`.
+    //     - Sending from `sender_b` with a rebind right AFTER remote `ACK:OK;`
+    //       stamps `tempest.sender = sender_b` on `far1` (never on `far2`'s
+    //       same-address terminal!), records the inbox under `far1`'s verified
+    //       `core_id`, and routes subsequent `reply()` to `sender_b`!
     scratch.client.remove_machine(machine).unwrap();
     scratch
         .client
@@ -2806,11 +2837,74 @@ while True:
         assert!(Instant::now() < deadline, "far1 never reconnected before step 3d");
         std::thread::sleep(Duration::from_millis(25));
     }
+    let sender_a_id = "sender-agent-alpha";
+    let sender_b_id = "sender-agent-beta";
+    let spawn_local_sender = |id: &str| {
+        scratch
+            .client
+            .run(tempest_hc::RunParams {
+                argv: vec!["cat".into()],
+                cwd: Some("/tmp".into()),
+                labels: std::collections::BTreeMap::from([
+                    (tempest_hc::labels::OWNER.to_owned(), "1".to_owned()),
+                    (tempest_hc::labels::TERMINAL.to_owned(), id.to_owned()),
+                    (tempest_hc::labels::WORKTREE.to_owned(), "/tmp".to_owned()),
+                    (tempest_hc::labels::KIND.to_owned(), "claude".to_owned()),
+                ]),
+                cols: 80,
+                rows: 24,
+                on: None,
+                ..Default::default()
+            })
+            .unwrap()
+    };
+    let sender_a_term = spawn_local_sender(sender_a_id);
+    let sender_b_term = spawn_local_sender(sender_b_id);
+
+    let mut ctrl_a = Control::new(
+        scratch.client.clone(),
+        paths.clone(),
+        Caller { agent_id: Some(sender_a_id.to_owned()), ..Default::default() },
+    );
+    ctrl_a
+        .send(SendMessageParams {
+            target_id: drop_id.to_owned(),
+            message: "HELLO_FROM_ALPHA_1\nHELLO_FROM_ALPHA_2".to_owned(),
+            no_header: true,
+            ..Default::default()
+        })
+        .expect("send from sender_a must succeed");
+    let drop_info_a = ctrl_a
+        .agents(None, true)
+        .unwrap()
+        .into_iter()
+        .find(|a| a.id == drop_id)
+        .expect("drop_id must be listed");
+    assert_eq!(
+        drop_info_a.last_sender_agent_id.as_deref(),
+        Some(sender_a_id),
+        "remote helper must stamp canonical labels::SENDER (tempest.sender) for sender_a"
+    );
+    let mut ctrl_remote_reply = Control::new(
+        scratch.client.clone(),
+        paths.clone(),
+        Caller { agent_id: Some(drop_id.to_owned()), ..Default::default() },
+    );
+    let reply_a = ctrl_remote_reply
+        .reply("REPLY_TO_ALPHA".to_owned(), None, true, true)
+        .expect("reply after sender_a must succeed");
+    assert_eq!(reply_a.target_id, sender_a_id, "reply must route to sender_a");
+
     let post_ack_msg = "POST_ACK_BOOKKEEPING_LINE_1\nPOST_ACK_BOOKKEEPING_LINE_2";
     let hook_client_ack = scratch.client.clone();
     let link2_cmd_ack = format!("sh {}", link2.display());
     let far2_name_ack = far2_name.clone();
-    ctrl.set_after_remote_ack_hook(Some(std::sync::Arc::new(move || {
+    let mut ctrl_b = Control::new(
+        scratch.client.clone(),
+        paths.clone(),
+        Caller { agent_id: Some(sender_b_id.to_owned()), ..Default::default() },
+    );
+    ctrl_b.set_after_remote_ack_hook(Some(std::sync::Arc::new(move || {
         hook_client_ack.remove_machine(machine).unwrap();
         hook_client_ack.add_machine_via(&link2_cmd_ack, machine, Some(&far2_name_ack)).unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -2824,14 +2918,15 @@ while True:
             std::thread::sleep(Duration::from_millis(25));
         }
     })));
-    ctrl.send(SendMessageParams {
-        target_id: drop_id.to_owned(),
-        message: post_ack_msg.to_owned(),
-        no_header: true,
-        ..Default::default()
-    })
-    .expect("post-ack rebind should still complete delivery cleanly");
-    ctrl.set_after_remote_ack_hook(None);
+    ctrl_b
+        .send(SendMessageParams {
+            target_id: drop_id.to_owned(),
+            message: post_ack_msg.to_owned(),
+            no_header: true,
+            ..Default::default()
+        })
+        .expect("post-ack rebind should still complete delivery cleanly");
+    ctrl_b.set_after_remote_ack_hook(None);
     let far1_inbox_key = tempest_control::inbox::scoped_key(&tempest_control::inbox::InboxScope {
         agent_id: drop_id,
         worktree: &remote_worktree,
@@ -2845,6 +2940,107 @@ while True:
         far1_inbox_msgs.iter().any(|m| m.text == post_ack_msg),
         "post-ack bookkeeping must record under far1's verified core_id inbox key: {far1_inbox_msgs:?}"
     );
+    let far1_drop_now = far1_client.get(&drop_short).unwrap();
+    assert_eq!(
+        far1_drop_now.labels.get(tempest_hc::labels::SENDER).map(String::as_str),
+        Some(sender_b_id),
+        "far1 terminal must carry canonical tempest.sender = sender_b"
+    );
+    let far2_decoy_now = far2_client.get(&far2_same_short).unwrap();
+    assert!(
+        !far2_decoy_now.labels.contains_key(tempest_hc::labels::SENDER),
+        "post-ack alias rebind must NEVER stamp tempest.sender on far2: {:?}",
+        far2_decoy_now.labels
+    );
+
+    // Reconnect `far1` and verify `lastSenderAgentId` and `reply()` switched to `sender_b`.
+    scratch.client.remove_machine(machine).unwrap();
+    scratch
+        .client
+        .add_machine_via(&format!("sh {}", link1.display()), machine, Some(&far1_name))
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !scratch.client.machines().unwrap().iter().any(|m| m.name == machine && m.is_connected())
+    {
+        assert!(Instant::now() < deadline, "far1 never reconnected after step 3d");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let drop_info_b = ctrl_b
+        .agents(None, true)
+        .unwrap()
+        .into_iter()
+        .find(|a| a.id == drop_id)
+        .expect("drop_id must be listed after sender_b");
+    assert_eq!(drop_info_b.last_sender_agent_id.as_deref(), Some(sender_b_id));
+    let reply_b = ctrl_remote_reply
+        .reply("REPLY_TO_BETA".to_owned(), None, true, true)
+        .expect("reply after sender_b must succeed");
+    assert_eq!(reply_b.target_id, sender_b_id, "reply must switch from sender_a to sender_b");
+
+    // 3e. Raw / no-Enter remote send with a real sender:
+    //     - Normal non-rebound raw send updates `tempest.sender` on `far1` via
+    //       the verified core-bound helper.
+    //     - Rebinding right after the byte write MUST NOT label `far2`'s
+    //       same-address terminal by alias!
+    ctrl_a
+        .send(SendMessageParams {
+            target_id: drop_id.to_owned(),
+            message: "raw-no-enter-ok".to_owned(),
+            no_header: true,
+            raw: true,
+            enter: Some(false),
+            ..Default::default()
+        })
+        .expect("normal raw no-enter remote send should succeed");
+    assert_eq!(
+        far1_client
+            .get(&drop_short)
+            .unwrap()
+            .labels
+            .get(tempest_hc::labels::SENDER)
+            .map(String::as_str),
+        Some(sender_a_id),
+        "raw/no-Enter remote send must update canonical tempest.sender on verified far1"
+    );
+
+    let hook_client_raw = scratch.client.clone();
+    let link2_cmd_raw = format!("sh {}", link2.display());
+    let far2_name_raw = far2_name.clone();
+    ctrl_b.set_after_remote_ack_hook(Some(std::sync::Arc::new(move || {
+        hook_client_raw.remove_machine(machine).unwrap();
+        hook_client_raw.add_machine_via(&link2_cmd_raw, machine, Some(&far2_name_raw)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !hook_client_raw
+            .machines()
+            .unwrap()
+            .iter()
+            .any(|m| m.name == machine && m.is_connected())
+        {
+            assert!(Instant::now() < deadline, "far2 never connected in raw post-write hook");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    })));
+    ctrl_b
+        .send(SendMessageParams {
+            target_id: drop_id.to_owned(),
+            message: "raw-no-enter-rebind".to_owned(),
+            no_header: true,
+            raw: true,
+            enter: Some(false),
+            ..Default::default()
+        })
+        .expect("raw no-enter remote send should complete");
+    ctrl_b.set_after_remote_ack_hook(None);
+    let far2_decoy_after_raw = far2_client.get(&far2_same_short).unwrap();
+    assert!(
+        !far2_decoy_after_raw.labels.contains_key(tempest_hc::labels::SENDER),
+        "raw/no-Enter rebind after byte write must NEVER label far2: {:?}",
+        far2_decoy_after_raw.labels
+    );
+    // Clean up local senders and far2's temporary same-short terminal before step 4.
+    let _ = scratch.client.kill(&sender_a_term.address);
+    let _ = scratch.client.kill(&sender_b_term.address);
+    let _ = far2_client.kill(&far2_same_short);
 
     // 4. Rebind AFTER helper creation and BEFORE `attach_checked`, with a LIVE
     //    decoy terminal at the EXACT SAME short address on `far2`: cleanup

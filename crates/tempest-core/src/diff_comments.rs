@@ -627,13 +627,14 @@ pub fn set_contained_regular_file_mode(
     }
 }
 
-/// True if `mode` grants any permission bit to `group` that is NOT also
-/// granted to `other` (meaning changing the inode's `st_gid` could disclose
-/// or alter access to the wrong group, e.g. `0640` or `0750`).
+/// True if `group` and `other` permission bits differ in `mode` (meaning
+/// changing the inode's `st_gid` changes who can access the file — both when
+/// group has MORE permissions than other like `0640`, and when group is MORE
+/// restricted than other like `0604` or `0646`).
 pub fn group_bits_affect_access(mode: u32) -> bool {
     let g = (mode >> 3) & 0o7;
     let o = mode & 0o7;
-    (g & !o) != 0
+    g != o
 }
 
 /// True if `component` is a Git or Jujutsu metadata directory name or a
@@ -1067,7 +1068,12 @@ pub fn write_contained_exclusive_file_with_mode(
             tmp_file.write_all(bytes)?;
             let target_mode = (mode & 0o777) as libc::mode_t;
             if group_bits_affect_access(mode) {
-                let required_gid = expected_gid.unwrap_or(dst_st.st_gid);
+                let Some(required_gid) = expected_gid else {
+                    return Err(Error::new(
+                        ErrorKind::PermissionDenied,
+                        "Refusing to publish file whose group and other permissions differ because the backup has no recorded original group ID; inspect the patch file to restore manually.",
+                    ));
+                };
                 let mut tmp_st: libc::stat = unsafe { std::mem::zeroed() };
                 if unsafe { libc::fstat(tmp_file.as_raw_fd(), &mut tmp_st) } != 0 {
                     return Err(Error::last_os_error());
@@ -1088,7 +1094,7 @@ pub fn write_contained_exclusive_file_with_mode(
                     if tmp_st.st_gid != required_gid {
                         return Err(Error::new(
                             ErrorKind::PermissionDenied,
-                            "Refusing to publish group-accessible file because staging group does not match required group.",
+                            "Refusing to publish file with group-dependent permissions because staging group does not match required original group.",
                         ));
                     }
                 }

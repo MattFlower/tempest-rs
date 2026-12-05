@@ -270,6 +270,13 @@ pub struct CodeReviewView {
     digests: Vec<FileDigest>,
     signals: DiffSignals,
     review_state: Option<PrReviewState>,
+    /// True once `review_state` for the selected PR has been hydrated from disk
+    /// (or initialized by `load_diff`), preventing pre-load mutations like
+    /// `pin_answer` from overwriting or shadowing persisted state.
+    review_state_loaded: bool,
+    /// Strictly FIFO runner for `PrReviewState` disk reads/writes so saves,
+    /// switched-PR prunes, and diff reloads cannot reorder or clobber each other.
+    review_state_io: ReviewStateIo,
     interdiff: InterdiffSummary,
     familiarity: Option<RepoFamiliarity>,
     diff_search: Entity<InputState>,
@@ -367,6 +374,101 @@ fn check_mark(state: CheckState) -> (&'static str, Hsla) {
         CheckState::Success => ("✓", theme::green()),
         CheckState::Neutral | CheckState::Skipped => ("–", theme::overlay()),
     }
+}
+
+/// Strictly FIFO background runner for `PrReviewState` disk I/O so saves,
+/// switched-PR prunes, and loads execute in the exact order they were queued
+/// without blocking the main thread.
+#[derive(Clone, Default)]
+struct ReviewStateIo {
+    queue: Arc<std::sync::Mutex<ReviewStateIoQueue>>,
+}
+
+#[derive(Default)]
+struct ReviewStateIoQueue {
+    running: bool,
+    jobs: std::collections::VecDeque<Box<dyn FnOnce() + Send>>,
+}
+
+impl ReviewStateIo {
+    fn enqueue(
+        &self,
+        executor: &gpui_kit::BackgroundExecutor,
+        job: impl FnOnce() + Send + 'static,
+    ) {
+        let should_spawn = {
+            let mut state = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+            state.jobs.push_back(Box::new(job));
+            if state.running {
+                false
+            } else {
+                state.running = true;
+                true
+            }
+        };
+        if should_spawn {
+            let queue = self.queue.clone();
+            executor
+                .spawn(async move {
+                    loop {
+                        let next = {
+                            let mut state = queue.lock().unwrap_or_else(|e| e.into_inner());
+                            match state.jobs.pop_front() {
+                                Some(job) => Some(job),
+                                None => {
+                                    state.running = false;
+                                    None
+                                }
+                            }
+                        };
+                        match next {
+                            Some(job) => job(),
+                            None => break,
+                        }
+                    }
+                })
+                .detach();
+        }
+    }
+
+    fn run<T: Send + 'static>(
+        &self,
+        executor: &gpui_kit::BackgroundExecutor,
+        job: impl FnOnce() -> T + Send + 'static,
+    ) -> impl std::future::Future<Output = Option<T>> {
+        let (tx, rx) = futures::channel::oneshot::channel();
+        self.enqueue(executor, move || {
+            let _ = tx.send(job());
+        });
+        async move { rx.await.ok() }
+    }
+}
+
+/// Merge additions made in memory before `load_diff` finished hydrating the
+/// PR's persisted `PrReviewState` (e.g. pinning an Ask answer from a cached guide).
+fn merge_unhydrated_review_state(disk: &mut PrReviewState, local: PrReviewState) -> bool {
+    let mut changed = false;
+    for hunk in local.viewed_hunks {
+        if disk.viewed_hunks.insert(hunk) {
+            changed = true;
+        }
+    }
+    for note in local.pinned_notes {
+        if !disk.pinned_notes.iter().any(|n| n.id == note.id) {
+            disk.pinned_notes.push(note);
+            changed = true;
+        }
+    }
+    for comment in local.pending_comments {
+        if !disk.pending_comments.iter().any(|c| c.id == comment.id) {
+            disk.pending_comments.push(comment);
+            changed = true;
+        }
+    }
+    if changed {
+        disk.updated_at_ms = disk.updated_at_ms.max(local.updated_at_ms);
+    }
+    changed
 }
 
 /// Snapshot of what an in-flight PR action submitted, so completion only
@@ -507,6 +609,8 @@ impl CodeReviewView {
             digests: Vec::new(),
             signals: DiffSignals::default(),
             review_state: None,
+            review_state_loaded: false,
+            review_state_io: ReviewStateIo::default(),
             interdiff: InterdiffSummary::default(),
             familiarity: None,
             diff_search,
@@ -721,6 +825,7 @@ impl CodeReviewView {
         self.digests.clear();
         self.signals = DiffSignals::default();
         self.review_state = None;
+        self.review_state_loaded = false;
         self.interdiff = InterdiffSummary::default();
         self.familiarity = None;
         self.familiarity_request += 1;
@@ -1350,10 +1455,14 @@ impl CodeReviewView {
         let tools = self.tools.clone();
         let paths = self.paths.clone();
         let is_light = theme::is_light();
-        let need_load_state = self
-            .review_state
-            .as_ref()
-            .is_none_or(|s| s.owner != owner || s.repo != repo || s.number != number);
+        let need_load_state = !self.review_state_loaded
+            || self
+                .review_state
+                .as_ref()
+                .is_none_or(|s| s.owner != owner || s.repo != repo || s.number != number);
+        let state_io = self.review_state_io.clone();
+        let state_paths = self.paths.clone();
+        let state_wanted = wanted.clone();
         cx.spawn(async move |this, cx| {
             let loaded = cx
                 .background_executor()
@@ -1389,14 +1498,6 @@ impl CodeReviewView {
                         raw_files.iter().map(review_state::digest_file).collect();
                     let signals = signals::analyze_diff(&raw_files);
                     let now = now_ms();
-                    let loaded_state = need_load_state.then(|| {
-                        let mut state = paths
-                            .as_ref()
-                            .map(|p| review_state::load_state(p, &owner, &repo, number))
-                            .unwrap_or_else(|| PrReviewState::new(&owner, &repo, number));
-                        let (interdiff, dirty) = state.evaluate_interdiff(&head_oid, &digests, now);
-                        (state, interdiff, dirty)
-                    });
                     if let Some(p) = &paths {
                         let _ = review_state::append_telemetry(
                             p,
@@ -1425,12 +1526,26 @@ impl CodeReviewView {
                         first,
                         digests,
                         signals,
-                        loaded_state,
                         diff_text,
                         cached_guide,
                     ))
                 })
                 .await;
+            // Read persisted review state through the serialized I/O queue so any
+            // earlier save or switched-PR prune lands on disk before we read it.
+            let loaded_state = if need_load_state && loaded.is_ok() {
+                let (owner, repo, number) = state_wanted;
+                state_io
+                    .run(cx.background_executor(), move || {
+                        state_paths
+                            .as_ref()
+                            .map(|p| review_state::load_state(p, &owner, &repo, number))
+                            .unwrap_or_else(|| PrReviewState::new(&owner, &repo, number))
+                    })
+                    .await
+            } else {
+                None
+            };
             let _ = this.update(cx, |this, cx| {
                 if this.diff_request != request || this.selected.as_ref() != Some(&wanted) {
                     return;
@@ -1439,16 +1554,7 @@ impl CodeReviewView {
                 let current_light = theme::is_light();
                 let mut needs_reprepare = false;
                 match loaded {
-                    Ok((
-                        head_oid,
-                        files,
-                        first,
-                        digests,
-                        signals,
-                        loaded_state,
-                        diff_text,
-                        cached_guide,
-                    )) => {
+                    Ok((head_oid, files, first, digests, signals, diff_text, cached_guide)) => {
                         let mut prepared = vec![None; files.len()];
                         if let Some(first) = first {
                             if first.is_light == current_light {
@@ -1462,7 +1568,7 @@ impl CodeReviewView {
                         let same_pr_state = this.review_state.as_ref().is_some_and(|s| {
                             s.owner == *owner && s.repo == *repo && s.number == number
                         });
-                        if same_pr_state {
+                        if this.review_state_loaded && same_pr_state {
                             // Keep the authoritative in-memory state across diff reloads so
                             // drafts or viewed marks changed while the diff was in flight
                             // (or before a background save landed) are never overwritten.
@@ -1474,19 +1580,19 @@ impl CodeReviewView {
                                     this.persist_review_state(cx);
                                 }
                             }
-                        } else if let Some((state, interdiff, dirty)) = loaded_state {
-                            this.review_state = Some(state);
-                            this.interdiff = interdiff;
-                            if dirty {
-                                this.persist_review_state(cx);
-                            }
                         } else {
-                            let mut state = PrReviewState::new(owner, repo, number);
+                            let mut state = loaded_state
+                                .unwrap_or_else(|| PrReviewState::new(owner, repo, number));
+                            let mut merged = false;
+                            if same_pr_state && let Some(local) = this.review_state.take() {
+                                merged = merge_unhydrated_review_state(&mut state, local);
+                            }
                             let (interdiff, dirty) =
                                 state.evaluate_interdiff(&head_oid, &this.digests, now_ms());
                             this.review_state = Some(state);
+                            this.review_state_loaded = true;
                             this.interdiff = interdiff;
-                            if dirty {
+                            if merged || dirty {
                                 this.persist_review_state(cx);
                             }
                         }
@@ -1627,14 +1733,17 @@ impl CodeReviewView {
     }
 
     fn persist_review_state(&self, cx: &mut Context<Self>) {
+        // Wait until the selected PR's persisted state has been hydrated before
+        // overwriting disk (load_diff will merge and save any earlier mutations).
+        if !self.review_state_loaded {
+            return;
+        }
         let (Some(paths), Some(state)) = (self.paths.clone(), self.review_state.clone()) else {
             return;
         };
-        cx.background_executor()
-            .spawn(async move {
-                let _ = review_state::save_state(&paths, &state);
-            })
-            .detach();
+        self.review_state_io.enqueue(cx.background_executor(), move || {
+            let _ = review_state::save_state(&paths, &state);
+        });
     }
 
     fn refresh_interdiff_in_place(&mut self) {
@@ -2749,21 +2858,24 @@ impl CodeReviewView {
                                         && s.repo == wanted.1
                                         && s.number == wanted.2
                                 });
-                                if matches_pr {
-                                    if let Some(state) = &mut this.review_state
-                                        && state.remove_pending_comments(&pending_ids, now_ms()) > 0
-                                    {
-                                        this.persist_review_state(cx);
-                                        this.remeasure_diff_all();
-                                    }
-                                } else if !pending_ids.is_empty()
+                                if matches_pr
+                                    && let Some(state) = &mut this.review_state
+                                    && state.remove_pending_comments(&pending_ids, now_ms()) > 0
+                                    && this.review_state_loaded
+                                {
+                                    this.persist_review_state(cx);
+                                }
+                                if (!matches_pr || !this.review_state_loaded)
+                                    && !pending_ids.is_empty()
                                     && let Some(paths) = this.paths.clone()
                                 {
-                                    // User switched PRs mid-submit: prune the sent comments from
-                                    // the submitted PR's persisted state so they do not return.
+                                    // User switched PRs mid-submit (or switched back before
+                                    // `load_diff` hydrated disk state): prune the sent comments
+                                    // on the serialized I/O queue so they do not return.
                                     let (owner, repo, number) = wanted.clone();
-                                    cx.background_executor()
-                                        .spawn(async move {
+                                    this.review_state_io.enqueue(
+                                        cx.background_executor(),
+                                        move || {
                                             let mut state = review_state::load_state(
                                                 &paths, &owner, &repo, number,
                                             );
@@ -2772,17 +2884,22 @@ impl CodeReviewView {
                                             {
                                                 let _ = review_state::save_state(&paths, &state);
                                             }
-                                        })
-                                        .detach();
+                                        },
+                                    );
                                 }
 
-                                // Clear the summary and close the review bar only when the
-                                // textarea still holds the exact body we just sent. If the user
-                                // edited it or appended a critique finding while the submit was
-                                // in flight, keep the whole draft untouched and leave the bar
-                                // open rather than slicing text out from under an active edit.
-                                if still_selected && this.comment.read(cx).value() == body {
+                                // Clear the summary only when the textarea still holds the exact
+                                // body we just sent. If the user edited it or appended a critique
+                                // finding while the submit was in flight, keep the whole draft
+                                // untouched (and the bar open) rather than slicing text out from
+                                // under an active edit. Because `self.comment` is shared across
+                                // PRs, also clear a matching non-empty submitted body if the user
+                                // switched PRs mid-submit, without touching the other PR's bar.
+                                let summary_matches = this.comment.read(cx).value() == body;
+                                if still_selected && summary_matches {
                                     this.review_bar_open = false;
+                                }
+                                if !body.is_empty() && summary_matches {
                                     let comment = this.comment.clone();
                                     let _ = this.window.update(cx, |_, window, cx| {
                                         comment
@@ -2791,8 +2908,7 @@ impl CodeReviewView {
                                 }
                             }
                             Some(ClearWhenDone::Reviewer { login })
-                                if still_selected
-                                    && this.reviewer.read(cx).value().trim() == login =>
+                                if this.reviewer.read(cx).value().trim() == login =>
                             {
                                 let reviewer = this.reviewer.clone();
                                 let _ = this.window.update(cx, |_, window, cx| {
@@ -2809,7 +2925,10 @@ impl CodeReviewView {
                 this.load_lists(cx);
                 if still_selected {
                     this.load_detail(cx);
-                    // A merge or a push changes what the diff is.
+                    // A merge or a push changes what the diff is. Invalidate any
+                    // in-flight `load_diff` even when we stay on Summary, so an older
+                    // diff/state load cannot land after this action completed.
+                    this.diff_request += 1;
                     this.diff = None;
                     this.threads = None;
                     this.thread_cache = None;
@@ -6635,6 +6754,7 @@ mod tests {
                    'pr view') cat '{}' ;;\n\
                    'pr diff') cat '{}' ;;\n\
                    'pr review') {pr_review_behavior} ;;\n\
+                   'pr edit') {pr_review_behavior} ;;\n\
                    'api user') echo 'me' ;;\n\
                    'api graphql') cat '{}' ;;\n\
                    api\\ --method*) {api_method_behavior} ;;\n\
@@ -7846,8 +7966,9 @@ mod tests {
 
         cx.update(gpui_kit::init);
         let gh = FakeGh::new(false);
+        let paths = Paths::new(gh.dir.path().join("state"));
         let (view, cx) = cx.add_window_view(|window, cx| {
-            CodeReviewView::new(gh.tools.clone(), Vec::new(), window, cx)
+            CodeReviewView::new(gh.tools.clone(), Vec::new(), window, cx).with_paths(paths.clone())
         });
         view.update(cx, |view, cx| view.open_changes(("o".into(), "r".into(), 7), cx));
         eventually(cx, "changes diff and detail load", |cx| {
@@ -7932,7 +8053,7 @@ mod tests {
         assert!(!log.contains("Queued during submit"), "{log}");
         assert!(!log.contains("Missing guard"), "{log}");
 
-        // The comment queued in flight and the updated summary survive; the bar stays open.
+        // The comment queued in flight and the updated summary survive in memory and on disk.
         view.read_with(cx, |view, cx| {
             let pending = &view.review_state.as_ref().unwrap().pending_comments;
             assert_eq!(pending.len(), 1);
@@ -7942,6 +8063,11 @@ mod tests {
             assert!(summary.contains("Missing guard"), "{summary}");
             assert!(summary.contains("src/outside_diff.rs:42"), "{summary}");
             assert!(view.review_bar_open, "review bar stays open when summary changed in flight");
+        });
+        eventually(cx, "persisted review state keeps only the new comment", |_| {
+            let saved = review_state::load_state(&paths, "o", "r", 7);
+            saved.pending_comments.len() == 1
+                && saved.pending_comments[0].body == "Queued during submit"
         });
 
         // Submitting again without changing the summary clears the summary and closes the bar,
@@ -7967,11 +8093,20 @@ mod tests {
                     && matches!(view.diff, Some(Ok(ref s)) if s.prepared[0].is_some())
             })
         });
+        let log2 = gh.post_log();
+        assert!(log2.contains("Queued during submit"), "{log2}");
+        assert!(log2.contains("Missing guard"), "{log2}");
+        assert!(!log2.contains("Third comment in flight"), "{log2}");
         view.read_with(cx, |view, cx| {
             assert_eq!(view.comment.read(cx).value(), "");
             let pending = &view.review_state.as_ref().unwrap().pending_comments;
             assert_eq!(pending.len(), 1);
             assert_eq!(pending[0].body, "Third comment in flight");
+        });
+        eventually(cx, "persisted review state keeps only the third comment", |_| {
+            let saved = review_state::load_state(&paths, "o", "r", 7);
+            saved.pending_comments.len() == 1
+                && saved.pending_comments[0].body == "Third comment in flight"
         });
     }
 
@@ -7981,8 +8116,9 @@ mod tests {
 
         cx.update(gpui_kit::init);
         let gh = FakeGh::new(true);
+        let paths = Paths::new(gh.dir.path().join("state"));
         let (view, cx) = cx.add_window_view(|window, cx| {
-            CodeReviewView::new(gh.tools.clone(), Vec::new(), window, cx)
+            CodeReviewView::new(gh.tools.clone(), Vec::new(), window, cx).with_paths(paths.clone())
         });
         view.update(cx, |view, cx| view.open_changes(("o".into(), "r".into(), 7), cx));
         eventually(cx, "changes diff and detail load", |cx| {
@@ -7992,7 +8128,32 @@ mod tests {
             })
         });
 
-        // Queue a first comment and enter a summary.
+        // First verify a summary-only failing submit (`gh pr review`) preserves the summary.
+        let toggle = cx.debug_bounds("review-submit-toggle").unwrap().center();
+        cx.simulate_click(toggle, Modifiers::default());
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| {
+            view.comment.update(cx, |input, cx| input.set_value("Summary only", window, cx));
+        });
+        cx.run_until_parked();
+        let comment_btn = cx.debug_bounds("review-bar-comment").unwrap().center();
+        cx.simulate_click(comment_btn, Modifiers::default());
+        eventually(cx, "summary-only review fails and keeps text", |cx| {
+            view.read_with(cx, |view, _| {
+                view.busy.is_none()
+                    && view
+                        .toast
+                        .as_ref()
+                        .is_some_and(|(msg, err)| *err && msg.contains("GitHub refused the review"))
+                    && matches!(view.diff, Some(Ok(ref s)) if s.prepared[0].is_some())
+            })
+        });
+        view.read_with(cx, |view, cx| {
+            assert!(view.review_bar_open);
+            assert_eq!(view.comment.read(cx).value(), "Summary only");
+        });
+
+        // Queue a first comment and update the summary.
         let add_left = cx.debug_bounds("review-add-2-LEFT").unwrap().center();
         cx.simulate_click(add_left, Modifiers::default());
         cx.run_until_parked();
@@ -8004,15 +8165,12 @@ mod tests {
         cx.simulate_click(queue_left, Modifiers::default());
         cx.run_until_parked();
 
-        let toggle = cx.debug_bounds("review-submit-toggle").unwrap().center();
-        cx.simulate_click(toggle, Modifiers::default());
-        cx.run_until_parked();
         view.update_in(cx, |view, window, cx| {
             view.comment.update(cx, |input, cx| input.set_value("Keep this summary", window, cx));
         });
         cx.run_until_parked();
 
-        // Start the failing submit, queue a second comment and edit the summary while in flight.
+        // Start the failing batched submit, queue a second comment and edit summary in flight.
         let req_changes = cx.debug_bounds("review-bar-request-changes").unwrap().center();
         click_without_parking(cx, req_changes);
         view.read_with(cx, |view, _| assert!(view.busy.is_some()));
@@ -8058,6 +8216,188 @@ mod tests {
                 .map(|c| c.body.as_str())
                 .collect();
             assert_eq!(bodies, vec!["Original comment", "Added while failing"]);
+        });
+        eventually(cx, "persisted review state keeps both comments on failure", |_| {
+            let saved = review_state::load_state(&paths, "o", "r", 7);
+            let bodies: Vec<&str> =
+                saved.pending_comments.iter().map(|c| c.body.as_str()).collect();
+            bodies == vec!["Original comment", "Added while failing"]
+        });
+    }
+
+    #[gpui_kit::test]
+    fn switching_pr_mid_submit_clears_sent_text_and_prunes_disk_state(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::Modifiers;
+
+        cx.update(gpui_kit::init);
+        let gh = FakeGh::new(false);
+        let paths = Paths::new(gh.dir.path().join("state"));
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            CodeReviewView::new(gh.tools.clone(), Vec::new(), window, cx).with_paths(paths.clone())
+        });
+        view.update(cx, |view, cx| view.open_changes(("o".into(), "r".into(), 7), cx));
+        eventually(cx, "PR #7 loads", |cx| {
+            view.read_with(cx, |view, _| {
+                matches!(view.diff, Some(Ok(ref s)) if s.prepared[0].is_some())
+                    && matches!(view.detail, Some(Ok(_)))
+            })
+        });
+
+        // Queue c1 and type a summary on PR #7.
+        let add_left = cx.debug_bounds("review-add-2-LEFT").unwrap().center();
+        cx.simulate_click(add_left, Modifiers::default());
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| {
+            view.inline_comment.update(cx, |input, cx| input.set_value("PR 7 c1", window, cx));
+        });
+        let queue_left = cx.debug_bounds("review-composer-2-LEFT-queue").unwrap().center();
+        cx.simulate_click(queue_left, Modifiers::default());
+        cx.run_until_parked();
+
+        let toggle = cx.debug_bounds("review-submit-toggle").unwrap().center();
+        cx.simulate_click(toggle, Modifiers::default());
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| {
+            view.comment.update(cx, |input, cx| input.set_value("LGTM on PR 7", window, cx));
+        });
+        cx.run_until_parked();
+
+        // Start submit on PR #7, queue c2 in flight, then switch to PR #8 before completion.
+        let req_changes = cx.debug_bounds("review-bar-request-changes").unwrap().center();
+        click_without_parking(cx, req_changes);
+        view.read_with(cx, |view, _| assert!(view.busy.is_some()));
+
+        let add_right = cx.debug_bounds("review-add-3-RIGHT").unwrap().center();
+        click_without_parking(cx, add_right);
+        view.update_in(cx, |view, window, cx| {
+            view.inline_comment
+                .update(cx, |input, cx| input.set_value("PR 7 c2 in flight", window, cx));
+        });
+        cx.refresh().unwrap();
+        let queue_right = cx.debug_bounds("review-composer-3-RIGHT-queue").unwrap().center();
+        click_without_parking(cx, queue_right);
+
+        view.update(cx, |view, cx| view.select(("o".into(), "r".into(), 8), cx));
+        cx.refresh().unwrap();
+
+        // Let PR #7's submit and serialized disk prune finish while viewing PR #8.
+        eventually(cx, "PR #7 submit completes and PR #8 loads", |cx| {
+            view.read_with(cx, |view, _| {
+                view.busy.is_none()
+                    && view.selected == Some(("o".into(), "r".into(), 8))
+                    && matches!(view.diff, Some(Ok(_)))
+            })
+        });
+
+        // PR #7's submitted summary must not leak into PR #8's shared summary box.
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.comment.read(cx).value(), "");
+        });
+        // PR #7's persisted state on disk must contain only c2 (c1 pruned in FIFO order).
+        eventually(cx, "PR #7 disk state pruned to c2", |_| {
+            let saved = review_state::load_state(&paths, "o", "r", 7);
+            saved.pending_comments.len() == 1
+                && saved.pending_comments[0].body == "PR 7 c2 in flight"
+        });
+
+        // Switching back to PR #7 restores only c2 (c1 is not resurrected).
+        view.update(cx, |view, cx| view.open_changes(("o".into(), "r".into(), 7), cx));
+        eventually(cx, "PR #7 reloads", |cx| {
+            view.read_with(cx, |view, _| {
+                view.selected == Some(("o".into(), "r".into(), 7))
+                    && view.review_state_loaded
+                    && matches!(view.diff, Some(Ok(_)))
+            })
+        });
+        view.read_with(cx, |view, _| {
+            let pending = &view.review_state.as_ref().unwrap().pending_comments;
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].body, "PR 7 c2 in flight");
+        });
+
+        // Verify reviewer input: editing while `add_reviewer` is in flight keeps the new text;
+        // leaving it unchanged clears it even after switching PRs.
+        view.update_in(cx, |view, window, cx| {
+            view.reviewer.update(cx, |input, cx| input.set_value("alice", window, cx));
+            view.add_reviewer(cx);
+            assert!(view.busy.is_some());
+            view.reviewer.update(cx, |input, cx| input.set_value("bob", window, cx));
+        });
+        eventually(cx, "first add_reviewer completes", |cx| {
+            view.read_with(cx, |view, _| view.busy.is_none())
+        });
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.reviewer.read(cx).value(), "bob");
+        });
+
+        view.update(cx, |view, cx| {
+            view.add_reviewer(cx);
+            assert!(view.busy.is_some());
+            view.select(("o".into(), "r".into(), 8), cx);
+        });
+        eventually(cx, "second add_reviewer completes after PR switch", |cx| {
+            view.read_with(cx, |view, _| view.busy.is_none())
+        });
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.reviewer.read(cx).value(), "");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn pre_load_pinned_note_merges_with_persisted_review_state(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let gh = FakeGh::new(false);
+        let paths = Paths::new(gh.dir.path().join("state"));
+
+        // Seed persisted state on disk with a pending comment and viewed hunk.
+        let mut seeded = PrReviewState::new("o", "r", 7);
+        seeded.viewed_hunks.insert("existing-hunk".into());
+        seeded.add_pending_comment(
+            PendingReviewComment {
+                id: "persisted-c1".into(),
+                path: "src/a.rs".into(),
+                side: DiffSide::Right,
+                line: 2,
+                body: "Persisted comment".into(),
+            },
+            100,
+        );
+        review_state::save_state(&paths, &seeded).unwrap();
+
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            CodeReviewView::new(gh.tools.clone(), Vec::new(), window, cx).with_paths(paths.clone())
+        });
+
+        // Select PR #7 without parking, then simulate a pre-load pin before `load_diff` hydrates.
+        view.update(cx, |view, cx| {
+            view.select(("o".into(), "r".into(), 7), cx);
+            assert!(!view.review_state_loaded);
+            let state = view.review_state.get_or_insert_with(|| PrReviewState::new("o", "r", 7));
+            state.add_pinned_note("src/a.rs", Some(2), None, "Why?", "Because.", 200);
+            view.persist_review_state(cx);
+        });
+
+        eventually(cx, "load_diff hydrates and merges review state", |cx| {
+            view.read_with(cx, |view, _| {
+                view.review_state_loaded && matches!(view.diff, Some(Ok(_)))
+            })
+        });
+
+        view.read_with(cx, |view, _| {
+            let state = view.review_state.as_ref().unwrap();
+            assert!(state.viewed_hunks.contains("existing-hunk"));
+            assert_eq!(state.pending_comments.len(), 1);
+            assert_eq!(state.pending_comments[0].body, "Persisted comment");
+            assert_eq!(state.pinned_notes.len(), 1);
+            assert_eq!(state.pinned_notes[0].question, "Why?");
+        });
+        eventually(cx, "merged state persisted to disk", |_| {
+            let saved = review_state::load_state(&paths, "o", "r", 7);
+            saved.viewed_hunks.contains("existing-hunk")
+                && saved.pending_comments.len() == 1
+                && saved.pinned_notes.len() == 1
         });
     }
 }

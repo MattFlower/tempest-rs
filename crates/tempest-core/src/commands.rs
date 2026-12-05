@@ -145,6 +145,7 @@ pub const COMMANDS: &[Command] = &[
     command("vcs.stage-hunk", "Stage Hunk", View, Some("cmd+alt+s"), false),
     command("vcs.unstage-hunk", "Unstage Hunk", View, Some("cmd+alt+u"), false),
     command("vcs.discard-hunk", "Discard Hunk", View, Some("cmd+alt+backspace"), false),
+    command("vcs.restore-discarded", "Restore Discarded Changes…", View, None, false),
     command("vcs.stage-lines", "Stage Selected Lines", View, Some("cmd+alt+shift+s"), false),
     command("vcs.unstage-lines", "Unstage Selected Lines", View, Some("cmd+alt+shift+u"), false),
     command(

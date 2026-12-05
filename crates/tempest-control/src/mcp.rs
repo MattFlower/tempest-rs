@@ -1012,7 +1012,7 @@ fn call_tool(
                 from_agent_id: None,
                 no_header: args.flag("no_header")?,
             })?;
-            done(json!({ "ok": true, "run": run }))
+            done(crate::format::fan_out_run_json(&run))
         }
         "browser_tabs" => done(safe_tabs_json(browser.tabs()?)),
         "browser_open" => {

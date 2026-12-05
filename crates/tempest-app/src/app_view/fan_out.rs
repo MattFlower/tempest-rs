@@ -827,6 +827,7 @@ impl AppView {
                             agent_id,
                             prepare_error: created.prepare_error,
                             launch_error,
+                            worktree_include: created.include_report.filter(|r| !r.is_empty()),
                         });
 
                         // Checkpoint after each contestant under lock, preserving
@@ -3005,6 +3006,7 @@ mod tests {
                     agent_id: None,
                     prepare_error: None,
                     launch_error: None,
+                    worktree_include: None,
                 },
                 FanOutContestant {
                     id: "lb".into(),
@@ -3019,6 +3021,7 @@ mod tests {
                     agent_id: None,
                     prepare_error: None,
                     launch_error: None,
+                    worktree_include: None,
                 },
             ],
         };
@@ -4302,5 +4305,111 @@ mod tests {
             saved_text,
             "saved content from newly materialized+closed tab must remain intact on disk"
         );
+    }
+
+    #[gpui_kit::test]
+    fn fan_out_persists_and_displays_worktree_include_reports_and_missing_file_callout(
+        cx: &mut TestAppContext,
+    ) {
+        use tempest_core::worktree_include::{SkippedEntry, WorktreeIncludeReport};
+
+        use crate::app_view::test_support::git;
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let worktrees_root = scratch.config.join("wt-root");
+        let manager = view.read_with(cx, |app, cx| app.core.read(cx).manager.clone().unwrap());
+        {
+            let mut mgr = manager.lock();
+            let mut cfg = mgr.config().clone();
+            cfg.worktree_root = worktrees_root.to_string_lossy().into_owned();
+            mgr.save_config(cfg).unwrap();
+        }
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.config.worktree_root = worktrees_root.to_string_lossy().into_owned();
+            });
+        });
+        // Set up `.gitignore`, `.worktreeinclude` (with one valid ignored file
+        // and one refused traversal pattern), and an ignored `.env` file.
+        std::fs::write(scratch.repo.join(".gitignore"), ".env\n").unwrap();
+        std::fs::write(scratch.repo.join(".worktreeinclude"), ".env\n../escape.txt\n").unwrap();
+        git(&scratch.repo, &["add", ".gitignore", ".worktreeinclude"]);
+        git(&scratch.repo, &["commit", "-q", "-m", "add worktreeinclude"]);
+        std::fs::write(scratch.repo.join(".env"), "SECRET=1\n").unwrap();
+
+        // Start a 2-contestant fan-out run through the dialog.
+        view.update_in(cx, |app, window, cx| app.open_fan_out_dialog(None, window, cx));
+        cx.run_until_parked();
+        view.update_in(cx, |app, window, cx| {
+            if let Some(DialogState { dialog: Dialog::FanOut { prompt, .. }, .. }) = &app.dialog {
+                prompt.update(cx, |t, cx| t.set_value("check includes", window, cx));
+            }
+            app.submit_dialog(window, cx);
+        });
+        eventually(cx, "fan-out run saved with worktree_include reports", |cx| {
+            view.read_with(cx, |app, cx| {
+                let runs = &app.core.read(cx).fan_out_runs;
+                runs.len() == 1 && runs[0].contestants.len() == 2 && app.fan_out_view.is_some()
+            })
+        });
+
+        let saved_run = view.read_with(cx, |app, cx| app.core.read(cx).fan_out_runs[0].clone());
+        for c in &saved_run.contestants {
+            let report = c
+                .worktree_include
+                .as_ref()
+                .expect("every contestant should keep CreatedWorktree.include_report");
+            assert_eq!(report.copied, vec![".env".to_owned()]);
+            assert!(
+                report.skipped.iter().any(|s| s.path.contains("../escape.txt")),
+                "refused pattern should be recorded in skipped: {:?}",
+                report.skipped
+            );
+        }
+        assert!(saved_run.include_discrepancies().is_empty());
+
+        // Agent Runs view renders the include report on both cards, with no
+        // missing-file warning when both contestants got the same files.
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("fan-out-include-0").is_some());
+        assert!(cx.debug_bounds("fan-out-include-1").is_some());
+        assert!(cx.debug_bounds("fan-out-include-missing-0").is_none());
+        assert!(cx.debug_bounds("fan-out-include-missing-1").is_none());
+
+        // Inject a run where contestant 1 skipped `.env.local` because the
+        // destination already existed: verify the discrepancy records the
+        // reason and renders the callout in Agent Runs without claiming missing.
+        let mut uneven = saved_run.clone();
+        uneven.contestants[0].worktree_include = Some(WorktreeIncludeReport {
+            copied: vec![".env".into(), ".env.local".into()],
+            skipped: Vec::new(),
+            skipped_overflow: 0,
+            limit_reached: None,
+        });
+        uneven.contestants[1].worktree_include = Some(WorktreeIncludeReport {
+            copied: vec![".env".into()],
+            skipped: vec![SkippedEntry {
+                path: ".env.local".into(),
+                reason: tempest_core::worktree_include::SKIP_REASON_ALREADY_EXISTS.into(),
+            }],
+            skipped_overflow: 0,
+            limit_reached: None,
+        });
+        let disc = uneven.include_discrepancies();
+        assert_eq!(disc.len(), 1);
+        assert_eq!(disc[0].not_copied[0].path, ".env.local");
+        assert_eq!(
+            disc[0].not_copied[0].reason.as_deref(),
+            Some(tempest_core::worktree_include::SKIP_REASON_ALREADY_EXISTS)
+        );
+        view.update_in(cx, |app, _window, cx| {
+            app.core.update(cx, |core, _| {
+                core.fan_out_runs = vec![uneven];
+            });
+            app.sync_fan_out_view(cx);
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("fan-out-include-missing-0").is_none());
+        assert!(cx.debug_bounds("fan-out-include-missing-1").is_some());
     }
 }

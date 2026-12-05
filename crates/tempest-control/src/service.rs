@@ -19,6 +19,7 @@ use tempest_core::agents::{
     AgentCommand, AgentLauncher, HOST_AGENT_ARGS_ENV, HOST_FOLDER_ENV, HOST_MACHINE_ENV,
     HostAgentArgs, LaunchParams, MCP_TOOLS_ENV, probe_codex_hook_trust, terminal_context_env,
 };
+use tempest_core::companion::store::base64_encode;
 use tempest_core::config::{AppConfig, McpToolConfig, PathResolver, Paths};
 use tempest_core::fan_out::{
     FanOutContestant, FanOutError, FanOutRun, FanOutStore, WorktreeIdentity, plan_run,
@@ -51,13 +52,28 @@ const ROWS: u16 = 36;
 /// (`argv` contains ONLY this fixed script and a random nonce — ZERO review
 /// bytes!). Connects locally to that host's own `herdr-core` via `hc connect`,
 /// announces `READY:<core.id>:<nonce>;`, and waits for the Mac to verify the
-/// bound channel's `core.id` before releasing `SEND:<hex_json>\n` over that
-/// bound channel. Self-expires in 5 s if never attached (`rm: true`), and
-/// exits immediately on `ABORT` over its bound stdin channel — so the Mac
-/// never has to call `hc.kill` by mutable `alias/tN` address.
-const REMOTE_HANDSHAKE_SEND_PYTHON: &str = r#"import json, os, select, shutil, subprocess, sys, time, tty
+/// bound channel's `core.id` before releasing
+/// `SEND:<b64_meta_json>:<b64_text>\n` over that bound channel.
+///
+/// For single-line messages, issues `terminal.send` directly (preserving
+/// `draft_wait` and `blocked`). For multi-line messages, verifies every path
+/// component from `/` through canonical `$HOME` and `.local/share/tempest/messages`
+/// via `O_DIRECTORY | O_NOFOLLOW` (refusing symlinks, foreign owners, or
+/// group/world-writable directories), writes the exact text to a private `0600`
+/// file, and submits a guaranteed single-line pointer via `terminal.send` so
+/// newlines can never trigger early submit even if bracketed paste is off or
+/// drops during `draft_wait`. Unlinks the staged file on pre-dispatch errors or
+/// definite `terminal.send` refusals, and preserves it on ambiguous post-dispatch
+/// disconnects/timeouts so an agent that received the pointer can still read it.
+///
+/// Self-expires in 5 s if never attached (`rm: true`), and exits immediately on
+/// `ABORT` over its bound stdin channel — so the Mac never has to call `hc.kill`
+/// by mutable `alias/tN` address.
+const REMOTE_HANDSHAKE_SEND_PYTHON: &str = r#"import base64, errno, json, os, re, select, shutil, stat, subprocess, sys, time, tty, uuid
 
 nonce = sys.argv[1]
+MAX_WIRE_BYTES = 4 * 1024 * 1024
+MAX_MSG_BYTES = 2 * 1024 * 1024
 
 def emit(line):
     os.write(1, (line + "\r\n").encode("utf-8"))
@@ -84,6 +100,173 @@ if not hc:
 env = os.environ.copy()
 env.pop("HC_TERMINAL_SOCKET", None)
 
+O_DIR = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
+O_NOF = getattr(os, "O_NOFOLLOW", 0)
+O_CLO = getattr(os, "O_CLOEXEC", 0)
+MSG_FILE_RE = re.compile(r"^[0-9]+-[0-9a-f]{32}\.md$")
+MAX_MSG_AGE_MS = 24 * 60 * 60 * 1000
+MAX_MSG_FILES = 50
+
+def check_dir_mode(st, uid, label, allow_root_sticky):
+    if not stat.S_ISDIR(st.st_mode):
+        raise ValueError(f"{label} is not a directory")
+    if allow_root_sticky:
+        if st.st_uid not in (0, uid):
+            raise PermissionError(f"{label} is owned by another user")
+        if (st.st_mode & 0o022) != 0 and not ((st.st_mode & stat.S_ISVTX) != 0 and st.st_uid == 0):
+            raise PermissionError(f"{label} is group- or world-writable")
+    else:
+        if st.st_uid != uid:
+            raise PermissionError(f"{label} is owned by another user")
+        if (st.st_mode & 0o022) != 0:
+            raise PermissionError(f"{label} is group- or world-writable")
+
+def open_private_messages_dir():
+    home = os.environ.get("HOME") or os.path.expanduser("~")
+    if (
+        not home
+        or not os.path.isabs(home)
+        or any(ord(c) < 0x20 or ord(c) == 0x7F for c in home)
+    ):
+        raise ValueError("host HOME path is missing or contains unsafe characters")
+    real_home = os.path.realpath(home)
+    if (
+        not real_home
+        or not os.path.isabs(real_home)
+        or any(ord(c) < 0x20 or ord(c) == 0x7F for c in real_home)
+    ):
+        raise ValueError("resolved host HOME path is unsafe")
+    uid = os.geteuid()
+    cur = os.open("/", O_DIR)
+    try:
+        home_parts = [p for p in real_home.split("/") if p]
+        if not home_parts:
+            check_dir_mode(os.fstat(cur), uid, "/", False)
+        else:
+            check_dir_mode(os.fstat(cur), uid, "/", True)
+            for idx, part in enumerate(home_parts):
+                nxt = os.open(part, O_DIR | O_NOF, dir_fd=cur)
+                try:
+                    is_home_leaf = idx == len(home_parts) - 1
+                    check_dir_mode(os.fstat(nxt), uid, part, not is_home_leaf)
+                except Exception:
+                    os.close(nxt)
+                    raise
+                os.close(cur)
+                cur = nxt
+        for part in (".local", "share", "tempest", "messages"):
+            try:
+                nxt = os.open(part, O_DIR | O_NOF, dir_fd=cur)
+            except OSError as e:
+                if e.errno != errno.ENOENT:
+                    raise
+                try:
+                    os.mkdir(part, 0o700, dir_fd=cur)
+                except FileExistsError:
+                    pass
+                nxt = os.open(part, O_DIR | O_NOF, dir_fd=cur)
+            try:
+                st = os.fstat(nxt)
+                check_dir_mode(st, uid, part, False)
+                if part == "messages" and (st.st_mode & 0o077) != 0:
+                    os.fchmod(nxt, 0o700)
+            except Exception:
+                os.close(nxt)
+                raise
+            os.close(cur)
+            cur = nxt
+        base = real_home.rstrip("/") or "/"
+        msg_dir = ("" if base == "/" else base) + "/.local/share/tempest/messages"
+        return cur, msg_dir
+    except Exception:
+        os.close(cur)
+        raise
+
+def prune_messages_dir(dir_fd, keep_name):
+    now_ms = int(time.time() * 1000)
+    kept = []
+    try:
+        names = os.listdir(dir_fd)
+    except OSError:
+        return
+    for name in names:
+        if name == keep_name or not MSG_FILE_RE.match(name):
+            continue
+        try:
+            st = os.lstat(name, dir_fd=dir_fd)
+        except OSError:
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        try:
+            created_ms = int(name.split("-", 1)[0])
+        except ValueError:
+            created_ms = int(st.st_mtime * 1000)
+        if now_ms - created_ms > MAX_MSG_AGE_MS:
+            try:
+                os.unlink(name, dir_fd=dir_fd)
+            except OSError:
+                pass
+            continue
+        kept.append((created_ms, name))
+    limit = MAX_MSG_FILES - 1
+    if len(kept) > limit:
+        kept.sort(reverse=True)
+        for _, old_name in kept[limit:]:
+            try:
+                os.unlink(old_name, dir_fd=dir_fd)
+            except OSError:
+                pass
+
+def write_private_message(dir_fd, text_bytes):
+    now_ms = int(time.time() * 1000)
+    fname = f"{now_ms}-{uuid.uuid4().hex}.md"
+    fd = os.open(
+        fname,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOF | O_CLO,
+        0o600,
+        dir_fd=dir_fd,
+    )
+    try:
+        view = memoryview(text_bytes)
+        written = 0
+        while written < len(view):
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                raise OSError("short write")
+            written += n
+        os.fsync(fd)
+    except Exception:
+        os.close(fd)
+        try:
+            os.unlink(fname, dir_fd=dir_fd)
+        except OSError:
+            pass
+        raise
+    os.close(fd)
+    return fname
+
+def format_pointer_line(msg_path):
+    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in msg_path):
+        raise ValueError("message path contains control characters")
+    quoted = json.dumps(msg_path) if any(c in " \t'\"`" for c in msg_path) else msg_path
+    return f"Please read and follow the instructions in {quoted}"
+
+def reported_state(term):
+    status_obj = term.get("status")
+    own = status_obj.get("state") if isinstance(status_obj, dict) else None
+    own_ms = term.get("status_ms") or 0
+    labels = term.get("labels") or {}
+    raw_lbl = labels.get("tempest.status") or ""
+    lbl_state = raw_lbl.split(":", 1)[0] if raw_lbl else ""
+    try:
+        lbl_at = int(labels.get("tempest.status-at") or "0")
+    except ValueError:
+        lbl_at = 0
+    if lbl_state and (own is None or lbl_at > own_ms):
+        return lbl_state
+    return own
+
 def start_hc():
     return subprocess.Popen(
         [hc, "connect"],
@@ -104,6 +287,44 @@ def rpc_line(proc, req_id, method, params):
     return json.loads(line.decode("utf-8"))
 
 send_proc = start_hc()
+msg_dir_fd = None
+msg_fname = None
+dispatched = False
+
+def cleanup_written():
+    global msg_fname
+    if msg_dir_fd is not None and msg_fname is not None:
+        try:
+            os.unlink(msg_fname, dir_fd=msg_dir_fd)
+        except OSError:
+            pass
+        msg_fname = None
+
+def read_line_bounded(in_buf, initial_timeout, active_timeout, max_bytes):
+    deadline = time.monotonic() + initial_timeout
+    extended = False
+    while True:
+        nl = in_buf.find(b"\n")
+        if nl != -1:
+            line = bytes(in_buf[:nl]).strip()
+            del in_buf[:nl + 1]
+            return line
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            return None
+        r, _, _ = select.select([0], [], [], rem)
+        if not r:
+            return None
+        chunk = os.read(0, 65536)
+        if not chunk:
+            return None
+        if not extended:
+            deadline = time.monotonic() + active_timeout
+            extended = True
+        in_buf.extend(chunk)
+        if len(in_buf) > max_bytes:
+            raise OverflowError("message exceeds maximum size")
+
 try:
     hello = rpc_line(send_proc, 1, "hello", {"version": "0.1.0"})
     if "error" in hello:
@@ -112,30 +333,18 @@ try:
     core_id = (hello.get("result") or {}).get("core", {}).get("id") or ""
     emit(f"READY:{core_id}:{nonce};")
 
-    # Wait for Mac to verify `core_id` and either send `SEND:<hex>\n` or `ABORT\n`.
-    # Short 5s self-expiry ensures an unattached helper exits cleanly (`rm: true`)
-    # without the Mac ever issuing a mutable-address `hc.kill`.
+    # Phase 1: receive metadata ONLY (`VERIFY:<b64_meta>\n`) — ZERO body bytes —
+    # and prove both `core_id` and the exact live target terminal identity on
+    # this bound core before signaling `VERIFIED:;`.
     in_buf = bytearray()
-    in_deadline = time.monotonic() + 5.0
-    line_bytes = None
-    while True:
-        rem = in_deadline - time.monotonic()
-        if rem <= 0:
-            sys.exit(0)
-        r, _, _ = select.select([0], [], [], rem)
-        if not r:
-            sys.exit(0)
-        chunk = os.read(0, 65536)
-        if not chunk:
-            sys.exit(0)
-        in_buf.extend(chunk)
-        nl = in_buf.find(b"\n")
-        if nl != -1:
-            line_bytes = bytes(in_buf[:nl]).strip()
-            break
-    if not line_bytes or not line_bytes.startswith(b"SEND:"):
+    try:
+        line1 = read_line_bounded(in_buf, 5.0, 10.0, 64 * 1024)
+    except OverflowError:
+        emit("ACK:ERR:invalid_request:metadata exceeds maximum size;")
         sys.exit(0)
-    payload = json.loads(bytes.fromhex(line_bytes[5:].decode("ascii")).decode("utf-8"))
+    if not line1 or not line1.startswith(b"VERIFY:"):
+        sys.exit(0)
+    payload = json.loads(base64.b64decode(line1[7:]).decode("utf-8"))
 
     expected_core_id = payload.get("expected_core_id") or ""
     short_addr = payload["short_addr"]
@@ -144,15 +353,13 @@ try:
     expected_kind = payload.get("expected_kind")
     expected_instance = payload.get("expected_instance")
     expected_created_ms = payload.get("expected_created_ms")
-    text = payload["text"]
+    sender_id = payload.get("sender_id")
+    sender_label_key = payload.get("sender_label_key") or ""
+    label_only = bool(payload.get("label_only", False))
     force = bool(payload.get("force", False))
 
     if not expected_core_id or core_id != expected_core_id:
         emit("ACK:ERR:target_changed:remote core id mismatch;")
-        sys.exit(0)
-
-    if ("\n" in text) or ("\r" in text):
-        emit("ACK:ERR:multiline_unsafe:multiline auto-submit is not safely supported on remote terminals;")
         sys.exit(0)
 
     got = rpc_line(send_proc, 2, "terminal.get", {"terminal": short_addr})
@@ -178,14 +385,71 @@ try:
         emit("ACK:ERR:target_changed:remote terminal identity mismatch;")
         sys.exit(0)
 
+    if label_only:
+        if sender_id and sender_label_key:
+            try:
+                rpc_line(
+                    send_proc,
+                    4,
+                    "terminal.label",
+                    {"terminal": short_addr, "labels": {sender_label_key: sender_id}},
+                )
+            except Exception:
+                pass
+        emit("ACK:OK;")
+        sys.exit(0)
+
+    if not force and reported_state(term) == "blocked":
+        emit("ACK:ERR:agent_needs_input:blocked;")
+        sys.exit(0)
+
+    emit("VERIFIED:;")
+
+    # Phase 2: ONLY AFTER both core and live target terminal identity are
+    # proven on this bound channel, receive `BODY:<b64_text>\n`.
+    try:
+        line2 = read_line_bounded(in_buf, 10.0, 15.0, MAX_WIRE_BYTES)
+    except OverflowError:
+        emit("ACK:ERR:invalid_request:message exceeds maximum size;")
+        sys.exit(0)
+    if not line2 or not line2.startswith(b"BODY:"):
+        sys.exit(0)
+    text_bytes = base64.b64decode(line2[5:])
+    if len(text_bytes) > MAX_MSG_BYTES:
+        emit("ACK:ERR:invalid_request:message exceeds maximum size;")
+        sys.exit(0)
+    text = text_bytes.decode("utf-8")
+
+    if ("\n" in text) or ("\r" in text):
+        try:
+            msg_dir_fd, msg_dir = open_private_messages_dir()
+            msg_fname = write_private_message(msg_dir_fd, text_bytes)
+            send_text = format_pointer_line(f"{msg_dir}/{msg_fname}")
+        except Exception as e:
+            cleanup_written()
+            msg = str(e).replace(";", " ").replace("\n", " ")
+            emit(f"ACK:ERR:multiline_unsafe:could not stage private message file on host ({msg});")
+            sys.exit(0)
+    else:
+        send_text = text
+
+    if ("\n" in send_text) or ("\r" in send_text):
+        cleanup_written()
+        emit("ACK:ERR:multiline_unsafe:refusing to send raw newlines to remote terminal;")
+        sys.exit(0)
+
     # Issue real `terminal.send` on `send_proc` (preserving `draft_wait` and
     # `blocked`) while also watching stdin (fd 0) for bound-channel `ABORT`.
+    # Once `terminal.send` has been written to `send_proc`, only a definite
+    # JSON-RPC refusal may unlink the staged file; ambiguous timeouts, EOFs, or
+    # aborts keep the staged file so a delivered pointer stays readable.
     send_msg = json.dumps({
         "jsonrpc": "2.0",
         "id": 3,
         "method": "terminal.send",
-        "params": {"terminal": short_addr, "text": text, "force": force},
+        "params": {"terminal": short_addr, "text": send_text, "force": force},
     }) + "\n"
+    dispatched = True
     send_proc.stdin.write(send_msg.encode("utf-8"))
     send_proc.stdin.flush()
 
@@ -195,22 +459,23 @@ try:
     while True:
         rem = send_deadline - time.monotonic()
         if rem <= 0:
-            emit("ACK:ERR:send_timeout:timed out waiting for terminal.send;")
+            emit("ACK:ERR:send_timeout:Delivery status unknown: timed out waiting for confirmation;")
             sys.exit(0)
         r, _, _ = select.select([send_fd, 0], [], [], rem)
         if not r:
-            emit("ACK:ERR:send_timeout:timed out waiting for terminal.send;")
+            emit("ACK:ERR:send_timeout:Delivery status unknown: timed out waiting for confirmation;")
             sys.exit(0)
         if send_fd in r:
             chunk = os.read(send_fd, 65536)
             if not chunk:
-                emit("ACK:ERR:remote_send_failed:hc connect closed before ack;")
+                emit("ACK:ERR:remote_send_failed:Delivery status unknown: hc connect closed before confirmation;")
                 sys.exit(0)
             send_buf.extend(chunk)
             nl = send_buf.find(b"\n")
             if nl != -1:
                 sent = json.loads(bytes(send_buf[:nl]).decode("utf-8"))
                 if "error" in sent:
+                    cleanup_written()
                     kind = (sent["error"].get("data") or {}).get("kind")
                     if kind == "blocked":
                         emit("ACK:ERR:agent_needs_input:blocked;")
@@ -220,6 +485,19 @@ try:
                         msg = str(sent["error"].get("message", "send failed")).replace(";", " ").replace("\n", " ")
                         emit(f"ACK:ERR:remote_send_failed:{msg};")
                 else:
+                    if sender_id and sender_label_key:
+                        try:
+                            rpc_line(
+                                send_proc,
+                                4,
+                                "terminal.label",
+                                {"terminal": short_addr, "labels": {sender_label_key: sender_id}},
+                            )
+                        except Exception:
+                            pass
+                    if msg_dir_fd is not None and msg_fname is not None:
+                        prune_messages_dir(msg_dir_fd, msg_fname)
+                        msg_fname = None
                     emit("ACK:OK;")
                 sys.exit(0)
         if 0 in r:
@@ -228,9 +506,16 @@ try:
                 send_proc.kill()
                 sys.exit(0)
 except Exception as e:
+    if not dispatched:
+        cleanup_written()
     msg = str(e).replace(";", " ").replace("\n", " ")
     emit(f"ACK:ERR:remote_send_failed:{msg};")
 finally:
+    if msg_dir_fd is not None:
+        try:
+            os.close(msg_dir_fd)
+        except OSError:
+            pass
     if send_proc is not None:
         try:
             send_proc.kill()
@@ -262,6 +547,7 @@ fn strip_ansi_csi(input: &str) -> String {
 
 enum HelperEvent {
     Ready { core_id: String, nonce: String },
+    Verified,
     AckOk,
     AckErr { code: String, message: String },
     Closed,
@@ -271,13 +557,23 @@ struct HelperSink {
     buf: String,
     tx: std::sync::mpsc::Sender<HelperEvent>,
     sent_ready: bool,
+    sent_verified: bool,
     sent_ack: bool,
 }
 
 impl HelperSink {
     fn new() -> (Self, std::sync::mpsc::Receiver<HelperEvent>) {
         let (tx, rx) = std::sync::mpsc::channel();
-        (Self { buf: String::new(), tx, sent_ready: false, sent_ack: false }, rx)
+        (
+            Self {
+                buf: String::new(),
+                tx,
+                sent_ready: false,
+                sent_verified: false,
+                sent_ack: false,
+            },
+            rx,
+        )
     }
 
     fn scan(&mut self) {
@@ -294,6 +590,10 @@ impl HelperSink {
                     nonce: nonce.trim().to_owned(),
                 });
             }
+        }
+        if !self.sent_verified && clean.contains("VERIFIED:;") {
+            self.sent_verified = true;
+            let _ = self.tx.send(HelperEvent::Verified);
         }
         if !self.sent_ack
             && let Some(pos) = clean.find("ACK:")
@@ -556,6 +856,12 @@ pub struct Control {
     /// handshake helper, allowing integration tests to deterministically
     /// rebind an SSH alias right before dispatch.
     before_remote_send_hook: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+    /// Optional test hook invoked between resolving the target agent by ID and
+    /// resolving its owning machine core ID from the alias.
+    before_machine_id_lookup_hook: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+    /// Optional test hook invoked right after remote `ACK:OK;` and before
+    /// post-send bookkeeping (inbox persistence).
+    after_remote_ack_hook: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
     /// Optional test hook invoked right after `run_ephemeral` returns the
     /// helper address and immediately before `attach_checked`, allowing tests
     /// to rebind an SSH alias between helper creation and attach.
@@ -579,6 +885,8 @@ impl Control {
             host_path_resolver: None,
             manager: None,
             before_remote_send_hook: None,
+            before_machine_id_lookup_hook: None,
+            after_remote_ack_hook: None,
             before_helper_attach_hook: None,
         }
     }
@@ -589,6 +897,22 @@ impl Control {
         hook: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
     ) {
         self.before_remote_send_hook = hook;
+    }
+
+    #[doc(hidden)]
+    pub fn set_before_machine_id_lookup_hook(
+        &mut self,
+        hook: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+    ) {
+        self.before_machine_id_lookup_hook = hook;
+    }
+
+    #[doc(hidden)]
+    pub fn set_after_remote_ack_hook(
+        &mut self,
+        hook: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+    ) {
+        self.after_remote_ack_hook = hook;
     }
 
     #[doc(hidden)]
@@ -1480,6 +1804,7 @@ impl Control {
                 agent_id,
                 prepare_error: created.prepare_error,
                 launch_error,
+                worktree_include: created.include_report.filter(|r| !r.is_empty()),
             });
             if let Err(save_err) = FanOutStore::checkpoint_run(&self.paths, run.clone(), is_initial)
             {
@@ -2189,6 +2514,11 @@ impl Control {
             || params.expected_machine_id.is_some()
             || params.expected_instance.is_some()
             || params.expected_created_ms.is_some();
+        // When the caller did not pin `expected_machine_id`, snapshot the
+        // connected machine map BEFORE discovery so we can prove the alias did
+        // not switch hosts between terminal discovery and machine-ID resolution.
+        let pre_machines =
+            if params.expected_machine_id.is_none() { self.hc.machines().ok() } else { None };
         let target = if exact_identity {
             self.find_agent_exact(&params)?
         } else {
@@ -2233,7 +2563,10 @@ impl Control {
             )
         };
 
-        if exact_identity && address.contains('/') {
+        let mut verified_remote_core_id: Option<String> = None;
+        let mut remote_labeled = false;
+
+        if address.contains('/') {
             let Some((machine_name, short_addr)) = address.split_once('/') else {
                 return Err(ControlError::new(
                     409,
@@ -2241,6 +2574,66 @@ impl Control {
                     format!("Invalid remote terminal address: {address}"),
                 ));
             };
+            if let Some(hook) = &self.before_machine_id_lookup_hook {
+                hook();
+            }
+            // Always pin the resolved remote identity (whether the caller
+            // supplied explicit `expected_*` fields from the UI or resolved
+            // the agent by ID via CLI/MCP) so every remote send verifies BOTH
+            // core identity AND exact live target terminal identity BEFORE
+            // releasing any message body bytes, and routes multiline messages
+            // safely through a private host file.
+            let expected_core_id = if let Some(id) =
+                params.expected_machine_id.clone().filter(|id| !id.is_empty())
+            {
+                id
+            } else {
+                let pre_id = pre_machines
+                    .as_ref()
+                    .and_then(|list| {
+                        list.iter()
+                            .find(|m| m.name == machine_name && m.is_connected())
+                            .map(|m| m.id.clone())
+                    })
+                    .filter(|id| !id.is_empty());
+                let post_id = machine_id_for_address(&self.hc, address).filter(|id| !id.is_empty());
+                match (pre_id, post_id) {
+                    (Some(pre), Some(post)) if pre == post => post,
+                    (Some(_), Some(_)) => {
+                        return Err(ControlError::new(
+                            409,
+                            "target_changed",
+                            format!(
+                                "SSH target for {machine_name} changed during lookup; send refused."
+                            ),
+                        ));
+                    }
+                    _ => {
+                        return Err(ControlError::new(
+                            409,
+                            "target_changed",
+                            format!(
+                                "Could not verify remote host identity for {machine_name}; send refused."
+                            ),
+                        ));
+                    }
+                }
+            };
+            verified_remote_core_id = Some(expected_core_id.clone());
+            let expected_worktree = params
+                .expected_worktree
+                .clone()
+                .or_else(|| target.terminal.labels.get(labels::WORKTREE).cloned());
+            let expected_kind = params
+                .expected_kind
+                .clone()
+                .or_else(|| target.terminal.labels.get(labels::KIND).cloned());
+            let expected_instance = params
+                .expected_instance
+                .clone()
+                .or_else(|| target.terminal.labels.get(labels::INSTANCE).cloned());
+            let expected_created_ms =
+                params.expected_created_ms.or(Some(target.terminal.created_ms));
 
             if params.raw || !enter {
                 // Raw / no-Enter exact remote write: verify bound terminal +
@@ -2269,16 +2662,16 @@ impl Control {
                     || bound.address != address
                     || bound.labels.get(labels::TERMINAL).map(String::as_str)
                         != Some(target.id.as_str())
-                    || params.expected_worktree.as_deref().is_some_and(|wt| {
+                    || expected_worktree.as_deref().is_some_and(|wt| {
                         bound.labels.get(labels::WORKTREE).map(String::as_str) != Some(wt)
                     })
-                    || params.expected_kind.as_deref().is_some_and(|k| {
+                    || expected_kind.as_deref().is_some_and(|k| {
                         bound.labels.get(labels::KIND).map(String::as_str) != Some(k)
                     })
-                    || params.expected_instance.as_deref().is_some_and(|inst| {
+                    || expected_instance.as_deref().is_some_and(|inst| {
                         bound.labels.get(labels::INSTANCE).map(String::as_str) != Some(inst)
                     })
-                    || params.expected_created_ms.is_some_and(|ts| bound.created_ms != ts)
+                    || expected_created_ms.is_some_and(|ts| bound.created_ms != ts)
                 {
                     return Err(reject_bound(
                         stream,
@@ -2304,6 +2697,18 @@ impl Control {
                 };
                 if bound_agent.activity() == ActivityLabel::NeedsInput && !params.now {
                     return Err(reject_bound(stream, blocked()));
+                }
+                if machine_id_for_address(&self.hc, address).as_deref()
+                    != Some(expected_core_id.as_str())
+                {
+                    return Err(reject_bound(
+                        stream,
+                        ControlError::new(
+                            409,
+                            "target_changed",
+                            format!("SSH target for {machine_name} changed; send refused."),
+                        ),
+                    ));
                 }
                 if !params.raw && is_multiline {
                     let deadline = Instant::now() + Duration::from_millis(450);
@@ -2352,21 +2757,32 @@ impl Control {
                     return Err(reject_bound(stream, hc_error(err)));
                 }
                 stream.detach();
+                remote_labeled = true;
+                if let Some(hook) = &self.after_remote_ack_hook {
+                    hook();
+                }
+                if let Some(sender) = &sender {
+                    self.label_remote_terminal_verified(
+                        machine_name,
+                        short_addr,
+                        &expected_core_id,
+                        &target.id,
+                        expected_worktree.as_deref(),
+                        expected_kind.as_deref(),
+                        expected_instance.as_deref(),
+                        expected_created_ms,
+                        &sender.id,
+                    );
+                }
             } else {
-                // `herdr-core`'s `terminal.send` does not expose an atomic
-                // bracketed-paste precondition at the actual PTY write after
-                // `draft_wait`. Decline multiline auto-submit up front before
-                // touching any remote PTY so concurrent draft release and
-                // mode-off can never split lines or disagree with reported
-                // delivery state.
-                if typed.contains('\n') || typed.contains('\r') {
+                // Enforce a reasonable upper bound before transmitting over the
+                // bound helper PTY channel.
+                const MAX_REMOTE_MESSAGE_BYTES: usize = 2 * 1024 * 1024;
+                if typed.len() > MAX_REMOTE_MESSAGE_BYTES {
                     return Err(ControlError::new(
-                        409,
-                        "multiline_unsafe",
-                        format!(
-                            "Cannot safely auto-submit a multiline batch to remote agent {}: herdr-core cannot enforce bracketed-paste mode atomically at PTY write time.",
-                            target.id
-                        ),
+                        400,
+                        "invalid_request",
+                        "Message exceeds the 2 MB limit for remote host delivery.",
                     ));
                 }
                 // Zero-disclosure bound-channel handshake send:
@@ -2377,17 +2793,20 @@ impl Control {
                 //    via `READY:...;`.
                 // 3. ONLY AFTER the bound channel is proven to belong to the
                 //    exact remote core, release the payload onto that bound
-                //    channel and wait for `ACK:OK;` from `terminal.send`.
+                //    channel. Single-line messages go straight to `terminal.send`;
+                //    multi-line messages are written atomically to a private
+                //    `0600` file under `$HOME/.local/share/tempest/messages/` on
+                //    that verified host and delivered via a guaranteed single-line
+                //    pointer through `terminal.send` (preserving `draft_wait`,
+                //    `blocked`, and zero early-submit even without bracketed paste).
                 // 4. NEVER call `hc.kill(&helper.address)` (mutable alias/tN):
                 //    unattached helpers self-expire (`rm: true`), and verified
                 //    attached helpers are cancelled over their bound channel via
-                //    `ABORT\n`.
+                //    `ABORT\n` (which also unlinks any staged message file).
                 if let Some(hook) = &self.before_remote_send_hook {
                     hook();
                 }
                 let nonce = uuid::Uuid::new_v4().simple().to_string();
-                let expected_core_id =
-                    params.expected_machine_id.as_deref().unwrap_or_default().to_owned();
                 let helper = self
                     .hc
                     .run_ephemeral(RunParams {
@@ -2463,7 +2882,7 @@ impl Control {
                                 ),
                             ));
                         }
-                        Ok(HelperEvent::AckOk) => {}
+                        Ok(HelperEvent::AckOk) | Ok(HelperEvent::Verified) => {}
                     }
                 };
                 if !verified {
@@ -2476,25 +2895,123 @@ impl Control {
                     ));
                 }
 
-                // Channel is bound to the exact verified remote core: release
-                // the payload over this bound channel (never crosses to a
-                // rebound host) and wait for `ACK:OK;`.
-                let payload_json = json!({
+                // Helper error mapper shared across Phase 1 (VERIFY) and Phase 2 (BODY).
+                let map_ack_err = |code: String, message: String| -> ControlError {
+                    match code.as_str() {
+                        "agent_needs_input" => blocked(),
+                        "agent_not_running" => ControlError::new(
+                            409,
+                            "agent_not_running",
+                            format!("Agent {} is not running", target.id),
+                        ),
+                        "target_changed" => ControlError::new(
+                            409,
+                            "target_changed",
+                            format!("SSH target for {machine_name} changed; send refused."),
+                        ),
+                        "multiline_unsafe" => ControlError::new(
+                            409,
+                            "multiline_unsafe",
+                            if message.is_empty() {
+                                format!(
+                                    "Cannot safely auto-submit a multiline batch to remote agent {}.",
+                                    target.id
+                                )
+                            } else {
+                                message
+                            },
+                        ),
+                        _ => ControlError::new(
+                            502,
+                            &code,
+                            if message.is_empty() {
+                                format!(
+                                    "Could not confirm delivery to {} on {machine_name}.",
+                                    target.id
+                                )
+                            } else {
+                                message
+                            },
+                        ),
+                    }
+                };
+
+                // Phase 1: send ONLY target metadata (`VERIFY:<b64_meta>\n`) —
+                // ZERO message body bytes — so if the alias rebound between ID
+                // lookup and core-ID lookup, the replacement host fails
+                // `terminal.get` / label / created_ms checks BEFORE a single
+                // byte of the message body is ever transmitted!
+                let meta_json = json!({
                     "expected_core_id": expected_core_id,
                     "short_addr": short_addr,
                     "target_id": target.id,
-                    "expected_worktree": params.expected_worktree,
-                    "expected_kind": params.expected_kind,
-                    "expected_instance": params.expected_instance,
-                    "expected_created_ms": params.expected_created_ms,
-                    "text": typed,
+                    "expected_worktree": expected_worktree,
+                    "expected_kind": expected_kind,
+                    "expected_instance": expected_instance,
+                    "expected_created_ms": expected_created_ms,
+                    "sender_id": sender.as_ref().map(|s| s.id.as_str()),
+                    "sender_label_key": labels::SENDER,
                     "force": params.now,
                 })
                 .to_string();
-                let hex_payload: String =
-                    payload_json.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
-                let wire_line = format!("SEND:{hex_payload}\n");
-                for chunk in wire_line.as_bytes().chunks(4096) {
+                let verify_line = format!("VERIFY:{}\n", base64_encode(meta_json.as_bytes()));
+                if let Err(err) = stream.write_checked(verify_line.as_bytes()) {
+                    stream.detach();
+                    return Err(hc_error(err));
+                }
+
+                let verify_deadline = Instant::now() + Duration::from_secs(10);
+                let target_verified = loop {
+                    let Some(rem) = verify_deadline.checked_duration_since(Instant::now()) else {
+                        let _ = stream.write_checked(b"ABORT\n");
+                        break Err(ControlError::new(
+                            504,
+                            "send_timeout",
+                            format!(
+                                "Timed out verifying target agent {} on {machine_name}.",
+                                target.id
+                            ),
+                        ));
+                    };
+                    match events.recv_timeout(rem) {
+                        Ok(HelperEvent::Verified) => break Ok(()),
+                        Ok(HelperEvent::AckErr { code, message }) => {
+                            break Err(map_ack_err(code, message));
+                        }
+                        Ok(HelperEvent::Closed) | Err(_) => {
+                            let _ = stream.write_checked(b"ABORT\n");
+                            break Err(ControlError::new(
+                                502,
+                                "remote_send_failed",
+                                format!(
+                                    "Remote host {machine_name} closed before verifying target agent {}.",
+                                    target.id
+                                ),
+                            ));
+                        }
+                        Ok(HelperEvent::Ready { .. }) | Ok(HelperEvent::AckOk) => {}
+                    }
+                };
+                if let Err(err) = target_verified {
+                    stream.detach();
+                    return Err(err);
+                }
+
+                // Phase 2: BOTH core identity AND exact live target terminal
+                // identity are proven on this bound channel — NOW release the
+                // base64-encoded message body (`BODY:<b64_text>\n`).
+                const MAX_REMOTE_WIRE_BYTES: usize = 4 * 1024 * 1024;
+                let body_line = format!("BODY:{}\n", base64_encode(typed.as_bytes()));
+                if body_line.len() > MAX_REMOTE_WIRE_BYTES {
+                    let _ = stream.write_checked(b"ABORT\n");
+                    stream.detach();
+                    return Err(ControlError::new(
+                        400,
+                        "invalid_request",
+                        "Message exceeds the 2 MB limit for remote host delivery.",
+                    ));
+                }
+                for chunk in body_line.as_bytes().chunks(4096) {
                     if let Err(err) = stream.write_checked(chunk) {
                         stream.detach();
                         return Err(hc_error(err));
@@ -2509,50 +3026,16 @@ impl Control {
                         return Err(ControlError::new(
                             504,
                             "send_timeout",
-                            format!("Timed out waiting for {} to accept the message.", target.id),
+                            format!(
+                                "Delivery status unknown: timed out waiting for {} to confirm the message.",
+                                target.id
+                            ),
                         ));
                     };
                     match events.recv_timeout(rem) {
                         Ok(HelperEvent::AckOk) => break Ok(()),
                         Ok(HelperEvent::AckErr { code, message }) => {
-                            let err = match code.as_str() {
-                                "agent_needs_input" => blocked(),
-                                "agent_not_running" => ControlError::new(
-                                    409,
-                                    "agent_not_running",
-                                    format!("Agent {} is not running", target.id),
-                                ),
-                                "target_changed" => ControlError::new(
-                                    409,
-                                    "target_changed",
-                                    format!("SSH target for {machine_name} changed; send refused."),
-                                ),
-                                "multiline_unsafe" => ControlError::new(
-                                    409,
-                                    "multiline_unsafe",
-                                    if message.is_empty() {
-                                        format!(
-                                            "Cannot safely auto-submit a multiline batch to remote agent {}.",
-                                            target.id
-                                        )
-                                    } else {
-                                        message
-                                    },
-                                ),
-                                _ => ControlError::new(
-                                    502,
-                                    &code,
-                                    if message.is_empty() {
-                                        format!(
-                                            "Could not confirm delivery to {} on {machine_name}.",
-                                            target.id
-                                        )
-                                    } else {
-                                        message
-                                    },
-                                ),
-                            };
-                            break Err(err);
+                            break Err(map_ack_err(code, message));
                         }
                         Ok(HelperEvent::Closed) | Err(_) => {
                             let _ = stream.write_checked(b"ABORT\n");
@@ -2560,16 +3043,20 @@ impl Control {
                                 502,
                                 "remote_send_failed",
                                 format!(
-                                    "Connection to {machine_name} closed before {} confirmed delivery.",
+                                    "Delivery status unknown: connection to {machine_name} closed before {} confirmed delivery.",
                                     target.id
                                 ),
                             ));
                         }
-                        Ok(HelperEvent::Ready { .. }) => {}
+                        Ok(HelperEvent::Ready { .. }) | Ok(HelperEvent::Verified) => {}
                     }
                 };
                 stream.detach();
                 ack?;
+                remote_labeled = true;
+                if let Some(hook) = &self.after_remote_ack_hook {
+                    hook();
+                }
             }
         } else if params.raw || !enter {
             // Exact keystrokes: typed as they are, with no paste and no wait.
@@ -2606,7 +3093,7 @@ impl Control {
             }
         }
 
-        if let Some(sender) = &sender {
+        if !remote_labeled && let Some(sender) = &sender {
             let last = BTreeMap::from([(labels::SENDER.to_owned(), sender.id.clone())]);
             let _ = self.hc.label(address, &last);
         }
@@ -2624,9 +3111,8 @@ impl Control {
                 delivered_at: Some(now),
             };
             let worktree = target.worktree_path();
-            let machine_id = params
-                .expected_machine_id
-                .clone()
+            let machine_id = verified_remote_core_id
+                .or_else(|| params.expected_machine_id.clone())
                 .or_else(|| machine_id_for_address(&self.hc, &target.terminal.address));
             let inbox_key = inbox::scoped_key(&inbox::InboxScope {
                 agent_id: &target.id,
@@ -2645,6 +3131,98 @@ impl Control {
             header_attached: header.is_some(),
             reason: None,
         })
+    }
+
+    /// Best-effort core-bound update of `labels::SENDER` on a remote terminal
+    /// after a raw or no-Enter send, refusing to label if the alias rebound to
+    /// a different core or if the target terminal identity changed.
+    #[allow(clippy::too_many_arguments)]
+    fn label_remote_terminal_verified(
+        &self,
+        machine_name: &str,
+        short_addr: &str,
+        expected_core_id: &str,
+        target_id: &str,
+        expected_worktree: Option<&str>,
+        expected_kind: Option<&str>,
+        expected_instance: Option<&str>,
+        expected_created_ms: Option<u64>,
+        sender_id: &str,
+    ) {
+        let nonce = uuid::Uuid::new_v4().simple().to_string();
+        let Ok(helper) = self.hc.run_ephemeral(RunParams {
+            argv: vec![
+                "python3".to_owned(),
+                "-c".to_owned(),
+                REMOTE_HANDSHAKE_SEND_PYTHON.to_owned(),
+                nonce.clone(),
+            ],
+            cwd: None,
+            env: BTreeMap::new(),
+            labels: BTreeMap::from([("tempest.send-helper".to_owned(), nonce.clone())]),
+            cols: 200,
+            rows: 24,
+            on: Some(machine_name.to_owned()),
+        }) else {
+            return;
+        };
+        let (sink, events) = HelperSink::new();
+        let Ok((stream, bound_helper)) =
+            self.hc.attach_checked(&helper.address, 200, 24, 50, true, Box::new(sink))
+        else {
+            return;
+        };
+        if bound_helper.labels.get("tempest.send-helper").map(String::as_str)
+            != Some(nonce.as_str())
+        {
+            stream.detach();
+            return;
+        }
+        let ready_deadline = Instant::now() + Duration::from_secs(5);
+        let ready_ok = loop {
+            let Some(rem) = ready_deadline.checked_duration_since(Instant::now()) else {
+                break false;
+            };
+            match events.recv_timeout(rem) {
+                Ok(HelperEvent::Ready { core_id, nonce: got_nonce }) => {
+                    break got_nonce == nonce && !core_id.is_empty() && core_id == expected_core_id;
+                }
+                Ok(HelperEvent::AckErr { .. } | HelperEvent::Closed) | Err(_) => break false,
+                Ok(HelperEvent::AckOk | HelperEvent::Verified) => {}
+            }
+        };
+        if !ready_ok {
+            let _ = stream.write_checked(b"ABORT\n");
+            stream.detach();
+            return;
+        }
+        let meta_json = json!({
+            "expected_core_id": expected_core_id,
+            "short_addr": short_addr,
+            "target_id": target_id,
+            "expected_worktree": expected_worktree,
+            "expected_kind": expected_kind,
+            "expected_instance": expected_instance,
+            "expected_created_ms": expected_created_ms,
+            "sender_id": sender_id,
+            "sender_label_key": labels::SENDER,
+            "label_only": true,
+        })
+        .to_string();
+        let verify_line = format!("VERIFY:{}\n", base64_encode(meta_json.as_bytes()));
+        if stream.write_checked(verify_line.as_bytes()).is_err() {
+            stream.detach();
+            return;
+        }
+        let ack_deadline = Instant::now() + Duration::from_secs(5);
+        while let Some(rem) = ack_deadline.checked_duration_since(Instant::now()) {
+            match events.recv_timeout(rem) {
+                Ok(HelperEvent::AckOk | HelperEvent::AckErr { .. } | HelperEvent::Closed)
+                | Err(_) => break,
+                Ok(HelperEvent::Ready { .. } | HelperEvent::Verified) => {}
+            }
+        }
+        stream.detach();
     }
 
     /// Paste text into an agent's prompt without submitting it, as the

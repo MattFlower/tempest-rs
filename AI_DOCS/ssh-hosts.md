@@ -218,7 +218,12 @@ native Windows SSH hosts are not supported yet.
 - **Install location on the host**: `~/.local/share/tempest/bin/tempest` and
   `~/.local/share/tempest/bin/tempest-hook` (`0755`). Runtime hook/MCP files go
   in `~/.local/share/tempest/runtime/` (`0700`/`0600`), shown pages in
-  `~/.local/share/tempest/mcp-pages/`, and agent inboxes in
+  `~/.local/share/tempest/mcp-pages/`, staged multi-line agent messages in
+  `~/.local/share/tempest/messages/` (`0700`/`0600`, written inside the
+  zero-disclosure bound-channel send helper after verifying non-writable
+  ancestors, pruned on subsequent successful multi-line sends after 24 h / 50
+  files, unlinked on pre-dispatch errors or definite refusals, and preserved
+  on ambiguous post-dispatch disconnects), and agent inboxes in
   `~/.local/share/tempest/inbox/`.
 - **Supported targets**: `linux-x86_64` (`x86_64-unknown-linux-musl`),
   `linux-aarch64` (`aarch64-unknown-linux-musl`), `darwin-aarch64`

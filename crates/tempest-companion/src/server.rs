@@ -21,7 +21,7 @@ use tokio::sync::broadcast::error::RecvError;
 
 use crate::api::{
     API_VERSIONS, AgentList, ApiError, ChallengeReply, ErrorReply, Event, FEATURES, Hello,
-    PairReply, PairRequest, SessionReply, SessionRequest, WorktreeList,
+    PairReply, PairRequest, SessionReply, SessionRequest, TerminalList, WorktreeList,
 };
 use crate::auth::{Auth, Granted};
 use crate::hub::Hub;
@@ -80,6 +80,7 @@ pub fn router(companion: Arc<Companion>) -> Router {
         .route("/v1/auth/session", post(session))
         .route("/v1/worktrees", get(worktrees))
         .route("/v1/agents", get(agents))
+        .route("/v1/terminals", get(terminals))
         .route("/v1/events", get(events))
         .fallback(|| async {
             Failure(StatusCode::NOT_FOUND, "not_found", "No such endpoint".into())
@@ -174,6 +175,11 @@ async fn worktrees(State(companion): State<Arc<Companion>>) -> Result<Json<Workt
 async fn agents(State(companion): State<Arc<Companion>>) -> Result<Json<AgentList>, Failure> {
     require_core(&companion)?;
     Ok(Json(AgentList { agents: companion.hub.agents() }))
+}
+
+async fn terminals(State(companion): State<Arc<Companion>>) -> Result<Json<TerminalList>, Failure> {
+    require_core(&companion)?;
+    Ok(Json(TerminalList { terminals: companion.hub.terminals() }))
 }
 
 /// `?epoch=…&since=…`: resume after the last event a phone saw.

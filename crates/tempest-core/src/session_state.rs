@@ -201,6 +201,53 @@ pub struct SessionState {
 }
 
 impl SessionState {
+    /// Whether a later Tempest wrote it: this one ignores such a file.
+    pub fn is_too_new(&self) -> bool {
+        self.version > CURRENT_VERSION
+    }
+
+    /// Drop what names a local worktree whose directory is gone, as Tempest
+    /// does when it reads the file: its tabs, and any detached window of
+    /// it, are not restored. A folder on another machine cannot be looked
+    /// for from here; it goes when the user takes it out of the sidebar.
+    /// Whether anything was dropped.
+    pub fn drop_missing_worktrees(&mut self) -> bool {
+        let exists = |path: &str| crate::hosts::is_host_path(path) || Path::new(path).exists();
+        let mut cleaned = false;
+
+        let before = self.worktrees.len();
+        self.worktrees.retain(|path, _| exists(path));
+        cleaned |= self.worktrees.len() != before;
+
+        if self.selected_worktree_path.as_deref().is_some_and(|path| !exists(path)) {
+            self.selected_worktree_path = None;
+            cleaned = true;
+        }
+        if let Some(hidden) = &mut self.hidden_worktree_paths {
+            let before = hidden.len();
+            hidden.retain(|path| exists(path));
+            cleaned |= hidden.len() != before;
+        }
+        if let Some(windows) = &mut self.windows {
+            let before = windows.len();
+            let mut mutated = false;
+            windows.retain_mut(|window| {
+                if let Some(path) = window.worktree_path.as_deref()
+                    && !exists(path)
+                {
+                    if window.detached {
+                        return false;
+                    }
+                    window.worktree_path = None;
+                    mutated = true;
+                }
+                true
+            });
+            cleaned |= mutated || windows.len() != before;
+        }
+        cleaned
+    }
+
     fn empty() -> Self {
         Self {
             version: CURRENT_VERSION,
@@ -326,18 +373,11 @@ impl SessionStateStore {
                 return None;
             }
         };
-        if state.version > CURRENT_VERSION {
+        if state.is_too_new() {
             return None;
         }
 
-        let mut cleaned = false;
-        // A folder on another machine cannot be looked for from here; it
-        // goes when the user takes it out of the sidebar.
-        let exists = |path: &str| crate::hosts::is_host_path(path) || Path::new(path).exists();
-
-        let before = state.worktrees.len();
-        state.worktrees.retain(|path, _| exists(path));
-        cleaned |= state.worktrees.len() != before;
+        let mut cleaned = state.drop_missing_worktrees();
 
         let mut recent = state.recent_files_by_worktree.take().unwrap_or_default();
         for (path, worktree) in &mut state.worktrees {
@@ -349,33 +389,6 @@ impl SessionStateStore {
             }
         }
         state.recent_files_by_worktree = (!recent.is_empty()).then_some(recent);
-
-        if state.selected_worktree_path.as_deref().is_some_and(|path| !exists(path)) {
-            state.selected_worktree_path = None;
-            cleaned = true;
-        }
-        if let Some(hidden) = &mut state.hidden_worktree_paths {
-            let before = hidden.len();
-            hidden.retain(|path| exists(path));
-            cleaned |= hidden.len() != before;
-        }
-        if let Some(windows) = &mut state.windows {
-            let before = windows.len();
-            let mut mutated = false;
-            windows.retain_mut(|window| {
-                if let Some(path) = window.worktree_path.as_deref()
-                    && !exists(path)
-                {
-                    if window.detached {
-                        return false;
-                    }
-                    window.worktree_path = None;
-                    mutated = true;
-                }
-                true
-            });
-            cleaned |= mutated || windows.len() != before;
-        }
 
         self.dirty |= cleaned;
         self.state = Some(state);

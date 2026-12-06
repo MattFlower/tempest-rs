@@ -1232,6 +1232,7 @@ pub struct ReplaceOptions<'a> {
 thread_local! {
     static SIMULATE_CRASH_AFTER_SWAP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static SIMULATE_CRASH_AFTER_SWAP_HIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static SIMULATE_RETENTION_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
@@ -1454,6 +1455,7 @@ struct ActiveBackup<'a> {
     header: &'a BatchHeader,
     batch_fd: Option<unix_io::OwnedDirFd>,
     next_blob_idx: usize,
+    retained_conflict_displaced: bool,
     files: Vec<ReplaceBackupFile>,
 }
 
@@ -1566,9 +1568,10 @@ fn replace_one_disk_file(
     let abort_check = || options.should_abort_for_editor.is_some_and(|f| f(&canon));
     #[cfg(test)]
     let stage_hook = options.commit_stage_hook;
+    let mut retained_in_batch = false;
     let retention_target =
         backup.as_ref().and_then(|bk| bk.batch_fd.as_ref()).zip(displaced_name.as_deref());
-    let committed_id = staged.publish(
+    let publish_res = staged.publish(
         root_fd,
         canon_worktree,
         rel_path,
@@ -1579,9 +1582,14 @@ fn replace_one_disk_file(
         options.max_file_bytes,
         &abort_check,
         retention_target,
+        &mut retained_in_batch,
         #[cfg(test)]
         stage_hook.map(|h| (h, canon.as_path())),
-    )?;
+    );
+    if retained_in_batch && let Some(bk) = backup.as_mut() {
+        bk.retained_conflict_displaced = true;
+    }
+    let committed_id = publish_res?;
 
     if let (Some(bk), Some(mut rec)) = (backup.as_mut(), prepared_backup) {
         rec.after_dev = committed_id.dev;
@@ -1664,6 +1672,7 @@ pub fn apply_replace_with_progress(
         header: &header,
         batch_fd: None,
         next_blob_idx: 0,
+        retained_conflict_displaced: false,
         files: Vec::new(),
     });
     let mut seen_rel: HashSet<PathBuf> = HashSet::new();
@@ -1749,13 +1758,18 @@ pub fn apply_replace_with_progress(
             return summary;
         }
         let files = bk.files;
-        if files.is_empty() {
+        if files.is_empty() && !bk.retained_conflict_displaced {
             if let Some(root_fd) = &backup_root_fd
                 && let Ok(_root_guard) = unix_io::flock_shared_dup(root_fd)
                 && unix_io::try_flock_exclusive(&dir_fd)
             {
                 let _ = unix_io::remove_subdir_while_locked(root_fd, &dir_fd, &batch_id);
             }
+            drop(dir_fd);
+        } else if files.is_empty() {
+            // Keep the batch directory intact through retention because a conflict
+            // retained a live displaced inode inside it (Round 4 P1 #1).
+            summary.backup_id = Some(batch_id);
             drop(dir_fd);
         } else {
             summary.backup_id = Some(batch_id.clone());
@@ -2007,8 +2021,11 @@ fn undo_one_disk_file(
     // P1 #3: If recovering an interrupted Replace whose staging directory still exists
     // in `parent_fd`, reconcile BOTH sides of the interrupted exchange before falling
     // back to the older `0.orig` blob so a concurrent pre-swap save is never overwritten!
-    if is_recovered_journal
-        && !file.stage_dir.is_empty()
+    // Round 4 P1 #2: Treat ANY non-empty per-file `stage_dir` as pending crash
+    // reconciliation regardless of whether `manifest.json` was written on an
+    // earlier skipped/cancelled recovery attempt. Clear `stage_dir` only after
+    // durable reconciliation succeeds.
+    if !file.stage_dir.is_empty()
         && let Some(reconciled) = unix_io::reconcile_interrupted_stage(
             root_fd,
             canon_worktree,
@@ -2094,6 +2111,7 @@ fn undo_one_disk_file(
     jline.push(b'\n');
     unix_io::append_private_in_dir(batch_fd, "undo_journal.jsonl", &jline)?;
 
+    let mut _undo_retained = false;
     let abort_check = || should_abort_for_editor.is_some_and(|f| f(&canon_target));
     let committed_id = staged.publish(
         root_fd,
@@ -2106,6 +2124,7 @@ fn undo_one_disk_file(
         max_file_bytes,
         &abort_check,
         Some((batch_fd, displaced_name)),
+        &mut _undo_retained,
         #[cfg(test)]
         undo_stage_hook.map(|h| (h, canon_target.as_path())),
     )?;
@@ -2142,6 +2161,7 @@ pub fn undo_replace_batch(
         should_abort_for_editor,
         cancel,
         on_progress,
+        MAX_REPLACE_FILE_BYTES,
         #[cfg(test)]
         None,
     )
@@ -2156,6 +2176,7 @@ fn undo_replace_batch_inner(
     should_abort_for_editor: Option<&(dyn Fn(&Path) -> bool + Send + Sync)>,
     cancel: Option<&AtomicBool>,
     on_progress: &mut dyn FnMut(ReplaceProgress),
+    max_file_bytes: u64,
     #[cfg(test)] undo_stage_hook: Option<CommitStageHook<'_>>,
 ) -> UndoSummary {
     let mut summary = UndoSummary::default();
@@ -2225,13 +2246,18 @@ fn undo_replace_batch_inner(
             undo_journal.get(&file.relative_path).map(Vec::as_slice),
             dirty_paths,
             should_abort_for_editor,
-            MAX_REPLACE_FILE_BYTES,
+            max_file_bytes,
             &displaced_name,
             #[cfg(test)]
             undo_stage_hook,
         ) {
             Ok(UndoFileOutcome::Restored { canon, new_dev, new_ino }) => {
                 manifest.restored_paths.insert(file.relative_path.clone());
+                for mf in &mut manifest.files {
+                    if mf.relative_path == file.relative_path {
+                        mf.stage_dir.clear();
+                    }
+                }
                 summary.restored_files.push(canon);
                 if let Err(reason) = propagate_chained_undo_identity(
                     &backup_root_fd,
@@ -2263,6 +2289,11 @@ fn undo_replace_batch_inner(
             }
             Ok(UndoFileOutcome::AlreadyOriginal) => {
                 manifest.restored_paths.insert(file.relative_path.clone());
+                for mf in &mut manifest.files {
+                    if mf.relative_path == file.relative_path {
+                        mf.stage_dir.clear();
+                    }
+                }
             }
             Err(reason) => summary.skipped_files.push(SkippedFile {
                 file_path: canon_worktree.join(&file.relative_path),
@@ -2896,23 +2927,8 @@ mod unix_io {
         Ok((bytes, id))
     }
 
-    fn entry_matches_identity_and_hash(
-        dir_fd: &OwnedDirFd,
-        name_c: &CString,
-        expected: &FileIdentity,
-        expected_sha256: &str,
-        max_bytes: u64,
-    ) -> bool {
-        match read_in_parent(dir_fd, name_c, max_bytes) {
-            Ok((bytes, id)) => {
-                id.same_post_swap_identity(expected) && sha256_hex(&bytes) == expected_sha256
-            }
-            Err(_) => false,
-        }
-    }
-
-    /// Authenticate a displaced entry on ONE opened FD: verifies identity, data-fork
-    /// SHA-256, absence of extended ACLs, AND exact equality of xattrs/resource forks (P1 #1).
+    /// Authenticate a displaced or published entry on ONE opened FD: verifies identity,
+    /// data-fork SHA-256, absence of extended ACLs, AND exact equality of xattrs/resource forks.
     fn entry_matches_displaced_full(
         dir_fd: &OwnedDirFd,
         name_c: &CString,
@@ -2952,6 +2968,23 @@ mod unix_io {
 
     /// Reconcile an interrupted Replace whose staging directory still exists in `parent_fd`
     /// (e.g., crash immediately after `RENAME_SWAP` before verification/rollback) (P1 #3).
+    /// Check if `name_c` is positively absent (`ENOENT`) inside `dir_fd`.
+    /// Returns `Ok(true)` if absent, `Ok(false)` if present, or `Err` on unexpected error.
+    fn is_positively_absent(dir_fd: RawFd, name_c: &CString) -> Result<bool, io::Error> {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstatat(dir_fd, name_c.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) }
+            == 0
+        {
+            return Ok(false);
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ENOENT) { Ok(true) } else { Err(err) }
+    }
+
+    /// Reconcile an interrupted Replace whose staging directory still exists in `parent_fd`
+    /// (e.g., crash immediately after `RENAME_SWAP` before verification/rollback) (Round 4 P1 #2, #3).
+    /// Distinguishes positively absent (`ENOENT`) from unreadable / oversized / permission-denied
+    /// staging entries so recovery NEVER silently falls back to stale `.orig` over ambiguous state.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn reconcile_interrupted_stage(
         root_fd: &OwnedDirFd,
@@ -2967,21 +3000,42 @@ mod unix_io {
             || stage_dir_name.contains('/')
             || stage_dir_name.contains('\0')
         {
-            return Ok(None);
+            return Err(SkipReason::BackupMissingOrCorrupt);
         }
-        let Ok(stage_dir_fd) = open_private_subdir(parent_fd, stage_dir_name, false) else {
-            return Ok(None);
-        };
         let stage_dir_c = cstr_str(stage_dir_name)?;
+        match is_positively_absent(parent_fd.raw(), &stage_dir_c) {
+            Ok(true) => return Ok(None),
+            Ok(false) => {}
+            Err(_) => {
+                return Err(SkipReason::ConflictPreserved(format!("{stage_dir_name}/staged")));
+            }
+        }
+        let stage_dir_fd = open_private_subdir(parent_fd, stage_dir_name, false)
+            .map_err(|_| SkipReason::ConflictPreserved(format!("{stage_dir_name}/staged")))?;
         let staged_name_c = cstr_str("staged")?;
-        let Ok((staged_bytes, staged_stat)) =
-            read_in_parent(&stage_dir_fd, &staged_name_c, max_bytes)
-        else {
-            return Ok(None);
-        };
+        match is_positively_absent(stage_dir_fd.raw(), &staged_name_c) {
+            Ok(true) => return Ok(None),
+            Ok(false) => {}
+            Err(_) => {
+                return Err(SkipReason::ConflictPreserved(format!("{stage_dir_name}/staged")));
+            }
+        }
+        // Any error reading the existing `stage_dir/staged` (including `TooLarge` for a >20 MiB
+        // displaced atomic save, `ReadOnly`, `NotARegularFile`, or I/O error) MUST refuse fallback
+        // and preserve/report the recovery location!
+        let (staged_bytes, staged_stat) = read_in_parent(&stage_dir_fd, &staged_name_c, max_bytes)
+            .map_err(|_| SkipReason::ConflictPreserved(format!("{stage_dir_name}/staged")))?;
         let staged_sha = sha256_hex(&staged_bytes);
         let (cur_bytes, cur_stat) = read_in_parent(parent_fd, file_c, max_bytes)?;
         let cur_sha = sha256_hex(&cur_bytes);
+        // Capture current xattrs & verify no ACL on `file_c` before swapping so rollback
+        // authentication verifies metadata too.
+        let cur_xattrs = {
+            let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+            let cur_fd = openat_fd(parent_fd.raw(), file_c, flags)?;
+            verify_no_extended_acl(cur_fd.as_raw_fd(), "published file")?;
+            read_xattrs_sorted(cur_fd.as_raw_fd())?
+        };
 
         // Case A: Swap never occurred (`stage_dir/staged` still holds Tempest's staged inode).
         if file.after_dev != 0
@@ -3025,13 +3079,14 @@ mod unix_io {
                 {
                     return Err(map_open_error(io::Error::last_os_error()));
                 }
-                // Authenticate that our staged replacement landed back at `stage_dir/staged`
-                // before retiring it; preserve if anything else landed there!
-                let retired_is_ours = entry_matches_identity_and_hash(
+                // Authenticate identity, SHA-256, ACLs, AND xattrs of our retired staged
+                // replacement before unlinking; preserve if anything else landed there!
+                let retired_is_ours = entry_matches_displaced_full(
                     &stage_dir_fd,
                     &staged_name_c,
                     &cur_stat,
                     &file.after_sha256,
+                    &cur_xattrs,
                     max_bytes,
                 );
                 if !retired_is_ours {
@@ -3050,7 +3105,7 @@ mod unix_io {
             }
             #[cfg(not(target_os = "macos"))]
             {
-                let _ = (stage_dir_c, staged_stat);
+                let _ = (stage_dir_c, staged_stat, cur_xattrs);
                 return Err(SkipReason::ConflictPreserved(format!("{stage_dir_name}/staged")));
             }
         }
@@ -3240,6 +3295,7 @@ mod unix_io {
             max_bytes: u64,
             should_abort_for_editor: &dyn Fn() -> bool,
             displaced_retention: Option<(&OwnedDirFd, &str)>,
+            retained_in_batch: &mut bool,
             #[cfg(test)] stage_hook: Option<(CommitStageHook<'_>, &Path)>,
         ) -> Result<FileIdentity, SkipReason> {
             verify_parent_bound(root_fd, canon_worktree, rel_path, parent_fd)?;
@@ -3294,51 +3350,54 @@ mod unix_io {
                     &self.staged_xattrs,
                     max_bytes,
                 );
-                let target_is_ours = entry_matches_identity_and_hash(
+                let target_is_ours = entry_matches_displaced_full(
                     parent_fd,
                     file_c,
                     &self.staged_id,
                     &self.after_sha256,
+                    &self.staged_xattrs,
                     max_bytes,
                 );
                 let parent_bound_ok =
                     verify_parent_bound(root_fd, canon_worktree, rel_path, parent_fd).is_ok();
                 let editor_aborted = should_abort_for_editor();
+                let mut retention_failed = false;
 
                 if displaced_ok && target_is_ours && parent_bound_ok && !editor_aborted {
-                    // Preserve the live displaced inode inside private 0700 batch storage so
-                    // any writer holding an open FD to the original inode flushes to a linked
-                    // file through retention rather than an unlinked ghost inode (P1 #2).
-                    let moved_to_batch = if let Some((batch_fd, disp_name)) = displaced_retention
-                        && let Ok(disp_c) = cstr_str(disp_name)
-                    {
-                        unsafe {
-                            libc::renameat(
-                                self.stage_dir_fd.raw(),
-                                self.staged_name_c.as_ptr(),
-                                batch_fd.raw(),
-                                disp_c.as_ptr(),
-                            ) == 0
+                    // When backup retention is enabled, move the live displaced inode into
+                    // private `0700` batch storage so any writer holding an open FD to the
+                    // original inode flushes to a linked file through retention. If retention
+                    // fails (e.g. EXDEV across volumes), NEVER unlink the displaced inode —
+                    // roll back cleanly instead (Round 4 P1 #1).
+                    if let Some((batch_fd, disp_name)) = displaced_retention {
+                        #[cfg(test)]
+                        let force_fail = SIMULATE_RETENTION_FAILURE.with(|f| f.replace(false));
+                        #[cfg(not(test))]
+                        let force_fail = false;
+                        let moved_to_batch = !force_fail
+                            && cstr_str(disp_name).is_ok_and(|disp_c| unsafe {
+                                libc::renameat(
+                                    self.stage_dir_fd.raw(),
+                                    self.staged_name_c.as_ptr(),
+                                    batch_fd.raw(),
+                                    disp_c.as_ptr(),
+                                ) == 0
+                            });
+                        if moved_to_batch {
+                            *retained_in_batch = true;
+                            unsafe {
+                                let _ = libc::unlinkat(
+                                    parent_fd.raw(),
+                                    self.stage_dir_c.as_ptr(),
+                                    libc::AT_REMOVEDIR,
+                                );
+                                let _ = libc::fsync(parent_fd.raw());
+                            }
+                            self.cleaned = true;
+                            return Ok(self.staged_id);
                         }
-                    } else {
-                        false
-                    };
-                    if moved_to_batch {
-                        unsafe {
-                            let _ = libc::unlinkat(
-                                parent_fd.raw(),
-                                self.stage_dir_c.as_ptr(),
-                                libc::AT_REMOVEDIR,
-                            );
-                            let _ = libc::fsync(parent_fd.raw());
-                        }
-                        self.cleaned = true;
-                        return Ok(self.staged_id);
-                    }
-                    // Fallback (cross-device EXDEV or no backup dir): re-authenticate on a
-                    // fresh FD before unlinking; if a concurrent write landed in the gap,
-                    // NEVER return silent Ok — fall through into conflict/rollback!
-                    if entry_matches_displaced_full(
+                        retention_failed = true;
+                    } else if entry_matches_displaced_full(
                         &self.stage_dir_fd,
                         &self.staged_name_c,
                         expected,
@@ -3346,6 +3405,7 @@ mod unix_io {
                         &self.staged_xattrs,
                         max_bytes,
                     ) {
+                        // Unbacked mode (no backup directory requested): re-authenticated on fresh FD.
                         unsafe {
                             let _ = libc::unlinkat(
                                 self.stage_dir_fd.raw(),
@@ -3364,17 +3424,21 @@ mod unix_io {
                     }
                 }
 
-                // Conflict / rollback path: NEVER unlink unauthenticated data!
+                // Conflict / rollback path: NEVER unlink unauthenticated data or metadata edits!
                 #[cfg(test)]
                 if let Some((hook, path)) = stage_hook {
                     hook(CommitHookStage::BeforeRollbackSwap, path);
                 }
 
-                let still_ours = entry_matches_identity_and_hash(
+                // Authenticate published replacement with FULL metadata (identity, SHA-256, ACLs,
+                // AND xattrs) so a Finder tag / resource fork / ACL edit on the published file
+                // is never overwritten or unlinked during rollback (Round 4 P1 #4).
+                let still_ours = entry_matches_displaced_full(
                     parent_fd,
                     file_c,
                     &self.staged_id,
                     &self.after_sha256,
+                    &self.staged_xattrs,
                     max_bytes,
                 );
                 if still_ours {
@@ -3388,13 +3452,14 @@ mod unix_io {
                         )
                     } == 0;
                     if swapped_back {
-                        // Authenticate what landed in stage_dir/"staged" AFTER rollback!
-                        // Only unlink it if it is STILL our exact staged replacement!
-                        let retired_is_ours = entry_matches_identity_and_hash(
+                        // Authenticate what landed in stage_dir/"staged" AFTER rollback with FULL
+                        // metadata (identity, SHA-256, ACLs, AND xattrs) before unlinking!
+                        let retired_is_ours = entry_matches_displaced_full(
                             &self.stage_dir_fd,
                             &self.staged_name_c,
                             &self.staged_id,
                             &self.after_sha256,
+                            &self.staged_xattrs,
                             max_bytes,
                         );
                         if retired_is_ours {
@@ -3413,11 +3478,15 @@ mod unix_io {
                             self.cleaned = true;
                             return Err(if editor_aborted {
                                 SkipReason::EditorBecameDirty
+                            } else if retention_failed {
+                                SkipReason::IoError(
+                                    "cannot retain displaced file in backup storage".into(),
+                                )
                             } else {
                                 SkipReason::FileChangedSinceSearch
                             });
                         }
-                        // A second concurrent save landed in stage_dir/"staged" during rollback!
+                        // A second concurrent save or metadata edit landed in stage_dir/"staged"!
                         // Preserve it untouched and report its path to the user.
                         self.cleaned = true;
                         return Err(SkipReason::ConflictPreserved(format!(
@@ -3426,8 +3495,8 @@ mod unix_io {
                         )));
                     }
                 } else if displaced_ok {
-                    // Target was overwritten by a newer concurrent save while displaced is only
-                    // the obsolete original: keep the newer save and retire/preserve the original.
+                    // Target was overwritten (or metadata-edited) concurrently while displaced is
+                    // only the obsolete original: keep the newer target and retain/retire original.
                     if entry_matches_displaced_full(
                         &self.stage_dir_fd,
                         &self.staged_name_c,
@@ -3436,36 +3505,44 @@ mod unix_io {
                         &self.staged_xattrs,
                         max_bytes,
                     ) {
-                        let moved = if let Some((batch_fd, disp_name)) = displaced_retention
-                            && let Ok(disp_c) = cstr_str(disp_name)
-                        {
-                            unsafe {
+                        if let Some((batch_fd, disp_name)) = displaced_retention {
+                            let moved = cstr_str(disp_name).is_ok_and(|disp_c| unsafe {
                                 libc::renameat(
                                     self.stage_dir_fd.raw(),
                                     self.staged_name_c.as_ptr(),
                                     batch_fd.raw(),
                                     disp_c.as_ptr(),
                                 ) == 0
+                            });
+                            if moved {
+                                *retained_in_batch = true;
+                                unsafe {
+                                    let _ = libc::unlinkat(
+                                        parent_fd.raw(),
+                                        self.stage_dir_c.as_ptr(),
+                                        libc::AT_REMOVEDIR,
+                                    );
+                                }
+                                self.cleaned = true;
+                                return Err(SkipReason::FileChangedSinceSearch);
                             }
+                            // Could not move to batch: preserve untouched in stage_dir!
                         } else {
-                            false
-                        };
-                        unsafe {
-                            if !moved {
+                            unsafe {
                                 let _ = libc::unlinkat(
                                     self.stage_dir_fd.raw(),
                                     self.staged_name_c.as_ptr(),
                                     0,
                                 );
+                                let _ = libc::unlinkat(
+                                    parent_fd.raw(),
+                                    self.stage_dir_c.as_ptr(),
+                                    libc::AT_REMOVEDIR,
+                                );
                             }
-                            let _ = libc::unlinkat(
-                                parent_fd.raw(),
-                                self.stage_dir_c.as_ptr(),
-                                libc::AT_REMOVEDIR,
-                            );
+                            self.cleaned = true;
+                            return Err(SkipReason::FileChangedSinceSearch);
                         }
-                        self.cleaned = true;
-                        return Err(SkipReason::FileChangedSinceSearch);
                     }
                 }
 
@@ -3476,7 +3553,7 @@ mod unix_io {
 
             #[cfg(not(target_os = "macos"))]
             {
-                let _ = (expected_sha256, max_bytes, displaced_retention);
+                let _ = (expected_sha256, max_bytes, displaced_retention, retained_in_batch);
                 if should_abort_for_editor() {
                     return Err(SkipReason::EditorBecameDirty);
                 }
@@ -5157,6 +5234,7 @@ mod tests {
             None,
             None,
             &mut |_| {},
+            MAX_REPLACE_FILE_BYTES,
             Some(&hook_u),
         );
         assert!(u.restored_files.is_empty());
@@ -5165,6 +5243,49 @@ mod tests {
         assert_eq!(
             get_xattr(&f, "com.tempest.concurrent.undo").as_deref(),
             Some(b"keep-undo-tag".as_slice())
+        );
+
+        // 3. Round 4 P1 #4: Metadata-only edit on the PUBLISHED replacement during a forced
+        //    rollback (editor becomes dirty after swap) -> rollback detects the xattr edit on
+        //    the published file and NEVER overwrites or unlinks it!
+        let f_pub = wt.join("pub_meta.txt");
+        fs::write(&f_pub, "old pub\n").unwrap();
+        let abort_flag = AtomicBool::new(false);
+        let hook_pub = |stage: CommitHookStage, path: &Path| {
+            if stage == CommitHookStage::AfterSwapBeforeVerify {
+                // Force rollback via editor abort, AND attach an xattr to the PUBLISHED file!
+                abort_flag.store(true, Ordering::Relaxed);
+                attach_xattr(path, "com.tempest.published.tag", b"keep-published-xattr");
+            }
+        };
+        let abort_fn = |_: &Path| abort_flag.load(Ordering::Relaxed);
+        let opts_pub = ReplaceOptions {
+            worktree: &wt,
+            query: &query,
+            replacement: "new",
+            backup_dir: Some(&backups),
+            cancel: None,
+            should_abort_for_editor: Some(&abort_fn),
+            max_file_bytes: MAX_REPLACE_FILE_BYTES,
+            before_commit_hook: None,
+            commit_stage_hook: Some(&hook_pub),
+        };
+        let s_pub = apply_replace_with_progress(
+            &[file_t(&f_pub, None, vec![line_t(1, Some("old pub"), &[(0, (0, 3))])])],
+            &opts_pub,
+            &mut |_| {},
+        );
+        assert!(s_pub.replaced_files.is_empty());
+        assert_eq!(
+            get_xattr(&f_pub, "com.tempest.published.tag").as_deref(),
+            Some(b"keep-published-xattr".as_slice()),
+            "rollback must never discard a metadata-only edit on the published replacement"
+        );
+        // And the displaced original retained in the batch dir must survive batch finalization!
+        let retained_batch = s_pub.backup_id.expect("batch retained when conflict moved displaced");
+        assert!(
+            backups.join(&retained_batch).join("0.displaced").exists(),
+            "retained displaced entry in all-skipped conflict batch must not be deleted"
         );
     }
 
@@ -5239,10 +5360,32 @@ mod tests {
             "late flush on held original FD is preserved in private batch storage"
         );
 
-        // (c) P1 #3: Concurrent atomic save at BeforeSwap + simulated crash immediately AFTER
-        //     `RENAME_SWAP` (before verification/rollback)!
-        //     Recovered Undo must reconcile BOTH sides and restore the concurrent atomic save
-        //     from `stage_dir/staged` — NEVER overwrite it with stale `0.orig`!
+        // (c) Round 4 P1 #1: Forced retention failure (simulating EXDEV across volumes) with an
+        //     open write FD -> must roll back (NEVER unlink!), and late write+fsync after return
+        //     lands directly on the live target file (`nlink >= 1`).
+        let f_exdev = wt.join("exdev.txt");
+        fs::write(&f_exdev, "old ex\n").unwrap();
+        let mut held_exdev = fs::OpenOptions::new().read(true).write(true).open(&f_exdev).unwrap();
+        SIMULATE_RETENTION_FAILURE.with(|flag| flag.set(true));
+        let s_exdev = run_replace(
+            &wt,
+            Some(&backups),
+            &query,
+            "new",
+            &[file_t(&f_exdev, None, vec![line_t(1, Some("old ex"), &[(0, (0, 3))])])],
+        );
+        assert!(s_exdev.replaced_files.is_empty(), "failed retention must roll back, not unlink");
+        assert_eq!(s_exdev.skipped_files.len(), 1);
+        held_exdev.seek(std::io::SeekFrom::Start(0)).unwrap();
+        held_exdev.write_all(b"EXDEV!\n").unwrap();
+        held_exdev.sync_all().unwrap();
+        assert!(held_exdev.metadata().unwrap().nlink() >= 1);
+        assert_eq!(fs::read_to_string(&f_exdev).unwrap(), "EXDEV!\n");
+
+        // (d) Round 3 P1 #3 + Round 4 P1 #2: Concurrent atomic save at BeforeSwap + simulated crash
+        //     immediately AFTER `RENAME_SWAP`! First Undo skips `f3` (dirty editor) and persists
+        //     `manifest.json`; second (retry) Undo MUST STILL run `reconcile_interrupted_stage`
+        //     and restore "CONCURRENT_SAVE_3\n" (NEVER stale "old 3\n")!
         let f3 = wt.join("crash.txt");
         fs::write(&f3, "old 3\n").unwrap();
         let hook_crash = |stage: CommitHookStage, path: &Path| {
@@ -5270,19 +5413,84 @@ mod tests {
             &mut |_| {},
         );
         let b3 = s3.backup_id.expect("interrupted batch id kept");
-        // Right after the simulated crash, disk holds Tempest's staged replacement ("new 3\n"),
-        // while the user's concurrent atomic save sits inside `.tempest-replace-stage.*/staged`.
         assert_eq!(fs::read_to_string(&f3).unwrap(), "new 3\n");
         assert!(!backups.join(&b3).join("manifest.json").exists());
 
-        // Recovered Undo reconciles both sides and restores "CONCURRENT_SAVE_3\n" (NOT "old 3\n")!
+        // First Undo skips `f3` due to dirty editor and persists `manifest.json`!
+        let canon_f3 = fs::canonicalize(&f3).unwrap();
+        let u3_skip = undo_replace_batch(
+            &backups,
+            &b3,
+            &wt,
+            &HashSet::from([canon_f3]),
+            None,
+            None,
+            &mut |_| {},
+        );
+        assert_eq!((u3_skip.restored_files.len(), u3_skip.skipped_files.len()), (0, 1));
+        assert!(backups.join(&b3).join("manifest.json").exists());
+
+        // Retry Undo (loading completed `manifest.json`): MUST STILL reconcile `stage_dir`!
         let u3 = undo_replace_batch(&backups, &b3, &wt, &HashSet::new(), None, None, &mut |_| {});
         assert_eq!(u3.restored_files.len(), 1);
         assert!(u3.skipped_files.is_empty());
         assert_eq!(
             fs::read_to_string(&f3).unwrap(),
             "CONCURRENT_SAVE_3\n",
-            "crash recovery must restore actual pre-swap concurrent save, never stale 0.orig"
+            "retry after manifest write must still reconcile stage_dir and restore concurrent save"
         );
+
+        // (e) Round 4 P1 #3: Oversized (> max_file_bytes) displaced concurrent save at the crash
+        //     boundary must return ConflictPreserved and refuse fallback to stale `0.orig`!
+        let f4 = wt.join("crash_big.txt");
+        fs::write(&f4, "old 4\n").unwrap();
+        let oversized_payload = "BIG_CONCURRENT_SAVE_".repeat(10); // 200 bytes > 64-byte cap
+        let payload_ref = oversized_payload.clone();
+        let hook_big = |stage: CommitHookStage, path: &Path| {
+            if stage == CommitHookStage::BeforeSwap {
+                let tmp = path.with_extension("big");
+                fs::write(&tmp, &payload_ref).unwrap();
+                fs::rename(&tmp, path).unwrap();
+                SIMULATE_CRASH_AFTER_SWAP.with(|flag| flag.set(true));
+            }
+        };
+        let opts4 = ReplaceOptions {
+            worktree: &wt,
+            query: &query,
+            replacement: "new",
+            backup_dir: Some(&backups),
+            cancel: None,
+            should_abort_for_editor: None,
+            max_file_bytes: 64,
+            before_commit_hook: None,
+            commit_stage_hook: Some(&hook_big),
+        };
+        let s4 = apply_replace_with_progress(
+            &[file_t(&f4, None, vec![line_t(1, Some("old 4"), &[(0, (0, 3))])])],
+            &opts4,
+            &mut |_| {},
+        );
+        let b4 = s4.backup_id.expect("interrupted big batch id kept");
+        let u4 = undo_replace_batch_inner(
+            &backups,
+            &b4,
+            &wt,
+            &HashSet::new(),
+            None,
+            None,
+            &mut |_| {},
+            64,
+            None,
+        );
+        assert!(
+            u4.restored_files.is_empty(),
+            "oversized staging entry must NOT fall back to 0.orig"
+        );
+        match &u4.skipped_files[0].reason {
+            SkipReason::ConflictPreserved(rel_stage) => {
+                assert_eq!(fs::read_to_string(wt.join(rel_stage)).unwrap(), oversized_payload);
+            }
+            other => panic!("expected ConflictPreserved for oversized stage, got {other:?}"),
+        }
     }
 }

@@ -182,7 +182,7 @@ impl TunnelProcessTracker {
 }
 
 #[cfg(unix)]
-fn signal_process_group(pid: u32, force: bool) {
+pub(crate) fn signal_process_group(pid: u32, force: bool) {
     let pgid = pid as libc::pid_t;
     if pgid <= 0 {
         return;
@@ -197,7 +197,7 @@ fn signal_process_group(pid: u32, force: bool) {
 }
 
 #[cfg(not(unix))]
-fn signal_process_group(_pid: u32, _force: bool) {}
+pub(crate) fn signal_process_group(_pid: u32, _force: bool) {}
 
 /// Bounded stderr ring buffer with a monotonic sequence counter so
 /// `poll_runtime_error` never stops observing new errors once the ring wraps.
@@ -452,7 +452,7 @@ pub fn classify_ssh_stderr(
     }
 }
 
-fn summarize_stderr(stderr: &str) -> String {
+pub(crate) fn summarize_stderr(stderr: &str) -> String {
     let lines: Vec<&str> = stderr
         .lines()
         .map(str::trim)

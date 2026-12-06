@@ -45,6 +45,42 @@ use tempest_hc::{AttachSink, HcClient, HcError, RunParams};
 /// Raw byte cap shared by remote reads and `file.write` (8 MiB).
 pub const MAX_REMOTE_BYTES: usize = 8 * 1024 * 1024;
 
+/// The path on each host where this Mac's ssh-agent is forwarded to, for
+/// the hosts where the user has turned that on (Settings → SSH Hosts). Kept
+/// by `AppCore` (`app_view/agent_forwards.rs`); read wherever git or a
+/// terminal is started there.
+static AGENT_SOCKETS: std::sync::LazyLock<Mutex<std::collections::HashMap<String, String>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Record (or, with `None`, forget) where `machine` reaches this Mac's agent.
+pub fn set_agent_socket(machine: &str, socket: Option<String>) {
+    let mut sockets = AGENT_SOCKETS.lock();
+    match socket {
+        Some(socket) => sockets.insert(machine.to_owned(), socket),
+        None => sockets.remove(machine),
+    };
+}
+
+/// The machines a socket is recorded for.
+pub fn agent_socket_machines() -> Vec<String> {
+    AGENT_SOCKETS.lock().keys().cloned().collect()
+}
+
+/// Where `machine` reaches this Mac's ssh-agent, when it is forwarded there.
+pub fn agent_socket(machine: &str) -> Option<String> {
+    AGENT_SOCKETS.lock().get(machine).cloned()
+}
+
+/// The environment for a program on `machine` that may talk to a git
+/// server: `SSH_AUTH_SOCK` when this Mac's agent is forwarded there.
+pub fn agent_env(machine: &str) -> BTreeMap<String, String> {
+    agent_socket(machine)
+        .map(|socket| {
+            BTreeMap::from([(tempest_core::port_forward::agent::SSH_AUTH_SOCK.to_owned(), socket)])
+        })
+        .unwrap_or_default()
+}
+
 /// Timeout for quick filesystem operations (stat, list, mkdir, touch, rm).
 const FS_TIMEOUT: Duration = Duration::from_secs(20);
 /// Timeout for Git commands (push, pull, fetch may talk to a remote).
@@ -1799,7 +1835,7 @@ impl RemoteGit {
                 Some(&self.machine),
                 &argv,
                 Some(&self.worktree),
-                &BTreeMap::new(),
+                &agent_env(&self.machine),
                 stdin,
                 GIT_TIMEOUT,
             )

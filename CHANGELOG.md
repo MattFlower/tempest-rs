@@ -13,6 +13,7 @@ here. `PORTING.md` has the full account of what was carried over and how.
 
 ### Added
 
+- **Let git on an SSH host use this Mac's SSH keys.** A new **Forward SSH agent** checkbox per host in Settings → SSH Hosts (off by default, and asked about before it is turned on) forwards your Mac's ssh-agent to that host while it is connected. Git there can then clone, fetch and push with your keys: when a new worktree's repository is cloned on the host, in the Git view, and in terminals and agents you start there afterwards. This fixes "Permission denied (publickey)" when the host's own key is protected by a passphrase or the host has none. The keys never leave this Mac, but anyone with root on the host can use them while it is connected, so turn it on only for machines you trust. If cloning on a host fails this way, the New Worktree dialog now says how to turn it on.
 - **The Session panel lists the artifacts Claude publishes to claude.ai.** Pages a Claude session publishes with the claude-artifacts tools now appear under **Artifacts** with their title (updated when Claude renames one) and how many versions it published. Click one to open it in a browser tab beside the agent, or ⌘-click to open it in your default browser; the same works for the pages, documents and diagrams an agent shows in Tempest. Hovering over a published artifact shows its address.
 
 ### Fixed

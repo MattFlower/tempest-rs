@@ -63,7 +63,9 @@ pub enum ArtifactKind {
     Webpage,
     Markdown,
     Mermaid,
-    /// Claude Code's Artifact tool.
+    /// Claude Code's Artifact tool, or the claude-artifacts MCP server's
+    /// `publish_version`, `publish_files`, `edit_version` and
+    /// `create_from_type`.
     Published,
 }
 
@@ -150,6 +152,9 @@ static ARTIFACT_ID: LazyLock<Regex> = LazyLock::new(|| {
 });
 static PUBLISHED_URL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"https://claude\.ai/(?:code/)?artifact/[\w-]+").unwrap());
+/// The `"title"` of a publish result's JSON, still escaped.
+static PUBLISHED_TITLE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#""title"\s*:\s*("(?:[^"\\]|\\.)*")"#).unwrap());
 static PATCH_FILE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\*\*\* (Add|Update|Delete) File: (.+)$").unwrap());
 static GH_PR_CREATE: LazyLock<Regex> =
@@ -272,9 +277,17 @@ impl Accumulator {
             let Some(url) = PUBLISHED_URL.find(text).map(|found| found.as_str().to_owned()) else {
                 return;
             };
+            // The claude-artifacts server answers with the artifact's title,
+            // which a republish does not pass.
+            let title = PUBLISHED_TITLE
+                .captures(text)
+                .and_then(|found| serde_json::from_str::<String>(&found[1]).ok())
+                .filter(|title| !title.is_empty());
+            let artifact = Artifact { title: title.unwrap_or(artifact.title), ..artifact };
             match self.artifacts.get_mut(&url) {
                 Some(existing) => {
                     existing.updates += 1;
+                    existing.title = artifact.title;
                     existing.last_at = artifact.last_at.or(existing.last_at.take());
                     existing.file_path = artifact.file_path.or(existing.file_path.take());
                 }
@@ -642,6 +655,33 @@ impl Accumulator {
             );
             return call_id.map(|_| key);
         }
+        if is_claude_artifacts_publish(lower) {
+            // The title is the result's when the call leaves it out.
+            let title = field(&["title"]).unwrap_or_else(|| "Artifact".to_owned());
+            let file_path = object
+                .and_then(|object| object.get("files")?.as_array())
+                .and_then(|files| {
+                    files
+                        .iter()
+                        .find(|file| file.get("as").and_then(Value::as_str) == Some("index.html"))
+                })
+                .and_then(|file| file.get("path")?.as_str())
+                .map(str::to_owned);
+            let key = provisional_key(self);
+            self.artifacts.insert(
+                key.clone(),
+                Artifact {
+                    id: None,
+                    kind: ArtifactKind::Published,
+                    title,
+                    file_path,
+                    url: None,
+                    updates: 1,
+                    last_at,
+                },
+            );
+            return call_id.map(|_| key);
+        }
         let kind = if lower.ends_with("show_webpage") {
             ArtifactKind::Webpage
         } else if lower.ends_with("show_markdown") {
@@ -695,6 +735,20 @@ impl Accumulator {
         );
         Some(key)
     }
+}
+
+/// A claude-artifacts MCP call that publishes a version of an artifact
+/// (`mcp__claude-artifacts__publish_version` from Claude Code; other agents
+/// join the server and tool names differently).
+fn is_claude_artifacts_publish(lower: &str) -> bool {
+    let Some(server) = lower.find("claude-artifacts").or_else(|| lower.find("claude_artifacts"))
+    else {
+        return false;
+    };
+    let tool = &lower[server + "claude-artifacts".len()..];
+    ["publish_version", "publish_files", "edit_version", "create_from_type"]
+        .iter()
+        .any(|name| tool.ends_with(name))
 }
 
 /// A value as an object: it is one, or it is text holding one.

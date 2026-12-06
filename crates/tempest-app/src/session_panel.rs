@@ -895,10 +895,26 @@ impl SessionPanel {
                         .child(format!("×{}", artifact.updates)),
                 );
             }
+            // A click opens it in a browser tab, ⌘-click in the system's browser.
             if let Some(address) = address {
-                row = row.cursor_pointer().on_click(cx.listener(move |_, _, _, cx| {
-                    cx.emit(SessionPanelEvent::OpenUrl(address.clone()))
-                }));
+                let tip = match artifact.kind {
+                    ArtifactKind::Published => {
+                        format!("{address}\n⌘-click to open in your browser")
+                    }
+                    _ => "⌘-click to open in your browser".to_owned(),
+                };
+                row = row
+                    .cursor_pointer()
+                    .tooltip(move |window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                    })
+                    .on_click(cx.listener(move |_, event: &gpui_kit::ClickEvent, _, cx| {
+                        cx.emit(if event.modifiers().platform {
+                            SessionPanelEvent::OpenExternally(address.clone())
+                        } else {
+                            SessionPanelEvent::OpenUrl(address.clone())
+                        })
+                    }));
             } else {
                 row = row.text_color(theme::overlay());
             }
@@ -1273,5 +1289,71 @@ mod tests {
         cx.simulate_click(heading, Modifiers::default());
         cx.run_until_parked();
         assert!(cx.debug_bounds(row_id).is_none());
+    }
+    #[gpui_kit::test]
+    fn an_artifact_opens_in_a_browser_tab_or_with_command_in_the_systems_browser(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::Modifiers;
+        use tempest_history::insights::Artifact;
+
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let service = Service::new(
+            dir.path().join("claude"),
+            dir.path().join("codex"),
+            dir.path().join("brain"),
+        );
+        let (panel, cx) = cx.add_window_view(|_, cx| {
+            SessionPanel::new(History::default(), Arc::new(Mutex::new(service)), cx)
+        });
+        let target = Target {
+            request: Request {
+                workspace_path: dir.path().to_string_lossy().into_owned(),
+                agent_kind: Some(AgentKind::Claude),
+                session_id: Some("sess-1".into()),
+            },
+            label: "Claude".into(),
+            pr_url: None,
+            issue: None,
+            branch: None,
+            diff: None,
+            statuses: Default::default(),
+            watches: Default::default(),
+            browser_urls: Vec::new(),
+        };
+        panel.update(cx, |panel, cx| panel.set_target(Some(target), cx));
+        cx.run_until_parked();
+        let url = "https://claude.ai/artifact/UDyEucAu3QWdTsvYkjQ1aE";
+        panel.update(cx, |panel, cx| {
+            panel.insights.as_mut().expect("insights loaded").artifacts = vec![Artifact {
+                id: None,
+                kind: ArtifactKind::Published,
+                title: "Feature Priorities".into(),
+                file_path: None,
+                url: Some(url.into()),
+                updates: 2,
+                last_at: None,
+            }];
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        let opened = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = opened.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&panel, move |_, event: &SessionPanelEvent, _| match event {
+                SessionPanelEvent::OpenUrl(url) => seen.borrow_mut().push(("tab", url.clone())),
+                SessionPanelEvent::OpenExternally(url) => {
+                    seen.borrow_mut().push(("system", url.clone()))
+                }
+                _ => {}
+            })
+            .detach();
+        });
+        let at = cx.debug_bounds("artifact-0").expect("artifact row is drawn").center();
+        cx.simulate_click(at, Modifiers::default());
+        cx.simulate_click(at, Modifiers::command());
+        assert_eq!(*opened.borrow(), [("tab", url.to_owned()), ("system", url.to_owned())]);
     }
 }

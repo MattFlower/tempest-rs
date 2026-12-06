@@ -25,6 +25,25 @@ here. `PORTING.md` has the full account of what was carried over and how.
 
 ### Removed
 
+## [0.35.0] - 2026-12-06
+
+### Added
+
+- **Let git on an SSH host use this Mac's SSH keys.** A new **Forward SSH agent** checkbox per host in Settings → SSH Hosts (off by default, and asked about before it is turned on) forwards your Mac's ssh-agent to that host while it is connected. Git there can then clone, fetch and push with your keys: when a new worktree's repository is cloned on the host, in the Git view, and in terminals and agents you start there afterwards. This fixes "Permission denied (publickey)" when the host's own key is protected by a passphrase or the host has none. The keys never leave this Mac, but anyone with root on the host can use them while it is connected, so turn it on only for machines you trust. If cloning on a host fails this way, the New Worktree dialog now says how to turn it on.
+- **The Session panel lists the artifacts Claude publishes to claude.ai.** Pages a Claude session publishes with the claude-artifacts tools now appear under **Artifacts** with their title (updated when Claude renames one) and how many versions it published. Click one to open it in a browser tab beside the agent, or ⌘-click to open it in your default browser; the same works for the pages, documents and diagrams an agent shows in Tempest. Hovering over a published artifact shows its address.
+
+### Fixed
+
+- Git could hang (the Git view's changes never loading, a commit or refresh that never finished) when a language server, a language server install or an SSH host port forward started at the same moment: that program kept git's output open, and Tempest waited until it exited. Those programs now start without any of Tempest's open files but their own input and output.
+- Opening a terminal, launching an agent or saving a file in a worktree just after **Keep** in Compare Agent Runs had finished with it could be refused now and then with "this worktree is currently being deleted". Tempest now waits up to half a second for Keep to let go before saying so.
+
+### Changed
+
+- **Clicking a link in a terminal now opens it in a Tempest browser tab.** Click any `http://` or `https://` address or hyperlink in a terminal tab or the Run pane to open it in a browser tab (in a pane beside the terminal when the window is split, or in front in the same pane otherwise), even inside full-screen programs and coding agents that track the mouse — previously those programs swallowed plain clicks and links opened in the default browser unless you held ⌘. Hold **⌥** while clicking to open the link in your default browser instead, or right-click a link for **Open Link in Browser Tab**, **Open Link in Default Browser** and **Copy Link**.
+- **Check for Updates…** now sits directly below **About Tempest** at the top of the **Tempest** menu.
+- The New Worktree dialog suggests only your local branches. Check **Show remote branches** under the branch field (or Tab to it and press Space) to include branches that are only on a remote, such as those left on GitHub by merged pull requests. A remote branch you type in is still recognized and marked "remote". In a Jujutsu repository, remote bookmarks are offered as `name@remote`, and a bookmark you deleted locally but have not pushed is no longer suggested as if it still existed.
+- **Manage Scripts and Repository Settings are now two separate dialogs.** **Manage Scripts…** in the Run menu shows only the scripts Run Script offers: the package.json, Maven and Gradle switches and your custom scripts. **Repository Settings…** in a repository's menu keeps the rest: the prepare and archive worktree scripts, copying `.worktreeinclude` files, and language servers.
+
 ## [0.34.0] - 2026-12-05
 
 ### Added

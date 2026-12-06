@@ -4,8 +4,8 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use super::{
-    BaseSpec, BranchHealth, DIRTY_WORKTREE_ERROR, DiffStats, ResolvedBase, Tool, VcsError,
-    VcsProvider, WorktreeEntry, is_commit_id, parse_diff_stat_summary,
+    BaseSpec, BranchHealth, BranchOption, DIRTY_WORKTREE_ERROR, DiffStats, ResolvedBase, Tool,
+    VcsError, VcsProvider, WorktreeEntry, is_commit_id, parse_diff_stat_summary,
 };
 use crate::types::VcsType;
 
@@ -534,7 +534,7 @@ impl VcsProvider for GitProvider {
         })
     }
 
-    fn list_branches(&self) -> Result<Vec<String>, VcsError> {
+    fn list_branch_options(&self) -> Result<Vec<BranchOption>, VcsError> {
         // Full ref names: the short form of `refs/remotes/origin/HEAD` is
         // "origin/HEAD" or just "origin", depending on the Git version.
         let refs = self.run(
@@ -545,25 +545,30 @@ impl VcsProvider for GitProvider {
         let taken: HashSet<String> =
             self.list_worktrees(Path::new(""))?.into_iter().map(|entry| entry.name).collect();
 
+        // Local branches come first in `for-each-ref`'s output, so a branch
+        // both here and on origin is listed once, as local.
         let mut seen = HashSet::new();
-        let mut branches: Vec<String> = refs
+        let mut branches: Vec<BranchOption> = refs
             .lines()
             .map(str::trim)
             .filter(|reference| !reference.ends_with("/HEAD"))
             .filter_map(|reference| {
                 // Branches on origin are offered by their bare name; those on
                 // other remotes keep the remote's name in front.
-                reference
-                    .strip_prefix("refs/heads/")
-                    .or_else(|| reference.strip_prefix("refs/remotes/origin/"))
-                    .or_else(|| reference.strip_prefix("refs/remotes/"))
+                match reference.strip_prefix("refs/heads/") {
+                    Some(name) => Some((name, true)),
+                    None => reference
+                        .strip_prefix("refs/remotes/origin/")
+                        .or_else(|| reference.strip_prefix("refs/remotes/"))
+                        .map(|name| (name, false)),
+                }
             })
-            .filter(|name| {
+            .filter(|(name, _)| {
                 !name.is_empty() && !taken.contains(*name) && seen.insert(name.to_string())
             })
-            .map(str::to_owned)
+            .map(|(name, local)| BranchOption { name: name.to_owned(), local })
             .collect();
-        branches.sort_by_key(|name| name.to_lowercase());
+        branches.sort_by_key(|option| option.name.to_lowercase());
         Ok(branches)
     }
 
@@ -706,6 +711,14 @@ mod tests {
         sh(&root, "git clone -q upstream clone");
         let git = GitProvider::new(&root.join("clone"), tool("git"));
         assert_eq!(git.list_branches().unwrap(), ["main", "remote-only"]);
+        let options = git.list_branch_options().unwrap();
+        assert_eq!(
+            options,
+            [
+                BranchOption { name: "main".into(), local: true },
+                BranchOption { name: "remote-only".into(), local: false },
+            ]
+        );
         assert!(git.is_branch_pushed("remote-only"));
         assert!(!git.is_branch_pushed("nope"));
     }

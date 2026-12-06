@@ -45,6 +45,42 @@ use tempest_hc::{AttachSink, HcClient, HcError, RunParams};
 /// Raw byte cap shared by remote reads and `file.write` (8 MiB).
 pub const MAX_REMOTE_BYTES: usize = 8 * 1024 * 1024;
 
+/// The path on each host where this Mac's ssh-agent is forwarded to, for
+/// the hosts where the user has turned that on (Settings → SSH Hosts). Kept
+/// by `AppCore` (`app_view/agent_forwards.rs`); read wherever git or a
+/// terminal is started there.
+static AGENT_SOCKETS: std::sync::LazyLock<Mutex<std::collections::HashMap<String, String>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Record (or, with `None`, forget) where `machine` reaches this Mac's agent.
+pub fn set_agent_socket(machine: &str, socket: Option<String>) {
+    let mut sockets = AGENT_SOCKETS.lock();
+    match socket {
+        Some(socket) => sockets.insert(machine.to_owned(), socket),
+        None => sockets.remove(machine),
+    };
+}
+
+/// The machines a socket is recorded for.
+pub fn agent_socket_machines() -> Vec<String> {
+    AGENT_SOCKETS.lock().keys().cloned().collect()
+}
+
+/// Where `machine` reaches this Mac's ssh-agent, when it is forwarded there.
+pub fn agent_socket(machine: &str) -> Option<String> {
+    AGENT_SOCKETS.lock().get(machine).cloned()
+}
+
+/// The environment for a program on `machine` that may talk to a git
+/// server: `SSH_AUTH_SOCK` when this Mac's agent is forwarded there.
+pub fn agent_env(machine: &str) -> BTreeMap<String, String> {
+    agent_socket(machine)
+        .map(|socket| {
+            BTreeMap::from([(tempest_core::port_forward::agent::SSH_AUTH_SOCK.to_owned(), socket)])
+        })
+        .unwrap_or_default()
+}
+
 /// Timeout for quick filesystem operations (stat, list, mkdir, touch, rm).
 const FS_TIMEOUT: Duration = Duration::from_secs(20);
 /// Timeout for Git commands (push, pull, fetch may talk to a remote).
@@ -1799,7 +1835,7 @@ impl RemoteGit {
                 Some(&self.machine),
                 &argv,
                 Some(&self.worktree),
-                &BTreeMap::new(),
+                &agent_env(&self.machine),
                 stdin,
                 GIT_TIMEOUT,
             )
@@ -3158,13 +3194,17 @@ pub(crate) mod test_support {
     use std::path::PathBuf;
     use std::time::{Duration, Instant};
 
-    use tempest_hc::{HcClient, find_hc};
+    use tempest_hc::{HcClient, ScratchCore, find_hc};
 
     /// A scratch local core paired with a scratch "far" core reached through a
     /// script, exactly as `AI_DOCS/ssh-hosts.md` describes.
     pub struct ScratchHost {
         pub client: HcClient,
         pub machine: String,
+        // Both cores are stopped when this is dropped, before their
+        // directories go: the far one's guard stops the local one first.
+        _far_core: ScratchCore,
+        pub(crate) local_core: ScratchCore,
         /// Optional isolated `$HOME` on the far core (used when tests install
         /// host helpers or write remote runtime files).
         pub far_home: Option<tempfile::TempDir>,
@@ -3188,33 +3228,14 @@ pub(crate) mod test_support {
             let hc = find_hc(&std::env::var("PATH").unwrap_or_default())?;
             let local_state = tempfile::Builder::new().prefix("hl").tempdir_in("/tmp").unwrap();
             let local_session = format!("t3-app-{name}-{}", std::process::id());
-            let socket = local_state
-                .path()
-                .join("herdr-core")
-                .join(&local_session)
-                .join(format!("{local_session}.sock"));
-            let started = std::process::Command::new(&hc)
-                .args(["server", "start"])
-                .env("HC_SESSION", &local_session)
-                .env("XDG_STATE_HOME", local_state.path())
-                .env_remove("XDG_RUNTIME_DIR")
-                .env_remove("HC_SOCKET")
-                .output()
-                .unwrap();
-            assert!(started.status.success(), "{}", String::from_utf8_lossy(&started.stderr));
-            let deadline = Instant::now() + Duration::from_secs(10);
-            let client = loop {
-                match HcClient::connect_socket(&socket) {
-                    Ok(client) => break client,
-                    Err(error) => assert!(Instant::now() < deadline, "{error}"),
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            };
+            let local_core = ScratchCore::start(&hc, &local_session, local_state.path()).unwrap();
+            let client = local_core.connect().unwrap();
 
             let far_state = tempfile::Builder::new().prefix("hf").tempdir_in("/tmp").unwrap();
             let far_home = isolate_home
                 .then(|| tempfile::Builder::new().prefix("hh").tempdir_in("/tmp").unwrap());
             let far_session = format!("t3-far-{name}-{}", std::process::id());
+            let far_core = ScratchCore::watch_far(&hc, &far_session, far_state.path(), &local_core);
             let script = far_state.path().join("link.sh");
             let noted = far_state.path().join("link.pid");
             let home_env = match &far_home {
@@ -3243,6 +3264,8 @@ pub(crate) mod test_support {
             Some(Self {
                 client,
                 machine,
+                _far_core: far_core,
+                local_core,
                 far_home,
                 _local_state: local_state,
                 far_state,
@@ -3281,15 +3304,6 @@ pub(crate) mod test_support {
                 .join("herdr-core")
                 .join(&self.far_session)
                 .join(format!("{}.sock", self.far_session))
-        }
-    }
-
-    impl Drop for ScratchHost {
-        fn drop(&mut self) {
-            if let Ok(far) = HcClient::connect_socket(&self.far_socket()) {
-                let _ = far.stop_server();
-            }
-            let _ = self.client.stop_server();
         }
     }
 }
@@ -4264,6 +4278,13 @@ mod tests {
         //    bytes (plaintext or base64) to `far2`'s wire log, and leave files untouched!
         let far2_state = tempfile::Builder::new().prefix("hf2").tempdir_in("/tmp").unwrap();
         let far2_session = format!("t3-far2-remrestore-{}", std::process::id());
+        let hc = tempest_hc::find_hc(&std::env::var("PATH").unwrap_or_default()).unwrap();
+        let _far2_core = tempest_hc::ScratchCore::watch_far(
+            &hc,
+            &far2_session,
+            far2_state.path(),
+            &host.local_core,
+        );
         let far2_wire_log = far2_state.path().join("far2_wire.log");
         let far2_link = far2_state.path().join("link.sh");
         std::fs::write(
@@ -4566,14 +4587,5 @@ mod tests {
             failed_pin_err.0.contains("verify SSH host identity"),
             "failed machine-ID lookup must fail closed on preview: {failed_pin_err:?}"
         );
-
-        let far2_sock = far2_state
-            .path()
-            .join("herdr-core")
-            .join(&far2_session)
-            .join(format!("{far2_session}.sock"));
-        if let Ok(far2_client) = HcClient::connect_socket(&far2_sock) {
-            let _ = far2_client.stop_server();
-        }
     }
 }

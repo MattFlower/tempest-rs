@@ -3734,6 +3734,8 @@ mod tests {
         };
         let root = tempfile::Builder::new().prefix("tapp-hc").tempdir_in("/tmp").unwrap();
         let session_name = format!("app-keep-lock-{}", std::process::id());
+        // Stops the core however the test ends.
+        let _core = tempest_hc::ScratchCore::watch(&hc_bin, &session_name, root.path());
         let started = std::process::Command::new(&hc_bin)
             .args(["server", "start"])
             .env("HC_SESSION", &session_name)

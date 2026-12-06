@@ -6,6 +6,7 @@
 //! Tempest), ownership and lifetime tracking, agent security policy, and the
 //! supervised `ssh -N -L` carrier in [`ssh`].
 
+pub mod agent;
 pub mod ssh;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};

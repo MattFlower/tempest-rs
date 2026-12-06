@@ -661,10 +661,18 @@ pub fn acquire_worktree_archive_lock(paths: &Paths, worktree_path: &str) -> std:
     )
 }
 
-/// Non-blocking shared acquisition of the per-worktree archive lock, used by
+/// How long a launch waits for the per-worktree archive lock before deciding
+/// the worktree is being deleted. Not zero: a lock released a moment ago can
+/// still be held for a few milliseconds by a child another thread forked while
+/// it was held (the descriptor is close-on-exec, so the copy lasts until that
+/// child execs, longer on a busy machine). Keep holds it for far longer than
+/// this while it deletes a worktree, so a real archive still refuses the launch.
+pub const WORKTREE_LAUNCH_LOCK_WAIT: Duration = Duration::from_millis(500);
+
+/// Shared acquisition of the per-worktree archive lock, used by
 /// `Control::launch` so concurrent agent launches into the same worktree do not
-/// block one another, while any launch into a worktree being archived fails fast
-/// with `WouldBlock`.
+/// block one another, while any launch into a worktree being archived fails
+/// with `WouldBlock` after at most [`WORKTREE_LAUNCH_LOCK_WAIT`].
 pub fn try_acquire_worktree_launch_lock(
     paths: &Paths,
     worktree_path: &str,
@@ -673,7 +681,7 @@ pub fn try_acquire_worktree_launch_lock(
         paths,
         &worktree_archive_lock_name(worktree_path),
         true,
-        Duration::ZERO,
+        WORKTREE_LAUNCH_LOCK_WAIT,
     )
 }
 
@@ -2263,6 +2271,45 @@ mod tests {
         assert_eq!(conflict.kind(), std::io::ErrorKind::WouldBlock);
         drop(excl);
         let _reacquired = try_acquire_worktree_launch_lock(&lock_paths, &wt_str).unwrap();
+    }
+
+    /// A child forked while the archive lock was held keeps a copy of its
+    /// descriptor (close-on-exec only closes it at exec), so the lock stays
+    /// held for a moment after Keep releases it. A launch then waits rather
+    /// than calling the worktree "being deleted".
+    #[cfg(unix)]
+    #[test]
+    fn launch_lock_waits_out_a_forked_copy_of_a_released_archive_lock() {
+        let lock_dir = tempfile::tempdir().unwrap();
+        let lock_paths = Paths::new(lock_dir.path());
+        let wt_dir = tempfile::tempdir().unwrap();
+        let wt_str = wt_dir.path().to_string_lossy().into_owned();
+
+        let archive = acquire_worktree_archive_lock(&lock_paths, &wt_str).unwrap();
+        // SAFETY: the child only sleeps and exits, both async-signal-safe.
+        let child = unsafe { libc::fork() };
+        assert!(child >= 0, "fork failed");
+        if child == 0 {
+            unsafe {
+                libc::usleep(150_000);
+                libc::_exit(0);
+            }
+        }
+        drop(archive);
+        // The child's copy still holds the lock: a zero wait would refuse.
+        assert!(
+            acquire_private_lock_mode(
+                &lock_paths,
+                &worktree_archive_lock_name(&wt_str),
+                true,
+                Duration::ZERO,
+            )
+            .is_err()
+        );
+        let launch = try_acquire_worktree_launch_lock(&lock_paths, &wt_str);
+        let mut status = 0;
+        unsafe { libc::waitpid(child, &mut status, 0) };
+        assert!(launch.is_ok(), "launch refused after the archive lock was released: {launch:?}");
     }
 
     #[test]

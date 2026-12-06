@@ -1180,6 +1180,7 @@ mod tests {
     /// A core of its own in a scratch state directory, stopped at the end.
     struct Scratch {
         host: SessionHost,
+        _core: tempest_hc::ScratchCore,
         _state: tempfile::TempDir,
     }
 
@@ -1188,32 +1189,9 @@ mod tests {
             let hc = find_hc(&std::env::var("PATH").unwrap_or_default())?;
             let state = tempfile::Builder::new().prefix("hc").tempdir_in("/tmp").unwrap();
             let session = format!("tt-{name}-{}", std::process::id());
-            let socket =
-                state.path().join("herdr-core").join(&session).join(format!("{session}.sock"));
-            let started = std::process::Command::new(&hc)
-                .args(["server", "start"])
-                .env("HC_SESSION", &session)
-                .env("XDG_STATE_HOME", state.path())
-                .env_remove("XDG_RUNTIME_DIR")
-                .env_remove("HC_SOCKET")
-                .output()
-                .unwrap();
-            assert!(started.status.success());
-            let deadline = Instant::now() + Duration::from_secs(10);
-            let client = loop {
-                match HcClient::connect_socket(&socket) {
-                    Ok(client) => break client,
-                    Err(error) => assert!(Instant::now() < deadline, "{error}"),
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            };
-            Some(Scratch { host: SessionHost::from_client(client), _state: state })
-        }
-    }
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = self.host.client().stop_server();
+            let core = tempest_hc::ScratchCore::start(&hc, &session, state.path()).unwrap();
+            let host = SessionHost::from_client(core.connect().unwrap());
+            Some(Scratch { host, _core: core, _state: state })
         }
     }
 
@@ -1262,14 +1240,21 @@ mod tests {
     /// through ssh. While `down` exists the script fails, as ssh does
     /// when the machine cannot be reached.
     struct Far {
+        // Before `state`, so the core is stopped before its directory goes.
+        _core: tempest_hc::ScratchCore,
         state: tempfile::TempDir,
         session: String,
     }
 
     impl Far {
-        fn new(name: &str) -> Far {
+        /// A far machine that `scratch`'s core reaches.
+        fn new(name: &str, scratch: &Scratch) -> Far {
             let state = tempfile::Builder::new().prefix("hf").tempdir_in("/tmp").unwrap();
-            let far = Far { state, session: format!("tt-far-{name}-{}", std::process::id()) };
+            let session = format!("tt-far-{name}-{}", std::process::id());
+            let hc = find_hc(&std::env::var("PATH").unwrap_or_default()).unwrap();
+            let _core =
+                tempest_hc::ScratchCore::watch_far(&hc, &session, state.path(), &scratch._core);
+            let far = Far { _core, state, session };
             let dir = far.state.path().display();
             std::fs::write(
                 far.state.path().join("link.sh"),
@@ -1302,17 +1287,6 @@ mod tests {
         }
     }
 
-    impl Drop for Far {
-        fn drop(&mut self) {
-            let session = &self.session;
-            let socket =
-                self.state.path().join("herdr-core").join(session).join(format!("{session}.sock"));
-            if let Ok(client) = HcClient::connect_socket(&socket) {
-                let _ = client.stop_server();
-            }
-        }
-    }
-
     #[test]
     fn a_terminal_on_a_machine_out_of_reach_waits_and_starts_once() {
         let Some(scratch) = Scratch::start("far") else {
@@ -1320,7 +1294,7 @@ mod tests {
             return;
         };
         let host = &scratch.host;
-        let far = Far::new("wait");
+        let far = Far::new("wait", &scratch);
         host.client().add_machine_via(&far.via(), "box", Some(&far.session)).unwrap();
         let connected = |host: &SessionHost| {
             host.client().machines().unwrap().first().is_some_and(tempest_hc::Machine::is_connected)
@@ -1549,7 +1523,7 @@ mod tests {
             return;
         };
         let host = &scratch.host;
-        let far = Far::new("off");
+        let far = Far::new("off", &scratch);
         host.client().add_machine_via(&far.via(), "box", Some(&far.session)).unwrap();
         let connected = |host: &SessionHost| {
             host.client()
@@ -1861,7 +1835,7 @@ mod tests {
             return;
         };
         let host = &scratch.host;
-        let far = Far::new("guard");
+        let far = Far::new("guard", &scratch);
         host.client().add_machine_via(&far.via(), "box", Some(&far.session)).unwrap();
         let deadline = Instant::now() + Duration::from_secs(20);
         while !host
@@ -1922,8 +1896,8 @@ mod tests {
             return;
         };
         let host = &scratch.host;
-        let far1 = Far::new("f1");
-        let far2 = Far::new("f2");
+        let far1 = Far::new("f1", &scratch);
+        let far2 = Far::new("f2", &scratch);
         let wait_connected = |host: &SessionHost, want_target: &str| {
             let deadline = Instant::now() + Duration::from_secs(20);
             while !host
@@ -2055,8 +2029,8 @@ mod tests {
             return;
         };
         let host = &scratch.host;
-        let far1 = Far::new("g1");
-        let far2 = Far::new("g2");
+        let far1 = Far::new("g1", &scratch);
+        let far2 = Far::new("g2", &scratch);
         let wait_connected = |client: &HcClient, want_target: &str| {
             let deadline = Instant::now() + Duration::from_secs(20);
             while !client
@@ -2243,8 +2217,8 @@ mod tests {
             return;
         };
         let host = &scratch.host;
-        let far1 = Far::new("h1");
-        let far2 = Far::new("h2");
+        let far1 = Far::new("h1", &scratch);
+        let far2 = Far::new("h2", &scratch);
         let wait_connected = |client: &HcClient, want_target: &str| {
             let deadline = Instant::now() + Duration::from_secs(20);
             while !client

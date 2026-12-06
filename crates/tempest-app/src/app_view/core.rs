@@ -373,6 +373,17 @@ pub(crate) struct AppCore {
         Arc<Mutex<HashMap<String, (u64, Box<dyn super::port_forwards::PortForwardHandle>)>>>,
     pub(super) port_forward_backend: Arc<dyn super::port_forwards::PortForwardBackend>,
     pub(super) port_forward_tracker: Arc<tempest_core::port_forward::ssh::TunnelProcessTracker>,
+    /// This Mac's ssh-agent forwarded to hosts (`agent_forwards.rs`); the
+    /// `ssh` processes are in `port_forward_tracker` too, so quitting ends them.
+    pub(super) agent_forwards: HashMap<String, super::agent_forwards::AgentForwardEntry>,
+    pub(super) agent_tunnels: super::agent_forwards::AgentTunnels,
+    pub(super) agent_forward_generation: u64,
+    pub(super) agent_forward_ssh: std::path::PathBuf,
+    /// This Mac's agent socket, in place of `SSH_AUTH_SOCK` (tests).
+    pub(super) agent_forward_local: Option<String>,
+    /// Whether the last look at herdr-core's machines answered: agent
+    /// forwards run only on what it has just said is connected.
+    pub(super) machines_verified: bool,
     pub(super) port_forward_start_cancels:
         HashMap<String, (u64, Arc<std::sync::atomic::AtomicBool>)>,
     pub(super) port_forward_stopping: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>,
@@ -663,6 +674,12 @@ impl AppCore {
             port_forward_tracker: Arc::new(
                 tempest_core::port_forward::ssh::TunnelProcessTracker::new(),
             ),
+            agent_forwards: HashMap::new(),
+            agent_tunnels: Default::default(),
+            agent_forward_generation: 0,
+            agent_forward_ssh: super::agent_forwards::default_ssh(),
+            agent_forward_local: None,
+            machines_verified: false,
             port_forward_start_cancels: HashMap::new(),
             port_forward_stopping: Arc::new(Mutex::new(Vec::new())),
             port_forward_waiters: HashMap::new(),
@@ -2087,16 +2104,42 @@ impl AppCore {
             }
             TerminalViewEvent::OpenUrl { url, in_pane: false } => cx.open_url(url),
             TerminalViewEvent::OpenUrl { url, in_pane: true } => {
-                if self.locate_terminal_in_any(worktree_path, terminal_id).is_some() {
-                    self.pages_to_show.push((
-                        worktree_path.to_owned(),
-                        terminal_id.to_owned(),
-                        url.clone(),
-                    ));
-                    cx.notify();
-                }
+                self.open_terminal_url_in_tab(worktree_path, Some(terminal_id), url, cx);
             }
         }
+    }
+
+    /// Route a URL clicked in a terminal (main pane or Run pane) to a new
+    /// browser tab in the window that owns it, falling back to the system
+    /// browser if no window can host a tab.
+    pub(super) fn open_terminal_url_in_tab(
+        &self,
+        worktree_path: &str,
+        terminal_id: Option<&str>,
+        url: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let tab_id = terminal_id.and_then(|id| {
+            self.locate_terminal_in_any(worktree_path, id).map(|(_, _, tab_id)| tab_id)
+        });
+        let target = tab_id
+            .as_deref()
+            .and_then(|id| self.window_owning_tab(id))
+            .or_else(|| self.window_for_worktree(worktree_path))
+            .or_else(|| self.active_or_first_window())
+            .map(|w| (w.handle, w.view.clone()));
+        let Some((handle, owner_view)) = target else {
+            cx.open_url(url);
+            return;
+        };
+        let url = url.to_owned();
+        cx.defer(move |cx| {
+            let _ = handle.update(cx, |_, window, cx| {
+                let _ = owner_view.update(cx, |app, cx| {
+                    app.open_url_from_terminal(tab_id.as_deref(), &url, window, cx);
+                });
+            });
+        });
     }
 
     // --- Finish loading (runs ONCE per process) ---

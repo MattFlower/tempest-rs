@@ -8,6 +8,7 @@
 //! worktrees never restarts one; a terminal that is not rendered costs
 //! parsing only.
 
+mod agent_forwards;
 mod agents;
 mod browser;
 mod chrome;
@@ -5112,6 +5113,10 @@ impl AppView {
 
     pub(crate) fn core_entity(&self) -> Entity<AppCore> {
         self.core.clone()
+    }
+
+    pub(crate) fn core_notice(&self, cx: &App) -> Option<String> {
+        self.core.read(cx).notice.clone()
     }
 }
 

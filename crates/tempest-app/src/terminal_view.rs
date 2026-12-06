@@ -50,6 +50,28 @@ struct GridLayout {
     line_height: Pixels,
 }
 
+/// A left-click that landed on a web address, remembered until mouse-up.
+#[derive(Clone, Debug)]
+struct PendingLink {
+    origin: Point<Pixels>,
+    url: String,
+}
+
+/// An open right-click menu in the terminal, with any web address under it.
+#[derive(Clone, Debug)]
+struct TerminalMenu {
+    position: Point<Pixels>,
+    link: Option<String>,
+}
+
+/// Small pointer movement (in logical pixels) that still counts as a click
+/// rather than the start of a text-selection drag.
+fn within_click_slop(a: Point<Pixels>, b: Point<Pixels>) -> bool {
+    let dx = f32::from(b.x - a.x);
+    let dy = f32::from(b.y - a.y);
+    dx * dx + dy * dy <= 16.0
+}
+
 fn button(button: MouseButton) -> Option<Button> {
     match button {
         MouseButton::Left => Some(Button::Left),
@@ -97,7 +119,8 @@ pub enum TerminalViewEvent {
     Exited(Option<u32>),
     /// The process has exited and the user pressed a key.
     CloseRequested,
-    /// A web address was clicked; with ⌘ held it is for a pane of ours.
+    /// A web address was clicked; `in_pane` opens it in a Tempest browser tab,
+    /// otherwise in the system default browser (⌥-click).
     OpenUrl {
         url: String,
         in_pane: bool,
@@ -137,6 +160,12 @@ pub struct TerminalView {
     layout: Rc<StdCell<Option<GridLayout>>>,
     /// A drag that is selecting text.
     selecting: bool,
+    /// Where a single-click selection began, until the pointer moves far
+    /// enough to start dragging (keeps tiny click jitter from cancelling a
+    /// link click).
+    drag_origin: Option<Point<Pixels>>,
+    /// A left-click that began on a web address, waiting for mouse-up.
+    pending_link: Option<PendingLink>,
     /// The button held down in a drag the program is being told about.
     reported_button: Option<Button>,
     last_reported_cell: Option<(u16, u16)>,
@@ -145,7 +174,7 @@ pub struct TerminalView {
     /// The cells of that address: a row, and the columns it runs between.
     link_under_pointer: Option<Vec<(u16, u16, u16)>>,
     /// Where the right-click menu is open, if it is.
-    menu: Option<Point<Pixels>>,
+    menu: Option<TerminalMenu>,
     scroll_remainder: f32,
     /// Text an input method is composing, not yet sent to the program.
     composing: Rc<RefCell<String>>,
@@ -237,6 +266,8 @@ impl TerminalView {
             exit_code: None,
             layout: Rc::default(),
             selecting: false,
+            drag_origin: None,
+            pending_link: None,
             reported_button: None,
             last_reported_cell: None,
             over_link: false,
@@ -276,9 +307,11 @@ impl TerminalView {
         self.menu.is_some()
     }
 
-    /// The right-click menu: copy, paste, find.
+    /// The right-click menu: link actions (when over a web address), copy,
+    /// paste, find.
     fn render_menu(&self, cx: &mut Context<Self>) -> Option<gpui_kit::AnyElement> {
-        let position = self.menu?;
+        let menu = self.menu.as_ref()?;
+        let position = menu.position;
         let can_copy = self.terminal.selection_text().is_some();
         let item = |id: &'static str, label: &'static str, keys: &'static str, enabled: bool| {
             div()
@@ -296,7 +329,7 @@ impl TerminalView {
                 .child(div().flex_1().child(label))
                 .child(div().text_color(theme::overlay()).child(keys))
         };
-        let list = div()
+        let mut list = div()
             .min_w(px(170.))
             .py_1()
             .rounded_lg()
@@ -308,7 +341,49 @@ impl TerminalView {
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                 this.menu = None;
                 cx.notify();
-            }))
+            }));
+        if let Some(url) = &menu.link {
+            let open_tab_url = url.clone();
+            let open_default_url = url.clone();
+            let copy_url = url.clone();
+            list = list
+                .child(
+                    item("terminal-menu-open-link-tab", "Open Link in Browser Tab", "", true)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.menu = None;
+                            cx.emit(TerminalViewEvent::OpenUrl {
+                                url: open_tab_url.clone(),
+                                in_pane: true,
+                            });
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    item(
+                        "terminal-menu-open-link-default",
+                        "Open Link in Default Browser",
+                        "⌥Click",
+                        true,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.menu = None;
+                        cx.emit(TerminalViewEvent::OpenUrl {
+                            url: open_default_url.clone(),
+                            in_pane: false,
+                        });
+                        cx.notify();
+                    })),
+                )
+                .child(item("terminal-menu-copy-link", "Copy Link", "", true).on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        this.menu = None;
+                        cx.write_to_clipboard(ClipboardItem::new_string(copy_url.clone()));
+                        cx.notify();
+                    }),
+                ))
+                .child(div().h(px(1.)).mx_2().my_1().bg(theme::surface1()));
+        }
+        let list = list
             .child(item("terminal-menu-copy", "Copy", "⌘C", can_copy).on_click(cx.listener(
                 |this, _, _, cx| {
                     this.menu = None;
@@ -521,6 +596,12 @@ impl TerminalView {
         }
     }
 
+    fn link_url_at(&self, position: Point<Pixels>) -> Option<String> {
+        self.terminal
+            .link_at(self.cell_at(position))
+            .filter(|url| url.starts_with("http://") || url.starts_with("https://"))
+    }
+
     fn report(&self, kind: MouseKind, position: Point<Pixels>, modifiers: Modifiers) -> bool {
         let cell = self.cell_at(position);
         self.terminal.report_mouse(mouse::MouseEvent {
@@ -532,17 +613,31 @@ impl TerminalView {
     }
 
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_link = None;
+        self.drag_origin = None;
         self.focus.focus(window, cx);
         let Some(button) = button(event.button) else {
             return;
         };
+        // A left-click on a web address opens it even when the program
+        // tracks the mouse (as full-screen TUIs and coding agents do).
+        if button == Button::Left
+            && event.click_count <= 1
+            && !event.modifiers.shift
+            && self.terminal.wants_mouse()
+            && let Some(url) = self.link_url_at(event.position)
+        {
+            self.pending_link = Some(PendingLink { origin: event.position, url });
+            return;
+        }
         if self.report(MouseKind::Press(button), event.position, event.modifiers) {
             self.reported_button = Some(button);
             return;
         }
         // A right-click the program did not want opens the menu.
         if button == Button::Right {
-            self.menu = Some(event.position);
+            let link = self.link_url_at(event.position);
+            self.menu = Some(TerminalMenu { position: event.position, link });
             cx.notify();
             return;
         }
@@ -559,6 +654,12 @@ impl TerminalView {
                 _ => SelectionKind::Lines,
             };
             self.terminal.start_selection(cell, kind);
+            if kind == SelectionKind::Cells {
+                self.drag_origin = Some(event.position);
+                self.pending_link = self
+                    .link_url_at(event.position)
+                    .map(|url| PendingLink { origin: event.position, url });
+            }
         }
         self.selecting = true;
         cx.notify();
@@ -567,10 +668,27 @@ impl TerminalView {
     fn mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
         if self.selecting {
             if event.pressed_button == Some(MouseButton::Left) {
+                if let Some(origin) = self.drag_origin {
+                    if within_click_slop(origin, event.position) {
+                        return;
+                    }
+                    self.drag_origin = None;
+                    self.pending_link = None;
+                }
                 self.terminal.update_selection(self.cell_at(event.position));
                 cx.notify();
             } else {
                 self.selecting = false;
+                self.drag_origin = None;
+                self.pending_link = None;
+            }
+            return;
+        }
+        if let Some(pending) = &self.pending_link {
+            if event.pressed_button != Some(MouseButton::Left)
+                || !within_click_slop(pending.origin, event.position)
+            {
+                self.pending_link = None;
             }
             return;
         }
@@ -595,22 +713,39 @@ impl TerminalView {
     }
 
     fn mouse_up(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(button) = self.reported_button.take() {
-            self.report(MouseKind::Release(button), event.position, event.modifiers);
+        if let Some(reported) = self.reported_button {
+            if button(event.button) == Some(reported) {
+                self.reported_button = None;
+                self.report(MouseKind::Release(reported), event.position, event.modifiers);
+            }
             return;
         }
+        if event.button != MouseButton::Left {
+            return;
+        }
+        let pending_link = self.pending_link.take();
+        self.drag_origin = None;
         if std::mem::take(&mut self.selecting) {
             // A click that selected nothing clears the selection, and
             // follows the address under it if there is one.
             if self.terminal.selection_text().is_none() {
                 self.terminal.clear_selection();
-                if let Some(url) = self.terminal.link_at(self.cell_at(event.position))
-                    && (url.starts_with("http://") || url.starts_with("https://"))
+                if let Some(pending) = pending_link
+                    && within_click_slop(pending.origin, event.position)
                 {
-                    cx.emit(TerminalViewEvent::OpenUrl { url, in_pane: event.modifiers.platform });
+                    cx.emit(TerminalViewEvent::OpenUrl {
+                        url: pending.url,
+                        in_pane: !event.modifiers.alt,
+                    });
                 }
             }
             cx.notify();
+            return;
+        }
+        if let Some(pending) = pending_link
+            && within_click_slop(pending.origin, event.position)
+        {
+            cx.emit(TerminalViewEvent::OpenUrl { url: pending.url, in_pane: !event.modifiers.alt });
         }
     }
 
@@ -1090,14 +1225,19 @@ impl EntityInputHandler for TerminalView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app_view::test_support::ClosesWindows;
     use gpui_kit::{TestAppContext, VisualTestContext};
     use tempest_term::SpawnOptions;
 
+    /// What the terminal tests get: the terminal, its view, the window's
+    /// context, and what closes the window (and so ends the program) when
+    /// the test is over.
+    type Running<'a> =
+        (Terminal, gpui_kit::Entity<TerminalView>, &'a mut VisualTestContext, ClosesWindows);
+
     /// A terminal running `cat -v`, which echoes what it receives with
     /// control characters made visible, in a focused test window.
-    fn cat_terminal(
-        cx: &mut TestAppContext,
-    ) -> (Terminal, gpui_kit::Entity<TerminalView>, &mut VisualTestContext) {
+    fn cat_terminal(cx: &mut TestAppContext) -> Running<'_> {
         // `-v` shows control characters as text, for the tests to see.
         terminal_running("cat -v", cx)
     }
@@ -1105,14 +1245,13 @@ mod tests {
     /// A terminal view on a program that repeats what it is sent. It is
     /// returned once the program is ready: sent sooner, text would be
     /// echoed by the terminal itself, or reach the program in pieces.
-    fn terminal_running<'a>(
-        program: &str,
-        cx: &'a mut TestAppContext,
-    ) -> (Terminal, gpui_kit::Entity<TerminalView>, &'a mut VisualTestContext) {
+    fn terminal_running<'a>(program: &str, cx: &'a mut TestAppContext) -> Running<'a> {
         cx.executor().allow_parking();
+        let windows = ClosesWindows::new(cx);
         let script = format!("stty -echo; printf 'ready\\n'; {program}");
         let options = SpawnOptions {
             command: vec!["/bin/sh".into(), "-c".into(), script],
+            cwd: Some(std::env::temp_dir()),
             ..Default::default()
         };
         let (terminal, events) = Terminal::spawn(options, TermSize::new(80, 24)).unwrap();
@@ -1123,7 +1262,7 @@ mod tests {
             view
         });
         wait_for(&terminal, cx, "ready");
-        (terminal, view, cx)
+        (terminal, view, cx, windows)
     }
 
     fn wait_for(terminal: &Terminal, cx: &mut VisualTestContext, needle: &str) {
@@ -1142,7 +1281,7 @@ mod tests {
 
     #[gpui_kit::test]
     fn typed_text_and_special_keys_reach_the_program(cx: &mut TestAppContext) {
-        let (terminal, _view, cx) = cat_terminal(cx);
+        let (terminal, _view, cx, _windows) = cat_terminal(cx);
         cx.simulate_input("hello");
         cx.simulate_keystrokes("enter");
         wait_for(&terminal, cx, "hello");
@@ -1166,6 +1305,7 @@ mod tests {
             command: vec!["/bin/sh".into(), "-c".into(), script.into()],
             ..Default::default()
         };
+        let _windows = ClosesWindows::new(cx);
         let (terminal, events) = Terminal::spawn(options, TermSize::new(80, 24)).unwrap();
         let handle = terminal.clone();
         let mut view = None;
@@ -1194,7 +1334,7 @@ mod tests {
     #[gpui_kit::test]
     fn the_search_bar_finds_text_and_keeps_its_keys_to_itself(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
-        let (terminal, view, cx) = cat_terminal(cx);
+        let (terminal, view, cx, _windows) = cat_terminal(cx);
         cx.simulate_input("alpha beta");
         cx.simulate_keystrokes("enter");
         wait_for(&terminal, cx, "beta");
@@ -1247,14 +1387,16 @@ mod tests {
     #[gpui_kit::test]
     fn a_right_click_opens_a_menu_that_pastes(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
-        let (terminal, view, cx) = cat_terminal(cx);
+        let (terminal, view, cx, _windows) = cat_terminal(cx);
         // With its line ending: the program is given whole lines.
         cx.write_to_clipboard(ClipboardItem::new_string("pasted-text\n".into()));
         let place = point(px(60.), px(60.));
         cx.simulate_mouse_down(place, MouseButton::Right, Modifiers::default());
         cx.simulate_mouse_up(place, MouseButton::Right, Modifiers::default());
         cx.run_until_parked();
-        view.read_with(cx, |view, _| assert_eq!(view.menu, Some(place)));
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.menu.as_ref().map(|menu| menu.position), Some(place));
+        });
         // The second item, a little below where the menu opened.
         cx.simulate_click(place + point(px(30.), px(44.)), Modifiers::default());
         cx.run_until_parked();
@@ -1266,7 +1408,7 @@ mod tests {
     fn composed_text_is_sent_only_when_committed(cx: &mut TestAppContext) {
         // Plain `cat`: with `-v`, a character whose bytes arrive in two
         // reads is shown as its bytes.
-        let (terminal, view, cx) = terminal_running("cat", cx);
+        let (terminal, view, cx, _windows) = terminal_running("cat", cx);
         // An input method marks text while the user composes...
         view.update_in(cx, |view, window, cx| {
             view.replace_and_mark_text_in_range(None, "nihon", None, window, cx);
@@ -1285,5 +1427,175 @@ mod tests {
         cx.simulate_keystrokes("enter");
         // Wide characters are laid out one per run.
         wait_for(&terminal, cx, "本");
+    }
+
+    fn cell_center(
+        view: &gpui_kit::Entity<TerminalView>,
+        cx: &mut VisualTestContext,
+        row: u16,
+        col: u16,
+    ) -> Point<Pixels> {
+        let layout = view.read_with(cx, |view, _| view.layout.get().expect("terminal painted"));
+        point(
+            layout.origin.x + layout.cell_width * (col as f32 + 0.5),
+            layout.origin.y + layout.line_height * (row as f32 + 0.5),
+        )
+    }
+
+    #[gpui_kit::test]
+    fn clicking_a_url_opens_in_pane_and_option_click_opens_externally(cx: &mut TestAppContext) {
+        let (terminal, view, cx, _windows) = cat_terminal(cx);
+        let opened: Rc<RefCell<Vec<(String, bool)>>> = Rc::default();
+        let seen = opened.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&view, move |_, event: &TerminalViewEvent, _| {
+                if let TerminalViewEvent::OpenUrl { url, in_pane } = event {
+                    seen.borrow_mut().push((url.clone(), *in_pane));
+                }
+            })
+            .detach();
+        });
+
+        // Print a URL on the next row after `ready`.
+        terminal.print("see https://example.com/docs here\r\n");
+        cx.run_until_parked();
+        let url_pos = cell_center(&view, cx, 1, 10);
+
+        // Plain click opens in a Tempest browser tab.
+        cx.simulate_click(url_pos, Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(*opened.borrow(), vec![("https://example.com/docs".to_owned(), true)]);
+        opened.borrow_mut().clear();
+
+        // Small pointer jitter during a click still opens the URL rather than
+        // starting a one-character selection.
+        cx.simulate_mouse_down(url_pos, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(
+            url_pos + point(px(2.), px(1.)),
+            Some(MouseButton::Left),
+            Modifiers::default(),
+        );
+        cx.simulate_mouse_up(
+            url_pos + point(px(2.), px(1.)),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        cx.run_until_parked();
+        assert_eq!(*opened.borrow(), vec![("https://example.com/docs".to_owned(), true)]);
+        opened.borrow_mut().clear();
+
+        // Dragging across the URL selects text and does not open it.
+        cx.simulate_mouse_down(url_pos, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(
+            url_pos + point(px(40.), px(0.)),
+            Some(MouseButton::Left),
+            Modifiers::default(),
+        );
+        cx.simulate_mouse_up(
+            url_pos + point(px(40.), px(0.)),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        cx.run_until_parked();
+        assert!(opened.borrow().is_empty(), "drag should select, not open URL");
+        assert!(terminal.selection_text().is_some());
+
+        // Option-click opens in the system default browser.
+        let option = Modifiers { alt: true, ..Modifiers::default() };
+        cx.simulate_click(url_pos, option);
+        cx.run_until_parked();
+        assert_eq!(*opened.borrow(), vec![("https://example.com/docs".to_owned(), false)]);
+        opened.borrow_mut().clear();
+
+        // Command-click also opens in a Tempest browser tab.
+        let cmd = Modifiers { platform: true, ..Modifiers::default() };
+        cx.simulate_click(url_pos, cmd);
+        cx.run_until_parked();
+        assert_eq!(*opened.borrow(), vec![("https://example.com/docs".to_owned(), true)]);
+    }
+
+    #[gpui_kit::test]
+    fn clicking_a_url_works_while_program_tracks_mouse(cx: &mut TestAppContext) {
+        let (terminal, view, cx, _windows) = cat_terminal(cx);
+        let opened: Rc<RefCell<Vec<(String, bool)>>> = Rc::default();
+        let seen = opened.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&view, move |_, event: &TerminalViewEvent, _| {
+                if let TerminalViewEvent::OpenUrl { url, in_pane } = event {
+                    seen.borrow_mut().push((url.clone(), *in_pane));
+                }
+            })
+            .detach();
+        });
+
+        // Turn on SGR mouse reporting as full-screen TUIs / coding agents do.
+        terminal.print("\x1b[?1000h\x1b[?1006h");
+        terminal.print("visit https://example.com/tui ok\r\n");
+        terminal.print("plain text without a link\r\n");
+        cx.run_until_parked();
+        assert!(terminal.wants_mouse());
+
+        let url_pos = cell_center(&view, cx, 1, 12);
+        let plain_pos = cell_center(&view, cx, 2, 2);
+
+        // Plain click on the URL opens in a browser tab without forwarding
+        // mouse reports to the program.
+        cx.simulate_click(url_pos, Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(*opened.borrow(), vec![("https://example.com/tui".to_owned(), true)]);
+        opened.borrow_mut().clear();
+
+        // Option-click on the URL opens in the default browser even in mouse mode.
+        cx.simulate_click(url_pos, Modifiers { alt: true, ..Modifiers::default() });
+        cx.run_until_parked();
+        assert_eq!(*opened.borrow(), vec![("https://example.com/tui".to_owned(), false)]);
+        opened.borrow_mut().clear();
+
+        // Pressing on a URL and dragging far off it cancels opening.
+        cx.simulate_mouse_down(url_pos, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(plain_pos, Some(MouseButton::Left), Modifiers::default());
+        cx.simulate_mouse_up(plain_pos, MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+        assert!(opened.borrow().is_empty(), "dragging off link should cancel click");
+
+        // Dragging along the same URL past the click threshold cancels opening.
+        let url_end = cell_center(&view, cx, 1, 24);
+        cx.simulate_mouse_down(url_pos, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(url_end, Some(MouseButton::Left), Modifiers::default());
+        cx.simulate_mouse_up(url_end, MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+        assert!(opened.borrow().is_empty(), "dragging along link should cancel click");
+
+        // Dragging off the URL and returning to it before release also cancels opening.
+        cx.simulate_mouse_down(url_pos, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(plain_pos, Some(MouseButton::Left), Modifiers::default());
+        cx.simulate_mouse_move(url_pos, Some(MouseButton::Left), Modifiers::default());
+        cx.simulate_mouse_up(url_pos, MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+        assert!(opened.borrow().is_empty(), "dragging off and back should cancel click");
+
+        // Clicking non-link text still reports SGR mouse events to the program.
+        cx.simulate_click(plain_pos, Modifiers::default());
+        cx.simulate_keystrokes("enter");
+        wait_for(&terminal, cx, "^[[<0;3;3M^[[<0;3;3m");
+        assert!(opened.borrow().is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn right_clicking_a_url_captures_link_in_menu(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (terminal, view, cx, _windows) = cat_terminal(cx);
+        terminal.print("open https://example.com/menu now\r\n");
+        cx.run_until_parked();
+
+        let url_pos = cell_center(&view, cx, 1, 10);
+        cx.simulate_mouse_down(url_pos, MouseButton::Right, Modifiers::default());
+        cx.simulate_mouse_up(url_pos, MouseButton::Right, Modifiers::default());
+        cx.run_until_parked();
+
+        view.read_with(cx, |view, _| {
+            let menu = view.menu.as_ref().expect("menu opened");
+            assert_eq!(menu.link.as_deref(), Some("https://example.com/menu"));
+        });
     }
 }

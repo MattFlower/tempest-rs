@@ -819,6 +819,20 @@ pub struct HostSettings {
     /// replacing the one in `config.json`'s `placement`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placement: Option<crate::placement::PlacementConfig>,
+    /// Whether this Mac's ssh-agent is forwarded to the host while it is
+    /// connected, so git there can use the keys here. Off until the user
+    /// says so: while it is on, anyone with root on the host can use them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub forward_agent: bool,
+    /// The exact `Machine.target` approved with `forward_agent`, as with
+    /// `forward_keys_target`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forward_agent_target: Option<String>,
+    /// Where programs on the host reach the forwarded agent, worked out
+    /// from the host's `$HOME` when forwarding was turned on, so that a
+    /// terminal started before the forward is up is given it too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forward_agent_socket: Option<String>,
 }
 
 /// The folders on other machines, kept in `hosts.json` beside the settings.
@@ -944,6 +958,73 @@ impl HostFolders {
         });
         if mismatch {
             self.set_forward_keys_for(machine, None, false);
+        }
+        mismatch
+    }
+
+    /// Whether this Mac's ssh-agent may be forwarded to `machine` at its
+    /// exact current SSH `target`.
+    pub fn forward_agent_for(&self, machine: &str, target: &str) -> bool {
+        self.forward_agent_socket_for(machine, target).is_some()
+    }
+
+    /// Where programs on `machine` reach this Mac's agent, when it may be
+    /// forwarded there at its exact current SSH `target`.
+    pub fn forward_agent_socket_for(&self, machine: &str, target: &str) -> Option<&str> {
+        if target.trim().is_empty() {
+            return None;
+        }
+        let settings = self.host_settings.get(machine)?;
+        (settings.forward_agent && settings.forward_agent_target.as_deref() == Some(target))
+            .then_some(settings.forward_agent_socket.as_deref())
+            .flatten()
+            .filter(|socket| crate::port_forward::agent::is_socket_path(socket))
+    }
+
+    /// Allow forwarding this Mac's ssh-agent to `machine`, bound to
+    /// `target`, with programs there reaching it at `socket`; or, with
+    /// `None`, stop it (clearing the target and the socket too).
+    pub fn set_forward_agent_for(&mut self, machine: &str, grant: Option<(&str, &str)>) {
+        if !is_machine_name(machine) {
+            return;
+        }
+        match grant {
+            Some((target, socket)) => {
+                let target = target.trim();
+                if target.is_empty() || !crate::port_forward::agent::is_socket_path(socket) {
+                    return;
+                }
+                let entry = self.host_settings.entry(machine.to_owned()).or_default();
+                entry.forward_agent = true;
+                entry.forward_agent_target = Some(target.to_owned());
+                entry.forward_agent_socket = Some(socket.to_owned());
+            }
+            None => {
+                if let Some(settings) = self.host_settings.get_mut(machine) {
+                    settings.forward_agent = false;
+                    settings.forward_agent_target = None;
+                    settings.forward_agent_socket = None;
+                    if *settings == HostSettings::default() {
+                        self.host_settings.remove(machine);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Stop forwarding the ssh-agent to `machine` if it was allowed for
+    /// another SSH target. Returns `true` if it was.
+    pub fn revoke_forward_agent_if_target_changed(
+        &mut self,
+        machine: &str,
+        current_target: &str,
+    ) -> bool {
+        let mismatch = self.host_settings.get(machine).is_some_and(|settings| {
+            settings.forward_agent
+                && settings.forward_agent_target.as_deref() != Some(current_target)
+        });
+        if mismatch {
+            self.set_forward_agent_for(machine, None);
         }
         mismatch
     }
@@ -2254,6 +2335,31 @@ mod tests {
             );
         }
         assert!(agent_command_with_prompt("unknown", false, &[], None, Some("hi")).is_none());
+    }
+
+    #[test]
+    fn forward_agent_is_bound_to_its_target_and_goes_with_the_machine() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path());
+        let sock = "/home/me/.local/share/tempest/ssh-agent/id-1.sock";
+        let mut folders = HostFolders::default();
+        assert!(!folders.forward_agent_for("vps", "vps.example"));
+        folders.set_forward_agent_for("vps", Some(("vps.example", "/tmp/elsewhere.sock")));
+        assert!(!folders.forward_agent_for("vps", "vps.example"), "only a link of ours");
+        folders.set_forward_agent_for("vps", Some(("vps.example", sock)));
+        assert_eq!(folders.forward_agent_socket_for("vps", "vps.example"), Some(sock));
+        assert!(!folders.forward_agent_for("vps", "other.example"));
+        assert!(!folders.forward_keys("vps"), "the two grants are apart");
+        folders.save(&paths).unwrap();
+        let mut loaded = HostFolders::load(&paths);
+        assert!(loaded.forward_agent_for("vps", "vps.example"));
+        assert!(!loaded.revoke_forward_agent_if_target_changed("vps", "vps.example"));
+        assert!(loaded.revoke_forward_agent_if_target_changed("vps", "other.example"));
+        assert!(!loaded.forward_agent_for("vps", "vps.example"));
+        assert!(loaded.host_settings.is_empty());
+        loaded.set_forward_agent_for("vps", Some(("vps.example", sock)));
+        loaded.remove_machine("vps");
+        assert!(!loaded.forward_agent_for("vps", "vps.example"));
     }
 
     #[test]

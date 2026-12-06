@@ -1,0 +1,485 @@
+//! What a sign-in to Linear leaves, where it is kept, and keeping it fresh.
+//!
+//! A sign-in is either OAuth tokens ("Connect with Linear") or a personal
+//! API key pasted into Settings → Linear. It is kept as one Keychain item,
+//! apart from agents' variables (so no agent is started with it), under a
+//! service of this channel's own (`tempest-linear`, or `tempest3-dev-linear`
+//! for a development build). With none kept, `LINEAR_API_KEY` in the
+//! environment is used, which suits the command line on a machine without
+//! the app.
+//!
+//! Linear rotates refresh tokens: the first refresh with one makes it
+//! useless. The app and every `tempest` process share the item, so a
+//! refresh happens only under an exclusive lock on `linear-auth.lock` in the
+//! data folder, after reading the item again: if another process refreshed
+//! in the meantime its tokens are used rather than refreshing twice.
+
+use std::fs::{self, OpenOptions};
+use std::io;
+#[cfg(unix)]
+use std::os::fd::AsRawFd;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use tempest_core::config::Paths;
+use tempest_core::secrets::{MacKeychain, SecretError, SecretStore};
+
+use crate::http::Endpoints;
+use crate::oauth;
+use crate::{Error, Result};
+
+/// The environment variable read when no sign-in is kept.
+pub const API_KEY_VAR: &str = "LINEAR_API_KEY";
+
+/// The Keychain account the sign-in is kept under.
+const KEYCHAIN_ACCOUNT: &str = "LINEAR_SIGN_IN";
+
+/// Refresh this long before a token runs out.
+const REFRESH_MARGIN_SECS: u64 = 5 * 60;
+
+pub(crate) fn now_secs() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// What is sent to Linear to say who is asking.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum Credentials {
+    /// From "Connect with Linear".
+    #[serde(rename = "oauth", rename_all = "camelCase")]
+    OAuth {
+        access_token: String,
+        refresh_token: String,
+        /// When the access token runs out, in seconds since 1970.
+        expires_at: u64,
+        /// What Linear granted, space-separated.
+        scope: String,
+    },
+    /// A personal API key.
+    #[serde(rename = "apiKey", rename_all = "camelCase")]
+    ApiKey { key: String },
+}
+
+impl std::fmt::Debug for Credentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Credentials::OAuth { expires_at, scope, .. } => f
+                .debug_struct("OAuth")
+                .field("expires_at", expires_at)
+                .field("scope", scope)
+                .finish_non_exhaustive(),
+            Credentials::ApiKey { .. } => f.debug_struct("ApiKey").finish_non_exhaustive(),
+        }
+    }
+}
+
+impl Credentials {
+    /// The `Authorization` header: `Bearer <token>` for OAuth, the key as
+    /// it is for a personal API key.
+    pub fn authorization(&self) -> String {
+        match self {
+            Credentials::OAuth { access_token, .. } => format!("Bearer {access_token}"),
+            Credentials::ApiKey { key } => key.clone(),
+        }
+    }
+
+    /// Whether the access token runs out within `margin` seconds of `now`.
+    pub fn expires_within(&self, now: u64, margin: u64) -> bool {
+        matches!(self, Credentials::OAuth { expires_at, .. } if *expires_at <= now + margin)
+    }
+}
+
+/// Who signed in, as Linear named them when they did.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Account {
+    pub name: String,
+    #[serde(default)]
+    pub email: String,
+    /// The workspace.
+    pub organization: String,
+    /// The workspace's part of Linear addresses (`linear.app/<urlKey>`).
+    #[serde(default)]
+    pub url_key: String,
+}
+
+/// The kept item.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Saved {
+    pub credentials: Credentials,
+    pub account: Option<Account>,
+}
+
+/// How Tempest is connected to Linear, for Settings and the command line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Connection {
+    NotConnected,
+    /// Through "Connect with Linear".
+    OAuth(Option<Account>),
+    /// Through a key pasted into Settings.
+    ApiKey(Option<Account>),
+    /// Through `LINEAR_API_KEY` in the environment.
+    Environment,
+}
+
+/// Where the sign-in is kept, and the lock refreshes take.
+pub trait CredentialStore: Send + Sync {
+    fn load(&self) -> Result<Option<Saved>>;
+    fn save(&self, saved: &Saved) -> Result<()>;
+    fn clear(&self) -> Result<()>;
+    /// Hold this while reading, refreshing and saving.
+    fn lock(&self) -> Result<Box<dyn Send>>;
+}
+
+/// The Keychain item, and `linear-auth.lock` in the data folder.
+pub struct KeychainStore {
+    keychain: MacKeychain,
+    lock_file: PathBuf,
+}
+
+impl KeychainStore {
+    /// This channel's item; `TEMPEST_KEYCHAIN_SERVICE` moves it, for tests
+    /// and smoke runs.
+    pub fn new(paths: &Paths) -> Self {
+        let service = match tempest_core::secrets::keychain_service_override() {
+            Some(service) => format!("{service}-linear"),
+            None => format!("{}-linear", tempest_core::config::default_dir_name()),
+        };
+        Self {
+            keychain: MacKeychain::new(service),
+            lock_file: paths.root().join("linear-auth.lock"),
+        }
+    }
+}
+
+fn store_error(error: SecretError) -> Error {
+    Error::Store(error.to_string())
+}
+
+impl CredentialStore for KeychainStore {
+    fn load(&self) -> Result<Option<Saved>> {
+        match self.keychain.get(KEYCHAIN_ACCOUNT) {
+            Ok(Some(text)) => serde_json::from_str(&text)
+                .map(Some)
+                .map_err(|error| Error::Store(format!("the kept sign-in is unreadable: {error}"))),
+            Ok(None) | Err(SecretError::Unsupported) => Ok(None),
+            Err(error) => Err(store_error(error)),
+        }
+    }
+
+    fn save(&self, saved: &Saved) -> Result<()> {
+        self.keychain.set(KEYCHAIN_ACCOUNT, &ascii_json(saved)?).map_err(store_error)
+    }
+
+    fn clear(&self) -> Result<()> {
+        self.keychain.delete(KEYCHAIN_ACCOUNT).map_err(store_error)
+    }
+
+    fn lock(&self) -> Result<Box<dyn Send>> {
+        FileLock::acquire(&self.lock_file).map(|lock| Box::new(lock) as Box<dyn Send>).map_err(
+            |error| Error::Store(format!("could not lock {}: {error}", self.lock_file.display())),
+        )
+    }
+}
+
+/// `saved` as JSON in ASCII only: anything else in a string (a name such as
+/// "José") is written `\u00e9`. `security` hands back a password holding
+/// other bytes in hexadecimal, which would make the item unreadable; the
+/// escapes read back as the same text.
+pub(crate) fn ascii_json(saved: &Saved) -> Result<String> {
+    let text = serde_json::to_string(saved).map_err(|error| Error::Store(error.to_string()))?;
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_ascii() {
+            out.push(c);
+        } else {
+            // Outside ASCII, a character can only be inside a JSON string.
+            let mut units = [0u16; 2];
+            for unit in c.encode_utf16(&mut units) {
+                out.push_str(&format!("\\u{unit:04x}"));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// An exclusive `flock` on a file, released when dropped.
+struct FileLock {
+    file: fs::File,
+}
+
+impl FileLock {
+    fn acquire(path: &Path) -> io::Result<Self> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let file =
+            OpenOptions::new().create(true).truncate(false).read(true).write(true).open(path)?;
+        #[cfg(unix)]
+        loop {
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+                break;
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+        Ok(Self { file })
+    }
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        unsafe {
+            libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
+/// A store in memory, for tests.
+#[derive(Default)]
+pub struct MemoryStore {
+    saved: Mutex<Option<Saved>>,
+    /// Whether the lock is held, and a wake-up for those waiting on it.
+    held: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl MemoryStore {
+    pub fn with(saved: Saved) -> Self {
+        Self { saved: Mutex::new(Some(saved)), held: Arc::default() }
+    }
+}
+
+/// Releases a [`MemoryStore`] lock when dropped.
+struct MemoryLock(Arc<(Mutex<bool>, Condvar)>);
+
+impl Drop for MemoryLock {
+    fn drop(&mut self) {
+        let (held, wake) = &*self.0;
+        *held.lock().unwrap() = false;
+        wake.notify_one();
+    }
+}
+
+impl CredentialStore for MemoryStore {
+    fn load(&self) -> Result<Option<Saved>> {
+        Ok(self.saved.lock().unwrap().clone())
+    }
+
+    fn save(&self, saved: &Saved) -> Result<()> {
+        *self.saved.lock().unwrap() = Some(saved.clone());
+        Ok(())
+    }
+
+    fn clear(&self) -> Result<()> {
+        *self.saved.lock().unwrap() = None;
+        Ok(())
+    }
+
+    fn lock(&self) -> Result<Box<dyn Send>> {
+        let (held, wake) = &*self.held;
+        let mut is_held = held.lock().unwrap();
+        while *is_held {
+            is_held = wake.wait(is_held).unwrap();
+        }
+        *is_held = true;
+        Ok(Box::new(MemoryLock(self.held.clone())))
+    }
+}
+
+/// The sign-in in use: where it is kept, and Linear's addresses for
+/// refreshing it.
+#[derive(Clone)]
+pub struct Auth {
+    store: Arc<dyn CredentialStore>,
+    endpoints: Endpoints,
+    client_id: String,
+    /// Whether `LINEAR_API_KEY` in the environment counts.
+    use_environment: bool,
+}
+
+impl std::fmt::Debug for Auth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Auth").field("endpoints", &self.endpoints).finish_non_exhaustive()
+    }
+}
+
+impl Auth {
+    /// This channel's kept sign-in, against Linear itself.
+    pub fn from_env() -> Self {
+        Self {
+            use_environment: true,
+            ..Self::new(Arc::new(KeychainStore::new(&Paths::from_env())), Endpoints::default())
+        }
+    }
+
+    /// A sign-in kept in `store`, against `endpoints`. `LINEAR_API_KEY` in
+    /// the environment is used only by [`Auth::from_env`].
+    pub fn new(store: Arc<dyn CredentialStore>, endpoints: Endpoints) -> Self {
+        Self { store, endpoints, client_id: oauth::CLIENT_ID.to_owned(), use_environment: false }
+    }
+
+    pub fn endpoints(&self) -> &Endpoints {
+        &self.endpoints
+    }
+
+    fn environment_key(&self) -> Option<String> {
+        if !self.use_environment {
+            return None;
+        }
+        std::env::var(API_KEY_VAR)
+            .ok()
+            .map(|key| key.trim().to_owned())
+            .filter(|key| !key.is_empty())
+    }
+
+    /// How Tempest is connected, without asking Linear.
+    pub fn connection(&self) -> Result<Connection> {
+        Ok(match self.store.load()? {
+            Some(Saved { credentials: Credentials::OAuth { .. }, account }) => {
+                Connection::OAuth(account)
+            }
+            Some(Saved { credentials: Credentials::ApiKey { .. }, account }) => {
+                Connection::ApiKey(account)
+            }
+            None if self.environment_key().is_some() => Connection::Environment,
+            None => Connection::NotConnected,
+        })
+    }
+
+    /// Credentials to send now, refreshed first if they are about to run out.
+    pub fn current(&self) -> Result<Credentials> {
+        match self.store.load()? {
+            Some(saved) if saved.credentials.expires_within(now_secs(), REFRESH_MARGIN_SECS) => {
+                self.refresh(&saved.credentials)
+            }
+            Some(saved) => Ok(saved.credentials),
+            None => match self.environment_key() {
+                Some(key) => Ok(Credentials::ApiKey { key }),
+                None => Err(Error::NotConnected),
+            },
+        }
+    }
+
+    /// Linear refused `used`: refresh if it was an OAuth token (it may have
+    /// been revoked or run out early), or say the key is no good.
+    pub fn after_refusal(&self, used: &Credentials, detail: &str) -> Result<Credentials> {
+        match used {
+            Credentials::OAuth { .. } => self.refresh(used),
+            Credentials::ApiKey { .. } => Err(Error::SignInExpired(detail.to_owned())),
+        }
+    }
+
+    /// Refresh `stale`, unless another process already has.
+    fn refresh(&self, stale: &Credentials) -> Result<Credentials> {
+        let _lock = self.store.lock()?;
+        let Some(saved) = self.store.load()? else {
+            return Err(Error::NotConnected);
+        };
+        if &saved.credentials != stale
+            && !saved.credentials.expires_within(now_secs(), REFRESH_MARGIN_SECS)
+        {
+            return Ok(saved.credentials);
+        }
+        let Credentials::OAuth { refresh_token, .. } = &saved.credentials else {
+            return Ok(saved.credentials);
+        };
+        let fresh = oauth::refresh(&self.endpoints, &self.client_id, refresh_token)?;
+        self.store.save(&Saved { credentials: fresh.clone(), account: saved.account })?;
+        Ok(fresh)
+    }
+
+    /// Keep a new sign-in, replacing any before it. A replaced OAuth
+    /// sign-in is revoked at Linear first (as [`Auth::disconnect`] does). If
+    /// Linear cannot be told, the current sign-in is kept and the error says
+    /// so, rather than leaving it active at Linear with nothing in Tempest
+    /// that could revoke it later; new OAuth tokens that were not kept are
+    /// revoked in turn, if Linear can be told.
+    pub fn save(&self, credentials: Credentials, account: Option<Account>) -> Result<()> {
+        let _lock = self.store.lock()?;
+        if let Some(Saved { credentials: old @ Credentials::OAuth { .. }, .. }) =
+            self.store.load()?
+            && old != credentials
+            && let Credentials::OAuth { refresh_token, .. } = &old
+            && let Err(error) = oauth::revoke(&self.endpoints, refresh_token, "refresh_token")
+        {
+            if let Credentials::OAuth { refresh_token: new, .. } = &credentials {
+                let _ = oauth::revoke(&self.endpoints, new, "refresh_token");
+            }
+            return Err(Error::NotReplaced(error.to_string()));
+        }
+        self.store.save(&Saved { credentials, account })
+    }
+
+    /// Revoke an OAuth sign-in at Linear, then forget it. If Linear cannot
+    /// be told, the sign-in is kept and the error says so: forgetting it
+    /// would leave Tempest authorized at Linear with nothing here to revoke
+    /// it with. A personal API key is only forgotten (it is revoked in
+    /// Linear's own settings).
+    pub fn disconnect(&self) -> Result<()> {
+        let _lock = self.store.lock()?;
+        if let Some(Saved { credentials: Credentials::OAuth { refresh_token, .. }, .. }) =
+            self.store.load()?
+        {
+            oauth::revoke(&self.endpoints, &refresh_token, "refresh_token")
+                .map_err(|error| Error::NotRevoked(error.to_string()))?;
+        }
+        self.store.clear()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn credentials_round_trip_and_hide_secrets() {
+        let saved = Saved {
+            credentials: Credentials::OAuth {
+                access_token: "AT".into(),
+                refresh_token: "RT".into(),
+                expires_at: 100,
+                scope: "read".into(),
+            },
+            account: Some(Account {
+                name: "Matt".into(),
+                email: "m@example.com".into(),
+                organization: "Acme".into(),
+                url_key: "acme".into(),
+            }),
+        };
+        let text = serde_json::to_string(&saved).unwrap();
+        assert!(text.contains(r#""kind":"oauth""#), "{text}");
+        assert!(!text.contains('\n'));
+        assert_eq!(serde_json::from_str::<Saved>(&text).unwrap(), saved);
+        // Kept in ASCII, so the Keychain hands it back as it was.
+        let named = Saved {
+            account: Some(Account { name: "José 😀".into(), ..saved.account.clone().unwrap() }),
+            ..saved.clone()
+        };
+        let kept = ascii_json(&named).unwrap();
+        assert!(kept.is_ascii(), "{kept}");
+        assert!(kept.contains(r"Jos\u00e9 \ud83d\ude00"), "{kept}");
+        assert_eq!(serde_json::from_str::<Saved>(&kept).unwrap(), named);
+
+        let shown = format!("{saved:?}");
+        assert!(!shown.contains("AT") && !shown.contains("RT"), "{shown}");
+
+        assert_eq!(saved.credentials.authorization(), "Bearer AT");
+        assert_eq!(Credentials::ApiKey { key: "lin_api_x".into() }.authorization(), "lin_api_x");
+        assert!(saved.credentials.expires_within(50, 60));
+        assert!(!saved.credentials.expires_within(10, 60));
+    }
+
+    #[test]
+    fn not_connected_without_a_sign_in() {
+        let auth = Auth::new(Arc::new(MemoryStore::default()), Endpoints::at("http://127.0.0.1:1"));
+        assert_eq!(auth.connection().unwrap(), Connection::NotConnected);
+        assert_eq!(auth.current().unwrap_err(), Error::NotConnected);
+    }
+}

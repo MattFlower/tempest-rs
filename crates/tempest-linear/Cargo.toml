@@ -1,0 +1,30 @@
+[package]
+name = "tempest-linear"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+doctest = false
+
+[features]
+# `fake`: a stand-in Linear on loopback, for other crates' tests.
+test-support = []
+
+[dependencies]
+base64 = "0.22.1"
+libc = "0.2.191"
+ring = "0.17.14"
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+tempest-core = { path = "../tempest-core" }
+thiserror = "2.0.21"
+# HTTPS to Linear: rustls with ring (as the rest of the workspace), and the
+# system's certificate trust, so a company proxy's own root is accepted.
+ureq = { version = "3.3.0", default-features = false, features = ["rustls-no-provider", "platform-verifier", "json"] }
+form_urlencoded = "1.2.3"
+
+[dev-dependencies]
+tempest-linear = { path = ".", features = ["test-support"] }

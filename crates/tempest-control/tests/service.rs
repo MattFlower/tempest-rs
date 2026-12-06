@@ -1536,6 +1536,41 @@ exit 1
     assert_eq!(linked.title, "Fix login timeout");
     let store = tempest_core::issue::IssueLinkStore::load(&Paths::new(&data));
     assert_eq!(store.get(&issue_created.worktree.path), Some(linked));
+
+    // 3. Create from Linear issue TEM-9 through the stand-in Linear: the
+    //    worktree is named from its identifier and the branch is Linear's.
+    let linear = tempest_linear::fake::FakeLinear::start();
+    linear.accept_api_key("lin_api_test");
+    linear.add_issue(tempest_linear::fake::issue_json(
+        "TEM-9",
+        "New session from Linear Ticket",
+        "Add an option.",
+        "matt/tem-9-new-session",
+    ));
+    let store =
+        tempest_linear::credentials::MemoryStore::with(tempest_linear::credentials::Saved {
+            credentials: tempest_linear::Credentials::ApiKey { key: "lin_api_test".into() },
+            account: None,
+        });
+    let auth = tempest_linear::Auth::new(std::sync::Arc::new(store), linear.endpoints.clone());
+    let mut ctrl = scratch.control(None);
+    ctrl.set_linear_provider(tempest_linear::LinearIssueProvider::new(
+        tempest_linear::LinearClient::new(auth),
+    ));
+    let linear_created = ctrl
+        .create_worktree(tempest_control::types::CreateWorktreeParams {
+            from_issue: Some("tem-9".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(linear_created.worktree.name, "tem-9-new-session-from-linear-ticket");
+    assert_eq!(
+        run_git(Path::new(&linear_created.worktree.path), &["rev-parse", "--abbrev-ref", "HEAD"]),
+        "matt/tem-9-new-session"
+    );
+    let linked = linear_created.issue.as_ref().expect("Linear issue linked");
+    assert_eq!(linked.label(), "TEM-9");
+    assert_eq!(linked.source, tempest_core::issue::IssueSource::Linear);
 }
 
 #[test]

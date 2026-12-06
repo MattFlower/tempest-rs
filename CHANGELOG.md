@@ -13,6 +13,8 @@ here. `PORTING.md` has the full account of what was carried over and how.
 
 ### Added
 
+- **Replace across files right inside Find in Files.** Click the disclosure arrow beside the Find in Files (`⌘⇧F`) search box — or run **Replace in Files** (`⌘⌥F`) from the command palette — to open the replace bar. Plain searches replace literally and regular expression searches expand capture groups (`$1`, `${name}`, and `$$` for a literal `$`) using the same Match Case (`Aa`) and Regular Expression (`.*`) options as search. Every result previews the original and resulting line before anything is written, with checkboxes to include or leave out individual matches or whole files, **Replace** on a single match, **Replace File** on one file, and **Replace All** with a confirmation showing the exact match and file counts. Replacements run off the main thread with live progress and **Cancel**, re-verify each file on disk before writing atomically while preserving permissions, line endings, trailing newlines, and UTF-8 / UTF-16 BOM encodings, and skip binary files, unsupported encodings, changed files, and symlinks pointing outside the worktree (reporting each skipped file and reason). Open unmodified editors reload automatically across all windows, open editors with unsaved changes update in memory as an undoable buffer edit without touching disk, overlapping replaces on the same worktree in another window are refused, and one-click **Undo** puts files back (refusing any file changed since; backups are kept for 7 days, up to 20 recent replaces). Local worktrees only (refused on SSH host folders alongside Find in Files).
+
 ### Fixed
 
 ### Changed

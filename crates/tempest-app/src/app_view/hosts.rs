@@ -127,7 +127,7 @@ const HOST_ITEMS: [(&str, PaneTabKind, bool); 11] = [
 ];
 
 /// The commands that are still local-only on a host folder.
-const LOCAL_ONLY: [&str; 12] = [
+const LOCAL_ONLY: [&str; 13] = [
     "session-panel.toggle",
     "open-repo-in-browser",
     "view-pr-in-browser",
@@ -137,6 +137,7 @@ const LOCAL_ONLY: [&str; 12] = [
     "run-script",
     "run-pane.toggle",
     "find-in-files",
+    "replace-in-files",
     "open-plan",
     "open-workspace-claude-settings",
     "fan-out.start",
@@ -3201,6 +3202,10 @@ mod tests {
             // What is still local-only is refused, and says so.
             app.run_command("find-in-files", window, cx);
             assert!(app.notice.as_deref().is_some_and(|notice| notice.contains("another machine")));
+            app.notice = None;
+            app.run_command("replace-in-files", window, cx);
+            assert!(app.notice.as_deref().is_some_and(|notice| notice.contains("another machine")));
+            assert!(app.find.is_none());
             app.notice = None;
             app.run_command("run-script", window, cx);
             assert!(app.notice.is_some());

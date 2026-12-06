@@ -1837,12 +1837,17 @@ impl EditorView {
         self.last_view_state.clone()
     }
 
-    #[cfg(test)]
-    pub(crate) fn text_for_test(&self, cx: &gpui_kit::App) -> Option<String> {
+    /// Current document text if the editor has finished loading.
+    pub(crate) fn ready_text(&self, cx: &gpui_kit::App) -> Option<String> {
         match &self.content {
             Content::Ready(state) => Some(state.read(cx).value().to_string()),
             _ => None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn text_for_test(&self, cx: &gpui_kit::App) -> Option<String> {
+        self.ready_text(cx)
     }
 
     #[cfg(test)]
@@ -2677,6 +2682,17 @@ impl EditorView {
             let (start, end) = (new_start.min(new_end), new_start.max(new_end));
             state.set_selected_range_with_direction(start..end, live_reversed && start < end, cx);
         });
+    }
+
+    /// Apply a Find & Replace edit directly to this editor's buffer as one
+    /// undoable step, leaving the file unsaved and never touching disk.
+    pub(crate) fn apply_replaced_text(
+        &mut self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_server_text(text, window, cx);
     }
 
     /// Put in the editor a text a language server's change has made of

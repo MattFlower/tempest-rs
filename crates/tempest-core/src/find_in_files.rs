@@ -2,11 +2,26 @@
 
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use serde_json::Value;
 
 use crate::config::PathResolver;
 use crate::file_tree::DEFAULT_IGNORED_DIRS;
+
+mod replace;
+
+pub use replace::{
+    CompiledQuery, EditorDirtyWatch, FileReplaceTarget, FileSearchGroup, LinePreview,
+    LineReplaceTarget, MAX_LINES_PER_FILE, MAX_REPLACE_FILE_BYTES, REPLACE_BACKUP_MAX_AGE_SECS,
+    REPLACE_BACKUP_MAX_COUNT, ReplaceBackupFile, ReplaceBackupManifest, ReplaceOptions,
+    ReplaceProgress, ReplaceSummary, ReplacedFile, SearchLine, SearchWithSnapshots, SkipReason,
+    SkippedFile, SplitLine, TextEncoding, UndoSummary, apply_replace_in_memory,
+    apply_replace_with_progress, decode_text, encode_text, list_replace_backups,
+    prune_replace_backups, replace_backup_retention_rule, resolve_contained_path,
+    search_with_snapshots, sha256_hex, split_lines_preserving_endings, undo_replace_batch,
+};
 
 /// How many matches a search returns before it is cut short.
 pub const MAX_RESULTS: usize = 500;
@@ -88,6 +103,16 @@ pub fn parse_matches(output: &str, max_results: usize) -> SearchResult {
 
 /// Search a worktree. Blocks until ripgrep is done; run it off the main thread.
 pub fn search(worktree: &Path, query: &Query, resolver: &PathResolver) -> SearchResult {
+    search_with_cancel(worktree, query, resolver, &AtomicBool::new(false))
+}
+
+/// Search a worktree, aborting and killing ripgrep promptly if `cancel` is set.
+pub fn search_with_cancel(
+    worktree: &Path,
+    query: &Query,
+    resolver: &PathResolver,
+    cancel: &AtomicBool,
+) -> SearchResult {
     if query.text.trim().is_empty() {
         return SearchResult::default();
     }
@@ -109,17 +134,88 @@ pub fn search(worktree: &Path, query: &Query, resolver: &PathResolver) -> Search
     for dir in DEFAULT_IGNORED_DIRS {
         command.args(["--glob", &format!("!{dir}")]);
     }
-    command.arg("--").arg(&query.text).arg(worktree).stdin(Stdio::null());
-    let output = match command.output() {
-        Ok(output) => output,
+    command
+        .arg("--")
+        .arg(&query.text)
+        .arg(worktree)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = match command.spawn() {
+        Ok(child) => child,
         Err(error) => return SearchResult::failed(error.to_string()),
     };
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let hit_limit = std::sync::Arc::new(AtomicBool::new(false));
+    let hit_limit_reader = hit_limit.clone();
+    let stdout_thread = std::thread::spawn(move || {
+        use std::io::{BufRead as _, BufReader};
+        let mut out = String::new();
+        let mut match_lines = 0usize;
+        if let Some(pipe) = stdout_pipe.take() {
+            let mut reader = BufReader::new(pipe);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        if line.contains("\"type\":\"match\"") {
+                            match_lines += 1;
+                        }
+                        out.push_str(&line);
+                        if match_lines > MAX_RESULTS {
+                            hit_limit_reader.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        out
+    });
+    let stderr_thread = std::thread::spawn(move || {
+        use std::io::Read as _;
+        let mut buf = Vec::new();
+        if let Some(ref mut pipe) = stderr_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = stdout_thread.join();
+            let _ = stderr_thread.join();
+            return SearchResult::default();
+        }
+        if hit_limit.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            break;
+        }
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_thread.join();
+                let _ = stderr_thread.join();
+                return SearchResult::failed(error.to_string());
+            }
+        }
+    }
+    let stdout = stdout_thread.join().unwrap_or_default();
+    let stderr = stderr_thread.join().unwrap_or_default();
+    let stderr = String::from_utf8_lossy(&stderr);
     if stderr.to_lowercase().contains("regex parse error") {
         let first = stderr.lines().find(|line| !line.trim().is_empty()).unwrap_or("Invalid regex");
         return SearchResult::failed(format!("Invalid regex: {}", first.trim()));
     }
-    parse_matches(&String::from_utf8_lossy(&output.stdout), MAX_RESULTS)
+    parse_matches(&stdout, MAX_RESULTS)
 }
 
 #[cfg(test)]

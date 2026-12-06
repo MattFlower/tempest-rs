@@ -4931,6 +4931,7 @@ impl AppCore {
         // Scripts started in the old directory cannot follow a rename; end
         // them and withdraw their banners instead of leaving an orphan pane.
         self.forget_run_pane(old_path, cx);
+        self.replace_undos.remove(old_path);
         if let Some(tree) = self.trees.remove(old_path) {
             self.trees.insert(new_path.to_owned(), tree);
         }
@@ -5814,6 +5815,7 @@ impl AppCore {
 
     /// Drop everything held for a worktree, ending its terminals.
     pub(super) fn forget_worktree(&mut self, path: &str, cx: &mut Context<Self>) {
+        self.replace_undos.remove(path);
         if let Some(tree) = self.trees.remove(path) {
             for tab in tree.all_panes().into_iter().flat_map(|p| p.tabs.iter()) {
                 if tab.kind == tempest_core::types::PaneTabKind::Browser {

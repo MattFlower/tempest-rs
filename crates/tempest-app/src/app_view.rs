@@ -151,6 +151,7 @@ pub(crate) const AVAILABLE_COMMANDS: &[&str] = &[
     "open-settings",
     "run-pane.toggle",
     "find-in-files",
+    "replace-in-files",
     "vcs-view",
     "vcs.refresh",
     "vcs.add-comment",
@@ -1931,6 +1932,7 @@ impl AppView {
             }
             "run-pane.toggle" => self.toggle_run_pane(cx),
             "find-in-files" => self.toggle_find(window, cx),
+            "replace-in-files" => self.toggle_replace(window, cx),
             "vcs-view" if self.selected.is_none() => {}
             // Out of PR Review or the Worktree Manager into a VCS view
             // it was hiding: that is the view asked for, so it stays.

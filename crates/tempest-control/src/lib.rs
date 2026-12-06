@@ -16,6 +16,7 @@ pub mod mcp;
 pub mod old_names;
 pub mod placement;
 pub mod resolve;
+pub mod review;
 pub mod schedule;
 pub mod service;
 pub mod text;

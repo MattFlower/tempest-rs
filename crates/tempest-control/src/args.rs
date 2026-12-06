@@ -5,6 +5,7 @@ use tempest_core::agents::PermissionMode;
 use tempest_core::browser::console::ConsoleFilter;
 use tempest_core::browser::protocol::{CaptureRect, NavigateTarget};
 use tempest_core::browser::snapshot::is_valid_ref;
+use tempest_core::pr::understanding::ReviewAgentKind;
 use tempest_core::schedule::{
     ScheduleCadence, ScheduledAgent, parse_calendar_interval, parse_hhmm, parse_weekly_spec,
 };
@@ -82,6 +83,21 @@ pub enum Command {
     SessionsList,
     SessionsStop {
         id: Option<String>,
+        all: bool,
+    },
+    /// Review the change in a worktree before a pull request.
+    Review {
+        base: Option<String>,
+        worktree: Option<String>,
+        request: Option<String>,
+        request_file: Option<String>,
+        agents: Vec<ReviewAgentKind>,
+        /// Also list what the review withheld.
+        all: bool,
+    },
+    /// Show a review that was run earlier.
+    ReviewShow {
+        id: String,
         all: bool,
     },
     RunFanOut {
@@ -890,6 +906,74 @@ pub fn parse(args: &[String]) -> Result<Parsed, ArgError> {
             "Unknown agent command '{}'. Expected: launch, list, send, reply, read, inbox, wait, whoami",
             verb.unwrap_or_default()
         )),
+
+        ("review", Some("show")) => {
+            let mut flags = parse_flags(rest, &[Flag("all", None, false), JSON])?;
+            let json = flags.has("json");
+            let Some(id) = flags.positionals.first().cloned() else {
+                return Err(ArgError {
+                    message: "Usage: tempest review show <review-id> [--all] [--json]".into(),
+                    json,
+                });
+            };
+            no_extra(&flags.positionals[1..], json)?;
+            done(Command::ReviewShow { id, all: flags.has("all") }, json)
+        }
+        ("review", _) => {
+            let spec = [
+                Flag("base", Some('b'), true),
+                Flag("worktree", Some('w'), true),
+                Flag("request", None, true),
+                Flag("request-file", None, true),
+                Flag("agent", Some('a'), true),
+                Flag("all", None, false),
+                JSON,
+            ];
+            // No verb: everything after `review` is an option.
+            let mut flags = parse_flags(&args[1..], &spec)?;
+            let json = flags.has("json");
+            no_extra(&flags.positionals, json)?;
+            let request = flags.take("request");
+            let request_file = flags.take("request-file");
+            if request.is_some() && request_file.is_some() {
+                return Err(ArgError {
+                    message: "Give the request with --request or --request-file, not both.".into(),
+                    json,
+                });
+            }
+            let mut agents = Vec::new();
+            for raw in flags.take_all("agent") {
+                let name = raw.trim().to_ascii_lowercase();
+                let Some(agent) = ReviewAgentKind::ALL.into_iter().find(|agent| {
+                    agent.as_str() == name || (name == "agy" && agent.as_str() == "antigravity")
+                }) else {
+                    return Err(ArgError {
+                        message: format!(
+                            "'{raw}' cannot review. Expected: claude, codex, antigravity"
+                        ),
+                        json,
+                    });
+                };
+                agents.push(agent);
+            }
+            if agents.len() > 2 {
+                return Err(ArgError {
+                    message: "A review has two reviewers: give --agent at most twice.".into(),
+                    json,
+                });
+            }
+            done(
+                Command::Review {
+                    base: flags.take("base"),
+                    worktree: flags.take("worktree"),
+                    request,
+                    request_file,
+                    agents,
+                    all: flags.has("all"),
+                },
+                json,
+            )
+        }
 
         ("run", Some("fan-out")) => {
             let spec = [
@@ -2033,6 +2117,45 @@ mod tests {
         assert!(run("agent read --json").unwrap_err().json);
         assert!(!run("agent read").unwrap_err().json);
         assert!(run("agent launch --json gemini").unwrap_err().json);
+    }
+
+    #[test]
+    fn review_commands() {
+        assert_eq!(
+            command("review"),
+            Command::Review {
+                base: None,
+                worktree: None,
+                request: None,
+                request_file: None,
+                agents: vec![],
+                all: false,
+            }
+        );
+        assert_eq!(
+            command("review --base develop -w /repo --request-file - --agent codex -a agy --all"),
+            Command::Review {
+                base: Some("develop".into()),
+                worktree: Some("/repo".into()),
+                request: None,
+                request_file: Some("-".into()),
+                agents: vec![ReviewAgentKind::Codex, ReviewAgentKind::Antigravity],
+                all: true,
+            }
+        );
+        assert_eq!(
+            command("review show cr-1 --all"),
+            Command::ReviewShow { id: "cr-1".into(), all: true }
+        );
+        for bad in [
+            "review --agent pi",
+            "review -a claude -a codex -a claude",
+            "review --request a --request-file b",
+            "review everything",
+            "review show",
+        ] {
+            assert!(run(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

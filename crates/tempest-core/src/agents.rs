@@ -26,7 +26,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::config::{
-    AppConfig, McpToolConfig, PathResolver, Paths, ResolveError, home_dir, write_atomic,
+    AppConfig, ChangeReviewMode, McpToolConfig, PathResolver, Paths, ResolveError, home_dir,
+    write_atomic,
 };
 use crate::secrets::SecretStore;
 
@@ -983,9 +984,12 @@ impl<'a> AgentLauncher<'a> {
     }
 
     /// The MCP server to give an agent, unless the user has switched every
-    /// tool off.
+    /// tool off, Change Review included.
     fn mcp(&self) -> Option<&'a Path> {
-        self.mcp_binary.filter(|_| McpToolConfig::any_enabled(self.config.mcp_tools.as_ref()))
+        self.mcp_binary.filter(|_| {
+            McpToolConfig::any_enabled(self.config.mcp_tools.as_ref())
+                || self.config.change_review != Some(ChangeReviewMode::Off)
+        })
     }
 
     fn binary(&self, name: &str, configured: &Option<String>) -> Result<String, ResolveError> {
@@ -1744,7 +1748,13 @@ mod tests {
         let codex = launcher.codex(&LaunchParams::default()).unwrap();
         assert!(!codex.mcp_active && !shell_line(&codex).contains("mcp_servers"));
 
+        // Change Review is a tool too: with the rest off it is still served.
         fixture.config.mcp_tools = Some(McpToolConfig::all_disabled());
+        let launcher = AgentLauncher { mcp_binary: Some(Path::new(TEMPEST)), ..fixture.launcher() };
+        let claude = launcher.claude(&LaunchParams::default()).unwrap();
+        assert!(claude.mcp_active && shell_line(&claude).contains("--mcp-config"));
+
+        fixture.config.change_review = Some(ChangeReviewMode::Off);
         let launcher = AgentLauncher { mcp_binary: Some(Path::new(TEMPEST)), ..fixture.launcher() };
         let claude = launcher.claude(&LaunchParams::default()).unwrap();
         assert!(!claude.mcp_active && !shell_line(&claude).contains("--mcp-config"));

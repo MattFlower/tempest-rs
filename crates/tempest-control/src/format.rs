@@ -1,5 +1,6 @@
 //! What the `tempest` command line prints when `--json` is not given.
 
+use tempest_core::change_review::{Finding, ReviewReport, Tier, WithheldAs, page};
 use tempest_core::schedule::{RunRecord, ScheduleTarget};
 
 use crate::schedule::{
@@ -425,6 +426,114 @@ pub fn fan_out_run(run: &FanOutRun) -> String {
                 ));
             }
         }
+    }
+    lines.join("\n")
+}
+
+fn plural(count: usize, one: &str, many: &str) -> String {
+    format!("{count} {}", if count == 1 { one } else { many })
+}
+
+fn review_finding(lines: &mut Vec<String>, finding: &Finding) {
+    let place = if finding.line > 0 {
+        format!("{}:{}", finding.file, finding.line)
+    } else {
+        finding.file.clone()
+    };
+    lines.push(format!(
+        "  {} [{}] {place} — {}",
+        finding.id,
+        finding.severity.as_str(),
+        finding.title
+    ));
+    for line in finding.failure_scenario.lines() {
+        lines.push(format!("     {line}"));
+    }
+    if !finding.rule.is_empty() {
+        lines.push(format!("     Rule: {}", finding.rule));
+    }
+    let by = finding.reviewers.join(" and ");
+    lines.push(format!("     {}", page::found_by(finding, &by)));
+    if let Some(check) = finding.check.as_ref().filter(|_| finding.tier == Tier::Ask) {
+        let quote = page::asked_about(check).0.split_whitespace().collect::<Vec<_>>().join(" ");
+        lines.push(format!("     \"{quote}\""));
+        lines.push(format!("     {}", page::written_at(check)));
+    }
+}
+
+/// A change review as the author reads it: what to fix, what to ask
+/// about first, and a count of the rest. `all` lists the rest too.
+pub fn change_review(report: &ReviewReport, all: bool) -> String {
+    let short = |sha: &str| sha.chars().take(8).collect::<String>();
+    let reviewers: Vec<String> = report
+        .reviewers
+        .iter()
+        .map(|run| match &run.error {
+            Some(_) => format!("{} (did not finish)", run.agent),
+            None => run.agent.clone(),
+        })
+        .collect();
+    let mut lines = vec![
+        format!(
+            "Change review {}: {}, +{} -{} against {} ({})",
+            report.id,
+            plural(report.files_changed, "file", "files"),
+            report.additions,
+            report.deletions,
+            report.base_name,
+            short(&report.base)
+        ),
+        format!("Reviewers: {}", reviewers.join(", ")),
+    ];
+    let fix: Vec<&Finding> = report.in_tier(Tier::Fix).collect();
+    let ask: Vec<&Finding> = report.in_tier(Tier::Ask).collect();
+    if fix.is_empty() && ask.is_empty() {
+        lines.push(String::new());
+        // One reviewer finding nothing is half a review.
+        lines.push(if report.reviewers.iter().any(|run| run.error.is_some()) {
+            "No findings from the one reviewer that finished. Review again for a full review."
+                .to_owned()
+        } else {
+            "No findings. Nothing here needs fixing before a pull request.".to_owned()
+        });
+    }
+    if !fix.is_empty() {
+        lines.push(String::new());
+        lines.push(format!("Fix ({}): {}", fix.len(), page::FIX));
+        fix.iter().for_each(|finding| review_finding(&mut lines, finding));
+    }
+    if !ask.is_empty() {
+        lines.push(String::new());
+        lines.push(format!("Ask first ({}): {}", ask.len(), page::ASK));
+        ask.iter().for_each(|finding| review_finding(&mut lines, finding));
+    }
+    let counts = report.withheld_counts();
+    if !counts.is_empty() {
+        lines.push(String::new());
+        // What could not be confirmed is unconfirmed, not unimportant.
+        let cut = counts
+            .iter()
+            .any(|(kind, _)| matches!(kind, WithheldAs::Unconfirmed | WithheldAs::BesideChange));
+        if all {
+            lines.push(
+                "Withheld: minor, pre-existing, not part of this change, or not confirmed."
+                    .to_owned(),
+            );
+            report.in_tier(Tier::Withheld).for_each(|finding| review_finding(&mut lines, finding));
+        } else {
+            let counts: Vec<String> =
+                counts.iter().map(|(kind, count)| format!("{count} {}", kind.label())).collect();
+            lines.push(format!(
+                "Not shown: {}. {}`tempest review show {} --all` lists them.",
+                counts.join(", "),
+                if cut { "" } else { "Nothing there needs doing; " },
+                report.id
+            ));
+        }
+    }
+    if !report.notes.is_empty() {
+        lines.push(String::new());
+        lines.extend(report.notes.iter().map(|note| format!("Note: {note}")));
     }
     lines.join("\n")
 }

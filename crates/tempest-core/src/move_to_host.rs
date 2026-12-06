@@ -2999,7 +2999,7 @@ def publish_no_clobber(leaf_fd, tmp_name, tmp_dev, tmp_ino, filename, want_sha):
     try:
         os.link(tmp_name, filename, src_dir_fd=leaf_fd, dst_dir_fd=leaf_fd)
     except FileExistsError:
-        safe_unlink_owned(leaf_fd, tmp_name, tmp_dev, tmp_ino)
+        unlinked = safe_unlink_owned(leaf_fd, tmp_name, tmp_dev, tmp_ino)
         try:
             efd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=leaf_fd)
         except OSError as e:
@@ -3011,6 +3011,8 @@ def publish_no_clobber(leaf_fd, tmp_name, tmp_dev, tmp_ino, filename, want_sha):
             got = sha256_fd(efd)
             if got == want_sha:
                 os.fchmod(efd, 0o600)
+                if not unlinked:
+                    die(44, "existing identical transcript verified, but could not remove staged temp file")
                 return
             die(43, "a different transcript already exists at destination")
         finally:
@@ -5319,6 +5321,33 @@ mod tests {
             Some(44),
             "post-link unlink PermissionError must never mask exit 44, got {:?}",
             String::from_utf8_lossy(&perm_mask_status.stderr)
+        );
+        let _ = fs::remove_file(&target.full_path);
+        let _ = fs::remove_file(leaf_dir.join(perm_tmp));
+
+        // Idempotent retry (`FileExistsError` with pre-existing identical destination) where
+        // `os.unlink` raises PermissionError MUST ALSO exit 44 (never reporting silent success
+        // while leaving the private staged temp file behind)!
+        fs::write(&target.full_path, payload).unwrap();
+        fs::write(leaf_dir.join(perm_tmp), payload).unwrap();
+        let perm_eexist_status = Command::new("python3")
+            .args([
+                "-c",
+                unlink_perm_runner,
+                REMOTE_TRANSCRIPT_HELPER_PY,
+                &target.remote_home,
+                &target.rel_dir,
+                perm_tmp,
+                &target.filename,
+                &sha256_hex(payload),
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            perm_eexist_status.status.code(),
+            Some(44),
+            "idempotent retry with unlink PermissionError must exit 44 (never 0), got {:?}",
+            String::from_utf8_lossy(&perm_eexist_status.stderr)
         );
         let _ = fs::remove_file(&target.full_path);
         let _ = fs::remove_file(leaf_dir.join(perm_tmp));

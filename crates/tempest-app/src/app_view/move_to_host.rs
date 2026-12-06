@@ -1997,7 +1997,7 @@ impl AppView {
                         approved_wip: approved_wip.as_ref(),
                     })?;
 
-                    let setup = move_to_host::setup_host_worktree(
+                    let mut setup = move_to_host::setup_host_worktree(
                         &runner,
                         &binding.host_repo,
                         &shared_remote.host_name,
@@ -2058,6 +2058,23 @@ impl AppView {
                                         transcript_artifact: artifact,
                                     })
                                 };
+                            if setup.host_common_dir_id.is_none() {
+                                let common_id = move_to_host::host_git_common_dir_identity(
+                                    &runner,
+                                    &binding.host_repo,
+                                )
+                                .map_err(|e| {
+                                    make_tx_err(
+                                        format!(
+                                            "Could not verify repository identity on {} before transcript transfer: {e}",
+                                            binding.machine
+                                        ),
+                                        false,
+                                        None,
+                                    )
+                                })?;
+                                setup.host_common_dir_id = Some(common_id);
+                            }
                             let Some(approved_dest) = approved_transcript_dest.as_deref() else {
                                 return Err(make_tx_err(
                                     "Approved host transcript destination was missing; review the refreshed preflight."

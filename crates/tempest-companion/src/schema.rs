@@ -6,7 +6,7 @@ use serde_json::{Map, Value, json};
 
 use crate::api::{
     AgentList, ChallengeReply, ErrorReply, Event, Hello, PairReply, PairRequest, PairingCode,
-    SessionReply, SessionRequest, WorktreeList,
+    SessionReply, SessionRequest, TerminalList, WorktreeList,
 };
 
 /// The whole `/v1` API: each request and reply type in `$defs`, and which
@@ -17,6 +17,7 @@ pub fn v1() -> Value {
     generator.subschema_for::<Hello>();
     generator.subschema_for::<WorktreeList>();
     generator.subschema_for::<AgentList>();
+    generator.subschema_for::<TerminalList>();
     generator.subschema_for::<Event>();
     generator.subschema_for::<ErrorReply>();
     generator.subschema_for::<PairingCode>();
@@ -34,6 +35,7 @@ pub fn v1() -> Value {
             "GET /v1/hello": { "reply": "#/$defs/Hello", "auth": false },
             "GET /v1/worktrees": { "reply": "#/$defs/WorktreeList", "auth": true },
             "GET /v1/agents": { "reply": "#/$defs/AgentList", "auth": true },
+            "GET /v1/terminals": { "reply": "#/$defs/TerminalList", "auth": true },
             "GET /v1/events": {
                 "websocket": true,
                 "message": "#/$defs/Event",

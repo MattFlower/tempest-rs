@@ -1,19 +1,26 @@
 //! What herdr-core says about Tempest's terminals, turned into the
-//! phone's terms: agents with a status, and worktrees with a summary.
+//! phone's terms: agents and terminals with a status, and worktrees with a
+//! summary.
 //!
 //! This is where labels are read, so that no phone ever reads them. The
 //! rules are the app's (`app_view/agents.rs`): the status word and turns
 //! go through `Activity::from_report`, a status the hook could only leave
-//! in the labels counts a turn as the app counts it, and a terminal on an
-//! SSH host belongs only to a folder on that same host.
+//! in the labels counts a turn as the app counts it, a terminal on an SSH
+//! host belongs only to a folder on that same host, and a worktree's dot is
+//! `Activity::summary` over its running terminals that report one. Which
+//! terminals have a tab is what the Session Manager says, from the tabs the
+//! app saves (`session-state.json`).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
 
 use serde_json::Value;
-use tempest_core::attention::Activity;
+use tempest_core::attention::{Activity, reports_needing_input};
+use tempest_core::hosts::{HostFolder, HostFolders};
+use tempest_core::session_state::SessionState;
 use tempest_hc::{HcEvent, HcTerminal, labels};
 
-use crate::api::{Agent, AgentKind, AgentStatus, Worktree};
+use crate::api::{Agent, AgentKind, AgentStatus, Placement, Terminal, Worktree};
 
 /// A worktree Tempest knows, before its summary is worked out.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -23,6 +30,120 @@ pub struct KnownWorktree {
     pub path: String,
     pub repo_id: String,
     pub repo_name: String,
+    /// Its repository's path on this Mac; empty for a folder on a host.
+    pub repo_path: String,
+    /// The machine, for a folder on an SSH host.
+    pub host: Option<String>,
+}
+
+impl KnownWorktree {
+    /// A folder on an SSH host, where the sidebar lists it: a working copy
+    /// of a repository there that is the same project as one of `local`
+    /// goes with that repository; one of any other repository there goes
+    /// under that repository, in its machine's section; a plain folder
+    /// goes straight under its machine.
+    pub fn of_host_folder(
+        folder: &HostFolder,
+        hosts: &HostFolders,
+        local: &[KnownWorktree],
+    ) -> Option<KnownWorktree> {
+        let path = tempest_core::hosts::host_path(&folder.machine, &folder.path)?;
+        let repo = folder.repo.as_deref().and_then(|repo| hosts.repo_at(&folder.machine, repo));
+        let linked = repo.and_then(|repo| {
+            let here = repo.local_repo.as_deref()?;
+            local.iter().find(|worktree| worktree.repo_path == here)
+        });
+        let (repo_id, repo_name) = match (linked, repo) {
+            (Some(here), _) => (here.repo_id.clone(), here.repo_name.clone()),
+            (None, Some(repo)) => {
+                (tempest_core::hosts::host_path(&repo.machine, &repo.path)?, repo.name.clone())
+            }
+            (None, None) => (format!("ssh://{}", folder.machine), folder.machine.clone()),
+        };
+        Some(KnownWorktree {
+            id: path.clone(),
+            name: folder.name.clone(),
+            path,
+            repo_id,
+            repo_name,
+            repo_path: String::new(),
+            host: Some(folder.machine.clone()),
+        })
+    }
+}
+
+/// One tab the app saved.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SavedTab {
+    pub label: String,
+    /// The worktree it was saved under, when it says.
+    pub worktree: Option<String>,
+}
+
+/// What the app saved of its tabs: which terminals a tab shows, and what
+/// the tab is called. Detached windows count as much as the main one. Only
+/// tabs Tempest would restore count: those of a local worktree whose
+/// directory is gone do not.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SavedTabs {
+    /// By the terminal id it shows.
+    pub tabs: HashMap<String, SavedTab>,
+    /// Worktrees hidden from the sidebar.
+    pub hidden: HashSet<String>,
+}
+
+impl SavedTabs {
+    /// Read the app's `session-state.json`. With no file the app has saved
+    /// no tabs; a file that cannot be read, or that a later Tempest wrote,
+    /// gives `None`. Only reads: the file is the app's, and is never moved
+    /// or rewritten from here.
+    pub fn read(file: &Path) -> Option<SavedTabs> {
+        let bytes = match std::fs::read(file) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Some(SavedTabs::default());
+            }
+            Err(_) => return None,
+        };
+        let mut state: SessionState = serde_json::from_slice(&bytes).ok()?;
+        if state.is_too_new() {
+            return None;
+        }
+        state.drop_missing_worktrees();
+        Some(SavedTabs::of(&state))
+    }
+
+    pub fn of(state: &SessionState) -> SavedTabs {
+        let trees =
+            state.worktrees.iter().map(|(path, worktree)| (Some(path), &worktree.pane_tree)).chain(
+                state.windows.iter().flatten().filter_map(|window| {
+                    Some((window.worktree_path.as_ref(), window.pane_tree.as_ref()?))
+                }),
+            );
+        let tabs = trees
+            .flat_map(|(worktree, tree)| tree.tabs().into_iter().map(move |tab| (worktree, tab)))
+            .filter_map(|(worktree, tab)| {
+                let saved = SavedTab { label: tab.label.clone(), worktree: worktree.cloned() };
+                Some((tab.terminal_id.clone()?, saved))
+            })
+            .collect();
+        let hidden = state.hidden_worktree_paths.iter().flatten().cloned().collect();
+        SavedTabs { tabs, hidden }
+    }
+
+    /// The tab that shows terminal `id` of `worktree`. A terminal on
+    /// another machine is shown only by a tab of its own host folder; a
+    /// local tab never shows it, as in the app, where a remote terminal
+    /// never stands in for a local tab with the same id.
+    fn showing(&self, id: &str, worktree: &str, remote: bool) -> Option<&SavedTab> {
+        let tab = self.tabs.get(id)?;
+        let fits = if remote {
+            tab.worktree.as_deref() == Some(worktree)
+        } else {
+            !tab.worktree.as_deref().is_some_and(tempest_core::hosts::is_host_path)
+        };
+        fits.then_some(tab)
+    }
 }
 
 /// One terminal as last heard, with what only a watcher can know.
@@ -34,13 +155,37 @@ struct Tracked {
     extra_turns: u64,
     /// When the hook last left a status in the labels.
     labelled_at: u64,
+    /// Whether it has reported a status since it started, which stays true
+    /// once its current report is gone (it exited, or the core lost it).
+    reported: bool,
 }
 
 impl Tracked {
     fn new(terminal: HcTerminal) -> Tracked {
         let labelled_at = terminal.labelled_state().map_or(0, |(at, _)| at);
-        Tracked { terminal, extra_turns: 0, labelled_at }
+        let reported = terminal.reported_state().is_some() || terminal.turn > 0;
+        Tracked { terminal, extra_turns: 0, labelled_at, reported }
     }
+}
+
+/// What agents and plain terminals have alike.
+struct Common {
+    id: String,
+    kind: String,
+    /// The saved tab's label, else the one given at launch.
+    label: Option<String>,
+    status: AgentStatus,
+    reports_status: bool,
+    /// What a running terminal reports now, for its worktree's dot.
+    dot: Option<Activity>,
+    status_since: Option<u64>,
+    exit_code: Option<i32>,
+    worktree_path: String,
+    worktree_id: Option<String>,
+    worktree_name: Option<String>,
+    host: Option<String>,
+    created_at: Option<u64>,
+    placement: Option<Placement>,
 }
 
 #[derive(Default)]
@@ -48,24 +193,73 @@ pub struct Model {
     /// By herdr-core address (`t7`, or `host/t7` on another machine).
     terminals: HashMap<String, Tracked>,
     worktrees: Vec<KnownWorktree>,
+    /// What `hosts.json` says of other machines.
+    hosts: HostFolders,
+    /// Its folders as worktrees, placed as the sidebar places them.
+    host_folders: Vec<KnownWorktree>,
+    /// `None` until read, or when the app's file could not be.
+    tabs: Option<SavedTabs>,
 }
 
 impl Model {
     /// Start again from a fresh listing.
     pub fn replace(&mut self, terminals: Vec<HcTerminal>) {
+        let was = std::mem::take(&mut self.terminals);
         self.terminals = terminals
             .into_iter()
-            .map(|terminal| (terminal.address.clone(), Tracked::new(terminal)))
+            .map(|terminal| {
+                let mut tracked = Tracked::new(terminal);
+                if let Some(old) = was.get(&tracked.terminal.address)
+                    && old.terminal.created_ms == tracked.terminal.created_ms
+                {
+                    tracked.reported |= old.reported;
+                }
+                (tracked.terminal.address.clone(), tracked)
+            })
             .collect();
     }
 
     pub fn set_worktrees(&mut self, worktrees: Vec<KnownWorktree>) {
         self.worktrees = worktrees;
+        self.place_host_folders();
+    }
+
+    pub fn set_host_folders(&mut self, hosts: HostFolders) {
+        self.hosts = hosts;
+        self.place_host_folders();
+    }
+
+    fn place_host_folders(&mut self) {
+        self.host_folders = self
+            .hosts
+            .folders
+            .iter()
+            .filter_map(|folder| {
+                KnownWorktree::of_host_folder(folder, &self.hosts, &self.worktrees)
+            })
+            .collect();
+    }
+
+    pub fn set_tabs(&mut self, tabs: Option<SavedTabs>) {
+        self.tabs = tabs;
+    }
+
+    fn known(&self) -> impl Iterator<Item = &KnownWorktree> {
+        self.worktrees.iter().chain(&self.host_folders)
     }
 
     /// Apply one change herdr-core announced. `now` stamps a status
     /// change, since the event does not carry its time.
     pub fn apply(&mut self, event: &HcEvent, now: u64) {
+        self.apply_event(event, now);
+        if let Some(tracked) =
+            event.terminal.as_deref().and_then(|address| self.terminals.get_mut(address))
+        {
+            tracked.reported |= tracked.terminal.reported_state().is_some();
+        }
+    }
+
+    fn apply_event(&mut self, event: &HcEvent, now: u64) {
         let Some(address) = event.terminal.as_deref() else {
             return;
         };
@@ -133,15 +327,15 @@ impl Model {
         }
     }
 
-    /// Every agent, by id. Where two terminals carry one id, the live one
-    /// wins, then the newer.
-    pub fn agents(&self) -> BTreeMap<String, Agent> {
-        let mut chosen: BTreeMap<String, (&Tracked, Agent)> = BTreeMap::new();
+    /// One of each id, from `make`: where two terminals carry one id, the
+    /// live one wins, then the newer.
+    fn choose<T>(&self, make: impl Fn(&Tracked) -> Option<(String, T)>) -> BTreeMap<String, T> {
+        let mut chosen: BTreeMap<String, (&Tracked, T)> = BTreeMap::new();
         for tracked in self.terminals.values() {
-            let Some(agent) = self.agent(tracked) else {
+            let Some((id, item)) = make(tracked) else {
                 continue;
             };
-            let better = match chosen.get(&agent.id) {
+            let better = match chosen.get(&id) {
                 None => true,
                 Some((other, _)) => {
                     let key = |t: &Tracked| (t.terminal.is_live(), t.terminal.created_ms);
@@ -149,20 +343,58 @@ impl Model {
                 }
             };
             if better {
-                chosen.insert(agent.id.clone(), (tracked, agent));
+                chosen.insert(id, (tracked, item));
             }
         }
-        chosen.into_iter().map(|(id, (_, agent))| (id, agent)).collect()
+        chosen.into_iter().map(|(id, (_, item))| (id, item)).collect()
     }
 
-    fn agent(&self, tracked: &Tracked) -> Option<Agent> {
+    /// Every agent, by id.
+    pub fn agents(&self) -> BTreeMap<String, Agent> {
+        self.view().agents
+    }
+
+    /// Every terminal that runs no coding agent, by id.
+    pub fn plain_terminals(&self) -> BTreeMap<String, Terminal> {
+        self.view().terminals
+    }
+
+    /// What the phone sees: agents and plain terminals, one of each id
+    /// across both, and the worktrees with their summaries.
+    pub fn view(&self) -> View {
+        let chosen = self.choose(|tracked| {
+            let common = self.common(tracked)?;
+            let id = common.id.clone();
+            let dot = common.dot.map(|activity| {
+                (common.worktree_path.clone(), activity, reports_needing_input(&common.kind))
+            });
+            let entry = match tempest_control::types::AgentKind::parse(&common.kind) {
+                Some(kind) => Entry::Agent(self.agent(tracked, common, kind)),
+                None => Entry::Terminal(Self::plain_terminal(common)),
+            };
+            Some((id, (entry, dot)))
+        });
+        let mut agents = BTreeMap::new();
+        let mut terminals = BTreeMap::new();
+        let mut dots = Vec::new();
+        for (id, (entry, dot)) in chosen {
+            match entry {
+                Entry::Agent(agent) => drop(agents.insert(id, agent)),
+                Entry::Terminal(terminal) => drop(terminals.insert(id, terminal)),
+            }
+            dots.extend(dot);
+        }
+        let worktrees = self.worktrees(&agents, &dots);
+        View { agents, terminals, worktrees }
+    }
+
+    fn common(&self, tracked: &Tracked) -> Option<Common> {
         let terminal = &tracked.terminal;
         let label = |key: &str| terminal.labels.get(key).filter(|value| !value.is_empty());
         if label(labels::OWNER).map(String::as_str) != Some("1") {
             return None;
         }
         let id = label(labels::TERMINAL)?.clone();
-        let kind = tempest_control::types::AgentKind::parse(label(labels::KIND)?)?;
         let worktree_path = label(labels::WORKTREE).cloned().unwrap_or_default();
         // A terminal on another machine belongs to a folder on that machine
         // or to nothing.
@@ -176,19 +408,17 @@ impl Model {
             }
             None => None,
         };
-        let reported = terminal.reported_state();
+        let seen = label(labels::SEEN).and_then(|seen| seen.parse().ok()).unwrap_or(0);
+        let activity = Activity::from_report(
+            terminal.reported_state(),
+            terminal.turn + tracked.extra_turns,
+            seen,
+        );
         let status = if !terminal.is_live() {
             AgentStatus::Exited
         } else {
-            let seen = label(labels::SEEN).and_then(|seen| seen.parse().ok()).unwrap_or(0);
-            match Activity::from_report(reported, terminal.turn + tracked.extra_turns, seen) {
-                Some(Activity::NeedsInput) => AgentStatus::NeedsInput,
-                Some(Activity::Working) => AgentStatus::Working,
-                Some(Activity::DoneUnseen) => AgentStatus::FinishedUnseen,
-                Some(Activity::Idle) | None => AgentStatus::Idle,
-            }
+            activity.map_or(AgentStatus::Idle, AgentStatus::of)
         };
-        let needs = (status == AgentStatus::NeedsInput).then(|| self.needs(tracked)).flatten();
         let labelled_is_later = terminal.labelled_state().is_some_and(|(at, _)| {
             terminal.status.is_none() || at > terminal.status_ms.unwrap_or(0)
         });
@@ -197,23 +427,85 @@ impl Model {
         } else {
             terminal.status_ms
         };
-        let worktree = self.worktrees.iter().find(|worktree| worktree.path == worktree_path);
-        Some(Agent {
-            id,
-            kind: AgentKind::of(kind),
-            label: label(labels::LABEL).cloned().unwrap_or_else(|| kind.default_label().to_owned()),
+        let worktree = self.known().find(|worktree| worktree.path == worktree_path);
+        let saved = self.tabs.as_ref();
+        // A saved tab shows a local terminal again only while it runs: on
+        // opening, Tempest gives a tab whose terminal has ended a new one.
+        let tab = saved.and_then(|tabs| tabs.showing(&id, &worktree_path, host.is_some()));
+        let placement = saved.map(|_| {
+            if tab.is_some() && (host.is_some() || terminal.is_live()) {
+                Placement::InTab
+            } else if terminal.is_live() && worktree.is_some() {
+                Placement::NoTab
+            } else {
+                Placement::Orphaned
+            }
+        });
+        let tab_label = tab.map(|tab| &tab.label).filter(|label| !label.trim().is_empty()).cloned();
+        Some(Common {
+            kind: label(labels::KIND).cloned().unwrap_or_default(),
+            label: tab_label.or_else(|| label(labels::LABEL).cloned()),
             status,
-            needs,
+            reports_status: tracked.reported || activity.is_some(),
+            dot: activity.filter(|_| terminal.is_live()),
             status_since,
+            exit_code: terminal.exit_code.filter(|_| !terminal.is_live()),
             worktree_id: worktree.map(|worktree| worktree.id.clone()),
             worktree_name: worktree.map(|worktree| worktree.name.clone()).or_else(|| {
                 worktree_path.rsplit('/').find(|part| !part.is_empty()).map(str::to_owned)
             }),
             worktree_path,
             host,
-            parent_id: label(labels::PARENT).cloned(),
             created_at: Some(terminal.created_ms).filter(|ms| *ms > 0),
+            placement,
+            id,
         })
+    }
+
+    fn agent(
+        &self,
+        tracked: &Tracked,
+        common: Common,
+        kind: tempest_control::types::AgentKind,
+    ) -> Agent {
+        let needs =
+            (common.status == AgentStatus::NeedsInput).then(|| self.needs(tracked)).flatten();
+        let parent = tracked.terminal.labels.get(labels::PARENT).filter(|value| !value.is_empty());
+        Agent {
+            id: common.id,
+            kind: AgentKind::of(kind),
+            label: common.label.unwrap_or_else(|| kind.default_label().to_owned()),
+            status: common.status,
+            needs,
+            status_since: common.status_since,
+            worktree_path: common.worktree_path,
+            worktree_id: common.worktree_id,
+            worktree_name: common.worktree_name,
+            host: common.host,
+            parent_id: parent.cloned(),
+            created_at: common.created_at,
+            placement: common.placement,
+            exit_code: common.exit_code,
+            reports_status: Some(common.reports_status),
+        }
+    }
+
+    fn plain_terminal(common: Common) -> Terminal {
+        Terminal {
+            id: common.id,
+            kind: if common.kind.is_empty() { "shell".to_owned() } else { common.kind },
+            label: common.label.unwrap_or_else(|| "Shell".to_owned()),
+            status: common.status,
+            reports_status: common.reports_status,
+            status_since: common.status_since,
+            exit_code: common.exit_code,
+            worktree_path: common.worktree_path,
+            worktree_id: common.worktree_id,
+            worktree_name: common.worktree_name,
+            host: common.host,
+            created_at: common.created_at,
+            placement: common.placement,
+        }
     }
 
     /// What a blocked agent waits on, from whichever report is the later.
@@ -230,11 +522,16 @@ impl Model {
         if labelled_is_later { labelled } else { own }.filter(|kind| !kind.is_empty())
     }
 
-    /// The worktrees, each with one status for its agents
-    /// (`AgentStatus::urgency`).
-    pub fn worktrees(&self, agents: &BTreeMap<String, Agent>) -> Vec<Worktree> {
-        self.worktrees
-            .iter()
+    /// The worktrees and host folders, each with its agents' summary
+    /// (`status`) and the dot the sidebar gives it (`dot`):
+    /// `Activity::summary` over what its running terminals report now.
+    fn worktrees(
+        &self,
+        agents: &BTreeMap<String, Agent>,
+        dots: &[(String, Activity, bool)],
+    ) -> Vec<Worktree> {
+        let hidden = self.tabs.as_ref().map(|tabs| &tabs.hidden);
+        self.known()
             .map(|known| Worktree {
                 id: known.id.clone(),
                 name: known.name.clone(),
@@ -246,9 +543,29 @@ impl Model {
                     .filter(|agent| agent.worktree_path == known.path)
                     .min_by_key(|agent| agent.status.urgency(agent.kind))
                     .map(|agent| agent.status),
+                dot: Activity::summary(
+                    dots.iter()
+                        .filter(|(path, ..)| *path == known.path)
+                        .map(|(_, activity, asks)| (*activity, *asks)),
+                )
+                .map(AgentStatus::of),
+                host: known.host.clone(),
+                hidden: hidden.is_some_and(|hidden| hidden.contains(&known.path)),
             })
             .collect()
     }
+}
+
+/// What the phone sees of the core, worked out at once.
+pub struct View {
+    pub agents: BTreeMap<String, Agent>,
+    pub terminals: BTreeMap<String, Terminal>,
+    pub worktrees: Vec<Worktree>,
+}
+
+enum Entry {
+    Agent(Agent),
+    Terminal(Terminal),
 }
 
 #[cfg(test)]
@@ -333,14 +650,186 @@ mod tests {
     }
 
     #[test]
-    fn shells_and_strangers_are_not_agents() {
+    fn shells_are_terminals_and_strangers_are_nothing() {
         let mut model = Model::default();
         let mut shell = terminal("t1", json!({}));
         shell.labels.insert("tempest.kind".into(), "shell".into());
+        shell.labels.insert("tempest.terminal".into(), "s1".into());
         let mut stranger = terminal("t2", json!({}));
         stranger.labels.remove("tempest");
         model.replace(vec![shell, stranger]);
         assert!(model.agents().is_empty());
+        let terminals = model.plain_terminals();
+        assert_eq!(terminals.keys().collect::<Vec<_>>(), ["s1"]);
+        let shell = &terminals["s1"];
+        assert_eq!((shell.kind.as_str(), shell.label.as_str()), ("shell", "Shell"));
+        assert_eq!((shell.status, shell.reports_status), (AgentStatus::Idle, false));
+        assert_eq!(shell.placement, None, "no saved tabs read yet");
+        model.apply(&event("finished", "t1", json!({"exit_code": 2, "finished_ms": 50})), 60);
+        let shell = &model.plain_terminals()["s1"];
+        assert_eq!((shell.status, shell.exit_code), (AgentStatus::Exited, Some(2)));
+    }
+
+    fn worktree_one() -> KnownWorktree {
+        KnownWorktree {
+            id: "w1".into(),
+            name: "one".into(),
+            path: "/w/one".into(),
+            repo_id: "r1".into(),
+            repo_name: "repo".into(),
+            repo_path: "/w/one".into(),
+            host: None,
+        }
+    }
+
+    fn box_app() -> HostFolders {
+        HostFolders {
+            folders: vec![HostFolder {
+                machine: "box".into(),
+                path: "/srv/app".into(),
+                name: "app".into(),
+                repo: None,
+                branch: None,
+            }],
+            ..HostFolders::default()
+        }
+    }
+
+    fn tabs(labels: &[(&str, &str)]) -> SavedTabs {
+        let saved = |label: &str| SavedTab { label: label.into(), worktree: Some("/w/one".into()) };
+        SavedTabs {
+            tabs: labels.iter().map(|(id, label)| (id.to_string(), saved(label))).collect(),
+            hidden: HashSet::new(),
+        }
+    }
+
+    #[test]
+    fn placement_is_what_the_session_manager_says() {
+        let mut model = Model::default();
+        let shown = terminal("t1", json!({}));
+        let mut background = terminal("t2", json!({}));
+        background.labels.insert("tempest.terminal".into(), "a2".into());
+        let mut ended = terminal("t3", json!({"state": "finished"}));
+        ended.labels.insert("tempest.terminal".into(), "a3".into());
+        let mut elsewhere = terminal("t4", json!({}));
+        elsewhere.labels.insert("tempest.terminal".into(), "a4".into());
+        elsewhere.labels.insert("tempest.workspace".into(), "/not/known".into());
+        model.replace(vec![shown, background, ended, elsewhere]);
+        model.set_worktrees(vec![worktree_one()]);
+        // a3 has a saved tab, but has ended: Tempest would give that tab a
+        // new terminal, so none shows a3.
+        model.set_tabs(Some(tabs(&[("a1", "Fixing the build"), ("a3", "Ended")])));
+        let agents = model.agents();
+        let placement = |id: &str| agents[id].placement;
+        assert_eq!(placement("a1"), Some(Placement::InTab));
+        assert_eq!(placement("a2"), Some(Placement::NoTab));
+        assert_eq!(placement("a3"), Some(Placement::Orphaned));
+        assert_eq!(placement("a4"), Some(Placement::Orphaned));
+        // The tab's title is the label; without a tab, Claude's own.
+        assert_eq!(agents["a1"].label, "Fixing the build");
+        assert_eq!(agents["a2"].label, "Claude");
+        // Unreadable saved tabs: not known, rather than guessed.
+        model.set_tabs(None);
+        assert_eq!(model.agents()["a1"].placement, None);
+    }
+
+    #[test]
+    fn saved_tabs_come_from_every_window_and_are_only_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("session-state.json");
+        assert_eq!(SavedTabs::read(&file), Some(SavedTabs::default()), "never saved: no tabs");
+        let leaf = |id: &str, label: &str| {
+            json!({ "type": "leaf", "pane": { "selectedTabIndex": 0, "tabs": [
+                { "kind": "claude", "label": label, "terminalId": id },
+            ] } })
+        };
+        let state = json!({
+            "version": 1,
+            "workspaces": { "/w/one": { "workspacePath": "/w/one", "paneTree": leaf("a1", "Main") } },
+            "hiddenWorkspacePaths": ["/w/two"],
+            "windows": [{ "id": "x", "workspacePath": "/w/one", "detached": true,
+                          "paneTree": leaf("a2", "Detached") }],
+        });
+        let saved = SavedTabs::of(&serde_json::from_value(state.clone()).unwrap());
+        std::fs::write(&file, state.to_string()).unwrap();
+        // "/w/one" is not on this disk: Tempest would not restore its tabs.
+        assert_eq!(SavedTabs::read(&file).unwrap().tabs.len(), 0);
+        let tab = |id: &str| saved.tabs.get(id).cloned().unwrap_or_default();
+        let one = Some("/w/one".to_owned());
+        assert_eq!(tab("a1"), SavedTab { label: "Main".into(), worktree: one.clone() });
+        assert_eq!(tab("a2"), SavedTab { label: "Detached".into(), worktree: one });
+        assert!(saved.hidden.contains("/w/two"));
+        // A file from a later Tempest, which this one would ignore.
+        std::fs::write(&file, json!({ "version": 99 }).to_string()).unwrap();
+        assert_eq!(SavedTabs::read(&file), None);
+        // A file it cannot read is left where it is, for the app to deal with.
+        std::fs::write(&file, "{ not json").unwrap();
+        assert_eq!(SavedTabs::read(&file), None);
+        assert!(file.exists());
+    }
+
+    #[test]
+    fn a_worktrees_dot_counts_only_running_terminals_that_report() {
+        let mut model = Model::default();
+        // Never reported: idle, but no dot in the sidebar.
+        let quiet = terminal("t1", json!({}));
+        let mut ended = terminal("t2", json!({"state": "finished", "turn": 3}));
+        ended.labels.insert("tempest.terminal".into(), "a2".into());
+        model.replace(vec![quiet, ended]);
+        model.set_worktrees(vec![worktree_one()]);
+        let agents = model.agents();
+        assert_eq!(agents["a1"].reports_status, Some(false));
+        let worktree = &model.view().worktrees[0];
+        assert_eq!(worktree.dot, None);
+        // The agents' summary still counts every agent, as it always has.
+        assert_eq!(worktree.status, Some(AgentStatus::Idle));
+
+        // A shell whose program reports counts, as in the sidebar.
+        let mut shell = terminal("t3", json!({"status": {"state": "working"}}));
+        shell.labels.insert("tempest.terminal".into(), "s1".into());
+        shell.labels.insert("tempest.kind".into(), "shell".into());
+        model.replace(vec![terminal("t1", json!({"status": {"state": "idle"}})), shell]);
+        let View { terminals, worktrees, .. } = model.view();
+        assert!(terminals["s1"].reports_status);
+        let worktree = &worktrees[0];
+        assert_eq!(worktree.dot, Some(AgentStatus::Working));
+        assert_eq!(worktree.status, Some(AgentStatus::Idle), "agents only");
+    }
+
+    #[test]
+    fn host_folders_are_worktrees_under_their_machine() {
+        let mut model = Model::default();
+        let mut remote = terminal("box/t1", json!({"status": {"state": "working"}}));
+        remote.labels.insert("tempest.workspace".into(), "ssh://box/srv/app".into());
+        let mut shell = terminal("box/t2", json!({}));
+        shell.labels.insert("tempest.workspace".into(), "ssh://box/srv/app".into());
+        shell.labels.insert("tempest.terminal".into(), "s1".into());
+        shell.labels.insert("tempest.kind".into(), "shell".into());
+        model.replace(vec![remote, shell]);
+        model.set_worktrees(vec![worktree_one()]);
+        model.set_host_folders(box_app());
+        model.set_tabs(Some(SavedTabs {
+            hidden: HashSet::from(["/w/one".to_owned()]),
+            ..SavedTabs::default()
+        }));
+        let View { agents, terminals, worktrees } = model.view();
+        assert_eq!(worktrees.len(), 2);
+        assert!(worktrees[0].hidden && worktrees[0].host.is_none());
+        let folder = &worktrees[1];
+        assert_eq!(
+            (folder.id.as_str(), folder.repo_id.as_str(), folder.repo_name.as_str()),
+            ("ssh://box/srv/app", "ssh://box", "box")
+        );
+        assert_eq!((folder.host.as_deref(), folder.hidden), (Some("box"), false));
+        assert_eq!(
+            (folder.status, folder.dot),
+            (Some(AgentStatus::Working), Some(AgentStatus::Working))
+        );
+        assert_eq!(agents["a1"].worktree_id.as_deref(), Some("ssh://box/srv/app"));
+        assert_eq!(agents["a1"].worktree_name.as_deref(), Some("app"));
+        assert_eq!(terminals["s1"].host.as_deref(), Some("box"));
+        // Running there with no tab: in the background, not orphaned.
+        assert_eq!(terminals["s1"].placement, Some(Placement::NoTab));
     }
 
     #[test]
@@ -374,11 +863,13 @@ mod tests {
             path: "/w/one".into(),
             repo_id: "r1".into(),
             repo_name: "repo".into(),
+            repo_path: "/w/one".into(),
+            host: None,
         }]);
         let agents = model.agents();
         assert_eq!(agents["a1"].status, AgentStatus::NeedsInput);
         assert_eq!(agents["a1"].worktree_id.as_deref(), Some("w1"));
-        assert_eq!(model.worktrees(&agents)[0].status, Some(AgentStatus::NeedsInput));
+        assert_eq!(model.view().worktrees[0].status, Some(AgentStatus::NeedsInput));
     }
 
     #[test]
@@ -394,11 +885,13 @@ mod tests {
             path: "/w/one".into(),
             repo_id: "r1".into(),
             repo_name: "repo".into(),
+            repo_path: "/w/one".into(),
+            host: None,
         }]);
         let agents = model.agents();
         assert_eq!(agents["a1"].status, AgentStatus::FinishedUnseen);
         assert_eq!(agents["a2"].status, AgentStatus::Working);
-        assert_eq!(model.worktrees(&agents)[0].status, Some(AgentStatus::Working));
+        assert_eq!(model.view().worktrees[0].status, Some(AgentStatus::Working));
 
         // Antigravity cannot say it is at a prompt, so its "working" does
         // not hide the finished turn.
@@ -409,6 +902,130 @@ mod tests {
         model.replace(vec![done, busy]);
         let agents = model.agents();
         assert_eq!(agents["a2"].status, AgentStatus::Working);
-        assert_eq!(model.worktrees(&agents)[0].status, Some(AgentStatus::FinishedUnseen));
+        assert_eq!(model.view().worktrees[0].status, Some(AgentStatus::FinishedUnseen));
+    }
+
+    #[test]
+    fn one_id_is_either_an_agent_or_a_terminal() {
+        let mut model = Model::default();
+        let ended = terminal("t1", json!({"state": "finished", "created_ms": 50}));
+        let mut shell = terminal("t2", json!({"created_ms": 20}));
+        shell.labels.insert("tempest.kind".into(), "shell".into());
+        model.replace(vec![ended, shell]);
+        let View { agents, terminals, .. } = model.view();
+        assert!(agents.is_empty(), "the live shell wins the id");
+        assert_eq!(terminals.keys().collect::<Vec<_>>(), ["a1"]);
+    }
+
+    #[test]
+    fn a_local_tab_never_shows_a_terminal_on_a_host() {
+        let mut model = Model::default();
+        let mut remote = terminal("box/t1", json!({}));
+        remote.labels.insert("tempest.workspace".into(), "ssh://box/srv/app".into());
+        model.replace(vec![remote]);
+        model.set_host_folders(box_app());
+        model.set_tabs(Some(tabs(&[("a1", "Local tab")])));
+        let agent = &model.agents()["a1"];
+        assert_eq!((agent.placement, agent.label.as_str()), (Some(Placement::NoTab), "Claude"));
+        // Its own folder's tab does.
+        let mut saved = tabs(&[("a1", "On the box")]);
+        saved.tabs.get_mut("a1").unwrap().worktree = Some("ssh://box/srv/app".into());
+        model.set_tabs(Some(saved));
+        let agent = &model.agents()["a1"];
+        assert_eq!((agent.placement, agent.label.as_str()), (Some(Placement::InTab), "On the box"));
+    }
+
+    #[test]
+    fn tabs_of_a_deleted_worktree_are_not_restored() {
+        let dir = tempfile::tempdir().unwrap();
+        let kept = dir.path().join("kept");
+        std::fs::create_dir(&kept).unwrap();
+        let (kept, gone) = (kept.to_str().unwrap(), dir.path().join("gone"));
+        let gone = gone.to_str().unwrap();
+        let leaf = |id: &str| {
+            json!({ "type": "leaf", "pane": { "selectedTabIndex": 0, "tabs": [
+                { "kind": "claude", "label": id, "terminalId": id },
+            ] } })
+        };
+        let state = json!({
+            "version": 1,
+            "workspaces": {
+                kept: { "workspacePath": kept, "paneTree": leaf("a1") },
+                gone: { "workspacePath": gone, "paneTree": leaf("a2") },
+                "ssh://box/srv": { "workspacePath": "ssh://box/srv", "paneTree": leaf("a3") },
+            },
+            "windows": [{ "id": "x", "workspacePath": gone, "detached": true,
+                          "paneTree": leaf("a4") }],
+        });
+        let file = dir.path().join("session-state.json");
+        std::fs::write(&file, state.to_string()).unwrap();
+        let saved = SavedTabs::read(&file).unwrap();
+        let mut ids: Vec<_> = saved.tabs.keys().map(String::as_str).collect();
+        ids.sort();
+        assert_eq!(ids, ["a1", "a3"], "a host folder cannot be looked for, so it stays");
+    }
+
+    #[test]
+    fn having_reported_outlives_the_report() {
+        let mut model = Model::default();
+        model.replace(vec![terminal("t1", json!({}))]);
+        assert_eq!(model.agents()["a1"].reports_status, Some(false));
+        model.apply(&event("status", "t1", json!({"status": {"state": "working"}})), 100);
+        model.apply(&event("lost", "t1", json!({})), 150);
+        assert_eq!(model.agents()["a1"].reports_status, Some(true));
+        model.apply(&event("finished", "t1", json!({"exit_code": 0})), 200);
+        assert_eq!(model.agents()["a1"].reports_status, Some(true));
+        // A fresh listing of the same terminal keeps it.
+        let mut ended = terminal("t1", json!({"state": "finished"}));
+        ended.status = None;
+        model.replace(vec![ended]);
+        assert_eq!(model.agents()["a1"].reports_status, Some(true));
+        assert_eq!(model.view().worktrees.len(), 0);
+    }
+
+    #[test]
+    fn host_folders_sit_where_the_sidebar_lists_them() {
+        let folder = |path: &str, repo: Option<&str>| HostFolder {
+            machine: "box".into(),
+            path: path.into(),
+            name: path.rsplit('/').next().unwrap().into(),
+            repo: repo.map(str::to_owned),
+            branch: None,
+        };
+        let repo = |path: &str, local: Option<&str>| tempest_core::hosts::HostRepo {
+            machine: "box".into(),
+            path: path.into(),
+            name: format!("{path} there"),
+            local_repo: local.map(str::to_owned),
+            origin: None,
+            managed: false,
+        };
+        let hosts = HostFolders {
+            folders: vec![
+                folder("/plain", None),
+                folder("/linked-wt", Some("/linked")),
+                folder("/own-wt", Some("/own")),
+                folder("/stale-wt", Some("/stale")),
+            ],
+            // "/stale" is linked to a repository this Mac no longer has.
+            repos: vec![
+                repo("/linked", Some("/w/one")),
+                repo("/own", None),
+                repo("/stale", Some("/gone")),
+            ],
+            ..HostFolders::default()
+        };
+        let mut model = Model::default();
+        model.set_host_folders(hosts);
+        model.set_worktrees(vec![worktree_one()]);
+        let worktrees = model.view().worktrees;
+        let repo_of = |path: &str| {
+            let worktree = worktrees.iter().find(|w| w.path == format!("ssh://box{path}")).unwrap();
+            (worktree.repo_id.as_str(), worktree.repo_name.as_str(), worktree.host.as_deref())
+        };
+        assert_eq!(repo_of("/plain"), ("ssh://box", "box", Some("box")));
+        assert_eq!(repo_of("/linked-wt"), ("r1", "repo", Some("box")), "with this Mac's own");
+        assert_eq!(repo_of("/own-wt"), ("ssh://box/own", "/own there", Some("box")));
+        assert_eq!(repo_of("/stale-wt"), ("ssh://box/stale", "/stale there", Some("box")));
     }
 }

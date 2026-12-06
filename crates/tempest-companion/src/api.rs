@@ -11,7 +11,7 @@ pub const API_VERSIONS: &[&str] = &["v1"];
 
 /// What this daemon can do. A phone shows or hides what it offers from
 /// these, never by comparing version numbers.
-pub const FEATURES: &[&str] = &["worktrees", "agents", "events", "pairing"];
+pub const FEATURES: &[&str] = &["worktrees", "agents", "events", "pairing", "terminals"];
 
 /// `GET /v1/hello`. Needs no session, so a phone can tell what a daemon
 /// serves before it has one.
@@ -27,8 +27,9 @@ pub struct Hello {
     pub version: String,
     /// The API versions served, such as `v1`.
     pub api_versions: Vec<String>,
-    /// What this daemon can do: `worktrees`, `agents`, `events`, and later
-    /// others. Unknown names are ignored.
+    /// What this daemon can do: `worktrees`, `agents`, `events`, `pairing`,
+    /// `terminals` (`GET /v1/terminals`, and terminals in the events), and
+    /// later others. Unknown names are ignored.
     pub features: Vec<String>,
 }
 
@@ -52,12 +53,21 @@ pub enum AgentStatus {
 }
 
 impl AgentStatus {
-    /// The order a worktree's summary takes its agents in, lowest first: a
-    /// question from any of them, then any still working, and a finished
-    /// turn only when none is. An agent of a kind that cannot say it needs
+    /// What the app calls this status.
+    pub fn of(activity: tempest_core::attention::Activity) -> AgentStatus {
+        use tempest_core::attention::Activity;
+        match activity {
+            Activity::NeedsInput => AgentStatus::NeedsInput,
+            Activity::Working => AgentStatus::Working,
+            Activity::DoneUnseen => AgentStatus::FinishedUnseen,
+            Activity::Idle => AgentStatus::Idle,
+        }
+    }
+
+    /// How soon it needs the person, lowest first, for a worktree's
+    /// `status`. A kind that never reports `needsInput` (Antigravity, Pi):
     /// the person may be stopped at a prompt while `working`, so its
-    /// `working` comes after a finished turn. The app's dots go the same
-    /// way (`tempest_core::attention::Activity::summary`).
+    /// `working` comes after a finished turn.
     pub fn urgency(self, kind: AgentKind) -> u8 {
         match self {
             AgentStatus::NeedsInput => 0,
@@ -105,6 +115,29 @@ impl AgentKind {
     }
 }
 
+/// Whether Tempest's window has a tab for a terminal, as its Session
+/// Manager says. A phone must treat a value it does not know as `noTab`,
+/// since new values may be added.
+///
+/// The daemon reads this from the tabs Tempest saves in its data folder
+/// (`session-state.json`), which the app rewrites within about a second of
+/// any change. While Tempest is closed, the file holds the tabs it had when
+/// it quit, which it shows again when it opens: so `inTab` then means a tab
+/// will show it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum Placement {
+    /// A tab in Tempest shows it (Session Manager: "In a tab").
+    InTab,
+    /// It runs in the background: it is in a worktree Tempest has, but no
+    /// tab shows it. Tempest gives it a tab when that worktree is next
+    /// opened (Session Manager: "No tab open").
+    NoTab,
+    /// Nothing in Tempest can show it: its worktree is not one Tempest has,
+    /// or it has ended with no tab (Session Manager: "Orphaned").
+    Orphaned,
+}
+
 /// One coding agent in a Tempest terminal.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -133,6 +166,63 @@ pub struct Agent {
     pub parent_id: Option<String>,
     /// When it started, in milliseconds since 1970.
     pub created_at: Option<u64>,
+    /// Whether a tab in Tempest shows it. Null when the daemon could not
+    /// read Tempest's saved tabs; absent from daemons older than
+    /// Tempest 0.37.
+    #[serde(default)]
+    pub placement: Option<Placement>,
+    /// How its program ended, once `exited`, if known.
+    #[serde(default)]
+    pub exit_code: Option<i32>,
+    /// Whether the agent has reported a status since it started; once
+    /// true it stays true, after it exits too. Tempest's sidebar draws no
+    /// dot for one that has not (it is `idle` here). Null from daemons
+    /// older than Tempest 0.37.
+    #[serde(default)]
+    pub reports_status: Option<bool>,
+}
+
+/// A terminal of Tempest's that runs no coding agent: a shell, or a kind
+/// of terminal this daemon does not know as an agent. Its id never names
+/// an agent.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct Terminal {
+    /// The terminal's id, the one Tempest's tab refers to it by. Stable for
+    /// the terminal's life.
+    pub id: String,
+    /// `shell` for a shell. Other words may appear; show them as a
+    /// terminal.
+    pub kind: String,
+    /// The tab's title in Tempest, as it was last saved, or `Shell`.
+    pub label: String,
+    /// `exited` once its program has ended; otherwise what the program in
+    /// it reports, by the same rules as an agent's. A shell that reports
+    /// nothing is `idle`, and has no dot in Tempest's sidebar
+    /// (`reportsStatus`).
+    pub status: AgentStatus,
+    /// Whether what runs in it has reported a status since it started;
+    /// once true it stays true, after it exits too. Tempest's sidebar draws
+    /// a dot only for a terminal that has.
+    pub reports_status: bool,
+    /// When `status` last changed, in milliseconds since 1970, if known.
+    pub status_since: Option<u64>,
+    /// How its program ended, once `exited`, if known.
+    pub exit_code: Option<i32>,
+    /// The folder of the worktree it belongs to. On an SSH host, a host
+    /// folder (`ssh://host/path`).
+    pub worktree_path: String,
+    /// The worktree's id, when Tempest knows the worktree.
+    pub worktree_id: Option<String>,
+    pub worktree_name: Option<String>,
+    /// The machine it runs on, for a terminal on an SSH host; null on this
+    /// Mac.
+    pub host: Option<String>,
+    /// When it started, in milliseconds since 1970.
+    pub created_at: Option<u64>,
+    /// Whether a tab in Tempest shows it. Null when the daemon could not
+    /// read Tempest's saved tabs.
+    pub placement: Option<Placement>,
 }
 
 /// A worktree of one of Tempest's repositories.
@@ -147,8 +237,29 @@ pub struct Worktree {
     /// One status for all its agents: the first of `needsInput`, `working`,
     /// `finishedUnseen`, `idle`, `exited` that any of them has, except that
     /// `working` from a kind that never reports `needsInput` (Antigravity,
-    /// Pi) comes after `finishedUnseen`; null with no agents.
+    /// Pi) comes after `finishedUnseen`; null with no agents. Not quite
+    /// the sidebar's dot: see `dot`.
     pub status: Option<AgentStatus>,
+    /// The dot beside it in Tempest's sidebar: the first of `needsInput`,
+    /// `working`, `finishedUnseen`, `idle` that any of its running agents
+    /// and terminals reports now, in the order `status` uses. Only running
+    /// ones that report a status count, so it is never `exited`, and null
+    /// when none does. The sidebar draws `idle` as it draws null (an empty
+    /// dot); `idle` still says something there is running and waiting.
+    /// Null from daemons older than Tempest 0.37.
+    #[serde(default)]
+    pub dot: Option<AgentStatus>,
+    /// For a folder on an SSH host, the machine's name; null for a
+    /// worktree on this Mac. Its `id` is its `path` (`ssh://host/path`).
+    /// Its `repoId` and `repoName` are where Tempest's sidebar lists it:
+    /// the repository here that its own is the same project as; else its
+    /// repository there (`ssh://host/repo-path`); else, for a plain
+    /// folder, the machine (`ssh://host`, named for the machine).
+    #[serde(default)]
+    pub host: Option<String>,
+    /// Whether the user hid it from Tempest's sidebar.
+    #[serde(default)]
+    pub hidden: bool,
 }
 
 /// `GET /v1/worktrees`.
@@ -163,6 +274,13 @@ pub struct WorktreeList {
 #[serde(rename_all = "camelCase")]
 pub struct AgentList {
     pub agents: Vec<Agent>,
+}
+
+/// `GET /v1/terminals`: Tempest's terminals that run no coding agent.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalList {
+    pub terminals: Vec<Terminal>,
 }
 
 /// One message on `GET /v1/events`, from the daemon to the phone. A phone
@@ -183,6 +301,9 @@ pub enum Event {
         epoch: String,
         worktrees: Vec<Worktree>,
         agents: Vec<Agent>,
+        /// Absent from daemons that do not offer `terminals`.
+        #[serde(default)]
+        terminals: Vec<Terminal>,
     },
     /// An agent appeared or changed. Replace any agent with the same id.
     Agent { seq: u64, agent: Agent },
@@ -190,6 +311,10 @@ pub enum Event {
     AgentRemoved { seq: u64, id: String },
     /// The list of worktrees changed (or their summaries did).
     Worktrees { seq: u64, worktrees: Vec<Worktree> },
+    /// A terminal appeared or changed. Replace any terminal with the same id.
+    Terminal { seq: u64, terminal: Terminal },
+    /// A terminal was removed.
+    TerminalRemoved { seq: u64, id: String },
     /// Sent every 15 seconds with the latest `seq`, so a phone can tell a
     /// quiet daemon from a dead connection.
     Heartbeat { seq: u64 },
@@ -202,6 +327,8 @@ impl Event {
             | Event::Agent { seq, .. }
             | Event::AgentRemoved { seq, .. }
             | Event::Worktrees { seq, .. }
+            | Event::Terminal { seq, .. }
+            | Event::TerminalRemoved { seq, .. }
             | Event::Heartbeat { seq } => *seq,
         }
     }

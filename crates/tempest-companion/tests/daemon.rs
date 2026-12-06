@@ -14,14 +14,14 @@ use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
-use tempest_companion::api::{AgentStatus, Event};
+use tempest_companion::api::{AgentStatus, Event, Placement};
 use tempest_companion::auth::Limits;
 use tempest_companion::hub::{self, CoreAddress, Hub};
 use tempest_control::service::{Caller, Control};
 use tempest_control::types::{AgentKind, LaunchAgentParams, SendMessageParams};
 use tempest_core::companion::Files;
 use tempest_core::config::Paths;
-use tempest_hc::{HcClient, ScratchCore, find_hc, labels};
+use tempest_hc::{HcClient, RunParams, ScratchCore, find_hc, labels};
 use tokio_tungstenite::tungstenite::protocol::Message;
 
 use common::{Daemon, Phone, Socket};
@@ -154,6 +154,7 @@ async fn phones_see_agents_change_status_live() {
     let hub = Hub::new();
     hub::follow_core(hub.clone(), CoreAddress { socket: scratch.socket.clone() });
     hub::follow_worktrees(hub.clone(), scratch.paths(), Duration::from_millis(100));
+    hub::follow_saved(hub.clone(), scratch.paths(), Duration::from_millis(250));
     let daemon = Daemon::on(
         Files::of(&scratch.paths()),
         hub.clone(),
@@ -256,14 +257,16 @@ async fn phones_see_agents_change_status_live() {
     let mut socket = daemon.events("", Some(token)).await.unwrap();
     let mut heard = Vec::new();
     let first = until(&mut socket, &mut heard, "snapshot", |_| true).await;
-    let Event::Snapshot { epoch, agents, worktrees, .. } = first else {
+    let Event::Snapshot { epoch, agents, worktrees, terminals, .. } = first else {
         panic!("the stream starts with a snapshot, not {first:?}");
     };
-    assert!(agents.is_empty());
+    assert!(agents.is_empty() && terminals.is_empty());
     assert_eq!(worktrees.len(), 1);
     assert_eq!(worktrees[0].path, scratch.repo());
 
-    // Launch the stand-in as Claude, the way `tempest agent launch` does.
+    // Launch the stand-in as Claude, the way `tempest agent launch` does,
+    // timing how soon a phone hears of it.
+    let asked = Instant::now();
     let launched = tokio::task::spawn_blocking({
         let mut control = scratch.control();
         move || {
@@ -278,16 +281,94 @@ async fn phones_see_agents_change_status_live() {
     })
     .await
     .unwrap();
+    let launch_returned = asked.elapsed();
     let id = launched.id.clone();
-    let idle = until(&mut socket, &mut heard, "the new agent", |event| {
-        agent_status(event, &id, AgentStatus::Idle)
+    let appeared = until(
+        &mut socket,
+        &mut heard,
+        "the new agent",
+        |event| matches!(event, Event::Agent { agent, .. } if agent.id == id),
+    )
+    .await;
+    let heard_of_launch = asked.elapsed();
+    let idle = if agent_status(&appeared, &id, AgentStatus::Idle) {
+        appeared
+    } else {
+        until(&mut socket, &mut heard, "the new agent idle", |event| {
+            agent_status(event, &id, AgentStatus::Idle)
+        })
+        .await
+    };
+    let heard_idle = asked.elapsed();
+    eprintln!(
+        "launch: the call returned after {launch_returned:?}; the phone heard of the agent \
+         after {heard_of_launch:?}, and of it at its prompt after {heard_idle:?}"
+    );
+    // The core has the terminal by the time the launch returns, however
+    // long the launcher took: the daemon answers for what comes after.
+    let after_launch = heard_of_launch.saturating_sub(launch_returned);
+    assert!(after_launch < Duration::from_secs(1), "{after_launch:?} after the launch returned");
+    let Event::Agent { agent, .. } = &idle else { unreachable!() };
+    assert_eq!(agent.label, "Worker");
+    assert_eq!(agent.worktree_path, scratch.repo());
+    assert!(agent.worktree_id.is_some());
+    // The app has saved no tab for it: it runs in the background.
+    assert_eq!(agent.placement, Some(Placement::NoTab));
+    let no_tab = idle.clone();
+
+    // The app gives it a tab and saves its tabs, as it does within half a
+    // second of opening one.
+    let session_state = serde_json::json!({
+        "version": 1,
+        "workspaces": { scratch.repo(): { "workspacePath": scratch.repo(), "paneTree": {
+            "type": "leaf",
+            "pane": { "selectedTabIndex": 0, "tabs": [
+                { "kind": "claude", "label": "Worker", "terminalId": id },
+                { "kind": "shell", "label": "Server", "terminalId": "shell-1" },
+            ] },
+        } } },
+    });
+    let saved = Instant::now();
+    std::fs::write(scratch.paths().session_state_file(), session_state.to_string()).unwrap();
+    until(&mut socket, &mut heard, "the agent in a tab", |event| {
+        matches!(event, Event::Agent { agent, .. }
+            if agent.id == id && agent.placement == Some(Placement::InTab))
     })
     .await;
-    if let Event::Agent { agent, .. } = &idle {
-        assert_eq!(agent.label, "Worker");
-        assert_eq!(agent.worktree_path, scratch.repo());
-        assert!(agent.worktree_id.is_some());
+    eprintln!("tabs: the phone heard of a saved tab after {:?}", saved.elapsed());
+
+    // A shell beside it: a terminal, not an agent.
+    let shell_labels = BTreeMap::from([
+        (labels::OWNER.to_owned(), "1".to_owned()),
+        (labels::TERMINAL.to_owned(), "shell-1".to_owned()),
+        (labels::KIND.to_owned(), "shell".to_owned()),
+        (labels::WORKTREE.to_owned(), scratch.repo()),
+    ]);
+    let shell = scratch
+        .client
+        .run(RunParams {
+            cwd: Some(scratch.repo()),
+            labels: shell_labels,
+            cols: 80,
+            rows: 24,
+            ..Default::default()
+        })
+        .unwrap();
+    let shell_started = until(
+        &mut socket,
+        &mut heard,
+        "the shell",
+        |event| matches!(event, Event::Terminal { terminal, .. } if terminal.id == "shell-1"),
+    )
+    .await;
+    if let Event::Terminal { terminal, .. } = &shell_started {
+        assert_eq!((terminal.kind.as_str(), terminal.label.as_str()), ("shell", "Server"));
+        assert_eq!(terminal.placement, Some(Placement::InTab));
+        assert_eq!(terminal.worktree_path, scratch.repo());
     }
+    let (status, terminal_list) = daemon.get("/v1/terminals", Some(token)).await;
+    assert_eq!((status, terminal_list["terminals"][0]["id"].as_str()), (200, Some("shell-1")));
+    fixtures.insert("terminals", terminal_list);
 
     // A prompt that stops at a permission prompt.
     let send = |message: &str, now: bool| {
@@ -368,8 +449,8 @@ async fn phones_see_agents_change_status_live() {
         daemon.events(&format!("?epoch=old&since={seq}"), Some(token)).await.unwrap();
     let next = until(&mut stranger, &mut Vec::new(), "a snapshot", |_| true).await;
     let snapshot = match &next {
-        Event::Snapshot { agents, .. } => {
-            assert_eq!(agents.len(), 1);
+        Event::Snapshot { agents, terminals, .. } => {
+            assert_eq!((agents.len(), terminals.len()), (1, 1));
             serde_json::to_value(&next).unwrap()
         }
         other => panic!("expected a snapshot, got {other:?}"),
@@ -379,17 +460,37 @@ async fn phones_see_agents_change_status_live() {
     let _ = stranger.close(None).await;
 
     // It ends, then its terminal is removed.
+    let killed = Instant::now();
     scratch.client.kill(&address).unwrap();
     let exited = until(&mut socket, &mut heard, "exited", |event| {
         agent_status(event, &id, AgentStatus::Exited)
     })
     .await;
+    let heard_of_exit = killed.elapsed();
+    eprintln!("exit: the phone heard the agent had ended after {heard_of_exit:?}");
+    assert!(heard_of_exit < Duration::from_secs(1), "{heard_of_exit:?}");
     let _ = scratch.client.remove(&address);
     let removed = until(
         &mut socket,
         &mut heard,
         "agentRemoved",
         |event| matches!(event, Event::AgentRemoved { id: gone, .. } if *gone == id),
+    )
+    .await;
+
+    // The shell ends and goes too.
+    scratch.client.kill(&shell.address).unwrap();
+    let shell_exited = until(&mut socket, &mut heard, "the shell exited", |event| {
+        matches!(event, Event::Terminal { terminal, .. }
+            if terminal.id == "shell-1" && terminal.status == AgentStatus::Exited)
+    })
+    .await;
+    let _ = scratch.client.remove(&shell.address);
+    let shell_removed = until(
+        &mut socket,
+        &mut heard,
+        "terminalRemoved",
+        |event| matches!(event, Event::TerminalRemoved { id: gone, .. } if gone == "shell-1"),
     )
     .await;
     let _ = socket.send(Message::Close(None)).await;
@@ -413,6 +514,10 @@ async fn phones_see_agents_change_status_live() {
         fixtures.insert("event-agent-removed", value(&removed));
         fixtures.insert("event-worktrees", value(&summary));
         fixtures.insert("event-heartbeat", value(&beat));
+        fixtures.insert("event-agent-no-tab", value(&no_tab));
+        fixtures.insert("event-terminal", value(&shell_started));
+        fixtures.insert("event-terminal-exited", value(&shell_exited));
+        fixtures.insert("event-terminal-removed", value(&shell_removed));
         record(&scratch, &epoch, &id, &fixtures);
     }
 }

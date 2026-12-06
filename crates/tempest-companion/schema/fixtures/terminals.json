@@ -1,0 +1,19 @@
+{
+  "terminals": [
+    {
+      "id": "shell-1",
+      "kind": "shell",
+      "label": "Server",
+      "status": "idle",
+      "reportsStatus": false,
+      "statusSince": null,
+      "exitCode": null,
+      "worktreePath": "/Users/demo/code/app",
+      "worktreeId": "repo-1",
+      "worktreeName": "default",
+      "host": null,
+      "createdAt": 1796000000000,
+      "placement": "inTab"
+    }
+  ]
+}

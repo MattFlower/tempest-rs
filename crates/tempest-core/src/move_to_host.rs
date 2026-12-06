@@ -2143,6 +2143,26 @@ fn verify_host_branch_and_head(
     Ok(())
 }
 
+/// Verify before dispatching a delayed explicit hand-off fallback that `host_worktree_path`
+/// is STILL a registered worktree of `host_repo` on `expected_branch` at `expected_commit`.
+pub fn verify_host_worktree_for_fallback(
+    runner: &dyn HostRunner,
+    host_repo: &str,
+    host_worktree_path: &str,
+    expected_branch: &str,
+    expected_commit: &str,
+) -> Result<(), String> {
+    let listed = host_worktrees::list_worktrees(runner, host_repo).map_err(|e| {
+        format!("Could not verify host worktrees for {host_repo} before hand-off fallback: {e}")
+    })?;
+    if !listed.iter().any(|w| w.path == host_worktree_path) {
+        return Err(format!(
+            "Host worktree {host_worktree_path} is no longer a registered checkout of {host_repo}; refusing to start hand-off fallback."
+        ));
+    }
+    verify_host_branch_and_head(runner, host_worktree_path, expected_branch, expected_commit)
+}
+
 /// Safely remove a host worktree created during a failed or abandoned move.
 /// Verifies the worktree still belongs to `created.host_repo`, is on `created.branch`,
 /// is STILL at `created.expected_head`, has ZERO tracked/untracked/ignored changes, and
@@ -2846,13 +2866,27 @@ def publish_no_clobber(leaf_fd, tmp_name, tmp_dev, tmp_ino, filename, want_sha):
         dfd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=leaf_fd)
     except OSError as e:
         safe_unlink_owned(leaf_fd, tmp_name, tmp_dev, tmp_ino)
-        die(18, str(e))
+        die(44, str(e))
     try:
         dst = os.fstat(dfd)
-        if not stat.S_ISREG(dst.st_mode) or (dst.st_dev, dst.st_ino) != (tmp_dev, tmp_ino):
-            die(18, "published transcript identity changed")
-        if sha256_fd(dfd) != want_sha:
-            die(41, "published transcript sha256 mismatch")
+        bad_id = (not stat.S_ISREG(dst.st_mode)) or (dst.st_dev, dst.st_ino) != (tmp_dev, tmp_ino)
+        bad_sha = (not bad_id) and (sha256_fd(dfd) != want_sha)
+        if bad_id or bad_sha:
+            # If `tmp_name` still points to the exact inode we just linked into `filename`,
+            # roll back our newly created link so retries are not blocked by a substituted file.
+            rolled_back = False
+            try:
+                st_tmp_now = os.lstat(tmp_name, dir_fd=leaf_fd)
+                if stat.S_ISREG(dst.st_mode) and (st_tmp_now.st_dev, st_tmp_now.st_ino) == (dst.st_dev, dst.st_ino):
+                    st_dst_now = os.lstat(filename, dir_fd=leaf_fd)
+                    if (st_dst_now.st_dev, st_dst_now.st_ino) == (dst.st_dev, dst.st_ino):
+                        os.unlink(filename, dir_fd=leaf_fd)
+                        rolled_back = True
+            except OSError:
+                pass
+            if rolled_back:
+                die(18, "staged temp file was substituted during publication; rolled back link")
+            die(44, "published destination failed verification; destination state is uncertain")
         os.fchmod(dfd, 0o600)
     finally:
         os.close(dfd)
@@ -3169,6 +3203,13 @@ fn upload_transcript_to_host_with_chunk_size(
         );
         return match res {
             Ok(out) if out.succeeded() => Ok(()),
+            Ok(out) if out.code == Some(44) => {
+                let cleaned_tmp = cleanup_temp_only(runner, target, &tmp_name);
+                Err(TranscriptUploadError {
+                    message: map_transcript_exit_error(out.code, &expected_full, &out.reason()),
+                    artifact: Some(make_artifact((!cleaned_tmp).then_some(tmp_name), true)),
+                })
+            }
             Ok(out) if out.code.is_some() => {
                 let cleaned = cleanup_temp_only(runner, target, &tmp_name);
                 Err(TranscriptUploadError {
@@ -3320,6 +3361,13 @@ fn upload_transcript_to_host_with_chunk_size(
     );
     match committed {
         Ok(out) if out.succeeded() => Ok(()),
+        Ok(out) if out.code == Some(44) => {
+            let cleaned_tmp = cleanup_temp_only(runner, target, &tmp_name);
+            Err(TranscriptUploadError {
+                message: map_transcript_exit_error(out.code, &expected_full, &out.reason()),
+                artifact: Some(make_artifact((!cleaned_tmp).then_some(tmp_name), true)),
+            })
+        }
         Ok(out) if out.code.is_some() => {
             let cleaned = cleanup_temp_only(runner, target, &tmp_name);
             Err(TranscriptUploadError {
@@ -3356,6 +3404,9 @@ fn map_transcript_exit_error(code: Option<i32>, expected_full: &str, reason: &st
         Some(41) => "Uploaded transcript SHA-256 verification failed on host.".to_owned(),
         Some(43) => format!(
             "A different transcript already exists at {expected_full} on the host; refusing to overwrite existing host session history."
+        ),
+        Some(44) => format!(
+            "Post-link verification failed for {expected_full}; destination state on host is uncertain."
         ),
         Some(18) => format!(
             "Refused to write transcript through a symlink, non-regular file, or changed directory at {expected_full}."
@@ -4947,5 +4998,136 @@ mod tests {
         })
         .expect("missing python3 must be rejected");
         assert!(missing_py.contains("3.6"), "{missing_py}");
+
+        // 10. Substituted staging temp file before commit leaves NO polluted final session file
+        //     in `leaf_dir`, and exit 44 (uncertain post-link verification) records `final_uncertain = true`.
+        struct SwapTempBeforeCommit<'a> {
+            inner: &'a Scratch,
+            leaf_dir: PathBuf,
+        }
+        impl HostRunner for SwapTempBeforeCommit<'_> {
+            fn run(
+                &self,
+                argv: &[&str],
+                cwd: Option<&str>,
+                within: Duration,
+            ) -> Result<host_worktrees::RunOutput, String> {
+                if argv.get(3) == Some(&"commit") {
+                    let tmp_name = argv[6];
+                    let tmp_path = self.leaf_dir.join(tmp_name);
+                    fs::remove_file(&tmp_path).unwrap();
+                    fs::write(&tmp_path, b"substituted-evil-payload").unwrap();
+                }
+                self.inner.run(argv, cwd, within)
+            }
+            fn run_with_stdin(
+                &self,
+                argv: &[&str],
+                cwd: Option<&str>,
+                stdin: &[u8],
+                within: Duration,
+            ) -> Result<host_worktrees::RunOutput, String> {
+                self.inner.run_with_stdin(argv, cwd, stdin, within)
+            }
+        }
+        let swap_tmp = SwapTempBeforeCommit { inner: &fx.runner, leaf_dir: leaf_dir.to_path_buf() };
+        let sub_err =
+            upload_transcript_to_host_with_chunk_size(&swap_tmp, &target, payload, 16).unwrap_err();
+        assert!(
+            sub_err.message.contains("symlink") || sub_err.message.contains("changed"),
+            "{}",
+            sub_err.message
+        );
+        assert!(
+            !Path::new(&target.full_path).exists(),
+            "substituted temp file must never be left at final destination path"
+        );
+        // Clean retry after refusal succeeds cleanly (no permanent conflict!).
+        for entry in fs::read_dir(leaf_dir).unwrap().flatten() {
+            let _ = fs::remove_file(entry.path());
+        }
+        upload_transcript_to_host_with_chunk_size(&fx.runner, &target, payload, 16).unwrap();
+        assert_eq!(fs::read(&target.full_path).unwrap(), payload);
+        fs::remove_file(&target.full_path).unwrap();
+
+        // Direct test of `publish_no_clobber` post-link mismatch rollback: if `os.link` links a
+        // substituted inode into `filename` (bypassing pre-link lstat), the helper rolls back
+        // `filename` so the final directory has NO polluted session file!
+        let probe_script = format!(
+            "{}\n",
+            REMOTE_TRANSCRIPT_HELPER_PY.replace(
+                "    if not stat.S_ISREG(st_tmp.st_mode) or (st_tmp.st_dev, st_tmp.st_ino) != (tmp_dev, tmp_ino):\n        die(18, \"staged temp file changed\")",
+                "    pass"
+            )
+        );
+        let evil_tmp = ".tempest-tx-postlink0000000000000000";
+        fs::write(leaf_dir.join(evil_tmp), b"wrong-inode-payload").unwrap();
+        // Run `publish_no_clobber` directly via python3 exec on our modified source with a mismatched (0, 0) expected inode!
+        let rb_runner = "import os, sys\nns = {}\nsrc = sys.argv[1]\nsrc = src.split('\\ncmd = sys.argv[1]')[0]\nexec(src, ns)\nleaf = ns['open_dir_chain'](sys.argv[2], sys.argv[3], False)\ntry:\n    ns['publish_no_clobber'](leaf, sys.argv[4], 0, 0, sys.argv[5], sys.argv[6])\nfinally:\n    os.close(leaf)\n";
+        let rb_status = Command::new("python3")
+            .args([
+                "-c",
+                rb_runner,
+                &probe_script,
+                &target.remote_home,
+                &target.rel_dir,
+                evil_tmp,
+                &target.filename,
+                &sha256_hex(payload),
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            rb_status.status.code(),
+            Some(18),
+            "{:?}",
+            String::from_utf8_lossy(&rb_status.stderr)
+        );
+        assert!(
+            !Path::new(&target.full_path).exists(),
+            "post-link mismatch must roll back our newly created hardlink from the final directory"
+        );
+        let _ = fs::remove_file(leaf_dir.join(evil_tmp));
+
+        // Exit 44 (uncertain post-link verification when destination was replaced again) MUST
+        // record `final_uncertain = true` and surface the uncertain state!
+        struct Exit44Runner;
+        impl HostRunner for Exit44Runner {
+            fn run(
+                &self,
+                _argv: &[&str],
+                _cwd: Option<&str>,
+                _within: Duration,
+            ) -> Result<host_worktrees::RunOutput, String> {
+                Ok(host_worktrees::RunOutput {
+                    code: Some(0),
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    truncated: false,
+                    stdout_lossy: false,
+                })
+            }
+            fn run_with_stdin(
+                &self,
+                _argv: &[&str],
+                _cwd: Option<&str>,
+                _stdin: &[u8],
+                _within: Duration,
+            ) -> Result<host_worktrees::RunOutput, String> {
+                Ok(host_worktrees::RunOutput {
+                    code: Some(44),
+                    stdout: String::new(),
+                    stderr: "published destination failed verification".to_owned(),
+                    truncated: false,
+                    stdout_lossy: false,
+                })
+            }
+        }
+        let err44 =
+            upload_transcript_to_host_with_chunk_size(&Exit44Runner, &target, payload, 4096)
+                .unwrap_err();
+        assert!(err44.message.contains("uncertain"), "{}", err44.message);
+        let art44 = err44.artifact.expect("exit 44 must record uncertain artifact");
+        assert!(art44.final_uncertain);
     }
 }

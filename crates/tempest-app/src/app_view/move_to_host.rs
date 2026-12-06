@@ -180,15 +180,21 @@ impl BoundHcRunner {
 
 /// Explicit opt-in hand-off fallback preserved when an exact-resume pre-launch probe or
 /// host launch fails. Never triggers automatically: the user must click "Continue with
-/// Hand-off Prompt", which re-verifies host identity and starts a fresh agent clearly
-/// recorded as a hand-off (never exact resume).
+/// Hand-off Prompt", which verifies `failed_move_id`, host identity, AND live host checkout
+/// registration/branch/HEAD off-thread before starting a fresh agent clearly recorded as a
+/// hand-off (only after readiness, never exact resume).
 #[derive(Clone, Debug)]
 pub(super) struct FailedExactResumeFallback {
+    /// Unique ID of the failed move handover that produced this fallback button.
+    pub(super) failed_move_id: String,
     pub(super) local_worktree: String,
     pub(super) local_repo: String,
     pub(super) host_worktree: String,
+    /// Raw path of the host checkout (without `ssh://host`) verified off-thread before dispatch.
+    pub(super) host_checkout_path: String,
     pub(super) binding: HostTargetBinding,
     pub(super) branch: String,
+    pub(super) expected_commit: String,
     pub(super) agent_kind: PaneTabKind,
     pub(super) agent_name: &'static str,
     pub(super) local_agent_terminal_id: Option<String>,
@@ -207,9 +213,12 @@ pub(super) struct PendingMoveHandover {
     pub(super) local_worktree: String,
     pub(super) local_repo: String,
     pub(super) host_worktree: String,
+    /// Raw path of the host checkout (without `ssh://host`) for checkout verification on fallback.
+    pub(super) host_checkout_path: String,
     /// Original pinned host binding verified through launch preparation, dispatch, and readiness.
     pub(super) binding: HostTargetBinding,
     pub(super) branch: String,
+    pub(super) expected_commit: String,
     pub(super) agent_kind: PaneTabKind,
     pub(super) agent_name: &'static str,
     pub(super) local_agent_terminal_id: Option<String>,
@@ -230,6 +239,9 @@ pub(super) struct PendingMoveHandover {
     /// Pre-built hand-off prompt offered ONLY if the user explicitly clicks "Continue with
     /// Hand-off Prompt" after an exact-resume probe or launch failure (never auto-sent).
     pub(super) fallback_handoff_prompt: Option<String>,
+    /// When this handover itself IS an explicit hand-off fallback launch, holds the fallback
+    /// record so a launch failure reinstates the retry button and readiness persists `handoff`.
+    pub(super) fallback_on_failure: Option<FailedExactResumeFallback>,
     /// True when automatic local-agent stop was deferred (hookless host OR unverified/hookless
     /// local agent), exposing an explicit "Stop Local Agent" action tied to this terminal ID.
     pub(super) awaiting_confirmation: bool,
@@ -730,9 +742,11 @@ impl AppCore {
             return Err("Invalid host worktree path.".to_owned());
         };
 
-        // Git & prepare succeeded on this exact host target: clear its recovery & stale fallback.
+        // Git & prepare succeeded on this exact host target: clear its recovery & any stale
+        // fallback pointing at either this source worktree or destination host worktree.
         self.move_recovery.remove(&MoveRecoveryKey::new(local_worktree_path, &outcome.binding));
-        self.failed_exact_resume_fallbacks.remove(local_worktree_path);
+        self.failed_exact_resume_fallbacks
+            .retain(|k, f| k != local_worktree_path && f.host_worktree != host_wt_path);
 
         let agent_carry_tag = match (&outcome.agent_kind, &outcome.exact_session_id) {
             (Some(_), Some(_)) => Some("exact_resume".to_owned()),
@@ -826,8 +840,10 @@ impl AppCore {
                 local_worktree: local_worktree_path.to_owned(),
                 local_repo: local_repo.to_owned(),
                 host_worktree: host_wt_path.clone(),
+                host_checkout_path: outcome.setup.host_worktree_path.clone(),
                 binding: outcome.binding.clone(),
                 branch: outcome.push.branch.clone(),
+                expected_commit: outcome.push.commit.clone(),
                 agent_kind: kind,
                 agent_name,
                 local_agent_terminal_id: outcome.local_agent_terminal_id.clone(),
@@ -840,6 +856,7 @@ impl AppCore {
                 require_exact_session: outcome.exact_session_id.is_some(),
                 expected_session_sha256: outcome.expected_session_sha256.clone(),
                 fallback_handoff_prompt: outcome.fallback_handoff_prompt.clone(),
+                fallback_on_failure: None,
                 awaiting_confirmation: false,
             };
 
@@ -973,12 +990,22 @@ impl AppCore {
                 handover.awaiting_confirmation = true;
                 let move_id = handover.move_id.clone();
                 let local_wt = handover.local_worktree.clone();
+                let host_wt = handover.host_worktree.clone();
                 let branch = handover.branch.clone();
                 let machine = handover.binding.machine.clone();
                 let agent_name = handover.agent_name;
                 let has_local = handover.local_agent_terminal_id.is_some();
+                let is_fallback_handoff = handover.fallback_on_failure.is_some();
                 let warnings = handover.warnings.clone();
                 core.release_move_in_flight(&local_wt, &move_id);
+                if is_fallback_handoff
+                    && let Some(mut rec) = core.moved_worktrees.get(&local_wt).cloned()
+                    && rec.host_worktree_path().as_deref() == Some(host_wt.as_str())
+                {
+                    rec.agent_carry = Some("handoff".to_owned());
+                    core.moved_worktrees.set(rec);
+                    core.save_moved_worktrees(cx);
+                }
 
                 let mut parts = vec![if has_local {
                     format!(
@@ -1033,6 +1060,16 @@ impl AppCore {
             self.show_notice(format!("{reason} Your local agent was left running."), cx);
             cx.notify();
             return;
+        }
+
+        // Persist `agent_carry = "handoff"` ONLY once an explicit hand-off fallback confirms readiness.
+        if handover.fallback_on_failure.is_some()
+            && let Some(mut rec) = self.moved_worktrees.get(&handover.local_worktree).cloned()
+            && rec.host_worktree_path().as_deref() == Some(handover.host_worktree.as_str())
+        {
+            rec.agent_carry = Some("handoff".to_owned());
+            self.moved_worktrees.set(rec);
+            self.save_moved_worktrees(cx);
         }
 
         let stop_res = self.stop_moved_local_agent_if_safe(&handover, false, cx);
@@ -1172,9 +1209,28 @@ impl AppCore {
         self.first_prompts.remove(&(worktree_path.to_owned(), terminal_id.to_owned()));
         self.release_move_in_flight(&handover.local_worktree, &handover.move_id);
 
+        // Retire failed exact-resume or hand-off fallback tabs from the saved pane tree so a
+        // later reconnect or restore can NEVER re-prepare the rejected resume tab without its
+        // strict digest/existence requirements (or relaunch a promptless fallback tab).
+        if (handover.require_exact_session || handover.fallback_on_failure.is_some())
+            && let Some((detached_win, pane_id, tab_id)) =
+                self.locate_terminal_in_any(&handover.host_worktree, terminal_id)
+        {
+            self.tab_errors.remove(&tab_id);
+            self.update_tree_for(
+                detached_win.as_deref(),
+                &handover.host_worktree,
+                |tree| tree_without_tab(tree, &pane_id, &tab_id),
+                cx,
+            );
+            self.drop_closed_terminals(cx);
+        }
+
         // If an opt-in exact resume failed at pre-launch probe or launch, NEVER leave the
         // moved record claiming `exact_resume`; clear `agent_carry` and expose an explicit
         // user-chosen "Continue with Hand-off Prompt" button (leaving the local agent intact).
+        // If an explicit hand-off fallback launch itself failed, reinstate its retry button
+        // and leave `agent_carry` unset so it is never recorded as succeeded.
         let mut offered_fallback = false;
         if handover.require_exact_session {
             if let Some(mut rec) = self.moved_worktrees.get(&handover.local_worktree).cloned()
@@ -1186,14 +1242,21 @@ impl AppCore {
                 self.save_moved_worktrees(cx);
             }
             if let Some(prompt) = handover.fallback_handoff_prompt.clone() {
+                // Supersede any older fallback pointing at this same host worktree so the
+                // toolbar always surfaces only the newest failed exact-resume handover.
+                self.failed_exact_resume_fallbacks
+                    .retain(|_, f| f.host_worktree != handover.host_worktree);
                 self.failed_exact_resume_fallbacks.insert(
                     handover.local_worktree.clone(),
                     FailedExactResumeFallback {
+                        failed_move_id: handover.move_id.clone(),
                         local_worktree: handover.local_worktree.clone(),
                         local_repo: handover.local_repo.clone(),
                         host_worktree: handover.host_worktree.clone(),
+                        host_checkout_path: handover.host_checkout_path.clone(),
                         binding: handover.binding.clone(),
                         branch: handover.branch.clone(),
+                        expected_commit: handover.expected_commit.clone(),
                         agent_kind: handover.agent_kind,
                         agent_name: handover.agent_name,
                         local_agent_terminal_id: handover.local_agent_terminal_id.clone(),
@@ -1205,6 +1268,9 @@ impl AppCore {
                 );
                 offered_fallback = true;
             }
+        } else if let Some(fb) = handover.fallback_on_failure {
+            self.failed_exact_resume_fallbacks.insert(fb.local_worktree.clone(), fb);
+            offered_fallback = true;
         }
         let fallback_hint = if offered_fallback {
             " Click 'Continue with Hand-off Prompt' in the toolbar to start a fresh agent with a hand-off prompt instead."
@@ -1223,13 +1289,13 @@ impl AppCore {
         cx.notify();
     }
 
-    /// Return `(local_worktree_key, tooltip)` when `worktree_path` (either the host worktree or
-    /// its source local worktree) has an explicit hand-off fallback available after a failed
-    /// exact-resume probe or launch.
+    /// Return `(local_worktree_key, failed_move_id, tooltip)` when `worktree_path` (either the
+    /// host worktree or its source local worktree) has an explicit hand-off fallback available
+    /// after a failed exact-resume probe or launch.
     pub(super) fn failed_exact_resume_fallback_for(
         &self,
         worktree_path: &str,
-    ) -> Option<(String, String)> {
+    ) -> Option<(String, String, String)> {
         let fb = self
             .failed_exact_resume_fallbacks
             .values()
@@ -1238,7 +1304,7 @@ impl AppCore {
             "Exact resume failed; start a fresh {} on {} with a hand-off prompt instead (local agent stays running until confirmed)",
             fb.agent_name, fb.binding.machine
         );
-        Some((fb.local_worktree.clone(), tip))
+        Some((fb.local_worktree.clone(), fb.failed_move_id.clone(), tip))
     }
 }
 
@@ -2320,116 +2386,202 @@ impl AppView {
 
     /// Explicitly continue with a fresh host agent + hand-off prompt after an exact-resume
     /// pre-launch probe or launch failure (user-initiated button only; never automatic).
+    /// Requires an exact `expected_failed_move_id` match (preventing cross-window stale clicks),
+    /// revalidates the host checkout (registered worktree, branch, and HEAD commit) off-thread
+    /// before dispatch, defers `agent_carry = "handoff"` until host readiness, and preserves the
+    /// retry button if the fresh launch also fails.
     pub(super) fn continue_failed_exact_resume_with_handoff(
         &mut self,
         local_worktree_key: &str,
+        expected_failed_move_id: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let launched = self.core.update(cx, |core, cx| -> Result<String, String> {
-            let Some(fb) = core.failed_exact_resume_fallbacks.get(local_worktree_key).cloned()
+        let prepared = self.core.update(cx, |core, _| -> Result<_, String> {
+            let Some(fb) = core
+                .failed_exact_resume_fallbacks
+                .get(local_worktree_key)
+                .filter(|f| f.failed_move_id == expected_failed_move_id)
+                .cloned()
             else {
-                return Err("No failed exact-resume handover is pending.".to_owned());
+                return Err("That failed exact-resume handover is no longer current.".to_owned());
             };
             core.verify_move_host_binding(&fb.local_repo, &fb.binding)?;
+            let Some(host_client) = core.host.clone() else {
+                return Err("herdr-core is not running.".to_owned());
+            };
             let Some(move_id) = core.acquire_move_in_flight(&fb.local_worktree) else {
                 return Err(MoveBlocker::MoveAlreadyInFlight.message());
             };
-            core.failed_exact_resume_fallbacks.remove(local_worktree_key);
-
-            if let Some(mut rec) = core.moved_worktrees.get(&fb.local_worktree).cloned()
-                && rec.host_worktree_path().as_deref() == Some(fb.host_worktree.as_str())
-            {
-                rec.agent_carry = Some("handoff".to_owned());
-                core.moved_worktrees.set(rec);
-                core.save_moved_worktrees(cx);
-            }
-
-            core.ensure_worktree_tree(&fb.host_worktree, cx);
-            let host_term_id = uuid::Uuid::new_v4().to_string();
-            let mut tab = PaneTab::new(fb.agent_kind, fb.agent_name);
-            tab.terminal_id = Some(host_term_id.clone());
-            tab.resume = false;
-            tab.session_id = None;
-            let carry_description =
-                format!("started a fresh {} with a hand-off prompt", fb.agent_name);
-            let expect_hooks = matches!(
-                core.host_helpers.get(&fb.binding.machine),
-                Some(HostHelperUiState::Status(HostHelpersStatus::Ready { .. }))
-            );
-            let handover = PendingMoveHandover {
-                move_id: move_id.clone(),
-                local_worktree: fb.local_worktree.clone(),
-                local_repo: fb.local_repo.clone(),
-                host_worktree: fb.host_worktree.clone(),
-                binding: fb.binding.clone(),
-                branch: fb.branch.clone(),
-                agent_kind: fb.agent_kind,
-                agent_name: fb.agent_name,
-                local_agent_terminal_id: fb.local_agent_terminal_id.clone(),
-                local_agent_session: fb.local_agent_session.clone(),
-                local_agent_turn: fb.local_agent_turn,
-                agent_carry_description: carry_description.clone(),
-                warnings: fb.warnings.clone(),
-                expect_hooks,
-                started: false,
-                require_exact_session: false,
-                expected_session_sha256: None,
-                fallback_handoff_prompt: None,
-                awaiting_confirmation: false,
-            };
-            core.first_prompts.insert((fb.host_worktree.clone(), host_term_id.clone()), fb.handoff_prompt);
-            // Retire any superseded earlier handovers for this source worktree.
-            let superseded: Vec<(String, String)> = core
-                .pending_move_handovers
-                .iter()
-                .filter(|(_, h)| h.local_worktree == fb.local_worktree)
-                .map(|(tid, h)| (tid.clone(), h.host_worktree.clone()))
-                .collect();
-            for (tid, wt) in superseded {
-                core.pending_move_handovers.remove(&tid);
-                core.first_prompts.remove(&(wt, tid));
-            }
-            core.pending_move_handovers.insert(host_term_id.clone(), handover);
-            core.latest_move_handover
-                .insert(fb.local_worktree.clone(), (move_id, Some(host_term_id)));
-            let tree = core.trees.get(&fb.host_worktree).cloned().unwrap_or_else(|| {
-                tempest_core::pane::PaneNode::Leaf(tempest_core::pane::Pane::new(Some(tab.clone())))
-            });
-            let updated = if tree.all_panes().iter().any(|p| p.tabs.iter().any(|t| t.id == tab.id))
-            {
-                tree
-            } else {
-                let pane_id = tree.all_panes()[0].id.clone();
-                tree.updating_pane(&pane_id, &|pane| {
-                    let mut pane = pane.clone();
-                    pane.selected_tab_id = Some(tab.id.clone());
-                    pane.tabs.push(tab.clone());
-                    pane
-                })
-            };
-            core.trees.insert(fb.host_worktree.clone(), updated);
-            core.save_tree(&fb.host_worktree, cx);
-            core.show_notice(
-                format!(
-                    "Starting a fresh {} on {} ({carry_description})… Your local agent stays running until confirmed.",
-                    fb.agent_name, fb.binding.machine
-                ),
-                cx,
-            );
-            cx.notify();
-            Ok(fb.host_worktree)
+            let epoch_atom = core.host_launch_epoch_atom(&fb.binding.machine);
+            Ok((fb, move_id, host_client, epoch_atom))
         });
-        match launched {
-            Ok(host_wt) => {
-                self.select_worktree(&host_wt, window, cx);
-                cx.notify();
-            }
+        let (fb, move_id, host_client, epoch_atom) = match prepared {
+            Ok(v) => v,
             Err(err) => {
                 self.notice = Some(err);
                 cx.notify();
+                return;
             }
-        }
+        };
+
+        let core_handle = self.core.clone();
+        let key_owned = local_worktree_key.to_owned();
+        let expected_id = expected_failed_move_id.to_owned();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let binding_bg = fb.binding.clone();
+            let checkout_bg = fb.host_checkout_path.clone();
+            let branch_bg = fb.branch.clone();
+            let commit_bg = fb.expected_commit.clone();
+            let check = cx
+                .background_executor()
+                .spawn(async move {
+                    let runner =
+                        BoundHcRunner { host: host_client, binding: binding_bg.clone(), epoch_atom };
+                    move_to_host::verify_host_worktree_for_fallback(
+                        &runner,
+                        &binding_bg.host_repo,
+                        &checkout_bg,
+                        &branch_bg,
+                        &commit_bg,
+                    )
+                })
+                .await;
+
+            let dispatched = core_handle.update(cx, |core, cx| -> Result<String, String> {
+                if let Err(err) = check {
+                    core.release_move_in_flight(&fb.local_worktree, &move_id);
+                    core.show_notice(
+                        format!("{err} Your local worktree and local agent were left untouched."),
+                        cx,
+                    );
+                    cx.notify();
+                    return Err(err);
+                }
+                // Re-verify exact fallback ID AND live host binding after off-thread checkout check.
+                let still_current = core
+                    .failed_exact_resume_fallbacks
+                    .get(&key_owned)
+                    .is_some_and(|f| f.failed_move_id == expected_id);
+                if !still_current {
+                    core.release_move_in_flight(&fb.local_worktree, &move_id);
+                    return Err("That failed exact-resume handover was superseded.".to_owned());
+                }
+                if let Err(err) = core.verify_move_host_binding(&fb.local_repo, &fb.binding) {
+                    core.release_move_in_flight(&fb.local_worktree, &move_id);
+                    core.show_notice(
+                        format!("{err} Your local worktree and local agent were left untouched."),
+                        cx,
+                    );
+                    cx.notify();
+                    return Err(err);
+                }
+
+                // Consume the toolbar entry ONLY while the launch is in flight; `fallback_on_failure`
+                // reinstates it automatically if starting the fresh host agent fails.
+                let Some(consumed_fb) = core.failed_exact_resume_fallbacks.remove(&key_owned) else {
+                    core.release_move_in_flight(&fb.local_worktree, &move_id);
+                    return Err("No failed exact-resume handover is pending.".to_owned());
+                };
+
+                core.ensure_worktree_tree(&consumed_fb.host_worktree, cx);
+                let host_term_id = uuid::Uuid::new_v4().to_string();
+                let mut tab = PaneTab::new(consumed_fb.agent_kind, consumed_fb.agent_name);
+                tab.terminal_id = Some(host_term_id.clone());
+                tab.resume = false;
+                tab.session_id = None;
+                let carry_description =
+                    format!("started a fresh {} with a hand-off prompt", consumed_fb.agent_name);
+                let expect_hooks = matches!(
+                    core.host_helpers.get(&consumed_fb.binding.machine),
+                    Some(HostHelperUiState::Status(HostHelpersStatus::Ready { .. }))
+                );
+                let prompt = consumed_fb.handoff_prompt.clone();
+                let host_wt = consumed_fb.host_worktree.clone();
+                let local_wt = consumed_fb.local_worktree.clone();
+                let agent_name = consumed_fb.agent_name;
+                let machine = consumed_fb.binding.machine.clone();
+                let handover = PendingMoveHandover {
+                    move_id: move_id.clone(),
+                    local_worktree: local_wt.clone(),
+                    local_repo: consumed_fb.local_repo.clone(),
+                    host_worktree: host_wt.clone(),
+                    host_checkout_path: consumed_fb.host_checkout_path.clone(),
+                    binding: consumed_fb.binding.clone(),
+                    branch: consumed_fb.branch.clone(),
+                    expected_commit: consumed_fb.expected_commit.clone(),
+                    agent_kind: consumed_fb.agent_kind,
+                    agent_name,
+                    local_agent_terminal_id: consumed_fb.local_agent_terminal_id.clone(),
+                    local_agent_session: consumed_fb.local_agent_session.clone(),
+                    local_agent_turn: consumed_fb.local_agent_turn,
+                    agent_carry_description: carry_description.clone(),
+                    warnings: consumed_fb.warnings.clone(),
+                    expect_hooks,
+                    started: false,
+                    require_exact_session: false,
+                    expected_session_sha256: None,
+                    fallback_handoff_prompt: None,
+                    fallback_on_failure: Some(consumed_fb),
+                    awaiting_confirmation: false,
+                };
+                core.first_prompts.insert((host_wt.clone(), host_term_id.clone()), prompt);
+                // Retire any superseded earlier handovers for this source worktree.
+                let superseded: Vec<(String, String)> = core
+                    .pending_move_handovers
+                    .iter()
+                    .filter(|(_, h)| h.local_worktree == local_wt)
+                    .map(|(tid, h)| (tid.clone(), h.host_worktree.clone()))
+                    .collect();
+                for (tid, wt) in superseded {
+                    core.pending_move_handovers.remove(&tid);
+                    core.first_prompts.remove(&(wt, tid));
+                }
+                core.pending_move_handovers.insert(host_term_id.clone(), handover);
+                core.latest_move_handover
+                    .insert(local_wt, (move_id.clone(), Some(host_term_id)));
+                let tree = core.trees.get(&host_wt).cloned().unwrap_or_else(|| {
+                    tempest_core::pane::PaneNode::Leaf(tempest_core::pane::Pane::new(Some(
+                        tab.clone(),
+                    )))
+                });
+                let updated =
+                    if tree.all_panes().iter().any(|p| p.tabs.iter().any(|t| t.id == tab.id)) {
+                        tree
+                    } else {
+                        let pane_id = tree.all_panes()[0].id.clone();
+                        tree.updating_pane(&pane_id, &|pane| {
+                            let mut pane = pane.clone();
+                            pane.selected_tab_id = Some(tab.id.clone());
+                            pane.tabs.push(tab.clone());
+                            pane
+                        })
+                    };
+                core.trees.insert(host_wt.clone(), updated);
+                core.save_tree(&host_wt, cx);
+                core.show_notice(
+                    format!(
+                        "Starting a fresh {agent_name} on {machine} ({carry_description})… Your local agent stays running until confirmed."
+                    ),
+                    cx,
+                );
+                cx.notify();
+                Ok(host_wt)
+            });
+
+            let _ = this.update_in(cx, |this, window, cx| match dispatched {
+                Ok(host_wt) => {
+                    this.select_worktree(&host_wt, window, cx);
+                    cx.notify();
+                }
+                Err(err) => {
+                    this.notice = Some(err);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// Jump from a local worktree marked as moved to its host folder.
@@ -3519,8 +3671,10 @@ mod tests {
                         local_worktree: feat_a.clone(),
                         local_repo: repo.path.clone(),
                         host_worktree: expected_host_wt_a.clone(),
+                        host_checkout_path: "/srv/wt-a".into(),
                         binding: binding_live.clone(),
                         branch: "feat-handoff".into(),
+                        expected_commit: "0000000000000000000000000000000000000000".into(),
                         agent_kind: PaneTabKind::Claude,
                         agent_name: "Claude",
                         local_agent_terminal_id: Some(local_hookless_id.clone()),
@@ -3533,6 +3687,7 @@ mod tests {
                         require_exact_session: false,
                         expected_session_sha256: None,
                         fallback_handoff_prompt: None,
+                        fallback_on_failure: None,
                         awaiting_confirmation: false,
                     },
                 );
@@ -3597,8 +3752,10 @@ mod tests {
                         local_worktree: feat_a.clone(),
                         local_repo: repo.path.clone(),
                         host_worktree: expected_host_wt_a.clone(),
+                        host_checkout_path: "/srv/wt-a".into(),
                         binding: binding_live.clone(),
                         branch: "feat-handoff".into(),
+                        expected_commit: "0000000000000000000000000000000000000000".into(),
                         agent_kind: PaneTabKind::Claude,
                         agent_name: "Claude",
                         local_agent_terminal_id: Some(local_agent_b_id.clone()),
@@ -3611,6 +3768,7 @@ mod tests {
                         require_exact_session: false,
                         expected_session_sha256: None,
                         fallback_handoff_prompt: None,
+                        fallback_on_failure: None,
                         awaiting_confirmation: false,
                     },
                 );
@@ -3777,8 +3935,10 @@ mod tests {
                         local_worktree: feat_a.clone(),
                         local_repo: repo.path.clone(),
                         host_worktree: expected_host_wt_a.clone(),
+                        host_checkout_path: "/srv/wt-a".into(),
                         binding: binding_live.clone(),
                         branch: "feat-handoff".into(),
+                        expected_commit: "0000000000000000000000000000000000000000".into(),
                         agent_kind: PaneTabKind::Claude,
                         agent_name: "Claude",
                         local_agent_terminal_id: None,
@@ -3791,6 +3951,7 @@ mod tests {
                         require_exact_session: false,
                         expected_session_sha256: None,
                         fallback_handoff_prompt: None,
+                        fallback_on_failure: None,
                         awaiting_confirmation: false,
                     },
                 );
@@ -4496,8 +4657,10 @@ mod tests {
                         local_worktree: feat_dest.clone(),
                         local_repo: repo.path.clone(),
                         host_worktree: expected_host_wt_c.clone(),
+                        host_checkout_path: host_dir_c.to_string_lossy().into_owned(),
                         binding: binding_live,
                         branch: "feat-dest-drift".into(),
+                        expected_commit: "0000000000000000000000000000000000000000".into(),
                         agent_kind: PaneTabKind::Claude,
                         agent_name: "Claude",
                         local_agent_terminal_id: Some(local_keep_id.clone()),
@@ -4513,6 +4676,7 @@ mod tests {
                                 .into(),
                         ),
                         fallback_handoff_prompt: None,
+                        fallback_on_failure: None,
                         awaiting_confirmation: false,
                     },
                 );
@@ -4535,7 +4699,20 @@ mod tests {
             );
         });
 
-        // --- Part 8: Tampered transcript SHA-256 before host launch ALSO fails closed ---
+        // --- Part 8: Tampered transcript SHA-256 fails closed, retires resume tab across
+        //     reconnect, and validates fallback ID, host checkout branch/HEAD, failure retry,
+        //     and readiness-gated `agent_carry = handoff` ---
+        let host_c_head = String::from_utf8(
+            std::process::Command::new("git")
+                .current_dir(&host_dir_c)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_owned();
         let host_term_tampered = uuid::Uuid::new_v4().to_string();
         let binding_live_2 = view.read_with(cx, |app, cx| {
             let core = app.core.read(cx);
@@ -4548,6 +4725,7 @@ mod tests {
                 launch_epoch: core.host_launch_epoch.get(&host.machine).copied().unwrap_or(0),
             }
         });
+        let _ = std::fs::remove_file(&claude_log);
         view.update_in(cx, |app, window, cx| {
             app.core.update(cx, |core, _| {
                 core.notice = None;
@@ -4569,8 +4747,10 @@ mod tests {
                         local_worktree: feat_dest.clone(),
                         local_repo: repo.path.clone(),
                         host_worktree: expected_host_wt_c.clone(),
+                        host_checkout_path: host_dir_c.to_string_lossy().into_owned(),
                         binding: binding_live_2,
-                        branch: "feat-dest-drift".into(),
+                        branch: "feat-exact-claude".into(),
+                        expected_commit: host_c_head.clone(),
                         agent_kind: PaneTabKind::Claude,
                         agent_name: "Claude",
                         local_agent_terminal_id: Some(local_keep_id.clone()),
@@ -4578,7 +4758,7 @@ mod tests {
                         local_agent_turn: None,
                         agent_carry_description: "resumed exact Claude session".into(),
                         warnings: Vec::new(),
-                        expect_hooks: false,
+                        expect_hooks: true,
                         started: false,
                         require_exact_session: true,
                         expected_session_sha256: Some(
@@ -4588,6 +4768,7 @@ mod tests {
                         fallback_handoff_prompt: Some(
                             "Explicit fallback hand-off prompt for feat-dest-drift".into(),
                         ),
+                        fallback_on_failure: None,
                         awaiting_confirmation: false,
                     },
                 );
@@ -4595,8 +4776,8 @@ mod tests {
                     local_path: feat_dest.clone(),
                     machine: host.machine.clone(),
                     host_path: host_dir_c.to_string_lossy().into_owned(),
-                    branch: "feat-dest-drift".into(),
-                    commit: "deadbeef".into(),
+                    branch: "feat-exact-claude".into(),
+                    commit: host_c_head.clone(),
                     remote: "origin".into(),
                     moved_at: "2026-12-06T00:00:00Z".into(),
                     agent_carry: Some("exact_resume".into()),
@@ -4615,26 +4796,105 @@ mod tests {
                     })
             })
         });
+        // P1 verification: failed exact-resume tab MUST be retired from `core.trees`, so
+        // reconnecting / clearing tab errors can NEVER relaunch the rejected transcript!
+        view.update_in(cx, |app, window, cx| {
+            app.core.update(cx, |core, cx| {
+                assert!(
+                    core.locate_terminal_in_any(&expected_host_wt_c, &host_term_tampered).is_none(),
+                    "failed exact-resume tab must be retired from the host worktree tree"
+                );
+                assert!(
+                    core.locate_terminal_in_any(&feat_dest, &local_keep_id).is_some(),
+                    "local agent must stay alive when host session file SHA-256 does not match uploaded bytes"
+                );
+                assert_eq!(
+                    core.moved_worktrees.get(&feat_dest).and_then(|r| r.agent_carry.as_deref()),
+                    None,
+                    "failed exact resume must clear exact_resume tag so it is never reported as exact resume"
+                );
+                let fb_host = core.failed_exact_resume_fallback_for(&expected_host_wt_c).unwrap();
+                let fb_local = core.failed_exact_resume_fallback_for(&feat_dest).unwrap();
+                assert_eq!(fb_host.1, "move-tampered-exact");
+                assert_eq!(fb_local.1, "move-tampered-exact");
+                // Simulate reconnect with the host worktree selected.
+                core.tab_errors.clear();
+                cx.notify();
+            });
+            app.select_worktree(&expected_host_wt_c, window, cx);
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        cx.run_until_parked();
+        assert!(
+            !claude_log.exists(),
+            "reconnecting after digest rejection must NEVER launch the rejected resume tab"
+        );
+
+        // P2 verification: stale `failed_move_id` click (e.g. from another window) MUST be refused!
+        view.update_in(cx, |app, window, cx| {
+            app.continue_failed_exact_resume_with_handoff(
+                &feat_dest,
+                "stale-move-id-from-other-window",
+                window,
+                cx,
+            );
+        });
         view.read_with(cx, |app, cx| {
-            let core = app.core.read(cx);
             assert!(
-                core.locate_terminal_in_any(&feat_dest, &local_keep_id).is_some(),
-                "local agent must stay alive when host session file SHA-256 does not match uploaded bytes"
+                app.notice.as_deref().is_some_and(|n| n.contains("no longer current")),
+                "{:?}",
+                app.notice
             );
-            assert_eq!(
-                core.moved_worktrees.get(&feat_dest).and_then(|r| r.agent_carry.as_deref()),
-                None,
-                "failed exact resume must clear exact_resume tag so it is never reported as exact resume"
+            assert!(
+                app.core.read(cx).failed_exact_resume_fallback_for(&feat_dest).is_some(),
+                "stale click must leave the newer fallback intact"
             );
-            assert!(core.failed_exact_resume_fallback_for(&expected_host_wt_c).is_some());
-            assert!(core.failed_exact_resume_fallback_for(&feat_dest).is_some());
+        });
+        assert!(!claude_log.exists());
+
+        // P2 verification: switching the host checkout to a different branch before clicking
+        // fallback MUST refuse dispatch off-thread and keep local agent & fallback intact!
+        git(&host_dir_c, &["checkout", "-q", "-b", "switched-branch"]);
+        view.update_in(cx, |app, window, cx| {
+            app.core.update(cx, |core, _| core.notice = None);
+            app.continue_failed_exact_resume_with_handoff(
+                &feat_dest,
+                "move-tampered-exact",
+                window,
+                cx,
+            );
+        });
+        eventually(cx, "fallback refused on switched host branch", |cx| {
+            view.read_with(cx, |app, cx| {
+                app.core
+                    .read(cx)
+                    .notice
+                    .as_deref()
+                    .is_some_and(|n| n.contains("does not match expected branch"))
+            })
+        });
+        assert!(
+            !claude_log.exists(),
+            "fallback must never dispatch prompt to a checkout whose branch changed"
+        );
+        view.read_with(cx, |app, cx| {
+            assert!(app.core.read(cx).failed_exact_resume_fallback_for(&feat_dest).is_some());
+            assert!(!app.core.read(cx).moves_in_flight.contains_key(&feat_dest));
         });
 
-        // Clicking the explicit "Continue with Hand-off Prompt" button launches a fresh agent
-        // with the hand-off prompt and marks `agent_carry = Some("handoff")`.
-        let _ = std::fs::remove_file(&claude_log);
+        // Switch host checkout back to the exact expected branch & commit.
+        git(&host_dir_c, &["checkout", "-q", "feat-exact-claude"]);
+        git(&host_dir_c, &["branch", "-D", "switched-branch"]);
+
+        // Click fallback -> launches fresh Claude with hand-off prompt, does NOT set `agent_carry`
+        // until readiness, and if it fails, reinstates retry button and leaves `agent_carry = None`!
         view.update_in(cx, |app, window, cx| {
-            app.continue_failed_exact_resume_with_handoff(&feat_dest, window, cx);
+            app.continue_failed_exact_resume_with_handoff(
+                &feat_dest,
+                "move-tampered-exact",
+                window,
+                cx,
+            );
         });
         eventually(
             cx,
@@ -4650,18 +4910,81 @@ mod tests {
             fb_args.contains("Explicit fallback hand-off prompt for feat-dest-drift"),
             "explicit hand-off fallback must pass the hand-off prompt: {fb_args}"
         );
+        let fb_term_id = view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            // Must NOT mark `agent_carry = "handoff"` before host agent confirms readiness!
+            assert_eq!(
+                core.moved_worktrees.get(&feat_dest).and_then(|r| r.agent_carry.as_deref()),
+                None,
+                "agent_carry must remain None until fallback host agent confirms readiness"
+            );
+            assert!(
+                core.locate_terminal_in_any(&feat_dest, &local_keep_id).is_some(),
+                "local agent stays alive until fallback host agent confirms readiness"
+            );
+            core.pending_move_handovers
+                .iter()
+                .find(|(_, h)| h.local_worktree == feat_dest)
+                .map(|(tid, _)| tid.clone())
+                .expect("expected pending fallback handover")
+        });
+        // Simulate fallback launch failing -> retry button MUST be reinstated and `agent_carry` stays None!
+        view.update_in(cx, |app, _, cx| {
+            app.core.update(cx, |core, cx| {
+                core.fail_pending_move_handover(
+                    &expected_host_wt_c,
+                    &fb_term_id,
+                    "simulated fallback exit".into(),
+                    cx,
+                );
+            });
+        });
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            assert_eq!(
+                core.moved_worktrees.get(&feat_dest).and_then(|r| r.agent_carry.as_deref()),
+                None,
+                "failed fallback must not record agent_carry = handoff"
+            );
+            assert!(
+                core.failed_exact_resume_fallback_for(&feat_dest).is_some(),
+                "failed fallback must reinstate retry button"
+            );
+        });
+
+        // Retry fallback and confirm readiness -> NOW `agent_carry` becomes `Some("handoff")`!
+        let _ = std::fs::remove_file(&claude_log);
+        view.update_in(cx, |app, window, cx| {
+            app.continue_failed_exact_resume_with_handoff(
+                &feat_dest,
+                "move-tampered-exact",
+                window,
+                cx,
+            );
+        });
+        eventually(cx, "retried explicit hand-off fallback launched", |_cx| claude_log.exists());
+        let fb_term_id_2 = view.read_with(cx, |app, cx| {
+            app.core
+                .read(cx)
+                .pending_move_handovers
+                .iter()
+                .find(|(_, h)| h.local_worktree == feat_dest)
+                .map(|(tid, _)| tid.clone())
+                .expect("expected pending retried fallback handover")
+        });
+        view.update_in(cx, |app, _, cx| {
+            app.core.update(cx, |core, cx| {
+                core.confirm_hosted_agent_ready(&expected_host_wt_c, &fb_term_id_2, cx);
+            });
+        });
         view.read_with(cx, |app, cx| {
             let core = app.core.read(cx);
             assert_eq!(
                 core.moved_worktrees.get(&feat_dest).and_then(|r| r.agent_carry.as_deref()),
                 Some("handoff"),
-                "explicit fallback must record agent_carry = handoff"
+                "confirmed fallback must persist agent_carry = handoff"
             );
             assert!(core.failed_exact_resume_fallback_for(&feat_dest).is_none());
-            assert!(
-                core.locate_terminal_in_any(&feat_dest, &local_keep_id).is_some(),
-                "local agent stays alive until fallback host agent confirms readiness"
-            );
         });
     }
 }

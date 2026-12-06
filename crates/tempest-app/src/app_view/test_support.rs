@@ -1,17 +1,56 @@
 //! The app on a scratch repository, for tests that drive it.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use gpui_kit::{AppContext, Entity, TestAppContext, VisualTestContext};
-use tempest_core::config::{PathResolver, Paths};
-use tempest_core::worktree::WorktreeManager;
+use tempest_core::config::{Paths, save_repo_paths};
 
 use super::AppView;
 
-pub(super) fn git(dir: &std::path::Path, args: &[&str]) {
+pub(super) fn git(dir: &Path, args: &[&str]) {
     let done = std::process::Command::new("git").args(args).current_dir(dir).output().unwrap();
     assert!(done.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&done.stderr));
+}
+
+/// A pre-initialized git repository with one commit (`notes.txt`), created once
+/// per test binary and copied into each test's scratch directory to avoid
+/// spawning six `git` processes per `app_on_repo` call.
+fn template_repo() -> &'static Path {
+    static TEMPLATE: OnceLock<tempfile::TempDir> = OnceLock::new();
+    TEMPLATE
+        .get_or_init(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let repo = dir.path();
+            git(repo, &["init", "-q", "-b", "main"]);
+            for (key, value) in [
+                ("user.name", "Tester"),
+                ("user.email", "t@example.com"),
+                ("commit.gpgsign", "false"),
+            ] {
+                git(repo, &["config", key, value]);
+            }
+            std::fs::write(repo.join("notes.txt"), "one\ntwo\n").unwrap();
+            git(repo, &["add", "-A"]);
+            git(repo, &["commit", "-q", "-m", "first"]);
+            dir
+        })
+        .path()
+}
+
+fn copy_dir_all(src: &Path, dst: &Path) {
+    std::fs::create_dir_all(dst).unwrap();
+    for entry in std::fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let kind = entry.file_type().unwrap();
+        let target = dst.join(entry.file_name());
+        if kind.is_dir() {
+            copy_dir_all(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
 }
 
 /// Wait for something that background work brings about.
@@ -21,13 +60,22 @@ pub(super) fn eventually(
     mut done: impl FnMut(&mut VisualTestContext) -> bool,
 ) {
     let deadline = Instant::now() + Duration::from_secs(30);
+    let mut step = 0u32;
     loop {
         cx.run_until_parked();
         if done(cx) {
             return;
         }
         assert!(Instant::now() < deadline, "never happened: {what}");
-        std::thread::sleep(Duration::from_millis(20));
+        let wait = if step < 10 {
+            Duration::from_millis(1)
+        } else if step < 30 {
+            Duration::from_millis(3)
+        } else {
+            Duration::from_millis(10)
+        };
+        step = step.saturating_add(1);
+        std::thread::sleep(wait);
     }
 }
 
@@ -103,27 +151,15 @@ fn app_on_repo_with_root(
     let root = dir.path().canonicalize().unwrap();
     let (config, repo) = (root.join("config"), root.join("repo"));
     std::fs::create_dir_all(&config).unwrap();
-    std::fs::create_dir_all(&repo).unwrap();
-    git(&repo, &["init", "-q", "-b", "main"]);
-    for (key, value) in
-        [("user.name", "Tester"), ("user.email", "t@example.com"), ("commit.gpgsign", "false")]
-    {
-        git(&repo, &["config", key, value]);
-    }
-    std::fs::write(repo.join("notes.txt"), "one\ntwo\n").unwrap();
-    git(&repo, &["add", "-A"]);
-    git(&repo, &["commit", "-q", "-m", "first"]);
+    copy_dir_all(template_repo(), &repo);
     std::fs::write(
         config.join("config.json"),
         r#"{"worktreeRoot":"/tmp","defaultPaneKind":"shell","editor":"monaco"}"#,
     )
     .unwrap();
     let paths = Paths::new(&config);
-    let worktree = {
-        let mut manager = WorktreeManager::load(paths.clone(), PathResolver::default(), &|_| false);
-        let added = manager.add_repo(&repo.to_string_lossy()).unwrap();
-        manager.worktrees(&added.id)[0].path.clone()
-    };
+    let worktree = repo.to_string_lossy().into_owned();
+    save_repo_paths(&paths, std::slice::from_ref(&worktree)).unwrap();
     let (view, cx) = if in_root {
         let mut inner = None;
         let (_root, cx) = cx.add_window_view(|window, cx| {

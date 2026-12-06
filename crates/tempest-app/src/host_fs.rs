@@ -3740,10 +3740,12 @@ pub(crate) mod test_support {
             let machine = "box".to_owned();
             client.add_machine_via(&via, &machine, Some(&far_session)).unwrap();
             let deadline = Instant::now() + Duration::from_secs(20);
+            let mut wait = Duration::from_millis(5);
             while !client.machines().unwrap().iter().any(|m| m.name == machine && m.is_connected())
             {
                 assert!(Instant::now() < deadline, "machine never connected");
-                std::thread::sleep(Duration::from_millis(50));
+                std::thread::sleep(wait);
+                wait = (wait * 2).min(Duration::from_millis(25));
             }
             Some(Self {
                 client,

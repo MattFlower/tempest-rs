@@ -782,14 +782,53 @@ pub(crate) mod test_support {
         (dir, real)
     }
 
+    fn copy_dir_all(src: &Path, dst: &Path) {
+        std::fs::create_dir_all(dst).unwrap();
+        for entry in std::fs::read_dir(src).unwrap() {
+            let entry = entry.unwrap();
+            let kind = entry.file_type().unwrap();
+            let target = dst.join(entry.file_name());
+            if kind.is_dir() {
+                copy_dir_all(&entry.path(), &target);
+            } else {
+                std::fs::copy(entry.path(), target).unwrap();
+            }
+        }
+    }
+
+    /// Copy a pre-initialized empty Git repository on `main` (with test user
+    /// identity, `commit.gpgsign=false`, `core.autocrlf=false`) into `dst`,
+    /// avoiding spawning five `git` processes per test.
+    pub fn init_empty_git_repo(dst: &Path) {
+        static TEMPLATE: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+        let src = TEMPLATE
+            .get_or_init(|| {
+                let dir = tempfile::tempdir().unwrap();
+                sh(
+                    dir.path(),
+                    "git init -q -b main && git config user.name Tester && git config user.email t@example.com && git config commit.gpgsign false && git config core.autocrlf false",
+                );
+                dir
+            })
+            .path();
+        copy_dir_all(src, dst);
+    }
+
     /// A Git repository on `main` with one commit.
     pub fn git_repo(parent: &Path, name: &str) -> PathBuf {
+        static TEMPLATE: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+        let src = TEMPLATE
+            .get_or_init(|| {
+                let dir = tempfile::tempdir().unwrap();
+                sh(
+                    dir.path(),
+                    "git init -q -b main && echo one > file.txt && git add . && git commit -q -m first",
+                );
+                dir
+            })
+            .path();
         let repo = parent.join(name);
-        std::fs::create_dir_all(&repo).unwrap();
-        sh(
-            &repo,
-            "git init -q -b main && echo one > file.txt && git add . && git commit -q -m first",
-        );
+        copy_dir_all(src, &repo);
         repo
     }
 }

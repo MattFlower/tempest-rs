@@ -33,14 +33,14 @@ status() { printf '\033]7501;state=%s:app=claude\033\\' "$1"; }
 status idle
 while IFS= read -r line; do
   status working
-  sleep 0.3
+  sleep 0.05
   case "$line" in
     *ask*)
       status blocked:kind=permission
       IFS= read -r answer
       echo "answered: $answer"
       status working
-      sleep 0.3
+      sleep 0.05
       ;;
   esac
   echo "got: $line"
@@ -153,12 +153,12 @@ async fn phones_see_agents_change_status_live() {
     };
     let hub = Hub::new();
     hub::follow_core(hub.clone(), CoreAddress { socket: scratch.socket.clone() });
-    hub::follow_worktrees(hub.clone(), scratch.paths(), Duration::from_millis(300));
+    hub::follow_worktrees(hub.clone(), scratch.paths(), Duration::from_millis(100));
     let daemon = Daemon::on(
         Files::of(&scratch.paths()),
         hub.clone(),
         Limits { approval: Duration::from_secs(10), ..Limits::default() },
-        Duration::from_millis(400),
+        Duration::from_millis(150),
     );
 
     let mut fixtures: BTreeMap<&str, Value> = BTreeMap::new();
@@ -250,7 +250,7 @@ async fn phones_see_agents_change_status_live() {
     let deadline = Instant::now() + Duration::from_secs(20);
     while !(hub.is_connected() && !hub.worktrees().is_empty()) {
         assert!(Instant::now() < deadline, "the hub never caught up");
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
     let mut socket = daemon.events("", Some(token)).await.unwrap();

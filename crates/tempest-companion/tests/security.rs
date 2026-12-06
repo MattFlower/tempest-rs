@@ -224,7 +224,7 @@ async fn a_code_works_once() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_mac_must_allow_a_phone_and_only_one_waits() {
     let daemon =
-        Daemon::start(Limits { approval: Duration::from_millis(600), ..Limits::default() });
+        Daemon::start(Limits { approval: Duration::from_millis(200), ..Limits::default() });
     // Denied.
     let phone = Phone::new("Not mine");
     let (_, code) = daemon.show_code();
@@ -379,8 +379,8 @@ async fn a_signature_cannot_be_replayed() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_challenge_and_a_session_run_out() {
     let limits = Limits {
-        challenge: Duration::from_millis(150),
-        session: Duration::from_millis(900),
+        challenge: Duration::from_millis(80),
+        session: Duration::from_millis(350),
         challenges: 3,
         ..quick()
     };
@@ -391,7 +391,7 @@ async fn a_challenge_and_a_session_run_out() {
     let (_, challenge) = daemon.post("/v1/auth/challenge", &json!({})).await;
     let signed =
         phone.session_request(&daemon.fingerprint, challenge["challenge"].as_str().unwrap());
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
     let (status, reply) = daemon.post("/v1/auth/session", &signed).await;
     assert_eq!((status, kind(&reply)), (401, "unauthorized"), "too old");
 
@@ -401,7 +401,7 @@ async fn a_challenge_and_a_session_run_out() {
     }
     let (status, reply) = daemon.post("/v1/auth/challenge", &json!({})).await;
     assert_eq!((status, kind(&reply)), (503, "too_busy"));
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
 
     // A session ends when its time is up, and its stream with it.
     let token = daemon.session(&phone).await.unwrap();
@@ -573,13 +573,22 @@ async fn it_refuses_to_listen_where_settings_did_not_choose() {
     assert_eq!(plan.len(), 1);
     assert!(plan[0].address.ip().is_loopback());
     // And nothing answers on this machine's other addresses at the
-    // daemon's port.
-    for target in &elsewhere[..elsewhere.len() - 1] {
-        let address = (target.address.ip(), daemon.port);
-        let reached =
-            tokio::time::timeout(Duration::from_secs(1), tokio::net::TcpStream::connect(address))
-                .await;
-        assert!(!matches!(reached, Ok(Ok(_))), "{} answers", target.address.ip());
+    // daemon's port. Probe every interface concurrently so unreachable
+    // interfaces do not add up sequentially.
+    let checks = elsewhere[..elsewhere.len() - 1].iter().map(|target| {
+        let ip = target.address.ip();
+        let port = daemon.port;
+        async move {
+            let reached = tokio::time::timeout(
+                Duration::from_millis(400),
+                tokio::net::TcpStream::connect((ip, port)),
+            )
+            .await;
+            (ip, reached)
+        }
+    });
+    for (ip, reached) in futures_util::future::join_all(checks).await {
+        assert!(!matches!(reached, Ok(Ok(_))), "{ip} answers");
     }
 }
 

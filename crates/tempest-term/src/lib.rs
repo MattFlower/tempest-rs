@@ -735,6 +735,24 @@ impl Terminal {
         (terminal, receiver, pending)
     }
 
+    /// A terminal emulator backed by a no-op backend (no PTY, child process,
+    /// or background threads). Used by UI tests that need a real terminal view
+    /// without running an interactive shell.
+    pub fn headless(
+        restored_scrollback: Option<String>,
+        size: TermSize,
+    ) -> (Terminal, UnboundedReceiver<TerminalEvent>) {
+        struct NoopBackend;
+        impl Backend for NoopBackend {
+            fn write(&self, _bytes: &[u8]) {}
+            fn resize(&self, _size: TermSize) {}
+            fn release(&self) {}
+        }
+        let (terminal, _feeder, receiver) = Terminal::with_backend(size, 0, Box::new(NoopBackend));
+        terminal.print_restored(restored_scrollback);
+        (terminal, receiver)
+    }
+
     fn print_restored(&self, restored: Option<String>) {
         if let Some(saved) = restored.filter(|saved| !saved.is_empty()) {
             self.print(&saved);
@@ -1676,7 +1694,13 @@ mod tests {
         );
         // Nothing snapshots while the output streams, so one wake-up covers it all.
         assert_eq!(events.iter().filter(|e| **e == TerminalEvent::Wakeup).count(), 1);
-        assert!(terminal.bytes_read() >= 40_000);
+        // `pty-wait` reports Exit independently of `pty-reader` finishing its
+        // final chunk, so allow the reader thread to finish draining.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while terminal.bytes_read() < 40_000 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(terminal.bytes_read() >= 40_000, "bytes_read={}", terminal.bytes_read());
     }
 
     #[test]

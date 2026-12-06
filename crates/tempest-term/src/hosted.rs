@@ -395,6 +395,23 @@ impl GatedSinkHandle {
         }
     }
 
+    fn finish_exited(&self, fallback_code: Option<u32>) {
+        let prev = {
+            let mut state = self.state.lock();
+            std::mem::replace(&mut *state, GatedSinkState::Rejected)
+        };
+        if let GatedSinkState::Pending { buffered, closed } = prev {
+            for chunk in buffered {
+                self.feeder.feed(&chunk);
+            }
+            if let Some(reason) = closed {
+                Sink::deliver_closed(&self.feeder, reason);
+            } else {
+                self.feeder.exited(fallback_code);
+            }
+        }
+    }
+
     fn reject(&self) {
         *self.state.lock() = GatedSinkState::Rejected;
     }
@@ -613,7 +630,7 @@ impl SessionHost {
                 kind: spec.kind.clone(),
                 machine: spec.machine.clone(),
                 expected_machine_target: spec.expected_machine_target.clone(),
-                expected_machine_id: None,
+                expected_machine_id: spec.expected_machine_id.clone(),
                 expected_instance: None,
                 expected_created_ms: None,
                 launch_guard: spec.launch_guard.clone(),
@@ -950,6 +967,52 @@ impl SessionHost {
         self.attach_verified_address(info, &terminal.address, size, true, backend, feeder)
     }
 
+    /// Re-query `herdr-core` with full host/target/machine-ID and terminal
+    /// identity verification to check whether `address` finished between
+    /// `terminal.run`/`list` and `terminal.attach`.
+    fn verified_finished_terminal(
+        &self,
+        info: &ReconnectInfo,
+        address: &str,
+    ) -> Option<HcTerminal> {
+        if let Some((counter, expected)) = &info.launch_guard
+            && counter.load(std::sync::atomic::Ordering::SeqCst) != *expected
+        {
+            return None;
+        }
+        let labels = BTreeMap::from([(LABEL_TERMINAL.to_owned(), info.terminal_id.clone())]);
+        let (found, machines) = self.client.list_with_machines(&labels).ok()?;
+        if let Some(machine) = info.machine.as_deref() {
+            let host_ok = machines.iter().any(|known| {
+                known.name == machine
+                    && known.is_connected()
+                    && info.expected_machine_target.as_deref() == Some(known.target.as_str())
+                    && info
+                        .expected_machine_id
+                        .as_deref()
+                        .is_none_or(|want| !known.id.is_empty() && known.id == want)
+            });
+            if !host_ok || (info.expected_instance.is_none() && info.expected_created_ms.is_none())
+            {
+                return None;
+            }
+        }
+        found.into_iter().find(|terminal| {
+            !terminal.is_live()
+                && terminal.address == address
+                && Self::matches_target(
+                    terminal,
+                    info.machine.as_deref(),
+                    Some(&info.worktree),
+                    Some(&info.kind),
+                )
+                && info.expected_instance.as_deref().is_none_or(|want| {
+                    terminal.labels.get(LABEL_INSTANCE).map(String::as_str) == Some(want)
+                })
+                && info.expected_created_ms.is_none_or(|ts| terminal.created_ms == ts)
+        })
+    }
+
     /// Attach to an existing hosted terminal address using a gated sink and
     /// `attach_checked`, verifying the atomically returned bound terminal and
     /// host identity BEFORE releasing any paint bytes or flushing queued input.
@@ -964,10 +1027,38 @@ impl SessionHost {
     ) -> Result<ConnectOutcome, ConnectError> {
         let size = backend.0.lock().size.unwrap_or(size);
         let (sink, gate) = GatedSink::new(feeder.clone());
-        let (attachment, bound) = self
-            .client
-            .attach_checked(address, size.cols, size.rows, ATTACH_HISTORY, resumed, Box::new(sink))
-            .map_err(ConnectError::Attach)?;
+        let (attachment, bound) = match self.client.attach_checked(
+            address,
+            size.cols,
+            size.rows,
+            ATTACH_HISTORY,
+            resumed,
+            Box::new(sink),
+        ) {
+            Ok(pair) => pair,
+            Err(attach_err) => {
+                // If the process exited between `run`/`list` and `attach_checked`
+                // (e.g. missing binary exiting 127 under load or SSH RTT), herdr-core
+                // may reject attach on the finished terminal. Re-verify full identity
+                // and deliver the real exit code rather than getting stuck on reconnect.
+                if let Some(finished) = self.verified_finished_terminal(info, address) {
+                    if backend.0.lock().released {
+                        return Ok(ConnectOutcome::Cancelled);
+                    }
+                    if info.machine.is_none() {
+                        if let Ok(last) = self.client.read(&finished.address, ATTACH_HISTORY) {
+                            feeder.feed(last.trim_end().replace('\n', "\r\n").as_bytes());
+                        }
+                    } else {
+                        feeder
+                            .feed(b"\x1b[90m[Remote terminal ended; history omitted.]\x1b[0m\r\n");
+                    }
+                    feeder.exited(finished.exit_code.map(|code| code as u32));
+                    return Ok(ConnectOutcome::Reattached);
+                }
+                return Err(ConnectError::Attach(attach_err));
+            }
+        };
 
         let reject = |gate: &GatedSinkHandle, attachment: Attachment, err: HcError| {
             gate.reject();
@@ -1028,6 +1119,17 @@ impl SessionHost {
                     },
                 );
             }
+        }
+
+        if !bound.is_live() {
+            if backend.0.lock().released {
+                gate.reject();
+                attachment.detach();
+                return Ok(ConnectOutcome::Cancelled);
+            }
+            attachment.detach();
+            gate.finish_exited(bound.exit_code.map(|code| code as u32));
+            return Ok(ConnectOutcome::Reattached);
         }
 
         // Install the verified attachment and preserve input ordering under
@@ -2377,5 +2479,104 @@ mod tests {
             !text.contains("SECRET_FAR2_HISTORY"),
             "finished remote retry must never read/display rebound host history: {text}"
         );
+    }
+
+    #[test]
+    fn fast_exit_before_attach_delivers_exit_code() {
+        let Some(scratch) = Scratch::start("fast-exit") else {
+            eprintln!("skipped: hc is not installed");
+            return;
+        };
+        let host = &scratch.host;
+        let far = Far::new("fast-exit");
+        let target = far.via();
+        host.client().add_machine_via(&target, "box", Some(&far.session)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let machine_id = loop {
+            if let Some(m) = host
+                .client()
+                .machines()
+                .unwrap()
+                .into_iter()
+                .find(|m| m.name == "box" && m.is_connected())
+            {
+                break (!m.id.is_empty()).then_some(m.id);
+            }
+            assert!(Instant::now() < deadline, "box never connected");
+            std::thread::sleep(Duration::from_millis(25));
+        };
+
+        // Run a remote command that exits 127 immediately, wait until herdr-core marks it
+        // finished, then call `attach_verified_address` directly (simulating exit between
+        // `client.run` and `attach_checked` under CPU load or SSH RTT).
+        let term = host
+            .client()
+            .run(RunParams {
+                on: Some("box".into()),
+                argv: vec!["/bin/sh".into(), "-c".into(), "exit 127".into()],
+                cwd: Some("/tmp".into()),
+                env: BTreeMap::new(),
+                labels: BTreeMap::from([
+                    (LABEL_OWNER.to_owned(), "1".to_owned()),
+                    (LABEL_TERMINAL.to_owned(), ID.to_owned()),
+                    (LABEL_WORKTREE.to_owned(), "ssh://box/tmp".to_owned()),
+                    (LABEL_KIND.to_owned(), "claude".to_owned()),
+                    (LABEL_INSTANCE.to_owned(), "inst-127".to_owned()),
+                ]),
+                cols: 100,
+                rows: 30,
+            })
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let finished = loop {
+            let terms = host
+                .client()
+                .list_all(&BTreeMap::from([(LABEL_TERMINAL.to_owned(), ID.to_owned())]))
+                .unwrap();
+            if let Some(t) = terms.into_iter().find(|t| !t.is_live()) {
+                break t;
+            }
+            assert!(Instant::now() < deadline, "remote exit 127 never finished");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(finished.exit_code, Some(127));
+
+        let backend = HcBackend::default();
+        backend.0.lock().size = Some(TermSize::new(100, 30));
+        let (_terminal, feeder, mut events) =
+            Terminal::with_backend(TermSize::new(100, 30), 0, Box::new(backend.clone()));
+        let info = ReconnectInfo {
+            host: host.clone(),
+            feeder: feeder.clone(),
+            terminal_id: ID.to_owned(),
+            worktree: "ssh://box/tmp".to_owned(),
+            kind: "claude".to_owned(),
+            machine: Some("box".to_owned()),
+            expected_machine_target: Some(target),
+            expected_machine_id: machine_id,
+            expected_instance: Some("inst-127".to_owned()),
+            expected_created_ms: Some(term.created_ms),
+            launch_guard: None,
+            before_attach_hook: None,
+        };
+        assert!(
+            host.attach_verified_address(
+                &info,
+                &term.address,
+                TermSize::new(100, 30),
+                false,
+                &backend,
+                &feeder,
+            )
+            .is_ok()
+        );
+
+        let mut exit_code = None;
+        while let Ok(ev) = events.try_recv() {
+            if let TerminalEvent::Exit(code) = ev {
+                exit_code = Some(code);
+            }
+        }
+        assert_eq!(exit_code, Some(Some(127)));
     }
 }

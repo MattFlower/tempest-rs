@@ -175,9 +175,6 @@ pub(super) struct PendingMoveHandover {
     pub(super) expect_hooks: bool,
     /// True once `TerminalViewEvent::Started` fired on the host terminal.
     pub(super) started: bool,
-    /// Monotonic creation timestamp (ms) so toolbar confirmation deterministically picks the
-    /// most recent completed move handover when multiple moves exist for the same path.
-    pub(super) created_at_ms: u64,
     /// True when automatic local-agent stop was deferred (hookless host OR unverified/hookless
     /// local agent), exposing an explicit "Stop Local Agent" action tied to this terminal ID.
     pub(super) awaiting_confirmation: bool,
@@ -683,7 +680,6 @@ impl AppCore {
                 warnings,
                 expect_hooks,
                 started: false,
-                created_at_ms: now_ms(),
                 awaiting_confirmation: false,
             };
 
@@ -731,8 +727,37 @@ impl AppCore {
             self.show_notice(parts.join("\n"), cx);
         }
 
+        self.latest_move_handover.insert(
+            local_worktree_path.to_owned(),
+            (outcome.move_id.clone(), launched_host_term_id.clone()),
+        );
         cx.notify();
         Ok((host_wt_path, launched_host_term_id))
+    }
+
+    /// Return the host terminal ID for the toolbar "Stop Local Agent" button ONLY when the
+    /// current move recorded for `local_worktree` (matching `moved`) is itself awaiting
+    /// confirmation. Any superseded earlier handover is never surfaced under a newer moved badge.
+    pub(super) fn stop_local_agent_button_target(
+        &self,
+        local_worktree: &str,
+        moved: &MovedWorktreeRecord,
+    ) -> Option<String> {
+        let (latest_move_id, Some(latest_term_id)) =
+            self.latest_move_handover.get(local_worktree)?
+        else {
+            return None;
+        };
+        let handover = self.pending_move_handovers.get(latest_term_id)?;
+        if handover.move_id == *latest_move_id
+            && handover.local_worktree == local_worktree
+            && handover.awaiting_confirmation
+            && moved.host_worktree_path().as_deref() == Some(handover.host_worktree.as_str())
+        {
+            Some(latest_term_id.clone())
+        } else {
+            None
+        }
     }
 
     /// Called when the host terminal PTY fires `TerminalViewEvent::Started`.
@@ -1097,11 +1122,13 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         self.core.update(cx, |core, cx| {
-            let is_awaiting = core
-                .pending_move_handovers
-                .get(host_term_id)
-                .is_some_and(|h| h.awaiting_confirmation);
-            if !is_awaiting {
+            let is_current = core.pending_move_handovers.get(host_term_id).is_some_and(|h| {
+                h.awaiting_confirmation
+                    && core.latest_move_handover.get(&h.local_worktree).is_some_and(|(mid, tid)| {
+                        *mid == h.move_id && tid.as_deref() == Some(host_term_id)
+                    })
+            });
+            if !is_current {
                 return;
             }
             let Some(handover) = core.pending_move_handovers.remove(host_term_id) else {
@@ -2822,9 +2849,12 @@ mod tests {
                         warnings: Vec::new(),
                         expect_hooks: true,
                         started: true,
-                        created_at_ms: 100,
                         awaiting_confirmation: false,
                     },
+                );
+                core.latest_move_handover.insert(
+                    feat_a.clone(),
+                    ("move-hookless-local".into(), Some("host-term-hookless-local".into())),
                 );
                 core.confirm_hosted_agent_ready(
                     &expected_host_wt_a,
@@ -2838,7 +2868,92 @@ mod tests {
                         .get("host-term-hookless-local")
                         .is_some_and(|h| h.awaiting_confirmation)
                 );
+                let moved_rec = core.moved_worktrees.get(&feat_a).cloned().unwrap();
+                assert_eq!(
+                    core.stop_local_agent_button_target(&feat_a, &moved_rec).as_deref(),
+                    Some("host-term-hookless-local"),
+                    "active awaiting_confirmation handover must expose Stop Local Agent button"
+                );
+
+                // --- Superseded handover isolation: leave move A awaiting confirmation while
+                //     move B starts and completes for the same source + host path with a different
+                //     local agent; the button MUST disappear both while B is starting and after B
+                //     completes and is removed from `pending_move_handovers`! ---
+                let local_agent_b_id = uuid::Uuid::new_v4().to_string();
+                let mut tab_b = PaneTab::new(PaneTabKind::Claude, "Claude B");
+                tab_b.terminal_id = Some(local_agent_b_id.clone());
+                core.hosted.insert(
+                    local_agent_b_id.clone(),
+                    Hosted {
+                        address: "local-agent-b".into(),
+                        worktree: feat_a.clone(),
+                        kind: "claude".into(),
+                        pid: None,
+                        state: Some("idle".into()),
+                        labelled_at: 0,
+                        turn: 1,
+                        seen_turn: 1,
+                        session: None,
+                        instance: None,
+                        created_ms: 2,
+                    },
+                );
+                let pane_id = core.trees.get(&feat_a).unwrap().all_panes()[0].id.clone();
+                let tree_with_b = core.trees.get(&feat_a).unwrap().updating_pane(&pane_id, &|p| {
+                    let mut p = p.clone();
+                    p.tabs.push(tab_b.clone());
+                    p
+                });
+                core.trees.insert(feat_a.clone(), tree_with_b);
+
+                core.pending_move_handovers.insert(
+                    "host-term-move-b".into(),
+                    PendingMoveHandover {
+                        move_id: "move-b".into(),
+                        local_worktree: feat_a.clone(),
+                        local_repo: repo.path.clone(),
+                        host_worktree: expected_host_wt_a.clone(),
+                        binding: binding_live.clone(),
+                        branch: "feat-handoff".into(),
+                        agent_name: "Claude",
+                        local_agent_terminal_id: Some(local_agent_b_id.clone()),
+                        local_agent_session: None,
+                        local_agent_turn: Some(1),
+                        agent_carry_description: "handoff".into(),
+                        warnings: Vec::new(),
+                        expect_hooks: true,
+                        started: true,
+                        awaiting_confirmation: false,
+                    },
+                );
+                core.latest_move_handover
+                    .insert(feat_a.clone(), ("move-b".into(), Some("host-term-move-b".into())));
+                // While B is starting (not awaiting confirmation), A's button must disappear!
+                assert_eq!(
+                    core.stop_local_agent_button_target(&feat_a, &moved_rec),
+                    None,
+                    "Stop Local Agent button must not fall back to superseded move A while B is starting"
+                );
+                // Now B confirms ready and is removed from `pending_move_handovers` while A remains.
+                core.confirm_hosted_agent_ready(&expected_host_wt_a, "host-term-move-b", cx);
+                assert!(!core.pending_move_handovers.contains_key("host-term-move-b"));
+                assert!(
+                    core.pending_move_handovers
+                        .get("host-term-hookless-local")
+                        .is_some_and(|h| h.awaiting_confirmation)
+                );
+                assert_eq!(
+                    core.stop_local_agent_button_target(&feat_a, &moved_rec),
+                    None,
+                    "Stop Local Agent button must stay hidden after move B completes even while superseded move A remains"
+                );
             });
+            // Even a stale click targeting move A must be refused and leave move A's local agent alive.
+            app.confirm_stop_moved_local_agent("host-term-hookless-local", cx);
+            assert!(
+                app.core.read(cx).locate_terminal_in_any(&feat_a, &local_hookless_id).is_some(),
+                "stale confirmation click for superseded move A must not stop A's local agent"
+            );
         });
 
         // Old hookless handover exiting MUST NOT release a newer move's `moves_in_flight` guard!
@@ -2964,7 +3079,6 @@ mod tests {
                         warnings: Vec::new(),
                         expect_hooks: false,
                         started: false,
-                        created_at_ms: 200,
                         awaiting_confirmation: false,
                     },
                 );

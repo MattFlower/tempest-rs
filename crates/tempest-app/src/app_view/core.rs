@@ -427,6 +427,10 @@ pub(crate) struct AppCore {
     pub(super) move_recovery:
         HashMap<super::move_to_host::MoveRecoveryKey, super::move_to_host::MoveRecoveryState>,
     pub(super) pending_move_handovers: HashMap<String, super::move_to_host::PendingMoveHandover>,
+    /// Latest completed move's `(move_id, launched_host_term_id)` per local worktree path,
+    /// binding the toolbar "Stop Local Agent" action to that exact handover so a superseded
+    /// earlier confirmation can never surface under a newer moved badge.
+    pub(super) latest_move_handover: HashMap<String, (String, Option<String>)>,
     pub(super) remembered_directories: BTreeMap<String, Vec<String>>,
     pub(super) checking_out: HashSet<(String, u64)>,
     pub(super) perf_trace: tempest_core::perf_trace::PerfTrace,
@@ -711,6 +715,7 @@ impl AppCore {
             moves_in_flight: HashMap::new(),
             move_recovery: HashMap::new(),
             pending_move_handovers: HashMap::new(),
+            latest_move_handover: HashMap::new(),
             remembered_directories: BTreeMap::new(),
             checking_out: Default::default(),
             perf_trace: tempest_core::perf_trace::PerfTrace::new(perf_log_file),

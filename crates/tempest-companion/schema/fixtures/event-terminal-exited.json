@@ -1,0 +1,19 @@
+{
+  "type": "terminal",
+  "seq": 25,
+  "terminal": {
+    "id": "shell-1",
+    "kind": "shell",
+    "label": "Server",
+    "status": "exited",
+    "reportsStatus": false,
+    "statusSince": 1796000000000,
+    "exitCode": 1,
+    "worktreePath": "/Users/demo/code/app",
+    "worktreeId": "repo-1",
+    "worktreeName": "default",
+    "host": null,
+    "createdAt": 1796000000000,
+    "placement": "orphaned"
+  }
+}

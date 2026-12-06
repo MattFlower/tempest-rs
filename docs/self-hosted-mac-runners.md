@@ -1,0 +1,149 @@
+# Self-Hosted Apple Silicon Runners (Tart Ephemeral VMs) & `sccache`
+
+GitHub's free-tier `macos-latest` runner provides **3 vCPUs** and **7 GB RAM**.
+An Apple Silicon Mac mini or MacBook Pro has **3–5× more CPU cores**, faster
+unified memory, and a persistent local SSD cache — cutting macOS CI and release
+builds dramatically without paying for larger GitHub runners.
+
+Because `tempest-rs` is a **public open-source repository** and your personal
+Macs are also used for other work, the workflows use two safeguards:
+
+1. **Trusted-events-only security gate**: self-hosted runners are **never** used
+   for fork pull requests. Only `push` to `main`, `v*` release tags, manual
+   `workflow_dispatch`, and same-repo PR branches (pushed by a maintainer) are
+   eligible.
+2. **Automatic fallback to `macos-latest`**: a fast `route` job (~3–5s on
+   `ubuntu-latest`) coordinates across concurrent CI and Release runs by
+   waiting briefly (up to 15s, never canceling waiting runs) if an older active
+   run is currently routing, then checks how many `tempest-macos` runners are
+   online and idle, subtracts any already-queued `tempest-macos` jobs from
+   other active runs, and falls back automatically to `macos-latest` when no
+   spare slot is available.
+   - If **1** Mac runner slot is available: the heaviest job (`test` in CI,
+     `build-macos` in Release) runs on your Mac while sibling jobs run in
+     parallel on `macos-latest`.
+   - If **2+** Mac runner slots are available: both `test` and `lint` (or
+     `build-macos` and `test`) run in parallel on your Macs.
+   - If **0** Mac runner slots are available (or `ENABLE_SELF_HOSTED_MACOS` is
+     unset, or any API probe fails): everything runs on `macos-latest` with
+     `Swatinem/rust-cache@v2` + `sccache` (`SCCACHE_GHA_ENABLED=true`).
+
+---
+
+## Why Tart VMs instead of Docker or bare-metal runners?
+
+macOS cannot run native macOS Docker containers. **[Tart](https://tart.run/)**
+(Cirrus Labs' open-source CLI on Apple's `Virtualization.framework`) is the
+macOS equivalent of build containers:
+
+- **Ephemeral & isolated**: each CI job clones a clean base macOS VM via APFS
+  copy-on-write (~1 second, minimal extra disk), runs exactly one job
+  (`--ephemeral`), and deletes the VM immediately afterward. CI jobs never
+  touch your host keychain, home directory, or personal files.
+- **Persistent SSD build cache**: only a dedicated host cache folder
+  (`~/.cache/tempest-ci-runner` containing `sccache/` and `cargo/` crate
+  downloads) is mounted into the VM — so builds stay warm across ephemeral VMs
+  without downloading/uploading gigabyte tarballs over GitHub's network cache.
+- **Apple EULA**: Apple allows up to **2 concurrent macOS VMs** per physical
+  Apple Silicon Mac.
+
+---
+
+## One-Time GitHub Repository Setup
+
+Nothing routes to self-hosted runners until you explicitly enable both items
+below in **Repository → Settings → Secrets and variables → Actions**:
+
+1. **Secret `RUNNER_PROBE_TOKEN`**: a fine-grained Personal Access Token scoped
+   **only** to `MattFlower/tempest-rs` with a single permission:
+   - **Administration: Read-only** (required by GitHub's
+     `GET /repos/{owner}/{repo}/actions/runners` endpoint; `GITHUB_TOKEN` cannot
+     read runner status).
+2. **Variable `ENABLE_SELF_HOSTED_MACOS`**: set to `true` once at least one
+   Mac runner is ready. Set it back to `false` (or delete it) at any time to
+   disable self-hosted routing globally.
+
+---
+
+## Setting Up a Mac (Mac mini or Laptop)
+
+### 1. Install prerequisites on the Mac
+
+```sh
+brew install cirruslabs/cli/tart hudochenkov/sshpass/sshpass gh jq
+gh auth login   # needs repo admin scope to mint short-lived runner registration tokens
+```
+
+### 2. Build the golden base VM image (one-time per Mac, ~5–10 min)
+
+From a checkout of `tempest-rs`:
+
+```sh
+# Defaults: 6 vCPUs, 12 GB RAM, 80 GB sparse disk.
+# Tune for the machine (e.g., 8 CPUs / 16 GB on a 24+ GB Mac mini, or 4 CPUs / 8 GB on a laptop):
+TEMPEST_TART_CPUS=6 TEMPEST_TART_MEM_MB=12288 scripts/tart-runner.sh init-base
+```
+
+This pulls `ghcr.io/cirruslabs/macos-sequoia-xcode:latest`, installs the pinned
+Rust toolchain from `rust-toolchain.toml` (plus `rustfmt`, `clippy`, and
+`x86_64-apple-darwin`), `sccache`, and the GitHub Actions ARM64 runner binary.
+
+### 3. Run an ephemeral runner
+
+- **On a laptop (on-demand when plugged in / spare capacity)**:
+  ```sh
+  scripts/tart-runner.sh run
+  ```
+  Press `Ctrl-C` anytime to stop cleanly and destroy the ephemeral VM (or pass
+  `--once` to handle a single job and exit).
+
+- **On a Mac mini (2 concurrent slots for parallel `lint` + `test` or `build-macos` + `test`)**:
+  Run two terminals or two LaunchAgents with `TEMPEST_RUNNER_SLOT=1` and
+  `TEMPEST_RUNNER_SLOT=2` (for example, 4–6 vCPUs each on a 10–14 core Mac
+  mini):
+  ```sh
+  TEMPEST_RUNNER_SLOT=1 TEMPEST_TART_CPUS=5 TEMPEST_TART_MEM_MB=10240 scripts/tart-runner.sh run
+  TEMPEST_RUNNER_SLOT=2 TEMPEST_TART_CPUS=5 TEMPEST_TART_MEM_MB=10240 scripts/tart-runner.sh run
+  ```
+  If the Mac mini is also used interactively, prefix the command with
+  `nice -n 10` so desktop apps always stay snappy.
+
+- **Cleanup** (if a Mac rebooted mid-job):
+  ```sh
+  scripts/tart-runner.sh cleanup
+  ```
+
+### Updating the base image after a Rust toolchain bump
+
+When `rust-toolchain.toml` changes, rebuild the golden image so jobs don't
+download the new toolchain on every ephemeral run:
+
+```sh
+tart delete tempest-ci-base
+scripts/tart-runner.sh init-base
+```
+
+---
+
+## Local Developer `sccache` Setup (Optional, No Repo Changes Needed)
+
+You can also share compiled dependency crates across git worktrees and branches
+on your own dev machines (Linux and macOS):
+
+```sh
+# macOS
+brew install sccache
+# Arch Linux / Omarchy
+sudo pacman -S sccache
+```
+
+Add to `~/.cargo/config.toml`:
+
+```toml
+[build]
+rustc-wrapper = "sccache"
+```
+
+Check cache hit rates anytime with `sccache --show-stats`. (Cargo still uses
+incremental compilation for workspace crates locally, while `sccache` caches
+all ~350 dependency crates across every worktree.)

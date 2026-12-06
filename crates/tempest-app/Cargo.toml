@@ -16,12 +16,19 @@ parking_lot = "0.13.0"
 # The pairing code in Settings → Phone.
 qrcode = { version = "0.15.0", default-features = false, features = ["std"] }
 serde_json = "1.0.154"
+tempest-browser = { path = "../tempest-browser" }
 tempest-control = { path = "../tempest-control" }
 tempest-core = { path = "../tempest-core" }
+tempest-editor = { path = "../tempest-editor" }
 tempest-hc = { path = "../tempest-hc" }
 tempest-history = { path = "../tempest-history" }
+tempest-host-fs = { path = "../tempest-host-fs" }
 tempest-lsp = { path = "../tempest-lsp" }
+tempest-panels = { path = "../tempest-panels" }
+tempest-pr-review = { path = "../tempest-pr-review" }
 tempest-term = { path = "../tempest-term" }
+tempest-ui = { path = "../tempest-ui" }
+tempest-vcs-ui = { path = "../tempest-vcs-ui" }
 uuid = { version = "1.29.3", features = ["v4"] }
 
 [target.'cfg(unix)'.dependencies]
@@ -35,4 +42,11 @@ objc2-user-notifications = { version = "0.3", default-features = false, features
 
 [dev-dependencies]
 gpui-kit = { version = "=0.12.0", features = ["test-support"] }
+tempest-browser = { path = "../tempest-browser", features = ["test-support"] }
+tempest-editor = { path = "../tempest-editor", features = ["test-support"] }
+tempest-host-fs = { path = "../tempest-host-fs", features = ["test-support"] }
+tempest-panels = { path = "../tempest-panels", features = ["test-support"] }
+tempest-pr-review = { path = "../tempest-pr-review", features = ["test-support"] }
+tempest-ui = { path = "../tempest-ui", features = ["test-support"] }
+tempest-vcs-ui = { path = "../tempest-vcs-ui", features = ["test-support"] }
 tempfile = "3.27.0"

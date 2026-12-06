@@ -918,8 +918,12 @@ impl AppView {
                 return;
             }
             let _ = this.update_in(cx, |this, window, cx| {
-                let gone =
-                    this.core.update(cx, |core, _| core.host_folders.remove_repo(&machine, &repo));
+                let gone = this.core.update(cx, |core, _| {
+                    let gone = core.host_folders.remove_repo(&machine, &repo);
+                    // Invalidate any in-flight move or host launch bound to this repo link.
+                    core.bump_host_launch_epoch(&machine);
+                    gone
+                });
                 for path in gone {
                     this.forget_host_folder(&path, window, cx);
                 }

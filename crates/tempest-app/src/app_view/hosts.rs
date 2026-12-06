@@ -742,12 +742,33 @@ impl AppCore {
                             launch.env.remove(var);
                         }
                     }
-                    // Bind the `OpenSpec` itself to the exact approved SSH
-                    // target and launch epoch atomic so revoking consent or
-                    // replacing the alias after `open()` still aborts before
-                    // `hc.run()` dispatches credentials.
-                    expected_machine_target = self.machine_target(machine).map(str::to_owned);
-                    launch_guard = Some((self.host_launch_epoch_atom(machine), current_epoch));
+                    // If this tab is a pending Move-to-Host handover, verify the original host
+                    // identity, target, launch epoch, and repository link BEFORE dispatching!
+                    if let Some((move_repo, move_binding)) = self
+                        .pending_move_handovers
+                        .get(id)
+                        .filter(|h| h.host_worktree == worktree_path)
+                        .map(|h| (h.local_repo.clone(), h.binding.clone()))
+                    {
+                        if let Err(reason) =
+                            self.verify_move_host_binding(&move_repo, &move_binding)
+                        {
+                            self.first_prompts.remove(&launch_key);
+                            self.tab_errors.insert(tab.id.clone(), reason.clone());
+                            self.fail_pending_move_handover(worktree_path, id, reason, cx);
+                            return None;
+                        }
+                        expected_machine_target = Some(move_binding.target.clone());
+                        launch_guard =
+                            Some((self.host_launch_epoch_atom(machine), move_binding.launch_epoch));
+                    } else {
+                        // Bind the `OpenSpec` itself to the exact approved SSH
+                        // target and launch epoch atomic so revoking consent or
+                        // replacing the alias after `open()` still aborts before
+                        // `hc.run()` dispatches credentials.
+                        expected_machine_target = self.machine_target(machine).map(str::to_owned);
+                        launch_guard = Some((self.host_launch_epoch_atom(machine), current_epoch));
+                    }
                     // Keep `first_prompts` until creation is confirmed via
                     // `on_launch_terminal_started` so hiding/cancelling while
                     // connecting never drops the prompt.
@@ -782,17 +803,43 @@ impl AppCore {
                                 .unwrap_or("/")
                                 .to_owned()
                         });
+                    // Verify Move-to-Host host binding BEFORE reading the hand-off prompt or
+                    // preparing launch on the host so a rebound alias or removed link never
+                    // receives local transcript excerpts.
+                    let mut move_binding_check: Option<(String, String, u64)> = None;
+                    if let Some((local_repo, binding)) = self
+                        .pending_move_handovers
+                        .get(id)
+                        .filter(|h| h.host_worktree == worktree_path)
+                        .map(|h| (h.local_repo.clone(), h.binding.clone()))
+                    {
+                        if let Err(reason) = self.verify_move_host_binding(&local_repo, &binding) {
+                            self.launching.remove(&launch_key);
+                            self.first_prompts.remove(&launch_key);
+                            self.tab_errors.insert(tab.id.clone(), reason.clone());
+                            self.fail_pending_move_handover(worktree_path, id, reason, cx);
+                            return None;
+                        }
+                        move_binding_check =
+                            Some((binding.machine_id, binding.target, binding.launch_epoch));
+                    }
                     let terminal_id = id.to_owned();
                     let tab_id = tab.id.clone();
                     let resume = tab.resume || tab.session_id.is_some();
                     let session_id = tab.session_id.clone();
                     let prompt = self.first_prompts.get(&launch_key).cloned();
                     let config = self.config.clone();
-                    let approved_target = self.machine_target(machine).map(str::to_owned);
+                    let approved_target = move_binding_check
+                        .as_ref()
+                        .map(|(_, t, _)| t.clone())
+                        .or_else(|| self.machine_target(machine).map(str::to_owned));
+                    let move_expected_id =
+                        move_binding_check.as_ref().map(|(mid, _, _)| mid.clone());
                     let forward_keys = self.forward_keys_allowed(machine);
                     let known_helpers =
                         self.host_helpers.get(machine).and_then(HostHelperUiState::status).cloned();
-                    let launch_epoch = current_epoch;
+                    let launch_epoch =
+                        move_binding_check.as_ref().map(|(_, _, ep)| *ep).unwrap_or(current_epoch);
                     #[cfg(test)]
                     let keychain_service = self.keychain_service.clone();
                     enum PrepOutcome {
@@ -834,6 +881,17 @@ impl AppCore {
                                 else {
                                     return Ok(PrepOutcome::Disconnected);
                                 };
+                                // If this launch carries a Move-to-Host hand-off prompt, enforce
+                                // the original machine ID and target BEFORE preparing the launch.
+                                if let Some(expected_id) = move_expected_id.as_deref()
+                                    && (live_machine.id != expected_id
+                                        || approved_target.as_deref()
+                                            != Some(live_machine.target.as_str()))
+                                {
+                                    return Err(format!(
+                                        "Host '{prep_machine}' registration or target changed before starting the moved agent; hand-off prompt discarded."
+                                    ));
+                                }
                                 // Re-verify against herdr-core's live SSH target
                                 // before reading any Keychain secrets, so an
                                 // out-of-band machine replacement under the same
@@ -913,6 +971,33 @@ impl AppCore {
                                         .unwrap_or(0);
                                     let has_secrets =
                                         prepared.command.env.contains_key(GIVEN_ENV_NAMES);
+                                    if let Some((move_repo, move_binding)) = this
+                                        .pending_move_handovers
+                                        .get(&terminal_id)
+                                        .filter(|h| h.host_worktree == worktree_owned)
+                                        .map(|h| (h.local_repo.clone(), h.binding.clone()))
+                                    {
+                                        if let Err(reason) =
+                                            this.verify_move_host_binding(&move_repo, &move_binding)
+                                        {
+                                            this.first_prompts.remove(&launch_key);
+                                            this.tab_errors.insert(tab_id, reason.clone());
+                                            this.fail_pending_move_handover(
+                                                &worktree_owned,
+                                                &terminal_id,
+                                                reason,
+                                                cx,
+                                            );
+                                            return;
+                                        }
+                                        // Record ACTUAL hook availability for THIS launch rather
+                                        // than assuming installed helpers guarantee active hooks.
+                                        if let Some(handover) =
+                                            this.pending_move_handovers.get_mut(&terminal_id)
+                                        {
+                                            handover.expect_hooks = prepared.command.hooks_active;
+                                        }
+                                    }
                                     if now_epoch != launch_epoch
                                         || (has_secrets
                                             && !this.forward_keys_allowed(&machine_owned))
@@ -955,6 +1040,7 @@ impl AppCore {
                                             cx,
                                         );
                                     }
+                                    this.first_prompts.remove(&launch_key);
                                     this.fail_pending_move_handover(
                                         &worktree_owned,
                                         &terminal_id,

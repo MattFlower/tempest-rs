@@ -419,7 +419,11 @@ pub(crate) struct AppCore {
     pub(super) moved_worktrees: tempest_core::move_to_host::MovedWorktreesStore,
     pub(super) moved_worktrees_latest: Arc<Mutex<tempest_core::move_to_host::MovedWorktreesStore>>,
     pub(super) moved_worktrees_save_lock: Arc<std::sync::Mutex<()>>,
-    pub(super) moves_in_flight: HashSet<String>,
+    /// Active moves keyed by local worktree path -> unique move reservation ID.
+    pub(super) moves_in_flight: HashMap<String, String>,
+    /// Recovery state for incomplete/failed moves, keyed by local worktree path so
+    /// closing/reopening the Move dialog or switching windows retains prepare & abandon identity.
+    pub(super) move_recovery: HashMap<String, super::move_to_host::MoveRecoveryState>,
     pub(super) pending_move_handovers: HashMap<String, super::move_to_host::PendingMoveHandover>,
     pub(super) remembered_directories: BTreeMap<String, Vec<String>>,
     pub(super) checking_out: HashSet<(String, u64)>,
@@ -702,7 +706,8 @@ impl AppCore {
             moved_worktrees: Default::default(),
             moved_worktrees_latest: Arc::new(Mutex::new(Default::default())),
             moved_worktrees_save_lock: Arc::new(std::sync::Mutex::new(())),
-            moves_in_flight: HashSet::new(),
+            moves_in_flight: HashMap::new(),
+            move_recovery: HashMap::new(),
             pending_move_handovers: HashMap::new(),
             remembered_directories: BTreeMap::new(),
             checking_out: Default::default(),

@@ -23,7 +23,7 @@ use tempest_core::host_worktrees::{
     self, Cloned, HostRunner, RunOutput, StartHostWorktree, StartedHostWorktree,
 };
 use tempest_core::hosts::{self, HostRepo, ListedHostWorktree};
-use tempest_core::placement::{self, Candidate, MachineLoad, Placement};
+use tempest_core::placement::{self, MachineLoad, Placed, Placement, Snapshot, Want};
 use tempest_core::types::VcsType;
 use tempest_core::worktree::SourceRepo;
 use tempest_term::hosted::SessionHost;
@@ -53,10 +53,13 @@ impl HostRunner for HcRunner {
                 within,
             )
             .map_err(|error| host_fs::hc_error(&self.machine, error))?;
+        let stdout_lossy = std::str::from_utf8(&out.stdout).is_err();
         Ok(RunOutput {
             code: if out.timed_out { None } else { out.code },
             stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            truncated: out.truncated,
+            stdout_lossy,
         })
     }
 }
@@ -74,10 +77,24 @@ pub(super) enum Place {
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct PlaceState {
     pub place: Place,
-    /// This Mac's load, once measured.
-    pub local: Option<MachineLoad>,
-    /// The hosts there is a line to; each one's load once it has answered.
-    pub hosts: Vec<Candidate>,
+    /// The hosts there is a line to.
+    pub hosts: Vec<String>,
+    /// This Mac and those hosts once measured, with the placements other
+    /// windows and `tempest` processes have made counted.
+    pub measured: Option<Snapshot>,
+    /// Where it was decided to go when the dialog was submitted, and the
+    /// reservation that holds that machine's room meanwhile.
+    pub decided: Option<Placed>,
+}
+
+impl Place {
+    fn want(&self) -> Want {
+        match self {
+            Place::Auto => Want::Auto,
+            Place::Here => Want::Here,
+            Place::Host(machine) => Want::Host(machine.clone()),
+        }
+    }
 }
 
 /// A worktree to make on a host.
@@ -94,6 +111,8 @@ pub(super) struct HostWorktreeRequest {
     pub use_existing_branch: bool,
     /// Why it goes to the host rather than here, when Tempest chose.
     pub because: Option<String>,
+    /// The placement's reservation, to be named the new worktree or let go.
+    pub reservation: Option<String>,
 }
 
 /// What to add to a git error from `machine` that says it had no key the
@@ -154,18 +173,19 @@ pub(super) fn place_hint(state: &PlaceState, chosen: &Placement, any_takes_work:
             "It is made on {machine}, from the remote's default branch. The repository is cloned there first if it is not there yet."
         ),
         Place::Auto => match chosen {
-            Placement::Host { machine, because } => {
+            Placement::Host { machine, because: Some(because) } => {
                 format!("This Mac is busy ({because}), so it is made on {machine}.")
             }
+            Placement::Host { machine, because: None } => format!("It is made on {machine}."),
             Placement::Here { busy: Some(because) } if any_takes_work => format!(
                 "This Mac is busy ({because}), but no host that takes new worktrees has room: it is made here."
             ),
             Placement::Here { busy: Some(because) } => format!(
                 "This Mac is busy ({because}). No host takes new worktrees (Settings → SSH Hosts), so it is made here."
             ),
-            Placement::Here { busy: None } => match &state.local {
+            Placement::Here { busy: None } => match state.measured.as_ref().and_then(|m| m.local) {
                 Some(load) => {
-                    format!("This Mac has room ({}): it is made here.", describe_load(load))
+                    format!("This Mac has room ({}): it is made here.", describe_load(&load))
                 }
                 None => "It is made here unless this Mac is busy.".to_owned(),
             },
@@ -175,7 +195,7 @@ pub(super) fn place_hint(state: &PlaceState, chosen: &Placement, any_takes_work:
 
 impl AppView {
     /// Save the folders and repositories kept on hosts, and tell the windows.
-    fn host_folders_changed(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn host_folders_changed(&mut self, cx: &mut Context<Self>) {
         self.core.update(cx, |core, cx| {
             core.save_host_folders(cx);
             cx.notify();
@@ -200,19 +220,6 @@ impl AppView {
             .collect()
     }
 
-    /// How many agents are working on a machine (`None`: this Mac).
-    pub(super) fn working_agents_on(&self, machine: Option<&str>, cx: &App) -> u32 {
-        self.core
-            .read(cx)
-            .hosted
-            .values()
-            .filter(|hosted| hosted.state.as_deref() == Some("working"))
-            .filter(|hosted| {
-                hosts::parse_host_path(&hosted.worktree).map(|(machine, _)| machine) == machine
-            })
-            .count() as u32
-    }
-
     /// The choice of where a new worktree of `repo` goes, when there is
     /// one to make: a Git repository, and a host there is a line to.
     pub(super) fn initial_place(&self, repo: &SourceRepo, cx: &App) -> Option<PlaceState> {
@@ -220,24 +227,103 @@ impl AppView {
         if repo.vcs_type != VcsType::Git || connected.is_empty() {
             return None;
         }
-        Some(PlaceState {
-            place: Place::Auto,
-            local: None,
-            hosts: connected.into_iter().map(|machine| Candidate { machine, load: None }).collect(),
-        })
+        Some(PlaceState { place: Place::Auto, hosts: connected, measured: None, decided: None })
+    }
+
+    /// The measurements of the hosts that take work, for Automatic.
+    fn takers(&self, measured: &Snapshot, cx: &App) -> Snapshot {
+        let core = self.core.read(cx);
+        let mut takers = measured.clone();
+        takers.hosts.retain(|candidate| core.host_folders.takes_work(&candidate.machine));
+        takers
     }
 
     /// What Automatic comes to with what is known now.
     pub(super) fn chosen_placement(&self, state: &PlaceState, cx: &App) -> Placement {
-        let core = self.core.read(cx);
-        let limits = core.config.placement.clone().unwrap_or_default().limits();
-        let takers: Vec<Candidate> = state
-            .hosts
-            .iter()
-            .filter(|candidate| core.host_folders.takes_work(&candidate.machine))
-            .cloned()
-            .collect();
-        placement::choose(state.local, &takers, &limits)
+        let Some(measured) = &state.measured else {
+            return Placement::Here { busy: None };
+        };
+        let takers = self.takers(measured, cx);
+        let limits = takers.local_limits.unwrap_or_else(|| {
+            self.core.read(cx).config.placement.clone().unwrap_or_default().limits()
+        });
+        placement::choose(takers.local, &limits, &takers.hosts)
+    }
+
+    /// Decide where the dialog's worktree goes, writing the placement
+    /// down so that others made meanwhile count it, then submit again.
+    /// Returns false when there is nothing to decide.
+    pub(super) fn decide_place(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(DialogState { id, busy: false, dialog: Dialog::New { from, .. }, .. }) =
+            &self.dialog
+        else {
+            return false;
+        };
+        if from.mode != NewWorktreeMode::Blank {
+            return false;
+        }
+        let Some(state) = &from.place else {
+            return false;
+        };
+        if state.decided.is_some() {
+            return false;
+        }
+        let dialog_id = *id;
+        let want = state.place.want();
+        let snapshot = match &state.measured {
+            Some(measured) => self.takers(measured, cx),
+            None => Snapshot::default(),
+        };
+        let paths = self.core.read(cx).paths.clone();
+        if let Some(state) = &mut self.dialog {
+            state.busy = true;
+            state.error = None;
+        }
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let placed = cx
+                .background_executor()
+                .spawn(async move { placement::place(&paths, &snapshot, &want) })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let Some(DialogState { id, busy, dialog: Dialog::New { from, .. }, .. }) =
+                    &mut this.dialog
+                else {
+                    return;
+                };
+                if *id != dialog_id {
+                    return;
+                }
+                *busy = false;
+                if let Some(state) = &mut from.place {
+                    state.decided = Some(placed);
+                }
+                this.submit_dialog(window, cx);
+            });
+        })
+        .detach();
+        true
+    }
+
+    /// The reservation the open dialog's placement holds, if any.
+    pub(super) fn dialog_reservation(&self) -> Option<String> {
+        let DialogState { dialog: Dialog::New { from, .. }, .. } = self.dialog.as_ref()? else {
+            return None;
+        };
+        from.place.as_ref()?.decided.as_ref()?.reservation.clone()
+    }
+
+    /// Let the open dialog's reservation go after a failure, so that
+    /// submitting again decides afresh.
+    pub(super) fn forget_dialog_placement(&mut self, cx: &App) {
+        let paths = self.core.read(cx).paths.clone();
+        if let Some(DialogState { dialog: Dialog::New { from, .. }, .. }) = &mut self.dialog
+            && let Some(state) = &mut from.place
+            && let Some(decided) = state.decided.take()
+            && let Some(reservation) = decided.reservation
+        {
+            std::thread::spawn(move || placement::release(&paths, &reservation));
+        }
     }
 
     /// Measure this Mac and the hosts for the dialog that is open.
@@ -249,39 +335,25 @@ impl AppView {
             return;
         };
         let dialog_id = *id;
-        let local_agents = self.working_agents_on(None, cx);
-        let asked: Vec<(String, u32)> = state
-            .hosts
-            .iter()
-            .map(|candidate| {
-                (candidate.machine.clone(), self.working_agents_on(Some(&candidate.machine), cx))
-            })
-            .collect();
-        let host = self.core.read(cx).host.clone();
+        let asked = state.hosts.clone();
+        let core = self.core.read(cx);
+        let Some(host) = core.host.clone() else {
+            return;
+        };
+        let config = core.config.placement.clone().unwrap_or_default();
+        let host_folders = core.host_folders.clone();
+        let paths = core.paths.clone();
         cx.spawn(async move |this, cx| {
             let measured = cx
                 .background_executor()
                 .spawn(async move {
-                    let local = placement::local_load(local_agents);
-                    let hosts: Vec<Candidate> = asked
-                        .into_iter()
-                        .map(|(machine, agents)| {
-                            let load = host.as_ref().and_then(|host| {
-                                let out = host
-                                    .client()
-                                    .exec(
-                                        Some(&machine),
-                                        placement::LOAD_SCRIPT,
-                                        None,
-                                        host_worktrees::QUICK,
-                                    )
-                                    .ok()?;
-                                placement::parse_load(&out.text(), agents)
-                            });
-                            Candidate { machine, load }
-                        })
-                        .collect();
-                    (local, hosts)
+                    let measured = tempest_control::placement::snapshot(
+                        host.client(),
+                        &config,
+                        &host_folders,
+                        &asked,
+                    );
+                    placement::counted(&paths, &measured)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -290,8 +362,7 @@ impl AppView {
                     && *id == dialog_id
                     && let Some(state) = &mut from.place
                 {
-                    state.local = measured.0;
-                    state.hosts = measured.1;
+                    state.measured = Some(measured);
                     cx.notify();
                 }
             });
@@ -305,6 +376,7 @@ impl AppView {
             && let Some(state) = &mut from.place
         {
             state.place = place;
+            state.decided = None;
             *error = None;
             cx.notify();
         }
@@ -337,17 +409,17 @@ impl AppView {
             .gap_1p5()
             .child(chip("new-worktree-place-auto".into(), "Automatic".into(), Place::Auto, cx))
             .child(chip("new-worktree-place-here".into(), "This Mac".into(), Place::Here, cx));
-        for candidate in &state.hosts {
+        for machine in &state.hosts {
             chips = chips.child(chip(
-                format!("new-worktree-place-{}", candidate.machine),
-                candidate.machine.clone(),
-                Place::Host(candidate.machine.clone()),
+                format!("new-worktree-place-{machine}"),
+                machine.clone(),
+                Place::Host(machine.clone()),
                 cx,
             ));
         }
         let any_takes_work = {
             let core = self.core.read(cx);
-            state.hosts.iter().any(|candidate| core.host_folders.takes_work(&candidate.machine))
+            state.hosts.iter().any(|machine| core.host_folders.takes_work(machine))
         };
         let hint = place_hint(state, &self.chosen_placement(state, cx), any_takes_work);
         div()
@@ -397,13 +469,19 @@ impl AppView {
                 if from.mode == NewWorktreeMode::Blank =>
             {
                 let place = from.place.as_ref()?;
-                let (machine, because) = match &place.place {
-                    Place::Here => return None,
-                    Place::Host(machine) => (machine.clone(), None),
-                    Place::Auto => match self.chosen_placement(place, cx) {
-                        Placement::Host { machine, because } => (machine, Some(because)),
-                        Placement::Here { .. } => return None,
+                let decided = match &place.decided {
+                    Some(decided) => decided.placement.clone(),
+                    None => match &place.place {
+                        Place::Here => return None,
+                        Place::Host(machine) => {
+                            Placement::Host { machine: machine.clone(), because: None }
+                        }
+                        Place::Auto => self.chosen_placement(place, cx),
                     },
+                };
+                let (machine, because) = match decided {
+                    Placement::Host { machine, because } => (machine, because),
+                    Placement::Here { .. } => return None,
                 };
                 let branch = branch.read(cx).value().trim().to_owned();
                 let existing = branches.iter().any(|option| option.name == branch);
@@ -430,6 +508,7 @@ impl AppView {
             branch: (!branch.is_empty()).then_some(branch),
             use_existing_branch: existing,
             because,
+            reservation: self.dialog_reservation(),
         }))
     }
 
@@ -472,6 +551,7 @@ impl AppView {
             .filter_map(|repo| Some((repo.path.clone(), repo.origin.clone()?)))
             .collect();
         let manager = core.manager.clone();
+        let paths = core.paths.clone();
         let asked = request.clone();
         cx.spawn_in(window, async move |this, cx| {
             let started = cx
@@ -492,7 +572,7 @@ impl AppView {
                             .map(|(path, _)| path.clone())
                     });
                     let runner = HcRunner { host, machine: asked.machine.clone() };
-                    host_worktrees::start_worktree(
+                    let started = host_worktrees::start_worktree(
                         &runner,
                         &StartHostWorktree {
                             repo,
@@ -502,7 +582,13 @@ impl AppView {
                             use_existing_branch: asked.use_existing_branch,
                             prepare_script: Some(prepare),
                         },
-                    )
+                    );
+                    if let (Ok(started), Some(reservation)) = (&started, &asked.reservation)
+                        && let Some(path) = hosts::host_path(&asked.machine, &started.created.path)
+                    {
+                        placement::attach(&paths, reservation, &path);
+                    }
+                    started
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| match started {
@@ -574,7 +660,7 @@ impl AppView {
 
     /// Make the folders kept for a repository on a host those its git
     /// lists, letting go of what was open in any that are gone.
-    fn apply_listed_worktrees(
+    pub(super) fn apply_listed_worktrees(
         &mut self,
         machine: &str,
         repo: &str,
@@ -915,8 +1001,12 @@ impl AppView {
                 return;
             }
             let _ = this.update_in(cx, |this, window, cx| {
-                let gone =
-                    this.core.update(cx, |core, _| core.host_folders.remove_repo(&machine, &repo));
+                let gone = this.core.update(cx, |core, _| {
+                    let gone = core.host_folders.remove_repo(&machine, &repo);
+                    // Invalidate any in-flight move or host launch bound to this repo link.
+                    core.bump_host_launch_epoch(&machine);
+                    gone
+                });
                 for path in gone {
                     this.forget_host_folder(&path, window, cx);
                 }
@@ -994,6 +1084,7 @@ impl AppView {
 mod tests {
     use super::*;
 
+    use tempest_core::placement::{Candidate, PlacementConfig};
     #[test]
     fn a_refused_key_points_at_forwarding_the_agent() {
         let refused = "Cloning git@github.com:me/app.git failed:\ngit@github.com: Permission denied (publickey).";
@@ -1013,15 +1104,26 @@ mod tests {
     }
 
     fn load(load: f64, cores: u32) -> MachineLoad {
-        MachineLoad { load, cores, working_agents: 0 }
+        MachineLoad { load, cores, ..MachineLoad::default() }
+    }
+
+    fn measured(local: MachineLoad, host: MachineLoad) -> Snapshot {
+        let limits = PlacementConfig::default().limits();
+        Snapshot {
+            local: Some(local),
+            local_limits: Some(limits),
+            hosts: vec![Candidate { machine: "box".into(), load: Some(host), limits }],
+            occupied: Default::default(),
+        }
     }
 
     #[test]
     fn the_dialog_says_where_the_worktree_goes_and_why() {
         let mut state = PlaceState {
             place: Place::Auto,
-            local: Some(load(2.0, 8)),
-            hosts: vec![Candidate { machine: "box".into(), load: Some(load(0.1, 4)) }],
+            hosts: vec!["box".into()],
+            measured: Some(measured(load(2.0, 8), load(0.1, 4))),
+            decided: None,
         };
         let here = Placement::Here { busy: None };
         assert_eq!(
@@ -1029,7 +1131,7 @@ mod tests {
             "This Mac has room (load 2.0 on 8 cores): it is made here."
         );
         let there =
-            Placement::Host { machine: "box".into(), because: "load 20.0 on 8 cores".into() };
+            Placement::Host { machine: "box".into(), because: Some("load 20.0 on 8 cores".into()) };
         assert_eq!(
             place_hint(&state, &there, true),
             "This Mac is busy (load 20.0 on 8 cores), so it is made on box."
@@ -1039,7 +1141,7 @@ mod tests {
             place_hint(&state, &stuck, true).contains("no host that takes new worktrees has room")
         );
         assert!(place_hint(&state, &stuck, false).contains("Settings → SSH Hosts"));
-        state.local = None;
+        state.measured = None;
         assert_eq!(place_hint(&state, &here, true), "It is made here unless this Mac is busy.");
         state.place = Place::Here;
         assert_eq!(place_hint(&state, &there, true), "It is made on this Mac.");
@@ -1095,9 +1197,12 @@ mod tests {
                 let Some(DialogState { dialog: Dialog::New { from, .. }, .. }) = &app.dialog else {
                     return false;
                 };
-                from.place.as_ref().is_some_and(|place| {
-                    place.local.is_some() && place.hosts.iter().all(|host| host.load.is_some())
-                })
+                from.place.as_ref().and_then(|place| place.measured.as_ref()).is_some_and(
+                    |measured| {
+                        measured.local.is_some()
+                            && measured.hosts.iter().all(|host| host.load.is_some())
+                    },
+                )
             })
         });
         view.read_with(cx, |app, cx| {
@@ -1168,7 +1273,7 @@ mod tests {
         eventually(cx, "measured again", |cx| {
             view.read_with(cx, |app, _| {
                 matches!(&app.dialog, Some(DialogState { dialog: Dialog::New { from, .. }, .. })
-                    if from.place.as_ref().is_some_and(|place| place.local.is_some()))
+                    if from.place.as_ref().is_some_and(|place| place.measured.is_some()))
             })
         });
         view.update_in(cx, |app, _, _| {
@@ -1176,8 +1281,7 @@ mod tests {
                 panic!("the New Worktree dialog is open");
             };
             let place = from.place.as_mut().unwrap();
-            place.local = Some(MachineLoad { load: 40.0, cores: 4, working_agents: 0 });
-            place.hosts = vec![Candidate { machine: "box".into(), load: Some(load(0.1, 4)) }];
+            place.measured = Some(measured(load(40.0, 4), load(0.1, 4)));
         });
         cx.simulate_input("far-two");
         cx.simulate_keystrokes("enter");

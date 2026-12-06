@@ -864,17 +864,8 @@ diff --git a/Cargo.lock b/Cargo.lock
     impl Repo {
         fn new() -> Self {
             let dir = tempfile::tempdir().unwrap();
-            let repo =
-                Self { tools: Tools::new(&AppConfig::default(), &PathResolver::default()), dir };
-            repo.git(&["init", "-q", "-b", "main"]);
-            for (key, value) in [
-                ("user.name", "Tester"),
-                ("user.email", "t@example.com"),
-                ("commit.gpgsign", "false"),
-            ] {
-                repo.git(&["config", key, value]);
-            }
-            repo
+            crate::vcs::test_support::init_empty_git_repo(dir.path());
+            Self { tools: Tools::new(&AppConfig::default(), &PathResolver::default()), dir }
         }
 
         fn path(&self) -> PathBuf {

@@ -1,0 +1,346 @@
+//! Where `create_worktree` makes a worktree when this Mac is busy, against
+//! a scratch herdr-core here and a scratch "far" core standing in for an
+//! SSH host (reached through a script, with a home of its own). Skipped
+//! when `hc` is not installed.
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use tempest_control::service::{Caller, Control};
+use tempest_control::types::{AgentKind, CreateWorktreeParams};
+use tempest_core::config::Paths;
+use tempest_hc::{HcClient, find_hc, labels};
+
+struct Scratch {
+    socket: PathBuf,
+    client: HcClient,
+    dir: tempfile::TempDir,
+    far_home: PathBuf,
+    _far_state: tempfile::TempDir,
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let done = std::process::Command::new("git")
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(done.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&done.stderr));
+}
+
+fn start_core(hc: &Path, session: &str, state: &Path) -> HcClient {
+    let started = std::process::Command::new(hc)
+        .args(["server", "start"])
+        .env("HC_SESSION", session)
+        .env("XDG_STATE_HOME", state)
+        .env_remove("XDG_RUNTIME_DIR")
+        .env_remove("HC_SOCKET")
+        .output()
+        .unwrap();
+    assert!(started.status.success());
+    let socket = state.join("herdr-core").join(session).join(format!("{session}.sock"));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match HcClient::connect_socket(&socket) {
+            Ok(client) => return client,
+            Err(error) => assert!(Instant::now() < deadline, "{error}"),
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+impl Scratch {
+    fn start() -> Option<Scratch> {
+        let hc = find_hc(&std::env::var("PATH").unwrap_or_default())?;
+        let dir = tempfile::Builder::new().prefix("tp").tempdir_in("/tmp").unwrap();
+        let session = format!("tp-{}", std::process::id());
+        let socket = dir.path().join("herdr-core").join(&session).join(format!("{session}.sock"));
+        let client = start_core(&hc, &session, dir.path());
+
+        // The far side: its own core, and its own home with a stand-in
+        // `claude` on the login shell's PATH that writes down where it ran
+        // and with what.
+        let far_state = tempfile::Builder::new().prefix("tpf").tempdir_in("/tmp").unwrap();
+        let far_home = far_state.path().join("home").canonicalize().unwrap_or_else(|_| {
+            std::fs::create_dir_all(far_state.path().join("home")).unwrap();
+            far_state.path().join("home").canonicalize().unwrap()
+        });
+        let bin = far_home.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(
+            bin.join("claude"),
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > .claude-args.tmp && mv .claude-args.tmp .claude-args\nsleep 30\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(bin.join("claude"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        std::fs::write(
+            far_home.join(".profile"),
+            format!("PATH={}:$PATH; export PATH\n", bin.display()),
+        )
+        .unwrap();
+        let far_session = format!("tpf-{}", std::process::id());
+        let script = far_state.path().join("link.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "unset XDG_RUNTIME_DIR HC_SOCKET HC_SESSION\nHOME={} SHELL=/bin/sh XDG_STATE_HOME={} exec sh -c \"$1\"\n",
+                far_home.display(),
+                far_state.path().display(),
+            ),
+        )
+        .unwrap();
+        client
+            .add_machine_via(&format!("sh {}", script.display()), "box", Some(&far_session))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !client.machines().unwrap().iter().any(|m| m.name == "box" && m.is_connected()) {
+            assert!(Instant::now() < deadline, "the far core never connected");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        // A repository here, its remote, and a clone of it kept on the host.
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("notes.txt"), "hello\n").unwrap();
+        git(&repo, &["add", "notes.txt"]);
+        git(&repo, &["commit", "-q", "-m", "first"]);
+        let bare = dir.path().join("remote.git");
+        git(&repo, &["clone", "-q", "--bare", ".", &bare.display().to_string()]);
+        git(&repo, &["remote", "add", "origin", &bare.display().to_string()]);
+        let clone = far_home.join("repos").join("app");
+        std::fs::create_dir_all(clone.parent().unwrap()).unwrap();
+        git(
+            dir.path(),
+            &["clone", "-q", &bare.display().to_string(), &clone.display().to_string()],
+        );
+
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let scratch = Scratch { socket, client, dir, far_home, _far_state: far_state };
+        let repo_path = scratch.repo();
+        // Only agents decide here: no load average is over 64 per core.
+        std::fs::write(
+            data.join("config.json"),
+            serde_json::json!({
+                "worktreeRoot": scratch.dir.path().join("worktrees"),
+                "placement": { "maxLoadPerCore": 64.0, "maxWorkingAgents": 1 },
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            data.join("hosts.json"),
+            serde_json::json!({
+                "folders": [],
+                "repos": [{
+                    "machine": "box",
+                    "path": clone.display().to_string(),
+                    "name": "app",
+                    "localRepo": repo_path,
+                }],
+                "hostSettings": {
+                    "box": {
+                        "takesWork": true,
+                        "placement": { "maxLoadPerCore": 64.0, "maxWorkingAgents": 1 },
+                    },
+                },
+            })
+            .to_string(),
+        )
+        .unwrap();
+        scratch.control().manager().add_repo(&repo_path).unwrap();
+        Some(scratch)
+    }
+
+    fn repo(&self) -> String {
+        self.dir.path().join("repo").canonicalize().unwrap().to_string_lossy().into_owned()
+    }
+
+    fn control(&self) -> Control {
+        let caller = Caller {
+            agent_id: None,
+            worktree_path: None,
+            cwd: self.repo(),
+            hc_terminal: None,
+            host: None,
+        };
+        let client = HcClient::connect_socket(&self.socket).unwrap();
+        Control::new(client, Paths::new(self.dir.path().join("data")), caller)
+    }
+
+    /// Something is already working on this Mac, as far as placement
+    /// knows: one agent starting, its limit.
+    fn busy_here(&self) {
+        let now =
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()
+                as u64;
+        std::fs::write(
+            self.dir.path().join("data").join("placement-reservations.json"),
+            serde_json::json!({ "entries": [{ "id": "already", "atMs": now }] }).to_string(),
+        )
+        .unwrap();
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = self.client.remove_machine("box");
+        let _ = self.client.stop_server();
+    }
+}
+
+fn eventually(what: &str, check: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !check() {
+        assert!(Instant::now() < deadline, "timed out waiting: {what}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn a_busy_mac_sends_new_worktrees_to_a_host_until_it_too_is_full() {
+    let Some(scratch) = Scratch::start() else {
+        eprintln!("skipped: hc is not installed");
+        return;
+    };
+    let worktree =
+        |name: &str, place: Option<&str>, agent: Option<AgentKind>| CreateWorktreeParams {
+            name: name.to_owned(),
+            place: place.map(str::to_owned),
+            agent,
+            prompt: agent.map(|_| "go".to_owned()),
+            model: agent.map(|_| "opus".to_owned()),
+            ..Default::default()
+        };
+
+    // 1. Not busy: here.
+    let here = scratch.control().create_worktree(worktree("one", None, None)).unwrap();
+    assert_eq!(here.machine, None);
+    assert!(!here.worktree.path.starts_with("ssh://"));
+    // That worktree counts as one agent starting here: this Mac is now at
+    // its limit of one.
+
+    // 2. Busy: the host that takes work and keeps a clone gets it, and
+    //    the agent asked for starts there.
+    let there =
+        scratch.control().create_worktree(worktree("two", None, Some(AgentKind::Claude))).unwrap();
+    assert_eq!(there.machine.as_deref(), Some("box"));
+    let far_path = scratch.far_home.join("tempest/worktrees/repos-app/two");
+    assert_eq!(there.worktree.path, format!("ssh://box{}", far_path.display()));
+    assert!(there.placement.as_deref().unwrap().starts_with("This Mac is busy (1 agent"));
+    assert!(far_path.join("notes.txt").exists());
+    let agent = there.agent.expect("an agent was started");
+    assert_eq!(agent.worktree_path, there.worktree.path);
+    eventually("the agent runs on the host, in the worktree, with its model", || {
+        std::fs::read_to_string(far_path.join(".claude-args"))
+            .is_ok_and(|args| args.contains("--model\nopus") && args.contains("go"))
+    });
+    let ours = std::collections::BTreeMap::from([(labels::TERMINAL.to_owned(), agent.id.clone())]);
+    let terminal = scratch.client.list(&ours).unwrap().pop().expect("the terminal is listed");
+    assert!(terminal.address.starts_with("box/"), "{}", terminal.address);
+    assert_eq!(terminal.labels.get(labels::WORKTREE), Some(&there.worktree.path));
+    assert_eq!(terminal.labels.get(labels::HOOKS).map(String::as_str), Some("0"));
+
+    // 3. The host's agent counts there now: it is at its limit of one too,
+    //    so the next stays here and says why.
+    let stuck = scratch.control().create_worktree(worktree("three", None, None)).unwrap();
+    assert_eq!(stuck.machine, None);
+    assert!(stuck.placement.as_deref().unwrap().contains("no SSH host"), "{:?}", stuck.placement);
+
+    // 4. Asked for by name, whatever the load; and refused where it
+    //    cannot go.
+    let named = scratch.control().create_worktree(worktree("four", Some("box"), None)).unwrap();
+    assert_eq!(named.machine.as_deref(), Some("box"));
+    assert!(scratch.far_home.join("tempest/worktrees/repos-app/four").exists());
+    let refused =
+        scratch.control().create_worktree(worktree("five", Some("nowhere"), None)).unwrap_err();
+    assert_eq!(refused.code, "host_not_found");
+    let here_anyway =
+        scratch.control().create_worktree(worktree("six", Some("here"), None)).unwrap();
+    assert_eq!(here_anyway.machine, None);
+}
+
+#[test]
+fn back_to_back_worktrees_see_each_other_before_any_agent_reports() {
+    let Some(scratch) = Scratch::start() else {
+        eprintln!("skipped: hc is not installed");
+        return;
+    };
+    scratch.busy_here();
+    let params = |name: &str| CreateWorktreeParams { name: name.to_owned(), ..Default::default() };
+    // The host takes one; the second, made at once, finds it taken.
+    let first = scratch.control().create_worktree(params("a")).unwrap();
+    assert_eq!(first.machine.as_deref(), Some("box"));
+    let second = scratch.control().create_worktree(params("b")).unwrap();
+    assert_eq!(second.machine, None, "{:?}", second.placement);
+}
+
+#[test]
+fn a_fan_out_run_on_a_busy_mac_puts_its_contestants_on_a_host_at_the_base_commit() {
+    let Some(scratch) = Scratch::start() else {
+        eprintln!("skipped: hc is not installed");
+        return;
+    };
+    // The host has room for two; this Mac for none.
+    let hosts_file = scratch.dir.path().join("data").join("hosts.json");
+    let mut hosts: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&hosts_file).unwrap()).unwrap();
+    hosts["hostSettings"]["box"]["placement"]["maxWorkingAgents"] = 2.into();
+    std::fs::write(&hosts_file, hosts.to_string()).unwrap();
+    scratch.busy_here();
+
+    let run = scratch
+        .control()
+        .fan_out(tempest_control::types::FanOutParams {
+            prompt: "Fix it".into(),
+            contestants: vec![
+                tempest_core::fan_out::ContestantSpec::new(AgentKind::Claude, None, None),
+                tempest_core::fan_out::ContestantSpec::new(
+                    AgentKind::Claude,
+                    Some("opus".into()),
+                    None,
+                ),
+            ],
+            base: tempest_core::vcs::BaseSpec::Trunk,
+            name: Some("race".into()),
+            repo: None,
+            from_agent_id: None,
+            no_header: true,
+        })
+        .unwrap();
+    assert_eq!(run.contestants.len(), 2);
+    let base = run.base_commit.clone();
+    for contestant in &run.contestants {
+        let (machine, there) =
+            tempest_core::hosts::parse_host_path(&contestant.worktree_path).expect("on a host");
+        assert_eq!(machine, "box");
+        assert_eq!(contestant.worktree_id, contestant.worktree_path);
+        assert!(contestant.worktree_identity.is_none());
+        assert!(contestant.launch_error.is_none(), "{:?}", contestant.launch_error);
+        let head = std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(there)
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&head.stdout).trim(), base);
+        let branch = std::process::Command::new("git")
+            .args(["branch", "--show-current"])
+            .current_dir(there)
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&branch.stdout).trim(), contestant.branch_name);
+        let args = Path::new(there).join(".claude-args");
+        eventually("the contestant's agent runs there", || args.exists());
+    }
+    // A third worktree finds the host full: two agents working there.
+    let after = scratch
+        .control()
+        .create_worktree(CreateWorktreeParams { name: "after".into(), ..Default::default() })
+        .unwrap();
+    assert_eq!(after.machine, None, "{:?}", after.placement);
+}

@@ -11,6 +11,7 @@
 mod agent_forwards;
 mod agents;
 mod browser;
+mod change_review;
 mod chrome;
 pub(crate) mod core;
 mod core_install;
@@ -28,6 +29,7 @@ mod hosts;
 #[cfg(test)]
 mod language_tests;
 mod layout;
+mod move_to_host;
 #[cfg(test)]
 mod multi_window_tests;
 mod phone;
@@ -205,6 +207,7 @@ pub(crate) const AVAILABLE_COMMANDS: &[&str] = &[
     "clone-repo",
     "add-host",
     "host.forward-port",
+    "worktree.move-to-host",
     "install-herdr-core",
     "check-for-updates",
     "about",
@@ -278,6 +281,7 @@ pub(crate) struct Loaded {
     running: Option<BTreeMap<String, HcTerminal>>,
     layout: layout::Layout,
     host_folders: tempest_core::hosts::HostFolders,
+    moved_worktrees: tempest_core::move_to_host::MovedWorktreesStore,
     issue_links: BTreeMap<String, tempest_core::issue::LinkedIssue>,
     diff_comments: tempest_core::diff_comments::DiffCommentStore,
     diff_comments_warning: Option<String>,
@@ -343,6 +347,7 @@ pub(crate) fn load(paths: Paths, live: bool) -> Loaded {
     }
     let layout = layout::Layout::load(&load_paths);
     let host_folders = tempest_core::hosts::HostFolders::load(&load_paths);
+    let moved_worktrees = tempest_core::move_to_host::MovedWorktreesStore::load(&load_paths);
     let fan_out_runs = tempest_core::fan_out::FanOutStore::load(&load_paths).runs;
     let issue_links = tempest_core::issue::IssueLinkStore::load(&load_paths).all().clone();
     let (diff_comments, diff_comments_warning) =
@@ -366,6 +371,7 @@ pub(crate) fn load(paths: Paths, live: bool) -> Loaded {
         running,
         layout,
         host_folders,
+        moved_worktrees,
         issue_links,
         diff_comments,
         diff_comments_warning,
@@ -574,7 +580,11 @@ impl AppView {
         let window_id = init.id.clone();
 
         // Repaint whenever shared process-wide state changes.
-        cx.observe(&core, |_, _, cx| cx.notify()).detach();
+        cx.observe(&core, |this, _, cx| {
+            this.sync_move_dialog_wait(cx);
+            cx.notify();
+        })
+        .detach();
 
         // Activation updates attention visibility (with fresh overlay-aware
         // visible terminals) and active-window routing.
@@ -1954,6 +1964,8 @@ impl AppView {
             "worktree-manager" => self.toggle_worktree_manager(window, cx),
             "fan-out.start" => self.open_fan_out_dialog(None, window, cx),
             "fan-out.compare" => self.toggle_fan_out_view(window, cx),
+            "change-review.run" => self.review_changes(window, cx),
+            "change-review.show-last" => self.show_last_change_review(window, cx),
             "session-manager" => self.toggle_session_manager(window, cx),
             "scheduled-work" => self.toggle_scheduled_work(window, cx),
             "open-with-neovim" => self.open_file_palette(Some(EditorType::Neovim), window, cx),
@@ -2052,6 +2064,7 @@ impl AppView {
             "clone-repo" => self.open_clone_repo(window, cx),
             "add-host" => self.open_add_host(window, cx),
             "host.forward-port" => self.open_forward_host_port_dialog(window, cx),
+            "worktree.move-to-host" => self.open_move_selected_worktree_to_host(window, cx),
             "install-herdr-core" => self.ask_core_install(window, cx),
             "check-for-updates" => self.check_for_updates_now(window, cx),
             "about" => self.open_about(window, cx),
@@ -3987,13 +4000,14 @@ impl AppView {
     /// under them its branch.
     fn render_worktree_row(&self, worktree: &Worktree, cx: &mut Context<Self>) -> impl IntoElement {
         let selected = self.selected.as_deref() == Some(worktree.path.as_str());
-        let (info, activity, linked_issue, open_in_other_window) = {
+        let (info, activity, linked_issue, open_in_other_window, moved_to_host) = {
             let core = self.core.read(cx);
             (
                 core.sidebar_info.get(&worktree.path).cloned(),
                 core.worktree_activity(&worktree.path),
                 core.issue_links.get(&worktree.path).cloned(),
                 core.primary_window_for(&worktree.path).is_some_and(|w| w.id != self.window_id),
+                core.moved_worktrees.get(&worktree.path).cloned(),
             )
         };
         let path = worktree.path.clone();
@@ -4147,7 +4161,36 @@ impl AppView {
                                 })),
                         )
                     })
-                    .children(self.render_sidebar_run_badge(&worktree.path, cx)),
+                    .children(self.render_sidebar_run_badge(&worktree.path, cx))
+                    .children(moved_to_host.map(|moved| {
+                        let jump_path = worktree.path.clone();
+                        let worktree_id = worktree.id.clone();
+                        let badge_id = format!("worktree-moved-{worktree_id}");
+                        let sel_id = badge_id.clone();
+                        div()
+                            .id(SharedString::from(badge_id))
+                            .debug_selector(move || sel_id.clone())
+                            .mt_0p5()
+                            .h(px(16.))
+                            .px_1()
+                            .rounded_sm()
+                            .bg(theme::surface0())
+                            .border_1()
+                            .border_color(theme::surface1())
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .text_size(px(10.))
+                            .text_color(theme::blue())
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme::surface1()))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.jump_to_moved_host_worktree(&jump_path, window, cx);
+                            }))
+                            .child(Icon::new(IconName::Server).with_size(px(10.)))
+                            .child(format!("Moved to {}", moved.machine))
+                    })),
             )
     }
 
@@ -4825,6 +4868,7 @@ impl AppCore {
                     machine: None,
                     restored: tab.scrollback_content.clone(),
                     attach_only: false,
+                    expected_machine_id: None,
                     expected_machine_target: None,
                     launch_guard: None,
                     pre_launch_lock: Some(local_worktree_launch_lock(
@@ -4836,27 +4880,43 @@ impl AppCore {
             }
             None => {
                 #[cfg(test)]
-                let command = if self.live || self.test_zdotdir.is_some() {
-                    launch.command
+                if !self.live && self.test_zdotdir.is_none() && tab.kind == PaneTabKind::Shell {
+                    Terminal::headless(tab.scrollback_content.clone(), size)
                 } else {
-                    test_shell_command(launch.command)
-                };
-                #[cfg(not(test))]
-                let command = launch.command;
-                #[cfg(test)]
-                if let Some(zdotdir) = &self.test_zdotdir {
-                    launch.env.insert("ZDOTDIR".to_owned(), zdotdir.to_string_lossy().into_owned());
+                    let command = if self.live || self.test_zdotdir.is_some() {
+                        launch.command
+                    } else {
+                        test_shell_command(launch.command)
+                    };
+                    if let Some(zdotdir) = &self.test_zdotdir {
+                        launch
+                            .env
+                            .insert("ZDOTDIR".to_owned(), zdotdir.to_string_lossy().into_owned());
+                    }
+                    let options = SpawnOptions {
+                        command,
+                        env: launch.env.into_iter().collect(),
+                        cwd: Some(PathBuf::from(cwd)),
+                        restored_scrollback: tab.scrollback_content.clone(),
+                        ..Default::default()
+                    };
+                    let (terminal, events, pending) = Terminal::spawn_deferred(options, size);
+                    cx.background_executor().spawn(async move { pending.start() }).detach();
+                    (terminal, events)
                 }
-                let options = SpawnOptions {
-                    command,
-                    env: launch.env.into_iter().collect(),
-                    cwd: Some(PathBuf::from(cwd)),
-                    restored_scrollback: tab.scrollback_content.clone(),
-                    ..Default::default()
-                };
-                let (terminal, events, pending) = Terminal::spawn_deferred(options, size);
-                cx.background_executor().spawn(async move { pending.start() }).detach();
-                (terminal, events)
+                #[cfg(not(test))]
+                {
+                    let options = SpawnOptions {
+                        command: launch.command,
+                        env: launch.env.into_iter().collect(),
+                        cwd: Some(PathBuf::from(cwd)),
+                        restored_scrollback: tab.scrollback_content.clone(),
+                        ..Default::default()
+                    };
+                    let (terminal, events, pending) = Terminal::spawn_deferred(options, size);
+                    cx.background_executor().spawn(async move { pending.start() }).detach();
+                    (terminal, events)
+                }
             }
         };
         let view = cx.new(|cx| TerminalView::new(terminal, events, cx));

@@ -7,7 +7,7 @@ Usage:
   tempest worktree list [--repo <id|name>] [--json]
   tempest worktree create [name] [--repo <id|name>] [--branch <branch>] [--use-existing-branch]
       [--title <text>] [--from-pr <n|owner/repo#n|url>] [--from-issue <n|owner/repo#n|url>]
-      [--agent <claude|codex|pi|antigravity>] [--prompt <text>] [--prompt-file <path|->]
+      [--place <auto|here|host>] [--agent <claude|codex|pi|antigravity>] [--prompt <text>] [--prompt-file <path|->]
       [--model <model>] [--effort <level>] [--plan-mode] [--label <name>]
       [--from <id>] [--no-header] [--focus] [--json]
   tempest worktree title <title> | --clear [--worktree <id|name|path>] [--json]
@@ -23,6 +23,10 @@ Usage:
   tempest agent inbox [id] [--limit <N>] [--pending] [--json]
   tempest agent wait <id> [--timeout <sec>] [--for <any|idle|needs-input|exit|message>] [--json]
   tempest agent whoami [--json]
+
+  tempest review [--base <ref>] [--worktree <path>] [--request <text> | --request-file <path|->]
+      [--agent <claude|codex|antigravity>]... [--all] [--json]
+  tempest review show <review-id> [--all] [--json]
 
   tempest run fan-out --prompt <text> --agent <agent[:model[:effort]]> --agent <...>
       [--prompt-file <path|->] [--base <trunk|head|branch>] [--name <name>]
@@ -103,11 +107,12 @@ targets your current worktree and attaches your agent ID automatically.
 ### Repositories & Worktrees
 - `tempest repo list [--json]`
 - `tempest worktree list [--repo <id|name>] [--json]`
-- `tempest worktree create [name] [--repo <id|name>] [--branch <branch>] [--use-existing-branch] [--title <text>] [--from-pr <n|url>] [--from-issue <n|url>] [--agent <claude|codex|pi|antigravity>] [--prompt <text>] [--model <model>] [--effort <level>] [--plan-mode] [--focus] [--json]`
+- `tempest worktree create [name] [--repo <id|name>] [--branch <branch>] [--use-existing-branch] [--title <text>] [--from-pr <n|url>] [--from-issue <n|url>] [--place <auto|here|host>] [--agent <claude|codex|pi|antigravity>] [--prompt <text>] [--model <model>] [--effort <level>] [--plan-mode] [--focus] [--json]`
   - `--repo` defaults to your current worktree's repository (or the sole repo).
   - `--title` is what the sidebar calls it, in place of the name: a few words saying what it is for.
   - `--from-pr` checks out a GitHub pull request into `tempest/pr-<n>` (name optional; skips the repository prepare script for safety).
   - `--from-issue` creates a branch named from a GitHub issue, links the issue to the worktree, and builds a quoted issue prompt if `--agent` is passed without `--prompt` (name optional).
+  - `--place` says which machine it is made on. `auto` (the default) is this Mac unless the Mac is busy and an SSH host that takes new worktrees (Settings → SSH Hosts) has room and already keeps a clone of the repository; `here` is always this Mac; a host's name is that host. A worktree on a host has an `ssh://host/path` path and its agent runs there; it starts from the remote's default branch, so unpushed commits are not in it.
   - `--plan-mode` is Claude-only.
 - `tempest worktree title <title> | --clear [--worktree <id|name|path>] [--json]`
   - Gives a worktree (yours by default) a short descriptive title, shown in the sidebar in place of its name. Nothing else about it changes.
@@ -139,6 +144,17 @@ targets your current worktree and attaches your agent ID automatically.
   - Waits until the agent finishes its turn, needs input, sends you a message, or exits (default `--for any`, `--timeout 300`, `0` = no timeout). Use `--for message` or `--for exit` on Pi or hookless agents.
 - `tempest agent whoami [--json]`
   - Prints your own `agentId`, `kind`, `worktree`, `parentAgentId`, and `lastSenderAgentId`.
+
+### Change Review (before a pull request)
+- `tempest review [--base <ref>] [--worktree <path>] [--request <text> | --request-file <path|->] [--agent <claude|codex|antigravity>]... [--all] [--json]`
+  - Reviews everything the worktree has changed since it left trunk (or `--base`), committed or not. Two reviewers that have not seen your conversation look for defects independently; it takes a few minutes and blocks until done.
+  - Pass what the change is for with `--request` (the user's own words, not your summary of what you did): requirements are checked against it.
+  - After the reviewers, a checker reads the code for each finding: does it hold, did this change cause it, and does anything written (a comment, a test, the docs, the request) say the behaviour is meant. **Fix**: it holds, this change caused it and nothing says it is meant. Fix these, and only what each describes. **Ask first**: it holds and this change caused it, but something written says it is meant, or it is a defect only under one reading of the request; the quotation is shown. Change nothing for these: tell the user and let them decide. Anything minor, pre-existing, not part of the change or not confirmed is counted and not shown: leave it alone unless the user asks.
+  - "No findings" is a normal result. Do not re-run a review to look for more.
+  - `--agent` names the reviewers (at most two; by default Claude and Codex when both are installed, else the one there is, twice; Antigravity only when named). Refused on SSH host folders.
+  - Run a review when the user asks for one, or when Tempest's MCP instructions tell you to before a pull request. Do not run one unasked otherwise: whether agents review before pull requests is the user's setting (Settings → Agents → Change Review, `changeReview` in `config.json`). Where that setting offers them, the MCP tools `start_change_review` and `wait_for_change_review` run the same review without blocking for all of it.
+- `tempest review show <review-id> [--all] [--json]`
+  - Shows an earlier review again; `--all` lists what it withheld.
 
 ### Multi-Agent Fan-Out Runs
 - `tempest run fan-out --prompt <text> --agent <agent[:model[:effort]]> --agent <...> [--prompt-file <path|->] [--base <trunk|head|branch>] [--name <name>] [--repo <id|name>] [--from <id>] [--no-header] [--json]`

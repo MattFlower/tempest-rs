@@ -454,12 +454,17 @@ impl AppCore {
                 self.hosted_addresses.remove(&address);
                 self.remote_show.remove(&id);
                 self.revoke_terminal_browser_grant(&id);
-                if removed.is_some_and(|h| {
-                    self.pending_launch_comments.get(&id).is_some_and(|p| p.worktree == h.worktree)
-                }) {
-                    let exit_code =
-                        event.data.get("exit_code").and_then(|v| v.as_u64()).map(|c| c as u32);
-                    self.on_launch_terminal_exited(&id, exit_code, cx);
+                let exit_code =
+                    event.data.get("exit_code").and_then(|v| v.as_u64()).map(|c| c as u32);
+                if let Some(h) = removed.as_ref() {
+                    if self
+                        .pending_launch_comments
+                        .get(&id)
+                        .is_some_and(|p| p.worktree == h.worktree)
+                    {
+                        self.on_launch_terminal_exited(&id, exit_code, cx);
+                    }
+                    self.on_pending_move_handover_exited(&h.worktree, &id, exit_code, cx);
                 }
                 self.titles_read.remove(&id);
             }

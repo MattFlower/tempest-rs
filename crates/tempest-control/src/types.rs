@@ -277,6 +277,11 @@ pub struct CreateWorktreeParams {
     pub focus: bool,
     pub from_agent_id: Option<String>,
     pub no_header: bool,
+    /// Where to make it: `auto` (or absent), `here`, or an SSH host's
+    /// name. Automatic is here unless this Mac is busy and a host that
+    /// takes new worktrees, and keeps a clone of the repository, has room.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -300,6 +305,12 @@ pub struct CreateWorktreeResult {
     pub title_note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<LaunchAgentResult>,
+    /// The SSH host it was made on; absent when it was made on this Mac.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
+    /// Why it was made where it was, when that was not simply here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement: Option<String>,
 }
 
 /// What came of giving a worktree a title.

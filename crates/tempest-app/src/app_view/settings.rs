@@ -15,9 +15,9 @@ use gpui_kit::{Anchor, AnyElement, App, Context, MouseButton, SharedString, Weak
 use gpui_kit::{Entity, Window};
 use tempest_core::commands::{COMMANDS, Command, CommandCategory, Keymap, effective_keystroke_for};
 use tempest_core::config::{
-    AppConfig, DEFAULT_EVENT_LOOP_LAG_THRESHOLD_MS, DEFAULT_SLOW_TASK_THRESHOLD_MS,
-    MAX_PERF_THRESHOLD_MS, McpToolConfig, NotificationsConfig, PerformanceLoggingConfig,
-    PrDefaultsConfig, SessionsOnQuit,
+    AppConfig, ChangeReviewMode, DEFAULT_EVENT_LOOP_LAG_THRESHOLD_MS,
+    DEFAULT_SLOW_TASK_THRESHOLD_MS, MAX_PERF_THRESHOLD_MS, McpToolConfig, NotificationsConfig,
+    PerformanceLoggingConfig, PrDefaultsConfig, SessionsOnQuit,
 };
 use tempest_core::formatters::{self, FormatterOption, LspFormattingSupport};
 use tempest_core::keystroke::format_keystroke;
@@ -967,6 +967,29 @@ fn pages(view: &WeakEntity<AppView>, app: &AppCore) -> Vec<SettingPage> {
         )
         .group(
             SettingGroup::new()
+                .title("Change Review")
+                .description(
+                    "Two independent reviewers check a worktree's change, and only what needs doing is reported. `tempest review` runs one from a terminal whatever is chosen here.",
+                )
+                .item(
+                    SettingItem::new(
+                        "Review changes before a pull request",
+                        choice(
+                            view,
+                            &ChangeReviewMode::ALL.map(|mode| (mode.key(), mode.label())),
+                            |config| config.change_review.unwrap_or_default().key().into(),
+                            |config, key| {
+                                config.change_review = ChangeReviewMode::from_key(&key);
+                            },
+                        ),
+                    )
+                    .description(
+                        "Off: agents are not offered it. When asked: agents run it when you ask for one. Before every pull request: agents are told to run it, and fix what it finds, before opening one. Applies to agents started from now on.",
+                    ),
+                ),
+        )
+        .group(
+            SettingGroup::new()
                 .title("Browser automation")
                 .description(
                     "Agent browser tabs use an isolated per-worktree cookie store and are restricted to local development origins unless you hand back an external site.",
@@ -1137,7 +1160,7 @@ fn pages(view: &WeakEntity<AppView>, app: &AppCore) -> Vec<SettingPage> {
         notifications_page,
         agents,
         environment_page(view),
-        super::hosts::hosts_page(view),
+        super::hosts::hosts_page(view, app),
         keyboard_page(view),
         programs,
         diagnostics_page(view, app),
@@ -2253,6 +2276,48 @@ mod tests {
                 )
                 .thresholds_are_default()
             );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn change_review_is_chosen_on_the_agents_page(cx: &mut TestAppContext) {
+        use gpui_kit::component::setting::SelectIndex;
+        use tempest_core::config::ChangeReviewMode;
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let config_path = scratch.config.join("config.json");
+        view.update_in(cx, |app, window, cx| app.run_command("open-settings", window, cx));
+        cx.run_until_parked();
+        let settings_state =
+            view.read_with(cx, |app, _| app.settings_state.clone().expect("settings state"));
+        // Search finds the row, on the Agents page.
+        settings_state.update_in(cx, |state, window, cx| {
+            state.set_query("Review changes before a pull request", window, cx);
+        });
+        cx.run_until_parked();
+        let agents_page = settings_state.read_with(cx, |state, _| state.selected_index().page_ix);
+        assert_eq!(agents_page, 3);
+        settings_state.update_in(cx, |state, window, cx| {
+            state.set_query("", window, cx);
+            state.set_selected_index(SelectIndex { page_ix: agents_page, group_ix: None }, cx);
+        });
+        cx.run_until_parked();
+
+        // Unset, it is "when asked"; a choice is saved under its key.
+        view.read_with(cx, |app, cx| {
+            assert_eq!(app.core.read(cx).config.change_review, None);
+        });
+        view.update(cx, |app, cx| {
+            app.change_config(
+                |config| config.change_review = ChangeReviewMode::from_key("off"),
+                cx,
+            );
+        });
+        eventually(cx, "changeReview saved to config.json", |_| {
+            std::fs::read_to_string(&config_path)
+                .ok()
+                .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+                .is_some_and(|disk| disk["changeReview"] == "off")
         });
     }
 

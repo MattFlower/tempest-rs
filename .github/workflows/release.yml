@@ -17,6 +17,29 @@ permissions:
   contents: write
 
 jobs:
+  test:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: The tag is the version being built
+        if: startsWith(github.ref, 'refs/tags/v')
+        # The bundle takes its version from Cargo.toml; the release and the
+        # cask take theirs from the tag. They must be the same.
+        run: |
+          BUILT=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ "v$BUILT" != "$GITHUB_REF_NAME" ]; then
+            echo "ERROR: the tag is $GITHUB_REF_NAME but Cargo.toml says $BUILT" >&2
+            exit 1
+          fi
+      # Shares the `macos-test` cache populated by CI on `main` so tag runs
+      # do not rebuild all dependencies from scratch.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: macos-test
+          add-job-id-key: false
+      - name: Test
+        run: cargo test --workspace
+
   helpers-linux-x86_64:
     runs-on: ubuntu-latest
     steps:
@@ -63,16 +86,28 @@ jobs:
           name: tempest-helpers-linux-aarch64
           path: tempest-helpers-linux-aarch64.tar.gz
 
-  build:
-    needs: [helpers-linux-x86_64, helpers-linux-aarch64]
+  helpers-macos-x86_64:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
+      - name: Build Intel macOS host helpers (x86_64)
+        env:
+          TEMPEST_CHANNEL: stable
+        run: |
+          rustup target add x86_64-apple-darwin
+          cargo build --release --target x86_64-apple-darwin -p tempest-cli -p tempest-hook
+          tar -czf tempest-helpers-darwin-x86_64.tar.gz \
+            -C target/x86_64-apple-darwin/release tempest tempest-hook
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tempest-helpers-darwin-x86_64
+          path: tempest-helpers-darwin-x86_64.tar.gz
 
-      - name: Test
-        run: cargo test --workspace
-
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
       - name: The tag is the version being built
         if: startsWith(github.ref, 'refs/tags/v')
         # The bundle takes its version from Cargo.toml; the release and the
@@ -83,6 +118,10 @@ jobs:
             echo "ERROR: the tag is $GITHUB_REF_NAME but Cargo.toml says $BUILT" >&2
             exit 1
           fi
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: macos-release
+          add-job-id-key: false
 
       - name: Import code signing certificate
         env:
@@ -104,6 +143,7 @@ jobs:
         env:
           SIGN_IDENTITY: ${{ secrets.APPLE_DEVELOPER_ID }}
           CHANNEL: stable
+          CARGO_TARGET_DIR: target
           DMG: 1
         run: scripts/bundle.sh
 
@@ -149,26 +189,36 @@ jobs:
           tar -czf tempest-helpers-darwin-aarch64.tar.gz \
             -C "$APP/Contents/MacOS" tempest tempest-hook
 
-      - name: Build Intel macOS host helpers (x86_64)
-        env:
-          TEMPEST_CHANNEL: stable
-        run: |
-          rustup target add x86_64-apple-darwin
-          cargo build --release --target x86_64-apple-darwin -p tempest-cli -p tempest-hook
-          tar -czf tempest-helpers-darwin-x86_64.tar.gz \
-            -C target/x86_64-apple-darwin/release tempest tempest-hook
+      - name: Upload macOS release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: tempest-macos-aarch64
+          path: |
+            Tempest.dmg
+            Tempest.zip
+            tempest-helpers-darwin-aarch64.tar.gz
 
-      - name: Download Linux host helper archives
+  publish:
+    needs:
+      - test
+      - build-macos
+      - helpers-linux-x86_64
+      - helpers-linux-aarch64
+      - helpers-macos-x86_64
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download all release artifacts
         uses: actions/download-artifact@v4
         with:
-          pattern: tempest-helpers-linux-*
           merge-multiple: true
 
       - name: Checksums
         # The install script, the app's updater, and the SSH host helper
         # installer verify downloads against this file before using them.
         run: |
-          shasum -a 256 \
+          sha256sum \
             Tempest.dmg \
             Tempest.zip \
             tempest-helpers-darwin-aarch64.tar.gz \
@@ -229,7 +279,7 @@ jobs:
           HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
-          SHA256=$(shasum -a 256 Tempest.dmg | awk '{print $1}')
+          SHA256=$(sha256sum Tempest.dmg | awk '{print $1}')
           git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/${GITHUB_REPOSITORY_OWNER}/homebrew-recipes.git" homebrew-tap
           sed -e "s|@VERSION@|${VERSION}|" -e "s|@SHA256@|${SHA256}|" -e "s|@REPOSITORY@|${GITHUB_REPOSITORY}|" \
             packaging/homebrew/tempest.rb.template > homebrew-tap/Casks/tempest.rb

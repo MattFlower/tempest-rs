@@ -13,7 +13,9 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::InputState;
 use gpui_kit::component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
-use gpui_kit::component::setting::{NumberFieldOptions, SettingGroup, SettingItem, SettingPage};
+use gpui_kit::component::setting::{
+    NumberFieldOptions, SettingField, SettingGroup, SettingItem, SettingPage,
+};
 use gpui_kit::component::{Disableable, Icon, Sizable};
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, App, Context, Entity, Hsla, SharedString, WeakEntity, Window, div, px};
@@ -28,7 +30,9 @@ use tempest_core::host_helpers::{
 };
 use tempest_core::hosts::{self, HostFolder};
 use tempest_core::pane::PaneTab;
-use tempest_core::placement::{DEFAULT_MAX_LOAD_PER_CORE, DEFAULT_MAX_WORKING_AGENTS};
+use tempest_core::placement::{
+    DEFAULT_MAX_LIVE_AGENTS, DEFAULT_MAX_LOAD_PER_CORE, DEFAULT_MAX_WORKING_AGENTS, PlacementConfig,
+};
 use tempest_core::secrets::MacKeychain;
 use tempest_core::types::PaneTabKind;
 use tempest_hc::Machine;
@@ -127,7 +131,9 @@ const HOST_ITEMS: [(&str, PaneTabKind, bool); 11] = [
 ];
 
 /// The commands that are still local-only on a host folder.
-const LOCAL_ONLY: [&str; 13] = [
+const LOCAL_ONLY: [&str; 16] = [
+    "change-review.run",
+    "change-review.show-last",
     "session-panel.toggle",
     "open-repo-in-browser",
     "view-pr-in-browser",
@@ -141,6 +147,7 @@ const LOCAL_ONLY: [&str; 13] = [
     "open-plan",
     "open-workspace-claude-settings",
     "fan-out.start",
+    "worktree.move-to-host",
 ];
 
 fn state_color(machine: Option<&Machine>) -> Hsla {
@@ -549,7 +556,7 @@ impl AppCore {
     /// Shared atomic generation counter for `machine`, mirrored with
     /// `host_launch_epoch` so in-flight `SessionHost::open` threads can abort
     /// credential-bearing runs if consent is revoked after `open()`.
-    fn host_launch_epoch_atom(&mut self, machine: &str) -> std::sync::Arc<AtomicU64> {
+    pub(super) fn host_launch_epoch_atom(&mut self, machine: &str) -> std::sync::Arc<AtomicU64> {
         let current = self.host_launch_epoch.get(machine).copied().unwrap_or(0);
         self.host_launch_epoch_atoms
             .entry(machine.to_owned())
@@ -672,13 +679,15 @@ impl AppCore {
                     .to_owned();
             self.tab_errors.entry(tab.id.clone()).or_insert_with(|| message.clone());
             if self.pending_launch_comments.get(id).is_some_and(|p| p.worktree == worktree_path) {
-                self.fail_pending_launch_comments(id, message, cx);
+                self.fail_pending_launch_comments(id, message.clone(), cx);
             }
+            self.fail_pending_move_handover(worktree_path, id, message, cx);
             return None;
         };
         // Where the shell last was, if it said; else the folder.
         let cwd = tab.shell_cwd.clone().unwrap_or_else(|| there.to_owned());
         let mut attach_only = false;
+        let mut expected_machine_id: Option<String> = None;
         let mut expected_machine_target: Option<String> = None;
         let mut launch_guard: Option<(std::sync::Arc<AtomicU64>, u64)> = None;
         let launch_key = (worktree_path.to_owned(), id.to_owned());
@@ -741,12 +750,34 @@ impl AppCore {
                             launch.env.remove(var);
                         }
                     }
-                    // Bind the `OpenSpec` itself to the exact approved SSH
-                    // target and launch epoch atomic so revoking consent or
-                    // replacing the alias after `open()` still aborts before
-                    // `hc.run()` dispatches credentials.
-                    expected_machine_target = self.machine_target(machine).map(str::to_owned);
-                    launch_guard = Some((self.host_launch_epoch_atom(machine), current_epoch));
+                    // If this tab is a pending Move-to-Host handover, verify the original host
+                    // identity, target, launch epoch, and repository link BEFORE dispatching!
+                    if let Some((move_repo, move_binding)) = self
+                        .pending_move_handovers
+                        .get(id)
+                        .filter(|h| h.host_worktree == worktree_path)
+                        .map(|h| (h.local_repo.clone(), h.binding.clone()))
+                    {
+                        if let Err(reason) =
+                            self.verify_move_host_binding(&move_repo, &move_binding)
+                        {
+                            self.first_prompts.remove(&launch_key);
+                            self.tab_errors.insert(tab.id.clone(), reason.clone());
+                            self.fail_pending_move_handover(worktree_path, id, reason, cx);
+                            return None;
+                        }
+                        expected_machine_id = Some(move_binding.machine_id.clone());
+                        expected_machine_target = Some(move_binding.target.clone());
+                        launch_guard =
+                            Some((self.host_launch_epoch_atom(machine), move_binding.launch_epoch));
+                    } else {
+                        // Bind the `OpenSpec` itself to the exact approved SSH
+                        // target and launch epoch atomic so revoking consent or
+                        // replacing the alias after `open()` still aborts before
+                        // `hc.run()` dispatches credentials.
+                        expected_machine_target = self.machine_target(machine).map(str::to_owned);
+                        launch_guard = Some((self.host_launch_epoch_atom(machine), current_epoch));
+                    }
                     // Keep `first_prompts` until creation is confirmed via
                     // `on_launch_terminal_started` so hiding/cancelling while
                     // connecting never drops the prompt.
@@ -781,17 +812,43 @@ impl AppCore {
                                 .unwrap_or("/")
                                 .to_owned()
                         });
+                    // Verify Move-to-Host host binding BEFORE reading the hand-off prompt or
+                    // preparing launch on the host so a rebound alias or removed link never
+                    // receives local transcript excerpts.
+                    let mut move_binding_check: Option<(String, String, u64)> = None;
+                    if let Some((local_repo, binding)) = self
+                        .pending_move_handovers
+                        .get(id)
+                        .filter(|h| h.host_worktree == worktree_path)
+                        .map(|h| (h.local_repo.clone(), h.binding.clone()))
+                    {
+                        if let Err(reason) = self.verify_move_host_binding(&local_repo, &binding) {
+                            self.launching.remove(&launch_key);
+                            self.first_prompts.remove(&launch_key);
+                            self.tab_errors.insert(tab.id.clone(), reason.clone());
+                            self.fail_pending_move_handover(worktree_path, id, reason, cx);
+                            return None;
+                        }
+                        move_binding_check =
+                            Some((binding.machine_id, binding.target, binding.launch_epoch));
+                    }
                     let terminal_id = id.to_owned();
                     let tab_id = tab.id.clone();
                     let resume = tab.resume || tab.session_id.is_some();
                     let session_id = tab.session_id.clone();
                     let prompt = self.first_prompts.get(&launch_key).cloned();
                     let config = self.config.clone();
-                    let approved_target = self.machine_target(machine).map(str::to_owned);
+                    let approved_target = move_binding_check
+                        .as_ref()
+                        .map(|(_, t, _)| t.clone())
+                        .or_else(|| self.machine_target(machine).map(str::to_owned));
+                    let move_expected_id =
+                        move_binding_check.as_ref().map(|(mid, _, _)| mid.clone());
                     let forward_keys = self.forward_keys_allowed(machine);
                     let known_helpers =
                         self.host_helpers.get(machine).and_then(HostHelperUiState::status).cloned();
-                    let launch_epoch = current_epoch;
+                    let launch_epoch =
+                        move_binding_check.as_ref().map(|(_, _, ep)| *ep).unwrap_or(current_epoch);
                     #[cfg(test)]
                     let keychain_service = self.keychain_service.clone();
                     enum PrepOutcome {
@@ -833,6 +890,17 @@ impl AppCore {
                                 else {
                                     return Ok(PrepOutcome::Disconnected);
                                 };
+                                // If this launch carries a Move-to-Host hand-off prompt, enforce
+                                // the original machine ID and target BEFORE preparing the launch.
+                                if let Some(expected_id) = move_expected_id.as_deref()
+                                    && (live_machine.id != expected_id
+                                        || approved_target.as_deref()
+                                            != Some(live_machine.target.as_str()))
+                                {
+                                    return Err(format!(
+                                        "Host '{prep_machine}' registration or target changed before starting the moved agent; hand-off prompt discarded."
+                                    ));
+                                }
                                 // Re-verify against herdr-core's live SSH target
                                 // before reading any Keychain secrets, so an
                                 // out-of-band machine replacement under the same
@@ -912,6 +980,33 @@ impl AppCore {
                                         .unwrap_or(0);
                                     let has_secrets =
                                         prepared.command.env.contains_key(GIVEN_ENV_NAMES);
+                                    if let Some((move_repo, move_binding)) = this
+                                        .pending_move_handovers
+                                        .get(&terminal_id)
+                                        .filter(|h| h.host_worktree == worktree_owned)
+                                        .map(|h| (h.local_repo.clone(), h.binding.clone()))
+                                    {
+                                        if let Err(reason) =
+                                            this.verify_move_host_binding(&move_repo, &move_binding)
+                                        {
+                                            this.first_prompts.remove(&launch_key);
+                                            this.tab_errors.insert(tab_id, reason.clone());
+                                            this.fail_pending_move_handover(
+                                                &worktree_owned,
+                                                &terminal_id,
+                                                reason,
+                                                cx,
+                                            );
+                                            return;
+                                        }
+                                        // Record ACTUAL hook availability for THIS launch rather
+                                        // than assuming installed helpers guarantee active hooks.
+                                        if let Some(handover) =
+                                            this.pending_move_handovers.get_mut(&terminal_id)
+                                        {
+                                            handover.expect_hooks = prepared.command.hooks_active;
+                                        }
+                                    }
                                     if now_epoch != launch_epoch
                                         || (has_secrets
                                             && !this.forward_keys_allowed(&machine_owned))
@@ -950,10 +1045,17 @@ impl AppCore {
                                     {
                                         this.fail_pending_launch_comments(
                                             &terminal_id,
-                                            error,
+                                            error.clone(),
                                             cx,
                                         );
                                     }
+                                    this.first_prompts.remove(&launch_key);
+                                    this.fail_pending_move_handover(
+                                        &worktree_owned,
+                                        &terminal_id,
+                                        error,
+                                        cx,
+                                    );
                                 }
                             }
                             cx.notify();
@@ -1032,6 +1134,7 @@ impl AppCore {
             machine: Some(machine.to_owned()),
             restored: None,
             attach_only,
+            expected_machine_id,
             expected_machine_target,
             launch_guard,
             pre_launch_lock: None,
@@ -2625,6 +2728,9 @@ impl AppView {
                         }
                     }
                     core.host_folders.remove_machine(&machine);
+                    if core.moved_worktrees.remove_machine(&machine) {
+                        core.save_moved_worktrees(cx);
+                    }
                     core.host_helpers.remove(&machine);
                     core.bump_host_probe_gen(&machine);
                     core.bump_host_launch_epoch(&machine);
@@ -2691,11 +2797,17 @@ impl AppView {
 
 /// Settings, SSH Hosts: the machines, whether there is a line to each,
 /// and adding, dialling and removing them.
-pub(super) fn hosts_page(view: &WeakEntity<AppView>) -> SettingPage {
+pub(super) fn hosts_page(view: &WeakEntity<AppView>, app: &AppCore) -> SettingPage {
     let view = view.clone();
     let forwards_view = view.clone();
     let limits = view.clone();
-    SettingPage::new("SSH Hosts")
+    let takers: Vec<String> = app
+        .machines
+        .iter()
+        .map(|machine| machine.name.clone())
+        .filter(|machine| app.host_folders.takes_work(machine))
+        .collect();
+    let page = SettingPage::new("SSH Hosts")
         .icon(Icon::new(IconName::Globe))
         .description(
             "Other machines to run terminals and agents on, reached with ssh. herdr-core keeps what runs there alive when the line drops or Tempest quits.",
@@ -2764,11 +2876,124 @@ pub(super) fn hosts_page(view: &WeakEntity<AppView>) -> SettingPage {
                         ),
                     )
                     .description(format!(
-                        "Busy when this many agents are working on the machine (default {DEFAULT_MAX_WORKING_AGENTS}; 0 for no limit)."
+                        "Busy when this many agents are working, or just starting, on the machine (default {DEFAULT_MAX_WORKING_AGENTS}; 0 for no limit)."
                     ))
                     .keywords(["placement", "agents", "busy", "overloaded", "maxWorkingAgents"]),
+                )
+                .item(
+                    SettingItem::new(
+                        "Agent sessions open",
+                        super::settings::number(
+                            &limits,
+                            NumberFieldOptions { min: 0.0, max: 200.0, step: 1.0 },
+                            |config| {
+                                config
+                                    .placement
+                                    .clone()
+                                    .unwrap_or_default()
+                                    .limits()
+                                    .max_live_agents
+                                    .map_or(0.0, f64::from)
+                            },
+                            |config, value| {
+                                let mut placement = config.placement.clone().unwrap_or_default();
+                                placement.max_live_agents = Some(value.clamp(0.0, 200.0) as u32);
+                                config.placement = Some(placement);
+                            },
+                        ),
+                    )
+                    .description(format!(
+                        "Busy when this many agent sessions are open on the machine, working or not (default {DEFAULT_MAX_LIVE_AGENTS}; 0 for no limit)."
+                    ))
+                    .keywords(["placement", "sessions", "busy", "overloaded", "maxLiveAgents"]),
                 ),
-        )
+        );
+    takers.into_iter().fold(page, |page, machine| page.group(host_limits_group(&limits, machine)))
+}
+
+/// One limit of a host's own: what it reads, and what it changes.
+type HostLimit = (
+    &'static str,
+    &'static str,
+    NumberFieldOptions,
+    fn(&PlacementConfig) -> f64,
+    fn(&mut PlacementConfig, Option<f64>),
+);
+
+/// The limits of one host that takes new worktrees, each one this Mac's
+/// until it is changed here (`hosts.json`, `hostSettings.<host>.placement`).
+fn host_limits_group(view: &WeakEntity<AppView>, machine: String) -> SettingGroup {
+    let fields: [HostLimit; 3] = [
+        (
+            "Load for each core",
+            "maxLoadPerCore",
+            NumberFieldOptions { min: 0.1, max: 64.0, step: 0.1 },
+            |limits| limits.limits().max_load_per_core,
+            |own, value| own.max_load_per_core = value.map(|v| (v * 10.0).round() / 10.0),
+        ),
+        (
+            "Working agents",
+            "maxWorkingAgents",
+            NumberFieldOptions { min: 0.0, max: 100.0, step: 1.0 },
+            |limits| limits.limits().max_working_agents.map_or(0.0, f64::from),
+            |own, value| own.max_working_agents = value.map(|v| v.clamp(0.0, 100.0) as u32),
+        ),
+        (
+            "Agent sessions open",
+            "maxLiveAgents",
+            NumberFieldOptions { min: 0.0, max: 200.0, step: 1.0 },
+            |limits| limits.limits().max_live_agents.map_or(0.0, f64::from),
+            |own, value| own.max_live_agents = value.map(|v| v.clamp(0.0, 200.0) as u32),
+        ),
+    ];
+    let mut group = SettingGroup::new().title(format!("Limits on {machine}")).description(
+        "When this host counts as busy and takes no more new worktrees. Each is this Mac's until changed here.",
+    );
+    for (title, key, options, get, set) in fields {
+        let (reader, writer) = (view.clone(), view.clone());
+        let (read_machine, write_machine) = (machine.clone(), machine.clone());
+        let field = SettingField::number_input(
+            options,
+            move |cx| {
+                reader
+                    .upgrade()
+                    .map(|view| {
+                        let core = view.read(cx).core.read(cx);
+                        let mine = core.config.placement.clone().unwrap_or_default();
+                        get(&mine.with_overrides(core.host_folders.placement(&read_machine)))
+                    })
+                    .unwrap_or_default()
+            },
+            move |value, cx| {
+                let _ = writer.update(cx, |this, cx| {
+                    this.core.update(cx, |core, cx| {
+                        let mine = core.config.placement.clone().unwrap_or_default();
+                        let mut own = core
+                            .host_folders
+                            .placement(&write_machine)
+                            .cloned()
+                            .unwrap_or_default();
+                        set(&mut own, Some(value));
+                        // The same as this Mac's is no limit of its own.
+                        if get(&mine) == get(&mine.with_overrides(Some(&own))) {
+                            set(&mut own, None);
+                        }
+                        core.host_folders.set_placement(&write_machine, own);
+                        core.save_host_folders(cx);
+                        cx.notify();
+                    });
+                });
+            },
+        );
+        group = group.item(SettingItem::new(title, field).keywords([
+            "placement",
+            "busy",
+            "host",
+            "limit",
+            key,
+        ]));
+    }
+    group
 }
 
 fn hosts_field(view: &WeakEntity<AppView>, cx: &App) -> AnyElement {

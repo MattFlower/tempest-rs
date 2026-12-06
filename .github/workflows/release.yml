@@ -12,13 +12,150 @@ on:
   push:
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      force_github_runners:
+        description: Always use GitHub-hosted macos-latest runners
+        type: boolean
+        default: false
 
 permissions:
   contents: write
 
 jobs:
+  # Routes macOS release jobs onto available self-hosted Tart Apple Silicon
+  # runners (prioritising build-macos, then test, then Intel helpers) when
+  # `vars.ENABLE_SELF_HOSTED_MACOS == 'true'`, falling back to `macos-latest`
+  # for any slot without an idle local Mac.
+  route:
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+    outputs:
+      build_runner: ${{ steps.pick.outputs.build_runner }}
+      test_runner: ${{ steps.pick.outputs.test_runner }}
+      helpers_runner: ${{ steps.pick.outputs.helpers_runner }}
+      build_self_hosted: ${{ steps.pick.outputs.build_self_hosted }}
+      test_self_hosted: ${{ steps.pick.outputs.test_self_hosted }}
+      helpers_self_hosted: ${{ steps.pick.outputs.helpers_self_hosted }}
+    steps:
+      - id: pick
+        env:
+          ENABLE_SELF_HOSTED: ${{ vars.ENABLE_SELF_HOSTED_MACOS }}
+          FORCE_GITHUB: ${{ inputs.force_github_runners == true }}
+          RUNNER_PROBE_TOKEN: ${{ secrets.RUNNER_PROBE_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          AVAILABLE=0
+          IDLE=0
+          QUEUED=0
+          if [ "$ENABLE_SELF_HOSTED" = "true" ] && [ "$FORCE_GITHUB" != "true" ] && [ -n "$RUNNER_PROBE_TOKEN" ]; then
+            # Non-canceling cross-workflow coordination: wait briefly (max 15s)
+            # for any older active run's `route` job before probing capacity.
+            CONTENDED=0
+            for ATTEMPT in 1 2 3 4 5; do
+              OLDER_ROUTING=0
+              RUN_IDS=$(curl -sf --max-time 10 \
+                -H "Authorization: Bearer $GH_TOKEN" \
+                -H "Accept: application/vnd.github+json" \
+                "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/runs?status=in_progress&per_page=20" \
+                | jq -r '.workflow_runs[]?.id' 2>/dev/null || echo "ERR")
+              if [ "$RUN_IDS" = "ERR" ]; then
+                CONTENDED=1
+                break
+              fi
+              for RID in $RUN_IDS; do
+                if [ "$RID" -lt "$GITHUB_RUN_ID" ]; then
+                  JOBS=$(curl -sf --max-time 10 \
+                    -H "Authorization: Bearer $GH_TOKEN" \
+                    -H "Accept: application/vnd.github+json" \
+                    "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/runs/${RID}/jobs?per_page=30" || true)
+                  if [ -z "$JOBS" ]; then
+                    CONTENDED=1
+                    break 2
+                  fi
+                  R=$(printf '%s' "$JOBS" | jq '[.jobs[]? | select(.name == "route" and (.status == "queued" or .status == "in_progress"))] | length' 2>/dev/null || echo 1)
+                  if [ "$R" -gt 0 ]; then
+                    OLDER_ROUTING=1
+                    break
+                  fi
+                fi
+              done
+              if [ "$OLDER_ROUTING" -eq 0 ]; then
+                break
+              fi
+              if [ "$ATTEMPT" -eq 5 ]; then
+                CONTENDED=1
+                break
+              fi
+              sleep 3
+            done
+
+            if [ "$CONTENDED" -eq 0 ]; then
+              RESP=$(curl -sf --max-time 10 \
+                -H "Authorization: Bearer $RUNNER_PROBE_TOKEN" \
+                -H "Accept: application/vnd.github+json" \
+                "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/runners?per_page=100" || true)
+              if [ -n "$RESP" ]; then
+                IDLE=$(printf '%s' "$RESP" | jq '[.runners[]? | select(.status == "online" and .busy == false and any(.labels[]?; .name == "tempest-macos"))] | length' 2>/dev/null || echo 0)
+              fi
+              if [ "$IDLE" -gt 0 ]; then
+                RUN_IDS=$(curl -sf --max-time 10 \
+                  -H "Authorization: Bearer $GH_TOKEN" \
+                  -H "Accept: application/vnd.github+json" \
+                  "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/runs?status=in_progress&per_page=20" \
+                  | jq -r '.workflow_runs[]?.id' 2>/dev/null || echo "ERR")
+                if [ "$RUN_IDS" = "ERR" ]; then
+                  IDLE=0
+                else
+                  for RID in $RUN_IDS; do
+                    [ "$RID" = "$GITHUB_RUN_ID" ] && continue
+                    JOBS=$(curl -sf --max-time 10 \
+                      -H "Authorization: Bearer $GH_TOKEN" \
+                      -H "Accept: application/vnd.github+json" \
+                      "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/runs/${RID}/jobs?per_page=30" || true)
+                    if [ -z "$JOBS" ]; then
+                      IDLE=0
+                      break
+                    fi
+                    Q=$(printf '%s' "$JOBS" | jq '[.jobs[]? | select(.status == "queued" and any(.labels[]?; . == "tempest-macos"))] | length' 2>/dev/null || echo 999)
+                    QUEUED=$((QUEUED + Q))
+                  done
+                fi
+                AVAILABLE=$((IDLE - QUEUED))
+                [ "$AVAILABLE" -lt 0 ] && AVAILABLE=0
+              fi
+            fi
+          fi
+          SELF='["self-hosted","macOS","ARM64","tempest-macos"]'
+          GHA='"macos-latest"'
+          if [ "$AVAILABLE" -ge 1 ]; then
+            echo "build_runner=$SELF" >> "$GITHUB_OUTPUT"
+            echo "build_self_hosted=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "build_runner=$GHA" >> "$GITHUB_OUTPUT"
+            echo "build_self_hosted=false" >> "$GITHUB_OUTPUT"
+          fi
+          if [ "$AVAILABLE" -ge 2 ]; then
+            echo "test_runner=$SELF" >> "$GITHUB_OUTPUT"
+            echo "test_self_hosted=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "test_runner=$GHA" >> "$GITHUB_OUTPUT"
+            echo "test_self_hosted=false" >> "$GITHUB_OUTPUT"
+          fi
+          if [ "$AVAILABLE" -ge 3 ]; then
+            echo "helpers_runner=$SELF" >> "$GITHUB_OUTPUT"
+            echo "helpers_self_hosted=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "helpers_runner=$GHA" >> "$GITHUB_OUTPUT"
+            echo "helpers_self_hosted=false" >> "$GITHUB_OUTPUT"
+          fi
+          echo "Self-hosted Mac runners for release: idle=$IDLE queued=$QUEUED available=$AVAILABLE (enabled=$ENABLE_SELF_HOSTED)"
+
   test:
-    runs-on: macos-latest
+    needs: route
+    runs-on: ${{ fromJSON(needs.route.outputs.test_runner) }}
+    env:
+      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v4
       - name: The tag is the version being built
@@ -34,17 +171,40 @@ jobs:
       # Shares the `macos-test` cache populated by CI on `main` so tag runs
       # do not rebuild all dependencies from scratch.
       - uses: Swatinem/rust-cache@v2
+        if: needs.route.outputs.test_self_hosted != 'true'
         with:
           shared-key: macos-test
           add-job-id-key: false
+      - uses: mozilla-actions/sccache-action@v0.0.11
+        if: needs.route.outputs.test_self_hosted != 'true'
+      - name: Configure sccache
+        env:
+          SELF_HOSTED: ${{ needs.route.outputs.test_self_hosted }}
+        run: |
+          if [ "$SELF_HOSTED" = "true" ]; then
+            if command -v sccache >/dev/null 2>&1; then
+              echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
+            fi
+          else
+            echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
+            echo "SCCACHE_GHA_ENABLED=true" >> "$GITHUB_ENV"
+          fi
       - name: Test
         run: cargo test --workspace
+      - name: sccache stats
+        if: always()
+        run: command -v sccache >/dev/null 2>&1 && sccache --show-stats || true
 
   helpers-linux-x86_64:
     runs-on: ubuntu-latest
+    env:
+      CARGO_INCREMENTAL: "0"
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: "true"
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
+      - uses: mozilla-actions/sccache-action@v0.0.11
       - name: Install musl toolchain
         run: |
           sudo apt-get update
@@ -65,9 +225,14 @@ jobs:
 
   helpers-linux-aarch64:
     runs-on: ubuntu-24.04-arm
+    env:
+      CARGO_INCREMENTAL: "0"
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: "true"
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
+      - uses: mozilla-actions/sccache-action@v0.0.11
       - name: Install musl toolchain
         run: |
           sudo apt-get update
@@ -87,10 +252,28 @@ jobs:
           path: tempest-helpers-linux-aarch64.tar.gz
 
   helpers-macos-x86_64:
-    runs-on: macos-latest
+    needs: route
+    runs-on: ${{ fromJSON(needs.route.outputs.helpers_runner) }}
+    env:
+      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
+        if: needs.route.outputs.helpers_self_hosted != 'true'
+      - uses: mozilla-actions/sccache-action@v0.0.11
+        if: needs.route.outputs.helpers_self_hosted != 'true'
+      - name: Configure sccache
+        env:
+          SELF_HOSTED: ${{ needs.route.outputs.helpers_self_hosted }}
+        run: |
+          if [ "$SELF_HOSTED" = "true" ]; then
+            if command -v sccache >/dev/null 2>&1; then
+              echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
+            fi
+          else
+            echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
+            echo "SCCACHE_GHA_ENABLED=true" >> "$GITHUB_ENV"
+          fi
       - name: Build Intel macOS host helpers (x86_64)
         env:
           TEMPEST_CHANNEL: stable
@@ -105,7 +288,10 @@ jobs:
           path: tempest-helpers-darwin-x86_64.tar.gz
 
   build-macos:
-    runs-on: macos-latest
+    needs: route
+    runs-on: ${{ fromJSON(needs.route.outputs.build_runner) }}
+    env:
+      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v4
       - name: The tag is the version being built
@@ -119,9 +305,24 @@ jobs:
             exit 1
           fi
       - uses: Swatinem/rust-cache@v2
+        if: needs.route.outputs.build_self_hosted != 'true'
         with:
           shared-key: macos-release
           add-job-id-key: false
+      - uses: mozilla-actions/sccache-action@v0.0.11
+        if: needs.route.outputs.build_self_hosted != 'true'
+      - name: Configure sccache
+        env:
+          SELF_HOSTED: ${{ needs.route.outputs.build_self_hosted }}
+        run: |
+          if [ "$SELF_HOSTED" = "true" ]; then
+            if command -v sccache >/dev/null 2>&1; then
+              echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
+            fi
+          else
+            echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
+            echo "SCCACHE_GHA_ENABLED=true" >> "$GITHUB_ENV"
+          fi
 
       - name: Import code signing certificate
         env:
@@ -197,6 +398,10 @@ jobs:
             Tempest.dmg
             Tempest.zip
             tempest-helpers-darwin-aarch64.tar.gz
+
+      - name: sccache stats
+        if: always()
+        run: command -v sccache >/dev/null 2>&1 && sccache --show-stats || true
 
   publish:
     needs:

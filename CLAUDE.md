@@ -11,12 +11,20 @@ and run the sync routine (PLAN.md section 5) at the start of each session.
 - `crates/tempest-hc`: client for herdr-core (`hc`), which hosts terminals so they outlive the app. Its tests start a scratch core and are skipped without `hc`.
 - `crates/tempest-control`: agent control (launch, send, read, wait, inbox) carried out against herdr-core, and the `tempest` command line's parsing and output. No UI dependency, and no server: see PLAN.md Phase 4.
 - `crates/tempest-cli`: the `tempest` binary, a thin shell over `tempest-control`.
-- `crates/tempest-lsp`: language servers: recipes, installers, processes and the registry that keeps them told about open files. No UI dependency; `tempest-app/src/lsp.rs` adapts it to the editor.
+- `crates/tempest-lsp`: language servers: recipes, installers, processes and the registry that keeps them told about open files. No UI dependency; `tempest-ui/src/lsp.rs` adapts it to the editor.
 - `crates/tempest-history`: past agent sessions: parsers for the transcripts Claude, Codex, Pi and Antigravity leave on disk. No UI dependency.
+- `crates/tempest-host-fs`: remote filesystem, remote Git, helper probes/installs, and bounded checked diff loaders over herdr-core. No UI dependency.
 - `crates/tempest-companion`: the daemon phones talk to, off by default (`docs/companion-exception.md`, `docs/companion-api.md`). Serves the companion API over TLS to paired phones only (pairing, sessions and where it may listen: `docs/companion-api.md`, "Security"; read it before touching `auth.rs`, `listen.rs` or `net.rs`), works out agents' status on this side, and checks its schema (`schema/v1.json`) only grows. No UI dependency. Settings → Phone registers it with launchd (`SMAppService`, from a bundle only); `tempest_core::companion` holds the per-channel label and port and the files the app and the daemon meet in (`companion::store`), and `tempest companion status` reports on it with Tempest closed.
 - `crates/tempest-hook`: the helper agents run from their hooks; reports status to herdr-core. The app looks for it beside its own executable, so build the whole workspace (`cargo build --release`), not just the app.
 - `crates/tempest-term`: PTY, terminal emulator, paint-ready snapshots. No UI dependency.
-- `crates/tempest-app`: the GPUI application. `examples/` holds the Phase 0 spikes.
+- `crates/tempest-ui`: shared GPUI foundation (theme, icons/assets, widgets, diff layout/rendering, LSP adapter, macOS native bindings, history, AI context, and local diff comment UI).
+- `crates/tempest-browser`: embedded browser pane (`browser_view`) and local browser RPC socket bridge (`browser_server`).
+- `crates/tempest-editor`: built-in code editor (`editor_view`) and atomic workspace edit applier (`workspace_edit`).
+- `crates/tempest-pr-review`: Pull Request & Change Review workbench (`pr_review_view`, `pr_review_guide`, `pr_review_panels`).
+- `crates/tempest-vcs-ui`: Git (`vcs_view`) and Jujutsu (`jj_view`) views.
+- `crates/tempest-panels`: standalone panel and modal views (`scheduled_work_view`, `session_panel`, `fan_out_view`, `session_manager_view`, `worktree_manager_view`, `palette`).
+- `crates/tempest-app`: the GPUI application shell (`app_view`, `terminal_view`, `bench`, `main`). `examples/` holds the Phase 0 spikes.
+- `docs/self-hosted-mac-runners.md` and `scripts/tart-runner.sh`: ephemeral Tart Apple Silicon macOS runner setup and `sccache` guide for CI and releases.
 - `website/`: gotempest.net, deployed to GitHub Pages by `.github/workflows/pages.yml` on every push that changes it. Screenshots in `website/static/` come from a scratch home and demo checkout, never from real data.
 - `docs/phase0-spikes.md`: benchmark results and the technology decisions they led to.
 - `AI_DOCS/`: how the parts that are easy to get wrong work. `terminals-and-agents.md` (herdr-core, sessions, labels, status, the path from output to paint), `multiple-windows.md` (`AppCore` vs `AppView` state split, primary vs detached windows, one-owner enforcement, cross-window tab moves, routing and persistence), `ssh-hosts.md` (other machines: herdr-core's machines, host folders as worktrees, what is and is not offered there, how to test without a real host), `scheduled-work-and-launchd.md` (per-user LaunchAgents, channel separation, locks, catch-up, permission modes), `change-review.md` (`tempest review` and its MCP tools: what reviewers report, how code decides what is shown, the setting) and `testing-and-smoke-runs.md` (the test harness, and the rules for running the app for a screenshot).

@@ -106,6 +106,8 @@ struct OperationReport {
 
 #[derive(Clone, Debug)]
 struct RunningReplace {
+    op_id: u64,
+    worktree: String,
     label: String,
     progress: ReplaceProgress,
     cancel: Arc<AtomicBool>,
@@ -932,6 +934,8 @@ impl AppView {
 
     fn spawn_progress_pump(
         &self,
+        op_id: u64,
+        worktree: String,
         mut rx: futures::channel::mpsc::UnboundedReceiver<ReplaceProgress>,
         cx: &mut Context<Self>,
     ) {
@@ -944,7 +948,13 @@ impl AppView {
                 {
                     last = now;
                     let _ = this.update(cx, |this, cx| {
-                        if let Some(r) = this.find.as_mut().and_then(|p| p.running.as_mut()) {
+                        if this.selected.as_deref() == Some(worktree.as_str())
+                            && let Some(r) = this
+                                .find
+                                .as_mut()
+                                .and_then(|p| p.running.as_mut())
+                                .filter(|r| r.op_id == op_id && r.worktree == worktree)
+                        {
                             r.progress = progress;
                             cx.notify();
                         }
@@ -1058,6 +1068,8 @@ impl AppView {
         let total_files = disk_targets.len() + buffer_work.len();
         if let Some(panel) = &mut self.find {
             panel.running = Some(RunningReplace {
+                op_id: lock_id,
+                worktree: worktree.clone(),
                 label: "Replacing".into(),
                 progress: ReplaceProgress {
                     done_files: 0,
@@ -1072,7 +1084,7 @@ impl AppView {
         cx.notify();
 
         let (tx, rx) = futures::channel::mpsc::unbounded();
-        self.spawn_progress_pump(rx, cx);
+        self.spawn_progress_pump(lock_id, worktree.clone(), rx, cx);
 
         // Run the entire replace + finalization in an APP-SCOPED task on AppCore so
         // closing the initiating window mid-I/O can NEVER strand the lock or skip reloads!
@@ -1143,50 +1155,64 @@ impl AppView {
                     })
                     .await;
 
-                // Apply buffer edits routed to each editor's CURRENT owning window,
-                // reload clean editors across ALL windows, record undo, THEN release lock.
+                // Apply buffer edits directly against each editor's CURRENT owning window
+                // (revalidating inside the window callback) and record ONLY verified outcomes (P2 #12).
                 let (mut buffer_undos, mut buffer_matches) = (Vec::new(), 0usize);
-                let _ = core_weak.update(cx, |core, cx| {
-                    let fallback_win = core.windows.first().map(|w| w.handle);
-                    for edit in buffer_prepared {
-                        if cancel.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        let editors: Vec<_> = edit
-                            .tab_ids
-                            .iter()
-                            .filter_map(|id| {
-                                let ed = core.editors.get(id)?.clone();
-                                let win = core
-                                    .window_owning_tab(id)
-                                    .map(|w| w.handle)
-                                    .or(fallback_win)?;
-                                Some((id.clone(), win, ed))
-                            })
-                            .collect();
-                        if editors.len() != edit.tab_ids.len()
-                            || editors.iter().any(|(_, _, e)| {
-                                e.read(cx).ready_text(cx).as_deref() != Some(&edit.before_text)
-                            })
-                        {
-                            buffer_skipped.push(SkippedFile {
-                                file_path: edit.file_path,
-                                relative_path: edit.relative_path,
-                                reason: SkipReason::FileChangedSinceSearch,
-                            });
-                            continue;
-                        }
-                        let after_text = edit.after_text.clone();
-                        for (tab_id, win_handle, ed) in editors {
-                            let text_for_win = after_text.clone();
-                            cx.defer(move |cx| {
-                                let _ = win_handle.update(cx, |_, window, cx| {
-                                    ed.update(cx, |ed, cx| {
-                                        ed.apply_replaced_text(&text_for_win, window, cx)
-                                    });
+                for edit in buffer_prepared {
+                    if cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let resolved = core_weak
+                        .read_with(cx, |core, cx| {
+                            let fallback_win = core.windows.first().map(|w| w.handle);
+                            let editors: Vec<_> = edit
+                                .tab_ids
+                                .iter()
+                                .filter_map(|id| {
+                                    let ed = core.editors.get(id)?.clone();
+                                    let win = core
+                                        .window_owning_tab(id)
+                                        .map(|w| w.handle)
+                                        .or(fallback_win)?;
+                                    Some((id.clone(), win, ed))
+                                })
+                                .collect();
+                            let all_match = editors.len() == edit.tab_ids.len()
+                                && editors.iter().all(|(_, _, e)| {
+                                    e.read(cx).ready_text(cx).as_deref() == Some(&edit.before_text)
                                 });
-                            });
-                            buffer_undos.push(BufferUndoEntry {
+                            all_match.then_some(editors)
+                        })
+                        .ok()
+                        .flatten();
+                    let Some(editors) = resolved else {
+                        buffer_skipped.push(SkippedFile {
+                            file_path: edit.file_path,
+                            relative_path: edit.relative_path,
+                            reason: SkipReason::FileChangedSinceSearch,
+                        });
+                        continue;
+                    };
+                    let mut applied_for_file = Vec::new();
+                    for (tab_id, win_handle, ed) in editors {
+                        let before_expected = edit.before_text.clone();
+                        let after_text = edit.after_text.clone();
+                        let ok = win_handle
+                            .update(cx, |_, window, cx| {
+                                ed.update(cx, |ed, cx| {
+                                    if ed.ready_text(cx).as_deref()
+                                        == Some(before_expected.as_str())
+                                    {
+                                        ed.apply_replaced_text(&after_text, window, cx);
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                })
+                            })
+                            .unwrap_or(false);
+                        if ok {
+                            applied_for_file.push(BufferUndoEntry {
                                 tab_id,
                                 file_path: edit.file_path.clone(),
                                 canonical_path: edit.canonical_path.clone(),
@@ -1195,9 +1221,20 @@ impl AppView {
                                 after_text: edit.after_text.clone(),
                             });
                         }
-                        buffer_matches += edit.matches_replaced;
                     }
+                    if applied_for_file.is_empty() {
+                        buffer_skipped.push(SkippedFile {
+                            file_path: edit.file_path,
+                            relative_path: edit.relative_path,
+                            reason: SkipReason::FileChangedSinceSearch,
+                        });
+                    } else {
+                        buffer_matches += edit.matches_replaced;
+                        buffer_undos.extend(applied_for_file);
+                    }
+                }
 
+                let _ = core_weak.update(cx, |core, cx| {
                     let changed: HashSet<PathBuf> = disk_summary
                         .replaced_files
                         .iter()
@@ -1242,12 +1279,15 @@ impl AppView {
                     disk_summary.cancelled,
                 );
                 let _ = initiator.update(cx, |this, cx| {
-                    if let Some(panel) = &mut this.find {
+                    if this.selected.as_deref() == Some(worktree.as_str())
+                        && let Some(panel) = &mut this.find
+                        && panel.running.as_ref().is_none_or(|r| r.op_id == lock_id)
+                    {
                         panel.running = None;
                         panel.last_report = Some(report);
+                        this.find_changed_with_delay(Duration::ZERO, cx);
+                        cx.notify();
                     }
-                    this.find_changed_with_delay(Duration::ZERO, cx);
-                    cx.notify();
                 });
             })
             .detach();
@@ -1285,6 +1325,8 @@ impl AppView {
         if let Some(panel) = &mut self.find {
             panel.confirming = None;
             panel.running = Some(RunningReplace {
+                op_id: lock_id,
+                worktree: worktree.clone(),
                 label: "Undoing".into(),
                 progress: ReplaceProgress {
                     done_files: 0,
@@ -1299,7 +1341,7 @@ impl AppView {
         cx.notify();
 
         let (tx, rx) = futures::channel::mpsc::unbounded();
-        self.spawn_progress_pump(rx, cx);
+        self.spawn_progress_pump(lock_id, worktree.clone(), rx, cx);
 
         let (backup_dir, dirty_paths, abort_checker) = {
             let core = self.core.read(cx);
@@ -1347,43 +1389,59 @@ impl AppView {
                     Default::default()
                 };
 
+                // Revalidate and mutate each buffer editor directly on its owning window
+                // before updating undo records or releasing the lock (P2 #12).
                 let (mut restored_buffers, mut buf_skipped, mut remaining_buffers) =
                     (0usize, Vec::new(), Vec::new());
-                let _ = core_weak.update(cx, |core, cx| {
-                    let fallback_win = core.windows.first().map(|w| w.handle);
-                    for entry in &record.buffer_undos {
-                        if cancel.load(Ordering::Relaxed) {
-                            remaining_buffers.push(entry.clone());
-                            continue;
-                        }
-                        let ed = core.editors.get(&entry.tab_id).cloned();
-                        let win = core
-                            .window_owning_tab(&entry.tab_id)
-                            .map(|w| w.handle)
-                            .or(fallback_win);
-                        if let (Some(ed), Some(win_handle)) = (ed, win)
-                            && ed.read(cx).ready_text(cx).as_deref()
-                                == Some(entry.after_text.as_str())
-                        {
-                            let before_text = entry.before_text.clone();
-                            cx.defer(move |cx| {
-                                let _ = win_handle.update(cx, |_, window, cx| {
-                                    ed.update(cx, |ed, cx| {
-                                        ed.apply_replaced_text(&before_text, window, cx)
-                                    });
-                                });
-                            });
-                            restored_buffers += 1;
-                        } else {
-                            buf_skipped.push(SkippedFile {
-                                file_path: entry.file_path.clone(),
-                                relative_path: entry.relative_path.clone(),
-                                reason: SkipReason::ChangedSinceReplace,
-                            });
-                            remaining_buffers.push(entry.clone());
-                        }
+                for entry in &record.buffer_undos {
+                    if cancel.load(Ordering::Relaxed) {
+                        remaining_buffers.push(entry.clone());
+                        continue;
                     }
+                    let target = core_weak
+                        .read_with(cx, |core, _| {
+                            let fallback_win = core.windows.first().map(|w| w.handle);
+                            let ed = core.editors.get(&entry.tab_id)?.clone();
+                            let win = core
+                                .window_owning_tab(&entry.tab_id)
+                                .map(|w| w.handle)
+                                .or(fallback_win)?;
+                            Some((win, ed))
+                        })
+                        .ok()
+                        .flatten();
+                    let ok = if let Some((win_handle, ed)) = target {
+                        let expected_after = entry.after_text.clone();
+                        let before_text = entry.before_text.clone();
+                        win_handle
+                            .update(cx, |_, window, cx| {
+                                ed.update(cx, |ed, cx| {
+                                    if ed.ready_text(cx).as_deref() == Some(expected_after.as_str())
+                                    {
+                                        ed.apply_replaced_text(&before_text, window, cx);
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                })
+                            })
+                            .unwrap_or(false)
+                    } else {
+                        false
+                    };
+                    if ok {
+                        restored_buffers += 1;
+                    } else {
+                        buf_skipped.push(SkippedFile {
+                            file_path: entry.file_path.clone(),
+                            relative_path: entry.relative_path.clone(),
+                            reason: SkipReason::ChangedSinceReplace,
+                        });
+                        remaining_buffers.push(entry.clone());
+                    }
+                }
 
+                let _ = core_weak.update(cx, |core, cx| {
                     // Consume already-canonical paths returned from undo_replace_batch (zero main-thread I/O).
                     let restored: HashSet<PathBuf> =
                         disk_undo.restored_files.iter().cloned().collect();
@@ -1424,13 +1482,16 @@ impl AppView {
                 let report =
                     build_undo_report(disk_undo.error, total, skipped, disk_undo.cancelled);
                 let _ = initiator.update(cx, |this, cx| {
-                    if let Some(panel) = &mut this.find {
+                    if this.selected.as_deref() == Some(worktree.as_str())
+                        && let Some(panel) = &mut this.find
+                        && panel.running.as_ref().is_none_or(|r| r.op_id == lock_id)
+                    {
                         panel.running = None;
                         panel.last_report = Some(report);
+                        this.load_latest_replace_undo(cx);
+                        this.find_changed_with_delay(Duration::ZERO, cx);
+                        cx.notify();
                     }
-                    this.load_latest_replace_undo(cx);
-                    this.find_changed_with_delay(Duration::ZERO, cx);
-                    cx.notify();
                 });
             })
             .detach();
@@ -2042,9 +2103,10 @@ impl AppView {
 
         if !panel.replace_open {
             let (src_text, range) = if line.line_truncated
-                && let Some((snip, r)) = line.match_snippets.get(item.submatch_idx)
+                && let Some(cw) = line.cropped_windows.get(item.submatch_idx)
             {
-                (snip.as_str(), *r)
+                let r = cw.matches.get(cw.focus_pos).map(|m| m.local_range).unwrap_or((0, 0));
+                (cw.window_text.as_str(), r)
             } else {
                 (
                     line.line_text.as_str(),
@@ -2092,10 +2154,14 @@ impl AppView {
             ..Default::default()
         };
         let (before_el, after_el) = if line.line_truncated
-            && let (Some(compiled), Some((snip, r))) =
-                (&panel.compiled, line.match_snippets.get(item.submatch_idx))
+            && let (Some(compiled), Some(cw)) =
+                (&panel.compiled, line.cropped_windows.get(item.submatch_idx))
         {
-            let p = compiled.preview_cropped_snippet(snip, *r, included, replacement);
+            let p = compiled.preview_cropped_window(
+                cw,
+                |si| panel.is_included(item.file_idx, item.line_idx, si),
+                replacement,
+            );
             let (bt, bh) = crop_and_trim(&p.before, p.before_range);
             let (at, ah) = crop_and_trim(&p.after, p.after_range);
             (

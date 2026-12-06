@@ -572,10 +572,8 @@ impl CompiledQuery {
         let mut cursor = ws;
         let mut focus_range = None;
         for (k, &(ms, me)) in line.submatches.iter().enumerate() {
-            if me <= ws || ms >= we {
-                continue;
-            }
-            if ms < cursor {
+            let in_window = if ms == me { ms >= ws && ms <= we } else { me > ws && ms < we };
+            if !in_window || ms < cursor {
                 continue;
             }
             let pre_s = pfx + (cursor - ws);
@@ -1553,27 +1551,27 @@ fn replace_one_disk_file(
         DiskStep::Skipped { reason, journal_err: None }
     };
 
+    let revalidate = || -> Result<(), SkipReason> {
+        if abort() {
+            return Err(SkipReason::EditorBecameDirty);
+        }
+        let (rc, rr) = resolve_contained_path(options.worktree, canon_wt, &target.file_path)?;
+        if rc != canon || rr != rel_path {
+            return Err(SkipReason::FileChangedSinceSearch);
+        }
+        match read_regular_file_bounded(&canon, options.max_file_bytes)? {
+            latest if latest == orig => Ok(()),
+            _ => Err(SkipReason::FileChangedSinceSearch),
+        }
+    };
+
     #[cfg(test)]
     if let Some(hook) = options.before_write_hook {
         hook(&canon);
     }
 
-    if abort() {
-        return skip_before_attempt(SkipReason::EditorBecameDirty, backup, &staged_blob);
-    }
-    let (rc, rr) = match resolve_contained_path(options.worktree, canon_wt, &target.file_path) {
-        Ok(p) => p,
-        Err(reason) => return skip_before_attempt(reason, backup, &staged_blob),
-    };
-    if rc != canon || rr != rel_path {
-        return skip_before_attempt(SkipReason::FileChangedSinceSearch, backup, &staged_blob);
-    }
-    match read_regular_file_bounded(&canon, options.max_file_bytes) {
-        Ok(latest) if latest == orig => {}
-        Ok(_) => {
-            return skip_before_attempt(SkipReason::FileChangedSinceSearch, backup, &staged_blob);
-        }
-        Err(reason) => return skip_before_attempt(reason, backup, &staged_blob),
+    if let Err(reason) = revalidate() {
+        return skip_before_attempt(reason, backup, &staged_blob);
     }
 
     // Final validation passed: durably journal the write attempt before invoking `replace_file`.
@@ -1597,13 +1595,23 @@ fn replace_one_disk_file(
         hook(&canon);
     }
 
-    if let Err(err) = replace_file(&canon, &new_bytes) {
+    let fail_after_attempt = |reason: SkipReason, backup: &mut Option<ActiveBackup<'_>>| {
         let journal_err = backup.as_mut().and_then(|bk| {
             bk.record_outcome(rel_str, false)
                 .err()
                 .map(|e| format!("Failed to update undo backup journal: {e}"))
         });
-        return DiskStep::Skipped { reason: map_write_error(err), journal_err };
+        DiskStep::Skipped { reason, journal_err }
+    };
+
+    // Revalidate again after the durable journal fsync, immediately before calling `replace_file`,
+    // so an editor save or dirty edit that landed during journal/dir fsync is never overwritten.
+    if let Err(reason) = revalidate() {
+        return fail_after_attempt(reason, backup);
+    }
+
+    if let Err(err) = replace_file(&canon, &new_bytes) {
+        return fail_after_attempt(map_write_error(err), backup);
     }
     let mut journal_err = None;
     if let Some(bk) = backup.as_mut() {
@@ -2721,6 +2729,44 @@ mod tests {
         assert_eq!(u2.skipped_files[0].reason, SkipReason::UnconfirmedWrite);
         assert_eq!(fs::read_to_string(&fa).unwrap(), "foo 1\n");
         assert_eq!(fs::read_to_string(&fb).unwrap(), "bar 2\n");
+
+        // Save landing DURING journal/dir fsync (after record_write_attempt, before replace_file)
+        // must be caught by the post-journal revalidation and never overwritten.
+        fs::write(&fa, "foo 1\n").unwrap();
+        fs::write(&fb, "foo 2\n").unwrap();
+        let targets3 = [
+            target_all(&fa, "a.txt", &query, b"foo 1\n"),
+            target_all(&fb, "b.txt", &query, b"foo 2\n"),
+        ];
+        let save_during_fsync = |p: &Path| {
+            if p == fb_canon {
+                fs::write(p, "saved during fsync\n").unwrap();
+            }
+        };
+        let opts3 = ReplaceOptions {
+            worktree: &wt,
+            query: &query,
+            replacement: "bar",
+            backup_dir: Some(&backups),
+            cancel: None,
+            should_abort_for_editor: None,
+            max_file_bytes: MAX_REPLACE_FILE_BYTES,
+            before_write_hook: None,
+            after_journal_before_write_hook: Some(&save_during_fsync),
+            fail_journal_write_at: None,
+        };
+        let s3 = apply_replace_with_progress(&targets3, &opts3, &mut |_| {});
+        assert!(s3.error.is_none());
+        assert_eq!(s3.replaced_files.len(), 1);
+        assert_eq!(s3.skipped_files.len(), 1);
+        assert_eq!(s3.skipped_files[0].reason, SkipReason::FileChangedSinceSearch);
+        assert_eq!(fs::read_to_string(&fb).unwrap(), "saved during fsync\n");
+        let bid3 = s3.backup_id.unwrap();
+        let u3 = undo_replace_batch(&backups, &bid3, &wt, &HashSet::new(), None, None, &mut |_| {});
+        assert_eq!(u3.restored_files.len(), 1);
+        assert!(u3.skipped_files.is_empty());
+        assert_eq!(fs::read_to_string(&fa).unwrap(), "foo 1\n");
+        assert_eq!(fs::read_to_string(&fb).unwrap(), "saved during fsync\n");
     }
 
     #[test]
@@ -2855,6 +2901,29 @@ mod tests {
         assert!(ap1.starts_with("1 2 "), "expected both nearby matches replaced: {ap1}");
         assert_eq!(&ap0[ar0.0..ar0.1], "1");
         assert_eq!(&ap1[ar1.0..ar1.1], "2");
+
+        // Zero-width regex anchors `^` and `$` on a >4 KiB line must show insertions in preview.
+        for (anchor, check_start) in [("^", true), ("$", false)] {
+            let aq = q(anchor, true);
+            let ac = CompiledQuery::compile(&aq).unwrap();
+            let at = ac.parse_replacement("X");
+            let af = search_with_snapshots(
+                dir.path(),
+                &aq,
+                &PathResolver::default(),
+                &HashMap::new(),
+                &AtomicBool::new(false),
+            );
+            let al = &af.files.iter().find(|f| f.relative_path == "adj.txt").unwrap().lines[0];
+            assert!(al.line_truncated);
+            let (ap, ar) = ac.preview_occurrence_in_line(al, 0, |_| true, &at).unwrap();
+            assert_eq!(&ap[ar.0..ar.1], "X", "anchor {anchor} missing insertion in preview: {ap}");
+            if check_start {
+                assert!(ap.starts_with("Xitem1"), "anchor ^ preview wrong: {ap}");
+            } else {
+                assert!(ap.ends_with("X"), "anchor $ preview wrong: {ap}");
+            }
+        }
 
         // Apply ONLY the second row (index 1) and verify item1 stays intact while item2 -> [2].
         let target = FileReplaceTarget {

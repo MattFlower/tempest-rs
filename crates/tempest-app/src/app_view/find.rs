@@ -39,6 +39,22 @@ const DEBOUNCE: Duration = Duration::from_millis(200);
 const WIDTH: f32 = 780.;
 const MAX_RENDERED_MATCHES: usize = 120;
 
+/// Unconditionally suspend once and re-enqueue on the current executor so GPUI
+/// can pump progress updates and Cancel clicks between buffer mutations.
+async fn yield_to_ui_turn() {
+    let mut yielded = false;
+    std::future::poll_fn(|cx| {
+        if yielded {
+            std::task::Poll::Ready(())
+        } else {
+            yielded = true;
+            cx.waker().wake_by_ref();
+            std::task::Poll::Pending
+        }
+    })
+    .await;
+}
+
 static NEXT_FIND_GENERATION: AtomicU64 = AtomicU64::new(1);
 fn next_find_generation() -> u64 {
     NEXT_FIND_GENERATION.fetch_add(1, Ordering::Relaxed)
@@ -1001,10 +1017,7 @@ impl AppView {
 
         let initiator = cx.entity().downgrade();
         #[cfg(test)]
-        let (disk_gate, mut buf_gate) = {
-            let g = self.core.update(cx, |c, _| c.replace_test_gate.take());
-            if disk_targets.is_empty() { (None, g) } else { (g, None) }
-        };
+        let test_gate = self.core.update(cx, |c, _| c.replace_test_gate.take());
         self.core.update(cx, |_, cx| {
             cx.spawn(async move |core_weak, cx| {
                 let (wt_bg, q_bg, r_bg, c_bg) =
@@ -1041,26 +1054,30 @@ impl AppView {
                             }
                         }
                         #[cfg(test)]
-                        if let Some(gate) = disk_gate {
+                        if let Some(gate) = test_gate {
                             let _ = gate.entered.send(());
                             let _ = gate.release.await;
                         }
-                        let opts = ReplaceOptions {
-                            worktree: &wt_bg,
-                            query: &q_bg,
-                            replacement: &r_bg,
-                            backup_dir: Some(&backup_dir),
-                            cancel: Some(&c_bg),
-                            should_abort_for_editor: Some(abort_checker.as_ref()),
-                            max_file_bytes: MAX_REPLACE_FILE_BYTES,
+                        let summary = if disk_targets.is_empty() {
+                            Default::default()
+                        } else {
+                            let opts = ReplaceOptions {
+                                worktree: &wt_bg,
+                                query: &q_bg,
+                                replacement: &r_bg,
+                                backup_dir: Some(&backup_dir),
+                                cancel: Some(&c_bg),
+                                should_abort_for_editor: Some(abort_checker.as_ref()),
+                                max_file_bytes: MAX_REPLACE_FILE_BYTES,
+                            };
+                            apply_replace_with_progress(&disk_targets, &opts, &mut |p| {
+                                let _ = tx_bg.unbounded_send(ReplaceProgress {
+                                    done_files: p.done_files,
+                                    total_files,
+                                    current_file: p.current_file,
+                                });
+                            })
                         };
-                        let summary = apply_replace_with_progress(&disk_targets, &opts, &mut |p| {
-                            let _ = tx_bg.unbounded_send(ReplaceProgress {
-                                done_files: p.done_files,
-                                total_files,
-                                current_file: p.current_file,
-                            });
-                        });
                         (summary, prepared, skipped, cancelled)
                     })
                     .await;
@@ -1119,16 +1136,10 @@ impl AppView {
                         buffer_matches += edit.matches_replaced;
                         buffer_undos.extend(applied);
                     }
-                    #[cfg(test)]
-                    if idx == 0
-                        && let Some(gate) = buf_gate.take()
-                    {
-                        let _ = gate.entered.send(());
-                        let _ = gate.release.await;
-                    }
                     if idx + 1 < buf_len {
-                        // Yield to GPUI between buffers so progress updates and Cancel clicks run.
-                        cx.background_executor().spawn(async {}).await;
+                        // Unconditionally yield a UI turn between buffers so progress
+                        // updates and Cancel clicks run before the next mutation.
+                        yield_to_ui_turn().await;
                     }
                 }
                 let was_cancelled = disk_summary.cancelled || buf_cancelled;
@@ -1286,7 +1297,7 @@ impl AppView {
                             rem_bufs.push(entry.clone());
                         }
                         if idx + 1 < undo_buf_len {
-                            cx.background_executor().spawn(async {}).await;
+                            yield_to_ui_turn().await;
                         }
                     }
                 }
@@ -2634,7 +2645,9 @@ mod tests {
             c.replace_undos.remove(&scratch.worktree);
         });
 
-        // Buffer-only cancel after the first actual buffer mutation leaves the second buffer untouched.
+        // Buffer-only cancel via the real production `yield_to_ui_turn()` scheduling point
+        // (no test gate): when buffer 1 mutates, schedule a foreground cancel task on the next
+        // UI turn, which can only fire before buffer 2 if the loop genuinely yields to GPUI.
         let buf2_f = scratch.repo.join("buf2.txt");
         std::fs::write(&buf2_f, "disk orig 2\n").unwrap();
         let ed2 = open_ed(&win, cx, &buf2_f, 2);
@@ -2643,30 +2656,49 @@ mod tests {
         });
         eventually(cx, "buffer 2 dirty", |cx| ed2.read_with(cx, |e, _| e.is_dirty()));
 
-        let (mut erx, rtx) = install_gate(&core, cx);
         start_replace(&win, cx, "tok", "next", 2);
+        let cancel_armed = Arc::new(AtomicBool::new(false));
+        let cancel_armed_obs = cancel_armed.clone();
+        let ed_obs = ed.clone();
+        let ed2_obs = ed2.clone();
+        // Observe `AppView` (driven by the real progress pump when `yield_to_ui_turn()` yields
+        // between buffer 1 and buffer 2). Cancel as soon as buffer 1's progress arrives.
+        let _sub = win.update_in(cx, |_, _, cx| {
+            let win_entity = cx.entity();
+            cx.observe(&win_entity, move |app, _, cx| {
+                let first_progress = app
+                    .find
+                    .as_ref()
+                    .and_then(|p| p.running.as_ref())
+                    .is_some_and(|r| r.progress.current_file == "buf.txt");
+                if first_progress && !cancel_armed_obs.swap(true, Ordering::Relaxed) {
+                    assert_eq!(
+                        ed_obs.read(cx).text_for_test(cx).as_deref(),
+                        Some("next buf\n"),
+                        "buffer 1 must have mutated before yielding"
+                    );
+                    assert_eq!(
+                        ed2_obs.read(cx).text_for_test(cx).as_deref(),
+                        Some("tok buf2\n"),
+                        "buffer 2 must not mutate before the yielded UI turn"
+                    );
+                    app.find
+                        .as_ref()
+                        .unwrap()
+                        .running
+                        .as_ref()
+                        .unwrap()
+                        .cancel
+                        .store(true, Ordering::Relaxed);
+                }
+            })
+        });
         win.update_in(cx, |app, w, cx| {
             app.request_replace_all_confirm(cx);
             app.confirm_replace_all(w, cx);
         });
-        eventually(cx, "buffer gate after 1st mutation", |_| {
-            erx.try_recv().ok().flatten().is_some()
-        });
-        // First buffer already mutated; second has not yet run.
-        assert_eq!(ed.read_with(cx, |e, cx| e.text_for_test(cx)).as_deref(), Some("next buf\n"));
-        assert_eq!(ed2.read_with(cx, |e, cx| e.text_for_test(cx)).as_deref(), Some("tok buf2\n"));
-        win.update_in(cx, |app, _, _| {
-            app.find
-                .as_ref()
-                .unwrap()
-                .running
-                .as_ref()
-                .unwrap()
-                .cancel
-                .store(true, Ordering::Relaxed);
-        });
-        let _ = rtx.send(());
         wait_idle(&win, cx);
+        assert!(cancel_armed.load(Ordering::Relaxed), "observer should have fired on buffer 1");
         win.read_with(cx, |app, _| {
             let summary = &app.find.as_ref().unwrap().last_report.as_ref().unwrap().summary;
             assert!(

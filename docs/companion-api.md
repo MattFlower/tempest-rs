@@ -370,8 +370,11 @@ Antigravity). Its fields:
   `permission`).
 - `statusSince`.
 - `reportsStatus` (from 0.34): whether it has reported a status since it
-  started. Once true it stays true, after it exits too. The sidebar draws
-  no dot for one that has not.
+  started. Once true it stays true while the daemon runs, after the agent
+  exits too. The sidebar draws no dot for one that has not. A daemon that
+  starts after an agent has ended knows only what herdr-core kept of it,
+  so for an ended agent that reported only through herdr-core and never
+  finished a turn it may be false.
 - `exitCode` (from 0.34): how its program ended, once `exited`, if known.
 - `worktreePath`, plus `worktreeId` and `worktreeName` when Tempest knows
   the worktree.
@@ -404,8 +407,10 @@ are. See `fixtures/terminals.json`.
 | `exited` | Its program ended; listed until the terminal is removed | none |
 | *(client only)* `unknown` | Any value the client does not know | grey |
 
-The desktop's Attention list (⌘⇧A) is the agents that are `needsInput`,
-then those `finishedUnseen`, each oldest `statusSince` first.
+The desktop's Attention list (⌘⇧A) is every agent that is not `idle`
+(nor `exited`): those `needsInput`, then those `finishedUnseen`, then
+those `working`, each oldest `statusSince` first. Its "waiting" part, the
+one to put under "Needs you", is the first two.
 
 **Placement** says whether Tempest's window has a tab for an agent or
 terminal, as its Session Manager says:
@@ -414,7 +419,7 @@ terminal, as its Session Manager says:
 |---|---|---|
 | `inTab` | A tab shows it | "In a tab" |
 | `noTab` | Running in the background: in a worktree or host folder Tempest has, but no tab shows it. Tempest gives it a tab when that worktree is next opened | "No tab open" |
-| `orphaned` | Nothing in Tempest can show it: its worktree is not one Tempest has, or it ended with no tab | "Orphaned" |
+| `orphaned` | Nothing in Tempest can show it: its worktree is not one Tempest has, or it has ended on this Mac (a saved tab gets a new terminal when Tempest opens) | "Orphaned" ("In a tab" while a tab still shows it ended) |
 | null | The daemon could not read Tempest's saved tabs | |
 | *(client only)* unknown | Treat as `noTab` | |
 
@@ -448,8 +453,9 @@ A **worktree** carries two summaries:
   the sidebar draws.
 
 In both, it is `working` while anything still is, and `finishedUnseen`
-only once nothing is, with one exception: Antigravity and Pi never report
-`needsInput` and may be stopped at a prompt while `working`, so their
+only once nothing is, with one exception: only Claude and Codex report
+`needsInput`. Anything else may be stopped at a prompt while `working`
+(Antigravity, Pi, and in `dot` a shell or other terminal), so its
 `working` comes after `finishedUnseen`.
 `hidden` says whether the user hid it from the sidebar.
 

@@ -392,9 +392,11 @@ impl Model {
         };
         let worktree = self.known().find(|worktree| worktree.path == worktree_path);
         let saved = self.tabs.as_ref();
+        // A saved tab shows a local terminal again only while it runs: on
+        // opening, Tempest gives a tab whose terminal has ended a new one.
         let tab = saved.and_then(|tabs| tabs.showing(&id, &worktree_path, host.is_some()));
         let placement = saved.map(|_| {
-            if tab.is_some() {
+            if tab.is_some() && (host.is_some() || terminal.is_live()) {
                 Placement::InTab
             } else if terminal.is_live() && worktree.is_some() {
                 Placement::NoTab
@@ -663,7 +665,9 @@ mod tests {
         elsewhere.labels.insert("tempest.workspace".into(), "/not/known".into());
         model.replace(vec![shown, background, ended, elsewhere]);
         model.set_worktrees(vec![worktree_one()]);
-        model.set_tabs(Some(tabs(&[("a1", "Fixing the build")])));
+        // a3 has a saved tab, but has ended: Tempest would give that tab a
+        // new terminal, so none shows a3.
+        model.set_tabs(Some(tabs(&[("a1", "Fixing the build"), ("a3", "Ended")])));
         let agents = model.agents();
         let placement = |id: &str| agents[id].placement;
         assert_eq!(placement("a1"), Some(Placement::InTab));

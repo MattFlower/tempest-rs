@@ -14,7 +14,7 @@
     "host": null,
     "parentId": null,
     "createdAt": 1796000000000,
-    "placement": "inTab",
+    "placement": "orphaned",
     "exitCode": null,
     "reportsStatus": true
   }

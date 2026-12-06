@@ -531,6 +531,8 @@ pub struct ScratchCore {
     hc: PathBuf,
     session: String,
     state_home: PathBuf,
+    /// For a far core: the local core whose link reaches it, stopped first.
+    local: Option<Box<ScratchCore>>,
 }
 
 impl ScratchCore {
@@ -568,7 +570,26 @@ impl ScratchCore {
             hc: hc.to_owned(),
             session: session.to_owned(),
             state_home: state_home.to_owned(),
+            local: None,
         }
+    }
+
+    /// As [`ScratchCore::watch`], for a far core that `local` reaches through
+    /// a link (a stand-in for ssh). Dropping it stops `local` first and waits
+    /// for the programs `local` had started, its links among them, to end;
+    /// then it stops the far core. Stopped while `local` still ran, the far
+    /// core would be started again by `local` reconnecting, and outlive the
+    /// test. `local` is stopped again when it is dropped, which does nothing.
+    pub fn watch_far(
+        hc: &Path,
+        session: &str,
+        state_home: &Path,
+        local: &ScratchCore,
+    ) -> ScratchCore {
+        let mut far = ScratchCore::watch(hc, session, state_home);
+        far.local =
+            Some(Box::new(ScratchCore::watch(&local.hc, &local.session, &local.state_home)));
+        far
     }
 
     /// Where the core listens.
@@ -594,6 +615,27 @@ impl ScratchCore {
         let _ = self.command().args(["server", "stop"]).output();
     }
 
+    /// Stop the core, then wait (ten seconds at most) for the programs it
+    /// had started to end.
+    fn stop_and_wait_for_its_programs(&self) {
+        let started = self.pid().map(descendants).unwrap_or_default();
+        self.stop();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        // SAFETY: signal 0 only asks whether the process is there.
+        while started.iter().any(|&pid| unsafe { libc::kill(pid, 0) } == 0)
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// The core's process, if it is running.
+    fn pid(&self) -> Option<libc::pid_t> {
+        let status = self.command().args(["server", "status", "--json"]).output().ok()?;
+        let status: Value = serde_json::from_slice(&status.stdout).ok()?;
+        status["pid"].as_i64().and_then(|pid| libc::pid_t::try_from(pid).ok())
+    }
+
     fn command(&self) -> Command {
         let mut command = Command::new(&self.hc);
         command
@@ -608,8 +650,36 @@ impl ScratchCore {
 
 impl Drop for ScratchCore {
     fn drop(&mut self) {
+        if let Some(local) = &self.local {
+            local.stop_and_wait_for_its_programs();
+        }
         self.stop();
     }
+}
+
+/// Every process descended from `root`, as `ps` lists them now.
+fn descendants(root: libc::pid_t) -> Vec<libc::pid_t> {
+    let Ok(listed) = Command::new("ps").args(["-axo", "pid=,ppid="]).output() else {
+        return Vec::new();
+    };
+    let pairs: Vec<(libc::pid_t, libc::pid_t)> = String::from_utf8_lossy(&listed.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace().map(str::parse::<libc::pid_t>);
+            Some((fields.next()?.ok()?, fields.next()?.ok()?))
+        })
+        .collect();
+    let mut found = Vec::new();
+    let mut parents = vec![root];
+    while let Some(parent) = parents.pop() {
+        for &(pid, ppid) in &pairs {
+            if ppid == parent && !found.contains(&pid) {
+                found.push(pid);
+                parents.push(pid);
+            }
+        }
+    }
+    found
 }
 
 /// The sessions whose socket is on disk, by name, with that socket, by the

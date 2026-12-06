@@ -20,7 +20,7 @@ use gpui_kit::{
     App, Context, Entity, EventEmitter, FocusHandle, IntoElement, KeyDownEvent, MouseButton,
     MouseDownEvent, Render, Subscription, Task, Window, div, point, prelude::*, px,
 };
-use tempest_core::config::{AppConfig, PathResolver, RepoSettings, write_atomic};
+use tempest_core::config::{AppConfig, PathResolver, RepoSettings};
 use tempest_core::editorconfig;
 use tempest_core::files::{infer_language, is_text};
 use tempest_core::formatters::{self, FormatContext, FormatResult, Formatters};
@@ -377,6 +377,9 @@ pub struct WorktreeGuardRegistry {
     epochs: HashMap<String, Arc<AtomicU64>>,
     canon_roots: HashMap<String, PathBuf>,
     deleting_worktrees: HashSet<String>,
+    /// Live `(raw_path, canonical_path, dirty)` state of open local editors.
+    editor_states: HashMap<u64, (PathBuf, Option<PathBuf>, bool)>,
+    next_editor_reg_id: u64,
 }
 
 impl WorktreeGuardRegistry {
@@ -386,7 +389,48 @@ impl WorktreeGuardRegistry {
             epochs: HashMap::new(),
             canon_roots: HashMap::new(),
             deleting_worktrees: HashSet::new(),
+            editor_states: HashMap::new(),
+            next_editor_reg_id: 0,
         }
+    }
+
+    pub(crate) fn upsert_editor(
+        &mut self,
+        id: Option<u64>,
+        raw: PathBuf,
+        canon: Option<PathBuf>,
+        dirty: bool,
+    ) -> u64 {
+        let id = id.unwrap_or_else(|| {
+            self.next_editor_reg_id = self.next_editor_reg_id.wrapping_add(1).max(1);
+            self.next_editor_reg_id
+        });
+        self.editor_states.insert(id, (raw, canon, dirty));
+        id
+    }
+
+    pub(crate) fn unregister_editor(&mut self, id: u64) {
+        self.editor_states.remove(&id);
+    }
+
+    /// Background-thread check: returns true if any open local editor for
+    /// `canon_target` (including newly opened editors and symlink aliases) is dirty.
+    pub fn is_file_dirty(registry: &Arc<Mutex<Self>>, canon_target: &Path) -> bool {
+        let unresolved: Vec<PathBuf> = {
+            let guard = registry.lock().unwrap_or_else(|e| e.into_inner());
+            let mut out = Vec::new();
+            for (raw, canon, dirty) in guard.editor_states.values() {
+                if !*dirty {
+                    continue;
+                }
+                if canon.as_deref() == Some(canon_target) || raw == canon_target {
+                    return true;
+                }
+                out.push(raw.clone());
+            }
+            out
+        };
+        unresolved.into_iter().any(|p| std::fs::canonicalize(&p).is_ok_and(|c| c == canon_target))
     }
 
     pub fn ensure_epoch(&mut self, wt_path: &str) -> Arc<AtomicU64> {
@@ -515,6 +559,9 @@ pub struct EditorView {
     change_epoch: Arc<AtomicU64>,
     /// Shared registry of local worktree epochs and cached canonical roots.
     worktree_guard_registry: Option<Arc<Mutex<WorktreeGuardRegistry>>>,
+    /// Unique registration ID inside `worktree_guard_registry` for live
+    /// per-file dirty/edit tracking across background Replace/Undo.
+    editor_reg_id: Option<u64>,
     /// Local worktree owning the tab hosting this editor (if any).
     worktree_guard_owner: Option<String>,
     /// Worktree-level `(epoch, (paths, worktree_path))` guards for BOTH the
@@ -675,9 +722,6 @@ enum SaveError {
     Write(String),
 }
 
-/// Write a file's new contents where the file really is: through a link
-/// to what it points at, and with the permissions it had (a script stays
-/// one that can be run). A file the user may not write is not replaced.
 /// Write `bytes` to a private sibling temp file, `sync_all`, and publish at
 /// `path` atomically without replacing any existing file (`hard_link` on Unix),
 /// cleaning up the temp file on every exit path.
@@ -713,76 +757,7 @@ fn write_exclusive_atomic(path: &PathBuf, bytes: &[u8]) -> Result<Option<FileSta
     }
 }
 
-pub fn write_in_place(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let Ok(metadata) = std::fs::metadata(&target) else {
-        // A new file: as any other is made.
-        return write_atomic(&target, bytes);
-    };
-    replace(&target, &metadata, bytes)
-}
-
-/// Give new contents to a file that is there, at exactly this path: no
-/// link is followed. For a path that was looked at (found to be inside
-/// a worktree, say) and must be the one written, whatever has been put
-/// in its place since.
-pub fn replace_file(target: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    let metadata = std::fs::symlink_metadata(target)?;
-    if !metadata.is_file() {
-        return Err(std::io::Error::other("it is not a file any more"));
-    }
-    replace(target, &metadata, bytes)
-}
-
-fn replace(
-    target: &std::path::Path,
-    metadata: &std::fs::Metadata,
-    bytes: &[u8],
-) -> std::io::Result<()> {
-    use std::io::Write as _;
-    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
-    // Moving a new file over it needs only the folder's leave, and would
-    // replace a file the user may not write (read-only, or closed to them
-    // by an access list). Writing it where it is would fail; so does this.
-    // Opening it changes nothing of it.
-    if metadata.is_file() {
-        std::fs::OpenOptions::new().write(true).open(target)?;
-    }
-    // Written beside the file and moved over it, so that no one reads
-    // half of it. The copy is never more open than the file was: it is
-    // made readable by its owner alone, and given the file's own
-    // permissions before it takes the file's place.
-    let name = target.file_name().unwrap_or_default().to_string_lossy();
-    // A name no one else has, and made only if it is not there: what is
-    // already at a name is never opened, so never written through or cut
-    // short, whatever it is or points at.
-    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let (beside, mut file) = loop {
-        let number = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |since| since.subsec_nanos());
-        let beside =
-            target.with_file_name(format!(".{name}.{}.{number}.{stamp}.tmp", std::process::id()));
-        match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&beside) {
-            Ok(file) => break (beside, file),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && number < 1000 => {}
-            Err(error) => return Err(error),
-        }
-    };
-    let written = (|| {
-        file.write_all(bytes)?;
-        // Through the handle: the file this made, and no other.
-        let mode = metadata.permissions().mode() & 0o7777;
-        file.set_permissions(std::fs::Permissions::from_mode(mode))?;
-        file.sync_all()?;
-        std::fs::rename(&beside, target)
-    })();
-    if written.is_err() {
-        let _ = std::fs::remove_file(&beside);
-    }
-    written
-}
+pub use tempest_core::files::{replace_file, write_in_place};
 
 pub fn read(path: &PathBuf) -> Result<String, String> {
     use std::io::Read as _;
@@ -880,6 +855,7 @@ impl EditorView {
             dirty_atom: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             change_epoch: Arc::new(AtomicU64::new(0)),
             worktree_guard_registry: None,
+            editor_reg_id: None,
             worktree_guard_owner: None,
             worktree_guards: Vec::new(),
             notice: None,
@@ -1065,6 +1041,7 @@ impl EditorView {
             dirty_atom: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             change_epoch: Arc::new(AtomicU64::new(0)),
             worktree_guard_registry: None,
+            editor_reg_id: None,
             worktree_guard_owner: None,
             worktree_guards: Vec::new(),
             notice: None,
@@ -1188,6 +1165,7 @@ impl EditorView {
                 cx.emit(EditorViewEvent::DirtyChanged);
                 cx.notify();
             }
+            this.sync_file_registry();
         }));
         // Incremental edit events carry the exact byte spans needed for
         // format-on-paste and format-on-type.
@@ -1621,6 +1599,7 @@ impl EditorView {
                             this.change_epoch.fetch_add(1, Ordering::AcqRel);
                             cx.emit(EditorViewEvent::DirtyChanged);
                         }
+                        this.sync_file_registry();
                         this.refresh_baseline(cx);
                         cx.notify();
                         return;
@@ -1667,6 +1646,7 @@ impl EditorView {
                     this.change_epoch.fetch_add(1, Ordering::AcqRel);
                     cx.emit(EditorViewEvent::DirtyChanged);
                 }
+                this.sync_file_registry();
                 this.refresh_baseline(cx);
                 cx.notify();
             });
@@ -1747,10 +1727,40 @@ impl EditorView {
         owner_worktree: Option<String>,
         initial_guards: Vec<WorktreeGuard>,
     ) {
+        if !self.store.is_remote() {
+            let mut reuse = self.editor_reg_id;
+            if let Some(old_id) = reuse
+                && let Some(old_reg) = &self.worktree_guard_registry
+                && !Arc::ptr_eq(old_reg, &registry)
+            {
+                old_reg.lock().unwrap_or_else(|e| e.into_inner()).unregister_editor(old_id);
+                reuse = None;
+            }
+            let id = registry.lock().unwrap_or_else(|e| e.into_inner()).upsert_editor(
+                reuse,
+                self.path.clone(),
+                self.canonical.clone(),
+                self.dirty,
+            );
+            self.editor_reg_id = Some(id);
+        }
         self.worktree_guard_registry = Some(registry);
         self.worktree_guard_owner = owner_worktree;
         self.worktree_guards = initial_guards;
         self.refresh_worktree_guards_in_memory();
+    }
+
+    fn sync_file_registry(&self) {
+        if !self.store.is_remote()
+            && let (Some(reg), Some(id)) = (&self.worktree_guard_registry, self.editor_reg_id)
+        {
+            reg.lock().unwrap_or_else(|e| e.into_inner()).upsert_editor(
+                Some(id),
+                self.path.clone(),
+                self.canonical.clone(),
+                self.dirty,
+            );
+        }
     }
 
     /// Pure in-memory refresh of `self.worktree_guards` from the shared
@@ -1758,6 +1768,7 @@ impl EditorView {
     /// `self.canonical`. If the editor was already modified before a newly
     /// matched guard was added, bumps that new guard's epoch immediately.
     fn refresh_worktree_guards_in_memory(&mut self) {
+        self.sync_file_registry();
         let Some(registry) = &self.worktree_guard_registry else {
             return;
         };
@@ -1826,12 +1837,17 @@ impl EditorView {
         self.last_view_state.clone()
     }
 
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn text_for_test(&self, cx: &gpui_kit::App) -> Option<String> {
+    /// Current document text if the editor has finished loading.
+    pub fn ready_text(&self, cx: &gpui_kit::App) -> Option<String> {
         match &self.content {
             Content::Ready(state) => Some(state.read(cx).value().to_string()),
             _ => None,
         }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn text_for_test(&self, cx: &gpui_kit::App) -> Option<String> {
+        self.ready_text(cx)
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -1841,12 +1857,18 @@ impl EditorView {
             self.dirty = true;
             self.dirty_atom.store(true, Ordering::Release);
             self.change_epoch.fetch_add(1, Ordering::AcqRel);
+            self.sync_file_registry();
             self.refresh_worktree_guards_in_memory();
             for (wt_epoch, _) in &self.worktree_guards {
                 wt_epoch.fetch_add(1, Ordering::AcqRel);
             }
             cx.notify();
         }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn reload_for_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reload(window, cx);
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -2225,6 +2247,7 @@ impl EditorView {
                                 this.dirty = false;
                                 this.dirty_atom.store(false, Ordering::Release);
                                 this.change_epoch.fetch_add(1, Ordering::AcqRel);
+                                this.sync_file_registry();
                             } else {
                                 // Save-time formatting may have sent a temporary snapshot
                                 // to the server; restore the authoritative live buffer.
@@ -2663,6 +2686,12 @@ impl EditorView {
         });
     }
 
+    /// Apply a Find & Replace edit directly to this editor's buffer as one
+    /// undoable step, leaving the file unsaved and never touching disk.
+    pub fn apply_replaced_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.apply_server_text(text, window, cx);
+    }
+
     /// Put in the editor a text a language server's change has made of
     /// its own: a step that can be undone, and leaves the file unsaved.
     fn apply_server_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -2874,6 +2903,14 @@ impl EditorView {
             cx.notify();
         }
         outcome.handled
+    }
+}
+
+impl Drop for EditorView {
+    fn drop(&mut self) {
+        if let (Some(reg), Some(id)) = (&self.worktree_guard_registry, self.editor_reg_id) {
+            reg.lock().unwrap_or_else(|e| e.into_inner()).unregister_editor(id);
+        }
     }
 }
 

@@ -154,6 +154,7 @@ pub(crate) const AVAILABLE_COMMANDS: &[&str] = &[
     "open-settings",
     "run-pane.toggle",
     "find-in-files",
+    "replace-in-files",
     "vcs-view",
     "vcs.refresh",
     "vcs.add-comment",
@@ -1262,10 +1263,9 @@ impl AppView {
             core.schedule_save(cx);
         });
         self.save_layout(cx);
-        // The file tree follows the worktree. Find in Files is still local-only.
-        if tempest_core::hosts::is_host_path(path) {
-            self.find = None;
-        }
+        // Close Find/Replace on worktree switches so old worktree targets can
+        // never be replaced under the newly selected worktree.
+        self.close_find_panel();
         if self.sidebar_mode == SidebarMode::Files {
             self.show_files(cx);
         }
@@ -1949,6 +1949,7 @@ impl AppView {
             }
             "run-pane.toggle" => self.toggle_run_pane(cx),
             "find-in-files" => self.toggle_find(window, cx),
+            "replace-in-files" => self.toggle_replace(window, cx),
             "vcs-view" if self.selected.is_none() => {}
             // Out of PR Review or the Worktree Manager into a VCS view
             // it was hiding: that is the view asked for, so it stays.

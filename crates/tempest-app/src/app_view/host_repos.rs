@@ -53,10 +53,13 @@ impl HostRunner for HcRunner {
                 within,
             )
             .map_err(|error| host_fs::hc_error(&self.machine, error))?;
+        let stdout_lossy = std::str::from_utf8(&out.stdout).is_err();
         Ok(RunOutput {
             code: if out.timed_out { None } else { out.code },
             stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            truncated: out.truncated,
+            stdout_lossy,
         })
     }
 }
@@ -998,8 +1001,12 @@ impl AppView {
                 return;
             }
             let _ = this.update_in(cx, |this, window, cx| {
-                let gone =
-                    this.core.update(cx, |core, _| core.host_folders.remove_repo(&machine, &repo));
+                let gone = this.core.update(cx, |core, _| {
+                    let gone = core.host_folders.remove_repo(&machine, &repo);
+                    // Invalidate any in-flight move or host launch bound to this repo link.
+                    core.bump_host_launch_epoch(&machine);
+                    gone
+                });
                 for path in gone {
                     this.forget_host_folder(&path, window, cx);
                 }

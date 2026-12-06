@@ -462,9 +462,9 @@ impl AppCore {
                 self.hosted_addresses.remove(&address);
                 self.remote_show.remove(&id);
                 self.revoke_terminal_browser_grant(&id);
-                if let Some(h) = removed {
-                    let exit_code =
-                        event.data.get("exit_code").and_then(|v| v.as_u64()).map(|c| c as u32);
+                let exit_code =
+                    event.data.get("exit_code").and_then(|v| v.as_u64()).map(|c| c as u32);
+                if let Some(h) = removed.as_ref() {
                     if self
                         .pending_launch_comments
                         .get(&id)
@@ -479,6 +479,7 @@ impl AppCore {
                     {
                         self.on_check_fix_terminal_exited(&id, exit_code, cx);
                     }
+                    self.on_pending_move_handover_exited(&h.worktree, &id, exit_code, cx);
                 }
                 self.titles_read.remove(&id);
             }

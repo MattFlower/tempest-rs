@@ -30,6 +30,7 @@ pub mod layout;
 pub mod line_changes;
 pub mod markdown;
 pub mod markdown_diff;
+pub mod move_to_host;
 pub mod open_in;
 pub mod pane;
 pub mod perf_trace;

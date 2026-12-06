@@ -944,6 +944,7 @@ impl AppCore {
     ) {
         self.first_prompts.remove(&(worktree_path.to_owned(), terminal_id.to_owned()));
         self.on_check_fix_terminal_started(worktree_path, terminal_id, cx);
+        self.on_pending_move_handover_started(worktree_path, terminal_id, cx);
         let started = if let Some(pending) = self
             .pending_launch_comments
             .get_mut(terminal_id)
@@ -978,6 +979,7 @@ impl AppCore {
         terminal_id: &str,
         cx: &mut Context<Self>,
     ) {
+        self.confirm_pending_move_handover_ready(worktree_path, terminal_id, cx);
         if self
             .pending_launch_comments
             .get(terminal_id)

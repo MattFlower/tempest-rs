@@ -29,7 +29,7 @@ use tempest_core::markdown_diff::{self, DiffBlock};
 use tempest_core::pr::Tools;
 use tempest_core::pr::context::{self, DiffGap, EXPAND_CHUNK_LINES, ExpandedDiff, LineRange};
 use tempest_core::pr::review::{
-    self, AgingTier, AssignedThreads, CheckState, ChecksRollup, Detail, DetailState, DiffSide,
+    self, AgingTier, AssignedThreads, ChecksRollup, Detail, DetailState, DiffSide,
     FileThreadCounts, FileThreads, ListScope, ListedPr, Lists, LocalRepo, MergeMethod, Mergeable,
     NewLineComment, PendingReviewComment, PrTriage, ReviewEvent, ReviewThread, ReviewerState,
 };
@@ -59,9 +59,12 @@ use crate::vcs_view::{
     split_row, unified_row, wrap_diff_h_scroll,
 };
 
+mod checks;
 mod chrome;
 mod workbench;
 
+use checks::ChecksPanelState;
+pub use checks::{CheckAgentTarget, UnconfirmedCheckLaunch};
 pub(crate) use workbench::write_mermaid_page;
 use workbench::{PlacedNote, Workbench};
 
@@ -80,7 +83,29 @@ pub enum PrReviewEvent {
     /// Go to the worktree that has the pull request checked out.
     ShowWorktree(String),
     /// Make a worktree for reviewing a pull request of this repository.
-    CheckOut { repo_id: String, slug: String, number: u64 },
+    /// When `stay_in_review` is true, PR Review remains open after checkout so
+    /// the user can immediately send a failing check to an agent.
+    CheckOut { repo_id: String, slug: String, number: u64, stay_in_review: bool },
+    /// Send a manual failing-check message to a running or new agent in the
+    /// pull request's worktree, recording the check runs so Auto-fix does not
+    /// resend them.
+    SendCheckFix {
+        worktree: String,
+        target: CheckAgentTarget,
+        pr_url: String,
+        pr_number: u64,
+        head_oid: String,
+        check_run_keys: Vec<String>,
+        message: String,
+        submission_id: u64,
+        draft_rev: u64,
+    },
+    /// User explicitly confirmed delivery for an unconfirmed new-agent launch
+    /// (recording manual receipts and releasing the in-flight send lock).
+    ConfirmCheckFixLaunch { terminal_id: String },
+    /// User dismissed an unconfirmed new-agent launch without recording receipts
+    /// (releasing the in-flight send lock so they or Auto-fix can retry).
+    DismissCheckFixLaunch { terminal_id: String },
     /// Ask an agent in the pull request's worktree. When `link_session` is
     /// true, the session already started for this pull request (`pr`, as
     /// `review_sessions::pr_key` makes it) is sent `follow_up`, or resumed
@@ -98,6 +123,19 @@ pub enum PrReviewEvent {
         fresh: bool,
         link_session: bool,
     },
+    /// Re-run failed GitHub Actions workflow runs for this pull request (shared
+    /// across windows in `AppCore` so two windows cannot dispatch duplicates).
+    RerunFailedChecks {
+        owner: String,
+        repo: String,
+        number: u64,
+        head_oid: String,
+        selected_checks: Vec<tempest_core::pr::review::Check>,
+        run_ids: Vec<u64>,
+    },
+    /// Request `AppView` to push fresh `pr_watch`, sending locks, and running
+    /// worktree agents into this PR Review view (e.g. after `detail` loads).
+    SyncCheckContext,
     /// Open a file from the PR's local worktree in Tempest's editor.
     OpenFile { worktree: String, path: String, line: Option<usize> },
     /// Show a Mermaid diagram (the guide's) in a browser tab.
@@ -328,8 +366,9 @@ pub struct PrReviewView {
     feedback_note: Entity<InputState>,
     /// Slide-down review bar in the PR header (accessible from both Summary and Changes).
     review_bar_open: bool,
-    /// Slide-down checks details bar triggered by clicking the header checks triage pill.
+    /// Slide-down checks panel triggered by clicking the header checks triage pill.
     checks_bar_open: bool,
+    checks: ChecksPanelState,
     // --- Comprehension workbench: guide, Ask, blast radius, post-pass ---
     config: AppConfig,
     lsp: Option<tempest_lsp::registry::Registry>,
@@ -350,21 +389,9 @@ impl Focusable for PrReviewView {
 }
 
 /// Allow only `http://` and `https://` URLs with a non-empty host and no
-/// control characters, matching tempest2's PR Markdown link policy.
+/// control characters, delegating to the UTF-8-safe helper in `tempest_core`.
 fn safe_http_url(raw: &str) -> Option<&str> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
-        return None;
-    }
-    let rest = if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
-        &trimmed[8..]
-    } else if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
-        &trimmed[7..]
-    } else {
-        return None;
-    };
-    let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    (!host.is_empty() && !host.chars().any(char::is_whitespace)).then_some(trimmed)
+    tempest_core::pr::checks::safe_http_url(raw)
 }
 
 pub(crate) fn open_safe_markdown_link(
@@ -393,15 +420,6 @@ fn state_label(state: DetailState) -> (&'static str, Hsla) {
         DetailState::Draft => ("Draft", theme::overlay()),
         DetailState::Merged => ("Merged", theme::mauve()),
         DetailState::Closed => ("Closed", theme::red()),
-    }
-}
-
-fn check_mark(state: CheckState) -> (&'static str, Hsla) {
-    match state {
-        CheckState::Failure => ("✗", theme::red()),
-        CheckState::Pending => ("•", theme::yellow()),
-        CheckState::Success => ("✓", theme::green()),
-        CheckState::Neutral | CheckState::Skipped => ("–", theme::overlay()),
     }
 }
 
@@ -576,6 +594,7 @@ impl PrReviewView {
             }
         })
         .detach();
+        let checks = ChecksPanelState::new(window, cx);
         let mut view = Self {
             tools,
             paths: None,
@@ -657,6 +676,7 @@ impl PrReviewView {
             feedback_note,
             review_bar_open: false,
             checks_bar_open: false,
+            checks,
             config: AppConfig::default(),
             lsp: None,
             agent_runner: Arc::new(ProcessRunner),
@@ -804,6 +824,7 @@ impl PrReviewView {
     /// Called when the PR Review overlay is hidden; flushes any active dwell timing.
     pub fn closed(&mut self, cx: &mut Context<Self>) {
         self.flush_dwell(cx);
+        self.checks.cancel_log_load();
     }
 
     /// The repositories and worktrees on this machine, as they are now.
@@ -929,6 +950,7 @@ impl PrReviewView {
         self.showing_orphaned = false;
         self.review_bar_open = false;
         self.checks_bar_open = false;
+        self.checks.reset();
         self.thread_cache = None;
         self.expanded_resolved = Rc::default();
         self.summary_scroll.set_offset(point(px(0.), px(0.)));
@@ -983,6 +1005,7 @@ impl PrReviewView {
         self.composer_item = None;
         self.review_bar_open = false;
         self.checks_bar_open = false;
+        self.checks.reset();
         self.thread_cache = None;
         self.diff_list.reset(0);
         self.page = Page::Summary;
@@ -1023,6 +1046,13 @@ impl PrReviewView {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if this.request == request {
+                    let detail_head_moved = matches!(
+                        (&detail, &this.detail),
+                        (Ok(new_detail), Some(Ok(old_detail)))
+                            if !old_detail.head_ref_oid.is_empty()
+                                && !new_detail.head_ref_oid.is_empty()
+                                && old_detail.head_ref_oid != new_detail.head_ref_oid
+                    );
                     let head_moved = matches!(
                         (&detail, &this.diff),
                         (Ok(detail), Some(Ok(shown)))
@@ -1044,6 +1074,7 @@ impl PrReviewView {
                         this.triage.insert(key, updated);
                     }
                     this.detail = Some(detail);
+                    this.reconcile_checks_after_detail_refresh(detail_head_moved || head_moved, cx);
                     if head_moved {
                         // The branch moved since this diff snapshot was fetched:
                         // drop the stale diff/threads so comments cannot attach to old lines.
@@ -1071,6 +1102,7 @@ impl PrReviewView {
                             this.load_blast_radius(cx);
                         }
                     }
+                    cx.emit(PrReviewEvent::SyncCheckContext);
                     cx.notify();
                 }
             });
@@ -1110,7 +1142,7 @@ impl PrReviewView {
         self.repos.iter().find(|r| r.id == local.repo_id).map(|r| PathBuf::from(&r.path))
     }
 
-    fn local_worktree_path(&self) -> Option<String> {
+    pub fn local_worktree_path(&self) -> Option<String> {
         let Some(Ok(detail)) = &self.detail else {
             return None;
         };
@@ -2660,6 +2692,7 @@ impl PrReviewView {
             || self.diff_search.read(cx).focus_handle(cx).is_focused(window)
             || self.feedback_note.read(cx).focus_handle(cx).is_focused(window)
             || self.ask_input.read(cx).focus_handle(cx).is_focused(window)
+            || self.checks_input_focused(window, cx)
     }
 
     fn save_beta_feedback(&mut self, cx: &mut Context<Self>) {
@@ -2711,6 +2744,17 @@ impl PrReviewView {
             cx.notify();
             return;
         }
+        if mods.platform
+            && !mods.shift
+            && !mods.alt
+            && key == "f"
+            && self.checks_bar_open
+            && self.checks.composer.is_none()
+            && matches!(self.checks.log_state, checks::CheckLogState::Loaded { .. })
+        {
+            self.focus_check_log_search(window, cx);
+            return;
+        }
         if mods.platform && !mods.shift && !mods.alt && key == "f" && self.page == Page::Changes {
             self.diff_search_open = true;
             self.diff_search.update(cx, |input, cx| input.focus(window, cx));
@@ -2732,9 +2776,14 @@ impl PrReviewView {
             return;
         }
         if key == "escape" && self.checks_bar_open {
-            self.checks_bar_open = false;
+            if self.checks.composer.is_some() {
+                self.checks.composer = None;
+                self.focus.focus(window, cx);
+                cx.notify();
+                return;
+            }
+            self.close_checks_panel(cx);
             self.focus.focus(window, cx);
-            cx.notify();
             return;
         }
         if key == "escape" && self.diff_search_open {
@@ -2998,6 +3047,7 @@ impl PrReviewView {
                     if this.diff_search_open {
                         this.recompute_diff_search(cx);
                     }
+                    cx.emit(PrReviewEvent::SyncCheckContext);
                     cx.notify();
                 }
             });
@@ -3884,6 +3934,7 @@ impl PrReviewView {
                             repo_id: repo_id.clone(),
                             slug: slug.clone(),
                             number,
+                            stay_in_review: false,
                         })
                     },
                 )));
@@ -3963,35 +4014,63 @@ impl PrReviewView {
 
         // Checks
         if !detail.checks.is_empty() {
-            let mut checks = div()
+            let now = now_ms();
+            let mut checks_el = div()
                 .flex()
                 .flex_col()
                 .gap_0p5()
                 .child(section(format!("CHECKS  {}", detail.checks.len())).px_0());
             for (index, check) in detail.checks.iter().enumerate() {
-                let (mark, color) = check_mark(check.state);
+                let (icon, color, _) = checks::check_state_icon(check.state);
+                let duration = tempest_core::pr::checks::format_check_duration(check, now);
+                let key = tempest_core::pr::checks::check_run_key(&detail.head_ref_oid, check);
+                let check_for_click = check.clone();
                 let mut row = div()
-                    .id(index)
+                    .id(SharedString::from(format!("review-summary-check-{index}")))
+                    .debug_selector(move || format!("review-summary-check-{index}"))
                     .flex()
+                    .items_center()
                     .gap_2()
+                    .py_0p5()
+                    .px_1()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme::surface0().opacity(0.6)))
                     .text_size(px(12.))
-                    .child(div().w(px(12.)).flex_none().text_color(color).child(mark))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.select_check_row(key.clone(), check_for_click.clone(), window, cx);
+                    }))
+                    .child(Icon::new(icon).with_size(px(13.)).text_color(color))
                     .child(div().truncate().child(check.name.clone()))
                     .children(
                         check
                             .workflow
                             .clone()
                             .map(|workflow| div().text_color(theme::overlay()).child(workflow)),
+                    )
+                    .children(duration.map(|dur| {
+                        div()
+                            .font_family("Menlo")
+                            .text_size(px(11.))
+                            .text_color(theme::overlay())
+                            .child(dur)
+                    }));
+                if let Some(url) = check.url.as_deref().and_then(safe_http_url).map(str::to_owned) {
+                    row = row.child(
+                        Button::new(SharedString::from(format!("summary-check-github-{index}")))
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::ExternalLink)
+                            .tooltip("Open on GitHub")
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.stop_propagation();
+                                cx.emit(PrReviewEvent::OpenUrl(url.clone()));
+                            })),
                     );
-                if let Some(url) = check.url.clone() {
-                    row =
-                        row.cursor_pointer().on_click(cx.listener(move |_, _, _, cx| {
-                            cx.emit(PrReviewEvent::OpenUrl(url.clone()))
-                        }));
                 }
-                checks = checks.child(row);
+                checks_el = checks_el.child(row);
             }
-            body = body.child(checks);
+            body = body.child(checks_el);
         }
 
         // Description
@@ -5582,66 +5661,7 @@ impl PrReviewView {
                 )
         });
         let checks_summary = review::summarize_checks(&detail.checks);
-        let checks_bar = (self.checks_bar_open && !detail.checks.is_empty()).then(|| {
-            let mut list = div()
-                .id("review-checks-bar")
-                .debug_selector(|| "review-checks-bar".to_owned())
-                .flex_none()
-                .max_h(px(220.))
-                .overflow_y_scroll()
-                .px_4()
-                .py_2()
-                .border_b_1()
-                .border_color(theme::surface0())
-                .bg(theme::mantle())
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(section(format!("CHECKS  {}", detail.checks.len())).px_0())
-                        .child(
-                            chrome::tool_button(
-                                "review-checks-close",
-                                IconName::X,
-                                None,
-                                "Hide checks",
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.checks_bar_open = false;
-                                cx.notify();
-                            })),
-                        ),
-                );
-            for (index, check) in detail.checks.iter().enumerate() {
-                let (mark, color) = check_mark(check.state);
-                let mut row = div()
-                    .id(SharedString::from(format!("review-header-check-{index}")))
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .text_size(px(12.))
-                    .child(div().w(px(12.)).flex_none().text_color(color).child(mark))
-                    .child(div().truncate().child(check.name.clone()))
-                    .children(
-                        check
-                            .workflow
-                            .clone()
-                            .map(|workflow| div().text_color(theme::overlay()).child(workflow)),
-                    );
-                if let Some(url) = check.url.clone() {
-                    row =
-                        row.cursor_pointer().hover(|s| s.underline()).on_click(cx.listener(
-                            move |_, _, _, cx| cx.emit(PrReviewEvent::OpenUrl(url.clone())),
-                        ));
-                }
-                list = list.child(row);
-            }
-            list
-        });
+        let checks_bar = self.render_checks_panel(detail, cx);
         // One line of status under the title: how long it has waited, its
         // checks, whether it merges, and where its reviewers stand.
         let triage_strip = {
@@ -5682,9 +5702,12 @@ impl PrReviewView {
                                 .with_size(px(11.))
                                 .text_color(theme::overlay()),
                             )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.checks_bar_open = !this.checks_bar_open;
-                                cx.notify();
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if this.checks_bar_open {
+                                    this.close_checks_panel(cx);
+                                } else {
+                                    this.open_checks_panel(window, cx);
+                                }
                             }))
                     });
 
@@ -8555,7 +8578,7 @@ mod tests {
         cx: &mut gpui_kit::TestAppContext,
     ) {
         use gpui_kit::Modifiers;
-        use tempest_core::pr::review::{Check, Reviewer};
+        use tempest_core::pr::review::{Check, CheckState, Reviewer};
 
         cx.update(gpui_kit::init);
         let gh = FakeGh::new(false);
@@ -8603,12 +8626,22 @@ mod tests {
                         workflow: Some("CI".into()),
                         state: CheckState::Failure,
                         url: Some("https://github.com/o/r/actions/runs/1".into()),
+                        started_at: None,
+                        completed_at: None,
+                        kind: tempest_core::pr::review::CheckKind::CheckRun,
+                        database_id: None,
+                        app_slug: None,
                     },
                     Check {
                         name: "clippy".into(),
                         workflow: Some("CI".into()),
                         state: CheckState::Success,
                         url: None,
+                        started_at: None,
+                        completed_at: None,
+                        kind: tempest_core::pr::review::CheckKind::CheckRun,
+                        database_id: None,
+                        app_slug: None,
                     },
                 ],
                 labels: Vec::new(),

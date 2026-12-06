@@ -1,11 +1,12 @@
 //! Pull requests for the selected worktree: opening one, pushing more
 //! to it, and showing it in the browser.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 use gpui_kit::component::input::{InputState, TextareaState};
 use gpui_kit::prelude::*;
-use gpui_kit::{Context, Focusable, Window};
+use gpui_kit::{Context, Entity, Focusable, Window};
 use tempest_core::config::PathResolver;
 use tempest_core::pane::{PaneTab, default_worktree_tab};
 use tempest_core::pr::review_sessions::ReviewSessions;
@@ -20,7 +21,9 @@ use tempest_core::worktree::Worktree;
 use super::AppView;
 use super::core::AppCore;
 use super::dialogs::Dialog;
+use super::diff_comments::hosted_matches_worktree_agent;
 use crate::browser_view::PickAgent;
+use crate::pr_review_view::{CheckAgentTarget, PrReviewView};
 
 impl AppCore {
     pub(super) fn pr_tools(&self) -> Tools {
@@ -519,6 +522,7 @@ impl AppView {
                 if newly_shown {
                     view.focus_handle(cx).focus(window, cx);
                 }
+                self.sync_pr_review_checks_context(cx);
             }
             None => {
                 let (tools, paths, history, config, lsp, sessions) = {
@@ -559,9 +563,86 @@ impl AppView {
                             this.set_pr_review_open(false, window, cx);
                             this.select_worktree(&path, window, cx);
                         }
-                        PrReviewEvent::CheckOut { repo_id, slug, number } => {
+                        PrReviewEvent::CheckOut { repo_id, slug, number, stay_in_review } => {
                             let slug = Some(slug.clone());
-                            this.check_out_pr(repo_id.clone(), slug, *number, window, cx)
+                            this.check_out_pr_with_options(
+                                repo_id.clone(),
+                                slug,
+                                *number,
+                                *stay_in_review,
+                                window,
+                                cx,
+                            )
+                        }
+                        PrReviewEvent::SendCheckFix {
+                            worktree,
+                            target,
+                            pr_url,
+                            pr_number,
+                            head_oid,
+                            check_run_keys,
+                            message,
+                            submission_id,
+                            draft_rev,
+                        } => {
+                            this.send_check_fix(
+                                CheckFixSend {
+                                    worktree: worktree.clone(),
+                                    target: target.clone(),
+                                    pr_url: pr_url.clone(),
+                                    pr_number: *pr_number,
+                                    head_oid: head_oid.clone(),
+                                    check_run_keys: check_run_keys.clone(),
+                                    message: message.clone(),
+                                    submission_id: *submission_id,
+                                    draft_rev: *draft_rev,
+                                },
+                                window,
+                                cx,
+                            );
+                        }
+                        PrReviewEvent::ConfirmCheckFixLaunch { terminal_id } => {
+                            let terminal_id = terminal_id.clone();
+                            this.core.update(cx, |core, cx| {
+                                core.confirm_pending_check_fix_launch_by_user(&terminal_id, cx);
+                            });
+                        }
+                        PrReviewEvent::DismissCheckFixLaunch { terminal_id } => {
+                            let terminal_id = terminal_id.clone();
+                            this.core.update(cx, |core, cx| {
+                                core.dismiss_pending_check_fix_launch(&terminal_id, cx);
+                            });
+                        }
+                        PrReviewEvent::RerunFailedChecks {
+                            owner,
+                            repo,
+                            number,
+                            head_oid,
+                            selected_checks,
+                            run_ids,
+                        } => {
+                            let (owner, repo, number, head_oid, selected_checks, run_ids) = (
+                                owner.clone(),
+                                repo.clone(),
+                                *number,
+                                head_oid.clone(),
+                                selected_checks.clone(),
+                                run_ids.clone(),
+                            );
+                            this.core.update(cx, |core, cx| {
+                                core.rerun_failed_checks(
+                                    owner,
+                                    repo,
+                                    number,
+                                    head_oid,
+                                    selected_checks,
+                                    run_ids,
+                                    cx,
+                                );
+                            });
+                        }
+                        PrReviewEvent::SyncCheckContext => {
+                            this.sync_pr_review_checks_context(cx);
                         }
                         PrReviewEvent::AskAgent {
                             worktree,
@@ -644,8 +725,78 @@ impl AppView {
                     view.focus_handle(cx).focus(window, cx);
                 }
                 self.pr_review = Some(view);
+                self.sync_pr_review_checks_context(cx);
             }
         }
+    }
+
+    /// Push fresh process-wide `pr_watch`, sending locks, and live worktree
+    /// agents into this window's PR Review view so every open window sees
+    /// Auto-fix and manual send status immediately.
+    pub(super) fn sync_pr_review_checks_context(&mut self, cx: &mut Context<Self>) {
+        let Some(view) = self.pr_review.clone() else {
+            return;
+        };
+        let (pr_url, worktree) = {
+            let v = view.read(cx);
+            (v.selected_pr_url(), v.local_worktree_path())
+        };
+        let (pr_watch, sending_keys, rerunning_runs, unconfirmed_launches) = {
+            let core = self.core.read(cx);
+            let rerunning = core.pr_checks_rerunning.clone();
+            match pr_url.as_deref().map(super::pr_watch::pr_key) {
+                Some(key) => {
+                    let prefix = format!("{key}\0");
+                    let sending: HashSet<String> = core
+                        .pr_checks_sending
+                        .iter()
+                        .filter_map(|k| k.strip_prefix(&prefix).map(str::to_owned))
+                        .collect();
+                    let mut unconfirmed: Vec<crate::pr_review_view::UnconfirmedCheckLaunch> = core
+                        .pending_check_fix_launches
+                        .iter()
+                        .filter(|(_, p)| p.started && p.pr_key == key)
+                        .map(|(tid, p)| crate::pr_review_view::UnconfirmedCheckLaunch {
+                            terminal_id: tid.clone(),
+                            label: p.label.clone(),
+                        })
+                        .collect();
+                    unconfirmed.sort_by(|a, b| a.terminal_id.cmp(&b.terminal_id));
+                    (core.effective_pr_watch(&key), sending, rerunning, unconfirmed)
+                }
+                None => (
+                    tempest_core::pr::watch::Watch::default(),
+                    HashSet::new(),
+                    rerunning,
+                    Vec::new(),
+                ),
+            }
+        };
+        let (worktree_agents, default_agent_id, default_new_agent) = match worktree.as_deref() {
+            Some(wt) => self.resolve_worktree_agents(wt, cx),
+            None => {
+                let default_new = self
+                    .core
+                    .read(cx)
+                    .config
+                    .default_pane_kind
+                    .filter(|k| k.is_agent())
+                    .unwrap_or(PaneTabKind::Claude);
+                (Vec::new(), None, default_new)
+            }
+        };
+        view.update(cx, |view, cx| {
+            view.sync_checks_context(
+                pr_watch,
+                worktree_agents,
+                default_agent_id,
+                default_new_agent,
+                sending_keys,
+                rerunning_runs,
+                unconfirmed_launches,
+                cx,
+            );
+        });
     }
 
     /// Fetch a pull request's head and make a worktree on it, then go
@@ -661,6 +812,18 @@ impl AppView {
         repo_id: String,
         slug: Option<String>,
         number: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.check_out_pr_with_options(repo_id, slug, number, false, window, cx);
+    }
+
+    pub(super) fn check_out_pr_with_options(
+        &mut self,
+        repo_id: String,
+        slug: Option<String>,
+        number: u64,
+        stay_in_review: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -681,6 +844,7 @@ impl AppView {
         let Some((manager, repo, tools)) = started else {
             return;
         };
+        let core = self.core.clone();
         cx.spawn_in(window, async move |this, cx| {
             // What would be run is asked of where it is kept, which is
             // what making the worktree reads.
@@ -708,17 +872,16 @@ impl AppView {
                     }
                 }
             };
-            let begun = this.update(cx, |this, cx| {
-                this.core.update(cx, |core, cx| {
-                    if agreed {
-                        core.notice = Some(format!("Checking out pull request #{number}…"));
-                    } else {
-                        core.checking_out.remove(&checking_out);
-                    }
-                    cx.notify();
-                });
+            // Always clean up or announce in AppCore even if the initiating window closed.
+            core.update(cx, |core, cx| {
+                if agreed {
+                    core.notice = Some(format!("Checking out pull request #{number}…"));
+                } else {
+                    core.checking_out.remove(&checking_out);
+                }
+                cx.notify();
             });
-            if !agreed || begun.is_err() {
+            if !agreed {
                 return;
             }
             let made = {
@@ -749,48 +912,635 @@ impl AppView {
                     })
                     .await
             };
-            let _ = this.update_in(cx, |this, window, cx| {
-                this.core.update(cx, |core, _| {
-                    core.checking_out.remove(&checking_out);
-                });
-                this.finish_check_out(repo_id, made, window, cx);
+            // Publish newly created worktree and release reservation in AppCore
+            // regardless of whether the initiating window is still open.
+            let nav_path = core.update(cx, |core, cx| {
+                core.checking_out.remove(&checking_out);
+                match made {
+                    Ok((created, worktrees)) => {
+                        let path = created.worktree.path.clone();
+                        let notice = created.notice().or_else(|| {
+                            stay_in_review.then(|| format!("Checked out pull request #{number}."))
+                        });
+                        core.worktrees.insert(repo_id, worktrees);
+                        // Do NOT store the reviewed PR as a pushable OpenPrState:
+                        // review checkouts sit on synthetic `tempest/pr-N` branches
+                        // (and may be fork PRs), so offering Push PR would push to
+                        // the wrong remote/branch.
+                        core.notice = notice;
+                        cx.notify();
+                        Some(path)
+                    }
+                    Err(error) => {
+                        core.notice = Some(error);
+                        cx.notify();
+                        None
+                    }
+                }
             });
+            if let Some(path) = nav_path
+                && !stay_in_review
+            {
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.set_pr_review_open(false, window, cx);
+                    this.select_worktree(&path, window, cx);
+                    cx.notify();
+                });
+            }
         })
         .detach();
         cx.notify();
     }
+}
 
-    fn finish_check_out(
+/// Pending new-agent tab launch for a manual check-fix send; receipts are
+/// recorded ONLY after positive hook readiness, clean exit (`0`), or explicit
+/// user confirmation in the Checks panel.
+pub(super) struct PendingCheckFixLaunch {
+    pub worktree: String,
+    pub pr_key: String,
+    pub label: String,
+    pub check_run_keys: Vec<String>,
+    pub lock_keys: Vec<String>,
+    pub initiating_review: Option<gpui_kit::WeakEntity<PrReviewView>>,
+    pub submission_id: u64,
+    pub draft_rev: u64,
+    pub started: bool,
+}
+
+impl AppCore {
+    /// Re-run failed GitHub Actions workflow runs for a PR, deduplicated across
+    /// windows in `AppCore::pr_checks_rerunning`, and refresh all open PR Review
+    /// views showing that PR once any run triggers or after a mutation error/timeout.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn rerun_failed_checks(
         &mut self,
-        repo_id: String,
-        made: Result<(tempest_core::worktree::CreatedWorktree, Vec<Worktree>), String>,
+        owner: String,
+        repo: String,
+        number: u64,
+        head_oid: String,
+        selected_checks: Vec<tempest_core::pr::review::Check>,
+        run_ids: Vec<u64>,
+        cx: &mut Context<Self>,
+    ) {
+        let to_run: Vec<u64> = run_ids
+            .into_iter()
+            .filter(|id| *id > 0 && self.pr_checks_rerunning.insert(*id))
+            .collect();
+        if to_run.is_empty() {
+            self.notice =
+                Some("Already re-running failed checks for this pull request…".to_owned());
+            cx.notify();
+            return;
+        }
+        let tools = self.pr_tools();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = {
+                let (owner, repo, head_oid, run_ids) =
+                    (owner.clone(), repo.clone(), head_oid, to_run.clone());
+                cx.background_executor()
+                    .spawn(async move {
+                        pr::checks::rerun_failed_runs(
+                            &tools,
+                            &owner,
+                            &repo,
+                            &head_oid,
+                            &selected_checks,
+                            &run_ids,
+                        )
+                    })
+                    .await
+            };
+            let _ = this.update(cx, |core, cx| {
+                for id in &to_run {
+                    core.pr_checks_rerunning.remove(id);
+                }
+                let should_refresh = match result {
+                    Ok(outcome) => {
+                        core.notice = Some(if outcome.errors.is_empty() {
+                            format!(
+                                "Re-running failed jobs ({} workflow run{}).",
+                                outcome.triggered,
+                                if outcome.triggered == 1 { "" } else { "s" }
+                            )
+                        } else {
+                            format!(
+                                "Re-ran {} workflow run{}, with errors: {}",
+                                outcome.triggered,
+                                if outcome.triggered == 1 { "" } else { "s" },
+                                outcome.errors.join("; ")
+                            )
+                        });
+                        outcome.triggered > 0 || !outcome.errors.is_empty()
+                    }
+                    Err(err) => {
+                        // Refresh PR state after errors/timeouts before offering retry so
+                        // a timed-out mutation that succeeded on GitHub is reflected.
+                        core.notice = Some(err);
+                        true
+                    }
+                };
+                if should_refresh {
+                    let views: Vec<_> = core.windows.iter().map(|w| w.view.clone()).collect();
+                    let (owner, repo) = (owner.clone(), repo.clone());
+                    cx.defer(move |cx| {
+                        for view in views {
+                            let review = view.upgrade().and_then(|v| v.read(cx).pr_review.clone());
+                            if let Some(review) = review {
+                                review.update(cx, |r, cx| {
+                                    r.refresh_pr_checks_if_selected(&owner, &repo, number, cx);
+                                });
+                            }
+                        }
+                    });
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn on_check_fix_terminal_started(
+        &mut self,
+        worktree_path: &str,
+        terminal_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pending) = self
+            .pending_check_fix_launches
+            .get_mut(terminal_id)
+            .filter(|p| p.worktree == worktree_path)
+        else {
+            return;
+        };
+        pending.started = true;
+        let label = pending.label.clone();
+        // Do NOT guess readiness with a timer: hosted agents with hooks auto-confirm
+        // via `confirm_check_fix_launch_ready`, clean exit (`0`) confirms via
+        // `on_check_fix_terminal_exited`, and local PTY / hookless agents surface an
+        // explicit Mark Sent / Dismiss banner in the Checks panel.
+        self.notice = Some(format!(
+            "Started {label} — delivery unconfirmed. Resolve in the Checks panel once ready."
+        ));
+        cx.notify();
+    }
+
+    pub(super) fn confirm_check_fix_launch_ready(
+        &mut self,
+        worktree_path: &str,
+        terminal_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .pending_check_fix_launches
+            .get(terminal_id)
+            .is_some_and(|p| p.worktree == worktree_path)
+        {
+            self.succeed_pending_check_fix_launch(terminal_id, cx);
+        }
+    }
+
+    /// Explicit user confirmation from the Checks panel's unconfirmed-launch banner.
+    pub(super) fn confirm_pending_check_fix_launch_by_user(
+        &mut self,
+        terminal_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.succeed_pending_check_fix_launch(terminal_id, cx);
+    }
+
+    /// Explicit user dismissal from the Checks panel's unconfirmed-launch banner:
+    /// releases claims without recording a receipt so the user or Auto-fix can retry.
+    pub(super) fn dismiss_pending_check_fix_launch(
+        &mut self,
+        terminal_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.fail_pending_check_fix_launch(
+            terminal_id,
+            "Kept failing checks unsent so you can edit or retry.".to_owned(),
+            cx,
+        );
+    }
+
+    pub(super) fn on_check_fix_terminal_exited(
+        &mut self,
+        terminal_id: &str,
+        code: Option<u32>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.pending_check_fix_launches.contains_key(terminal_id) {
+            return;
+        }
+        if code == Some(0) {
+            self.succeed_pending_check_fix_launch(terminal_id, cx);
+        } else {
+            let reason = match code {
+                Some(c) => format!("Agent failed to start (exited with status {c})."),
+                None => "Agent terminated before starting.".to_owned(),
+            };
+            self.fail_pending_check_fix_launch(terminal_id, reason, cx);
+        }
+    }
+
+    fn succeed_pending_check_fix_launch(&mut self, terminal_id: &str, cx: &mut Context<Self>) {
+        let Some(pending) = self.pending_check_fix_launches.remove(terminal_id) else {
+            return;
+        };
+        // Record receipt BEFORE releasing `pr_checks_sending` so Auto-fix or a
+        // second window cannot slip in between release and persistence.
+        self.record_manual_check_runs(&pending.pr_key, &pending.check_run_keys, cx);
+        for k in &pending.lock_keys {
+            self.pr_checks_sending.remove(k);
+        }
+        self.notice = Some(format!("Sent failing check details to {}.", pending.label));
+        if let Some(review) = pending.initiating_review {
+            let (submission_id, draft_rev) = (pending.submission_id, pending.draft_rev);
+            cx.defer(move |cx| {
+                let _ = review.update(cx, |r, cx| {
+                    r.on_check_send_accepted(submission_id, draft_rev, cx);
+                });
+            });
+        }
+        cx.notify();
+    }
+
+    pub(super) fn fail_pending_check_fix_launch(
+        &mut self,
+        terminal_id: &str,
+        reason: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pending) = self.pending_check_fix_launches.remove(terminal_id) else {
+            return;
+        };
+        self.first_prompts.remove(&(pending.worktree, terminal_id.to_owned()));
+        for k in &pending.lock_keys {
+            self.pr_checks_sending.remove(k);
+        }
+        self.notice = Some(reason);
+        if let Some(review) = pending.initiating_review {
+            let submission_id = pending.submission_id;
+            cx.defer(move |cx| {
+                let _ = review.update(cx, |r, cx| r.on_check_send_failed(submission_id, cx));
+            });
+        }
+        cx.notify();
+    }
+}
+
+/// A manual failing-check message being sent from PR Review to an agent.
+pub(super) struct CheckFixSend {
+    pub worktree: String,
+    pub target: CheckAgentTarget,
+    pub pr_url: String,
+    pub pr_number: u64,
+    pub head_oid: String,
+    pub check_run_keys: Vec<String>,
+    pub message: String,
+    pub submission_id: u64,
+    pub draft_rev: u64,
+}
+
+impl AppView {
+    /// Deliver a manual failing-check message to either a running agent or a
+    /// new agent tab in the PR's worktree, recording the check runs in
+    /// `pr-watch.json` only once delivery/launch succeeds so Auto-fix will not
+    /// double up and failed launches leave no false receipt.
+    pub(super) fn send_check_fix(
+        &mut self,
+        send: CheckFixSend,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match made {
-            Ok((created, worktrees)) => {
-                let path = created.worktree.path.clone();
-                let notice = created.notice();
-                self.core.update(cx, |core, cx| {
-                    core.worktrees.insert(repo_id, worktrees);
-                    // Do NOT store the reviewed PR as a pushable OpenPrState:
-                    // review checkouts sit on synthetic `tempest/pr-N` branches
-                    // (and may be fork PRs), so offering Push PR would push to
-                    // the wrong remote/branch.
-                    core.notice = notice;
-                    cx.notify();
-                });
-                self.set_pr_review_open(false, window, cx);
-                self.select_worktree(&path, window, cx);
+        let initiating_review = self.pr_review.as_ref().map(Entity::downgrade);
+        let pr_key = super::pr_watch::pr_key(&send.pr_url);
+        let lock_keys: Vec<String> = if send.check_run_keys.is_empty() {
+            vec![super::pr_watch::check_send_lock_key(&pr_key, &send.head_oid)]
+        } else {
+            send.check_run_keys
+                .iter()
+                .map(|k| super::pr_watch::check_send_lock_key(&pr_key, k))
+                .collect()
+        };
+        let claimed = self.core.update(cx, |core, cx| {
+            if lock_keys.iter().any(|k| core.pr_checks_sending.contains(k)) {
+                core.notice = Some("Already sending this failing check to an agent…".to_owned());
                 cx.notify();
+                return false;
             }
-            Err(error) => {
-                self.core.update(cx, |core, cx| {
-                    core.notice = Some(error);
-                    cx.notify();
-                });
+            for k in &lock_keys {
+                core.pr_checks_sending.insert(k.clone());
+            }
+            cx.notify();
+            true
+        });
+        if !claimed {
+            if let Some(review) = initiating_review.and_then(|r| r.upgrade()) {
+                review.update(cx, |r, cx| r.on_check_send_failed(send.submission_id, cx));
+            }
+            return;
+        }
+
+        match send.target {
+            CheckAgentTarget::Running(agent) => {
+                self.send_check_fix_running_agent(
+                    *agent,
+                    send.worktree,
+                    pr_key,
+                    send.check_run_keys,
+                    send.message,
+                    lock_keys,
+                    initiating_review,
+                    send.submission_id,
+                    send.draft_rev,
+                    window,
+                    cx,
+                );
+            }
+            CheckAgentTarget::New(kind) => {
+                if !kind.is_agent() {
+                    self.release_check_send_locks(
+                        &lock_keys,
+                        Some("Invalid agent kind.".to_owned()),
+                        initiating_review,
+                        send.submission_id,
+                        cx,
+                    );
+                    return;
+                }
+                let owner = self
+                    .core
+                    .read(cx)
+                    .primary_window_for(&send.worktree)
+                    .filter(|w| w.id != self.window_id)
+                    .map(|w| (w.handle, w.view.clone()));
+                if let Some((handle, view)) = owner {
+                    // Do NOT clear the initiating composer or touch the destination
+                    // window's composer here: `PendingCheckFixLaunch` carries
+                    // `(initiating_review, submission_id, draft_rev)` and clears
+                    // ONLY the matching draft once launch confirms.
+                    let core = self.core.clone();
+                    let sub_id = send.submission_id;
+                    let draft_rev = send.draft_rev;
+                    let init_for_err = initiating_review.clone();
+                    cx.defer(move |cx| {
+                        let delegated = handle.update(cx, |_, window, cx| {
+                            window.activate_window();
+                            view.update(cx, |app, cx| {
+                                app.send_check_fix_new_agent_here(
+                                    kind,
+                                    send.worktree,
+                                    pr_key,
+                                    send.pr_number,
+                                    send.check_run_keys,
+                                    send.message,
+                                    lock_keys.clone(),
+                                    initiating_review,
+                                    sub_id,
+                                    draft_rev,
+                                    window,
+                                    cx,
+                                );
+                            })
+                        });
+                        if delegated.is_err() {
+                            core.update(cx, |core, cx| {
+                                for k in &lock_keys {
+                                    core.pr_checks_sending.remove(k);
+                                }
+                                cx.notify();
+                            });
+                            if let Some(r) = init_for_err.and_then(|r| r.upgrade()) {
+                                r.update(cx, |r, cx| r.on_check_send_failed(sub_id, cx));
+                            }
+                        }
+                    });
+                    return;
+                }
+                self.send_check_fix_new_agent_here(
+                    kind,
+                    send.worktree,
+                    pr_key,
+                    send.pr_number,
+                    send.check_run_keys,
+                    send.message,
+                    lock_keys,
+                    initiating_review,
+                    send.submission_id,
+                    send.draft_rev,
+                    window,
+                    cx,
+                );
             }
         }
+    }
+
+    fn release_check_send_locks(
+        &mut self,
+        lock_keys: &[String],
+        notice: Option<String>,
+        initiating_review: Option<gpui_kit::WeakEntity<PrReviewView>>,
+        submission_id: u64,
+        cx: &mut Context<Self>,
+    ) {
+        self.core.update(cx, |core, cx| {
+            for k in lock_keys {
+                core.pr_checks_sending.remove(k);
+            }
+            if let Some(notice) = notice {
+                core.notice = Some(notice);
+            }
+            cx.notify();
+        });
+        if let Some(review) = initiating_review.and_then(|r| r.upgrade()) {
+            review.update(cx, |r, cx| r.on_check_send_failed(submission_id, cx));
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send_check_fix_running_agent(
+        &mut self,
+        agent: PickAgent,
+        worktree: String,
+        pr_key: String,
+        check_run_keys: Vec<String>,
+        message: String,
+        lock_keys: Vec<String>,
+        initiating_review: Option<gpui_kit::WeakEntity<PrReviewView>>,
+        submission_id: u64,
+        draft_rev: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if agent.worktree.as_deref().is_some_and(|wt| wt != worktree) {
+            self.release_check_send_locks(
+                &lock_keys,
+                Some(format!("{} belongs to another worktree.", agent.label)),
+                initiating_review,
+                submission_id,
+                cx,
+            );
+            return;
+        }
+        let Some(post) = self.core.read(cx).agent_post() else {
+            cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(message));
+            self.release_check_send_locks(
+                &lock_keys,
+                Some(format!(
+                    "Terminals are not hosted by herdr-core here, so the message for {} was copied to the clipboard.",
+                    agent.label
+                )),
+                initiating_review,
+                submission_id,
+                cx,
+            );
+            return;
+        };
+        let still_running = self.core.read(cx).hosted.get(&agent.id).is_some_and(|running| {
+            hosted_matches_worktree_agent(
+                running,
+                &worktree,
+                agent.kind.as_deref(),
+                agent.address.as_deref(),
+            ) && agent
+                .instance
+                .as_deref()
+                .is_none_or(|inst| running.instance.as_deref() == Some(inst))
+                && agent.created_ms.is_none_or(|ts| running.created_ms == ts)
+        });
+        if !still_running {
+            self.release_check_send_locks(
+                &lock_keys,
+                Some(format!("{} is no longer running.", agent.label)),
+                initiating_review,
+                submission_id,
+                cx,
+            );
+            return;
+        }
+        let agent_id = agent.id.clone();
+        self.core.update(cx, |core, cx| {
+            core.notice = Some(format!("Sending failing check details to {}…", agent.label));
+            cx.notify();
+        });
+        let core = self.core.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let label = agent.label.clone();
+            let posted = cx
+                .background_executor()
+                .spawn(async move { post.post_agent(&agent, &message, true) })
+                .await;
+            let delivered = core.update(cx, |core, cx| {
+                let ok = match posted {
+                    Ok(()) => {
+                        // Record receipt BEFORE releasing `pr_checks_sending`.
+                        core.record_manual_check_runs(&pr_key, &check_run_keys, cx);
+                        core.notice = Some(format!("Sent failing check details to {label}."));
+                        true
+                    }
+                    Err(why) => {
+                        core.notice = Some(why);
+                        false
+                    }
+                };
+                for k in &lock_keys {
+                    core.pr_checks_sending.remove(k);
+                }
+                cx.notify();
+                ok
+            });
+            if delivered {
+                let matched =
+                    initiating_review.as_ref().and_then(|r| r.upgrade()).is_some_and(|review| {
+                        review.update(cx, |r, cx| {
+                            r.on_check_send_accepted(submission_id, draft_rev, cx)
+                        })
+                    });
+                // Focus the agent terminal and close PR Review ONLY if the user is
+                // still on the exact draft that was submitted (never yank them away
+                // from a different PR or newer edited draft).
+                if matched {
+                    core.update(cx, |core, cx| {
+                        core.focus_terminal_from_notification(Some(agent_id), cx);
+                    });
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        this.set_pr_review_open(false, window, cx);
+                    });
+                }
+            } else if let Some(review) = initiating_review.and_then(|r| r.upgrade()) {
+                review.update(cx, |r, cx| r.on_check_send_failed(submission_id, cx));
+            }
+        })
+        .detach();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send_check_fix_new_agent_here(
+        &mut self,
+        kind: PaneTabKind,
+        worktree: String,
+        pr_key: String,
+        pr_number: u64,
+        check_run_keys: Vec<String>,
+        message: String,
+        lock_keys: Vec<String>,
+        initiating_review: Option<gpui_kit::WeakEntity<PrReviewView>>,
+        submission_id: u64,
+        draft_rev: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_worktree(&worktree, window, cx);
+        if self.selected.as_deref() != Some(worktree.as_str()) {
+            self.release_check_send_locks(
+                &lock_keys,
+                Some(
+                    "Could not open the pull request's worktree here because it is open in another window."
+                        .to_owned(),
+                ),
+                initiating_review,
+                submission_id,
+                cx,
+            );
+            return;
+        }
+        let Some(pane_id) = self.current_pane(cx).map(|pane| pane.id.clone()) else {
+            self.release_check_send_locks(&lock_keys, None, initiating_review, submission_id, cx);
+            return;
+        };
+        let label = format!("PR #{pr_number} checks");
+        let mut tab = PaneTab::new(kind, label.clone());
+        tab.terminal_id = default_worktree_tab(Some(kind)).terminal_id;
+        let Some(terminal) = tab.terminal_id.clone() else {
+            self.release_check_send_locks(&lock_keys, None, initiating_review, submission_id, cx);
+            return;
+        };
+        // Never touch `self.pr_review`'s composer here: the initiating view's
+        // composer stays intact until launch confirms (and if delegated from
+        // another window, this destination window's composer is untouched).
+        self.set_pr_review_open(false, window, cx);
+        self.core.update(cx, |core, cx| {
+            core.first_prompts.insert((worktree.clone(), terminal.clone()), message);
+            core.pending_check_fix_launches.insert(
+                terminal,
+                PendingCheckFixLaunch {
+                    worktree: worktree.clone(),
+                    pr_key,
+                    label: label.clone(),
+                    check_run_keys,
+                    lock_keys,
+                    initiating_review,
+                    submission_id,
+                    draft_rev,
+                    started: false,
+                },
+            );
+            core.notice = Some(format!("Starting {label}…"));
+            cx.notify();
+        });
+        self.add_tab(&pane_id, tab, window, cx);
     }
 }
 
@@ -1846,5 +2596,1266 @@ echo '{{"title":"PR Twelve","headRefName":"pr-12","headRefOid":"{pr_oid}","url":
                 notice
             );
         });
+    }
+
+    struct RecordingAgentPost {
+        sent: parking_lot::Mutex<Vec<(String, String)>>,
+    }
+
+    impl super::super::browser::AgentPost for RecordingAgentPost {
+        fn post(&self, id: &str, _label: &str, text: &str, _submit: bool) -> Result<(), String> {
+            self.sent.lock().push((id.to_owned(), text.to_owned()));
+            Ok(())
+        }
+    }
+
+    fn checks_test_detail(
+        worktree: Option<String>,
+        up_to_date: Option<bool>,
+        author: &str,
+        viewer: &str,
+    ) -> tempest_core::pr::review::Detail {
+        use tempest_core::pr::review::{Check, CheckState, Detail, DetailState, Local, Mergeable};
+        Detail {
+            owner: "acme".into(),
+            repo: "web".into(),
+            number: 42,
+            title: "Fix checks".into(),
+            body: String::new(),
+            url: "https://github.com/acme/web/pull/42".into(),
+            state: DetailState::Open,
+            author: author.into(),
+            created_at: "2026-12-06T00:00:00Z".into(),
+            updated_at: "2026-12-06T00:05:00Z".into(),
+            head_ref_name: "fix-checks".into(),
+            base_ref_name: "main".into(),
+            head_ref_oid: "abcdef1234567890".into(),
+            is_cross_repository: false,
+            additions: 12,
+            deletions: 3,
+            changed_files: 2,
+            mergeable: Mergeable::Mergeable,
+            review_decision: None,
+            reviewers: Vec::new(),
+            checks: vec![
+                Check {
+                    name: "cargo test".into(),
+                    workflow: Some("CI".into()),
+                    state: CheckState::Failure,
+                    url: Some("https://github.com/acme/web/actions/runs/100/job/201".into()),
+                    started_at: Some("2026-12-06T00:01:00Z".into()),
+                    completed_at: Some("2026-12-06T00:02:15Z".into()),
+                    kind: tempest_core::pr::review::CheckKind::CheckRun,
+                    database_id: Some(201),
+                    app_slug: None,
+                },
+                Check {
+                    name: "lint".into(),
+                    workflow: Some("CI".into()),
+                    state: CheckState::Failure,
+                    url: Some("https://github.com/acme/web/actions/runs/100/job/202".into()),
+                    started_at: Some("2026-12-06T00:01:00Z".into()),
+                    completed_at: Some("2026-12-06T00:01:20Z".into()),
+                    kind: tempest_core::pr::review::CheckKind::CheckRun,
+                    database_id: Some(202),
+                    app_slug: None,
+                },
+                Check {
+                    name: "build".into(),
+                    workflow: Some("CI".into()),
+                    state: CheckState::Success,
+                    url: Some("https://github.com/acme/web/actions/runs/100/job/203".into()),
+                    started_at: Some("2026-12-06T00:01:00Z".into()),
+                    completed_at: Some("2026-12-06T00:01:40Z".into()),
+                    kind: tempest_core::pr::review::CheckKind::CheckRun,
+                    database_id: Some(203),
+                    app_slug: None,
+                },
+            ],
+            labels: Vec::new(),
+            viewer_login: Some(viewer.into()),
+            local: Some(Local {
+                repo_id: "r1".into(),
+                repo_name: "web".into(),
+                worktree_path: worktree,
+                up_to_date,
+            }),
+        }
+    }
+
+    #[gpui_kit::test]
+    fn checks_panel_loads_trimmed_log_expands_handles_errors_cancels_and_reruns(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::Modifiers;
+        use std::os::unix::fs::PermissionsExt;
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let calls_file = scratch.config.join("gh-calls.txt");
+        let fail_202 = scratch.config.join("fail-202");
+        let gh_script = scratch.config.join("stub-gh.sh");
+        std::fs::write(
+            &gh_script,
+            format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$*\" >> '{calls}'\n\
+                 case \"$*\" in\n\
+                   *'run view --job 201'*)\n\
+                     i=1\n\
+                     while [ \"$i\" -le 100 ]; do\n\
+                       printf 'cargo test\\tRun tests\\t2026-12-06T00:02:00Z \\033[31mline %d [link](javascript:alert(1))\\033[0m\\n' \"$i\"\n\
+                       i=$((i + 1))\n\
+                     done\n\
+                     exit 0\n\
+                     ;;\n\
+                   *'run view --job 202'*)\n\
+                     if [ -f '{fail}' ]; then\n\
+                       printf 'lint failed on demand\\n' >&2\n\
+                       exit 1\n\
+                     fi\n\
+                     sleep 0.1\n\
+                     printf 'lint\\tClippy\\t2026-12-06T00:02:00Z stale slow log\\n'\n\
+                     exit 0\n\
+                     ;;\n\
+                   *'api repos/acme/web/commits/abcdef1234567890/check-runs?per_page=100'*)\n\
+                     printf '{{\"check_runs\":[{{\"id\":201,\"name\":\"cargo test\",\"conclusion\":\"failure\",\"app\":{{\"slug\":\"github-actions\"}},\"details_url\":\"https://github.com/acme/web/actions/runs/100/job/201\"}}]}}\\n'\n\
+                     exit 0\n\
+                     ;;\n\
+                   *'run view 100 --repo acme/web --json headSha,workflowName,jobs'*)\n\
+                     printf '{{\"headSha\":\"abcdef1234567890\",\"workflowName\":\"CI\",\"jobs\":[{{\"databaseId\":201,\"name\":\"cargo test\",\"conclusion\":\"failure\"}}]}}\\n'\n\
+                     exit 0\n\
+                     ;;\n\
+                   *'run rerun 100 --failed'*)\n\
+                     exit 0\n\
+                     ;;\n\
+                 esac\n\
+                 exit 1\n",
+                calls = calls_file.display(),
+                fail = fail_202.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&gh_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        view.update_in(cx, |app, window, cx| {
+            app.core.update(cx, |core, _| {
+                core.config.gh_path = Some(gh_script.to_string_lossy().into_owned());
+            });
+            app.set_pr_review_open(true, window, cx);
+            app.sync_pr_review(window, cx);
+        });
+        let review = view.read_with(cx, |app, _| app.pr_review.clone().expect("review view"));
+        let detail = checks_test_detail(Some(scratch.worktree.clone()), Some(true), "me", "me");
+        let check_0 = detail.checks[0].clone();
+        let check_1 = detail.checks[1].clone();
+        let key_0 = tempest_core::pr::checks::check_run_key(&detail.head_ref_oid, &check_0);
+        let key_1 = tempest_core::pr::checks::check_run_key(&detail.head_ref_oid, &check_1);
+        review.update(cx, |r, cx| r.inject_detail_for_test(detail, cx));
+        cx.run_until_parked();
+
+        // Clicking the header checks pill opens the checks panel and auto-loads
+        // the first failing check (`cargo test`).
+        let pill = cx.debug_bounds("review-triage-checks").expect("checks pill");
+        cx.simulate_click(pill.center(), Modifiers::default());
+        eventually(cx, "first failing check log loaded", |cx| {
+            review.read_with(cx, |r, _| r.checks_log_is_loaded_for_test())
+        });
+
+        let trimmed = review.read_with(cx, |r, cx| r.checks_log_text_for_test(cx));
+        assert!(trimmed.contains("line 100"), "{trimmed}");
+        assert!(!trimmed.contains("line 1 "), "trimmed tail should omit early lines: {trimmed}");
+        assert!(!trimmed.contains('\x1b'), "ANSI escapes must be stripped");
+
+        // Clicking "Show more" expands to all 100 lines.
+        let show_more = cx.debug_bounds("checks-log-show-more").expect("Show more button");
+        cx.simulate_click(show_more.center(), Modifiers::default());
+        cx.run_until_parked();
+        let expanded = review.read_with(cx, |r, cx| r.checks_log_text_for_test(cx));
+        assert!(expanded.contains("line 1 "), "{expanded}");
+        assert!(expanded.contains("line 100"), "{expanded}");
+        assert!(cx.debug_bounds("checks-log-show-trimmed").is_some());
+
+        // Switching to slow check 202 enters Loading state; switching back to 201
+        // before 202 finishes cancels 202's load so its stale output never lands
+        // or gets cached. (Use `select_check_row` directly so `simulate_click`
+        // does not park and wait for `gh` before we switch back.)
+        review.update_in(cx, |r, window, cx| {
+            r.select_check_row_for_test(key_1.clone(), check_1.clone(), window, cx);
+        });
+        assert!(review.read_with(cx, |r, _| r.checks_log_is_loading_for_test()));
+        let _ = cx.refresh();
+        assert!(cx.debug_bounds("checks-log-loading").is_some());
+        review.update_in(cx, |r, window, cx| {
+            r.select_check_row_for_test(key_0.clone(), check_0.clone(), window, cx);
+        });
+        cx.run_until_parked();
+        let still_201 = review.read_with(cx, |r, cx| r.checks_log_text_for_test(cx));
+        assert!(still_201.contains("line 100"), "{still_201}");
+        assert!(!still_201.contains("stale slow log"), "{still_201}");
+
+        // Because 202 was cancelled, it was not cached: now make 202 return an
+        // error and click its row -> shows error state + Retry.
+        std::fs::write(&fail_202, "fail").unwrap();
+        let row_1 = cx.debug_bounds("review-header-check-1").expect("lint row");
+        cx.simulate_click(row_1.center(), Modifiers::default());
+        eventually(cx, "lint log shows error state", |cx| {
+            review.read_with(cx, |r, _| r.checks_log_is_error_for_test())
+        });
+        assert!(cx.debug_bounds("checks-log-error").is_some());
+        assert!(cx.debug_bounds("checks-log-retry").is_some());
+
+        // Re-run failed checks prompts for confirmation and invokes `gh run rerun`.
+        let rerun = cx.debug_bounds("checks-rerun-failed").expect("Re-run failed button");
+        cx.simulate_click(rerun.center(), Modifiers::default());
+        eventually(cx, "rerun confirmation shown", |cx| cx.has_pending_prompt());
+        let (title, _) = cx.pending_prompt().unwrap();
+        assert_eq!(title, "Re-run failed checks?");
+        cx.simulate_prompt_answer("Re-run Failed");
+        eventually(cx, "gh run rerun called", |_| {
+            std::fs::read_to_string(&calls_file)
+                .is_ok_and(|c| c.contains("run rerun 100 --failed --repo acme/web"))
+        });
+    }
+
+    #[gpui_kit::test]
+    fn checks_panel_manual_send_shows_warnings_allows_edit_and_prevents_autofix_duplicate(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::Modifiers;
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let (claude, captured) = standin_claude(&scratch.config);
+        let detail = checks_test_detail(
+            Some(scratch.worktree.clone()),
+            Some(false), // worktree is behind PR head
+            "other-dev", // someone else's PR
+            "me",
+        );
+        let check0_key =
+            tempest_core::pr::checks::check_run_key(&detail.head_ref_oid, &detail.checks[0]);
+        let pr_key = super::super::pr_watch::pr_key(&detail.url);
+
+        view.update_in(cx, |app, window, cx| {
+            app.core.update(cx, |core, cx| {
+                core.config.gh_path = Some("/usr/bin/false".to_owned());
+                core.config.claude_path = Some(claude);
+                // Auto-fix is on and already sent check 0 (`cargo test`).
+                let w = core.pr_watch.entry(&pr_key);
+                w.auto_fix = true;
+                w.reported_check_runs.insert(check0_key.clone());
+                cx.notify();
+            });
+            app.set_pr_review_open(true, window, cx);
+            app.sync_pr_review(window, cx);
+        });
+        let review = view.read_with(cx, |app, _| app.pr_review.clone().expect("review view"));
+        review.update(cx, |r, cx| r.inject_detail_for_test(detail.clone(), cx));
+        cx.run_until_parked();
+
+        // Open checks panel and click "Send to agent" on check 0 (`cargo test`).
+        let pill = cx.debug_bounds("review-triage-checks").expect("checks pill");
+        cx.simulate_click(pill.center(), Modifiers::default());
+        cx.run_until_parked();
+        let send_one = cx.debug_bounds("checks-send-one").expect("Send to agent button");
+        cx.simulate_click(send_one.center(), Modifiers::default());
+        cx.run_until_parked();
+
+        // All three warnings are surfaced: behind head, other author, Auto-fix duplicate.
+        assert!(cx.debug_bounds("checks-warn-behind").is_some());
+        assert!(cx.debug_bounds("checks-warn-other-author").is_some());
+        assert!(cx.debug_bounds("checks-warn-autofix-dup").is_some());
+
+        // Draft message is visible and editable before sending.
+        let initial_draft = review.read_with(cx, |r, cx| r.checks_composer_text_for_test(cx));
+        assert!(initial_draft.contains("cargo test"), "{initial_draft}");
+        assert!(initial_draft.contains("authored by other-dev"), "{initial_draft}");
+        assert!(
+            initial_draft.contains("doesn't contain the PR's latest commit"),
+            "{initial_draft}"
+        );
+
+        let edited = format!("{initial_draft}\n\nFocus specifically on test_login.");
+        review.update_in(cx, |r, window, cx| {
+            r.set_checks_composer_text_for_test(edited.clone(), window, cx);
+        });
+        cx.run_until_parked();
+
+        // Select New Claude and submit.
+        let claude_pill = cx.debug_bounds("checks-target-new-claude").expect("New Claude target");
+        cx.simulate_click(claude_pill.center(), Modifiers::default());
+        cx.run_until_parked();
+        let submit = cx.debug_bounds("checks-send-submit").expect("Send button");
+        cx.simulate_click(submit.center(), Modifiers::default());
+
+        eventually(cx, "stand-in claude launched with edited message", |_| {
+            std::fs::read_to_string(&captured)
+                .is_ok_and(|text| text.contains("Focus specifically on test_login."))
+        });
+
+        // Manual send is recorded on AppCore::pr_watch once the agent exits
+        // cleanly (or confirms startup) so Auto-fix will not resend it.
+        eventually(cx, "manual receipt recorded after stand-in claude exits cleanly", |cx| {
+            view.read_with(cx, |app, cx| {
+                app.core
+                    .read(cx)
+                    .effective_pr_watch(&pr_key)
+                    .was_manually_sent(&detail.head_ref_oid, &detail.checks[0])
+            })
+        });
+        view.read_with(cx, |app, cx| {
+            let mut w = app.core.read(cx).effective_pr_watch(&pr_key);
+            assert!(w.was_manually_sent(&detail.head_ref_oid, &detail.checks[0]));
+            // Even if Auto-fix is freshly enabled, it must skip manually sent check 0
+            // and only report check 1 (`lint`).
+            w.enable_auto_fix(Some("agent-1".into()), "2026-12-06T00:10:00Z".into());
+            let actions =
+                tempest_core::pr::watch::decide(&mut w, &detail, None, Some("me"), 10_000);
+            assert_eq!(actions.len(), 1);
+            let tempest_core::pr::watch::Action::Tell { message, .. } = &actions[0] else {
+                panic!("expected Tell");
+            };
+            assert!(message.contains("- lint"), "{message}");
+            assert!(!message.contains("- cargo test"), "{message}");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn checks_panel_send_to_running_agent_syncs_across_two_windows(cx: &mut TestAppContext) {
+        use gpui_kit::Modifiers;
+
+        let (scratch, view1, cx) = app_on_repo(cx);
+        let worktree = scratch.worktree.clone();
+        let detail = checks_test_detail(Some(worktree.clone()), Some(true), "me", "me");
+        let pr_key = super::super::pr_watch::pr_key(&detail.url);
+
+        let recorder = Arc::new(RecordingAgentPost { sent: parking_lot::Mutex::new(Vec::new()) });
+        let core = view1.read_with(cx, |app, _| app.core.clone());
+
+        // Plant a running hosted agent in the worktree (behind the active shell tab so
+        // no real process is spawned) and wire our recording AgentPost.
+        let running_id = "agent-live-1".to_owned();
+        view1.update_in(cx, |app, window, cx| {
+            app.core.update(cx, |core, cx| {
+                core.config.gh_path = Some("/usr/bin/false".to_owned());
+                core.pick_post = Some(recorder.clone());
+                core.hosted.insert(
+                    running_id.clone(),
+                    super::super::agents::Hosted {
+                        address: running_id.clone(),
+                        worktree: worktree.clone(),
+                        kind: "claude".into(),
+                        pid: None,
+                        state: None,
+                        labelled_at: 0,
+                        turn: 0,
+                        seen_turn: 0,
+                        session: None,
+                        instance: Some("inst-1".into()),
+                        created_ms: 1000,
+                    },
+                );
+                // Put the agent tab behind the active shell tab in the worktree's pane.
+                if let Some(tree) = core.trees.get(&worktree).cloned()
+                    && let Some(pane_id) = tree.all_panes().first().map(|p| p.id.clone())
+                {
+                    let mut tab = PaneTab::new(PaneTabKind::Claude, "Claude");
+                    tab.terminal_id = Some(running_id.clone());
+                    let updated = tree.updating_pane(&pane_id, &|pane| {
+                        let mut pane = pane.clone();
+                        pane.tabs.push(tab.clone());
+                        pane
+                    });
+                    core.trees.insert(worktree.clone(), updated);
+                }
+                cx.notify();
+            });
+            app.run_command("window.new", window, cx);
+        });
+        eventually(cx, "second window opened", |cx| {
+            core.read_with(cx, |c, _| c.windows.len() == 2)
+        });
+        let (handle2, view2) = core.read_with(cx, |c, _| {
+            let w2 = &c.windows[1];
+            (w2.handle, w2.view.upgrade().expect("window 2"))
+        });
+
+        // Open PR Review on the SAME pull request in both Window 1 and Window 2.
+        view1.update_in(cx, |app, window, cx| {
+            app.set_pr_review_open(true, window, cx);
+            app.sync_pr_review(window, cx);
+        });
+        let review1 = view1.read_with(cx, |app, _| app.pr_review.clone().expect("review1"));
+        review1.update(cx, |r, cx| r.inject_detail_for_test(detail.clone(), cx));
+
+        let _ = cx.update_window(handle2, |_, window, cx| {
+            view2.update(cx, |app, cx| {
+                app.set_pr_review_open(true, window, cx);
+                app.sync_pr_review(window, cx);
+            });
+        });
+        let review2 = view2.read_with(cx, |app, _| app.pr_review.clone().expect("review2"));
+        review2.update(cx, |r, cx| r.inject_detail_for_test(detail.clone(), cx));
+        cx.run_until_parked();
+
+        // In Window 1, open Checks panel -> Send all failed -> submits to the
+        // default running agent.
+        let pill = cx.debug_bounds("review-triage-checks").expect("checks pill in window 1");
+        cx.simulate_click(pill.center(), Modifiers::default());
+        cx.run_until_parked();
+        let send_all = cx.debug_bounds("checks-send-all-failed").expect("Send all failed");
+        cx.simulate_click(send_all.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("checks-target-running-0").is_some());
+
+        let submit = cx.debug_bounds("checks-send-submit").expect("Send button");
+        cx.simulate_click(submit.center(), Modifiers::default());
+
+        eventually(cx, "running agent received all failed checks", |_| {
+            !recorder.sent.lock().is_empty()
+        });
+        {
+            let sent = recorder.sent.lock();
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0].0, running_id);
+            assert!(sent[0].1.contains("2 checks failed"), "{}", sent[0].1);
+            assert!(sent[0].1.contains("- cargo test"), "{}", sent[0].1);
+            assert!(sent[0].1.contains("- lint"), "{}", sent[0].1);
+        }
+
+        // Window 2 immediately syncs from AppCore and sees both checks marked sent.
+        let _ = cx.update_window(handle2, |_, window, cx| {
+            view2.update(cx, |app, cx| app.sync_pr_review(window, cx));
+        });
+        cx.run_until_parked();
+        review2.read_with(cx, |r2, _| {
+            let w2 = r2.checks_pr_watch_for_test();
+            assert!(w2.was_manually_sent(&detail.head_ref_oid, &detail.checks[0]));
+            assert!(w2.was_manually_sent(&detail.head_ref_oid, &detail.checks[1]));
+        });
+        assert!(core.read_with(cx, |c, _| {
+            c.pr_watch.get(&pr_key).was_manually_sent(&detail.head_ref_oid, &detail.checks[0])
+        }));
+    }
+
+    #[gpui_kit::test]
+    fn checks_panel_offers_checkout_when_pr_is_not_checked_out(cx: &mut TestAppContext) {
+        use gpui_kit::Modifiers;
+
+        let (_scratch, view, cx) = app_on_repo(cx);
+        view.update_in(cx, |app, window, cx| {
+            app.core.update(cx, |core, _| {
+                core.config.gh_path = Some("/usr/bin/false".to_owned());
+            });
+            app.set_pr_review_open(true, window, cx);
+            app.sync_pr_review(window, cx);
+        });
+        let review = view.read_with(cx, |app, _| app.pr_review.clone().expect("review view"));
+        let detail = checks_test_detail(None, None, "me", "me");
+        review.update(cx, |r, cx| r.inject_detail_for_test(detail, cx));
+        cx.run_until_parked();
+
+        let pill = cx.debug_bounds("review-triage-checks").expect("checks pill");
+        cx.simulate_click(pill.center(), Modifiers::default());
+        cx.run_until_parked();
+        let send_one = cx.debug_bounds("checks-send-one").expect("Send to agent");
+        cx.simulate_click(send_one.center(), Modifiers::default());
+        cx.run_until_parked();
+
+        assert!(cx.debug_bounds("checks-send-checkout").is_some());
+    }
+
+    #[gpui_kit::test]
+    fn checks_panel_preload_manual_receipt_preserves_saved_watch_and_defaults(
+        cx: &mut TestAppContext,
+    ) {
+        use tempest_core::pr::watch::{Watch, WatchStore};
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let detail = checks_test_detail(Some(scratch.worktree.clone()), Some(true), "me", "me");
+        let pr_key = super::super::pr_watch::pr_key(&detail.url);
+        let run_key =
+            tempest_core::pr::checks::check_run_key(&detail.head_ref_oid, &detail.checks[0]);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+
+        // 1. Manual receipt + concurrent option toggle recorded BEFORE pr-watch.json
+        // finishes loading must NOT wipe untouched saved flags (`merge_when_ready`,
+        // `auto_archive`) when the file loads.
+        view.update_in(cx, |app, window, cx| {
+            app.core.update(cx, |core, cx| {
+                core.pr_work.loaded = false;
+                core.pr_watch = WatchStore::empty(scratch.config.join("pr-watch.json"));
+                core.record_manual_check_runs(&pr_key, std::slice::from_ref(&run_key), cx);
+                assert!(
+                    core.effective_pr_watch(&pr_key)
+                        .was_manually_sent(&detail.head_ref_oid, &detail.checks[0])
+                );
+            });
+            app.set_pr_watch_option(
+                &detail.url,
+                crate::session_panel::WatchOption::AutoFix,
+                true,
+                window,
+                cx,
+            );
+            app.core.update(cx, |core, cx| {
+                let mut saved = WatchStore::empty(scratch.config.join("pr-watch.json"));
+                saved.prs.insert(
+                    pr_key.clone(),
+                    Watch {
+                        auto_fix: false,
+                        merge_when_ready: true,
+                        auto_archive: true,
+                        agent_id: Some("saved-agent".into()),
+                        ..Default::default()
+                    },
+                );
+                core.merge_loaded_pr_watch(saved, cx);
+            });
+        });
+        core.read_with(cx, |core, _| {
+            let w = core.pr_watch.get(&pr_key);
+            assert!(w.auto_fix, "pre-load AutoFix toggle must take effect");
+            assert!(w.merge_when_ready, "saved merge_when_ready must be preserved");
+            assert!(w.auto_archive, "saved auto_archive must be preserved");
+            assert_eq!(w.agent_id.as_deref(), Some("saved-agent"));
+            assert!(
+                w.was_manually_sent(&detail.head_ref_oid, &detail.checks[0]),
+                "pre-load manual receipt must survive merge"
+            );
+        });
+
+        // 2. A receipt-only Watch entry (manual send before repo defaults ran) must
+        // still allow `apply_pr_defaults` to turn on defaults while keeping the receipt.
+        let mut detail2 = detail.clone();
+        detail2.url = "https://github.com/acme/web/pull/99".into();
+        let pr_key2 = super::super::pr_watch::pr_key(&detail2.url);
+        core.update(cx, |core, cx| {
+            core.pr_viewer = Some("me".into());
+            core.config.pr_defaults = Some(tempest_core::config::PrDefaultsConfig {
+                auto_fix: Some(true),
+                merge_when_ready: None,
+                auto_archive: Some(true),
+                since: Some("2026-12-05T00:00:00Z".into()),
+            });
+            core.record_manual_check_runs(&pr_key2, std::slice::from_ref(&run_key), cx);
+            assert!(core.pr_watch.prs.get(&pr_key2).is_some_and(Watch::is_receipt_only));
+            core.apply_pr_defaults(&pr_key2, &detail2, cx);
+        });
+        core.read_with(cx, |core, _| {
+            let w = core.pr_watch.get(&pr_key2);
+            assert!(w.auto_fix, "repo default auto_fix should apply to receipt-only watch");
+            assert!(w.auto_archive, "repo default auto_archive should apply to receipt-only watch");
+            assert!(
+                w.was_manually_sent(&detail.head_ref_oid, &detail.checks[0]),
+                "manual receipt must survive apply_pr_defaults"
+            );
+        });
+
+        // 3. Automated actions & pre-load polls are gated until `pr-watch.json`
+        // finishes loading: enabling AutoFix before load does NOT dispatch while
+        // `!loaded` (so a saved manual receipt on disk cannot be missed and no
+        // automatic delivery can be lost to the load swap).
+        let recorder = Arc::new(RecordingAgentPost { sent: parking_lot::Mutex::new(Vec::new()) });
+        let agent_id = "agent-preload-gate".to_owned();
+        let mut detail3 = detail.clone();
+        detail3.url = "https://github.com/acme/web/pull/101".into();
+        let pr_key3 = super::super::pr_watch::pr_key(&detail3.url);
+        let check0_key =
+            tempest_core::pr::checks::check_run_key(&detail3.head_ref_oid, &detail3.checks[0]);
+
+        view.update_in(cx, |app, window, cx| {
+            app.core.update(cx, |core, _| {
+                core.pr_work.loaded = false;
+                core.pr_work.poll_after_load.clear();
+                core.pr_watch = WatchStore::empty(scratch.config.join("pr-watch.json"));
+                core.config.gh_path = Some("/usr/bin/false".to_owned());
+                core.pick_post = Some(recorder.clone());
+                core.hosted.insert(
+                    agent_id.clone(),
+                    super::super::agents::Hosted {
+                        address: agent_id.clone(),
+                        worktree: scratch.worktree.clone(),
+                        kind: "claude".into(),
+                        pid: None,
+                        state: None,
+                        labelled_at: 0,
+                        turn: 0,
+                        seen_turn: 0,
+                        session: None,
+                        instance: Some("inst-1".into()),
+                        created_ms: 1000,
+                    },
+                );
+            });
+            // User turns AutoFix on BEFORE disk load finishes.
+            app.set_pr_watch_option(
+                &detail3.url,
+                crate::session_panel::WatchOption::AutoFix,
+                true,
+                window,
+                cx,
+            );
+            // Calling `act_on_pr` before load finishes must NOT post anything.
+            app.core.update(cx, |core, cx| {
+                core.act_on_pr(&pr_key3, &detail3, None, cx);
+                assert!(core.pr_work.poll_after_load.contains(&pr_key3));
+            });
+        });
+        cx.run_until_parked();
+        assert!(
+            recorder.sent.lock().is_empty(),
+            "Auto-fix must not send before pr-watch.json finishes loading"
+        );
+
+        // Now disk load completes with a saved manual receipt for check 0 (`cargo test`)
+        // and saved `agent_id`. After load, `act_on_pr` sends ONLY check 1 (`lint`),
+        // records its automatic receipt in the loaded store, and never resends either!
+        core.update(cx, |core, cx| {
+            let mut saved = WatchStore::empty(scratch.config.join("pr-watch.json"));
+            let mut w = Watch { agent_id: Some(agent_id.clone()), ..Default::default() };
+            w.record_manual_check_runs(std::slice::from_ref(&check0_key));
+            saved.prs.insert(pr_key3.clone(), w);
+            core.merge_loaded_pr_watch(saved, cx);
+            assert!(core.pr_work.poll_after_load.is_empty());
+            core.act_on_pr(&pr_key3, &detail3, None, cx);
+        });
+        eventually(cx, "post-load Auto-fix sends only non-manually-sent check 1", |_| {
+            !recorder.sent.lock().is_empty()
+        });
+        {
+            let sent = recorder.sent.lock();
+            assert_eq!(sent.len(), 1);
+            assert!(sent[0].1.contains("- lint"), "{}", sent[0].1);
+            assert!(!sent[0].1.contains("- cargo test"), "{}", sent[0].1);
+        }
+        // Automatic receipt stays persisted in `pr_watch` -> subsequent poll sends nothing.
+        core.update(cx, |core, cx| {
+            core.act_on_pr(&pr_key3, &detail3, None, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(recorder.sent.lock().len(), 1);
+    }
+
+    struct DelayedAgentPost {
+        delay: std::time::Duration,
+        sent: parking_lot::Mutex<Vec<(String, String)>>,
+    }
+
+    impl super::super::browser::AgentPost for DelayedAgentPost {
+        fn post(&self, id: &str, _label: &str, text: &str, _submit: bool) -> Result<(), String> {
+            std::thread::sleep(self.delay);
+            self.sent.lock().push((id.to_owned(), text.to_owned()));
+            Ok(())
+        }
+    }
+
+    #[gpui_kit::test]
+    fn checks_panel_autofix_and_manual_send_share_inflight_lock_and_block_both_interleavings(
+        cx: &mut TestAppContext,
+    ) {
+        let (scratch, view1, cx) = app_on_repo(cx);
+        let worktree = scratch.worktree.clone();
+        let detail = checks_test_detail(Some(worktree.clone()), Some(true), "me", "me");
+        let pr_key = super::super::pr_watch::pr_key(&detail.url);
+        let key0 = tempest_core::pr::checks::check_run_key(&detail.head_ref_oid, &detail.checks[0]);
+        let key1 = tempest_core::pr::checks::check_run_key(&detail.head_ref_oid, &detail.checks[1]);
+
+        let poster = Arc::new(DelayedAgentPost {
+            delay: std::time::Duration::from_millis(50),
+            sent: parking_lot::Mutex::new(Vec::new()),
+        });
+        let running_id = "agent-live-lock".to_owned();
+        let picked = PickAgent {
+            id: running_id.clone(),
+            label: "Claude".into(),
+            kind: Some("claude".into()),
+            worktree: Some(worktree.clone()),
+            address: Some(running_id.clone()),
+            instance: Some("inst-1".into()),
+            created_ms: Some(1000),
+            remote: false,
+            machine_id: None,
+            machine_target: None,
+        };
+        let core = view1.read_with(cx, |app, _| app.core.clone());
+
+        view1.update_in(cx, |app, window, cx| {
+            app.core.update(cx, |core, cx| {
+                core.pr_work.loaded = true;
+                core.pr_viewer = Some("me".into());
+                core.pick_post = Some(poster.clone());
+                core.hosted.insert(
+                    running_id.clone(),
+                    super::super::agents::Hosted {
+                        address: running_id.clone(),
+                        worktree: worktree.clone(),
+                        kind: "claude".into(),
+                        pid: None,
+                        state: None,
+                        labelled_at: 0,
+                        turn: 0,
+                        seen_turn: 0,
+                        session: None,
+                        instance: Some("inst-1".into()),
+                        created_ms: 1000,
+                    },
+                );
+                let w = core.pr_watch.entry(&pr_key);
+                w.enable_auto_fix(Some(running_id.clone()), "2026-12-06T00:00:00Z".into());
+                w.worktree_path = Some(worktree.clone());
+                cx.notify();
+            });
+            app.run_command("window.new", window, cx);
+        });
+        eventually(cx, "second window opened", |cx| {
+            core.read_with(cx, |c, _| c.windows.len() == 2)
+        });
+        let (handle2, view2) = core.read_with(cx, |c, _| {
+            let w2 = &c.windows[1];
+            (w2.handle, w2.view.upgrade().expect("window 2"))
+        });
+
+        // Interleaving A: Window 1 starts a manual send on check 0 (claiming
+        // `pr_checks_sending` before the background post completes).
+        view1.update_in(cx, |app, window, cx| {
+            app.send_check_fix(
+                CheckFixSend {
+                    worktree: worktree.clone(),
+                    target: CheckAgentTarget::Running(Box::new(picked.clone())),
+                    pr_url: detail.url.clone(),
+                    pr_number: detail.number,
+                    head_oid: detail.head_ref_oid.clone(),
+                    check_run_keys: vec![key0.clone()],
+                    message: "manual check 0".into(),
+                    submission_id: 1,
+                    draft_rev: 0,
+                },
+                window,
+                cx,
+            );
+        });
+        assert!(core.read_with(cx, |c, _| !c.pr_checks_sending.is_empty()));
+
+        // While manual send is in flight, Auto-fix poll AND a concurrent manual send
+        // from Window 2 on the same check must both be blocked.
+        core.update(cx, |core, cx| {
+            core.act_on_pr(&pr_key, &detail, None, cx);
+        });
+        let _ = cx.update_window(handle2, |_, window, cx| {
+            view2.update(cx, |app, cx| {
+                app.send_check_fix(
+                    CheckFixSend {
+                        worktree: worktree.clone(),
+                        target: CheckAgentTarget::Running(Box::new(picked.clone())),
+                        pr_url: detail.url.clone(),
+                        pr_number: detail.number,
+                        head_oid: detail.head_ref_oid.clone(),
+                        check_run_keys: vec![key0.clone()],
+                        message: "duplicate manual check 0 from window 2".into(),
+                        submission_id: 2,
+                        draft_rev: 0,
+                    },
+                    window,
+                    cx,
+                );
+            });
+        });
+        core.read_with(cx, |c, _| {
+            assert!(
+                c.notice.as_deref().is_some_and(|n| n.contains("Already sending")),
+                "expected window-2 duplicate refusal notice, got {:?}",
+                c.notice
+            );
+        });
+
+        // Drain the in-flight manual send -> records receipt & releases lock.
+        eventually(cx, "manual send completed and recorded receipt", |cx| {
+            core.read_with(cx, |c, _| {
+                c.pr_checks_sending.is_empty()
+                    && c.pr_watch
+                        .get(&pr_key)
+                        .was_manually_sent(&detail.head_ref_oid, &detail.checks[0])
+            })
+        });
+        assert_eq!(poster.sent.lock().len(), 1);
+        assert!(poster.sent.lock()[0].1.contains("manual check 0"));
+
+        // Interleaving B: Auto-fix now runs for the remaining check 1 (`lint`) and
+        // claims `pr_checks_sending`; a concurrent manual send for check 1 from
+        // Window 2 must be refused before the background post finishes.
+        core.update(cx, |core, cx| {
+            core.act_on_pr(&pr_key, &detail, None, cx);
+        });
+        assert!(core.read_with(cx, |c, _| !c.pr_checks_sending.is_empty()));
+        let _ = cx.update_window(handle2, |_, window, cx| {
+            view2.update(cx, |app, cx| {
+                app.send_check_fix(
+                    CheckFixSend {
+                        worktree: worktree.clone(),
+                        target: CheckAgentTarget::Running(Box::new(picked.clone())),
+                        pr_url: detail.url.clone(),
+                        pr_number: detail.number,
+                        head_oid: detail.head_ref_oid.clone(),
+                        check_run_keys: vec![key1.clone()],
+                        message: "manual check 1 while autofix running".into(),
+                        submission_id: 3,
+                        draft_rev: 0,
+                    },
+                    window,
+                    cx,
+                );
+            });
+        });
+        core.read_with(cx, |c, _| {
+            assert!(
+                c.notice.as_deref().is_some_and(|n| n.contains("Already sending")),
+                "expected refusal notice while autofix in flight, got {:?}",
+                c.notice
+            );
+        });
+        eventually(cx, "auto-fix finished check 1", |cx| {
+            core.read_with(cx, |c, _| {
+                c.pr_checks_sending.is_empty()
+                    && c.pr_watch
+                        .get(&pr_key)
+                        .was_auto_fix_reported(&detail.head_ref_oid, &detail.checks[1])
+            })
+        });
+        assert_eq!(poster.sent.lock().len(), 2);
+        assert!(poster.sent.lock()[1].1.contains("- lint"));
+        assert!(!poster.sent.lock()[1].1.contains("- cargo test"));
+    }
+
+    #[gpui_kit::test]
+    fn checks_panel_failed_new_agent_launch_releases_lock_without_recording_receipt(
+        cx: &mut TestAppContext,
+    ) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let failing_claude = scratch.config.join("failing-claude.sh");
+        std::fs::write(&failing_claude, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&failing_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let detail = checks_test_detail(Some(scratch.worktree.clone()), Some(true), "me", "me");
+        let pr_key = super::super::pr_watch::pr_key(&detail.url);
+        let key0 = tempest_core::pr::checks::check_run_key(&detail.head_ref_oid, &detail.checks[0]);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+
+        view.update_in(cx, |app, window, cx| {
+            app.core.update(cx, |core, _| {
+                core.pr_work.loaded = true;
+                core.config.claude_path = Some(failing_claude.to_string_lossy().into_owned());
+            });
+            app.send_check_fix(
+                CheckFixSend {
+                    worktree: scratch.worktree.clone(),
+                    target: CheckAgentTarget::New(PaneTabKind::Claude),
+                    pr_url: detail.url.clone(),
+                    pr_number: detail.number,
+                    head_oid: detail.head_ref_oid.clone(),
+                    check_run_keys: vec![key0.clone()],
+                    message: "fix cargo test".into(),
+                    submission_id: 1,
+                    draft_rev: 0,
+                },
+                window,
+                cx,
+            );
+        });
+
+        eventually(cx, "failing launch clears lock and pending map", |cx| {
+            core.read_with(cx, |c, _| {
+                c.pr_checks_sending.is_empty() && c.pending_check_fix_launches.is_empty()
+            })
+        });
+        core.read_with(cx, |c, _| {
+            assert!(
+                !c.effective_pr_watch(&pr_key)
+                    .was_manually_sent(&detail.head_ref_oid, &detail.checks[0]),
+                "a failed new-agent launch must NOT record a manual receipt"
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn checks_panel_composer_detects_stale_refresh_keeps_edits_and_flags_exited_agent(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::Modifiers;
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let worktree = scratch.worktree.clone();
+        let detail = checks_test_detail(Some(worktree.clone()), Some(true), "me", "me");
+        let running_id = "agent-live-stale".to_owned();
+
+        view.update_in(cx, |app, window, cx| {
+            app.core.update(cx, |core, cx| {
+                core.config.gh_path = Some("/usr/bin/false".to_owned());
+                core.hosted.insert(
+                    running_id.clone(),
+                    super::super::agents::Hosted {
+                        address: running_id.clone(),
+                        worktree: worktree.clone(),
+                        kind: "claude".into(),
+                        pid: None,
+                        state: None,
+                        labelled_at: 0,
+                        turn: 0,
+                        seen_turn: 0,
+                        session: None,
+                        instance: Some("inst-1".into()),
+                        created_ms: 1000,
+                    },
+                );
+                if let Some(tree) = core.trees.get(&worktree).cloned()
+                    && let Some(pane_id) = tree.all_panes().first().map(|p| p.id.clone())
+                {
+                    let mut tab = PaneTab::new(PaneTabKind::Claude, "Claude");
+                    tab.terminal_id = Some(running_id.clone());
+                    let updated = tree.updating_pane(&pane_id, &|pane| {
+                        let mut pane = pane.clone();
+                        pane.tabs.push(tab.clone());
+                        pane
+                    });
+                    core.trees.insert(worktree.clone(), updated);
+                }
+                cx.notify();
+            });
+            app.set_pr_review_open(true, window, cx);
+            app.sync_pr_review(window, cx);
+        });
+        let review = view.read_with(cx, |app, _| app.pr_review.clone().expect("review view"));
+        review.update(cx, |r, cx| r.inject_detail_for_test(detail.clone(), cx));
+        cx.run_until_parked();
+
+        // Open checks panel -> Send to agent -> edit the draft text.
+        let pill = cx.debug_bounds("review-triage-checks").expect("checks pill");
+        cx.simulate_click(pill.center(), Modifiers::default());
+        cx.run_until_parked();
+        let send_one = cx.debug_bounds("checks-send-one").expect("Send to agent");
+        cx.simulate_click(send_one.center(), Modifiers::default());
+        cx.run_until_parked();
+
+        let custom_note = "Custom user edit that must survive refresh";
+        review.update_in(cx, |r, window, cx| {
+            r.set_checks_composer_text_for_test(custom_note.to_owned(), window, cx);
+        });
+        cx.run_until_parked();
+
+        // PR pushes a new commit (`head_ref_oid` changes) -> composer marks stale
+        // WITHOUT discarding edits, and Send is refused while keeping composer open.
+        let mut updated_detail = detail.clone();
+        updated_detail.head_ref_oid = "fedcba9876543210".into();
+        review.update(cx, |r, cx| r.inject_detail_for_test(updated_detail, cx));
+        cx.run_until_parked();
+
+        assert!(cx.debug_bounds("checks-warn-stale").is_some());
+        assert_eq!(review.read_with(cx, |r, cx| r.checks_composer_text_for_test(cx)), custom_note);
+        let submit = cx.debug_bounds("checks-send-submit").expect("Send button");
+        cx.simulate_click(submit.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("checks-send-composer").is_some(), "refused submit keeps composer");
+        assert_eq!(review.read_with(cx, |r, cx| r.checks_composer_text_for_test(cx)), custom_note);
+
+        // Clicking "Keep edits" updates target head_oid while preserving the custom text.
+        let keep = cx.debug_bounds("checks-keep-edits").expect("Keep edits button");
+        cx.simulate_click(keep.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("checks-warn-stale").is_none());
+        assert_eq!(review.read_with(cx, |r, cx| r.checks_composer_text_for_test(cx)), custom_note);
+
+        // Now the running agent is replaced by a new process with the same logical ID
+        // (different instance/created_ms) -> composer flags target exited and refuses Send.
+        view.update_in(cx, |app, window, cx| {
+            app.core.update(cx, |core, cx| {
+                if let Some(h) = core.hosted.get_mut(&running_id) {
+                    h.instance = Some("inst-2-replaced".into());
+                    h.created_ms = 2000;
+                }
+                cx.notify();
+            });
+            app.sync_pr_review(window, cx);
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("checks-warn-target-exited").is_some());
+        assert!(cx.debug_bounds("checks-target-exited").is_some());
+        let submit = cx.debug_bounds("checks-send-submit").expect("Send button");
+        cx.simulate_click(submit.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("checks-send-composer").is_some());
+
+        // Single check vanishes (passes while `lint` still fails): composer must NOT
+        // silently widen to `AllFailed` (`checks-keep-edits` is absent) and preserves edits.
+        let mut vanished = detail.clone();
+        vanished.head_ref_oid = "fedcba9876543210".into();
+        vanished.checks[0].state = tempest_core::pr::review::CheckState::Success;
+        review.update(cx, |r, cx| r.inject_detail_for_test(vanished, cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("checks-warn-stale").is_some());
+        assert!(cx.debug_bounds("checks-keep-edits").is_none());
+        assert_eq!(review.read_with(cx, |r, cx| r.checks_composer_text_for_test(cx)), custom_note);
+
+        // Open `AllFailed` untouched -> a context change (`viewer_login = None`)
+        // automatically regenerates the untouched draft (removing "and push"), and a
+        // newly failing job on the same head invalidates an edited `AllFailed` draft!
+        let mut all_detail = detail.clone();
+        all_detail.checks[1].state = tempest_core::pr::review::CheckState::Pending;
+        review.update(cx, |r, cx| r.inject_detail_for_test(all_detail.clone(), cx));
+        cx.run_until_parked();
+        let send_all = cx.debug_bounds("checks-send-all-failed").expect("Send all failed");
+        cx.simulate_click(send_all.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert!(
+            review.read_with(cx, |r, cx| r.checks_composer_text_for_test(cx)).contains("and push.")
+        );
+
+        let mut unverified_viewer = all_detail.clone();
+        unverified_viewer.viewer_login = None;
+        review.update(cx, |r, cx| r.inject_detail_for_test(unverified_viewer.clone(), cx));
+        cx.run_until_parked();
+        let regenerated = review.read_with(cx, |r, cx| r.checks_composer_text_for_test(cx));
+        assert!(
+            regenerated.contains("Do not push or post anything to GitHub without asking."),
+            "untouched draft must regenerate when ownership verification changes: {regenerated}"
+        );
+
+        // Edit the `AllFailed` draft, then have the pending `lint` check fail on the same head
+        // -> set equality check flags `checks-warn-stale` while preserving edits.
+        let edited_all = "Edited all-failed draft";
+        review.update_in(cx, |r, window, cx| {
+            r.set_checks_composer_text_for_test(edited_all.to_owned(), window, cx);
+        });
+        cx.run_until_parked();
+        let mut newly_failed = unverified_viewer;
+        newly_failed.checks[1].state = tempest_core::pr::review::CheckState::Failure;
+        review.update(cx, |r, cx| r.inject_detail_for_test(newly_failed, cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("checks-warn-stale").is_some());
+        assert_eq!(review.read_with(cx, |r, cx| r.checks_composer_text_for_test(cx)), edited_all);
+    }
+
+    #[gpui_kit::test]
+    fn checks_panel_delayed_send_and_delegated_launch_never_clear_other_drafts(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::Modifiers;
+
+        let (scratch, view1, cx) = app_on_repo(cx);
+        let worktree = scratch.worktree.clone();
+        let detail = checks_test_detail(Some(worktree.clone()), Some(true), "me", "me");
+        let poster = Arc::new(DelayedAgentPost {
+            delay: std::time::Duration::from_millis(60),
+            sent: parking_lot::Mutex::new(Vec::new()),
+        });
+        let running_id = "agent-live-delayed".to_owned();
+        let core = view1.read_with(cx, |app, _| app.core.clone());
+
+        view1.update_in(cx, |app, window, cx| {
+            app.core.update(cx, |core, cx| {
+                core.pr_work.loaded = true;
+                core.config.gh_path = Some("/usr/bin/false".to_owned());
+                core.pick_post = Some(poster.clone());
+                core.hosted.insert(
+                    running_id.clone(),
+                    super::super::agents::Hosted {
+                        address: running_id.clone(),
+                        worktree: worktree.clone(),
+                        kind: "claude".into(),
+                        pid: None,
+                        state: None,
+                        labelled_at: 0,
+                        turn: 0,
+                        seen_turn: 0,
+                        session: None,
+                        instance: Some("inst-1".into()),
+                        created_ms: 1000,
+                    },
+                );
+                if let Some(tree) = core.trees.get(&worktree).cloned()
+                    && let Some(pane_id) = tree.all_panes().first().map(|p| p.id.clone())
+                {
+                    let mut tab = PaneTab::new(PaneTabKind::Claude, "Claude");
+                    tab.terminal_id = Some(running_id.clone());
+                    let updated = tree.updating_pane(&pane_id, &|pane| {
+                        let mut pane = pane.clone();
+                        pane.tabs.push(tab.clone());
+                        pane
+                    });
+                    core.trees.insert(worktree.clone(), updated);
+                }
+                cx.notify();
+            });
+            app.run_command("window.new", window, cx);
+        });
+        eventually(cx, "second window opened", |cx| {
+            core.read_with(cx, |c, _| c.windows.len() == 2)
+        });
+        let (handle2, view2) = core.read_with(cx, |c, _| {
+            let w2 = &c.windows[1];
+            (w2.handle, w2.view.upgrade().expect("window 2"))
+        });
+
+        // Open PR Review + Checks composer with distinct edited drafts in BOTH windows.
+        view1.update_in(cx, |app, window, cx| {
+            app.set_pr_review_open(true, window, cx);
+            app.sync_pr_review(window, cx);
+        });
+        let review1 = view1.read_with(cx, |app, _| app.pr_review.clone().expect("review1"));
+        review1.update(cx, |r, cx| r.inject_detail_for_test(detail.clone(), cx));
+        let _ = cx.update_window(handle2, |_, window, cx| {
+            view2.update(cx, |app, cx| {
+                app.set_pr_review_open(true, window, cx);
+                app.sync_pr_review(window, cx);
+            });
+        });
+        let review2 = view2.read_with(cx, |app, _| app.pr_review.clone().expect("review2"));
+        review2.update(cx, |r, cx| r.inject_detail_for_test(detail.clone(), cx));
+        cx.run_until_parked();
+
+        // Window 1 opens single-check composer, edits it, submits -> while the delayed
+        // post is in flight, Window 1 edits the draft further (bumping `draft_rev`).
+        let pill = cx.debug_bounds("review-triage-checks").expect("checks pill");
+        cx.simulate_click(pill.center(), Modifiers::default());
+        cx.run_until_parked();
+        let send_one = cx.debug_bounds("checks-send-one").expect("Send to agent");
+        cx.simulate_click(send_one.center(), Modifiers::default());
+        cx.run_until_parked();
+
+        review1.update_in(cx, |r, window, cx| {
+            r.set_checks_composer_text_for_test("Window 1 first edit".into(), window, cx);
+            r.submit_check_send_for_test(cx);
+            // User edits draft again while post is still in flight.
+            r.set_checks_composer_text_for_test("Window 1 newer unsent edit".into(), window, cx);
+        });
+        eventually(cx, "delayed post finished", |_| !poster.sent.lock().is_empty());
+        // Window 1's newer unsent edit must NOT be cleared and PR Review stays open!
+        assert!(view1.read_with(cx, |app, _| app.pr_review_open));
+        assert_eq!(
+            review1.read_with(cx, |r, cx| r.checks_composer_text_for_test(cx)),
+            "Window 1 newer unsent edit"
+        );
+
+        // Now Window 2 delegates a new-agent launch to owner Window 1: Window 1's
+        // unrelated edited composer must remain completely intact!
+        let (claude, _captured) = standin_claude(&scratch.config);
+        core.update(cx, |core, _| {
+            core.config.claude_path = Some(claude);
+        });
+        let key1 = tempest_core::pr::checks::check_run_key(&detail.head_ref_oid, &detail.checks[1]);
+        let _ = cx.update_window(handle2, |_, window, cx| {
+            view2.update(cx, |app, cx| {
+                app.send_check_fix(
+                    CheckFixSend {
+                        worktree: worktree.clone(),
+                        target: CheckAgentTarget::New(PaneTabKind::Claude),
+                        pr_url: detail.url.clone(),
+                        pr_number: detail.number,
+                        head_oid: detail.head_ref_oid.clone(),
+                        check_run_keys: vec![key1],
+                        message: "Window 2 delegated launch".into(),
+                        submission_id: 99,
+                        draft_rev: 0,
+                    },
+                    window,
+                    cx,
+                );
+            });
+        });
+        eventually(cx, "delegated launch settled", |cx| {
+            core.read_with(cx, |c, _| {
+                c.pr_checks_sending.is_empty() && c.pending_check_fix_launches.is_empty()
+            })
+        });
+        assert_eq!(
+            review1.read_with(cx, |r, cx| r.checks_composer_text_for_test(cx)),
+            "Window 1 newer unsent edit",
+            "delegating from Window 2 into owner Window 1 must never clear Window 1's draft"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn checks_panel_unconfirmed_new_agent_launch_can_be_dismissed_or_confirmed(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::Modifiers;
+        use std::os::unix::fs::PermissionsExt;
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let slow_claude = scratch.config.join("slow-claude.sh");
+        // Stays alive long enough to remain unconfirmed in local PTY mode.
+        std::fs::write(&slow_claude, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        std::fs::set_permissions(&slow_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let detail = checks_test_detail(Some(scratch.worktree.clone()), Some(true), "me", "me");
+        let pr_key = super::super::pr_watch::pr_key(&detail.url);
+        let key0 = tempest_core::pr::checks::check_run_key(&detail.head_ref_oid, &detail.checks[0]);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+
+        view.update_in(cx, |app, window, cx| {
+            app.core.update(cx, |core, _| {
+                core.pr_work.loaded = true;
+                core.config.gh_path = Some("/usr/bin/false".to_owned());
+                core.config.claude_path = Some(slow_claude.to_string_lossy().into_owned());
+            });
+            app.set_pr_review_open(true, window, cx);
+            app.sync_pr_review(window, cx);
+        });
+        let review = view.read_with(cx, |app, _| app.pr_review.clone().expect("review"));
+        review.update(cx, |r, cx| r.inject_detail_for_test(detail.clone(), cx));
+        cx.run_until_parked();
+
+        // Start a new long-lived agent tab for check 0.
+        view.update_in(cx, |app, window, cx| {
+            app.send_check_fix(
+                CheckFixSend {
+                    worktree: scratch.worktree.clone(),
+                    target: CheckAgentTarget::New(PaneTabKind::Claude),
+                    pr_url: detail.url.clone(),
+                    pr_number: detail.number,
+                    head_oid: detail.head_ref_oid.clone(),
+                    check_run_keys: vec![key0.clone()],
+                    message: "fix cargo test".into(),
+                    submission_id: 1,
+                    draft_rev: 0,
+                },
+                window,
+                cx,
+            );
+        });
+        eventually(cx, "launch marked started and still unconfirmed", |cx| {
+            core.read_with(cx, |c, _| c.pending_check_fix_launches.values().any(|p| p.started))
+        });
+        // No heuristic timer auto-confirms it: receipt is NOT recorded yet.
+        assert!(!core.read_with(cx, |c, _| {
+            c.effective_pr_watch(&pr_key).was_manually_sent(&detail.head_ref_oid, &detail.checks[0])
+        }));
+
+        // Re-open PR Review and Checks panel: unconfirmed-launch banner is visible!
+        view.update_in(cx, |app, window, cx| {
+            app.set_pr_review_open(true, window, cx);
+            app.sync_pr_review(window, cx);
+        });
+        cx.run_until_parked();
+        let pill = cx.debug_bounds("review-triage-checks").expect("checks pill");
+        cx.simulate_click(pill.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("checks-unconfirmed-launch-0").is_some());
+
+        // Clicking "Dismiss / Retry" releases lock WITHOUT recording a receipt.
+        let dismiss = cx.debug_bounds("checks-launch-dismiss-0").expect("Dismiss button");
+        cx.simulate_click(dismiss.center(), Modifiers::default());
+        cx.run_until_parked();
+        core.read_with(cx, |c, _| {
+            assert!(c.pr_checks_sending.is_empty());
+            assert!(c.pending_check_fix_launches.is_empty());
+            assert!(
+                !c.effective_pr_watch(&pr_key)
+                    .was_manually_sent(&detail.head_ref_oid, &detail.checks[0])
+            );
+        });
+
+        // Clean up the spawned `sleep 30` terminal before dropping scratch.
+        core.update(cx, |c, _| c.terminals.clear());
     }
 }

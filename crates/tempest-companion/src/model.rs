@@ -16,7 +16,7 @@ use std::path::Path;
 
 use serde_json::Value;
 use tempest_core::attention::{Activity, reports_needing_input};
-use tempest_core::hosts::HostFolder;
+use tempest_core::hosts::{HostFolder, HostFolders};
 use tempest_core::session_state::SessionState;
 use tempest_hc::{HcEvent, HcTerminal, labels};
 
@@ -30,21 +30,43 @@ pub struct KnownWorktree {
     pub path: String,
     pub repo_id: String,
     pub repo_name: String,
+    /// Its repository's path on this Mac; empty for a folder on a host.
+    pub repo_path: String,
     /// The machine, for a folder on an SSH host.
     pub host: Option<String>,
 }
 
 impl KnownWorktree {
-    /// A folder on an SSH host, which has no repository: it sits under its
-    /// machine, as in the sidebar.
-    pub fn of_host_folder(folder: &HostFolder) -> Option<KnownWorktree> {
+    /// A folder on an SSH host, where the sidebar lists it: a working copy
+    /// of a repository there that is the same project as one of `local`
+    /// goes with that repository; one of any other repository there goes
+    /// under that repository, in its machine's section; a plain folder
+    /// goes straight under its machine.
+    pub fn of_host_folder(
+        folder: &HostFolder,
+        hosts: &HostFolders,
+        local: &[KnownWorktree],
+    ) -> Option<KnownWorktree> {
         let path = tempest_core::hosts::host_path(&folder.machine, &folder.path)?;
+        let repo = folder.repo.as_deref().and_then(|repo| hosts.repo_at(&folder.machine, repo));
+        let linked = repo.and_then(|repo| {
+            let here = repo.local_repo.as_deref()?;
+            local.iter().find(|worktree| worktree.repo_path == here)
+        });
+        let (repo_id, repo_name) = match (linked, repo) {
+            (Some(here), _) => (here.repo_id.clone(), here.repo_name.clone()),
+            (None, Some(repo)) => {
+                (tempest_core::hosts::host_path(&repo.machine, &repo.path)?, repo.name.clone())
+            }
+            (None, None) => (format!("ssh://{}", folder.machine), folder.machine.clone()),
+        };
         Some(KnownWorktree {
             id: path.clone(),
             name: folder.name.clone(),
             path,
-            repo_id: format!("ssh://{}", folder.machine),
-            repo_name: folder.machine.clone(),
+            repo_id,
+            repo_name,
+            repo_path: String::new(),
             host: Some(folder.machine.clone()),
         })
     }
@@ -171,7 +193,9 @@ pub struct Model {
     /// By herdr-core address (`t7`, or `host/t7` on another machine).
     terminals: HashMap<String, Tracked>,
     worktrees: Vec<KnownWorktree>,
-    /// Folders on SSH hosts, from `hosts.json`.
+    /// What `hosts.json` says of other machines.
+    hosts: HostFolders,
+    /// Its folders as worktrees, placed as the sidebar places them.
     host_folders: Vec<KnownWorktree>,
     /// `None` until read, or when the app's file could not be.
     tabs: Option<SavedTabs>,
@@ -197,10 +221,23 @@ impl Model {
 
     pub fn set_worktrees(&mut self, worktrees: Vec<KnownWorktree>) {
         self.worktrees = worktrees;
+        self.place_host_folders();
     }
 
-    pub fn set_host_folders(&mut self, folders: &[HostFolder]) {
-        self.host_folders = folders.iter().filter_map(KnownWorktree::of_host_folder).collect();
+    pub fn set_host_folders(&mut self, hosts: HostFolders) {
+        self.hosts = hosts;
+        self.place_host_folders();
+    }
+
+    fn place_host_folders(&mut self) {
+        self.host_folders = self
+            .hosts
+            .folders
+            .iter()
+            .filter_map(|folder| {
+                KnownWorktree::of_host_folder(folder, &self.hosts, &self.worktrees)
+            })
+            .collect();
     }
 
     pub fn set_tabs(&mut self, tabs: Option<SavedTabs>) {
@@ -640,7 +677,21 @@ mod tests {
             path: "/w/one".into(),
             repo_id: "r1".into(),
             repo_name: "repo".into(),
+            repo_path: "/w/one".into(),
             host: None,
+        }
+    }
+
+    fn box_app() -> HostFolders {
+        HostFolders {
+            folders: vec![HostFolder {
+                machine: "box".into(),
+                path: "/srv/app".into(),
+                name: "app".into(),
+                repo: None,
+                branch: None,
+            }],
+            ..HostFolders::default()
         }
     }
 
@@ -756,13 +807,7 @@ mod tests {
         shell.labels.insert("tempest.kind".into(), "shell".into());
         model.replace(vec![remote, shell]);
         model.set_worktrees(vec![worktree_one()]);
-        model.set_host_folders(&[HostFolder {
-            machine: "box".into(),
-            path: "/srv/app".into(),
-            name: "app".into(),
-            repo: None,
-            branch: None,
-        }]);
+        model.set_host_folders(box_app());
         model.set_tabs(Some(SavedTabs {
             hidden: HashSet::from(["/w/one".to_owned()]),
             ..SavedTabs::default()
@@ -818,6 +863,7 @@ mod tests {
             path: "/w/one".into(),
             repo_id: "r1".into(),
             repo_name: "repo".into(),
+            repo_path: "/w/one".into(),
             host: None,
         }]);
         let agents = model.agents();
@@ -839,6 +885,7 @@ mod tests {
             path: "/w/one".into(),
             repo_id: "r1".into(),
             repo_name: "repo".into(),
+            repo_path: "/w/one".into(),
             host: None,
         }]);
         let agents = model.agents();
@@ -876,11 +923,7 @@ mod tests {
         let mut remote = terminal("box/t1", json!({}));
         remote.labels.insert("tempest.workspace".into(), "ssh://box/srv/app".into());
         model.replace(vec![remote]);
-        model.set_host_folders(&[HostFolder {
-            machine: "box".into(),
-            path: "/srv/app".into(),
-            name: "app".into(),
-        }]);
+        model.set_host_folders(box_app());
         model.set_tabs(Some(tabs(&[("a1", "Local tab")])));
         let agent = &model.agents()["a1"];
         assert_eq!((agent.placement, agent.label.as_str()), (Some(Placement::NoTab), "Claude"));
@@ -938,5 +981,51 @@ mod tests {
         model.replace(vec![ended]);
         assert_eq!(model.agents()["a1"].reports_status, Some(true));
         assert_eq!(model.view().worktrees.len(), 0);
+    }
+
+    #[test]
+    fn host_folders_sit_where_the_sidebar_lists_them() {
+        let folder = |path: &str, repo: Option<&str>| HostFolder {
+            machine: "box".into(),
+            path: path.into(),
+            name: path.rsplit('/').next().unwrap().into(),
+            repo: repo.map(str::to_owned),
+            branch: None,
+        };
+        let repo = |path: &str, local: Option<&str>| tempest_core::hosts::HostRepo {
+            machine: "box".into(),
+            path: path.into(),
+            name: format!("{path} there"),
+            local_repo: local.map(str::to_owned),
+            origin: None,
+            managed: false,
+        };
+        let hosts = HostFolders {
+            folders: vec![
+                folder("/plain", None),
+                folder("/linked-wt", Some("/linked")),
+                folder("/own-wt", Some("/own")),
+                folder("/stale-wt", Some("/stale")),
+            ],
+            // "/stale" is linked to a repository this Mac no longer has.
+            repos: vec![
+                repo("/linked", Some("/w/one")),
+                repo("/own", None),
+                repo("/stale", Some("/gone")),
+            ],
+            ..HostFolders::default()
+        };
+        let mut model = Model::default();
+        model.set_host_folders(hosts);
+        model.set_worktrees(vec![worktree_one()]);
+        let worktrees = model.view().worktrees;
+        let repo_of = |path: &str| {
+            let worktree = worktrees.iter().find(|w| w.path == format!("ssh://box{path}")).unwrap();
+            (worktree.repo_id.as_str(), worktree.repo_name.as_str(), worktree.host.as_deref())
+        };
+        assert_eq!(repo_of("/plain"), ("ssh://box", "box", Some("box")));
+        assert_eq!(repo_of("/linked-wt"), ("r1", "repo", Some("box")), "with this Mac's own");
+        assert_eq!(repo_of("/own-wt"), ("ssh://box/own", "/own there", Some("box")));
+        assert_eq!(repo_of("/stale-wt"), ("ssh://box/stale", "/stale there", Some("box")));
     }
 }

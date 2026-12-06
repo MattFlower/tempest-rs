@@ -15,7 +15,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
 use tempest_core::config::{PathResolver, Paths};
-use tempest_core::hosts::{HostFolder, HostFolders};
+use tempest_core::hosts::HostFolders;
 use tempest_core::worktree::WorktreeManager;
 use tempest_hc::{HcClient, HcNotice, labels};
 use tokio::sync::broadcast;
@@ -205,10 +205,10 @@ impl Hub {
     }
 
     /// What the app saved of its tabs, and its folders on SSH hosts.
-    pub fn set_saved(&self, tabs: Option<SavedTabs>, host_folders: &[HostFolder]) {
+    pub fn set_saved(&self, tabs: Option<SavedTabs>, hosts: HostFolders) {
         let mut state = self.state.lock();
         state.model.set_tabs(tabs);
-        state.model.set_host_folders(host_folders);
+        state.model.set_host_folders(hosts);
         self.publish(&mut state, false);
     }
 }
@@ -293,6 +293,7 @@ pub fn known_worktrees(paths: &Paths) -> Vec<KnownWorktree> {
                 path: worktree.path,
                 repo_id: repo.id.clone(),
                 repo_name: repo.name.clone(),
+                repo_path: repo.path.clone(),
                 host: None,
             })
         })
@@ -317,7 +318,7 @@ pub fn follow_saved(hub: Arc<Hub>, paths: Paths, every: Duration) {
                 let now = (stamp(&tabs_file), stamp(&hosts_file));
                 if last.as_ref() != Some(&now) {
                     let tabs = SavedTabs::read(&tabs_file);
-                    hub.set_saved(tabs, &HostFolders::load(&paths).folders);
+                    hub.set_saved(tabs, HostFolders::load(&paths));
                     last = Some(now);
                 }
                 std::thread::sleep(every);

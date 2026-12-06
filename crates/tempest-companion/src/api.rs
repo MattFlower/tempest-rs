@@ -168,7 +168,7 @@ pub struct Agent {
     pub created_at: Option<u64>,
     /// Whether a tab in Tempest shows it. Null when the daemon could not
     /// read Tempest's saved tabs; absent from daemons older than
-    /// Tempest 0.34.
+    /// Tempest 0.37.
     #[serde(default)]
     pub placement: Option<Placement>,
     /// How its program ended, once `exited`, if known.
@@ -177,7 +177,7 @@ pub struct Agent {
     /// Whether the agent has reported a status since it started; once
     /// true it stays true, after it exits too. Tempest's sidebar draws no
     /// dot for one that has not (it is `idle` here). Null from daemons
-    /// older than Tempest 0.34.
+    /// older than Tempest 0.37.
     #[serde(default)]
     pub reports_status: Option<bool>,
 }
@@ -246,14 +246,15 @@ pub struct Worktree {
     /// ones that report a status count, so it is never `exited`, and null
     /// when none does. The sidebar draws `idle` as it draws null (an empty
     /// dot); `idle` still says something there is running and waiting.
-    /// Null from daemons older than Tempest 0.34.
+    /// Null from daemons older than Tempest 0.37.
     #[serde(default)]
     pub dot: Option<AgentStatus>,
-    /// For a folder on an SSH host, the machine's name. Such a folder has
-    /// no repository: its `id` is its `path` (`ssh://host/path`), its
-    /// `repoId` is `ssh://host` and its `repoName` the machine's name, so
-    /// that it sits under its host, as in Tempest's sidebar. Null for a
-    /// worktree on this Mac.
+    /// For a folder on an SSH host, the machine's name; null for a
+    /// worktree on this Mac. Its `id` is its `path` (`ssh://host/path`).
+    /// Its `repoId` and `repoName` are where Tempest's sidebar lists it:
+    /// the repository here that its own is the same project as; else its
+    /// repository there (`ssh://host/repo-path`); else, for a plain
+    /// folder, the machine (`ssh://host`, named for the machine).
     #[serde(default)]
     pub host: Option<String>,
     /// Whether the user hid it from Tempest's sidebar.

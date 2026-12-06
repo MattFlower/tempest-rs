@@ -369,22 +369,22 @@ Antigravity). Its fields:
 - `status`, and `needs` (what a `needsInput` agent waits on, such as
   `permission`).
 - `statusSince`.
-- `reportsStatus` (from 0.34): whether it has reported a status since it
+- `reportsStatus` (from 0.37): whether it has reported a status since it
   started. Once true it stays true while the daemon runs, after the agent
   exits too. The sidebar draws no dot for one that has not. A daemon that
   starts after an agent has ended knows only what herdr-core kept of it,
   so for an ended agent that reported only through herdr-core and never
   finished a turn it may be false.
-- `exitCode` (from 0.34): how its program ended, once `exited`, if known.
+- `exitCode` (from 0.37): how its program ended, once `exited`, if known.
 - `worktreePath`, plus `worktreeId` and `worktreeName` when Tempest knows
   the worktree.
 - `host`: the SSH host it runs on, or null on this Mac.
 - `parentId` and `createdAt`.
-- `placement` (from 0.34): whether a tab shows it (below).
+- `placement` (from 0.37): whether a tab shows it (below).
 
 See `fixtures/agents.json` for a full example.
 
-A **terminal** (from 0.34, feature `terminals`) is any other terminal of
+A **terminal** (from 0.37, feature `terminals`) is any other terminal of
 Tempest's in herdr-core: a shell, or a kind the daemon does not know as an
 agent. It has the agent's fields where they apply (`id`, `label`,
 `status`, `reportsStatus`, `statusSince`, `exitCode`, the worktree fields,
@@ -444,7 +444,7 @@ A **worktree** carries two summaries:
 - `status`, one status for all its agents: the first of `needsInput`,
   `working`, `finishedUnseen`, `idle`, `exited` that any of them has;
   null with no agents. This is what it has meant since 0.33.
-- `dot` (from 0.34), the dot the sidebar shows beside it
+- `dot` (from 0.37), the dot the sidebar shows beside it
   (`Activity::summary`): over its *running* agents and terminals *that
   report a status now*, the first of `needsInput`, `working`,
   `finishedUnseen`, `idle` that any of them has. It is null when none
@@ -462,11 +462,19 @@ only once nothing is, with one exception: only Claude and Codex report
 `working` comes after `finishedUnseen`.
 `hidden` says whether the user hid it from the sidebar.
 
-**SSH host folders** are worktrees too (from 0.34): `host` names the
-machine, `id` is the folder's path (`ssh://host/path`), `repoId` is
-`ssh://host` and `repoName` the machine's name, so that grouping by
-repository puts each folder under its host, as the sidebar does. Agents
-and terminals there carry that path as `worktreePath` and `worktreeId`.
+**SSH host folders** are worktrees too (from 0.37): `host` names the
+machine and `id` is the folder's path (`ssh://host/path`). Their
+`repoId` and `repoName` put each where the sidebar lists it:
+
+| The folder is | `repoId` | `repoName` | In the sidebar |
+|---|---|---|---|
+| A working copy of a repository there that is the same project as one of this Mac's | That repository's here | Its name | With that repository's own worktrees |
+| A working copy of any other repository there | `ssh://host/repo-path` | The repository's name | Under that repository, in its machine's section |
+| A plain folder | `ssh://host` | The machine's name | Straight under its machine |
+
+So a phone that groups by repository and puts groups with a `host` under
+that machine shows the sidebar's tree. Agents and terminals there carry
+the folder's path as `worktreePath` and `worktreeId`.
 The folders come from `hosts.json` in the data folder.
 
 The lists are answered from the daemon's own up-to-date view, not by
@@ -480,12 +488,12 @@ sends text messages, one JSON `Event` each, tagged by `type`:
 
 | `type` | Fields | Meaning |
 |---|---|---|
-| `snapshot` | `seq`, `epoch`, `worktrees`, `agents`, `terminals` | Everything as it is now; replaces all the client knew. `terminals` is absent from daemons before 0.34 |
+| `snapshot` | `seq`, `epoch`, `worktrees`, `agents`, `terminals` | Everything as it is now; replaces all the client knew. `terminals` is absent from daemons before 0.37 |
 | `agent` | `seq`, `agent` | An agent appeared or changed; replace the one with that `id` |
 | `agentRemoved` | `seq`, `id` | Its terminal was removed |
 | `worktrees` | `seq`, `worktrees` | The worktree list or a worktree's summary changed |
-| `terminal` | `seq`, `terminal` | A terminal appeared or changed; replace the one with that `id` (from 0.34) |
-| `terminalRemoved` | `seq`, `id` | Its terminal was removed (from 0.34) |
+| `terminal` | `seq`, `terminal` | A terminal appeared or changed; replace the one with that `id` (from 0.37) |
+| `terminalRemoved` | `seq`, `id` | Its terminal was removed (from 0.37) |
 | `heartbeat` | `seq` | Sent every 15 s; `seq` is the last change sent on this connection |
 
 Rules:

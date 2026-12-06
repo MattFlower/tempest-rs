@@ -137,7 +137,7 @@
               "type": "null"
             }
           ],
-          "description": "The dot beside it in Tempest's sidebar: the first of `needsInput`,\n`working`, `finishedUnseen`, `idle` that any of its running agents\nand terminals reports now, in the order `status` uses. Only running\nones that report a status count, so it is never `exited`, and null\nwhen none does. The sidebar draws `idle` as it draws null (an empty\ndot); `idle` still says something there is running and waiting.\nNull from daemons older than Tempest 0.34.",
+          "description": "The dot beside it in Tempest's sidebar: the first of `needsInput`,\n`working`, `finishedUnseen`, `idle` that any of its running agents\nand terminals reports now, in the order `status` uses. Only running\nones that report a status count, so it is never `exited`, and null\nwhen none does. The sidebar draws `idle` as it draws null (an empty\ndot); `idle` still says something there is running and waiting.\nNull from daemons older than Tempest 0.37.",
           "default": null
         },
         "host": {
@@ -145,7 +145,7 @@
             "string",
             "null"
           ],
-          "description": "For a folder on an SSH host, the machine's name. Such a folder has\nno repository: its `id` is its `path` (`ssh://host/path`), its\n`repoId` is `ssh://host` and its `repoName` the machine's name, so\nthat it sits under its host, as in Tempest's sidebar. Null for a\nworktree on this Mac.",
+          "description": "For a folder on an SSH host, the machine's name; null for a\nworktree on this Mac. Its `id` is its `path` (`ssh://host/path`).\nIts `repoId` and `repoName` are where Tempest's sidebar lists it:\nthe repository here that its own is the same project as; else its\nrepository there (`ssh://host/repo-path`); else, for a plain\nfolder, the machine (`ssh://host`, named for the machine).",
           "default": null
         },
         "hidden": {
@@ -290,7 +290,7 @@
               "type": "null"
             }
           ],
-          "description": "Whether a tab in Tempest shows it. Null when the daemon could not\nread Tempest's saved tabs; absent from daemons older than\nTempest 0.34.",
+          "description": "Whether a tab in Tempest shows it. Null when the daemon could not\nread Tempest's saved tabs; absent from daemons older than\nTempest 0.37.",
           "default": null
         },
         "exitCode": {
@@ -307,7 +307,7 @@
             "boolean",
             "null"
           ],
-          "description": "Whether the agent has reported a status since it started; once\ntrue it stays true, after it exits too. Tempest's sidebar draws no\ndot for one that has not (it is `idle` here). Null from daemons\nolder than Tempest 0.34.",
+          "description": "Whether the agent has reported a status since it started; once\ntrue it stays true, after it exits too. Tempest's sidebar draws no\ndot for one that has not (it is `idle` here). Null from daemons\nolder than Tempest 0.37.",
           "default": null
         }
       },

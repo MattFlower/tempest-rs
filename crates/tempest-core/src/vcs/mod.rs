@@ -69,6 +69,16 @@ pub fn detect_vcs(
     }
 }
 
+/// A branch a new worktree could start from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BranchOption {
+    /// As it is offered: bare for a branch on origin, `remote/name` for one
+    /// only on another remote.
+    pub name: String,
+    /// False when the branch is only on a remote.
+    pub local: bool,
+}
+
 /// A worktree as the VCS reports it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorktreeEntry {
@@ -268,7 +278,13 @@ pub trait VcsProvider: Send + Sync {
     fn branch_health(&self, worktree_path: &Path) -> Option<BranchHealth>;
 
     /// Branches a new worktree could start from, sorted.
-    fn list_branches(&self) -> Result<Vec<String>, VcsError>;
+    fn list_branches(&self) -> Result<Vec<String>, VcsError> {
+        Ok(self.list_branch_options()?.into_iter().map(|option| option.name).collect())
+    }
+
+    /// The same branches as [`Self::list_branches`], each saying whether it
+    /// exists locally or only on a remote.
+    fn list_branch_options(&self) -> Result<Vec<BranchOption>, VcsError>;
 
     /// Whether `branch` exists on the remote, so a link to it would resolve.
     fn is_branch_pushed(&self, branch: &str) -> bool;

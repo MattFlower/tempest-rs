@@ -22,6 +22,7 @@ here. `PORTING.md` has the full account of what was carried over and how.
 
 - **Clicking a link in a terminal now opens it in a Tempest browser tab.** Click any `http://` or `https://` address or hyperlink in a terminal tab or the Run pane to open it in a browser tab (in a pane beside the terminal when the window is split, or in front in the same pane otherwise), even inside full-screen programs and coding agents that track the mouse — previously those programs swallowed plain clicks and links opened in the default browser unless you held ⌘. Hold **⌥** while clicking to open the link in your default browser instead, or right-click a link for **Open Link in Browser Tab**, **Open Link in Default Browser** and **Copy Link**.
 - **Check for Updates…** now sits directly below **About Tempest** at the top of the **Tempest** menu.
+- The New Worktree dialog suggests only your local branches. Check **Show remote branches** under the branch field (or Tab to it and press Space) to include branches that are only on a remote, such as those left on GitHub by merged pull requests. A remote branch you type in is still recognized and marked "remote". In a Jujutsu repository, remote bookmarks are offered as `name@remote`, and a bookmark you deleted locally but have not pushed is no longer suggested as if it still existed.
 
 ### Removed
 

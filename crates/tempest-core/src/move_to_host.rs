@@ -18,8 +18,8 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
-use std::fs;
-use std::io::{self, Read};
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read, Write};
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -156,6 +156,9 @@ pub struct DirtySnapshot {
     pub files: Vec<DirtyFile>,
     /// Hex SHA-256 digest of porcelain status, staged index entries, and worktree file contents.
     pub fingerprint: String,
+    /// Hex SHA-256 digest of the worktree's real `.git/index` bytes at snapshot time so WIP
+    /// finalization never overwrites independently staged index changes.
+    pub index_sha256: Option<String>,
     /// Exact Git tree object ID computed in an isolated temporary index from these reviewed files.
     pub tree_oid: Option<String>,
     /// Dirty or force-staged paths that match `.gitignore` / exclude rules (e.g. `git add -f .env`).
@@ -532,11 +535,54 @@ fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
-/// Guard removing our temporary isolated index file on drop.
-struct TempIndexGuard(PathBuf);
+/// Resolve the absolute path to the worktree's real Git index file.
+fn real_git_index_path(local_worktree: &Path) -> Result<PathBuf, String> {
+    let real_index_str = run_local_git_ok(local_worktree, &["rev-parse", "--git-path", "index"])?;
+    let real_index_rel = PathBuf::from(real_index_str.trim());
+    Ok(if real_index_rel.is_absolute() {
+        real_index_rel
+    } else {
+        local_worktree.join(real_index_rel)
+    })
+}
+
+/// SHA-256 digest of a file's exact bytes (or `None` if the file does not exist).
+fn file_sha256(path: &Path) -> Result<Option<String>, String> {
+    let mut f = match fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("Could not read {}: {e}", path.display())),
+    };
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        match f.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&buf[..n]),
+            Err(e) => return Err(format!("Could not hash {}: {e}", path.display())),
+        }
+    }
+    Ok(Some(hex_encode(&hasher.finalize())))
+}
+
+/// Guard removing our temporary isolated index file (or Git `index.lock`) on drop unless disarmed.
+struct TempIndexGuard {
+    path: PathBuf,
+    armed: bool,
+}
+impl TempIndexGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
 impl Drop for TempIndexGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -545,17 +591,10 @@ impl Drop for TempIndexGuard {
 /// Uses `git update-index` with literal raw byte paths — never invokes Git pathspec magic and
 /// preserves already-staged renames (`git mv`) cleanly.
 fn build_isolated_wip_tree(local_worktree: &Path, files: &[DirtyFile]) -> Result<String, String> {
-    let real_index_str = run_local_git_ok(local_worktree, &["rev-parse", "--git-path", "index"])?;
-    let real_index_rel = PathBuf::from(real_index_str.trim());
-    let real_index = if real_index_rel.is_absolute() {
-        real_index_rel
-    } else {
-        local_worktree.join(real_index_rel)
-    };
-
+    let real_index = real_git_index_path(local_worktree)?;
     let tmp_name = format!("tempest-wip-index-{}.idx", uuid::Uuid::new_v4());
     let tmp_path = std::env::temp_dir().join(tmp_name);
-    let _guard = TempIndexGuard(tmp_path.clone());
+    let _guard = TempIndexGuard::new(tmp_path.clone());
 
     if real_index.is_file() {
         fs::copy(&real_index, &tmp_path)
@@ -644,13 +683,14 @@ pub fn capture_dirty_snapshot(local_worktree: &Path) -> Result<DirtySnapshot, St
     }
 
     // Detect any already-tracked or force-staged ignored files that are part of the dirty/staged set.
-    let (ig_code, ig_out, _) =
+    // Fail closed if `git ls-files` fails so ignored secrets can never slip into a WIP tree.
+    let (ig_code, ig_out, ig_err) =
         run_local_git(local_worktree, &["ls-files", "-i", "--exclude-standard", "--cached", "-z"])?;
-    let cached_ignored: Vec<Vec<u8>> = if ig_code == Some(0) {
-        ig_out.split(|&b| b == 0).filter(|b| !b.is_empty()).map(|b| b.to_vec()).collect()
-    } else {
-        Vec::new()
-    };
+    if ig_code != Some(0) {
+        return Err(format!("Could not check gitignored files in index: {}", ig_err.trim()));
+    }
+    let cached_ignored: Vec<Vec<u8>> =
+        ig_out.split(|&b| b == 0).filter(|b| !b.is_empty()).map(|b| b.to_vec()).collect();
     let mut dirty_ignored_paths = Vec::new();
     for file in &files {
         if cached_ignored.iter().any(|p| p == &file.raw_path) {
@@ -703,6 +743,8 @@ pub fn capture_dirty_snapshot(local_worktree: &Path) -> Result<DirtySnapshot, St
         }
     }
 
+    let real_index = real_git_index_path(local_worktree)?;
+    let index_sha256 = file_sha256(&real_index)?;
     let tree_oid = if dirty_ignored_paths.is_empty() {
         Some(build_isolated_wip_tree(local_worktree, &files)?)
     } else {
@@ -712,6 +754,7 @@ pub fn capture_dirty_snapshot(local_worktree: &Path) -> Result<DirtySnapshot, St
     Ok(DirtySnapshot {
         files,
         fingerprint: hex_encode(&hasher.finalize()),
+        index_sha256,
         tree_oid,
         dirty_ignored_paths,
     })
@@ -1476,12 +1519,93 @@ fn prepare_and_push_local_inner(
             ));
         }
 
-        // Test seam: exercises concurrent edits / index staging AFTER verification and BEFORE commit.
+        // Test seam: exercises concurrent edits / index staging AFTER verification and BEFORE locking/commit.
         if let Some(hook) = after_verify_hook {
             hook();
         }
 
-        // Commit ONLY the exact verified `approved_tree` OID (never the mutable real `.git/index`).
+        // Acquire Git's standard `index.lock` BEFORE advancing the branch or replacing `.git/index`
+        // so another `git add` / `git checkout` cannot race with us and no independently staged
+        // work can ever be overwritten.
+        let real_index = real_git_index_path(local_worktree).map_err(|e| fail(e, false, false))?;
+        let mut lock_os = real_index.as_os_str().to_os_string();
+        lock_os.push(".lock");
+        let lock_path = PathBuf::from(lock_os);
+        let mut lock_file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+            .map_err(|e| {
+                fail(
+                    format!(
+                        "Another Git operation holds {} ({e}); wait for it to finish and try again.",
+                        lock_path.display()
+                    ),
+                    false,
+                    true,
+                )
+            })?;
+        let mut lock_guard = TempIndexGuard::new(lock_path.clone());
+
+        // Under `index.lock`, re-verify checked-out branch, HEAD, exact `.git/index` bytes,
+        // and dirty snapshot so ANY concurrent staging, edit, or branch switch refuses cleanly
+        // without touching HEAD or the user's index!
+        let locked_branch = run_local_git(local_worktree, &["symbolic-ref", "-q", "HEAD"])
+            .map_err(|e| fail(e, false, false))?;
+        let locked_branch_name = (locked_branch.0 == Some(0))
+            .then(|| {
+                String::from_utf8_lossy(&locked_branch.1)
+                    .trim()
+                    .strip_prefix("refs/heads/")
+                    .map(str::to_owned)
+            })
+            .flatten();
+        if locked_branch_name.as_deref() != Some(expected_branch) {
+            return Err(fail(
+                format!(
+                    "Worktree branch changed before committing (expected '{expected_branch}', found {}).",
+                    locked_branch_name.as_deref().unwrap_or("detached HEAD")
+                ),
+                false,
+                true,
+            ));
+        }
+        let locked_head =
+            run_local_git_ok(local_worktree, &["rev-parse", "--verify", "HEAD^{commit}"])
+                .map_err(|e| fail(e, false, false))?;
+        if locked_head.trim() != parent_head {
+            return Err(fail(
+                "Worktree HEAD changed before creating the WIP commit; review and try again."
+                    .to_owned(),
+                false,
+                true,
+            ));
+        }
+        let locked_index_sha = file_sha256(&real_index).map_err(|e| fail(e, false, false))?;
+        if locked_index_sha != approved.index_sha256 {
+            return Err(fail(
+                "Git index changed after preflight (another change was staged); your index was left untouched. Review and confirm again."
+                    .to_owned(),
+                false,
+                true,
+            ));
+        }
+        let locked_snap =
+            capture_dirty_snapshot(local_worktree).map_err(|e| fail(e, false, false))?;
+        if locked_snap.files != approved.files
+            || locked_snap.fingerprint != approved.fingerprint
+            || locked_snap.tree_oid.as_deref() != Some(approved_tree)
+        {
+            return Err(fail(
+                "Uncommitted files changed while preparing the WIP commit; your index and HEAD were left untouched. Review and confirm again."
+                    .to_owned(),
+                false,
+                true,
+            ));
+        }
+
+        // Create the commit object strictly from `approved_tree` and prepare the replacement
+        // index bytes in a separate scratch file BEFORE touching the branch ref.
         let msg = format!("WIP: move worktree to {machine}");
         let new_commit = run_local_git_ok(
             local_worktree,
@@ -1493,6 +1617,26 @@ fn prepare_and_push_local_inner(
         if !is_commit_sha(&new_commit) {
             return Err(fail(format!("Unexpected WIP commit SHA: '{new_commit}'"), false, false));
         }
+        let tmp_new_idx =
+            std::env::temp_dir().join(format!("tempest-new-index-{}.idx", uuid::Uuid::new_v4()));
+        let _tmp_new_guard = TempIndexGuard::new(tmp_new_idx.clone());
+        let (rt_code, _, rt_err) =
+            run_local_git_os(local_worktree, ["read-tree", &new_commit], Some(&tmp_new_idx))
+                .map_err(|e| fail(e, false, false))?;
+        if rt_code != Some(0) {
+            return Err(fail(
+                format!("Failed to prepare updated index for WIP commit: {}", rt_err.trim()),
+                false,
+                false,
+            ));
+        }
+        let new_index_bytes = fs::read(&tmp_new_idx)
+            .map_err(|e| fail(format!("Could not read prepared index: {e}"), false, false))?;
+        lock_file
+            .write_all(&new_index_bytes)
+            .and_then(|()| lock_file.sync_all())
+            .map_err(|e| fail(format!("Could not write locked index: {e}"), false, false))?;
+        drop(lock_file);
 
         // Conditionally advance refs/heads/<branch> ONLY if it is still at `parent_head`.
         let branch_ref = format!("refs/heads/{expected_branch}");
@@ -1509,16 +1653,17 @@ fn prepare_and_push_local_inner(
         })?;
         created_wip_commit = true;
 
-        // Sync the real index to the exact committed tree without touching working-tree files.
-        run_local_git_ok(local_worktree, &["read-tree", "--reset", &new_commit]).map_err(|e| {
-            fail(format!("Failed to refresh index after WIP commit: {e}"), true, false)
+        // Atomically commit `index.lock` -> `index` (Git's own lockfile protocol).
+        fs::rename(&lock_path, &real_index).map_err(|e| {
+            fail(format!("Failed to finalize Git index after WIP commit: {e}"), true, false)
         })?;
+        lock_guard.disarm();
 
-        // Detect if anything changed on disk in the tiny window between verification and commit.
+        // Detect if anything changed on disk concurrently after commit.
         let after = capture_dirty_snapshot(local_worktree).map_err(|e| fail(e, true, false))?;
         if !after.files.is_empty() {
             return Err(fail(
-                "Uncommitted changes appeared while creating the WIP commit (the WIP commit contains ONLY the files you reviewed; new edits were NOT included). Review them before retrying."
+                "Uncommitted changes appeared after creating the WIP commit (the WIP commit contains ONLY the files you reviewed; new edits were NOT included). Review them before retrying."
                     .to_owned(),
                 true,
                 true,
@@ -1796,20 +1941,19 @@ pub fn setup_host_worktree(
         if let Err(e) =
             fast_forward_owned_host_worktree(runner, &created.path, &push.branch, &push.commit)
         {
-            let head_now = host_rev_parse_commit(runner, &created.path, "HEAD^{commit}")
+            // Only record Abandon identity if we can confirm the original HEAD SHA; an unknown
+            // HEAD is ineligible for automatic removal.
+            let created_opt = host_rev_parse_commit(runner, &created.path, "HEAD^{commit}")
                 .ok()
                 .flatten()
-                .unwrap_or_default();
-            return Err(make_err(
-                e,
-                Some(CreatedHostWorktree {
+                .filter(|sha| is_commit_sha(sha))
+                .map(|head_now| CreatedHostWorktree {
                     host_repo: host_repo.to_owned(),
                     path: created.path,
                     branch: push.branch.clone(),
                     expected_head: head_now,
-                }),
-                true,
-            ));
+                });
+            return Err(make_err(e, created_opt, true));
         }
 
         (created.path, true, created.warnings)
@@ -1931,10 +2075,14 @@ pub fn abandon_host_worktree(
             created.branch
         ));
     }
+    if !is_commit_sha(&created.expected_head) {
+        return Err(format!(
+            "Original commit for host worktree {} is unknown; refusing automatic removal.",
+            created.path
+        ));
+    }
     let actual_head = host_rev_parse_commit(runner, &created.path, "HEAD^{commit}")?;
-    if !created.expected_head.is_empty()
-        && actual_head.as_deref() != Some(created.expected_head.as_str())
-    {
+    if actual_head.as_deref() != Some(created.expected_head.as_str()) {
         return Err(format!(
             "Host worktree {} HEAD ({}) no longer matches original commit ({}); refusing to remove it.",
             created.path,
@@ -2554,9 +2702,11 @@ mod tests {
         assert!(local.dirty_snapshot.dirty_ignored_paths.is_empty());
         assert!(local.dirty_snapshot.tree_oid.is_some());
 
-        // 3. Concurrent edit & extra staging AFTER verification and BEFORE commit:
-        //    commit-tree MUST still commit ONLY the verified tree, and post-commit drift check
-        //    refuses pushing the late edit!
+        // 3. Concurrent independent staging + subsequent worktree edit AFTER preflight and
+        //    BEFORE acquiring `index.lock`: MUST refuse on drift WITHOUT moving HEAD or
+        //    overwriting the user's independently staged version in `.git/index`!
+        let head_before =
+            run_local_git_ok(&fx.local_wt, &["rev-parse", "HEAD"]).unwrap().trim().to_owned();
         let wt_clone = fx.local_wt.clone();
         let hook_err = prepare_and_push_local_inner(
             LocalPushParams {
@@ -2568,42 +2718,50 @@ mod tests {
                 approved_wip: Some(&local.dirty_snapshot),
             },
             Some(&move || {
-                fs::write(wt_clone.join("[a]*.txt"), "LATE-UNREVIEWED-EDIT\n").unwrap();
-                fs::write(wt_clone.join("sneak.txt"), "SNEAKY\n").unwrap();
-                let _ = run_local_git_ok(&wt_clone, &["add", "sneak.txt"]);
+                fs::write(wt_clone.join("staged-only.txt"), "STAGED-V1\n").unwrap();
+                let _ = run_local_git_ok(&wt_clone, &["add", "staged-only.txt"]);
+                fs::write(wt_clone.join("staged-only.txt"), "WORKING-V2\n").unwrap();
             }),
         )
         .unwrap_err();
         assert!(hook_err.wip_drifted, "{}", hook_err.message);
-        assert!(hook_err.created_wip_commit);
-        // Verify the created commit contains ONLY the reviewed content (never LATE-UNREVIEWED-EDIT or sneak.txt)!
-        let committed_tree =
-            run_local_git_ok(&fx.local_wt, &["ls-tree", "--name-only", "HEAD"]).unwrap();
-        assert!(committed_tree.contains("renamed.txt"), "{committed_tree}");
-        assert!(committed_tree.contains("[a]*.txt"), "{committed_tree}");
-        assert!(!committed_tree.contains("sneak.txt"), "{committed_tree}");
-        assert!(!committed_tree.contains(".env"), "{committed_tree}");
-        let committed_star = run_local_git_ok(&fx.local_wt, &["show", "HEAD:[a]*.txt"]).unwrap();
-        assert_eq!(committed_star, "literal-glob\n");
+        assert!(!hook_err.created_wip_commit, "must not advance HEAD on index drift");
+        assert_eq!(
+            run_local_git_ok(&fx.local_wt, &["rev-parse", "HEAD"]).unwrap().trim(),
+            head_before
+        );
+        // Verify `git show :staged-only.txt` STILL holds STAGED-V1 while disk holds WORKING-V2!
+        assert_eq!(
+            run_local_git_ok(&fx.local_wt, &["show", ":staged-only.txt"]).unwrap(),
+            "STAGED-V1\n"
+        );
+        assert_eq!(
+            fs::read_to_string(fx.local_wt.join("staged-only.txt")).unwrap(),
+            "WORKING-V2\n"
+        );
 
-        // Clean up the injected late edits so a fresh normal WIP push succeeds end-to-end.
-        fs::remove_file(fx.local_wt.join("sneak.txt")).unwrap();
-        run_sh(&fx.local_wt, "git checkout -- '[a]*.txt'", None);
+        // Remove the injected file cleanly, re-inspect, and verify normal WIP push succeeds
+        // end-to-end with the staged rename and literal `[a]*.txt`!
+        run_sh(&fx.local_wt, "git rm --cached -f -q staged-only.txt", None);
+        fs::remove_file(fx.local_wt.join("staged-only.txt")).unwrap();
+        let (local2, host2, shared2) = inspect_shared(&fx, "feat-dirty");
         let pushed = prepare_and_push_local(LocalPushParams {
             local_worktree: &fx.local_wt,
             local_repo: &fx.local_repo,
             expected_branch: "feat-dirty",
-            shared_remote: &shared,
+            shared_remote: &shared2,
             machine: "box",
-            approved_wip: None,
+            approved_wip: Some(&local2.dirty_snapshot),
         })
         .unwrap();
+        assert!(pushed.created_wip_commit);
+        let _ = host;
 
         let setup = setup_host_worktree(
             &fx.runner,
             fx.host_repo.to_str().unwrap(),
             "origin",
-            &host.worktree_name,
+            &host2.worktree_name,
             &pushed,
             Some("echo prepared > .prepared-marker"),
             false,
@@ -2764,6 +2922,12 @@ mod tests {
         assert!(prep_err.message.contains("Prepare script failed"), "{}", prep_err.message);
         assert!(prep_err.prepare_incomplete);
         let created = prep_err.created_host_worktree.clone().expect("created worktree metadata");
+
+        // 0. Abandon fails closed if expected_head is empty/unknown.
+        let mut unknown_head = created.clone();
+        unknown_head.expected_head.clear();
+        let unk_err = abandon_host_worktree(&fx.runner, &unknown_head).unwrap_err();
+        assert!(unk_err.contains("unknown") && unk_err.contains("refusing"), "{unk_err}");
 
         // 1. Abandon refuses when an ignored user file exists.
         let host_env = PathBuf::from(&created.path).join(".env");

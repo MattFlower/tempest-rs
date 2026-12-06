@@ -4583,7 +4583,15 @@ impl AppView {
                             }
                             core.repos = repos;
                             // Its counterparts on hosts are listed under their hosts again.
+                            let affected_machines: Vec<String> = core
+                                .host_folders
+                                .repos_linked_to(&repo.path)
+                                .map(|r| r.machine.clone())
+                                .collect();
                             if core.host_folders.unlink_local_repo(&repo.path) {
+                                for machine in affected_machines {
+                                    core.bump_host_launch_epoch(&machine);
+                                }
                                 core.save_host_folders(cx);
                             }
                             let other_views: Vec<_> = core

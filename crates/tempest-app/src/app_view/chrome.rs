@@ -232,13 +232,18 @@ impl AppView {
                         this.jump_to_moved_host_worktree(&jump_path, window, cx);
                     })),
             );
-            let stop_term_id =
-                self.core.read(cx).pending_move_handovers.iter().find_map(|(term_id, h)| {
-                    (h.local_worktree == worktree_path
+            let stop_term_id = self
+                .core
+                .read(cx)
+                .pending_move_handovers
+                .iter()
+                .filter(|(_, h)| {
+                    h.local_worktree == worktree_path
                         && h.awaiting_confirmation
-                        && moved.host_worktree_path().as_deref() == Some(h.host_worktree.as_str()))
-                    .then(|| term_id.clone())
-                });
+                        && moved.host_worktree_path().as_deref() == Some(h.host_worktree.as_str())
+                })
+                .max_by_key(|(_, h)| h.created_at_ms)
+                .map(|(term_id, _)| term_id.clone());
             if let Some(stop_term_id) = stop_term_id {
                 left = left.child(
                     Button::new("toolbar-stop-moved-local-agent")

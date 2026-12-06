@@ -680,6 +680,7 @@ impl AppCore {
         // Where the shell last was, if it said; else the folder.
         let cwd = tab.shell_cwd.clone().unwrap_or_else(|| there.to_owned());
         let mut attach_only = false;
+        let mut expected_machine_id: Option<String> = None;
         let mut expected_machine_target: Option<String> = None;
         let mut launch_guard: Option<(std::sync::Arc<AtomicU64>, u64)> = None;
         let launch_key = (worktree_path.to_owned(), id.to_owned());
@@ -758,6 +759,7 @@ impl AppCore {
                             self.fail_pending_move_handover(worktree_path, id, reason, cx);
                             return None;
                         }
+                        expected_machine_id = Some(move_binding.machine_id.clone());
                         expected_machine_target = Some(move_binding.target.clone());
                         launch_guard =
                             Some((self.host_launch_epoch_atom(machine), move_binding.launch_epoch));
@@ -1125,6 +1127,7 @@ impl AppCore {
             machine: Some(machine.to_owned()),
             restored: None,
             attach_only,
+            expected_machine_id,
             expected_machine_target,
             launch_guard,
             pre_launch_lock: None,

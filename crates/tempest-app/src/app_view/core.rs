@@ -421,9 +421,11 @@ pub(crate) struct AppCore {
     pub(super) moved_worktrees_save_lock: Arc<std::sync::Mutex<()>>,
     /// Active moves keyed by local worktree path -> unique move reservation ID.
     pub(super) moves_in_flight: HashMap<String, String>,
-    /// Recovery state for incomplete/failed moves, keyed by local worktree path so
-    /// closing/reopening the Move dialog or switching windows retains prepare & abandon identity.
-    pub(super) move_recovery: HashMap<String, super::move_to_host::MoveRecoveryState>,
+    /// Recovery state for incomplete/failed moves, keyed by
+    /// `(local_worktree, machine, machine_id, target, host_repo)` so recovery authority is
+    /// strictly isolated per host registration and target and never transfers across rebinds.
+    pub(super) move_recovery:
+        HashMap<super::move_to_host::MoveRecoveryKey, super::move_to_host::MoveRecoveryState>,
     pub(super) pending_move_handovers: HashMap<String, super::move_to_host::PendingMoveHandover>,
     pub(super) remembered_directories: BTreeMap<String, Vec<String>>,
     pub(super) checking_out: HashSet<(String, u64)>,

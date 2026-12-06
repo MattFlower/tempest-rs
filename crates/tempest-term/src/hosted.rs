@@ -84,6 +84,11 @@ pub struct OpenSpec {
     /// labeled as an agent if the terminal vanished before attach).
     pub attach_only: bool,
     /// When set on a remote launch (`machine: Some(_)`), `connect_terminal`
+    /// requires the connected machine's `id` to still equal this exact
+    /// registration ID right before calling `client.run`, aborting if the
+    /// alias was removed and re-added with the same target.
+    pub expected_machine_id: Option<String>,
+    /// When set on a remote launch (`machine: Some(_)`), `connect_terminal`
     /// requires the connected machine's `target` to still equal this exact
     /// string right before calling `client.run`, aborting if the SSH alias was
     /// reassigned while waiting or reconnecting.
@@ -669,6 +674,16 @@ impl SessionHost {
                 if let Some(known) =
                     machines.iter().find(|known| known.name == *machine && known.is_connected())
                 {
+                    if let Some(want_id) = spec.expected_machine_id.as_deref()
+                        && known.id != want_id
+                    {
+                        return Err(ConnectError::Launch(HcError::Refused {
+                            kind: "registration_changed".to_owned(),
+                            message: format!(
+                                "SSH host registration for {machine} changed before launch; aborted."
+                            ),
+                        }));
+                    }
                     if let Some(want_target) = spec.expected_machine_target.as_deref()
                         && known.target != want_target
                     {
@@ -1207,6 +1222,7 @@ mod tests {
             machine: None,
             restored: None,
             attach_only: false,
+            expected_machine_id: None,
             expected_machine_target: None,
             launch_guard: None,
             pre_launch_lock: None,

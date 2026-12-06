@@ -56,8 +56,32 @@ pub(super) struct HostTargetBinding {
     pub(super) launch_epoch: u64,
 }
 
+/// Composite recovery key strictly isolating incomplete-move cleanup and prepare authority
+/// per `(local_worktree, machine, machine_id, target, host_repo)`.
+/// A rebound alias or different host target can NEVER inherit cleanup authority from another host.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct MoveRecoveryKey {
+    pub(super) local_worktree: String,
+    pub(super) machine: String,
+    pub(super) machine_id: String,
+    pub(super) target: String,
+    pub(super) host_repo: String,
+}
+
+impl MoveRecoveryKey {
+    pub(super) fn new(local_worktree: &str, binding: &HostTargetBinding) -> Self {
+        Self {
+            local_worktree: local_worktree.to_owned(),
+            machine: binding.machine.clone(),
+            machine_id: binding.machine_id.clone(),
+            target: binding.target.clone(),
+            host_repo: binding.host_repo.clone(),
+        }
+    }
+}
+
 /// Process-wide recovery state retained on `AppCore` across dialog close/reopen and across
-/// windows until a move completes cleanly or its incomplete host worktree is abandoned.
+/// windows until a move to that exact host target completes cleanly or is abandoned.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct MoveRecoveryState {
     pub(super) binding: HostTargetBinding,
@@ -151,6 +175,9 @@ pub(super) struct PendingMoveHandover {
     pub(super) expect_hooks: bool,
     /// True once `TerminalViewEvent::Started` fired on the host terminal.
     pub(super) started: bool,
+    /// Monotonic creation timestamp (ms) so toolbar confirmation deterministically picks the
+    /// most recent completed move handover when multiple moves exist for the same path.
+    pub(super) created_at_ms: u64,
     /// True when automatic local-agent stop was deferred (hookless host OR unverified/hookless
     /// local agent), exposing an explicit "Stop Local Agent" action tied to this terminal ID.
     pub(super) awaiting_confirmation: bool,
@@ -421,18 +448,17 @@ impl AppCore {
         }
     }
 
-    /// Record or merge per-worktree recovery state on `AppCore` without clobbering an existing
-    /// `prepare_incomplete = true` flag or `created_host_worktree` from an earlier failure.
+    /// Record or merge per-target recovery state on `AppCore` strictly keyed by full host
+    /// identity `(local_worktree, machine, machine_id, target, host_repo)`. A rebound alias
+    /// or replacement host NEVER inherits another host's `created_host_worktree` or prepare state.
     pub(super) fn record_move_recovery(
         &mut self,
         local_worktree: &str,
         binding: HostTargetBinding,
         err: &MoveStepError,
     ) {
-        let same_host = self.move_recovery.get(local_worktree).is_some_and(|prev| {
-            prev.binding.machine == binding.machine && prev.binding.host_repo == binding.host_repo
-        });
-        let prev = if same_host { self.move_recovery.get(local_worktree).cloned() } else { None };
+        let key = MoveRecoveryKey::new(local_worktree, &binding);
+        let prev = self.move_recovery.get(&key).cloned();
         let created = err
             .created_host_worktree
             .clone()
@@ -441,7 +467,7 @@ impl AppCore {
             err.prepare_incomplete || prev.as_ref().is_some_and(|p| p.prepare_incomplete);
         if created.is_some() || prepare_incomplete {
             self.move_recovery.insert(
-                local_worktree.to_owned(),
+                key,
                 MoveRecoveryState {
                     binding,
                     created_host_worktree: created,
@@ -563,8 +589,8 @@ impl AppCore {
             return Err("Invalid host worktree path.".to_owned());
         };
 
-        // Git & prepare succeeded: clear any prior incomplete recovery state for this worktree.
-        self.move_recovery.remove(local_worktree_path);
+        // Git & prepare succeeded on this exact host target: clear its recovery record.
+        self.move_recovery.remove(&MoveRecoveryKey::new(local_worktree_path, &outcome.binding));
 
         let agent_carry_tag = if outcome.agent_kind.is_some() {
             Some("handoff".to_owned())
@@ -657,6 +683,7 @@ impl AppCore {
                 warnings,
                 expect_hooks,
                 started: false,
+                created_at_ms: now_ms(),
                 awaiting_confirmation: false,
             };
 
@@ -999,8 +1026,22 @@ impl AppView {
             }
             let in_flight = core.moves_in_flight.contains_key(&worktree.path);
             let candidates = build_move_host_candidates(&repo.path, core);
-            let recovery_machine =
-                core.move_recovery.get(&worktree.path).map(|r| r.binding.machine.clone());
+            // Prefer a candidate only when a recovery record matches its exact live identity.
+            let recovery_machine = candidates
+                .iter()
+                .find(|c| {
+                    let Some(linked) = c.linked_repo.as_deref() else {
+                        return false;
+                    };
+                    core.move_recovery.keys().any(|k| {
+                        k.local_worktree == worktree.path
+                            && k.machine == c.machine
+                            && k.machine_id == c.machine_id
+                            && k.target == c.target
+                            && k.host_repo == linked
+                    })
+                })
+                .map(|c| c.machine.clone());
             (repo, in_flight, candidates, recovery_machine)
         };
 
@@ -1438,13 +1479,10 @@ impl AppView {
             let Some(host_client) = core.host.clone() else {
                 return self.fail_dialog("herdr-core is not running.", cx);
             };
-            // Read persistent recovery prepare flag from `AppCore` so closing/reopening the dialog
-            // or retrying from another window still re-runs an incomplete prepare script.
-            let retry_run_prepare = core.move_recovery.get(&state.worktree.path).is_some_and(|r| {
-                r.prepare_incomplete
-                    && r.binding.machine == binding.machine
-                    && r.binding.host_repo == binding.host_repo
-            });
+            // Read persistent recovery prepare flag ONLY for this exact pinned host target.
+            let recovery_key = MoveRecoveryKey::new(&state.worktree.path, &binding);
+            let retry_run_prepare =
+                core.move_recovery.get(&recovery_key).is_some_and(|r| r.prepare_incomplete);
             // Clone only the `Arc` handle on the UI thread; never lock the manager mutex here.
             let manager = core.manager.clone();
             let approved_wip = state.commit_wip.then_some(local.dirty_snapshot);
@@ -1686,14 +1724,26 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (dialog_id, local_wt_path, local_repo_path, created, binding, host_client) = {
+        let (
+            dialog_id,
+            local_wt_path,
+            local_repo_path,
+            recovery_key,
+            created,
+            binding,
+            host_client,
+        ) = {
             let Some(DialogState { id, busy: false, dialog: Dialog::MoveToHost(state), .. }) =
                 &self.dialog
             else {
                 return;
             };
+            let Some(displayed_binding) = state.host_binding.clone() else {
+                return;
+            };
+            let recovery_key = MoveRecoveryKey::new(&state.worktree.path, &displayed_binding);
             let core = self.core.read(cx);
-            let Some(recovery) = core.move_recovery.get(&state.worktree.path) else {
+            let Some(recovery) = core.move_recovery.get(&recovery_key) else {
                 return;
             };
             let Some(created) = recovery.created_host_worktree.clone() else {
@@ -1710,6 +1760,7 @@ impl AppView {
                 *id,
                 state.worktree.path.clone(),
                 state.repo.path.clone(),
+                recovery_key,
                 created,
                 binding,
                 host_client,
@@ -1750,7 +1801,7 @@ impl AppView {
             core_handle.update(cx, |core, cx| {
                 core.release_move_in_flight(&guard_path, &move_id);
                 if outcome.is_ok() {
-                    core.move_recovery.remove(&guard_path);
+                    core.move_recovery.remove(&recovery_key);
                 }
                 cx.notify();
             });
@@ -1824,7 +1875,14 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> (SharedString, AnyElement, &'static str) {
         let mut body = div().flex().flex_col().gap_2p5();
-        let recovery = self.core.read(cx).move_recovery.get(&state.worktree.path).cloned();
+        // Match recovery ONLY against the currently displayed target's exact identity.
+        let recovery = state.host_binding.as_ref().and_then(|binding| {
+            self.core
+                .read(cx)
+                .move_recovery
+                .get(&MoveRecoveryKey::new(&state.worktree.path, binding))
+                .cloned()
+        });
 
         // 1. Target host selector.
         let mut host_chips = div().flex().flex_wrap().items_center().gap_1p5();
@@ -2078,10 +2136,15 @@ impl AppView {
             body = body.child(disclose);
         }
 
-        // 7. Recovery button backed by process-wide `AppCore::move_recovery` (survives dialog reopen).
+        // 7. Recovery button strictly bound to the currently displayed host target's recovery record.
         if let Some(rec) = &recovery
-            && rec.created_host_worktree.is_some()
+            && let Some(created) = &rec.created_host_worktree
         {
+            let abandon_label = format!("Abandon Host Worktree on {}", rec.binding.machine);
+            let abandon_tip = format!(
+                "Remove incomplete checkout {} on {} ({})",
+                created.path, rec.binding.machine, rec.binding.target
+            );
             body = body.child(
                 div().flex().items_center().gap_2().child(
                     Button::new("move-abandon-host-worktree")
@@ -2089,7 +2152,8 @@ impl AppView {
                         .xsmall()
                         .danger()
                         .disabled(busy)
-                        .label("Abandon Host Worktree")
+                        .label(abandon_label)
+                        .tooltip(abandon_tip)
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.abandon_failed_move_host_worktree(window, cx);
                         })),
@@ -2758,6 +2822,7 @@ mod tests {
                         warnings: Vec::new(),
                         expect_hooks: true,
                         started: true,
+                        created_at_ms: 100,
                         awaiting_confirmation: false,
                     },
                 );
@@ -2899,6 +2964,7 @@ mod tests {
                         warnings: Vec::new(),
                         expect_hooks: false,
                         started: false,
+                        created_at_ms: 200,
                         awaiting_confirmation: false,
                     },
                 );
@@ -2929,6 +2995,56 @@ mod tests {
                 "hand-off prompt must be discarded on host rebind"
             );
             assert!(!core.pending_move_handovers.contains_key("queued-rebind-term"));
+
+            // --- Part E: Recovery cleanup authority NEVER transfers across a rebound SSH host! ---
+            let binding_a = HostTargetBinding {
+                machine: "box".into(),
+                machine_id: "id-host-A".into(),
+                target: "alice@host-a".into(),
+                host_repo: "/srv/app".into(),
+                launch_epoch: 1,
+            };
+            let binding_b = HostTargetBinding {
+                machine: "box".into(),
+                machine_id: "id-host-B".into(),
+                target: "bob@host-b".into(),
+                host_repo: "/srv/app".into(),
+                launch_epoch: 2,
+            };
+            let prep_err_a = MoveStepError {
+                message: "prepare failed on A".into(),
+                created_wip_commit: false,
+                pushed_branch: None,
+                created_host_worktree: Some(CreatedHostWorktree {
+                    host_repo: "/srv/app".into(),
+                    path: "/srv/wt".into(),
+                    branch: "feat-handoff".into(),
+                    expected_head: "a".repeat(40),
+                }),
+                prepare_incomplete: true,
+                wip_drifted: false,
+            };
+            let unrelated_err_b = MoveStepError {
+                message: "push rejected on B".into(),
+                created_wip_commit: false,
+                pushed_branch: None,
+                created_host_worktree: None,
+                prepare_incomplete: false,
+                wip_drifted: false,
+            };
+            app.core.update(cx, |core, _| {
+                core.record_move_recovery(&feat_a, binding_a.clone(), &prep_err_a);
+                core.record_move_recovery(&feat_a, binding_b.clone(), &unrelated_err_b);
+                let key_a = MoveRecoveryKey::new(&feat_a, &binding_a);
+                let key_b = MoveRecoveryKey::new(&feat_a, &binding_b);
+                assert!(core.move_recovery.get(&key_a).is_some_and(|r| {
+                    r.created_host_worktree.is_some() && r.prepare_incomplete
+                }));
+                assert!(
+                    !core.move_recovery.contains_key(&key_b),
+                    "rebound host B must NEVER inherit host A's cleanup authority or prepare flag"
+                );
+            });
         });
 
         // Confirm bare remote's `main` was never touched by any move.

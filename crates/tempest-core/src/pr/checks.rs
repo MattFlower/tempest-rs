@@ -501,6 +501,7 @@ pub fn parse_check_run_api_output(stdout: &str, check_name: &str) -> Option<Chec
     (!sections.is_empty()).then(|| parse_check_log(&sections.join("\n\n"), check_name))
 }
 
+#[derive(Debug)]
 struct BoundedOutput {
     code: i32,
     stdout: String,
@@ -581,14 +582,21 @@ fn run_gh_bounded(
 }
 
 #[cfg(unix)]
-fn set_nonblocking(fd: std::os::unix::io::RawFd) {
+const MAX_DRAIN_READS_PER_TURN: usize = 8;
+
+#[cfg(unix)]
+fn set_nonblocking(fd: std::os::unix::io::RawFd) -> Result<(), std::io::Error> {
     // Safety: valid open pipe fd owned by `ChildStdout` / `ChildStderr`.
     unsafe {
         let flags = libc::fcntl(fd, libc::F_GETFL);
-        if flags >= 0 {
-            let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        if flags < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+            return Err(std::io::Error::last_os_error());
         }
     }
+    Ok(())
 }
 
 /// Non-reaping child exit check (`WEXITED | WNOHANG | WNOWAIT`): returns `Ok(true)`
@@ -604,35 +612,48 @@ fn child_exited_without_reaping(child: &std::process::Child) -> Result<bool, std
             libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
         )
     };
-    if rc == 0 { Ok(info.si_pid != 0) } else { Err(std::io::Error::last_os_error()) }
+    if rc == 0 {
+        #[cfg(target_os = "linux")]
+        let exited = unsafe { info.si_pid() != 0 };
+        #[cfg(not(target_os = "linux"))]
+        let exited = info.si_pid != 0;
+        Ok(exited)
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
 }
 
+/// Drain up to `max_reads` non-blocking chunks from `pipe` so a continuously
+/// readable stream can never starve the other pipe, cancellation, or deadlines.
+/// Returns `true` when the read budget was reached and more data may be ready.
 #[cfg(unix)]
 fn drain_nonblocking_pipe(
     pipe: &mut Option<impl Read>,
     buf: &mut Vec<u8>,
     truncated: &mut bool,
     max_bytes: usize,
-) {
+    max_reads: usize,
+) -> bool {
     let Some(reader) = pipe.as_mut() else {
-        return;
+        return false;
     };
     let mut chunk = [0u8; 8192];
-    loop {
+    for _ in 0..max_reads {
         match reader.read(&mut chunk) {
             Ok(0) => {
                 *pipe = None;
-                break;
+                return false;
             }
             Ok(n) => append_tail_bounded(buf, truncated, &chunk[..n], max_bytes),
-            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => return false,
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => {
                 *pipe = None;
-                break;
+                return false;
             }
         }
     }
+    true
 }
 
 #[cfg(unix)]
@@ -691,11 +712,15 @@ fn run_gh_bounded_with_grace(
 
     let mut out_pipe = child.stdout.take();
     let mut err_pipe = child.stderr.take();
-    if let Some(p) = &out_pipe {
-        set_nonblocking(p.as_raw_fd());
-    }
-    if let Some(p) = &err_pipe {
-        set_nonblocking(p.as_raw_fd());
+    let nonblock_res = out_pipe
+        .as_ref()
+        .map_or(Ok(()), |p| set_nonblocking(p.as_raw_fd()))
+        .and_then(|()| err_pipe.as_ref().map_or(Ok(()), |p| set_nonblocking(p.as_raw_fd())));
+    if let Err(err) = nonblock_res {
+        terminate_unreaped_child(&mut child);
+        drop(out_pipe);
+        drop(err_pipe);
+        return Err(format!("Could not configure non-blocking `gh` pipes: {err}"));
     }
 
     let mut out_bytes = Vec::new();
@@ -707,13 +732,20 @@ fn run_gh_bounded_with_grace(
     let mut exit_seen_at: Option<Instant> = None;
 
     loop {
-        drain_nonblocking_pipe(
+        let out_more = drain_nonblocking_pipe(
             &mut out_pipe,
             &mut out_bytes,
             &mut out_truncated,
             MAX_STREAM_TAIL_BYTES,
+            MAX_DRAIN_READS_PER_TURN,
         );
-        drain_nonblocking_pipe(&mut err_pipe, &mut err_bytes, &mut err_truncated, MAX_STDERR_BYTES);
+        let err_more = drain_nonblocking_pipe(
+            &mut err_pipe,
+            &mut err_bytes,
+            &mut err_truncated,
+            MAX_STDERR_BYTES,
+            MAX_DRAIN_READS_PER_TURN,
+        );
 
         if cancel.load(Ordering::Acquire) {
             terminate_unreaped_child(&mut child);
@@ -756,22 +788,28 @@ fn run_gh_bounded_with_grace(
             if Instant::now() >= pipe_deadline {
                 // Child is STILL UNREAPED (`WNOWAIT`), so its PGID cannot have been reused.
                 kill_unreaped_process_group(&child);
-                // Brief non-blocking drain so same-group pipe holders deliver EOF.
+                // Brief non-blocking drain so same-group pipe holders deliver EOF,
+                // using bounded per-turn reads so a continuously-writing escaped
+                // helper cannot overshoot `flush_until`.
                 let flush_until = Instant::now() + Duration::from_millis(100);
                 while Instant::now() < flush_until && (out_pipe.is_some() || err_pipe.is_some()) {
-                    poll_pipes(&out_pipe, &err_pipe, 10);
-                    drain_nonblocking_pipe(
+                    let f_out_more = drain_nonblocking_pipe(
                         &mut out_pipe,
                         &mut out_bytes,
                         &mut out_truncated,
                         MAX_STREAM_TAIL_BYTES,
+                        MAX_DRAIN_READS_PER_TURN,
                     );
-                    drain_nonblocking_pipe(
+                    let f_err_more = drain_nonblocking_pipe(
                         &mut err_pipe,
                         &mut err_bytes,
                         &mut err_truncated,
                         MAX_STDERR_BYTES,
+                        MAX_DRAIN_READS_PER_TURN,
                     );
+                    if !f_out_more && !f_err_more && (out_pipe.is_some() || err_pipe.is_some()) {
+                        poll_pipes(&out_pipe, &err_pipe, 10);
+                    }
                 }
                 let status = child.wait().map_err(|err| format!("Could not reap `gh`: {err}"))?;
                 let pipes_closed = out_pipe.is_none() && err_pipe.is_none();
@@ -791,6 +829,9 @@ fn run_gh_bounded_with_grace(
             }
         }
 
+        if out_more || err_more {
+            continue;
+        }
         if out_pipe.is_some() || err_pipe.is_some() {
             poll_pipes(&out_pipe, &err_pipe, 20);
         } else {
@@ -1560,6 +1601,11 @@ mod tests {
                      printf 'escaped\\tStep\\t2026-12-06T00:00:00Z setsid helper\\n'\n\
                      /usr/bin/perl -MPOSIX -e 'POSIX::setsid(); sleep 2' &\n\
                      exit 0 ;;\n\
+                   *'run view --job 891'*)\n\
+                     /usr/bin/yes 'flood output line for cancellation test' ;;\n\
+                   *'run view --job 892'*)\n\
+                     /usr/bin/perl -MPOSIX -e 'POSIX::setsid(); $SIG{{PIPE}}=\"DEFAULT\"; for (1..200000) {{ print \"flood\\n\" or exit 0; }}' &\n\
+                     exit 0 ;;\n\
                    *'api repos/acme/web/commits/abcdef1234567890/check-runs?per_page=100'*)\n\
                      printf '{{\"check_runs\":[\
                        {{\"id\":777,\"name\":\"test\",\"conclusion\":\"failure\",\"app\":{{\"slug\":\"github-actions\"}},\"details_url\":\"https://github.com/acme/web/actions/runs/555/job/777\"}},\
@@ -1641,6 +1687,65 @@ mod tests {
             pipe_res.is_ok_and(|o| o.stdout.contains("before exit")),
             "expected prompt recovery after killing pipe-holding helper"
         );
+
+        // Deterministic reader-budget test: a continuously readable source MUST yield
+        // back to the supervisory loop after `MAX_DRAIN_READS_PER_TURN` reads.
+        #[cfg(unix)]
+        {
+            let mut infinite = Some(std::io::repeat(b'x'));
+            let mut buf = Vec::new();
+            let mut truncated = false;
+            let more = drain_nonblocking_pipe(
+                &mut infinite,
+                &mut buf,
+                &mut truncated,
+                MAX_STREAM_TAIL_BYTES,
+                MAX_DRAIN_READS_PER_TURN,
+            );
+            assert!(more, "continuously readable pipe must yield at read budget");
+            assert_eq!(buf.len(), 8192 * MAX_DRAIN_READS_PER_TURN);
+            assert!(infinite.is_some());
+
+            // Cancellation stops a continuously flooding `gh` promptly.
+            let flood_cancel = Arc::new(AtomicBool::new(false));
+            let fc2 = flood_cancel.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(60));
+                fc2.store(true, Ordering::Release);
+            });
+            let t_flood = Instant::now();
+            let flood_err = run_gh_bounded_with_grace(
+                &tools,
+                &["run", "view", "--job", "891", "--repo", "acme/web", "--log-failed"],
+                &flood_cancel,
+                Duration::from_secs(5),
+                Duration::from_millis(120),
+            )
+            .unwrap_err();
+            assert_eq!(flood_err, "Cancelled.");
+            assert!(
+                t_flood.elapsed() < Duration::from_secs(2),
+                "flood cancellation took {:?}",
+                t_flood.elapsed()
+            );
+
+            // Escaped `setsid` helper that continuously writes to stdout past `post_exit_grace`
+            // and the final 100ms flush must still terminate promptly without hanging.
+            let t_esc_flood = Instant::now();
+            let esc_flood = run_gh_bounded_with_grace(
+                &tools,
+                &["run", "view", "--job", "892", "--repo", "acme/web", "--log-failed"],
+                &no_cancel,
+                Duration::from_secs(5),
+                Duration::from_millis(100),
+            );
+            assert!(
+                t_esc_flood.elapsed() < Duration::from_secs(2),
+                "continuously writing setsid helper took {:?}",
+                t_esc_flood.elapsed()
+            );
+            let _ = esc_flood;
+        }
 
         // Helper that moves into its own session/process group (`setsid`) while holding
         // stdout open: single-threaded nonblocking poll exits cleanly at `post_exit_grace`

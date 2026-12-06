@@ -13,14 +13,15 @@ use crate::file_tree::DEFAULT_IGNORED_DIRS;
 mod replace;
 
 pub use replace::{
-    CompiledQuery, EditorDirtyWatch, FileReplaceTarget, FileSearchGroup, LinePreview,
-    LineReplaceTarget, MAX_LINES_PER_FILE, MAX_REPLACE_FILE_BYTES, REPLACE_BACKUP_MAX_AGE_SECS,
-    REPLACE_BACKUP_MAX_COUNT, ReplaceBackupFile, ReplaceBackupManifest, ReplaceOptions,
-    ReplaceProgress, ReplaceSummary, ReplacedFile, SearchLine, SearchWithSnapshots, SkipReason,
-    SkippedFile, SplitLine, TextEncoding, UndoSummary, apply_replace_in_memory,
-    apply_replace_with_progress, decode_text, encode_text, list_replace_backups,
-    prune_replace_backups, replace_backup_retention_rule, resolve_contained_path,
-    search_with_snapshots, sha256_hex, split_lines_preserving_endings, undo_replace_batch,
+    CompiledQuery, FileReplaceTarget, FileSearchGroup, LinePreview, LineReplaceTarget,
+    MAX_LINES_PER_FILE, MAX_MATCHES_PER_LINE, MAX_PREVIEW_LINE_BYTES, MAX_REPLACE_FILE_BYTES,
+    MAX_TOTAL_OCCURRENCES, MatchRangePair, REPLACE_BACKUP_MAX_AGE_SECS, REPLACE_BACKUP_MAX_COUNT,
+    ReplaceBackupFile, ReplaceBackupManifest, ReplaceOptions, ReplaceProgress, ReplaceSummary,
+    ReplacedFile, SearchLine, SearchWithSnapshots, SkipReason, SkippedFile, SplitLine,
+    TextEncoding, UndoSummary, apply_replace_in_memory, apply_replace_with_progress, decode_text,
+    encode_text, list_replace_backups, prune_replace_backups, replace_backup_retention_rule,
+    resolve_contained_path, search_with_snapshots, sha256_hex, split_lines_preserving_endings,
+    undo_replace_batch,
 };
 
 /// How many matches a search returns before it is cut short.
@@ -123,8 +124,9 @@ pub fn search_with_cancel(
         return SearchResult::failed("Worktree path not found");
     }
     let mut command = Command::new(rg);
-    // At most 50 matches from any one file, so one noisy file cannot crowd out the rest.
-    command.args(["--json", "--hidden", "--max-count", "50"]);
+    // Request 51 lines per file so we can distinguish "exactly 50" from "> 50 (truncated)".
+    // Pass --crlf so anchored regexes (e.g. `foo$`) match CRLF disk files like buffers.
+    command.args(["--json", "--hidden", "--crlf", "--max-count", "51"]);
     if !query.is_regex {
         command.arg("-F");
     }

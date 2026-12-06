@@ -371,12 +371,27 @@ pub(crate) type WorktreeGuard = (Arc<AtomicU64>, (tempest_core::config::Paths, S
 /// and off-thread-cached canonical roots. All UI-thread lookups are pure
 /// in-memory prefix checks; filesystem canonicalization happens strictly on
 /// background executors.
+#[derive(Clone, Debug)]
+pub(crate) struct TrackedEditorFile {
+    pub(crate) raw_path: PathBuf,
+    pub(crate) canonical_path: Option<PathBuf>,
+    pub(crate) dirty: bool,
+}
+
 #[derive(Debug)]
 pub(crate) struct WorktreeGuardRegistry {
     paths: tempest_core::config::Paths,
     epochs: HashMap<String, Arc<AtomicU64>>,
     canon_roots: HashMap<String, PathBuf>,
     deleting_worktrees: HashSet<String>,
+    /// Live dirty/path state of every local `EditorView` keyed by unique editor reg id.
+    editor_states: HashMap<u64, TrackedEditorFile>,
+    next_editor_reg_id: u64,
+    /// Monotonic counter incremented on every local editor edit or save, paired
+    /// with the last event sequence recorded per path so background Replace/Undo
+    /// can detect newly opened or newly dirty editors (and symlink aliases).
+    file_event_seq: u64,
+    file_events: HashMap<PathBuf, u64>,
 }
 
 impl WorktreeGuardRegistry {
@@ -386,7 +401,99 @@ impl WorktreeGuardRegistry {
             epochs: HashMap::new(),
             canon_roots: HashMap::new(),
             deleting_worktrees: HashSet::new(),
+            editor_states: HashMap::new(),
+            next_editor_reg_id: 0,
+            file_event_seq: 0,
+            file_events: HashMap::new(),
         }
+    }
+
+    pub(crate) fn register_editor(
+        &mut self,
+        raw_path: PathBuf,
+        canonical_path: Option<PathBuf>,
+        dirty: bool,
+    ) -> u64 {
+        self.next_editor_reg_id = self.next_editor_reg_id.wrapping_add(1).max(1);
+        let id = self.next_editor_reg_id;
+        self.editor_states.insert(id, TrackedEditorFile { raw_path, canonical_path, dirty });
+        id
+    }
+
+    pub(crate) fn update_editor(
+        &mut self,
+        id: u64,
+        raw_path: &Path,
+        canonical_path: Option<&Path>,
+        dirty: bool,
+        record_event: bool,
+    ) {
+        self.editor_states.insert(
+            id,
+            TrackedEditorFile {
+                raw_path: raw_path.to_path_buf(),
+                canonical_path: canonical_path.map(Path::to_path_buf),
+                dirty,
+            },
+        );
+        if record_event {
+            self.record_file_event(raw_path, canonical_path);
+        }
+    }
+
+    pub(crate) fn record_file_event(&mut self, raw_path: &Path, canonical_path: Option<&Path>) {
+        self.file_event_seq = self.file_event_seq.wrapping_add(1);
+        let seq = self.file_event_seq;
+        self.file_events.insert(raw_path.to_path_buf(), seq);
+        if let Some(canon) = canonical_path {
+            self.file_events.insert(canon.to_path_buf(), seq);
+        }
+    }
+
+    pub(crate) fn unregister_editor(&mut self, id: u64) {
+        self.editor_states.remove(&id);
+    }
+
+    pub(crate) fn current_file_event_seq(&self) -> u64 {
+        self.file_event_seq
+    }
+
+    /// Background-thread check: returns true if ANY open local editor for
+    /// `canon_target` (including newly opened editors and symlink aliases) is
+    /// currently dirty or had an edit/save recorded after `dispatch_seq`.
+    /// Never holds the registry mutex across filesystem calls.
+    pub(crate) fn is_file_dirty_or_modified_since(
+        registry: &Arc<Mutex<Self>>,
+        canon_target: &Path,
+        dispatch_seq: u64,
+    ) -> bool {
+        let candidates: Vec<PathBuf> = {
+            let guard = registry.lock().unwrap_or_else(|e| e.into_inner());
+            let mut unresolved = Vec::new();
+            for state in guard.editor_states.values() {
+                if !state.dirty {
+                    continue;
+                }
+                if state.canonical_path.as_deref() == Some(canon_target)
+                    || state.raw_path == canon_target
+                {
+                    return true;
+                }
+                unresolved.push(state.raw_path.clone());
+            }
+            for (path, &seq) in &guard.file_events {
+                if seq > dispatch_seq {
+                    if path == canon_target {
+                        return true;
+                    }
+                    unresolved.push(path.clone());
+                }
+            }
+            unresolved
+        };
+        candidates
+            .into_iter()
+            .any(|p| std::fs::canonicalize(&p).is_ok_and(|resolved| resolved == canon_target))
     }
 
     pub(crate) fn ensure_epoch(&mut self, wt_path: &str) -> Arc<AtomicU64> {
@@ -515,6 +622,9 @@ pub struct EditorView {
     change_epoch: Arc<AtomicU64>,
     /// Shared registry of local worktree epochs and cached canonical roots.
     worktree_guard_registry: Option<Arc<Mutex<WorktreeGuardRegistry>>>,
+    /// Unique registration ID inside `worktree_guard_registry` for live
+    /// per-file dirty/edit tracking across background Replace/Undo.
+    editor_reg_id: Option<u64>,
     /// Local worktree owning the tab hosting this editor (if any).
     worktree_guard_owner: Option<String>,
     /// Worktree-level `(epoch, (paths, worktree_path))` guards for BOTH the
@@ -892,6 +1002,7 @@ impl EditorView {
             dirty_atom: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             change_epoch: Arc::new(AtomicU64::new(0)),
             worktree_guard_registry: None,
+            editor_reg_id: None,
             worktree_guard_owner: None,
             worktree_guards: Vec::new(),
             notice: None,
@@ -1077,6 +1188,7 @@ impl EditorView {
             dirty_atom: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             change_epoch: Arc::new(AtomicU64::new(0)),
             worktree_guard_registry: None,
+            editor_reg_id: None,
             worktree_guard_owner: None,
             worktree_guards: Vec::new(),
             notice: None,
@@ -1200,6 +1312,7 @@ impl EditorView {
                 cx.emit(EditorViewEvent::DirtyChanged);
                 cx.notify();
             }
+            this.sync_file_registry(true);
         }));
         // Incremental edit events carry the exact byte spans needed for
         // format-on-paste and format-on-type.
@@ -1632,6 +1745,7 @@ impl EditorView {
                             this.change_epoch.fetch_add(1, Ordering::AcqRel);
                             cx.emit(EditorViewEvent::DirtyChanged);
                         }
+                        this.sync_file_registry(true);
                         this.refresh_baseline(cx);
                         cx.notify();
                         return;
@@ -1678,6 +1792,7 @@ impl EditorView {
                     this.change_epoch.fetch_add(1, Ordering::AcqRel);
                     cx.emit(EditorViewEvent::DirtyChanged);
                 }
+                this.sync_file_registry(false);
                 this.refresh_baseline(cx);
                 cx.notify();
             });
@@ -1758,10 +1873,36 @@ impl EditorView {
         owner_worktree: Option<String>,
         initial_guards: Vec<WorktreeGuard>,
     ) {
+        if !self.store.is_remote() {
+            let mut reg = registry.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(old_id) = self.editor_reg_id.take()
+                && let Some(old_reg) = &self.worktree_guard_registry
+                && !Arc::ptr_eq(old_reg, &registry)
+            {
+                old_reg.lock().unwrap_or_else(|e| e.into_inner()).unregister_editor(old_id);
+            }
+            let id = reg.register_editor(self.path.clone(), self.canonical.clone(), self.dirty);
+            self.editor_reg_id = Some(id);
+        }
         self.worktree_guard_registry = Some(registry);
         self.worktree_guard_owner = owner_worktree;
         self.worktree_guards = initial_guards;
         self.refresh_worktree_guards_in_memory();
+    }
+
+    fn sync_file_registry(&self, record_event: bool) {
+        if self.store.is_remote() {
+            return;
+        }
+        if let (Some(reg), Some(id)) = (&self.worktree_guard_registry, self.editor_reg_id) {
+            reg.lock().unwrap_or_else(|e| e.into_inner()).update_editor(
+                id,
+                &self.path,
+                self.canonical.as_deref(),
+                self.dirty,
+                record_event,
+            );
+        }
     }
 
     /// Pure in-memory refresh of `self.worktree_guards` from the shared
@@ -1769,6 +1910,7 @@ impl EditorView {
     /// `self.canonical`. If the editor was already modified before a newly
     /// matched guard was added, bumps that new guard's epoch immediately.
     fn refresh_worktree_guards_in_memory(&mut self) {
+        self.sync_file_registry(false);
         let Some(registry) = &self.worktree_guard_registry else {
             return;
         };
@@ -1862,12 +2004,18 @@ impl EditorView {
             self.dirty = true;
             self.dirty_atom.store(true, Ordering::Release);
             self.change_epoch.fetch_add(1, Ordering::AcqRel);
+            self.sync_file_registry(true);
             self.refresh_worktree_guards_in_memory();
             for (wt_epoch, _) in &self.worktree_guards {
                 wt_epoch.fetch_add(1, Ordering::AcqRel);
             }
             cx.notify();
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reload_for_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reload(window, cx);
     }
 
     #[cfg(test)]
@@ -2207,6 +2355,15 @@ impl EditorView {
                             }
                         }
                     }
+                    if !store.is_remote()
+                        && let Some(registry) = &worktree_guard_registry
+                    {
+                        let canon = std::fs::canonicalize(&path).ok();
+                        registry
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .record_file_event(&path, canon.as_deref());
+                    }
                     let written = store.save_bytes(text.as_bytes(), known.as_ref());
                     if written.is_ok() {
                         for (wt_epoch, _) in &worktree_guards {
@@ -2246,6 +2403,7 @@ impl EditorView {
                                 this.dirty = false;
                                 this.dirty_atom.store(false, Ordering::Release);
                                 this.change_epoch.fetch_add(1, Ordering::AcqRel);
+                                this.sync_file_registry(true);
                             } else {
                                 // Save-time formatting may have sent a temporary snapshot
                                 // to the server; restore the authoritative live buffer.
@@ -2906,6 +3064,14 @@ impl EditorView {
             cx.notify();
         }
         outcome.handled
+    }
+}
+
+impl Drop for EditorView {
+    fn drop(&mut self) {
+        if let (Some(reg), Some(id)) = (&self.worktree_guard_registry, self.editor_reg_id) {
+            reg.lock().unwrap_or_else(|e| e.into_inner()).unregister_editor(id);
+        }
     }
 }
 

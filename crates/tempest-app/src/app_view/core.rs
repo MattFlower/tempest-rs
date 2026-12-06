@@ -456,7 +456,9 @@ pub(crate) struct AppCore {
     pub(super) next_replace_lock_id: u64,
     /// Latest undoable replace batch per worktree (combining on-disk backup id
     /// with any in-memory dirty-buffer edits applied in the same batch).
-    pub(super) replace_undos: HashMap<String, super::find::ReplaceUndoRecord>,
+    pub(super) replace_undos: HashMap<String, Arc<super::find::ReplaceUndoRecord>>,
+    #[cfg(test)]
+    pub(super) replace_test_gate: Option<super::find::ReplaceTestGate>,
     /// Transient process-wide notice banner (shown in open windows until dismissed).
     pub(super) notice: Option<String>,
     /// Open Tempest windows, in creation order.
@@ -735,6 +737,8 @@ impl AppCore {
             active_replaces: HashMap::new(),
             next_replace_lock_id: 0,
             replace_undos: HashMap::new(),
+            #[cfg(test)]
+            replace_test_gate: None,
             notice: None,
             windows: Vec::new(),
             pending_detached_trees: HashMap::new(),

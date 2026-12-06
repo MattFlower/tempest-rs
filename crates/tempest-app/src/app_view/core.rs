@@ -406,6 +406,8 @@ pub(crate) struct AppCore {
     pub(super) updates: updates::Updates,
     pub(super) host_folders: tempest_core::hosts::HostFolders,
     pub(super) moved_worktrees: tempest_core::move_to_host::MovedWorktreesStore,
+    pub(super) moved_worktrees_latest: Arc<Mutex<tempest_core::move_to_host::MovedWorktreesStore>>,
+    pub(super) moved_worktrees_save_lock: Arc<std::sync::Mutex<()>>,
     pub(super) moves_in_flight: HashSet<String>,
     pub(super) pending_move_handovers: HashMap<String, super::move_to_host::PendingMoveHandover>,
     pub(super) remembered_directories: BTreeMap<String, Vec<String>>,
@@ -681,6 +683,8 @@ impl AppCore {
             updates: updates::Updates::default(),
             host_folders: Default::default(),
             moved_worktrees: Default::default(),
+            moved_worktrees_latest: Arc::new(Mutex::new(Default::default())),
+            moved_worktrees_save_lock: Arc::new(std::sync::Mutex::new(())),
             moves_in_flight: HashSet::new(),
             pending_move_handovers: HashMap::new(),
             remembered_directories: BTreeMap::new(),
@@ -2030,6 +2034,7 @@ impl AppCore {
                 {
                     self.on_launch_terminal_exited(terminal_id, *code, cx);
                 }
+                self.on_pending_move_handover_exited(worktree_path, terminal_id, *code, cx);
             }
             TerminalViewEvent::CloseRequested => {
                 let Some((detached_win, pane_id, tab_id)) =

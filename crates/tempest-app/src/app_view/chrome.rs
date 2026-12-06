@@ -232,6 +232,26 @@ impl AppView {
                         this.jump_to_moved_host_worktree(&jump_path, window, cx);
                     })),
             );
+            let can_stop_local = self
+                .core
+                .read(cx)
+                .pending_move_handovers
+                .values()
+                .any(|h| h.local_worktree == worktree_path && h.awaiting_confirmation);
+            if can_stop_local {
+                let stop_path = worktree_path.clone();
+                left = left.child(
+                    Button::new("toolbar-stop-moved-local-agent")
+                        .debug_selector(|| "toolbar-stop-moved-local-agent".to_owned())
+                        .outline()
+                        .xsmall()
+                        .label("Stop Local Agent")
+                        .tooltip("Stop the local agent now that the host agent is running")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.confirm_stop_moved_local_agent(&stop_path, cx);
+                        })),
+                );
+            }
         }
 
         // New and Split offer the same things, in a tab or in a pane.

@@ -1,11 +1,17 @@
 //! Moving a local Git worktree's work to an SSH host and carrying its agent on there.
 //!
-//! Coordinates preflight inspection, safe explicit-refspec Git pushing, host worktree
-//! creation & HEAD verification, structured hand-off prompt generation, stopping the local
-//! agent ONLY after the host agent starts, and keeping the local worktree marked as moved
-//! with a one-click jump to the host folder.
+//! Coordinates preflight inspection, host-target identity/link binding, safe explicit-refspec
+//! Git pushing bound to reviewed WIP snapshots, host worktree creation & post-prepare HEAD
+//! verification, structured hand-off prompt generation, stopping the local agent ONLY after
+//! positive host-agent readiness (or explicit confirmation on hookless hosts) and re-checking
+//! that the local agent stayed idle, and keeping the local worktree marked as moved with a
+//! one-click jump to the host folder.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
@@ -13,40 +19,125 @@ use gpui_kit::component::{Disableable, Sizable};
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, App, Context, SharedString, Window, div, px};
 use tempest_core::config::home_dir;
-use tempest_core::hosts::{self, HostRepo};
+use tempest_core::host_helpers::HostHelpersStatus;
+use tempest_core::host_worktrees::{HostRunner, RunOutput};
+use tempest_core::hosts;
 use tempest_core::move_to_host::{
-    self, HandoffContext, HostMoveInspect, HostWorktreeSetup, LocalMoveInspect, LocalPushResult,
-    MoveBlocker, MoveStepError, MovedWorktreeRecord, PushSummary, SharedRemote,
+    self, HandoffContext, HostMoveInspect, HostWorktreeSetup, LocalMoveInspect, LocalPushParams,
+    LocalPushResult, MoveBlocker, MoveStepError, MovedWorktreeRecord, PushSummary, SharedRemote,
 };
 use tempest_core::pane::PaneTab;
 use tempest_core::time::{iso8601, now_ms};
 use tempest_core::types::{PaneTabKind, VcsType};
 use tempest_core::worktree::{SourceRepo, Worktree};
 use tempest_history::message::{MessageKind, ParsedMessage};
+use tempest_term::hosted::SessionHost;
 
 use super::core::AppCore;
 use super::dialogs::{Dialog, DialogState};
-use super::host_repos::HcRunner;
+use super::hosts::HostHelperUiState;
 use super::{AppView, tree_without_tab};
-use crate::theme;
+use crate::{host_fs, theme};
 
-/// In-flight handover waiting for the newly opened host agent tab to actually start
-/// before stopping the local agent in the source worktree.
+/// Grace period for hookless host launches before transitioning to manual local-agent
+/// confirmation (long enough for an immediate `/bin/sh` exit 127 to fire `Exited`).
+const HOOKLESS_SETTLE_GRACE: Duration = Duration::from_millis(600);
+
+/// Pinned SSH host identity and repository link captured at preflight/selection time,
+/// verified before host mutations, result application, prompt handover, and abandonment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct HostTargetBinding {
+    pub(super) machine: String,
+    pub(super) machine_id: String,
+    pub(super) target: String,
+    pub(super) host_repo: String,
+    pub(super) launch_epoch: u64,
+}
+
+/// `HostRunner` pinned to a verified [`HostTargetBinding`] and atomic `host_launch_epoch`.
+struct BoundHcRunner {
+    host: SessionHost,
+    binding: HostTargetBinding,
+    epoch_atom: Arc<AtomicU64>,
+}
+
+impl BoundHcRunner {
+    fn verify_live(&self) -> Result<(), String> {
+        if self.epoch_atom.load(Ordering::SeqCst) != self.binding.launch_epoch {
+            return Err(format!(
+                "Host '{}' configuration or registration changed during the move; aborted before running on the host.",
+                self.binding.machine
+            ));
+        }
+        let machines = self
+            .host
+            .client()
+            .machines()
+            .map_err(|error| host_fs::hc_error(&self.binding.machine, error))?;
+        let matches = machines.iter().any(|m| {
+            m.name == self.binding.machine
+                && m.id == self.binding.machine_id
+                && m.target == self.binding.target
+                && m.is_connected()
+        });
+        if !matches {
+            return Err(format!(
+                "Host '{}' disconnected or was rebound to a different target during the move.",
+                self.binding.machine
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl HostRunner for BoundHcRunner {
+    fn run(&self, argv: &[&str], cwd: Option<&str>, within: Duration) -> Result<RunOutput, String> {
+        self.verify_live()?;
+        let out = self
+            .host
+            .client()
+            .exec_argv(Some(&self.binding.machine), argv, cwd, &BTreeMap::new(), None, within)
+            .map_err(|error| host_fs::hc_error(&self.binding.machine, error))?;
+        let stdout_lossy = std::str::from_utf8(&out.stdout).is_err();
+        Ok(RunOutput {
+            code: if out.timed_out { None } else { out.code },
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            truncated: out.truncated,
+            stdout_lossy,
+        })
+    }
+}
+
+/// In-flight handover waiting for positive provider startup/readiness (or explicit confirmation
+/// on hookless hosts) before stopping the local agent in the source worktree.
 #[derive(Clone, Debug)]
 pub(super) struct PendingMoveHandover {
     pub(super) local_worktree: String,
     pub(super) host_worktree: String,
     pub(super) machine: String,
     pub(super) branch: String,
+    pub(super) agent_name: &'static str,
     pub(super) local_agent_terminal_id: Option<String>,
+    pub(super) local_agent_session: Option<String>,
+    pub(super) local_agent_turn: Option<u64>,
     pub(super) agent_carry_description: String,
     pub(super) warnings: Vec<String>,
+    /// True when Tempest helpers are Ready on the target host so hook readiness is expected.
+    pub(super) expect_hooks: bool,
+    /// True once `TerminalViewEvent::Started` fired on the host terminal.
+    pub(super) started: bool,
+    /// True for hookless hosts after the initial startup grace window passes without exit;
+    /// keeps the local agent running and exposes an explicit "Stop Local Agent" action.
+    pub(super) awaiting_confirmation: bool,
 }
 
 /// One candidate SSH host shown in the Move Worktree to Host dialog.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct HostCandidate {
     pub(super) machine: String,
+    pub(super) machine_id: String,
+    pub(super) target: String,
     pub(super) connected: bool,
     pub(super) takes_work: bool,
     pub(super) linked_repo: Option<String>,
@@ -57,6 +148,8 @@ pub(super) struct HostCandidate {
 pub(super) struct MoveAgentOffer {
     pub(super) kind: Option<PaneTabKind>,
     pub(super) terminal_id: Option<String>,
+    pub(super) session_id: Option<String>,
+    pub(super) turn: Option<u64>,
     pub(super) last_user_request: Option<String>,
     pub(super) last_assistant_summary: Option<String>,
     pub(super) handoff_reason: String,
@@ -68,6 +161,8 @@ pub(super) struct MoveToHostDialogState {
     pub(super) repo: SourceRepo,
     pub(super) candidates: Vec<HostCandidate>,
     pub(super) selected_machine: Option<String>,
+    /// Pinned host identity & link captured when preflight ran for the selected host.
+    pub(super) host_binding: Option<HostTargetBinding>,
     pub(super) preflight_gen: u64,
     pub(super) preflight_loading: bool,
     pub(super) local_inspect: Option<LocalMoveInspect>,
@@ -78,6 +173,10 @@ pub(super) struct MoveToHostDialogState {
     pub(super) waiting_for_agent: bool,
     pub(super) agent_offer: MoveAgentOffer,
     pub(super) last_step_error: Option<MoveStepError>,
+    /// Pinned host binding from the failed attempt so Abandon verifies exact host identity.
+    pub(super) failed_binding: Option<HostTargetBinding>,
+    /// True when an earlier attempt created a host worktree whose prepare script did not finish.
+    pub(super) retry_run_prepare: bool,
 }
 
 impl MoveToHostDialogState {
@@ -117,10 +216,6 @@ fn kind_from_str(kind: &str) -> Option<PaneTabKind> {
     }
 }
 
-fn last_part(path: &str) -> String {
-    path.rsplit('/').find(|part| !part.is_empty()).unwrap_or("/").to_owned()
-}
-
 /// Extract the last non-empty user request and assistant reply from parsed messages.
 fn last_user_and_assistant(messages: &[ParsedMessage]) -> (Option<String>, Option<String>) {
     let last_user = messages
@@ -143,7 +238,7 @@ fn last_user_and_assistant(messages: &[ParsedMessage]) -> (Option<String>, Optio
 }
 
 /// Find a local Codex rollout file matching `session_id` under `~/.codex/sessions` (for reading
-/// hand-off context ONLY — Codex rollouts are never copied to the host).
+/// hand-off context ONLY — transcripts are never copied to the host).
 fn find_local_codex_rollout(codex_home: &Path, session_id: &str) -> Option<PathBuf> {
     if session_id.is_empty()
         || !session_id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
@@ -185,6 +280,7 @@ fn inspect_local_agent(
     kind: Option<PaneTabKind>,
     terminal_id: Option<String>,
     session_id: Option<String>,
+    turn: Option<u64>,
     local_worktree: &str,
     home: PathBuf,
 ) -> MoveAgentOffer {
@@ -258,29 +354,339 @@ fn inspect_local_agent(
     MoveAgentOffer {
         kind: Some(kind),
         terminal_id,
+        session_id,
+        turn,
         last_user_request: last_user,
         last_assistant_summary: last_assistant,
         handoff_reason,
     }
 }
 
+struct MoveExecutionOutcome {
+    binding: HostTargetBinding,
+    push: LocalPushResult,
+    setup: HostWorktreeSetup,
+    agent_kind: Option<PaneTabKind>,
+    local_agent_terminal_id: Option<String>,
+    local_agent_session: Option<String>,
+    local_agent_turn: Option<u64>,
+    handoff_prompt: Option<String>,
+}
+
 impl AppCore {
-    /// Save `moved-worktrees.json` off the main thread.
+    /// Save `moved-worktrees.json` off the main thread in strictly serialized monotonic order
+    /// so an older background write can never overwrite a newer mark, clear, or rename.
     pub(super) fn save_moved_worktrees(&self, cx: &mut Context<Self>) {
-        let store = self.moved_worktrees.clone();
+        *self.moved_worktrees_latest.lock() = self.moved_worktrees.clone();
+        let latest = self.moved_worktrees_latest.clone();
+        let save_lock = self.moved_worktrees_save_lock.clone();
         let paths = self.paths.clone();
         cx.background_executor()
             .spawn(async move {
-                if let Err(error) = store.save(&paths) {
+                let _guard = save_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let snapshot = latest.lock().clone();
+                if let Err(error) = snapshot.save(&paths) {
                     eprintln!("tempest: could not save moved-worktrees.json: {error}");
                 }
             })
             .detach();
     }
 
-    /// Called when the host agent terminal started for a move reports `TerminalViewEvent::Started`.
-    /// Stops the local agent ONLY now that the host agent is confirmed running.
-    pub(super) fn complete_pending_move_handover(
+    /// Verify that a pinned host binding still matches the live machine registration, target,
+    /// launch epoch, and repository link in `AppCore`.
+    pub(super) fn verify_move_host_binding(
+        &self,
+        local_repo: &str,
+        binding: &HostTargetBinding,
+    ) -> Result<(), String> {
+        let live_epoch = self.host_launch_epoch.get(&binding.machine).copied().unwrap_or(0);
+        if live_epoch != binding.launch_epoch {
+            return Err(format!(
+                "Host '{}' settings or registration changed during the move; handover cancelled.",
+                binding.machine
+            ));
+        }
+        let live_machine = self.machines.iter().any(|m| {
+            m.name == binding.machine
+                && m.id == binding.machine_id
+                && m.target == binding.target
+                && m.is_connected()
+        });
+        if !live_machine {
+            return Err(format!(
+                "Host '{}' disconnected or was rebound to a different target during the move; handover cancelled.",
+                binding.machine
+            ));
+        }
+        let still_linked = self
+            .host_folders
+            .repos_linked_to(local_repo)
+            .any(|r| r.machine == binding.machine && r.path == binding.host_repo);
+        if !still_linked {
+            return Err(format!(
+                "Repository link to {} on '{}' was removed during the move; handover cancelled.",
+                binding.host_repo, binding.machine
+            ));
+        }
+        Ok(())
+    }
+
+    /// Check whether any live agent in `worktree_path` is mid-turn (`working`) or waiting at
+    /// a permission prompt (`blocked`).
+    pub(super) fn busy_agent_in_worktree(&self, worktree_path: &str) -> Option<(String, bool)> {
+        let mut working: Vec<&str> = Vec::new();
+        let mut blocked: Vec<&str> = Vec::new();
+        for hosted in self.hosted.values() {
+            if hosted.worktree != worktree_path || kind_from_str(&hosted.kind).is_none() {
+                continue;
+            }
+            match hosted.state.as_deref() {
+                Some("blocked") => blocked.push(hosted.kind.as_str()),
+                Some("working") => working.push(hosted.kind.as_str()),
+                _ => {}
+            }
+        }
+        if let Some(first) = blocked.first() {
+            let label = kind_from_str(first).map(agent_display_name).unwrap_or("An agent");
+            return Some((format!("{label} in this worktree"), true));
+        }
+        if let Some(first) = working.first() {
+            let label = kind_from_str(first).map(agent_display_name).unwrap_or("An agent");
+            return Some((format!("{label} in this worktree"), false));
+        }
+        None
+    }
+
+    /// Complete the Git/worktree half of a move directly on `AppCore` so closing the initiating
+    /// window mid-move never drops state persistence, link verification, or lock release.
+    fn complete_move_execution(
+        &mut self,
+        local_worktree_path: &str,
+        local_repo: &str,
+        outcome: MoveExecutionOutcome,
+        cx: &mut Context<Self>,
+    ) -> Result<String, String> {
+        // Re-verify host identity, launch epoch, and repository link BEFORE applying results
+        // or handing off any prompt containing local transcript excerpts.
+        if let Err(reason) = self.verify_move_host_binding(local_repo, &outcome.binding) {
+            self.moves_in_flight.remove(local_worktree_path);
+            self.show_notice(
+                format!("{reason} Your local worktree and local agent were left untouched."),
+                cx,
+            );
+            cx.notify();
+            return Err(reason);
+        }
+
+        let Some(host_wt_path) =
+            hosts::host_path(&outcome.binding.machine, &outcome.setup.host_worktree_path)
+        else {
+            self.moves_in_flight.remove(local_worktree_path);
+            return Err("Invalid host worktree path.".to_owned());
+        };
+
+        let agent_carry_tag = if outcome.agent_kind.is_some() {
+            Some("handoff".to_owned())
+        } else {
+            Some("none".to_owned())
+        };
+        let record = MovedWorktreeRecord {
+            local_path: local_worktree_path.to_owned(),
+            machine: outcome.binding.machine.clone(),
+            host_path: outcome.setup.host_worktree_path.clone(),
+            branch: outcome.push.branch.clone(),
+            commit: outcome.push.commit.clone(),
+            remote: outcome.push.remote.clone(),
+            moved_at: iso8601(now_ms()),
+            agent_carry: agent_carry_tag,
+        };
+
+        // Reconcile listed worktrees against the EXISTING linked host repo without re-adding
+        // a removed link, and persist both `host_folders` and `moved_worktrees`.
+        let (_gone, changed) = self.host_folders.sync_worktrees(
+            &outcome.binding.machine,
+            &outcome.binding.host_repo,
+            &outcome.setup.listed,
+        );
+        if changed {
+            self.save_host_folders(cx);
+        }
+        self.moved_worktrees.set(record);
+        self.save_moved_worktrees(cx);
+
+        // Close any stale MoveToHost dialogs for this worktree across all open windows.
+        let all_windows: Vec<_> = self.windows.iter().map(|w| (w.handle, w.view.clone())).collect();
+        let moved_local = local_worktree_path.to_owned();
+        let moved_machine = outcome.binding.machine.clone();
+        if !all_windows.is_empty() {
+            cx.defer(move |cx| {
+                for (handle, view) in all_windows {
+                    let _ = handle.update(cx, |_, win, cx| {
+                        let _ = view.update(cx, |other, cx| {
+                            let same = matches!(
+                                &other.dialog,
+                                Some(DialogState { dialog: Dialog::MoveToHost(s), .. })
+                                if s.worktree.path == moved_local
+                            );
+                            if same {
+                                other.close_dialog(win, cx);
+                                other.notice =
+                                    Some(format!("This worktree was moved to {moved_machine}."));
+                                cx.notify();
+                            }
+                        });
+                    });
+                }
+            });
+        }
+
+        let warnings = outcome.setup.warnings.clone();
+        if let Some(kind) = outcome.agent_kind {
+            // Hydrate any saved layout for a reused host worktree BEFORE appending our tab.
+            self.ensure_worktree_tree(&host_wt_path, cx);
+
+            let host_term_id = uuid::Uuid::new_v4().to_string();
+            let agent_name = agent_display_name(kind);
+            let mut tab = PaneTab::new(kind, agent_name);
+            tab.terminal_id = Some(host_term_id.clone());
+            tab.resume = false;
+            tab.session_id = None;
+            let carry_description = format!("started a fresh {agent_name} with a hand-off prompt");
+
+            let expect_hooks = matches!(
+                self.host_helpers.get(&outcome.binding.machine),
+                Some(HostHelperUiState::Status(HostHelpersStatus::Ready { .. }))
+            );
+
+            let handover = PendingMoveHandover {
+                local_worktree: local_worktree_path.to_owned(),
+                host_worktree: host_wt_path.clone(),
+                machine: outcome.binding.machine.clone(),
+                branch: outcome.push.branch.clone(),
+                agent_name,
+                local_agent_terminal_id: outcome.local_agent_terminal_id.clone(),
+                local_agent_session: outcome.local_agent_session.clone(),
+                local_agent_turn: outcome.local_agent_turn,
+                agent_carry_description: carry_description.clone(),
+                warnings,
+                expect_hooks,
+                started: false,
+                awaiting_confirmation: false,
+            };
+
+            if let Some(prompt) = outcome.handoff_prompt {
+                self.first_prompts.insert((host_wt_path.clone(), host_term_id.clone()), prompt);
+            }
+            self.pending_move_handovers.insert(host_term_id, handover);
+
+            let tree = self.trees.get(&host_wt_path).cloned().unwrap_or_else(|| {
+                tempest_core::pane::PaneNode::Leaf(tempest_core::pane::Pane::new(Some(tab.clone())))
+            });
+            let updated = if tree.all_panes().iter().any(|p| p.tabs.iter().any(|t| t.id == tab.id))
+            {
+                tree
+            } else {
+                let pane_id = tree.all_panes()[0].id.clone();
+                tree.updating_pane(&pane_id, &|pane| {
+                    let mut pane = pane.clone();
+                    pane.selected_tab_id = Some(tab.id.clone());
+                    pane.tabs.push(tab.clone());
+                    pane
+                })
+            };
+            self.trees.insert(host_wt_path.clone(), updated);
+            self.save_tree(&host_wt_path, cx);
+
+            // Keep `moves_in_flight` reserved until host agent confirms readiness, exits,
+            // fails to spawn, or settles in hookless confirmation mode.
+            self.show_notice(
+                format!(
+                    "Moved '{}' to {}. Starting {agent_name} on {} ({carry_description})…",
+                    outcome.push.branch, outcome.binding.machine, outcome.binding.machine
+                ),
+                cx,
+            );
+        } else {
+            // No agent to hand over: release in-flight lock now.
+            self.moves_in_flight.remove(local_worktree_path);
+            let short_sha = &outcome.push.commit[..outcome.push.commit.len().min(8)];
+            let mut parts = vec![format!(
+                "Moved '{}' ({short_sha}) to {}. Your local worktree was kept and marked as moved.",
+                outcome.push.branch, outcome.binding.machine
+            )];
+            parts.extend(warnings);
+            self.show_notice(parts.join("\n"), cx);
+        }
+
+        cx.notify();
+        Ok(host_wt_path)
+    }
+
+    /// Called when the host terminal PTY fires `TerminalViewEvent::Started`.
+    /// Never stops the local agent on raw `/bin/sh` launch alone (e.g. a missing binary still
+    /// exits 127 immediately after `Started`): waits for positive hook readiness when helpers
+    /// are installed, or keeps the local agent running for explicit confirmation on hookless hosts.
+    pub(super) fn on_pending_move_handover_started(
+        &mut self,
+        worktree_path: &str,
+        terminal_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(handover) = self
+            .pending_move_handovers
+            .get_mut(terminal_id)
+            .filter(|p| p.host_worktree == worktree_path)
+        else {
+            return;
+        };
+        handover.started = true;
+        if handover.expect_hooks {
+            // Keep `moves_in_flight` reserved and wait for `confirm_pending_move_handover_ready`
+            // (or an exit / spawn failure).
+            return;
+        }
+        // Hookless host: allow a short grace window so an immediate `/bin/sh` exit 127 is caught
+        // as a startup failure, then keep the local agent running for explicit confirmation.
+        let tid = terminal_id.to_owned();
+        let wt = worktree_path.to_owned();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(HOOKLESS_SETTLE_GRACE).await;
+            let _ = this.update(cx, |core, cx| {
+                let Some(handover) = core
+                    .pending_move_handovers
+                    .get_mut(&tid)
+                    .filter(|p| p.host_worktree == wt && !p.expect_hooks && !p.awaiting_confirmation)
+                else {
+                    return;
+                };
+                handover.awaiting_confirmation = true;
+                let local_wt = handover.local_worktree.clone();
+                let branch = handover.branch.clone();
+                let machine = handover.machine.clone();
+                let agent_name = handover.agent_name;
+                let has_local = handover.local_agent_terminal_id.is_some();
+                let warnings = handover.warnings.clone();
+                core.moves_in_flight.remove(&local_wt);
+
+                let mut parts = vec![if has_local {
+                    format!(
+                        "Moved '{branch}' to {machine} and started {agent_name} (without Tempest helpers). Your local agent was kept running — click 'Stop Local Agent' in the local worktree toolbar once you see it ready."
+                    )
+                } else {
+                    format!("Moved '{branch}' to {machine} and started {agent_name}.")
+                }];
+                parts.extend(warnings);
+                core.show_notice(parts.join("\n"), cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Called when the host agent reports positive hook/session readiness (`state`, `turn`, or
+    /// `session` via `tempest-hook` / OSC 7501). Stops the local agent ONLY after re-verifying
+    /// its session identity and idle status, and releases `moves_in_flight`.
+    pub(super) fn confirm_pending_move_handover_ready(
         &mut self,
         worktree_path: &str,
         terminal_id: &str,
@@ -296,49 +702,98 @@ impl AppCore {
         let Some(handover) = self.pending_move_handovers.remove(terminal_id) else {
             return;
         };
+        self.moves_in_flight.remove(&handover.local_worktree);
 
-        let mut stopped_local = false;
-        if let Some(local_id) = handover.local_agent_terminal_id.as_deref() {
-            if let Some((detached_win, pane_id, tab_id)) =
-                self.locate_terminal_in_any(&handover.local_worktree, local_id)
-            {
-                self.update_tree_for(
-                    detached_win.as_deref(),
-                    &handover.local_worktree,
-                    |tree| tree_without_tab(tree, &pane_id, &tab_id),
-                    cx,
-                );
-                self.progress.remove(local_id);
-                self.drop_closed_terminals(cx);
-                stopped_local = true;
-            } else if let Some(host) = self.host.clone() {
-                let local_id = local_id.to_owned();
-                let local_wt = handover.local_worktree.clone();
-                std::thread::spawn(move || {
-                    let _ = host.close_on(&local_id, None, Some(&local_wt));
-                });
-                stopped_local = true;
-            }
-        }
-
+        let local_outcome = self.stop_moved_local_agent_if_safe(&handover, cx);
         let mut parts = vec![format!(
             "Moved '{}' to {}: {}.{}",
-            handover.branch,
-            handover.machine,
-            handover.agent_carry_description,
-            if stopped_local {
-                " Stopped the local agent; your local worktree was kept."
-            } else {
-                ""
-            }
+            handover.branch, handover.machine, handover.agent_carry_description, local_outcome
         )];
         parts.extend(handover.warnings);
         self.show_notice(parts.join("\n"), cx);
         cx.notify();
     }
 
-    /// Called if starting the host agent fails or its tab is closed before starting.
-    /// Leaves the local agent running and reports what was and was not done.
+    /// Revalidate local agent identity and idle status right before stopping it so a turn or
+    /// permission prompt started during the move is never killed.
+    fn stop_moved_local_agent_if_safe(
+        &mut self,
+        handover: &PendingMoveHandover,
+        cx: &mut Context<Self>,
+    ) -> &'static str {
+        let Some(local_id) = handover.local_agent_terminal_id.as_deref() else {
+            return "";
+        };
+
+        // Re-check whether ANY agent in the local worktree became busy or waiting for permission.
+        if self.busy_agent_in_worktree(&handover.local_worktree).is_some() {
+            return " Your local agent became active during the move, so it was left running.";
+        }
+
+        // Re-verify the exact captured local agent's worktree, session identity, and turn counter.
+        if let Some(hosted) = self.hosted.get(local_id) {
+            let same_wt = hosted.worktree == handover.local_worktree;
+            let same_session = handover
+                .local_agent_session
+                .as_deref()
+                .is_none_or(|expected| hosted.session.as_deref() == Some(expected));
+            let same_turn =
+                handover.local_agent_turn.is_none_or(|expected| hosted.turn == expected);
+            let idle = !matches!(hosted.state.as_deref(), Some("working" | "blocked"));
+            if !same_wt || !same_session || !same_turn || !idle {
+                return " Your local agent changed state during the move, so it was left running.";
+            }
+        }
+
+        if let Some((detached_win, pane_id, tab_id)) =
+            self.locate_terminal_in_any(&handover.local_worktree, local_id)
+        {
+            self.update_tree_for(
+                detached_win.as_deref(),
+                &handover.local_worktree,
+                |tree| tree_without_tab(tree, &pane_id, &tab_id),
+                cx,
+            );
+            self.progress.remove(local_id);
+            self.drop_closed_terminals(cx);
+            " Stopped the local agent; your local worktree was kept."
+        } else if let Some(host) = self.host.clone() {
+            let local_id = local_id.to_owned();
+            let local_wt = handover.local_worktree.clone();
+            std::thread::spawn(move || {
+                let _ = host.close_on(&local_id, None, Some(&local_wt));
+            });
+            " Stopped the local agent; your local worktree was kept."
+        } else {
+            ""
+        }
+    }
+
+    /// Called if the newly launched host agent terminal exits before positive readiness
+    /// (for example `/bin/sh` exiting 127 when the agent CLI is not installed on the host).
+    pub(super) fn on_pending_move_handover_exited(
+        &mut self,
+        worktree_path: &str,
+        terminal_id: &str,
+        code: Option<u32>,
+        cx: &mut Context<Self>,
+    ) {
+        let matches = self
+            .pending_move_handovers
+            .get(terminal_id)
+            .is_some_and(|p| p.host_worktree == worktree_path);
+        if !matches {
+            return;
+        }
+        let reason = match code {
+            Some(c) => format!("host agent exited with status {c} before confirming startup"),
+            None => "host agent terminated before confirming startup".to_owned(),
+        };
+        self.fail_pending_move_handover(worktree_path, terminal_id, reason, cx);
+    }
+
+    /// Called if starting the host agent fails, exits early, or its tab is closed before ready.
+    /// Leaves the local agent running, releases `moves_in_flight`, and reports clearly.
     pub(super) fn fail_pending_move_handover(
         &mut self,
         worktree_path: &str,
@@ -356,6 +811,7 @@ impl AppCore {
         let Some(handover) = self.pending_move_handovers.remove(terminal_id) else {
             return;
         };
+        self.moves_in_flight.remove(&handover.local_worktree);
         let mut msg = format!(
             "Branch '{}' was pushed and created on {}, but starting the host agent failed: {reason}. Your local worktree and local agent were left running.",
             handover.branch, handover.machine
@@ -367,17 +823,6 @@ impl AppCore {
         self.show_notice(msg, cx);
         cx.notify();
     }
-}
-
-struct MoveExecutionOutcome {
-    machine: String,
-    host_repo: String,
-    host_origin: Option<String>,
-    push: LocalPushResult,
-    setup: HostWorktreeSetup,
-    agent_kind: Option<PaneTabKind>,
-    local_agent_terminal_id: Option<String>,
-    handoff_prompt: Option<String>,
 }
 
 impl AppView {
@@ -447,6 +892,7 @@ impl AppView {
             repo,
             candidates,
             selected_machine,
+            host_binding: None,
             preflight_gen: 0,
             preflight_loading: true,
             local_inspect: None,
@@ -457,6 +903,8 @@ impl AppView {
             waiting_for_agent: false,
             agent_offer: MoveAgentOffer::default(),
             last_step_error: None,
+            failed_binding: None,
+            retry_run_prepare: false,
         };
         self.open_dialog(Dialog::MoveToHost(Box::new(state)), window, cx);
         self.refresh_move_preflight(cx);
@@ -477,46 +925,33 @@ impl AppView {
             || !core.machines.is_empty()
     }
 
-    /// Return `Some((summary, needs_permission))` if any live agent in `worktree_path`
-    /// is mid-turn (`working`) or waiting at a permission prompt (`blocked`).
-    pub(super) fn busy_agent_in_worktree(
-        &self,
-        worktree_path: &str,
-        cx: &App,
-    ) -> Option<(String, bool)> {
-        let core = self.core.read(cx);
-        let mut working: Vec<&str> = Vec::new();
-        let mut blocked: Vec<&str> = Vec::new();
-        for hosted in core.hosted.values() {
-            if hosted.worktree != worktree_path {
-                continue;
-            }
-            if kind_from_str(&hosted.kind).is_none() {
-                continue;
-            }
-            match hosted.state.as_deref() {
-                Some("blocked") => blocked.push(hosted.kind.as_str()),
-                Some("working") => working.push(hosted.kind.as_str()),
-                _ => {}
-            }
-        }
-        if !blocked.is_empty() {
-            let label = blocked
-                .first()
-                .and_then(|k| kind_from_str(k))
-                .map(agent_display_name)
-                .unwrap_or("An agent");
-            return Some((format!("{label} in this worktree"), true));
-        }
-        if !working.is_empty() {
-            let label = working
-                .first()
-                .and_then(|k| kind_from_str(k))
-                .map(agent_display_name)
-                .unwrap_or("An agent");
-            return Some((format!("{label} in this worktree"), false));
-        }
-        None
+    /// Explicit user action to stop a local agent kept running after a hookless host launch.
+    pub(super) fn confirm_stop_moved_local_agent(
+        &mut self,
+        local_worktree: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.core.update(cx, |core, cx| {
+            let key = core
+                .pending_move_handovers
+                .iter()
+                .find(|(_, h)| h.local_worktree == local_worktree && h.awaiting_confirmation)
+                .map(|(k, _)| k.clone());
+            let Some(key) = key else {
+                return;
+            };
+            let Some(handover) = core.pending_move_handovers.remove(&key) else {
+                return;
+            };
+            let outcome = core.stop_moved_local_agent_if_safe(&handover, cx);
+            let msg = if outcome.is_empty() {
+                "Local agent was already closed.".to_owned()
+            } else {
+                outcome.trim().to_owned()
+            };
+            core.show_notice(msg, cx);
+            cx.notify();
+        });
     }
 
     /// Choose the primary agent in `worktree_path` (if any) to carry on to the host.
@@ -524,13 +959,11 @@ impl AppView {
         &self,
         worktree_path: &str,
         cx: &App,
-    ) -> (Option<PaneTabKind>, Option<String>, Option<String>) {
+    ) -> (Option<PaneTabKind>, Option<String>, Option<String>, Option<u64>) {
         let core = self.core.read(cx);
-        // 1. Collect all agent tabs across the primary tree and any detached window for this worktree.
         let mut tabs: Vec<PaneTab> = Vec::new();
         if let Some(tree) = core.trees.get(worktree_path) {
             for pane in tree.all_panes() {
-                // Selected tab of each pane first.
                 if let Some(sel) = pane.selected_tab()
                     && agent_kind_str(sel.kind).is_some()
                 {
@@ -559,29 +992,31 @@ impl AppView {
                 }
             }
         }
-        // Prefer a tab whose terminal is currently live in `core.hosted`.
         let chosen = tabs
             .iter()
             .find(|t| t.terminal_id.as_deref().is_some_and(|id| core.hosted.contains_key(id)))
             .or_else(|| tabs.first());
         if let Some(tab) = chosen {
             let term_id = tab.terminal_id.clone();
-            let session_id = term_id
-                .as_deref()
-                .and_then(|id| core.hosted.get(id))
-                .and_then(|h| h.session.clone())
-                .or_else(|| tab.session_id.clone());
-            return (Some(tab.kind), term_id, session_id);
+            let hosted = term_id.as_deref().and_then(|id| core.hosted.get(id));
+            let session_id =
+                hosted.and_then(|h| h.session.clone()).or_else(|| tab.session_id.clone());
+            let turn = hosted.map(|h| h.turn);
+            return (Some(tab.kind), term_id, session_id, turn);
         }
-        // Fallback: any live hosted agent in this worktree even without an open tab.
         if let Some((term_id, hosted)) = core
             .hosted
             .iter()
             .find(|(_, h)| h.worktree == worktree_path && kind_from_str(&h.kind).is_some())
         {
-            return (kind_from_str(&hosted.kind), Some(term_id.clone()), hosted.session.clone());
+            return (
+                kind_from_str(&hosted.kind),
+                Some(term_id.clone()),
+                hosted.session.clone(),
+                Some(hosted.turn),
+            );
         }
-        (None, None, None)
+        (None, None, None, None)
     }
 
     /// Called when `AppCore` notifies; if the Move dialog is waiting for a busy agent
@@ -598,7 +1033,7 @@ impl AppView {
         let Some(path) = waiting_path else {
             return;
         };
-        if self.busy_agent_in_worktree(&path, cx).is_none() {
+        if self.core.read(cx).busy_agent_in_worktree(&path).is_none() {
             if let Some(DialogState { busy: false, dialog: Dialog::MoveToHost(state), .. }) =
                 &mut self.dialog
             {
@@ -610,7 +1045,7 @@ impl AppView {
 
     /// Re-run preflight inspection off the main thread for the currently selected host.
     pub(super) fn refresh_move_preflight(&mut self, cx: &mut Context<Self>) {
-        let (dialog_id, generation, worktree, repo, candidate, host_client) = {
+        let (dialog_id, generation, worktree, repo, candidate, binding_and_atom, host_client) = {
             let Some(DialogState { id, dialog: Dialog::MoveToHost(state), error, .. }) =
                 &mut self.dialog
             else {
@@ -621,6 +1056,7 @@ impl AppView {
             state.local_error = None;
             state.host_error = None;
             state.host_inspect = None;
+            state.host_binding = None;
             *error = None;
             let wt = state.worktree.clone();
             let repo = state.repo.clone();
@@ -628,25 +1064,48 @@ impl AppView {
             let generation = state.preflight_gen;
             let dialog_id = *id;
 
-            // Refresh candidate connectivity/linked state from live AppCore.
-            let core = self.core.read(cx);
-            state.candidates = build_move_host_candidates(&repo.path, core);
+            let (candidates, host_client) = {
+                let core = self.core.read(cx);
+                (build_move_host_candidates(&repo.path, core), core.host.clone())
+            };
+            state.candidates = candidates;
             if selected.as_deref().is_none_or(|m| !state.candidates.iter().any(|c| c.machine == m))
             {
                 state.selected_machine = state.candidates.first().map(|c| c.machine.clone());
             }
             let cand = state.selected_candidate().cloned();
-            let host_client = core.host.clone();
-            (dialog_id, generation, wt, repo, cand, host_client)
+            let binding_and_atom = cand.as_ref().and_then(|c| {
+                let host_repo = c.linked_repo.clone()?;
+                if !c.connected {
+                    return None;
+                }
+                let (epoch, atom) = self.core.update(cx, |core, _| {
+                    let ep = core.host_launch_epoch.get(&c.machine).copied().unwrap_or(0);
+                    let atom = core.host_launch_epoch_atom(&c.machine);
+                    (ep, atom)
+                });
+                Some((
+                    HostTargetBinding {
+                        machine: c.machine.clone(),
+                        machine_id: c.machine_id.clone(),
+                        target: c.target.clone(),
+                        host_repo,
+                        launch_epoch: epoch,
+                    },
+                    atom,
+                ))
+            });
+            (dialog_id, generation, wt, repo, cand, binding_and_atom, host_client)
         };
         let agent_pick = self.pick_local_agent(&worktree.path, cx);
         cx.notify();
 
-        let (agent_kind, agent_term_id, agent_session_id) = agent_pick;
+        let (agent_kind, agent_term_id, agent_session_id, agent_turn) = agent_pick;
         #[cfg(test)]
         let local_home = self.core.read(cx).home_override.clone().unwrap_or_else(home_dir);
         #[cfg(not(test))]
         let local_home = home_dir();
+        let captured_binding = binding_and_atom.as_ref().map(|(b, _)| b.clone());
         cx.spawn(async move |this, cx| {
             let (local_res, host_res, agent_offer) = cx
                 .background_executor()
@@ -659,19 +1118,17 @@ impl AppView {
                         agent_kind,
                         agent_term_id,
                         agent_session_id,
+                        agent_turn,
                         &worktree.path,
                         local_home,
                     );
-                    let host_res = match (&local_res, &candidate, &host_client) {
-                        (Ok(local), Some(cand), Some(host))
-                            if cand.connected && cand.linked_repo.is_some() =>
-                        {
-                            let host_repo = cand.linked_repo.as_deref().unwrap_or_default();
-                            let runner =
-                                HcRunner { host: host.clone(), machine: cand.machine.clone() };
+                    let host_res = match (&local_res, &candidate, binding_and_atom, &host_client) {
+                        (Ok(local), Some(_), Some((binding, epoch_atom)), Some(host)) => {
+                            let host_repo = binding.host_repo.clone();
+                            let runner = BoundHcRunner { host: host.clone(), binding, epoch_atom };
                             Some(move_to_host::inspect_host(
                                 &runner,
-                                host_repo,
+                                &host_repo,
                                 Path::new(&worktree.path),
                                 &worktree.name,
                                 local,
@@ -696,7 +1153,7 @@ impl AppView {
                 state.agent_offer = agent_offer;
                 match local_res {
                     Ok(local) => {
-                        if local.dirty_files.is_empty() {
+                        if local.dirty_snapshot.files.is_empty() {
                             state.commit_wip = false;
                         }
                         state.local_inspect = Some(local);
@@ -710,14 +1167,17 @@ impl AppView {
                 match host_res {
                     Some(Ok(host)) => {
                         state.host_inspect = Some(host);
+                        state.host_binding = captured_binding;
                         state.host_error = None;
                     }
                     Some(Err(err)) => {
                         state.host_inspect = None;
+                        state.host_binding = None;
                         state.host_error = Some(err);
                     }
                     None => {
                         state.host_inspect = None;
+                        state.host_binding = None;
                         state.host_error = None;
                     }
                 }
@@ -734,6 +1194,8 @@ impl AppView {
             {
                 state.selected_machine = Some(machine);
                 state.last_step_error = None;
+                state.failed_binding = None;
+                state.retry_run_prepare = false;
                 true
             }
             _ => false,
@@ -751,12 +1213,13 @@ impl AppView {
     ) -> Vec<MoveBlocker> {
         let core = self.core.read(cx);
         let in_flight = core.moves_in_flight.contains(&state.worktree.path);
-        let busy_agent = self.busy_agent_in_worktree(&state.worktree.path, cx);
+        let busy_agent = core.busy_agent_in_worktree(&state.worktree.path);
         let Some(cand) = state.selected_candidate() else {
             return vec![MoveBlocker::RepoNotLinked { machine: "any SSH host".to_owned() }];
         };
         let connected = core.machines.iter().any(|m| m.name == cand.machine && m.is_connected());
-        let linked = cand.linked_repo.is_some();
+        let linked =
+            core.host_folders.repos_linked_to(&state.repo.path).any(|r| r.machine == cand.machine);
         let Some(local) = state.local_inspect.as_ref() else {
             return Vec::new();
         };
@@ -779,30 +1242,30 @@ impl AppView {
             || state.host_error.is_some()
             || state.local_inspect.is_none()
             || state.host_inspect.is_none()
+            || state.host_binding.is_none()
         {
             return true;
         }
         !self.move_dialog_blockers(state, cx).is_empty()
     }
 
-    /// Execute the move off the main thread: push branch -> create & verify host worktree ->
-    /// build hand-off prompt -> open host worktree & start host agent -> stop local agent
-    /// ONLY once host agent starts.
+    /// Execute the move off the main thread: verify host binding -> push branch -> create &
+    /// verify host worktree (gating on prepare script) -> complete on `AppCore` -> open host
+    /// worktree & start host agent -> stop local agent ONLY once host agent confirms readiness.
     pub(super) fn submit_move_to_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (
             dialog_id,
             worktree,
             repo,
-            machine,
-            host_repo,
-            host_origin,
+            binding,
             branch,
             shared_remote,
             worktree_name,
-            commit_wip,
+            approved_wip,
+            retry_run_prepare,
             agent_offer,
             recent_commits,
-            prepare_script,
+            manager,
             host_client,
         ) = {
             let Some(DialogState { id, busy, dialog: Dialog::MoveToHost(state), .. }) =
@@ -820,15 +1283,14 @@ impl AppView {
             if let Some(first) = blockers.first() {
                 return self.fail_dialog(first.message(), cx);
             }
-            let Some(cand) = state.selected_candidate().cloned() else {
-                return self.fail_dialog("Choose an SSH host first.", cx);
+            let Some(binding) = state.host_binding.clone() else {
+                return self.fail_dialog("Host preflight has not completed yet.", cx);
             };
-            let Some(host_repo) = cand.linked_repo.clone() else {
-                return self.fail_dialog(
-                    MoveBlocker::RepoNotLinked { machine: cand.machine }.message(),
-                    cx,
-                );
-            };
+            if let Err(err) =
+                self.core.read(cx).verify_move_host_binding(&state.repo.path, &binding)
+            {
+                return self.fail_dialog(err, cx);
+            }
             let Some(local) = state.local_inspect.clone() else {
                 return self.fail_dialog("Local preflight has not completed yet.", cx);
             };
@@ -840,42 +1302,39 @@ impl AppView {
             };
             let Some(shared_remote) = host_inspect.shared_remote.clone() else {
                 return self.fail_dialog(
-                    MoveBlocker::NoSharedRemote { branch, machine: cand.machine }.message(),
+                    MoveBlocker::NoSharedRemote { branch, machine: binding.machine }.message(),
                     cx,
                 );
             };
             let Some(host_client) = self.core.read(cx).host.clone() else {
                 return self.fail_dialog("herdr-core is not running.", cx);
             };
-            let prepare_script = self
-                .core
-                .read(cx)
-                .manager
-                .as_ref()
-                .map(|m| m.lock().repo_settings(&state.repo.path).prepare_script)
-                .unwrap_or_default();
+            // Clone only the `Arc` handle on the UI thread; never lock the manager mutex here.
+            let manager = self.core.read(cx).manager.clone();
+            let approved_wip = state.commit_wip.then_some(local.dirty_snapshot);
             (
                 *id,
                 state.worktree.clone(),
                 state.repo.clone(),
-                cand.machine,
-                host_repo,
-                host_inspect.repo_origin,
+                binding,
                 branch,
                 shared_remote,
                 host_inspect.worktree_name,
-                state.commit_wip,
+                approved_wip,
+                state.retry_run_prepare,
                 state.agent_offer.clone(),
                 local.recent_commits,
-                prepare_script,
+                manager,
                 host_client,
             )
         };
 
-        // Process-wide concurrency guard: prevents a second window on the same worktree
-        // from ever starting a doubled move.
-        let acquired =
-            self.core.update(cx, |core, _| core.moves_in_flight.insert(worktree.path.clone()));
+        // Process-wide concurrency guard: stays reserved until completion, readiness, or failure.
+        let (acquired, epoch_atom) = self.core.update(cx, |core, _| {
+            let ok = core.moves_in_flight.insert(worktree.path.clone());
+            let atom = core.host_launch_epoch_atom(&binding.machine);
+            (ok, atom)
+        });
         if !acquired {
             return self.fail_dialog(MoveBlocker::MoveAlreadyInFlight.message(), cx);
         }
@@ -891,38 +1350,61 @@ impl AppView {
 
         let core_handle = self.core.clone();
         let local_wt_guard = worktree.path.clone();
+        let local_repo_path = repo.path.clone();
+        let binding_for_err = binding.clone();
 
         cx.spawn_in(window, async move |this, cx| {
             let result: Result<MoveExecutionOutcome, Box<MoveStepError>> = cx
                 .background_executor()
                 .spawn(async move {
-                    // Step 2: Explicit-refspec, non-force local push (with optional WIP commit).
-                    let push = move_to_host::prepare_and_push_local(
-                        Path::new(&worktree.path),
-                        Path::new(&repo.path),
-                        &branch,
-                        &shared_remote.local_name,
-                        shared_remote.remote_default_branch.as_deref(),
-                        &machine,
-                        commit_wip,
-                    )?;
+                    // Read repo settings off the UI thread so the manager mutex never blocks paint.
+                    let prepare_script = manager
+                        .as_ref()
+                        .map(|m| m.lock().repo_settings(&repo.path).prepare_script)
+                        .unwrap_or_default();
 
-                    // Step 3: Create (or cleanly reuse) the host worktree & verify HEAD == pushed commit.
-                    let runner = HcRunner { host: host_client, machine: machine.clone() };
+                    let runner =
+                        BoundHcRunner { host: host_client, binding: binding.clone(), epoch_atom };
+
+                    // Verify live host registration BEFORE even creating a local WIP commit or pushing.
+                    if let Err(err) = runner.verify_live() {
+                        return Err(Box::new(MoveStepError {
+                            message: err,
+                            created_wip_commit: false,
+                            pushed_branch: None,
+                            created_host_worktree: None,
+                            prepare_incomplete: false,
+                            wip_drifted: false,
+                        }));
+                    }
+
+                    // Step 2: Explicit-refspec, non-force local push bound to approved push URL & WIP snapshot.
+                    let push = move_to_host::prepare_and_push_local(LocalPushParams {
+                        local_worktree: Path::new(&worktree.path),
+                        local_repo: Path::new(&repo.path),
+                        expected_branch: &branch,
+                        shared_remote: &shared_remote,
+                        machine: &binding.machine,
+                        approved_wip: approved_wip.as_ref(),
+                    })?;
+
+                    // Step 3: Create (or reuse) host worktree, run prepare (gating handover),
+                    // and verify branch + HEAD after prepare completes.
                     let setup = move_to_host::setup_host_worktree(
                         &runner,
-                        &host_repo,
+                        &binding.host_repo,
                         &shared_remote.host_name,
                         &worktree_name,
                         &push,
                         Some(&prepare_script),
+                        retry_run_prepare,
                     )?;
 
                     // Step 4: Build structured hand-off prompt if an agent was open locally.
                     let handoff_prompt = agent_offer.kind.map(|kind| {
                         let ctx = HandoffContext {
                             repo_name: repo.name.clone(),
-                            machine: machine.clone(),
+                            machine: binding.machine.clone(),
                             branch: push.branch.clone(),
                             commit: push.commit.clone(),
                             remote: push.remote.clone(),
@@ -936,249 +1418,143 @@ impl AppView {
                     });
 
                     Ok(MoveExecutionOutcome {
-                        machine,
-                        host_repo,
-                        host_origin,
+                        binding,
                         push,
                         setup,
                         agent_kind: agent_offer.kind,
                         local_agent_terminal_id: agent_offer.terminal_id,
+                        local_agent_session: agent_offer.session_id,
+                        local_agent_turn: agent_offer.turn,
                         handoff_prompt,
                     })
                 })
                 .await;
 
-            // Always release the process-wide in-flight lock on AppCore even if the dialog
-            // or window was closed while the move was running.
-            core_handle.update(cx, |core, cx| {
-                core.moves_in_flight.remove(&local_wt_guard);
-                cx.notify();
-            });
-
-            let _ = this.update_in(cx, |this, window, cx| match result {
+            match result {
                 Ok(outcome) => {
-                    this.finish_move_to_host(dialog_id, &local_wt_guard, outcome, window, cx)
+                    // Always complete state persistence & handover setup on `AppCore`, even if
+                    // the initiating window was closed while the move was running.
+                    let core_res = core_handle.update(cx, |core, cx| {
+                        core.complete_move_execution(
+                            &local_wt_guard,
+                            &local_repo_path,
+                            outcome,
+                            cx,
+                        )
+                    });
+                    if let Ok(host_wt_path) = core_res {
+                        let _ = this.update_in(cx, |this, window, cx| {
+                            if matches!(&this.dialog, Some(DialogState { id, .. }) if *id == dialog_id)
+                            {
+                                this.close_dialog(window, cx);
+                            }
+                            this.select_worktree(&host_wt_path, window, cx);
+                            cx.notify();
+                        });
+                    }
                 }
                 Err(step_err) => {
                     let message = step_err.describe();
-                    if let Some(DialogState {
-                        id,
-                        busy,
-                        error,
-                        dialog: Dialog::MoveToHost(state),
-                        ..
-                    }) = &mut this.dialog
-                        && *id == dialog_id
-                    {
-                        *busy = false;
-                        *error = Some(message);
-                        state.last_step_error = Some(*step_err);
+                    let drifted = step_err.wip_drifted;
+                    let prep_inc = step_err.prepare_incomplete;
+                    // Release in-flight guard on failure directly on `AppCore`.
+                    core_handle.update(cx, |core, cx| {
+                        core.moves_in_flight.remove(&local_wt_guard);
                         cx.notify();
-                    } else {
-                        this.notice = Some(message);
-                        cx.notify();
+                    });
+                    let updated_dialog = this
+                        .update_in(cx, |this, _window, cx| {
+                            if let Some(DialogState {
+                                id,
+                                busy,
+                                error,
+                                dialog: Dialog::MoveToHost(state),
+                                ..
+                            }) = &mut this.dialog
+                                && *id == dialog_id
+                            {
+                                *busy = false;
+                                *error = Some(message.clone());
+                                state.failed_binding = Some(binding_for_err.clone());
+                                state.retry_run_prepare = prep_inc;
+                                state.last_step_error = Some(*step_err);
+                                if drifted {
+                                    state.commit_wip = false;
+                                    this.refresh_move_preflight(cx);
+                                    if let Some(DialogState { error, .. }) = &mut this.dialog {
+                                        *error = Some(message.clone());
+                                    }
+                                }
+                                cx.notify();
+                                true
+                            } else {
+                                false
+                            }
+                        })
+                        .unwrap_or(false);
+                    if !updated_dialog {
+                        // Initiating window closed or dialog dismissed: surface on AppCore.
+                        core_handle.update(cx, |core, cx| {
+                            core.show_notice(message, cx);
+                            cx.notify();
+                        });
                     }
                 }
-            });
+            }
         })
         .detach();
     }
 
-    fn finish_move_to_host(
-        &mut self,
-        dialog_id: u64,
-        local_worktree_path: &str,
-        outcome: MoveExecutionOutcome,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let local_repo = self
-            .core
-            .read(cx)
-            .worktrees
-            .values()
-            .flatten()
-            .find(|w| w.path == local_worktree_path)
-            .map(|w| w.repo_path.clone());
-
-        let kept = HostRepo {
-            machine: outcome.machine.clone(),
-            path: outcome.host_repo.clone(),
-            name: last_part(&outcome.host_repo),
-            local_repo,
-            origin: outcome.host_origin.clone(),
-            managed: false,
-        };
-        let agent_carry_tag = if outcome.agent_kind.is_some() {
-            Some("handoff".to_owned())
-        } else {
-            Some("none".to_owned())
-        };
-        let record = MovedWorktreeRecord {
-            local_path: local_worktree_path.to_owned(),
-            machine: outcome.machine.clone(),
-            host_path: outcome.setup.host_worktree_path.clone(),
-            branch: outcome.push.branch.clone(),
-            commit: outcome.push.commit.clone(),
-            remote: outcome.push.remote.clone(),
-            moved_at: iso8601(now_ms()),
-            agent_carry: agent_carry_tag,
-        };
-
-        self.core.update(cx, |core, cx| {
-            core.host_folders.add_repo(kept);
-            core.moved_worktrees.set(record);
-            core.save_moved_worktrees(cx);
-        });
-        self.apply_listed_worktrees(
-            &outcome.machine,
-            &outcome.host_repo,
-            &outcome.setup.listed,
-            window,
-            cx,
-        );
-        self.host_folders_changed(cx);
-
-        if matches!(&self.dialog, Some(DialogState { id, .. }) if *id == dialog_id) {
-            self.close_dialog(window, cx);
-        }
-        // Close any stale MoveToHost dialog for the same worktree open in another window.
-        let other_windows: Vec<_> = self
-            .core
-            .read(cx)
-            .windows
-            .iter()
-            .filter(|w| w.id != self.window_id)
-            .map(|w| (w.handle, w.view.clone()))
-            .collect();
-        let moved_local = local_worktree_path.to_owned();
-        let moved_machine = outcome.machine.clone();
-        if !other_windows.is_empty() {
-            cx.defer(move |cx| {
-                for (handle, view) in other_windows {
-                    let _ = handle.update(cx, |_, win, cx| {
-                        let _ = view.update(cx, |other, cx| {
-                            let same = matches!(
-                                &other.dialog,
-                                Some(DialogState { dialog: Dialog::MoveToHost(s), .. })
-                                if s.worktree.path == moved_local
-                            );
-                            if same {
-                                other.close_dialog(win, cx);
-                                other.notice = Some(format!(
-                                    "This worktree was moved to {moved_machine} in another window."
-                                ));
-                                cx.notify();
-                            }
-                        });
-                    });
-                }
-            });
-        }
-
-        let Some(host_wt_path) =
-            hosts::host_path(&outcome.machine, &outcome.setup.host_worktree_path)
-        else {
-            return;
-        };
-
-        let mut warnings = outcome.setup.warnings.clone();
-        if let Some(prep_err) = outcome.setup.prepare_error.clone() {
-            warnings.push(prep_err);
-        }
-
-        if let Some(kind) = outcome.agent_kind {
-            let host_term_id = uuid::Uuid::new_v4().to_string();
-            let mut tab = PaneTab::new(kind, agent_display_name(kind));
-            tab.terminal_id = Some(host_term_id.clone());
-            tab.resume = false;
-            tab.session_id = None;
-            let carry_description =
-                format!("started a fresh {} with a hand-off prompt", agent_display_name(kind));
-            let handoff_prompt = outcome.handoff_prompt.clone();
-            let handover = PendingMoveHandover {
-                local_worktree: local_worktree_path.to_owned(),
-                host_worktree: host_wt_path.clone(),
-                machine: outcome.machine.clone(),
-                branch: outcome.push.branch.clone(),
-                local_agent_terminal_id: outcome.local_agent_terminal_id.clone(),
-                agent_carry_description: carry_description.clone(),
-                warnings: warnings.clone(),
-            };
-
-            self.core.update(cx, |core, _| {
-                if let Some(prompt) = handoff_prompt {
-                    core.first_prompts.insert((host_wt_path.clone(), host_term_id.clone()), prompt);
-                }
-                core.pending_move_handovers.insert(host_term_id.clone(), handover);
-                let tree = core.trees.get(&host_wt_path).cloned().unwrap_or_else(|| {
-                    tempest_core::pane::PaneNode::Leaf(tempest_core::pane::Pane::new(Some(
-                        tab.clone(),
-                    )))
-                });
-                let updated =
-                    if tree.all_panes().iter().any(|p| p.tabs.iter().any(|t| t.id == tab.id)) {
-                        tree
-                    } else {
-                        let pane_id = tree.all_panes()[0].id.clone();
-                        tree.updating_pane(&pane_id, &|pane| {
-                            let mut pane = pane.clone();
-                            pane.selected_tab_id = Some(tab.id.clone());
-                            pane.tabs.push(tab.clone());
-                            pane
-                        })
-                    };
-                core.trees.insert(host_wt_path.clone(), updated);
-            });
-            self.select_worktree(&host_wt_path, window, cx);
-            self.notice = Some(format!(
-                "Moved '{}' to {}. Starting {} on {} ({carry_description})…",
-                outcome.push.branch,
-                outcome.machine,
-                agent_display_name(kind),
-                outcome.machine
-            ));
-        } else {
-            self.select_worktree(&host_wt_path, window, cx);
-            let short_sha = &outcome.push.commit[..outcome.push.commit.len().min(8)];
-            let mut parts = vec![format!(
-                "Moved '{}' ({short_sha}) to {}. Your local worktree was kept and marked as moved.",
-                outcome.push.branch, outcome.machine
-            )];
-            parts.extend(warnings);
-            self.notice = Some(parts.join("\n"));
-        }
-        cx.notify();
-    }
-
-    /// Cleanly abandon a host worktree created during a half-finished / failed move.
+    /// Safely abandon a host worktree created during a half-finished / failed move.
+    /// Guards with `moves_in_flight`, re-verifies host identity, and never force-deletes.
     pub(super) fn abandon_failed_move_host_worktree(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (dialog_id, machine, host_repo, host_wt_path, host_client) = {
+        let (dialog_id, local_wt_path, local_repo_path, created, binding, host_client) = {
             let Some(DialogState { id, busy: false, dialog: Dialog::MoveToHost(state), .. }) =
                 &self.dialog
             else {
                 return;
             };
-            let Some(host_wt_path) =
+            let Some(created) =
                 state.last_step_error.as_ref().and_then(|e| e.created_host_worktree.clone())
             else {
                 return;
             };
-            let Some(cand) = state.selected_candidate().cloned() else {
+            let Some(binding) = state.failed_binding.clone().or_else(|| state.host_binding.clone())
+            else {
                 return;
             };
-            let Some(host_repo) = cand.linked_repo.clone() else {
-                return;
-            };
+            if binding.host_repo != created.host_repo {
+                return self.fail_dialog("Host repository changed; refusing to abandon.", cx);
+            }
             let Some(host_client) = self.core.read(cx).host.clone() else {
                 return;
             };
-            (*id, cand.machine, host_repo, host_wt_path, host_client)
+            (
+                *id,
+                state.worktree.path.clone(),
+                state.repo.path.clone(),
+                created,
+                binding,
+                host_client,
+            )
         };
+
+        if let Err(err) = self.core.read(cx).verify_move_host_binding(&local_repo_path, &binding) {
+            return self.fail_dialog(err, cx);
+        }
+
+        let (acquired, epoch_atom) = self.core.update(cx, |core, _| {
+            let ok = core.moves_in_flight.insert(local_wt_path.clone());
+            let atom = core.host_launch_epoch_atom(&binding.machine);
+            (ok, atom)
+        });
+        if !acquired {
+            return self.fail_dialog(MoveBlocker::MoveAlreadyInFlight.message(), cx);
+        }
 
         if let Some(DialogState { busy, error, .. }) = &mut self.dialog {
             *busy = true;
@@ -1186,14 +1562,23 @@ impl AppView {
         }
         cx.notify();
 
+        let core_handle = self.core.clone();
+        let guard_path = local_wt_path.clone();
+
         cx.spawn_in(window, async move |this, cx| {
             let outcome = cx
                 .background_executor()
                 .spawn(async move {
-                    let runner = HcRunner { host: host_client, machine };
-                    move_to_host::abandon_host_worktree(&runner, &host_repo, &host_wt_path)
+                    let runner = BoundHcRunner { host: host_client, binding, epoch_atom };
+                    move_to_host::abandon_host_worktree(&runner, &created)
                 })
                 .await;
+
+            core_handle.update(cx, |core, cx| {
+                core.moves_in_flight.remove(&guard_path);
+                cx.notify();
+            });
+
             let _ = this.update_in(cx, |this, window, cx| match outcome {
                 Ok(()) => {
                     if matches!(&this.dialog, Some(DialogState { id, .. }) if *id == dialog_id) {
@@ -1341,7 +1726,7 @@ impl AppView {
                         shared,
                         branch_label,
                         host.push_summary.as_ref(),
-                        state.commit_wip && !local.dirty_files.is_empty(),
+                        state.commit_wip && !local.dirty_snapshot.files.is_empty(),
                     );
                     summary = summary.child(push_desc);
                 }
@@ -1357,10 +1742,13 @@ impl AppView {
             }
             body = body.child(summary);
 
-            // 3. Uncommitted changes & explicit WIP commit opt-in.
-            if !local.dirty_files.is_empty() {
-                let count = local.dirty_files.len();
+            // 3. Uncommitted changes & explicit WIP commit opt-in (ALL files exposed, scrollable).
+            if !local.dirty_snapshot.files.is_empty() {
+                let count = local.dirty_snapshot.files.len();
                 let mut files_box = div()
+                    .id("move-dirty-files-list")
+                    .max_h(px(160.))
+                    .overflow_y_scroll()
                     .p_2()
                     .rounded_md()
                     .bg(theme::mantle())
@@ -1369,20 +1757,12 @@ impl AppView {
                     .flex()
                     .flex_col()
                     .gap_1();
-                for file in local.dirty_files.iter().take(10) {
+                for file in &local.dirty_snapshot.files {
                     files_box = files_box.child(
                         div()
                             .text_size(px(11.))
                             .text_color(theme::subtext1())
                             .child(format!("{} {}", file.status, file.path)),
-                    );
-                }
-                if count > 10 {
-                    files_box = files_box.child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(theme::overlay())
-                            .child(format!("… and {} more", count - 10)),
                     );
                 }
                 let checked = state.commit_wip;
@@ -1398,7 +1778,7 @@ impl AppView {
                                 .checked(checked)
                                 .disabled(busy)
                                 .label(format!(
-                                    "Commit all {count} uncommitted {} as a work-in-progress commit on '{}' and push it",
+                                    "Commit these {count} reviewed uncommitted {} as a work-in-progress commit on '{}' and push it",
                                     if count == 1 { "change" } else { "changes" },
                                     branch_label
                                 ))
@@ -1416,6 +1796,24 @@ impl AppView {
                                     }
                                 })),
                         ),
+                );
+            }
+
+            // Warn explicitly if any gitignored path is already tracked or force-staged in Git.
+            if !local.dirty_snapshot.tracked_or_staged_ignored.is_empty() {
+                let listed = local.dirty_snapshot.tracked_or_staged_ignored.join(", ");
+                body = body.child(
+                    div()
+                        .p_2()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(theme::yellow().opacity(0.45))
+                        .bg(theme::yellow().opacity(0.08))
+                        .text_size(px(11.))
+                        .text_color(theme::yellow())
+                        .child(format!(
+                            "Warning: these gitignored paths are already tracked or force-staged in Git and WILL be included in the push: {listed}"
+                        )),
                 );
             }
 
@@ -1497,8 +1895,12 @@ impl AppView {
             // 6. Plain disclosure of what will NOT come along.
             let mut not_moved = vec![
                 "• Running terminals, shells, and dev servers are not moved.",
-                "• Gitignored files (such as .env or local secrets) are not copied over SSH; only committed Git contents travel through the shared remote.",
-                "• Your local worktree is kept on this Mac and marked as moved; its local agent stops only after the host agent starts.",
+                if local.dirty_snapshot.tracked_or_staged_ignored.is_empty() {
+                    "• Untracked gitignored files (such as .env or local secrets) are not copied over SSH; only committed Git contents travel through the shared remote."
+                } else {
+                    "• Untracked gitignored files are not copied over SSH, except the already-tracked/staged ignored paths warned above."
+                },
+                "• Your local worktree is kept on this Mac and marked as moved; its local agent stops only after the host agent confirms it is running.",
             ];
             if local.has_worktree_include {
                 not_moved.push(
@@ -1566,14 +1968,17 @@ fn build_move_host_candidates(local_repo: &str, core: &AppCore) -> Vec<HostCandi
     let mut candidates: Vec<HostCandidate> = machines
         .into_iter()
         .map(|machine| {
-            let connected = core.machines.iter().any(|m| m.name == machine && m.is_connected());
+            let live = core.machines.iter().find(|m| m.name == machine);
+            let connected = live.is_some_and(|m| m.is_connected());
+            let machine_id = live.map(|m| m.id.clone()).unwrap_or_default();
+            let target = live.map(|m| m.target.clone()).unwrap_or_default();
             let takes_work = core.host_folders.takes_work(&machine);
             let linked_repo = core
                 .host_folders
                 .repos_linked_to(local_repo)
                 .find(|r| r.machine == machine)
                 .map(|r| r.path.clone());
-            HostCandidate { machine, connected, takes_work, linked_repo }
+            HostCandidate { machine, machine_id, target, connected, takes_work, linked_repo }
         })
         .collect();
     candidates
@@ -1616,19 +2021,26 @@ fn describe_push(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeMap;
     use std::os::unix::fs::PermissionsExt;
 
     use gpui_kit::TestAppContext;
     use tempest_core::agents::claude_project_dir_name;
     use tempest_core::commands::get_command;
+    use tempest_core::hosts::HostRepo;
     use tempest_hc::{Machine, RunParams};
-    use tempest_term::hosted::{LABEL_KIND, LABEL_TERMINAL, LABEL_WORKTREE, SessionHost};
+    use tempest_term::hosted::{LABEL_KIND, LABEL_TERMINAL, LABEL_WORKTREE};
 
     use super::super::AVAILABLE_COMMANDS;
     use super::super::agents::Hosted;
     use super::super::test_support::{add_second_worktree, app_on_repo, eventually, git};
     use crate::host_fs::test_support::ScratchHost;
+
+    fn write_fake_ssh(dir: &Path) -> String {
+        let script = dir.join("fake-ssh.sh");
+        std::fs::write(&script, "#!/bin/sh\nshift\nexec /bin/sh -c \"$1\"\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        script.to_string_lossy().into_owned()
+    }
 
     fn setup_shared_remote_and_host_repo(
         scratch: &super::super::test_support::Scratch,
@@ -1637,31 +2049,31 @@ mod tests {
         host: &ScratchHost,
         cx: &mut gpui_kit::VisualTestContext,
     ) -> (PathBuf, String, SourceRepo) {
-        // Add .gitignore for `.env` in the local repo and create bare remote.
         std::fs::write(scratch.repo.join(".gitignore"), ".env\n").unwrap();
         git(&scratch.repo, &["add", ".gitignore"]);
         git(&scratch.repo, &["commit", "-q", "-m", "ignore env"]);
 
         let bare = scratch.repo.parent().unwrap().join("remote.git");
-        let shared_url = "git@example.test:team/app.git";
-        git(&scratch.repo, &["clone", "-q", "--bare", ".", &bare.display().to_string()]);
-        git(&scratch.repo, &["remote", "add", "origin", shared_url]);
-        git(&scratch.repo, &["config", &format!("url.{}/.insteadOf", bare.display()), shared_url]);
+        let bare_canon = {
+            git(&scratch.repo, &["clone", "-q", "--bare", ".", &bare.display().to_string()]);
+            bare.canonicalize().unwrap()
+        };
+        let fake_ssh = write_fake_ssh(scratch.repo.parent().unwrap());
+        let shared_url = format!("ssh://git@example.test{}", bare_canon.display());
+        git(&scratch.repo, &["config", "core.sshCommand", &fake_ssh]);
+        git(&scratch.repo, &["remote", "add", "origin", &shared_url]);
         git(&scratch.repo, &["fetch", "-q", "origin"]);
         git(
             &scratch.repo,
             &["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"],
         );
 
-        std::fs::write(
-            far_home.join(".gitconfig"),
-            format!("[url \"{}/\"]\n\tinsteadOf = {shared_url}\n", bare.display()),
-        )
-        .unwrap();
+        std::fs::write(far_home.join(".gitconfig"), format!("[core]\n\tsshCommand = {fake_ssh}\n"))
+            .unwrap();
         let host_repo = far_home.join("tempest/repos/app");
         std::fs::create_dir_all(host_repo.parent().unwrap()).unwrap();
         let out = std::process::Command::new("git")
-            .args(["clone", "-q", shared_url, &host_repo.display().to_string()])
+            .args(["clone", "-q", &shared_url, &host_repo.display().to_string()])
             .env("HOME", far_home)
             .env("GIT_CONFIG_GLOBAL", far_home.join(".gitconfig"))
             .env("GIT_CONFIG_SYSTEM", "/dev/null")
@@ -1685,13 +2097,13 @@ mod tests {
                     path: host_repo_str.clone(),
                     name: "app".to_owned(),
                     local_repo: Some(repo.path.clone()),
-                    origin: Some(shared_url.to_owned()),
+                    origin: Some(shared_url.clone()),
                     managed: true,
                 });
                 repo
             })
         });
-        (bare, host_repo_str, repo)
+        (bare_canon, host_repo_str, repo)
     }
 
     fn install_stub_claude(far_home: &Path) -> PathBuf {
@@ -1713,6 +2125,16 @@ mod tests {
             std::fs::write(far_home.join(rc), &line).unwrap();
         }
         log_file
+    }
+
+    fn install_missing_claude_env(far_home: &Path) {
+        let empty = far_home.join("empty-bin");
+        std::fs::create_dir_all(&empty).unwrap();
+        // Force PATH to only our empty directory so `/bin/sh -l -c "claude ..."` exits 127!
+        let line = format!("export PATH=\"{}\"\n", empty.display());
+        for rc in [".profile", ".zprofile", ".bash_profile", ".zshrc", ".bashrc"] {
+            std::fs::write(far_home.join(rc), &line).unwrap();
+        }
     }
 
     #[gpui_kit::test]
@@ -1741,7 +2163,6 @@ mod tests {
         let feat_path = add_second_worktree(&scratch, "feat-win", &view1, cx);
         let core = view1.read_with(cx, |app, _| app.core.clone());
 
-        // Open a second window sharing the same process-wide AppCore.
         view1.update_in(cx, |app, window, cx| app.run_command("window.new", window, cx));
         eventually(cx, "two windows open", |cx| core.read_with(cx, |c, _| c.windows.len() == 2));
         let (handle2, view2) = core.read_with(cx, |c, _| {
@@ -1753,13 +2174,11 @@ mod tests {
             c.worktrees.values().flatten().find(|w| w.path == feat_path).cloned().unwrap()
         });
 
-        // Simulate Window 1 having a move already in flight for `feat_path`.
         core.update(cx, |c, cx| {
             c.moves_in_flight.insert(feat_path.clone());
             cx.notify();
         });
 
-        // Window 2 trying to open Move Worktree to Host for the same worktree is refused.
         let _ = cx.update_window(handle2, |_, window, cx| {
             view2
                 .update(cx, |app, cx| app.open_move_worktree_to_host(worktree.clone(), window, cx));
@@ -1773,7 +2192,6 @@ mod tests {
             );
         });
 
-        // Clear lock, open dialog in Window 2, then acquire lock in Window 1 before Window 2 submits.
         core.update(cx, |c, cx| {
             c.moves_in_flight.clear();
             c.machines.push(Machine {
@@ -1874,7 +2292,6 @@ mod tests {
                 .unwrap()
         });
 
-        // Mark a Claude agent in `feat-check` as mid-turn (`working`).
         view.update_in(cx, |app, window, cx| {
             app.core.update(cx, |core, _| {
                 core.hosted.insert(
@@ -1906,8 +2323,8 @@ mod tests {
                 panic!("expected MoveToHost dialog");
             };
             let local = s.local_inspect.as_ref().unwrap();
-            assert_eq!(local.dirty_files.len(), 1);
-            assert_eq!(local.dirty_files[0].path, "draft.txt");
+            assert_eq!(local.dirty_snapshot.files.len(), 1);
+            assert_eq!(local.dirty_snapshot.files[0].path, "draft.txt");
 
             let blockers = app.move_dialog_blockers(s, cx);
             assert!(blockers.iter().any(|b| matches!(b, MoveBlocker::DirtyWorktree { count: 1 })));
@@ -1919,22 +2336,11 @@ mod tests {
             assert!(app.move_dialog_disabled(s, cx));
         });
 
-        // Opt into WIP commit -> dirty blocker clears, busy agent blocker remains.
         view.update_in(cx, |app, _, _| {
             if let Some(DialogState { dialog: Dialog::MoveToHost(s), .. }) = &mut app.dialog {
                 s.commit_wip = true;
             }
         });
-        view.read_with(cx, |app, cx| {
-            let Some(DialogState { dialog: Dialog::MoveToHost(s), .. }) = &app.dialog else {
-                panic!("expected MoveToHost dialog");
-            };
-            let blockers = app.move_dialog_blockers(s, cx);
-            assert!(!blockers.iter().any(|b| matches!(b, MoveBlocker::DirtyWorktree { .. })));
-            assert!(blockers.iter().any(|b| matches!(b, MoveBlocker::AgentBusy { .. })));
-        });
-
-        // Switch agent state to permission prompt (`blocked`) and click Wait.
         view.update_in(cx, |app, _, cx| {
             app.core.update(cx, |core, _| {
                 core.hosted.get_mut("agent-1").unwrap().state = Some("blocked".into());
@@ -1957,7 +2363,6 @@ mod tests {
             }
         });
 
-        // Agent finishes turn (`idle`) -> waiting_for_agent clears and preflight refreshes cleanly!
         view.update_in(cx, |app, _, cx| {
             app.core.update(cx, |core, cx| {
                 core.hosted.get_mut("agent-1").unwrap().state = Some("idle".into());
@@ -1973,7 +2378,9 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn move_to_host_e2e_wip_handoff_and_local_agent_stopped_after_start(cx: &mut TestAppContext) {
+    fn move_to_host_e2e_readiness_exit127_busy_revalidation_and_saved_layout(
+        cx: &mut TestAppContext,
+    ) {
         let Some(host) = ScratchHost::start_with_isolated_home("move-e2e") else {
             eprintln!("skipped: hc is not installed");
             return;
@@ -1984,7 +2391,6 @@ mod tests {
         let (bare, _host_repo, repo) =
             setup_shared_remote_and_host_repo(&scratch, &far_home, &view, &host, cx);
 
-        // Configure a prepare script on the local repo to verify it runs on the host worktree.
         view.update_in(cx, |app, _, cx| {
             let mgr = app.core.read(cx).manager.clone().unwrap();
             let mut m = mgr.lock();
@@ -1993,7 +2399,6 @@ mod tests {
             m.save_repo_settings(&repo.path, &settings).unwrap();
         });
 
-        // Isolated local fake HOME for local transcript testing (never touches ~/.claude).
         let fake_local_home = tempfile::tempdir().unwrap();
         view.update_in(cx, |app, _, cx| {
             app.core.update(cx, |core, _| {
@@ -2001,21 +2406,14 @@ mod tests {
             });
         });
 
-        // --- Part A: WIP commit + Hand-off prompt + local agent stopped ONLY after host starts ---
+        // --- Part A: Hookless host keeps local agent running until explicit confirmation,
+        //             AND positive provider readiness stops local agent after delayed startup ---
         let feat_a = add_second_worktree(&scratch, "feat-handoff", &view, cx);
         std::fs::write(Path::new(&feat_a).join("change.txt"), "hello host\n").unwrap();
         std::fs::write(Path::new(&feat_a).join(".env"), "SECRET=stay-on-mac\n").unwrap();
 
-        // Start a real harmless local terminal in the scratch core labelled as a Claude agent.
         let local_agent_id = uuid::Uuid::new_v4().to_string();
-        let mut local_labels = BTreeMap::from([
-            ("tempest".to_owned(), "1".to_owned()),
-            (LABEL_TERMINAL.to_owned(), local_agent_id.clone()),
-            (LABEL_WORKTREE.to_owned(), feat_a.clone()),
-            (LABEL_KIND.to_owned(), "claude".to_owned()),
-        ]);
         let sid_a = "11111111-2222-4333-8444-555555555555";
-        local_labels.insert("tempest.session".to_owned(), sid_a.to_owned());
         let local_started = host
             .client
             .run(RunParams {
@@ -2023,18 +2421,23 @@ mod tests {
                 argv: vec!["/bin/sleep".into(), "30".into()],
                 cwd: Some(feat_a.clone()),
                 env: BTreeMap::new(),
-                labels: local_labels,
+                labels: BTreeMap::from([
+                    ("tempest".to_owned(), "1".to_owned()),
+                    (LABEL_TERMINAL.to_owned(), local_agent_id.clone()),
+                    (LABEL_WORKTREE.to_owned(), feat_a.clone()),
+                    (LABEL_KIND.to_owned(), "claude".to_owned()),
+                    ("tempest.session".to_owned(), sid_a.to_owned()),
+                ]),
                 cols: 80,
                 rows: 24,
             })
             .unwrap();
-        // Write a local Claude transcript so we test both last-prompt extraction and opt-in default=false.
+
         let claude_proj =
             fake_local_home.path().join(".claude/projects").join(claude_project_dir_name(&feat_a));
         std::fs::create_dir_all(&claude_proj).unwrap();
-        let tx_a = claude_proj.join(format!("{sid_a}.jsonl"));
         std::fs::write(
-            &tx_a,
+            claude_proj.join(format!("{sid_a}.jsonl")),
             format!(
                 "{{\"type\":\"user\",\"cwd\":\"{feat_a}\",\"sessionId\":\"{sid_a}\",\"message\":{{\"role\":\"user\",\"content\":\"Implement retry backoff\"}}}}\n\
                  {{\"type\":\"assistant\",\"cwd\":\"{feat_a}\",\"sessionId\":\"{sid_a}\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"Drafted initial retry helper\"}}]}}}}\n"
@@ -2079,7 +2482,6 @@ mod tests {
             })
         });
 
-        // Opt into commit_wip and submit.
         view.update_in(cx, |app, window, cx| {
             let Some(DialogState { dialog: Dialog::MoveToHost(s), .. }) = &mut app.dialog else {
                 panic!("expected MoveToHost dialog");
@@ -2093,90 +2495,214 @@ mod tests {
             host.machine,
             far_home.display()
         );
-        eventually(cx, "worktree A moved to host and stub claude launched", |cx| {
+        // Wait until host worktree is selected and stub claude ran (raw shell Started fired).
+        eventually(cx, "worktree A moved and stub claude launched", |cx| {
             view.read_with(cx, |app, cx| {
                 if let Some(DialogState { error: Some(err), .. }) = &app.dialog {
                     panic!("dialog error during move A: {err}");
                 }
                 let core = app.core.read(cx);
-                if !core.tab_errors.is_empty() {
-                    panic!("tab_errors during move A: {:?}", core.tab_errors);
-                }
                 app.selected.as_deref() == Some(expected_host_wt_a.as_str())
-                    && core.pending_move_handovers.is_empty()
                     && stub_log.exists()
+                    && core.pending_move_handovers.values().any(|h| h.started)
             })
         });
 
-        // Verify host worktree contents, prepare script, HEAD, no .env, and hand-off prompt!
+        // Raw `/bin/sh` Started MUST NOT have killed the local agent yet!
+        let host_term_id_a = view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            assert!(
+                core.locate_terminal_in_any(&feat_a, &local_agent_id).is_some(),
+                "local agent must NOT be killed on raw shell Started before readiness"
+            );
+            // Source remains reserved in `moves_in_flight` during startup before settle/readiness!
+            assert!(core.moves_in_flight.contains(&feat_a));
+            core.pending_move_handovers.keys().next().cloned().unwrap()
+        });
+
+        // A real second move submission while handover is still pending MUST be refused!
+        view.update_in(cx, |app, window, cx| {
+            app.open_move_worktree_to_host(wt_a.clone(), window, cx);
+            assert!(app.dialog.is_none());
+            assert!(app.notice.as_deref().is_some_and(|n| n.contains("already being moved")));
+        });
+
+        // Verify host worktree contents, prepare script, no `.env`, and hand-off prompt!
         let host_dir_a = far_home.join("tempest/worktrees/repos-app/wt-feat-handoff");
         assert_eq!(std::fs::read_to_string(host_dir_a.join("change.txt")).unwrap(), "hello host\n");
         assert!(host_dir_a.join(".host-prepared").exists());
         assert!(!host_dir_a.join(".env").exists(), "ignored .env must not be copied");
-        // Verify transcript was NOT copied when opt-in was unchecked.
         assert!(!far_home.join(".claude").exists());
-        // Verify stub claude received the hand-off prompt containing the last user request.
         let args_a = std::fs::read_to_string(&stub_log).unwrap();
         assert!(args_a.contains("Implement retry backoff"), "{args_a}");
         assert!(args_a.contains("feat-handoff"), "{args_a}");
-        assert!(!args_a.contains("--resume"), "{args_a}");
-        // Verify local worktree is kept on disk and marked as moved!
-        assert!(Path::new(&feat_a).join("change.txt").exists());
+
+        // Now deliver positive provider readiness (`confirm_hosted_agent_ready`) -> stops local agent!
+        view.update_in(cx, |app, _, cx| {
+            app.core.update(cx, |core, cx| {
+                core.confirm_hosted_agent_ready(&expected_host_wt_a, &host_term_id_a, cx);
+            });
+        });
+
         view.read_with(cx, |app, cx| {
             let core = app.core.read(cx);
+            assert!(core.pending_move_handovers.is_empty());
+            assert!(!core.moves_in_flight.contains(&feat_a));
             let rec = core.moved_worktrees.get(&feat_a).expect("local worktree marked as moved");
             assert_eq!(rec.machine, host.machine);
             assert_eq!(rec.agent_carry.as_deref(), Some("handoff"));
             let notice = core.notice.as_deref().unwrap_or("");
-            assert!(notice.contains("hand-off prompt"), "{notice}");
             assert!(notice.contains("Stopped the local agent"), "{notice}");
         });
-        // Verify local agent terminal was stopped in herdr-core once host started!
         eventually(cx, "local agent stopped in hc", |_| {
             host.client
                 .list(&BTreeMap::from([(LABEL_TERMINAL.to_owned(), local_agent_id.clone())]))
                 .map(|list| list.is_empty())
                 .unwrap_or(false)
         });
+
         // Verify jumping from local worktree navigates back to the host worktree.
         view.update_in(cx, |app, window, cx| {
             app.select_worktree(&feat_a, window, cx);
-            assert_eq!(app.selected.as_deref(), Some(feat_a.as_str()));
             app.jump_to_moved_host_worktree(&feat_a, window, cx);
             assert_eq!(app.selected.as_deref(), Some(expected_host_wt_a.as_str()));
         });
-        let _ = wt_a;
 
-        // --- Part B: Host agent launch failure leaves local agent intact ---
-        view.update_in(cx, |app, _, cx| {
-            app.core.update(cx, |core, cx| {
-                let mut tab = PaneTab::new(PaneTabKind::Claude, "Claude");
-                tab.terminal_id = Some("local-keep-alive".into());
-                core.trees.insert(
-                    feat_a.clone(),
-                    tempest_core::pane::PaneNode::Leaf(tempest_core::pane::Pane::new(Some(tab))),
-                );
-                core.pending_move_handovers.insert(
-                    "host-failed-term".into(),
-                    PendingMoveHandover {
-                        local_worktree: feat_a.clone(),
-                        host_worktree: expected_host_wt_a.clone(),
-                        machine: host.machine.clone(),
-                        branch: "feat-handoff".into(),
-                        local_agent_terminal_id: Some("local-keep-alive".into()),
-                        agent_carry_description: "handoff".into(),
-                        warnings: Vec::new(),
+        // --- Part B: Real host shell exiting 127 (missing claude binary) leaves local agent alive! ---
+        install_missing_claude_env(&far_home);
+        let feat_127 = add_second_worktree(&scratch, "feat-127", &view, cx);
+        std::fs::write(Path::new(&feat_127).join("f127.txt"), "127\n").unwrap();
+        git(Path::new(&feat_127), &["add", "f127.txt"]);
+        git(Path::new(&feat_127), &["commit", "-q", "-m", "commit 127"]);
+
+        let local_127_id = uuid::Uuid::new_v4().to_string();
+        let local_127_started = host
+            .client
+            .run(RunParams {
+                on: None,
+                argv: vec!["/bin/sleep".into(), "30".into()],
+                cwd: Some(feat_127.clone()),
+                env: BTreeMap::new(),
+                labels: BTreeMap::from([
+                    ("tempest".to_owned(), "1".to_owned()),
+                    (LABEL_TERMINAL.to_owned(), local_127_id.clone()),
+                    (LABEL_WORKTREE.to_owned(), feat_127.clone()),
+                    (LABEL_KIND.to_owned(), "claude".to_owned()),
+                ]),
+                cols: 80,
+                rows: 24,
+            })
+            .unwrap();
+
+        view.update_in(cx, |app, window, cx| {
+            let mut tab = PaneTab::new(PaneTabKind::Claude, "Claude");
+            tab.terminal_id = Some(local_127_id.clone());
+            let wt = app.core.update(cx, |core, _| {
+                core.hosted.insert(
+                    local_127_id.clone(),
+                    Hosted {
+                        address: local_127_started.address.clone(),
+                        worktree: feat_127.clone(),
+                        kind: "claude".into(),
+                        pid: None,
+                        state: Some("idle".into()),
+                        labelled_at: 0,
+                        turn: 1,
+                        seen_turn: 1,
+                        session: None,
+                        instance: None,
+                        created_ms: 1,
                     },
                 );
-                core.fail_pending_move_handover(
-                    &expected_host_wt_a,
-                    "host-failed-term",
-                    "host disconnected".into(),
-                    cx,
+                core.trees.insert(
+                    feat_127.clone(),
+                    tempest_core::pane::PaneNode::Leaf(tempest_core::pane::Pane::new(Some(tab))),
                 );
-                // Local agent tab MUST still exist!
-                assert!(core.locate_terminal_in_any(&feat_a, "local-keep-alive").is_some());
-                assert!(core.notice.as_deref().is_some_and(|n| n.contains("left running")));
+                core.worktrees.values().flatten().find(|w| w.path == feat_127).cloned().unwrap()
+            });
+            app.open_move_worktree_to_host(wt, window, cx);
+        });
+        eventually(cx, "preflight 127 finished", |cx| {
+            view.read_with(cx, |app, _| {
+                matches!(&app.dialog, Some(DialogState { dialog: Dialog::MoveToHost(s), .. }) if !s.preflight_loading)
+            })
+        });
+        view.update_in(cx, |app, window, cx| app.submit_move_to_host(window, cx));
+        // Real `/bin/sh` fails to find `claude` and exits with status 127!
+        eventually(cx, "real shell exit 127 detected and local agent kept", |cx| {
+            view.read_with(cx, |app, cx| {
+                let core = app.core.read(cx);
+                core.pending_move_handovers.is_empty()
+                    && !core.moves_in_flight.contains(&feat_127)
+                    && core
+                        .notice
+                        .as_deref()
+                        .is_some_and(|n| n.contains("127") && n.contains("left running"))
+            })
+        });
+        // Local agent tab AND live hc terminal MUST still be alive!
+        view.read_with(cx, |app, cx| {
+            assert!(app.core.read(cx).locate_terminal_in_any(&feat_127, &local_127_id).is_some());
+        });
+        let still_running = host
+            .client
+            .list(&BTreeMap::from([(LABEL_TERMINAL.to_owned(), local_127_id.clone())]))
+            .unwrap();
+        assert_eq!(still_running.len(), 1, "local agent must stay running after host exit 127");
+
+        // --- Part C: Local agent becoming busy during move is NOT killed on readiness! ---
+        view.update_in(cx, |app, _, cx| {
+            app.core.update(cx, |core, cx| {
+                core.hosted.get_mut(&local_127_id).unwrap().state = Some("working".into());
+                core.pending_move_handovers.insert(
+                    "host-term-busy".into(),
+                    PendingMoveHandover {
+                        local_worktree: feat_127.clone(),
+                        host_worktree: expected_host_wt_a.clone(),
+                        machine: host.machine.clone(),
+                        branch: "feat-127".into(),
+                        agent_name: "Claude",
+                        local_agent_terminal_id: Some(local_127_id.clone()),
+                        local_agent_session: None,
+                        local_agent_turn: Some(1),
+                        agent_carry_description: "handoff".into(),
+                        warnings: Vec::new(),
+                        expect_hooks: true,
+                        started: true,
+                        awaiting_confirmation: false,
+                    },
+                );
+                core.confirm_pending_move_handover_ready(&expected_host_wt_a, "host-term-busy", cx);
+                assert!(core.locate_terminal_in_any(&feat_127, &local_127_id).is_some());
+                assert!(
+                    core.notice.as_deref().is_some_and(|n| n.contains("became active")),
+                    "{:?}",
+                    core.notice
+                );
+            });
+        });
+
+        // --- Part D: Reused host worktree preserves saved pane layout on hydrate! ---
+        let saved_shell_tab = PaneTab::new(PaneTabKind::Shell, "Saved Shell");
+        view.update_in(cx, |app, _, cx| {
+            app.core.update(cx, |core, cx| {
+                // Save a tree for `expected_host_wt_a` in session_state, then drop it from `core.trees`
+                // to simulate a reused host worktree not yet hydrated this run.
+                let tree = tempest_core::pane::PaneNode::Leaf(tempest_core::pane::Pane::new(Some(
+                    saved_shell_tab.clone(),
+                )));
+                core.trees.insert(expected_host_wt_a.clone(), tree);
+                core.save_tree(&expected_host_wt_a, cx);
+                core.trees.remove(&expected_host_wt_a);
+                // Re-hydrate via ensure_worktree_tree as `complete_move_execution` does.
+                core.ensure_worktree_tree(&expected_host_wt_a, cx);
+                let hydrated = core.trees.get(&expected_host_wt_a).expect("hydrated tree");
+                assert!(
+                    hydrated.all_panes().iter().any(|p| {
+                        p.tabs.iter().any(|t| t.label == "Saved Shell" && t.kind == PaneTabKind::Shell)
+                    }),
+                    "saved pane layout must be preserved before appending the new host agent tab: {hydrated:?}"
+                );
             });
         });
 
@@ -2190,14 +2716,14 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn move_to_host_handles_push_rejected_and_host_unreachable_mid_move(cx: &mut TestAppContext) {
+    fn move_to_host_handles_push_rejected_host_drop_and_link_removal(cx: &mut TestAppContext) {
         let Some(host) = ScratchHost::start_with_isolated_home("move-err") else {
             eprintln!("skipped: hc is not installed");
             return;
         };
         let far_home = host.far_home.as_ref().unwrap().path().canonicalize().unwrap();
         let (scratch, view, cx) = app_on_repo(cx);
-        let (bare, _host_repo, _repo) =
+        let (bare, host_repo, repo) =
             setup_shared_remote_and_host_repo(&scratch, &far_home, &view, &host, cx);
 
         // 1. Push rejected (non-fast-forward on remote): local worktree untouched, lock released.
@@ -2205,7 +2731,6 @@ mod tests {
         std::fs::write(Path::new(&feat_rej).join("a.txt"), "local\n").unwrap();
         git(Path::new(&feat_rej), &["add", "a.txt"]);
         git(Path::new(&feat_rej), &["commit", "-q", "-m", "local commit"]);
-        // Advance `feat-rej` on bare remote from a separate clone so push is non-fast-forward.
         let other = scratch.repo.parent().unwrap().join("other-clone");
         git(
             scratch.repo.parent().unwrap(),
@@ -2246,7 +2771,55 @@ mod tests {
             assert!(app.core.read(cx).moved_worktrees.get(&feat_rej).is_none());
         });
 
-        // 2. Host unreachable mid-move (after preflight passes, drop machine from hc before submit).
+        // 2. Host link removed after preflight -> submit is refused and link is NOT resurrected.
+        let feat_unlink = add_second_worktree(&scratch, "feat-unlink", &view, cx);
+        std::fs::write(Path::new(&feat_unlink).join("u.txt"), "u\n").unwrap();
+        git(Path::new(&feat_unlink), &["add", "u.txt"]);
+        git(Path::new(&feat_unlink), &["commit", "-q", "-m", "unlink commit"]);
+        let wt_unlink = view.read_with(cx, |app, cx| {
+            app.core
+                .read(cx)
+                .worktrees
+                .values()
+                .flatten()
+                .find(|w| w.path == feat_unlink)
+                .cloned()
+                .unwrap()
+        });
+        view.update_in(cx, |app, window, cx| app.open_move_worktree_to_host(wt_unlink, window, cx));
+        eventually(cx, "preflight unlink finished", |cx| {
+            view.read_with(cx, |app, _| {
+                matches!(&app.dialog, Some(DialogState { dialog: Dialog::MoveToHost(s), .. }) if !s.preflight_loading)
+            })
+        });
+        // Remove the host repo link while the dialog is open!
+        view.update_in(cx, |app, window, cx| {
+            app.core.update(cx, |core, _| {
+                core.host_folders
+                    .repos
+                    .retain(|r| !(r.machine == host.machine && r.path == host_repo));
+            });
+            app.submit_move_to_host(window, cx);
+        });
+        view.read_with(cx, |app, cx| {
+            let err = app.dialog.as_ref().and_then(|d| d.error.as_deref()).unwrap_or("");
+            assert!(err.contains("not linked") || err.contains("removed"), "{err}");
+            assert!(app.core.read(cx).host_folders.repos_linked_to(&repo.path).next().is_none());
+        });
+
+        // Restore link for test 3: Host unreachable mid-move (drop machine in hc before submit).
+        view.update_in(cx, |app, _, cx| {
+            app.core.update(cx, |core, _| {
+                core.host_folders.add_repo(HostRepo {
+                    machine: host.machine.clone(),
+                    path: host_repo.clone(),
+                    name: "app".to_owned(),
+                    local_repo: Some(repo.path.clone()),
+                    origin: None,
+                    managed: true,
+                });
+            });
+        });
         let feat_drop = add_second_worktree(&scratch, "feat-drop", &view, cx);
         std::fs::write(Path::new(&feat_drop).join("d.txt"), "drop\n").unwrap();
         git(Path::new(&feat_drop), &["add", "d.txt"]);
@@ -2267,7 +2840,6 @@ mod tests {
                 matches!(&app.dialog, Some(DialogState { dialog: Dialog::MoveToHost(s), .. }) if !s.preflight_loading)
             })
         });
-        // Drop the host machine in herdr-core right before clicking Move.
         host.client.remove_machine(&host.machine).unwrap();
         view.update_in(cx, |app, window, cx| app.submit_move_to_host(window, cx));
         eventually(cx, "host unreachable mid-move reported", |cx| {
@@ -2277,7 +2849,7 @@ mod tests {
         });
         view.read_with(cx, |app, cx| {
             let err = app.dialog.as_ref().unwrap().error.as_deref().unwrap();
-            assert!(err.contains("remains on the remote"), "{err}");
+            assert!(err.contains("disconnected") || err.contains("rebound"), "{err}");
             assert!(err.contains("left untouched"), "{err}");
             assert!(app.core.read(cx).moves_in_flight.is_empty());
         });

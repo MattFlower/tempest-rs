@@ -518,7 +518,7 @@ impl AppCore {
     /// Shared atomic generation counter for `machine`, mirrored with
     /// `host_launch_epoch` so in-flight `SessionHost::open` threads can abort
     /// credential-bearing runs if consent is revoked after `open()`.
-    fn host_launch_epoch_atom(&mut self, machine: &str) -> std::sync::Arc<AtomicU64> {
+    pub(super) fn host_launch_epoch_atom(&mut self, machine: &str) -> std::sync::Arc<AtomicU64> {
         let current = self.host_launch_epoch.get(machine).copied().unwrap_or(0);
         self.host_launch_epoch_atoms
             .entry(machine.to_owned())

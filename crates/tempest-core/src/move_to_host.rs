@@ -2,22 +2,29 @@
 //!
 //! Pure domain logic with no UI or herdr-core dependency:
 //! - Preflight inspection of the local Git worktree and the linked checkout on the host
-//! - Explicit-refspec, non-force Git push (with optional explicit WIP commit)
-//! - Host worktree creation via [`crate::host_worktrees::create_worktree`] and HEAD verification
+//! - Effective push/fetch remote matching (respecting `pushurl`, `insteadOf`, `pushInsteadOf`,
+//!   case-sensitive repository paths, and non-default ports)
+//! - Live advertised remote `HEAD` resolution (fail-closed default-branch protection)
+//! - Explicit-refspec, non-force Git push bound to the approved push destination and
+//!   fingerprinted WIP file approval
+//! - Host worktree creation via [`crate::host_worktrees::create_worktree`], prepare-script
+//!   gating, post-prepare branch & HEAD verification, and safe non-force abandonment
 //! - Structured hand-off prompt generation for starting a fresh agent on the host
 //! - Persistence of "moved to host" markers in `moved-worktrees.json`
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::agents::claude_project_dir_name;
 use crate::config::{Paths, write_atomic};
 use crate::host_helpers::validate_remote_session_id;
-use crate::host_worktrees::{self, HostRunner, NETWORK, NewHostWorktree, QUICK, SLOW, same_remote};
+use crate::host_worktrees::{self, HostRunner, NETWORK, NewHostWorktree, QUICK, SLOW};
 use crate::hosts::{self, ListedHostWorktree};
 use crate::worktree::is_valid_worktree_name;
 use crate::worktree_include::WORKTREE_INCLUDE_FILE;
@@ -41,13 +48,13 @@ pub struct MovedWorktreeRecord {
     pub host_path: String,
     /// Branch that was moved.
     pub branch: String,
-    /// Full 40-char commit SHA pushed and verified on the host.
+    /// Full commit SHA (40-char SHA-1 or 64-char SHA-256) pushed and verified on the host.
     pub commit: String,
     /// Local remote name the branch was pushed to.
     pub remote: String,
     /// ISO-8601 timestamp when the move completed.
     pub moved_at: String,
-    /// How the agent was carried on (`exact_resume`, `handoff`, or `none`).
+    /// How the agent was carried on (`handoff` or `none`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_carry: Option<String>,
 }
@@ -84,8 +91,8 @@ impl MovedWorktreesStore {
         store
     }
 
-    pub fn save(&self, paths: &Paths) -> std::io::Result<()> {
-        let text = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
+    pub fn save(&self, paths: &Paths) -> io::Result<()> {
+        let text = serde_json::to_string_pretty(self).map_err(io::Error::other)?;
         write_atomic(&store_file(paths), text.as_bytes())
     }
 
@@ -125,18 +132,40 @@ pub struct DirtyFile {
     /// Two-character porcelain status (e.g. `" M"`, `"A "`, `"??"`).
     pub status: String,
     pub path: String,
+    /// Original path for renames/copies so staging covers both source and destination.
+    pub orig_path: Option<String>,
+}
+
+/// Exact reviewed snapshot of uncommitted files in the local worktree, used to bind
+/// WIP-commit consent to the reviewed file set and contents and detect any drift.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DirtySnapshot {
+    pub files: Vec<DirtyFile>,
+    /// Hex SHA-256 digest of porcelain status, staged index entries, and worktree file contents.
+    pub fingerprint: String,
+    /// Already-tracked or force-staged paths that match `.gitignore` (e.g. a previously
+    /// force-added `.env`). Surfaced explicitly so the UI never makes a false promise.
+    pub tracked_or_staged_ignored: Vec<String>,
+}
+
+/// A configured local remote and ALL of its effective push destinations (after resolving
+/// `remote.<name>.pushurl`, `url.<base>.insteadOf`, and `url.<base>.pushInsteadOf`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalRemote {
+    pub name: String,
+    pub push_urls: Vec<String>,
 }
 
 /// How the local branch compares to the remote branch before pushing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PushSummary {
-    /// The remote does not have `refs/remotes/<remote>/<branch>` yet.
+    /// The remote does not have `refs/heads/<branch>` yet.
     NewRemoteBranch,
-    /// Local branch is `ahead` commits ahead of `<remote>/<branch>` (and 0 behind).
+    /// Local branch is `ahead` commits ahead of the remote branch (and 0 behind).
     Ahead(usize),
-    /// Local branch matches `<remote>/<branch>`.
+    /// Local branch matches the remote branch.
     UpToDate,
-    /// Local branch has diverged from `<remote>/<branch>` (non-fast-forward push will be rejected).
+    /// Local branch has diverged from the remote branch (non-fast-forward push will be rejected).
     Diverged { ahead: usize, behind: usize },
 }
 
@@ -149,10 +178,10 @@ pub struct LocalMoveInspect {
     pub default_branch: String,
     /// Current `HEAD` commit SHA, or `None` for an unborn branch.
     pub head_commit: Option<String>,
-    /// Uncommitted tracked and untracked (non-ignored) files.
-    pub dirty_files: Vec<DirtyFile>,
-    /// Configured remotes `(name, configured_url)`.
-    pub remotes: Vec<(String, String)>,
+    /// Reviewed snapshot of uncommitted tracked and untracked (non-ignored) files.
+    pub dirty_snapshot: DirtySnapshot,
+    /// Configured local remotes with their effective push destinations.
+    pub remotes: Vec<LocalRemote>,
     /// Branch's configured `branch.<branch>.remote`, if any.
     pub branch_remote: Option<String>,
     /// Whether `.worktreeinclude` exists in the repository root.
@@ -161,15 +190,20 @@ pub struct LocalMoveInspect {
     pub recent_commits: Vec<String>,
 }
 
-/// A remote shared between the local repository and the host's linked checkout.
+/// A remote shared between the local repository's effective push destination(s) and
+/// the host's effective fetch destination.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SharedRemote {
     pub local_name: String,
     pub host_name: String,
+    /// Strict normalized endpoint (`host[:nondefault_port]/CaseSensitivePath`).
     pub normalized: String,
-    pub local_url: String,
-    /// Default branch on the shared remote (e.g. `main`), if `refs/remotes/<local_name>/HEAD` is set.
+    /// Exact approved effective push URL verified for `local_name`.
+    pub approved_push_url: String,
+    /// Live advertised default branch from `git ls-remote --symref <approved_push_url> HEAD`.
     pub remote_default_branch: Option<String>,
+    /// Why live advertised remote `HEAD` could not be resolved (blocks fail-closed).
+    pub remote_default_error: Option<String>,
 }
 
 /// An existing worktree on the host that already has the target branch checked out.
@@ -179,6 +213,16 @@ pub struct ExistingHostWorktree {
     pub branch: String,
     pub head_commit: Option<String>,
     pub uncommitted_count: usize,
+}
+
+/// Identity of a host worktree created during an attempted move, used to verify
+/// abandonment safely without ever force-deleting unrelated or modified contents.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CreatedHostWorktree {
+    pub host_repo: String,
+    pub path: String,
+    pub branch: String,
+    pub expected_head: String,
 }
 
 /// What was inspected on the target SSH host.
@@ -191,8 +235,6 @@ pub struct HostMoveInspect {
     pub worktree_name: String,
     /// Destination absolute path on the host.
     pub dest_path: String,
-    /// Remote account `$HOME` on the host.
-    pub remote_home: String,
     /// Host checkout's `origin` URL, if any.
     pub repo_origin: Option<String>,
 }
@@ -206,6 +248,7 @@ pub enum MoveBlocker {
     DetachedHead,
     UnbornBranch,
     DefaultBranch { branch: String },
+    RemoteDefaultBranchUnknown { remote: String, reason: String },
     NoSharedRemote { branch: String, machine: String },
     DirtyWorktree { count: usize },
     AgentBusy { summary: String, needs_permission: bool },
@@ -236,8 +279,11 @@ impl MoveBlocker {
             Self::DefaultBranch { branch } => format!(
                 "The default branch ('{branch}') cannot be moved to a host. Switch to or create a feature branch first."
             ),
+            Self::RemoteDefaultBranchUnknown { remote, reason } => format!(
+                "Could not verify the default branch on remote '{remote}' ({reason}). Moving is blocked so the server's default branch cannot be pushed by mistake."
+            ),
             Self::NoSharedRemote { branch, machine } => format!(
-                "Branch '{branch}' has no Git remote shared with the checkout on '{machine}'."
+                "Branch '{branch}' has no Git remote whose effective push destination matches the checkout on '{machine}'."
             ),
             Self::DirtyWorktree { count } => format!(
                 "This worktree has {count} uncommitted {}. Commit first, or check the option below to create a work-in-progress commit on this branch and push it.",
@@ -264,6 +310,91 @@ impl MoveBlocker {
     }
 }
 
+/// Strictly normalize a network Git remote URL for push/fetch endpoint comparison:
+/// - Rejects local filesystem paths and `file://` URLs
+/// - Lowercases DNS hostnames while **preserving case-sensitive repository paths**
+/// - Distinguishes non-default ports (stripping only scheme default ports: ssh 22, https 443,
+///   http 80, git 9418)
+pub fn normalize_remote_endpoint(url: &str) -> Option<String> {
+    let url = url.trim();
+    if url.is_empty() || url.starts_with('-') || url.chars().any(char::is_control) {
+        return None;
+    }
+    let (host_key, path) = match url.split_once("://") {
+        Some((scheme, rest)) => {
+            let scheme = scheme.to_ascii_lowercase();
+            if scheme == "file" || scheme.is_empty() {
+                return None;
+            }
+            let (authority, path) = rest.split_once('/')?;
+            let hostport = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+            let (host, port) = split_host_port(hostport)?;
+            let default_port = match scheme.as_str() {
+                "ssh" | "git+ssh" | "ssh+git" => Some("22"),
+                "https" => Some("443"),
+                "http" => Some("80"),
+                "git" => Some("9418"),
+                _ => None,
+            };
+            let host_lower = host.to_ascii_lowercase();
+            let key = match port {
+                Some(p) if Some(p) != default_port => format!("{host_lower}:{p}"),
+                _ => host_lower,
+            };
+            (key, path)
+        }
+        None => {
+            // SCP form: `[user@]host:path` (default SSH port 22). Reject local paths & drive letters.
+            let (authority, path) = url.split_once(':')?;
+            if authority.contains('/') || authority.len() < 2 {
+                return None;
+            }
+            let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+            if host.is_empty() || host.contains('/') {
+                return None;
+            }
+            (host.to_ascii_lowercase(), path)
+        }
+    };
+    let path = path.trim_matches('/');
+    let path = path.strip_suffix(".git").unwrap_or(path).trim_end_matches('/');
+    if host_key.is_empty() || path.is_empty() {
+        return None;
+    }
+    Some(format!("{host_key}/{path}"))
+}
+
+fn split_host_port(hostport: &str) -> Option<(&str, Option<&str>)> {
+    if hostport.is_empty() {
+        return None;
+    }
+    if let Some(rest) = hostport.strip_prefix('[') {
+        let (addr, tail) = rest.split_once(']')?;
+        if addr.is_empty() {
+            return None;
+        }
+        let bracketed = &hostport[..addr.len() + 2];
+        if tail.is_empty() {
+            return Some((bracketed, None));
+        }
+        let port = tail.strip_prefix(':')?;
+        if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        return Some((bracketed, Some(port)));
+    }
+    if let Some((host, port)) = hostport.rsplit_once(':')
+        && !port.is_empty()
+        && port.bytes().all(|b| b.is_ascii_digit())
+    {
+        if host.is_empty() {
+            return None;
+        }
+        return Some((host, Some(port)));
+    }
+    Some((hostport, None))
+}
+
 /// Run local `git` with `GIT_TERMINAL_PROMPT=0` and `stdin=null`.
 fn run_local_git(cwd: &Path, args: &[&str]) -> Result<(Option<i32>, Vec<u8>, String), String> {
     let mut cmd = Command::new("git");
@@ -273,6 +404,30 @@ fn run_local_git(cwd: &Path, args: &[&str]) -> Result<(Option<i32>, Vec<u8>, Str
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null());
     let out = cmd.output().map_err(|error| format!("Could not run git: {error}"))?;
+    Ok((out.status.code(), out.stdout, String::from_utf8_lossy(&out.stderr).into_owned()))
+}
+
+fn run_local_git_with_stdin(
+    cwd: &Path,
+    args: &[&str],
+    stdin_bytes: &[u8],
+) -> Result<(Option<i32>, Vec<u8>, String), String> {
+    let mut cmd = Command::new("git");
+    cmd.args(["-c", "color.ui=never"])
+        .args(args)
+        .current_dir(cwd)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|error| format!("Could not run git: {error}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(stdin_bytes)
+            .map_err(|error| format!("Could not write stdin to git: {error}"))?;
+    }
+    let out =
+        child.wait_with_output().map_err(|error| format!("Could not wait on git: {error}"))?;
     Ok((out.status.code(), out.stdout, String::from_utf8_lossy(&out.stderr).into_owned()))
 }
 
@@ -309,8 +464,9 @@ fn is_valid_branch_ref(branch: &str) -> bool {
         && !branch.chars().any(|c| c.is_control() || " ~^:?*[\\".contains(c))
 }
 
+/// Accept both SHA-1 (40 hex chars) and SHA-256 (64 hex chars) Git commit object IDs.
 fn is_commit_sha(s: &str) -> bool {
-    s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
+    matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// Parse `git status --porcelain=v1 -z -uall` bytes into [`DirtyFile`] entries.
@@ -318,28 +474,113 @@ pub fn parse_porcelain_z(raw: &[u8]) -> Vec<DirtyFile> {
     let mut files = Vec::new();
     let mut parts = raw.split(|&b| b == 0);
     while let Some(entry) = parts.next() {
-        if entry.len() < 4 {
+        if entry.len() < 4 || entry[2] != b' ' {
             continue;
         }
         let status = String::from_utf8_lossy(&entry[..2]).into_owned();
-        // Skip the single space between XY and path.
-        if entry[2] != b' ' {
-            continue;
-        }
         let path = String::from_utf8_lossy(&entry[3..]).into_owned();
-        // Renames/copies emit a second NUL-terminated path (the source path).
         let is_rename_or_copy = matches!(entry[0], b'R' | b'C') || matches!(entry[1], b'R' | b'C');
-        if is_rename_or_copy {
-            let _ = parts.next();
-        }
+        let orig_path = if is_rename_or_copy {
+            parts.next().filter(|p| !p.is_empty()).map(|p| String::from_utf8_lossy(p).into_owned())
+        } else {
+            None
+        };
         if !path.is_empty() {
-            files.push(DirtyFile { status, path });
+            files.push(DirtyFile { status, path, orig_path });
         }
     }
     files
 }
 
-fn detect_remote_default_branch(cwd: &Path, remote: &str) -> Option<String> {
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// Capture an exact fingerprinted snapshot of dirty files and any already-tracked or
+/// force-staged gitignored paths in `local_worktree`.
+pub fn capture_dirty_snapshot(local_worktree: &Path) -> Result<DirtySnapshot, String> {
+    let (st_code, st_out, st_err) =
+        run_local_git(local_worktree, &["status", "--porcelain=v1", "-z", "-uall"])?;
+    if st_code != Some(0) {
+        return Err(format!("Could not check git status: {}", st_err.trim()));
+    }
+    let files = parse_porcelain_z(&st_out);
+
+    let (ig_code, ig_out, _) =
+        run_local_git(local_worktree, &["ls-files", "-i", "--exclude-standard", "--cached", "-z"])?;
+    let tracked_or_staged_ignored: Vec<String> = if ig_code == Some(0) {
+        ig_out
+            .split(|&b| b == 0)
+            .filter(|b| !b.is_empty())
+            .map(|b| String::from_utf8_lossy(b).into_owned())
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    if files.is_empty() {
+        return Ok(DirtySnapshot { files, fingerprint: String::new(), tracked_or_staged_ignored });
+    }
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"porcelain\0");
+    hasher.update(&st_out);
+    hasher.update(b"\0cached\0");
+    if let Ok((0_i32, cached_out, _)) =
+        run_local_git(local_worktree, &["diff", "--cached", "--raw", "-z"])
+            .map(|(c, o, e)| (c.unwrap_or(-1), o, e))
+    {
+        hasher.update(&cached_out);
+    }
+    for file in &files {
+        hasher.update(b"\0file\0");
+        hasher.update(file.status.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(file.path.as_bytes());
+        hasher.update(b"\0");
+        let full = local_worktree.join(&file.path);
+        match fs::symlink_metadata(&full) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    hasher.update(b"L");
+                    if let Ok(target) = fs::read_link(&full) {
+                        hasher.update(target.to_string_lossy().as_bytes());
+                    }
+                } else if meta.file_type().is_file() {
+                    hasher.update(b"F");
+                    hasher.update(meta.len().to_le_bytes());
+                    if let Ok(mut f) = fs::File::open(&full) {
+                        let mut buf = [0u8; 16 * 1024];
+                        loop {
+                            match f.read(&mut buf) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => hasher.update(&buf[..n]),
+                            }
+                        }
+                    }
+                } else if meta.file_type().is_dir() {
+                    hasher.update(b"D");
+                } else {
+                    hasher.update(b"O");
+                }
+            }
+            Err(_) => hasher.update(b"M"),
+        }
+    }
+
+    Ok(DirtySnapshot {
+        files,
+        fingerprint: hex_encode(&hasher.finalize()),
+        tracked_or_staged_ignored,
+    })
+}
+
+fn detect_local_remote_head_branch(cwd: &Path, remote: &str) -> Option<String> {
     let sym = format!("refs/remotes/{remote}/HEAD");
     let (code, stdout, _) = run_local_git(cwd, &["symbolic-ref", "-q", &sym]).ok()?;
     if code != Some(0) {
@@ -353,9 +594,9 @@ fn detect_remote_default_branch(cwd: &Path, remote: &str) -> Option<String> {
     Some(branch.to_owned())
 }
 
-/// Detect the repository's default branch, matching `GitProvider::default_branch`.
+/// Detect the repository's local default branch, matching `GitProvider::default_branch`.
 pub fn detect_default_branch(local_repo: &Path) -> Result<String, String> {
-    if let Some(branch) = detect_remote_default_branch(local_repo, "origin") {
+    if let Some(branch) = detect_local_remote_head_branch(local_repo, "origin") {
         return Ok(branch);
     }
     if local_ref_exists(local_repo, "refs/heads/main")? {
@@ -364,7 +605,6 @@ pub fn detect_default_branch(local_repo: &Path) -> Result<String, String> {
     if local_ref_exists(local_repo, "refs/heads/master")? {
         return Ok("master".to_owned());
     }
-    // Fall back to whatever branch the main checkout currently has, else "main".
     let (code, stdout, _) = run_local_git(local_repo, &["symbolic-ref", "-q", "HEAD"])?;
     if code == Some(0) {
         let text = String::from_utf8_lossy(&stdout);
@@ -375,22 +615,78 @@ pub fn detect_default_branch(local_repo: &Path) -> Result<String, String> {
     Ok("main".to_owned())
 }
 
-fn local_remotes(cwd: &Path) -> Result<Vec<(String, String)>, String> {
+/// Query every effective push destination for `remote_name` (`pushurl`, `insteadOf`,
+/// and `pushInsteadOf` all resolved by Git itself).
+fn local_effective_push_urls(cwd: &Path, remote_name: &str) -> Result<Vec<String>, String> {
+    let (code, stdout, stderr) =
+        run_local_git(cwd, &["remote", "get-url", "--push", "--all", "--", remote_name])?;
+    if code != Some(0) {
+        return Err(format!(
+            "Could not resolve effective push URL for remote '{remote_name}': {}",
+            stderr.trim()
+        ));
+    }
+    let text = std::str::from_utf8(&stdout)
+        .map_err(|_| format!("Remote '{remote_name}' push URL is not valid UTF-8"))?;
+    Ok(text.lines().map(str::trim).filter(|u| !u.is_empty()).map(str::to_owned).collect())
+}
+
+fn local_remotes(cwd: &Path) -> Result<Vec<LocalRemote>, String> {
     let names = run_local_git_ok(cwd, &["remote"])?;
     let mut out = Vec::new();
     for name in names.lines().map(str::trim).filter(|n| !n.is_empty()) {
-        // Read configured URL (not insteadOf-rewritten) so both machines compare the same address.
-        let (code, stdout, _) =
-            run_local_git(cwd, &["config", "--get", &format!("remote.{name}.url")])?;
-        if code == Some(0) {
-            let url =
-                String::from_utf8_lossy(&stdout).lines().next().unwrap_or("").trim().to_owned();
-            if !url.is_empty() {
-                out.push((name.to_owned(), url));
-            }
+        if let Ok(push_urls) = local_effective_push_urls(cwd, name)
+            && !push_urls.is_empty()
+        {
+            out.push(LocalRemote { name: name.to_owned(), push_urls });
         }
     }
     Ok(out)
+}
+
+/// Query the live remote server for its advertised default branch (`HEAD` symref) and,
+/// optionally, the live tip commit of `refs/heads/<branch>`. Fails closed if `HEAD`
+/// cannot be resolved to `refs/heads/<default>`.
+pub fn resolve_remote_head_and_branch(
+    local_worktree: &Path,
+    push_url: &str,
+    branch: Option<&str>,
+) -> Result<(String, Option<String>), String> {
+    if push_url.starts_with('-') || push_url.is_empty() {
+        return Err("Invalid push destination URL".to_owned());
+    }
+    let branch_ref = branch.map(|b| format!("refs/heads/{b}"));
+    let mut args = vec!["ls-remote", "--symref", "--", push_url, "HEAD"];
+    if let Some(ref br) = branch_ref {
+        args.push(br);
+    }
+    let out = run_local_git_ok(local_worktree, &args)
+        .map_err(|e| format!("git ls-remote failed: {e}"))?;
+
+    let mut remote_default: Option<String> = None;
+    let mut remote_branch_sha: Option<String> = None;
+    for line in out.lines() {
+        if let Some(rest) = line.strip_prefix("ref: ") {
+            let mut parts = rest.split('\t');
+            let target = parts.next().map(str::trim).unwrap_or("");
+            let sym = parts.next().map(str::trim).unwrap_or("");
+            if sym == "HEAD"
+                && let Some(def) = target.strip_prefix("refs/heads/").filter(|s| !s.is_empty())
+            {
+                remote_default = Some(def.to_owned());
+            }
+        } else if let Some(ref br) = branch_ref
+            && let Some((sha, refname)) = line.split_once('\t')
+            && refname.trim() == br
+            && is_commit_sha(sha.trim())
+        {
+            remote_branch_sha = Some(sha.trim().to_owned());
+        }
+    }
+
+    let default = remote_default
+        .ok_or_else(|| "remote did not advertise a symbolic HEAD branch".to_owned())?;
+    Ok((default, remote_branch_sha))
 }
 
 /// Inspect a local Git worktree before moving it to a host.
@@ -417,13 +713,7 @@ pub fn inspect_local(local_worktree: &Path, local_repo: &Path) -> Result<LocalMo
         None
     };
 
-    let (st_code, st_out, st_err) =
-        run_local_git(local_worktree, &["status", "--porcelain=v1", "-z", "-uall"])?;
-    if st_code != Some(0) {
-        return Err(format!("Could not check git status: {}", st_err.trim()));
-    }
-    let dirty_files = parse_porcelain_z(&st_out);
-
+    let dirty_snapshot = capture_dirty_snapshot(local_worktree)?;
     let remotes = local_remotes(local_worktree)?;
     let branch_remote = branch.as_deref().and_then(|b| {
         let (c, out, _) =
@@ -448,7 +738,7 @@ pub fn inspect_local(local_worktree: &Path, local_repo: &Path) -> Result<LocalMo
         branch,
         default_branch,
         head_commit,
-        dirty_files,
+        dirty_snapshot,
         remotes,
         branch_remote,
         has_worktree_include,
@@ -456,17 +746,32 @@ pub fn inspect_local(local_worktree: &Path, local_repo: &Path) -> Result<LocalMo
     })
 }
 
-/// Compare local `HEAD` against `refs/remotes/<local_remote>/<branch>` to summarize what will push.
+/// Compare local `HEAD` against the remote branch tip (preferring live `remote_branch_sha`
+/// when present in the local object store, else `refs/remotes/<local_remote>/<branch>`).
 pub fn compute_push_summary(
     local_worktree: &Path,
     local_remote: &str,
     branch: &str,
+    live_remote_sha: Option<&str>,
 ) -> PushSummary {
-    let remote_ref = format!("refs/remotes/{local_remote}/{branch}");
-    if !local_ref_exists(local_worktree, &remote_ref).unwrap_or(false) {
-        return PushSummary::NewRemoteBranch;
-    }
-    let range = format!("{remote_ref}...HEAD");
+    let base_ref = if let Some(sha) = live_remote_sha {
+        if let Ok((Some(0), _, _)) =
+            run_local_git(local_worktree, &["cat-file", "-e", &format!("{sha}^{{commit}}")])
+        {
+            sha.to_owned()
+        } else {
+            // Remote has a commit we do not even have locally -> definitely behind/diverged.
+            return PushSummary::Diverged { ahead: 1, behind: 1 };
+        }
+    } else {
+        let remote_ref = format!("refs/remotes/{local_remote}/{branch}");
+        if !local_ref_exists(local_worktree, &remote_ref).unwrap_or(false) {
+            return PushSummary::NewRemoteBranch;
+        }
+        remote_ref
+    };
+
+    let range = format!("{base_ref}...HEAD");
     let Ok(out) =
         run_local_git_ok(local_worktree, &["rev-list", "--left-right", "--count", &range])
     else {
@@ -487,14 +792,13 @@ fn host_remotes(runner: &dyn HostRunner, host_repo: &str) -> Result<Vec<(String,
     if !names.succeeded() {
         return Err(format!("Could not list remotes on host: {}", names.reason()));
     }
+    names.require_complete_utf8("git remote")?;
     let mut out = Vec::new();
     for name in names.stdout.lines().map(str::trim).filter(|n| !n.is_empty()) {
-        let cfg = runner.run(
-            &["git", "config", "--get", &format!("remote.{name}.url")],
-            Some(host_repo),
-            QUICK,
-        )?;
+        // Resolve the host's effective fetch URL (honouring insteadOf on the host).
+        let cfg = runner.run(&["git", "remote", "get-url", "--", name], Some(host_repo), QUICK)?;
         if cfg.succeeded() {
+            cfg.require_complete_utf8("git remote get-url")?;
             let url = cfg.stdout.lines().next().unwrap_or("").trim().to_owned();
             if !url.is_empty() {
                 out.push((name.to_owned(), url));
@@ -504,48 +808,61 @@ fn host_remotes(runner: &dyn HostRunner, host_repo: &str) -> Result<Vec<(String,
     Ok(out)
 }
 
-/// Find a remote shared between `local_remotes` and `host_remotes`.
+/// Find a remote where EVERY effective local push destination matches the host's effective
+/// fetch destination (strict case-sensitive path + non-default port equality).
 /// Prefers `branch_remote` if shared, then `origin`, then the first shared remote.
 pub fn find_shared_remote(
-    local_worktree: &Path,
-    local_remotes: &[(String, String)],
+    local_remotes: &[LocalRemote],
     branch_remote: Option<&str>,
     host_remotes: &[(String, String)],
 ) -> Option<SharedRemote> {
-    let mut ordered_local: Vec<&(String, String)> = Vec::with_capacity(local_remotes.len());
+    let mut ordered_local: Vec<&LocalRemote> = Vec::with_capacity(local_remotes.len());
     if let Some(pref) = branch_remote
-        && let Some(item) = local_remotes.iter().find(|(n, _)| n == pref)
+        && let Some(item) = local_remotes.iter().find(|r| r.name == pref)
     {
         ordered_local.push(item);
     }
-    if let Some(origin) = local_remotes.iter().find(|(n, _)| n == "origin")
-        && !ordered_local.iter().any(|(n, _)| n == "origin")
+    if let Some(origin) = local_remotes.iter().find(|r| r.name == "origin")
+        && !ordered_local.iter().any(|r| r.name == "origin")
     {
         ordered_local.push(origin);
     }
     for item in local_remotes {
-        if !ordered_local.iter().any(|(n, _)| n == &item.0) {
+        if !ordered_local.iter().any(|r| r.name == item.name) {
             ordered_local.push(item);
         }
     }
 
-    for (local_name, local_url) in ordered_local {
-        let Some(norm) = host_worktrees::normalize_remote_url(local_url) else {
+    let normalized_host: Vec<(&str, String)> = host_remotes
+        .iter()
+        .filter_map(|(hn, hu)| Some((hn.as_str(), normalize_remote_endpoint(hu)?)))
+        .collect();
+
+    for local in ordered_local {
+        if local.push_urls.is_empty() {
+            continue;
+        }
+        // Every push URL configured on this local remote must resolve to the SAME endpoint.
+        let mut norm_iter = local.push_urls.iter().map(|u| normalize_remote_endpoint(u));
+        let Some(Some(first_norm)) = norm_iter.next() else {
             continue;
         };
-        // Prefer host's `origin` on ties, otherwise first matching host remote.
-        let host_match = host_remotes
+        if !norm_iter.all(|n| n.as_deref() == Some(first_norm.as_str())) {
+            continue;
+        }
+        // Match host's `origin` first on ties, otherwise first matching host remote.
+        let host_match = normalized_host
             .iter()
-            .find(|(hn, hu)| hn == "origin" && same_remote(local_url, hu))
-            .or_else(|| host_remotes.iter().find(|(_, hu)| same_remote(local_url, hu)));
+            .find(|(hn, hnorm)| *hn == "origin" && *hnorm == first_norm)
+            .or_else(|| normalized_host.iter().find(|(_, hnorm)| *hnorm == first_norm));
         if let Some((host_name, _)) = host_match {
-            let remote_default_branch = detect_remote_default_branch(local_worktree, local_name);
             return Some(SharedRemote {
-                local_name: local_name.clone(),
-                host_name: host_name.clone(),
-                normalized: norm,
-                local_url: local_url.clone(),
-                remote_default_branch,
+                local_name: local.name.clone(),
+                host_name: (*host_name).to_owned(),
+                normalized: first_norm,
+                approved_push_url: local.push_urls[0].clone(),
+                remote_default_branch: None,
+                remote_default_error: None,
             });
         }
     }
@@ -579,8 +896,8 @@ fn pick_host_worktree_name(
     }
 }
 
-/// Inspect the target host checkout to resolve the shared remote, destination path,
-/// and whether a host worktree already exists on the target branch.
+/// Inspect the target host checkout to resolve the shared remote, live advertised default
+/// branch, destination path, and whether a host worktree already exists on the target branch.
 pub fn inspect_host(
     runner: &dyn HostRunner,
     host_repo: &str,
@@ -593,33 +910,53 @@ pub fn inspect_host(
             || format!("{host_repo} is not a Git repository's main checkout on the host"),
         )?;
     let h_remotes = host_remotes(runner, host_repo)?;
-    let shared_remote = find_shared_remote(
-        local_worktree,
-        &local.remotes,
-        local.branch_remote.as_deref(),
-        &h_remotes,
-    );
+    let mut shared_remote =
+        find_shared_remote(&local.remotes, local.branch_remote.as_deref(), &h_remotes);
+
+    let mut live_remote_sha: Option<String> = None;
+    if let Some(shared) = shared_remote.as_mut() {
+        match resolve_remote_head_and_branch(
+            local_worktree,
+            &shared.approved_push_url,
+            local.branch.as_deref(),
+        ) {
+            Ok((def, br_sha)) => {
+                shared.remote_default_branch = Some(def);
+                shared.remote_default_error = None;
+                live_remote_sha = br_sha;
+            }
+            Err(err) => {
+                shared.remote_default_branch = None;
+                shared.remote_default_error = Some(err);
+            }
+        }
+    }
+
     let push_summary = match (&shared_remote, &local.branch) {
         (Some(shared), Some(branch)) => {
-            Some(compute_push_summary(local_worktree, &shared.local_name, branch))
+            if shared.remote_default_branch.is_some() {
+                if live_remote_sha.is_none() {
+                    Some(PushSummary::NewRemoteBranch)
+                } else {
+                    Some(compute_push_summary(
+                        local_worktree,
+                        &shared.local_name,
+                        branch,
+                        live_remote_sha.as_deref(),
+                    ))
+                }
+            } else {
+                Some(compute_push_summary(local_worktree, &shared.local_name, branch, None))
+            }
         }
         _ => None,
     };
+
     let home = host_worktrees::home_dir(runner)?;
     let listed = host_worktrees::list_worktrees(runner, host_repo)?;
     let existing_worktree = if let Some(branch) = local.branch.as_deref() {
         if let Some(found) = listed.iter().find(|w| w.branch.as_deref() == Some(branch)) {
-            let head_out = runner.run(
-                &["git", "rev-parse", "--verify", "HEAD^{commit}"],
-                Some(&found.path),
-                QUICK,
-            )?;
-            let head_commit = if head_out.succeeded() {
-                let sha = head_out.stdout.trim().to_owned();
-                is_commit_sha(&sha).then_some(sha)
-            } else {
-                None
-            };
+            let head_commit = host_rev_parse_commit(runner, &found.path, "HEAD^{commit}")?;
             let uncommitted_count = host_worktrees::uncommitted_count(runner, &found.path)?;
             Some(ExistingHostWorktree {
                 path: found.path.clone(),
@@ -652,7 +989,6 @@ pub fn inspect_host(
         existing_worktree,
         worktree_name,
         dest_path,
-        remote_home: home,
         repo_origin: probe.origin,
     })
 }
@@ -704,11 +1040,21 @@ pub fn evaluate_blockers(check: PreflightCheck<'_>) -> Vec<MoveBlocker> {
                 blockers.push(MoveBlocker::DefaultBranch { branch: branch.to_owned() });
             }
             if let Some(host_info) = host {
-                if host_info.shared_remote.is_none() {
-                    blockers.push(MoveBlocker::NoSharedRemote {
+                match &host_info.shared_remote {
+                    None => blockers.push(MoveBlocker::NoSharedRemote {
                         branch: branch.to_owned(),
                         machine: machine.to_owned(),
-                    });
+                    }),
+                    Some(shared) if shared.remote_default_branch.is_none() => {
+                        blockers.push(MoveBlocker::RemoteDefaultBranchUnknown {
+                            remote: shared.local_name.clone(),
+                            reason: shared
+                                .remote_default_error
+                                .clone()
+                                .unwrap_or_else(|| "advertised HEAD not found".to_owned()),
+                        });
+                    }
+                    Some(_) => {}
                 }
                 if let Some(existing) = &host_info.existing_worktree
                     && existing.uncommitted_count > 0
@@ -725,8 +1071,8 @@ pub fn evaluate_blockers(check: PreflightCheck<'_>) -> Vec<MoveBlocker> {
             }
         }
     }
-    if !local.dirty_files.is_empty() && !commit_wip {
-        blockers.push(MoveBlocker::DirtyWorktree { count: local.dirty_files.len() });
+    if !local.dirty_snapshot.files.is_empty() && !commit_wip {
+        blockers.push(MoveBlocker::DirtyWorktree { count: local.dirty_snapshot.files.len() });
     }
     if let Some((summary, needs_permission)) = busy_agent {
         blockers.push(MoveBlocker::AgentBusy { summary, needs_permission });
@@ -750,7 +1096,12 @@ pub struct MoveStepError {
     pub message: String,
     pub created_wip_commit: bool,
     pub pushed_branch: Option<(String, String, String)>, // (remote, branch, commit)
-    pub created_host_worktree: Option<String>,
+    pub created_host_worktree: Option<CreatedHostWorktree>,
+    /// True when the worktree on the host did not finish its prepare script cleanly,
+    /// so a subsequent retry knows to re-run prepare on reuse.
+    pub prepare_incomplete: bool,
+    /// True when local uncommitted files drifted after preflight (UI should refresh preflight).
+    pub wip_drifted: bool,
 }
 
 impl MoveStepError {
@@ -767,7 +1118,7 @@ impl MoveStepError {
             ));
         }
         if let Some(wt) = &self.created_host_worktree {
-            done.push(format!("Created host worktree at {wt}."));
+            done.push(format!("Created host worktree at {}.", wt.path));
         }
         if !done.is_empty() {
             lines.push(String::new());
@@ -781,32 +1132,82 @@ impl MoveStepError {
     }
 }
 
-/// Step 2: Re-verify branch safety, optionally create an explicit WIP commit, and push
-/// using an explicit refspec (`refs/heads/<branch>:refs/heads/<branch>`) with
-/// `push.default=nothing` and NEVER `--force`.
+/// Parameters for Step 2 ([`prepare_and_push_local`]).
+pub struct LocalPushParams<'a> {
+    pub local_worktree: &'a Path,
+    pub local_repo: &'a Path,
+    pub expected_branch: &'a str,
+    pub shared_remote: &'a SharedRemote,
+    pub machine: &'a str,
+    pub approved_wip: Option<&'a DirtySnapshot>,
+}
+
+/// Step 2: Re-verify branch safety, effective push URL, live advertised remote default branch,
+/// and reviewed WIP snapshot (staging ONLY approved paths on exact fingerprint match), then
+/// push directly to the approved destination using `push.default=nothing` and explicit refspec
+/// `refs/heads/<branch>:refs/heads/<branch>` (NEVER `--force`).
 pub fn prepare_and_push_local(
-    local_worktree: &Path,
-    local_repo: &Path,
-    expected_branch: &str,
-    local_remote: &str,
-    remote_default_branch: Option<&str>,
-    machine: &str,
-    commit_wip: bool,
+    params: LocalPushParams<'_>,
 ) -> Result<LocalPushResult, Box<MoveStepError>> {
-    let fail = |message: String, wip: bool| {
+    let LocalPushParams {
+        local_worktree,
+        local_repo,
+        expected_branch,
+        shared_remote,
+        machine,
+        approved_wip,
+    } = params;
+
+    let fail = |message: String, wip: bool, drifted: bool| {
         Box::new(MoveStepError {
             message,
             created_wip_commit: wip,
             pushed_branch: None,
             created_host_worktree: None,
+            prepare_incomplete: false,
+            wip_drifted: drifted,
         })
     };
 
     if !is_valid_branch_ref(expected_branch) {
-        return Err(fail(format!("'{expected_branch}' is not a valid branch name."), false));
+        return Err(fail(format!("'{expected_branch}' is not a valid branch name."), false, false));
     }
 
-    let current = inspect_local(local_worktree, local_repo).map_err(|e| fail(e, false))?;
+    // 1. Re-verify effective push destination(s) for the selected local remote still match
+    //    the exact approved shared endpoint (prevents pushurl/pushInsteadOf drift).
+    let live_push_urls = local_effective_push_urls(local_worktree, &shared_remote.local_name)
+        .map_err(|e| fail(e, false, false))?;
+    if live_push_urls.is_empty()
+        || !live_push_urls.iter().all(|u| {
+            normalize_remote_endpoint(u).as_deref() == Some(shared_remote.normalized.as_str())
+        })
+        || !live_push_urls.iter().any(|u| u == &shared_remote.approved_push_url)
+    {
+        return Err(fail(
+            format!(
+                "Push destination for remote '{}' changed after preflight; refresh and try again.",
+                shared_remote.local_name
+            ),
+            false,
+            false,
+        ));
+    }
+
+    // 2. Re-verify live advertised default branch on the actual push destination (fail closed).
+    let (live_remote_default, _) =
+        resolve_remote_head_and_branch(local_worktree, &shared_remote.approved_push_url, None)
+            .map_err(|e| {
+                fail(
+                    format!(
+                        "Could not verify the default branch on '{}' before pushing ({e}). Refused to push.",
+                        shared_remote.local_name
+                    ),
+                    false,
+                    false,
+                )
+            })?;
+
+    let current = inspect_local(local_worktree, local_repo).map_err(|e| fail(e, false, false))?;
     if current.branch.as_deref() != Some(expected_branch) {
         return Err(fail(
             format!(
@@ -814,82 +1215,143 @@ pub fn prepare_and_push_local(
                 current.branch.as_deref().unwrap_or("detached HEAD")
             ),
             false,
+            false,
         ));
     }
-    if expected_branch == current.default_branch || remote_default_branch == Some(expected_branch) {
-        return Err(fail(format!("Refusing to push default branch '{expected_branch}'."), false));
+    if expected_branch == current.default_branch || expected_branch == live_remote_default {
+        return Err(fail(
+            format!("Refusing to push default branch '{expected_branch}'."),
+            false,
+            false,
+        ));
     }
     if current.head_commit.is_none() {
-        return Err(fail("Refusing to push an unborn branch with no commits.".to_owned(), false));
+        return Err(fail(
+            "Refusing to push an unborn branch with no commits.".to_owned(),
+            false,
+            false,
+        ));
     }
 
+    // 3. Handle uncommitted changes strictly against the reviewed snapshot.
     let mut created_wip_commit = false;
-    if !current.dirty_files.is_empty() {
-        if !commit_wip {
+    if !current.dirty_snapshot.files.is_empty() {
+        let Some(approved) = approved_wip else {
             return Err(fail(
                 format!(
                     "Worktree has {} uncommitted changes. Commit them first or choose the WIP commit option.",
-                    current.dirty_files.len()
+                    current.dirty_snapshot.files.len()
                 ),
+                false,
+                true,
+            ));
+        };
+        if current.dirty_snapshot.files != approved.files
+            || current.dirty_snapshot.fingerprint != approved.fingerprint
+        {
+            return Err(fail(
+                "Uncommitted files changed after preflight. Review the updated file list and confirm again."
+                    .to_owned(),
+                false,
+                true,
+            ));
+        }
+        // Stage ONLY the explicitly reviewed paths via NUL-delimited pathspec (never blind `git add -A`).
+        let mut pathspec = Vec::new();
+        for f in &approved.files {
+            pathspec.extend_from_slice(f.path.as_bytes());
+            pathspec.push(0);
+            if let Some(orig) = &f.orig_path {
+                pathspec.extend_from_slice(orig.as_bytes());
+                pathspec.push(0);
+            }
+        }
+        let (add_code, add_out, add_err) = run_local_git_with_stdin(
+            local_worktree,
+            &["add", "--all", "--pathspec-from-file=-", "--pathspec-file-nul"],
+            &pathspec,
+        )
+        .map_err(|e| {
+            fail(format!("Failed to stage approved uncommitted changes: {e}"), false, false)
+        })?;
+        if add_code != Some(0) {
+            let reason = if add_err.trim().is_empty() {
+                String::from_utf8_lossy(&add_out).trim().to_owned()
+            } else {
+                add_err.trim().to_owned()
+            };
+            return Err(fail(
+                format!("Failed to stage approved uncommitted changes: {reason}"),
+                false,
                 false,
             ));
         }
-        run_local_git_ok(local_worktree, &["add", "-A"])
-            .map_err(|e| fail(format!("Failed to stage uncommitted changes: {e}"), false))?;
+
         let msg = format!("WIP: move worktree to {machine}");
-        run_local_git_ok(local_worktree, &["commit", "-m", &msg])
-            .map_err(|e| fail(format!("Failed to create work-in-progress commit: {e}"), false))?;
+        run_local_git_ok(local_worktree, &["commit", "-m", &msg]).map_err(|e| {
+            fail(format!("Failed to create work-in-progress commit: {e}"), false, false)
+        })?;
         created_wip_commit = true;
 
-        // Verify the tree is now clean.
-        let (_, st_out, _) =
-            run_local_git(local_worktree, &["status", "--porcelain=v1", "-z", "-uall"])
-                .map_err(|e| fail(e, true))?;
-        if !parse_porcelain_z(&st_out).is_empty() {
+        // Verify the tree is completely clean (catches any file appearing concurrently during staging).
+        let after = capture_dirty_snapshot(local_worktree).map_err(|e| fail(e, true, false))?;
+        if !after.files.is_empty() {
             return Err(fail(
-                "Uncommitted changes remain after creating the WIP commit.".to_owned(),
+                "New uncommitted changes appeared during WIP commit; review them before retrying."
+                    .to_owned(),
+                true,
                 true,
             ));
         }
     }
 
     let commit = run_local_git_ok(local_worktree, &["rev-parse", "--verify", "HEAD^{commit}"])
-        .map_err(|e| fail(format!("Could not resolve HEAD commit: {e}"), created_wip_commit))?
+        .map_err(|e| {
+            fail(format!("Could not resolve HEAD commit: {e}"), created_wip_commit, false)
+        })?
         .trim()
         .to_owned();
     if !is_commit_sha(&commit) {
-        return Err(fail(format!("Unexpected HEAD commit SHA: '{commit}'"), created_wip_commit));
+        return Err(fail(
+            format!("Unexpected HEAD commit SHA: '{commit}'"),
+            created_wip_commit,
+            false,
+        ));
     }
 
-    // Explicit refspec, push.default=nothing, never force-push.
+    // Explicit refspec bound directly to the approved push URL, push.default=nothing, NEVER --force.
     let refspec = format!("refs/heads/{expected_branch}:refs/heads/{expected_branch}");
     run_local_git_ok(
         local_worktree,
-        &["-c", "push.default=nothing", "push", "--", local_remote, &refspec],
+        &["-c", "push.default=nothing", "push", "--", &shared_remote.approved_push_url, &refspec],
     )
     .map_err(|e| {
         fail(
-            format!("Git push of '{expected_branch}' to '{local_remote}' failed:\n{e}"),
+            format!(
+                "Git push of '{expected_branch}' to '{}' failed:\n{e}",
+                shared_remote.local_name
+            ),
             created_wip_commit,
+            false,
         )
     })?;
 
     Ok(LocalPushResult {
         branch: expected_branch.to_owned(),
         commit,
-        remote: local_remote.to_owned(),
+        remote: shared_remote.local_name.clone(),
         created_wip_commit,
     })
 }
 
-/// Outcome of Step 3: creating (or reusing) the host worktree and verifying its HEAD.
+/// Outcome of Step 3: creating (or reusing) the host worktree, running prepare (gating handover),
+/// and verifying branch and HEAD.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostWorktreeSetup {
     pub host_worktree_path: String,
     pub created_new: bool,
     pub head_commit: String,
     pub warnings: Vec<String>,
-    pub prepare_error: Option<String>,
     pub listed: Vec<ListedHostWorktree>,
 }
 
@@ -903,8 +1365,18 @@ fn host_rev_parse_commit(
     if !out.succeeded() {
         return Ok(None);
     }
+    out.require_complete_utf8("git rev-parse")?;
     let sha = out.stdout.trim().to_owned();
     Ok(is_commit_sha(&sha).then_some(sha))
+}
+
+fn host_current_branch(runner: &dyn HostRunner, cwd: &str) -> Result<Option<String>, String> {
+    let out = runner.run(&["git", "symbolic-ref", "-q", "HEAD"], Some(cwd), QUICK)?;
+    if !out.succeeded() {
+        return Ok(None);
+    }
+    out.require_complete_utf8("git symbolic-ref")?;
+    Ok(out.stdout.trim().strip_prefix("refs/heads/").filter(|s| !s.is_empty()).map(str::to_owned))
 }
 
 fn host_is_ancestor(
@@ -922,8 +1394,9 @@ fn host_is_ancestor(
 }
 
 /// Step 3: Fetch on the host, create the worktree via [`host_worktrees::create_worktree`]
-/// (or reuse a clean existing worktree for the same branch on retry), verify HEAD ==
-/// `push.commit`, and run the repository prepare script.
+/// (or reuse a clean existing worktree for the same branch with `--no-overwrite-ignore`),
+/// run the repository prepare script (gating handover on success), and verify that both the
+/// checked-out branch and `HEAD` equal `push.branch` / `push.commit` afterwards.
 pub fn setup_host_worktree(
     runner: &dyn HostRunner,
     host_repo: &str,
@@ -931,13 +1404,16 @@ pub fn setup_host_worktree(
     worktree_name: &str,
     push: &LocalPushResult,
     prepare_script: Option<&str>,
+    run_prepare_on_reuse: bool,
 ) -> Result<HostWorktreeSetup, Box<MoveStepError>> {
-    let make_err = |message: String, created_wt: Option<String>| {
+    let make_err = |message: String, created_wt: Option<CreatedHostWorktree>, prep_inc: bool| {
         Box::new(MoveStepError {
             message,
             created_wip_commit: push.created_wip_commit,
             pushed_branch: Some((push.remote.clone(), push.branch.clone(), push.commit.clone())),
             created_host_worktree: created_wt,
+            prepare_incomplete: prep_inc,
+            wip_drifted: false,
         })
     };
 
@@ -945,19 +1421,20 @@ pub fn setup_host_worktree(
     let fetched = runner
         .run(&["git", "fetch", "--prune", "--", host_remote], Some(host_repo), NETWORK)
         .map_err(|e| {
-            make_err(format!("Could not reach host to fetch '{host_remote}': {e}"), None)
+            make_err(format!("Could not reach host to fetch '{host_remote}': {e}"), None, false)
         })?;
     if !fetched.succeeded() {
         return Err(make_err(
             format!("Host failed to fetch '{host_remote}':\n{}", fetched.reason()),
             None,
+            false,
         ));
     }
 
     // 2. Confirm the remote tracking ref on the host matches the pushed commit.
     let remote_ref = format!("refs/remotes/{host_remote}/{}", push.branch);
     let remote_sha = host_rev_parse_commit(runner, host_repo, &format!("{remote_ref}^{{commit}}"))
-        .map_err(|e| make_err(format!("Could not read fetched ref on host: {e}"), None))?;
+        .map_err(|e| make_err(format!("Could not read fetched ref on host: {e}"), None, false))?;
     if remote_sha.as_deref() != Some(push.commit.as_str()) {
         return Err(make_err(
             format!(
@@ -967,18 +1444,20 @@ pub fn setup_host_worktree(
                 push.commit
             ),
             None,
+            false,
         ));
     }
 
     // 3. Check if a worktree on the host already has this branch checked out (resuming a retry).
     let listed_before = host_worktrees::list_worktrees(runner, host_repo)
-        .map_err(|e| make_err(format!("Could not list worktrees on host: {e}"), None))?;
+        .map_err(|e| make_err(format!("Could not list worktrees on host: {e}"), None, false))?;
 
     let (host_worktree_path, created_new, warnings) = if let Some(existing) =
         listed_before.iter().find(|w| w.branch.as_deref() == Some(&push.branch))
     {
-        let dirty = host_worktrees::uncommitted_count(runner, &existing.path)
-            .map_err(|e| make_err(format!("Could not check existing host worktree: {e}"), None))?;
+        let dirty = host_worktrees::uncommitted_count(runner, &existing.path).map_err(|e| {
+            make_err(format!("Could not check existing host worktree: {e}"), None, false)
+        })?;
         if dirty > 0 {
             return Err(make_err(
                 format!(
@@ -986,18 +1465,19 @@ pub fn setup_host_worktree(
                     existing.path, push.branch
                 ),
                 None,
+                false,
             ));
         }
         let current_head =
             host_rev_parse_commit(runner, &existing.path, "HEAD^{commit}").map_err(|e| {
-                make_err(format!("Could not inspect existing host worktree HEAD: {e}"), None)
+                make_err(format!("Could not inspect existing host worktree HEAD: {e}"), None, false)
             })?;
         if current_head.as_deref() != Some(push.commit.as_str()) {
             let can_ff = current_head
                 .as_deref()
                 .map(|sha| host_is_ancestor(runner, &existing.path, sha, &push.commit))
                 .transpose()
-                .map_err(|e| make_err(e, None))?
+                .map_err(|e| make_err(e, None, false))?
                 .unwrap_or(false);
             if !can_ff {
                 return Err(make_err(
@@ -1009,12 +1489,19 @@ pub fn setup_host_worktree(
                         push.commit
                     ),
                     None,
+                    false,
                 ));
             }
+            // `--no-overwrite-ignore` prevents fast-forward merge from silently overwriting
+            // host-only ignored files when the incoming commit tracks that path.
             let ff = runner
-                .run(&["git", "merge", "--ff-only", "--", &push.commit], Some(&existing.path), SLOW)
+                .run(
+                    &["git", "merge", "--ff-only", "--no-overwrite-ignore", "--", &push.commit],
+                    Some(&existing.path),
+                    SLOW,
+                )
                 .map_err(|e| {
-                    make_err(format!("Could not fast-forward host worktree: {e}"), None)
+                    make_err(format!("Could not fast-forward host worktree: {e}"), None, false)
                 })?;
             if !ff.succeeded() {
                 return Err(make_err(
@@ -1024,21 +1511,24 @@ pub fn setup_host_worktree(
                         ff.reason()
                     ),
                     None,
+                    false,
                 ));
             }
         }
         (existing.path.clone(), false, Vec::new())
     } else {
-        // If an unattached local branch with this name exists on the host, ensure it
-        // fast-forwards cleanly to the pushed commit (never discard unpushed host commits).
+        // If an unattached local branch with this name exists on the host, update it using
+        // an atomic compare-and-swap (`update-ref <ref> <new> <old>`) after verifying it is
+        // an ancestor and not checked out anywhere — never an unconditional `branch -f`.
         let local_ref = format!("refs/heads/{}", push.branch);
         let existing_local =
-            host_rev_parse_commit(runner, host_repo, &format!("{local_ref}^{{commit}}"))
-                .map_err(|e| make_err(format!("Could not inspect host branch: {e}"), None))?;
+            host_rev_parse_commit(runner, host_repo, &format!("{local_ref}^{{commit}}")).map_err(
+                |e| make_err(format!("Could not inspect host branch: {e}"), None, false),
+            )?;
         if let Some(local_sha) = existing_local {
             if local_sha != push.commit {
                 let is_anc = host_is_ancestor(runner, host_repo, &local_sha, &push.commit)
-                    .map_err(|e| make_err(e, None))?;
+                    .map_err(|e| make_err(e, None, false))?;
                 if !is_anc {
                     return Err(make_err(
                         format!(
@@ -1046,30 +1536,31 @@ pub fn setup_host_worktree(
                             push.branch, local_sha, push.commit
                         ),
                         None,
+                        false,
                     ));
                 }
-                let moved = runner
+                let updated = runner
                     .run(
-                        &["git", "branch", "-f", "--", &push.branch, &push.commit],
+                        &["git", "update-ref", "--", &local_ref, &push.commit, &local_sha],
                         Some(host_repo),
                         QUICK,
                     )
-                    .map_err(|e| make_err(format!("Could not update host branch: {e}"), None))?;
-                if !moved.succeeded() {
+                    .map_err(|e| {
+                        make_err(format!("Could not update host branch: {e}"), None, false)
+                    })?;
+                if !updated.succeeded() {
                     return Err(make_err(
                         format!(
-                            "Could not fast-forward host branch '{}': {}",
+                            "Could not fast-forward host branch '{}' (it may have moved concurrently): {}",
                             push.branch,
-                            moved.reason()
+                            updated.reason()
                         ),
                         None,
+                        false,
                     ));
                 }
             }
         } else if host_remote != "origin" {
-            // `create_worktree` fetches `origin` and runs `git worktree add <dest> <branch>`.
-            // Pre-create the tracking branch pointing at `<host_remote>/<branch>` so non-origin
-            // shared remotes resolve unambiguously inside `create_worktree`.
             let created_branch = runner
                 .run(
                     &["git", "branch", "--track", "--", &push.branch, &remote_ref],
@@ -1077,7 +1568,7 @@ pub fn setup_host_worktree(
                     QUICK,
                 )
                 .map_err(|e| {
-                    make_err(format!("Could not create tracking branch on host: {e}"), None)
+                    make_err(format!("Could not create tracking branch on host: {e}"), None, false)
                 })?;
             if !created_branch.succeeded() {
                 return Err(make_err(
@@ -1087,6 +1578,7 @@ pub fn setup_host_worktree(
                         created_branch.reason()
                     ),
                     None,
+                    false,
                 ));
             }
         }
@@ -1100,69 +1592,145 @@ pub fn setup_host_worktree(
                 use_existing_branch: true,
             },
         )
-        .map_err(|e| make_err(format!("Could not create worktree on host:\n{e}"), None))?;
+        .map_err(|e| make_err(format!("Could not create worktree on host:\n{e}"), None, false))?;
         (created.path, true, created.warnings)
     };
 
-    // 4. Verify the host worktree's HEAD equals the pushed commit BEFORE running anything else.
-    let host_head =
-        host_rev_parse_commit(runner, &host_worktree_path, "HEAD^{commit}").map_err(|e| {
-            make_err(
-                format!("Could not verify HEAD in host worktree {host_worktree_path}: {e}"),
-                created_new.then(|| host_worktree_path.clone()),
-            )
-        })?;
-    if host_head.as_deref() != Some(push.commit.as_str()) {
-        return Err(make_err(
-            format!(
-                "Host worktree HEAD ({}) does not match pushed commit ({}). Stopped before starting the agent.",
-                host_head.as_deref().unwrap_or("<missing>"),
-                push.commit
-            ),
-            created_new.then(|| host_worktree_path.clone()),
-        ));
-    }
-
-    // 5. Run the repository's prepare script on a newly created worktree.
-    let prepare_error = if created_new {
-        match prepare_script.filter(|s| !s.trim().is_empty()) {
-            Some(script) => {
-                match host_worktrees::run_prepare_script(runner, script, &host_worktree_path) {
-                    Ok(failed) => failed,
-                    Err(error) => Some(format!("The prepare script could not be run: {error}")),
-                }
-            }
-            None => None,
-        }
-    } else {
-        None
+    let created_identity = |wt_path: &str| {
+        created_new.then(|| CreatedHostWorktree {
+            host_repo: host_repo.to_owned(),
+            path: wt_path.to_owned(),
+            branch: push.branch.clone(),
+            expected_head: push.commit.clone(),
+        })
     };
 
-    let listed = host_worktrees::list_worktrees(runner, host_repo)
-        .map_err(|e| {
-            make_err(
-                format!("Worktree was created at {host_worktree_path}, but listing host worktrees failed: {e}"),
-                created_new.then(|| host_worktree_path.clone()),
-            )
-        })?;
+    // 4. Verify checked-out branch AND HEAD BEFORE running the prepare script.
+    verify_host_branch_and_head(runner, &host_worktree_path, &push.branch, &push.commit)
+        .map_err(|msg| make_err(msg, created_identity(&host_worktree_path), true))?;
+
+    // 5. Run the repository's prepare script on a newly created worktree (or on retry after
+    //    an earlier incomplete prepare). Failure gates handover so the local agent is never stopped.
+    let should_run_prepare = created_new || run_prepare_on_reuse;
+    if should_run_prepare && let Some(script) = prepare_script.filter(|s| !s.trim().is_empty()) {
+        match host_worktrees::run_prepare_script(runner, script, &host_worktree_path) {
+            Ok(None) => {}
+            Ok(Some(prep_err)) => {
+                return Err(make_err(
+                    format!(
+                        "Prepare script failed on the host ({prep_err}). Stopped before starting the host agent."
+                    ),
+                    created_identity(&host_worktree_path),
+                    true,
+                ));
+            }
+            Err(error) => {
+                return Err(make_err(
+                    format!(
+                        "The prepare script could not be run on the host ({error}). Stopped before starting the host agent."
+                    ),
+                    created_identity(&host_worktree_path),
+                    true,
+                ));
+            }
+        }
+
+        // Re-verify checked-out branch AND HEAD AFTER prepare completes so a prepare script
+        // that switched branches or commits cannot silently corrupt handover.
+        verify_host_branch_and_head(runner, &host_worktree_path, &push.branch, &push.commit)
+            .map_err(|msg| {
+                make_err(
+                    format!("After running the prepare script: {msg}"),
+                    created_identity(&host_worktree_path),
+                    false,
+                )
+            })?;
+    }
+
+    let listed = host_worktrees::list_worktrees(runner, host_repo).map_err(|e| {
+        make_err(
+            format!("Worktree was created at {host_worktree_path}, but listing host worktrees failed: {e}"),
+            created_identity(&host_worktree_path),
+            false,
+        )
+    })?;
 
     Ok(HostWorktreeSetup {
         host_worktree_path,
         created_new,
         head_commit: push.commit.clone(),
         warnings,
-        prepare_error,
         listed,
     })
 }
 
-/// Cleanly remove a host worktree created during a failed or abandoned move.
+fn verify_host_branch_and_head(
+    runner: &dyn HostRunner,
+    host_worktree_path: &str,
+    expected_branch: &str,
+    expected_commit: &str,
+) -> Result<(), String> {
+    let actual_branch = host_current_branch(runner, host_worktree_path).map_err(|e| {
+        format!("Could not verify branch in host worktree {host_worktree_path}: {e}")
+    })?;
+    if actual_branch.as_deref() != Some(expected_branch) {
+        return Err(format!(
+            "Host worktree branch ({}) does not match expected branch ('{expected_branch}'). Stopped before starting the agent.",
+            actual_branch.as_deref().unwrap_or("<detached>")
+        ));
+    }
+    let host_head = host_rev_parse_commit(runner, host_worktree_path, "HEAD^{commit}")
+        .map_err(|e| format!("Could not verify HEAD in host worktree {host_worktree_path}: {e}"))?;
+    if host_head.as_deref() != Some(expected_commit) {
+        return Err(format!(
+            "Host worktree HEAD ({}) does not match pushed commit ({expected_commit}). Stopped before starting the agent.",
+            host_head.as_deref().unwrap_or("<missing>")
+        ));
+    }
+    Ok(())
+}
+
+/// Safely remove a host worktree created during a failed or abandoned move.
+/// Verifies the worktree still belongs to `created.host_repo` on `created.branch`,
+/// refuses if ANY tracked, untracked, or ignored files exist inside it, and invokes
+/// `git worktree remove` WITHOUT `--force`.
 pub fn abandon_host_worktree(
     runner: &dyn HostRunner,
-    host_repo: &str,
-    host_worktree_path: &str,
+    created: &CreatedHostWorktree,
 ) -> Result<(), String> {
-    host_worktrees::remove_worktree(runner, host_repo, host_worktree_path, true, None).map(|_| ())
+    let listed = host_worktrees::list_worktrees(runner, &created.host_repo)?;
+    let Some(entry) = listed.iter().find(|w| w.path == created.path) else {
+        return Err(format!(
+            "{} is no longer a registered worktree of {}; refusing to delete it.",
+            created.path, created.host_repo
+        ));
+    };
+    if entry.branch.as_deref() != Some(created.branch.as_str()) {
+        return Err(format!(
+            "Host worktree {} is now on '{}' instead of '{}'; refusing to remove it.",
+            created.path,
+            entry.branch.as_deref().unwrap_or("<detached>"),
+            created.branch
+        ));
+    }
+    let status = runner.run(
+        &["git", "status", "--porcelain=v1", "--ignored=matching", "-uall"],
+        Some(&created.path),
+        QUICK,
+    )?;
+    if !status.succeeded() {
+        return Err(format!("Could not inspect host worktree before removal: {}", status.reason()));
+    }
+    status.require_complete_utf8("git status")?;
+    if !status.stdout.trim().is_empty() {
+        return Err(format!(
+            "Host worktree {} contains uncommitted, untracked, or ignored files; refusing to delete it automatically.",
+            created.path
+        ));
+    }
+    // Non-force removal only!
+    host_worktrees::remove_worktree(runner, &created.host_repo, &created.path, false, None)
+        .map(|_| ())
 }
 
 // --- Local transcript lookup (read-only on this Mac for hand-off context) ---
@@ -1243,8 +1811,7 @@ fn truncate_chars(text: &str, max: usize) -> String {
     out
 }
 
-/// Build the hand-off prompt Tempest sends to a fresh agent on the host when exact session
-/// resume is not used.
+/// Build the hand-off prompt Tempest sends to a fresh agent on the host.
 pub fn build_handoff_prompt(ctx: &HandoffContext) -> String {
     let short_sha = &ctx.commit[..ctx.commit.len().min(10)];
     let mut sections = vec![format!(
@@ -1307,15 +1874,20 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
-    /// Local test runner with an isolated `HOME` (just like `host_worktrees::tests::Scratch`).
+    /// Local test runner with an isolated `HOME` and optional failure / truncation hooks.
     struct Scratch {
         home: String,
         fail_next: std::cell::RefCell<Option<String>>,
+        truncate_next: std::cell::Cell<bool>,
     }
 
     impl Scratch {
         fn new(home: String) -> Self {
-            Self { home, fail_next: std::cell::RefCell::new(None) }
+            Self {
+                home,
+                fail_next: std::cell::RefCell::new(None),
+                truncate_next: std::cell::Cell::new(false),
+            }
         }
     }
 
@@ -1346,10 +1918,14 @@ mod tests {
                 command.current_dir(cwd);
             }
             let out = command.output().map_err(|error| error.to_string())?;
+            let stdout_lossy = std::str::from_utf8(&out.stdout).is_err();
+            let truncated = self.truncate_next.replace(false);
             Ok(host_worktrees::RunOutput {
                 code: out.status.code(),
                 stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
                 stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+                truncated,
+                stdout_lossy,
             })
         }
     }
@@ -1379,9 +1955,18 @@ mod tests {
         );
     }
 
+    fn write_fake_ssh(dir: &Path) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let script = dir.join("fake-ssh.sh");
+        fs::write(&script, "#!/bin/sh\nshift\nexec /bin/sh -c \"$1\"\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        script.to_string_lossy().into_owned()
+    }
+
     struct Fixture {
         _dir: tempfile::TempDir,
         bare: PathBuf,
+        shared_url: String,
         local_repo: PathBuf,
         local_wt: PathBuf,
         host_home: PathBuf,
@@ -1400,8 +1985,10 @@ mod tests {
         fs::create_dir_all(&host_home).unwrap();
         fs::create_dir_all(root.join("worktrees")).unwrap();
 
-        let shared_url = "git@example.test:team/app.git";
-        // Seed bare remote with `main` and a `.gitignore` ignoring `.env`.
+        // Use a genuine `ssh://` URL routed offline to `bare` via `core.sshCommand`,
+        // so `git remote get-url --push --all` and `git ls-remote --symref` exercise real
+        // network-style endpoints without touching the network.
+        let shared_url = format!("ssh://git@example.test{}", bare.display());
         run_sh(
             &local_repo,
             "git init -q -b main && printf '.env\\n' > .gitignore && echo base > README.md \
@@ -1413,24 +2000,19 @@ mod tests {
             &format!("git clone -q --bare {} {}", local_repo.display(), bare.display()),
             None,
         );
-        // Point local_repo's `origin` at shared_url with repo-local insteadOf -> bare.
+        let fake_ssh = write_fake_ssh(&root);
+        run_local_git_ok(&local_repo, &["config", "core.sshCommand", &fake_ssh]).unwrap();
         run_sh(
             &local_repo,
             &format!(
                 "git remote add origin {shared_url} \
-                 && git config url.{}/.insteadOf {shared_url} \
                  && git fetch -q origin \
-                 && git symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main",
-                bare.display()
+                 && git symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main"
             ),
             None,
         );
-        // Configure host_home/.gitconfig insteadOf -> bare, and clone on host.
-        fs::write(
-            host_home.join(".gitconfig"),
-            format!("[url \"{}/\"]\n\tinsteadOf = {shared_url}\n", bare.display()),
-        )
-        .unwrap();
+        fs::write(host_home.join(".gitconfig"), format!("[core]\n\tsshCommand = {fake_ssh}\n"))
+            .unwrap();
         let host_repo = host_home.join("tempest/repos/app");
         fs::create_dir_all(host_repo.parent().unwrap()).unwrap();
         run_sh(
@@ -1439,7 +2021,6 @@ mod tests {
             Some(&host_home),
         );
 
-        // Create local feature worktree (or use local_repo when testing default branch).
         let actual_wt = if branch == "main" {
             local_repo.clone()
         } else {
@@ -1457,21 +2038,109 @@ mod tests {
         };
 
         let runner = Scratch::new(host_home.to_string_lossy().into_owned());
-        Fixture { _dir: dir, bare, local_repo, local_wt: actual_wt, host_home, host_repo, runner }
+        Fixture {
+            _dir: dir,
+            bare,
+            shared_url,
+            local_repo,
+            local_wt: actual_wt,
+            host_home,
+            host_repo,
+            runner,
+        }
+    }
+
+    fn inspect_shared(
+        fx: &Fixture,
+        name: &str,
+    ) -> (LocalMoveInspect, HostMoveInspect, SharedRemote) {
+        let local = inspect_local(&fx.local_wt, &fx.local_repo).unwrap();
+        let host =
+            inspect_host(&fx.runner, fx.host_repo.to_str().unwrap(), &fx.local_wt, name, &local)
+                .unwrap();
+        let shared = host.shared_remote.clone().expect("expected shared remote");
+        (local, host, shared)
     }
 
     #[test]
-    fn default_branch_is_refused_in_preflight_and_push() {
-        let fx = make_fixture("main");
+    fn normalize_remote_endpoint_preserves_case_and_nondefault_ports() {
+        assert_eq!(
+            normalize_remote_endpoint("git@GitHub.com:Org/Repo.git"),
+            Some("github.com/Org/Repo".to_owned())
+        );
+        assert_eq!(
+            normalize_remote_endpoint("ssh://git@github.com:22/Org/Repo.git"),
+            Some("github.com/Org/Repo".to_owned())
+        );
+        assert_eq!(
+            normalize_remote_endpoint("https://github.com:443/Org/Repo"),
+            Some("github.com/Org/Repo".to_owned())
+        );
+        // Case-sensitive repository paths MUST stay distinct.
+        assert_ne!(
+            normalize_remote_endpoint("git@git.corp:Team/App.git"),
+            normalize_remote_endpoint("git@git.corp:team/app.git")
+        );
+        // Non-default ports MUST stay distinct.
+        assert_ne!(
+            normalize_remote_endpoint("ssh://git@git.corp:2222/team/app.git"),
+            normalize_remote_endpoint("ssh://git@git.corp/team/app.git")
+        );
+        assert_eq!(
+            normalize_remote_endpoint("ssh://git@git.corp:2222/team/app.git"),
+            Some("git.corp:2222/team/app".to_owned())
+        );
+        // Local paths & file:// rejected.
+        assert_eq!(normalize_remote_endpoint("/tmp/repo.git"), None);
+        assert_eq!(normalize_remote_endpoint("file:///tmp/repo.git"), None);
+    }
+
+    #[test]
+    fn pushurl_and_push_instead_of_mismatches_are_refused() {
+        let fx = make_fixture("feat-pushurl");
+        // Configure a different pushurl on `origin` while leaving fetch url matching host!
+        run_sh(
+            &fx.local_repo,
+            "git remote set-url --push origin ssh://git@other.example/evil/repo.git",
+            None,
+        );
         let local = inspect_local(&fx.local_wt, &fx.local_repo).unwrap();
         let host = inspect_host(
             &fx.runner,
             fx.host_repo.to_str().unwrap(),
             &fx.local_wt,
-            "local-repo",
+            "feat-pushurl",
             &local,
         )
         .unwrap();
+        assert!(host.shared_remote.is_none(), "mismatched pushurl must not match host remote");
+
+        // Now add a second pushurl (multi-destination push): must also be refused!
+        run_sh(
+            &fx.local_repo,
+            &format!(
+                "git remote set-url --push origin {} \
+                 && git remote set-url --push --add origin ssh://git@mirror.example/other.git",
+                fx.shared_url
+            ),
+            None,
+        );
+        let local2 = inspect_local(&fx.local_wt, &fx.local_repo).unwrap();
+        let host2 = inspect_host(
+            &fx.runner,
+            fx.host_repo.to_str().unwrap(),
+            &fx.local_wt,
+            "feat-pushurl",
+            &local2,
+        )
+        .unwrap();
+        assert!(host2.shared_remote.is_none(), "extra pushurl destination must be refused");
+    }
+
+    #[test]
+    fn default_branch_refused_including_live_server_default_change_and_fail_closed() {
+        let fx = make_fixture("main");
+        let (local, host, shared) = inspect_shared(&fx, "local-repo");
         let blockers = evaluate_blockers(PreflightCheck {
             machine: "box",
             host_connected: true,
@@ -1488,40 +2157,81 @@ mod tests {
                 .any(|b| matches!(b, MoveBlocker::DefaultBranch { branch } if branch == "main"))
         );
 
-        let err = prepare_and_push_local(
-            &fx.local_wt,
-            &fx.local_repo,
-            "main",
-            "origin",
-            Some("main"),
-            "box",
-            false,
-        )
+        let err = prepare_and_push_local(LocalPushParams {
+            local_worktree: &fx.local_wt,
+            local_repo: &fx.local_repo,
+            expected_branch: "main",
+            shared_remote: &shared,
+            machine: "box",
+            approved_wip: None,
+        })
         .unwrap_err();
         assert!(err.message.contains("default branch"));
         assert!(err.pushed_branch.is_none());
+
+        // Server switches default branch from `main` to `develop` while local origin/HEAD still says `main`!
+        let fx2 = make_fixture("develop");
+        run_sh(
+            &fx2.bare,
+            "git branch develop main && git symbolic-ref HEAD refs/heads/develop",
+            None,
+        );
+        let (local2, host2, shared2) = inspect_shared(&fx2, "develop");
+        assert_eq!(shared2.remote_default_branch.as_deref(), Some("develop"));
+        let blockers2 = evaluate_blockers(PreflightCheck {
+            machine: "box",
+            host_connected: true,
+            host_repo_linked: true,
+            in_flight: false,
+            local: &local2,
+            host: Some(&host2),
+            commit_wip: false,
+            busy_agent: None,
+        });
+        assert!(
+            blockers2
+                .iter()
+                .any(|b| matches!(b, MoveBlocker::DefaultBranch { branch } if branch == "develop")),
+            "{blockers2:?}"
+        );
+
+        // Detach bare remote HEAD -> fail closed when remote default cannot be resolved!
+        let fx3 = make_fixture("feat-unres");
+        let main_sha = run_local_git_ok(&fx3.bare, &["rev-parse", "refs/heads/main"])
+            .unwrap()
+            .trim()
+            .to_owned();
+        run_sh(&fx3.bare, &format!("printf '%s\\n' {main_sha} > HEAD"), None);
+        let (local3, host3, shared3) = inspect_shared(&fx3, "feat-unres");
+        assert!(shared3.remote_default_branch.is_none());
+        let blockers3 = evaluate_blockers(PreflightCheck {
+            machine: "box",
+            host_connected: true,
+            host_repo_linked: true,
+            in_flight: false,
+            local: &local3,
+            host: Some(&host3),
+            commit_wip: false,
+            busy_agent: None,
+        });
+        assert!(
+            blockers3.iter().any(|b| matches!(b, MoveBlocker::RemoteDefaultBranchUnknown { .. })),
+            "{blockers3:?}"
+        );
     }
 
     #[test]
-    fn dirty_tree_refused_unless_wip_opted_in_and_ignored_env_never_committed() {
+    fn dirty_tree_refused_unless_wip_opted_in_drift_rejected_and_ignored_env_checked() {
         let fx = make_fixture("feat-dirty");
-        // Write a tracked modification, an untracked file, and a gitignored secret `.env`.
         fs::write(fx.local_wt.join("feat.txt"), "edited\n").unwrap();
         fs::write(fx.local_wt.join("new.txt"), "untracked\n").unwrap();
         fs::write(fx.local_wt.join(".env"), "SECRET=do-not-leak\n").unwrap();
 
-        let local = inspect_local(&fx.local_wt, &fx.local_repo).unwrap();
-        assert_eq!(local.dirty_files.len(), 2);
-        assert!(local.dirty_files.iter().all(|f| f.path != ".env"));
+        let (local, host, shared) = inspect_shared(&fx, "feat-dirty");
+        assert_eq!(local.dirty_snapshot.files.len(), 2);
+        assert!(local.dirty_snapshot.files.iter().all(|f| f.path != ".env"));
+        assert!(local.dirty_snapshot.tracked_or_staged_ignored.is_empty());
 
-        let host = inspect_host(
-            &fx.runner,
-            fx.host_repo.to_str().unwrap(),
-            &fx.local_wt,
-            "feat-dirty",
-            &local,
-        )
-        .unwrap();
         // Without commit_wip -> blocked.
         let blockers = evaluate_blockers(PreflightCheck {
             machine: "box",
@@ -1534,42 +2244,31 @@ mod tests {
             busy_agent: None,
         });
         assert!(blockers.iter().any(|b| matches!(b, MoveBlocker::DirtyWorktree { count: 2 })));
-        let err = prepare_and_push_local(
-            &fx.local_wt,
-            &fx.local_repo,
-            "feat-dirty",
-            "origin",
-            Some("main"),
-            "box",
-            false,
-        )
-        .unwrap_err();
-        assert!(err.message.contains("uncommitted"));
-        assert!(!err.created_wip_commit);
-        assert!(err.pushed_branch.is_none());
 
-        // With explicit commit_wip -> commits tracked + untracked (NOT .env), pushes, creates host wt.
-        let blockers_wip = evaluate_blockers(PreflightCheck {
+        // Drift after preflight (a new secret file appears before Submit) -> MUST be refused!
+        fs::write(fx.local_wt.join("surprise.txt"), "secret-added-late\n").unwrap();
+        let drift_err = prepare_and_push_local(LocalPushParams {
+            local_worktree: &fx.local_wt,
+            local_repo: &fx.local_repo,
+            expected_branch: "feat-dirty",
+            shared_remote: &shared,
             machine: "box",
-            host_connected: true,
-            host_repo_linked: true,
-            in_flight: false,
-            local: &local,
-            host: Some(&host),
-            commit_wip: true,
-            busy_agent: None,
-        });
-        assert!(blockers_wip.is_empty(), "{blockers_wip:?}");
+            approved_wip: Some(&local.dirty_snapshot),
+        })
+        .unwrap_err();
+        assert!(drift_err.wip_drifted, "{}", drift_err.message);
+        assert!(!drift_err.created_wip_commit);
+        fs::remove_file(fx.local_wt.join("surprise.txt")).unwrap();
 
-        let pushed = prepare_and_push_local(
-            &fx.local_wt,
-            &fx.local_repo,
-            "feat-dirty",
-            "origin",
-            Some("main"),
-            "box",
-            true,
-        )
+        // Now submit with the exact reviewed snapshot -> commits ONLY reviewed files (NOT .env)!
+        let pushed = prepare_and_push_local(LocalPushParams {
+            local_worktree: &fx.local_wt,
+            local_repo: &fx.local_repo,
+            expected_branch: "feat-dirty",
+            shared_remote: &shared,
+            machine: "box",
+            approved_wip: Some(&local.dirty_snapshot),
+        })
         .unwrap();
         assert!(pushed.created_wip_commit);
 
@@ -1580,23 +2279,26 @@ mod tests {
             &host.worktree_name,
             &pushed,
             Some("echo prepared > .prepared-marker"),
+            false,
         )
         .unwrap();
         assert!(setup.created_new);
         assert_eq!(setup.head_commit, pushed.commit);
-        assert!(setup.prepare_error.is_none());
         let host_wt = PathBuf::from(&setup.host_worktree_path);
         assert_eq!(fs::read_to_string(host_wt.join("feat.txt")).unwrap(), "edited\n");
         assert_eq!(fs::read_to_string(host_wt.join("new.txt")).unwrap(), "untracked\n");
         assert!(host_wt.join(".prepared-marker").exists());
-        // Ignored secret file MUST NOT exist on the host!
         assert!(!host_wt.join(".env").exists());
+
+        // Verify force-staged ignored `.env` is surfaced in `tracked_or_staged_ignored`.
+        run_sh(&fx.local_wt, "git add -f .env", None);
+        let snap = capture_dirty_snapshot(&fx.local_wt).unwrap();
+        assert!(snap.tracked_or_staged_ignored.iter().any(|p| p == ".env"));
     }
 
     #[test]
     fn push_default_tracking_to_main_never_pushes_to_main() {
         let fx = make_fixture("feat-track");
-        // Configure the hazardous `push.default = tracking` with upstream set to origin/main!
         run_sh(
             &fx.local_wt,
             "git config push.default tracking \
@@ -1604,20 +2306,20 @@ mod tests {
              && git config branch.feat-track.merge refs/heads/main",
             None,
         );
+        let (_, _, shared) = inspect_shared(&fx, "feat-track");
         let main_before = run_local_git_ok(&fx.bare, &["rev-parse", "refs/heads/main"])
             .unwrap()
             .trim()
             .to_owned();
 
-        let pushed = prepare_and_push_local(
-            &fx.local_wt,
-            &fx.local_repo,
-            "feat-track",
-            "origin",
-            Some("main"),
-            "box",
-            false,
-        )
+        let pushed = prepare_and_push_local(LocalPushParams {
+            local_worktree: &fx.local_wt,
+            local_repo: &fx.local_repo,
+            expected_branch: "feat-track",
+            shared_remote: &shared,
+            machine: "box",
+            approved_wip: None,
+        })
         .unwrap();
 
         let main_after = run_local_git_ok(&fx.bare, &["rev-parse", "refs/heads/main"])
@@ -1635,50 +2337,167 @@ mod tests {
     #[test]
     fn non_fast_forward_push_is_rejected_never_forced() {
         let fx = make_fixture("feat-rej");
-        // Push an unrelated commit to refs/heads/feat-rej on the bare remote first.
         let other = fx.host_home.join("other-clone");
         run_sh(
             &fx.host_home,
             &format!(
-                "git clone -q git@example.test:team/app.git {} \
+                "git clone -q {} {} \
                  && cd {} && git checkout -q -b feat-rej \
                  && echo conflict > conflict.txt && git add conflict.txt \
                  && git commit -q -m remote-commit && git push -q origin feat-rej:feat-rej",
+                fx.shared_url,
                 other.display(),
                 other.display()
             ),
             Some(&fx.host_home),
         );
-
-        let err = prepare_and_push_local(
-            &fx.local_wt,
-            &fx.local_repo,
-            "feat-rej",
-            "origin",
-            Some("main"),
-            "box",
-            false,
-        )
+        let (_, _, shared) = inspect_shared(&fx, "feat-rej");
+        let err = prepare_and_push_local(LocalPushParams {
+            local_worktree: &fx.local_wt,
+            local_repo: &fx.local_repo,
+            expected_branch: "feat-rej",
+            shared_remote: &shared,
+            machine: "box",
+            approved_wip: None,
+        })
         .unwrap_err();
         assert!(err.message.contains("Git push"));
         assert!(err.pushed_branch.is_none());
     }
 
     #[test]
-    fn host_unreachable_mid_move_and_resume_then_abandon() {
-        let fx = make_fixture("feat-resume");
-        let pushed = prepare_and_push_local(
-            &fx.local_wt,
-            &fx.local_repo,
-            "feat-resume",
+    fn existing_host_checkout_does_not_overwrite_ignored_file() {
+        let fx = make_fixture("feat-ignore");
+        let (_, _, shared) = inspect_shared(&fx, "feat-ignore");
+        let pushed1 = prepare_and_push_local(LocalPushParams {
+            local_worktree: &fx.local_wt,
+            local_repo: &fx.local_repo,
+            expected_branch: "feat-ignore",
+            shared_remote: &shared,
+            machine: "box",
+            approved_wip: None,
+        })
+        .unwrap();
+        let setup1 = setup_host_worktree(
+            &fx.runner,
+            fx.host_repo.to_str().unwrap(),
             "origin",
-            Some("main"),
-            "box",
+            "feat-ignore",
+            &pushed1,
+            None,
             false,
         )
         .unwrap();
 
-        // Simulate host dropping right as fetch starts.
+        // Create a host-only gitignored `.env` inside the existing host checkout.
+        let host_env = PathBuf::from(&setup1.host_worktree_path).join(".env");
+        fs::write(&host_env, "HOST_SECRET=keep-me\n").unwrap();
+
+        // Now force-track `.env` in a new commit locally and push it.
+        fs::write(fx.local_wt.join(".env"), "INCOMING_OVERWRITE=bad\n").unwrap();
+        run_sh(&fx.local_wt, "git add -f .env && git commit -q -m 'track env'", None);
+        let pushed2 = prepare_and_push_local(LocalPushParams {
+            local_worktree: &fx.local_wt,
+            local_repo: &fx.local_repo,
+            expected_branch: "feat-ignore",
+            shared_remote: &shared,
+            machine: "box",
+            approved_wip: None,
+        })
+        .unwrap();
+
+        let err = setup_host_worktree(
+            &fx.runner,
+            fx.host_repo.to_str().unwrap(),
+            "origin",
+            "feat-ignore",
+            &pushed2,
+            None,
+            false,
+        )
+        .unwrap_err();
+        assert!(err.message.contains("fast-forward"), "{}", err.message);
+        assert_eq!(fs::read_to_string(&host_env).unwrap(), "HOST_SECRET=keep-me\n");
+    }
+
+    #[test]
+    fn prepare_failure_and_head_mutation_gate_handover_and_abandon_refuses_dirty_or_ignored() {
+        let fx = make_fixture("feat-prep");
+        let (_, _, shared) = inspect_shared(&fx, "feat-prep");
+        let pushed = prepare_and_push_local(LocalPushParams {
+            local_worktree: &fx.local_wt,
+            local_repo: &fx.local_repo,
+            expected_branch: "feat-prep",
+            shared_remote: &shared,
+            machine: "box",
+            approved_wip: None,
+        })
+        .unwrap();
+
+        // 1. Failing prepare script blocks handover and marks prepare_incomplete.
+        let prep_err = setup_host_worktree(
+            &fx.runner,
+            fx.host_repo.to_str().unwrap(),
+            "origin",
+            "feat-prep",
+            &pushed,
+            Some("exit 42"),
+            false,
+        )
+        .unwrap_err();
+        assert!(prep_err.message.contains("Prepare script failed"), "{}", prep_err.message);
+        assert!(prep_err.prepare_incomplete);
+        let created = prep_err.created_host_worktree.clone().expect("created worktree metadata");
+
+        // 2. Abandon refuses when an ignored user file exists in the host worktree!
+        let host_env = PathBuf::from(&created.path).join(".env");
+        fs::write(&host_env, "USER_DATA=1\n").unwrap();
+        let ab_err = abandon_host_worktree(&fx.runner, &created).unwrap_err();
+        assert!(ab_err.contains("refusing to delete"), "{ab_err}");
+        assert!(host_env.exists());
+        fs::remove_file(&host_env).unwrap();
+
+        // 3. Retry with `run_prepare_on_reuse=true` and a prepare script that mutates HEAD -> refused!
+        let mut_err = setup_host_worktree(
+            &fx.runner,
+            fx.host_repo.to_str().unwrap(),
+            "origin",
+            "feat-prep",
+            &pushed,
+            Some("git checkout --detach HEAD"),
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            mut_err.message.contains("After running the prepare script"),
+            "{}",
+            mut_err.message
+        );
+
+        // 4. Abandon also refuses when the worktree is no longer on `created.branch`!
+        let wrong_br = abandon_host_worktree(&fx.runner, &created).unwrap_err();
+        assert!(wrong_br.contains("refusing to remove"), "{wrong_br}");
+
+        // Restore branch cleanly -> now abandon succeeds without `--force`.
+        run_sh(Path::new(&created.path), "git checkout -q feat-prep", Some(&fx.host_home));
+        abandon_host_worktree(&fx.runner, &created).unwrap();
+        assert!(!Path::new(&created.path).exists());
+    }
+
+    #[test]
+    fn host_unreachable_mid_move_and_resume_then_abandon() {
+        let fx = make_fixture("feat-resume");
+        let (_, _, shared) = inspect_shared(&fx, "feat-resume");
+        let pushed = prepare_and_push_local(LocalPushParams {
+            local_worktree: &fx.local_wt,
+            local_repo: &fx.local_repo,
+            expected_branch: "feat-resume",
+            shared_remote: &shared,
+            machine: "box",
+            approved_wip: None,
+        })
+        .unwrap();
+
         *fx.runner.fail_next.borrow_mut() = Some("box is out of reach".to_owned());
         let err = setup_host_worktree(
             &fx.runner,
@@ -1687,6 +2506,7 @@ mod tests {
             "feat-resume",
             &pushed,
             None,
+            false,
         )
         .unwrap_err();
         assert!(err.pushed_branch.is_some());
@@ -1695,7 +2515,6 @@ mod tests {
         assert!(described.contains("remains on the remote"), "{described}");
         assert!(described.contains("left untouched"), "{described}");
 
-        // Retry once host is back: succeeds!
         let setup1 = setup_host_worktree(
             &fx.runner,
             fx.host_repo.to_str().unwrap(),
@@ -1703,12 +2522,12 @@ mod tests {
             "feat-resume",
             &pushed,
             None,
+            false,
         )
         .unwrap();
         assert!(setup1.created_new);
         assert_eq!(setup1.head_commit, pushed.commit);
 
-        // Resuming again reuses the existing clean host worktree at the same HEAD.
         let setup2 = setup_host_worktree(
             &fx.runner,
             fx.host_repo.to_str().unwrap(),
@@ -1716,37 +2535,37 @@ mod tests {
             "feat-resume",
             &pushed,
             None,
+            false,
         )
         .unwrap();
         assert!(!setup2.created_new);
         assert_eq!(setup2.host_worktree_path, setup1.host_worktree_path);
 
-        // Abandoning removes the host worktree cleanly while keeping local worktree intact.
-        abandon_host_worktree(
-            &fx.runner,
-            fx.host_repo.to_str().unwrap(),
-            &setup1.host_worktree_path,
-        )
-        .unwrap();
+        let created = CreatedHostWorktree {
+            host_repo: fx.host_repo.to_string_lossy().into_owned(),
+            path: setup1.host_worktree_path.clone(),
+            branch: "feat-resume".into(),
+            expected_head: pushed.commit.clone(),
+        };
+        abandon_host_worktree(&fx.runner, &created).unwrap();
         assert!(!Path::new(&setup1.host_worktree_path).exists());
         assert!(fx.local_wt.join("feat.txt").exists());
     }
 
     #[test]
-    fn host_head_mismatch_is_detected_before_going_on() {
+    fn host_head_mismatch_and_truncated_output_are_rejected() {
         let fx = make_fixture("feat-mismatch");
-        let pushed = prepare_and_push_local(
-            &fx.local_wt,
-            &fx.local_repo,
-            "feat-mismatch",
-            "origin",
-            Some("main"),
-            "box",
-            false,
-        )
+        let (_, _, shared) = inspect_shared(&fx, "feat-mismatch");
+        let pushed = prepare_and_push_local(LocalPushParams {
+            local_worktree: &fx.local_wt,
+            local_repo: &fx.local_repo,
+            expected_branch: "feat-mismatch",
+            shared_remote: &shared,
+            machine: "box",
+            approved_wip: None,
+        })
         .unwrap();
 
-        // Forge a mismatched expected commit SHA (e.g. main's commit) to exercise HEAD check.
         let main_sha = run_local_git_ok(&fx.bare, &["rev-parse", "refs/heads/main"])
             .unwrap()
             .trim()
@@ -1759,13 +2578,24 @@ mod tests {
             "feat-mismatch",
             &fake_push,
             None,
+            false,
         )
         .unwrap_err();
         assert!(err.message.contains("does not match pushed commit"), "{}", err.message);
+
+        // Truncated remote output MUST be refused before reconciliation.
+        fx.runner.truncate_next.set(true);
+        let trunc_err =
+            host_worktrees::list_worktrees(&fx.runner, fx.host_repo.to_str().unwrap()).unwrap_err();
+        assert!(trunc_err.contains("truncated"), "{trunc_err}");
     }
 
     #[test]
-    fn no_shared_remote_refused_including_local_path_remotes() {
+    fn no_shared_remote_refused_and_sha256_commits_accepted() {
+        assert!(is_commit_sha(&"a".repeat(40)));
+        assert!(is_commit_sha(&"b".repeat(64)));
+        assert!(!is_commit_sha(&"c".repeat(39)));
+
         let fx = make_fixture("feat-noremote");
         run_sh(&fx.local_repo, "git remote set-url origin /tmp/local-only.git", None);
         let local = inspect_local(&fx.local_wt, &fx.local_repo).unwrap();

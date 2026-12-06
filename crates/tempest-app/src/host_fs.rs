@@ -3685,10 +3685,10 @@ pub(crate) mod test_support {
     pub struct ScratchHost {
         pub client: HcClient,
         pub machine: String,
-        // Both cores are stopped when this is dropped (see `Drop`), before
-        // their directories go.
-        far_core: ScratchCore,
-        local_core: ScratchCore,
+        // Both cores are stopped when this is dropped, before their
+        // directories go: the far one's guard stops the local one first.
+        _far_core: ScratchCore,
+        pub(crate) local_core: ScratchCore,
         /// Optional isolated `$HOME` on the far core (used when tests install
         /// host helpers or write remote runtime files).
         pub far_home: Option<tempfile::TempDir>,
@@ -3719,7 +3719,7 @@ pub(crate) mod test_support {
             let far_home = isolate_home
                 .then(|| tempfile::Builder::new().prefix("hh").tempdir_in("/tmp").unwrap());
             let far_session = format!("t3-far-{name}-{}", std::process::id());
-            let far_core = ScratchCore::watch(&hc, &far_session, far_state.path());
+            let far_core = ScratchCore::watch_far(&hc, &far_session, far_state.path(), &local_core);
             let script = far_state.path().join("link.sh");
             let noted = far_state.path().join("link.pid");
             let home_env = match &far_home {
@@ -3748,7 +3748,7 @@ pub(crate) mod test_support {
             Some(Self {
                 client,
                 machine,
-                far_core,
+                _far_core: far_core,
                 local_core,
                 far_home,
                 _local_state: local_state,
@@ -3774,26 +3774,6 @@ pub(crate) mod test_support {
             }
         }
 
-        /// Stop both cores, in an order that leaves neither running. Stopped
-        /// first, the far core could be started again by a link the local
-        /// core was still making, and outlive the test. So: no new links,
-        /// then the local core (which ends its links), then the last link it
-        /// made, then the far core.
-        fn stop(&self) {
-            let _ = std::fs::write(self.far_state.path().join("link.pid.down"), "");
-            self.local_core.stop();
-            if let Ok(noted) = std::fs::read_to_string(self.far_state.path().join("link.pid"))
-                && let Ok(pid) = noted.trim().parse::<libc::pid_t>()
-            {
-                let deadline = Instant::now() + Duration::from_secs(10);
-                // SAFETY: signal 0 only asks whether the process is there.
-                while unsafe { libc::kill(pid, 0) } == 0 && Instant::now() < deadline {
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-            }
-            self.far_core.stop();
-        }
-
         pub fn far_state_dir(&self) -> &std::path::Path {
             self.far_state.path()
         }
@@ -3808,12 +3788,6 @@ pub(crate) mod test_support {
                 .join("herdr-core")
                 .join(&self.far_session)
                 .join(format!("{}.sock", self.far_session))
-        }
-    }
-
-    impl Drop for ScratchHost {
-        fn drop(&mut self) {
-            self.stop();
         }
     }
 }
@@ -4789,7 +4763,12 @@ mod tests {
         let far2_state = tempfile::Builder::new().prefix("hf2").tempdir_in("/tmp").unwrap();
         let far2_session = format!("t3-far2-remrestore-{}", std::process::id());
         let hc = tempest_hc::find_hc(&std::env::var("PATH").unwrap_or_default()).unwrap();
-        let _far2_core = tempest_hc::ScratchCore::watch(&hc, &far2_session, far2_state.path());
+        let _far2_core = tempest_hc::ScratchCore::watch_far(
+            &hc,
+            &far2_session,
+            far2_state.path(),
+            &host.local_core,
+        );
         let far2_wire_log = far2_state.path().join("far2_wire.log");
         let far2_link = far2_state.path().join("link.sh");
         std::fs::write(

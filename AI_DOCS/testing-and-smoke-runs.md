@@ -40,11 +40,16 @@ machine. What has made it unreliable, and what to do instead:
   makes its own window with `add_window_view` and starts terminals in it
   holds a `ClosesWindows` too (see `terminal_view.rs`).
 - **A herdr-core of a test's own is a `tempest_hc::ScratchCore`**:
-  `ScratchCore::start` for one the test starts, `ScratchCore::watch` for a
-  far core started through a stand-in for ssh. It stops the core when
-  dropped, also when the test panics. Make it after the scratch directory,
-  so it is dropped first: once the directory is gone nothing can reach the
-  core's socket, and it runs on for ever.
+  `ScratchCore::start` for one the test starts, `ScratchCore::watch` for
+  one started some other way. It stops the core when dropped, also when
+  the test panics. Make it after the scratch directory, so it is dropped
+  first: once the directory is gone nothing can reach the core's socket,
+  and it runs on for ever.
+- **A far core (one a local core reaches through a stand-in for ssh) is a
+  `ScratchCore::watch_far(…, &local)`.** Stopped while the local core still
+  runs, it is started again by the local core reconnecting, every time.
+  `watch_far` stops the local core first, waits for the programs it had
+  started (its links) to end, then stops the far core.
 - **Do not wait for a moment you cannot hold.** Polling with `eventually`
   for a state that lasts as long as a short `sleep` misses it on a loaded
   machine. Hold the state open instead, for example with a stand-in agent

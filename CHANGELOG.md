@@ -19,6 +19,8 @@ here. `PORTING.md` has the full account of what was carried over and how.
 
 ### Changed
 
+- **Check for Updates…** now sits directly below **About Tempest** at the top of the **Tempest** menu.
+
 ### Removed
 
 ## [0.34.0] - 2026-12-05

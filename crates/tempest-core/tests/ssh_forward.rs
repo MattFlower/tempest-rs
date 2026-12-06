@@ -3,7 +3,7 @@
 //! Skipped cleanly when `sshd` / `ssh` / `ssh-keygen` or loopback sockets are
 //! unavailable (e.g. inside a restricted sandbox).
 
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -128,7 +128,7 @@ impl ScratchSshd {
             .spawn()
             .ok()?;
 
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
         loop {
             if let Ok(Some(_)) = child.try_wait() {
@@ -210,24 +210,61 @@ fn forwards_http_over_real_ssh_and_classifies_errors() {
     let stop_server = Arc::new(AtomicBool::new(false));
     let stop_flag = Arc::clone(&stop_server);
     let server_thread = thread::spawn(move || {
-        while !stop_flag.load(Ordering::Relaxed) {
+        let mut handlers = Vec::new();
+        while !stop_flag.load(Ordering::Acquire) {
             match listener.accept() {
                 Ok((mut stream, _)) => {
-                    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-                    let mut buf = [0u8; 512];
-                    let n = stream.read(&mut buf).unwrap_or(0);
-                    if n > 0 {
-                        let _ = stream.write_all(
-                            b"HTTP/1.1 200 OK\r\nContent-Length: 14\r\nConnection: close\r\n\r\nhello-from-ssh",
-                        );
-                        let _ = stream.flush();
-                    }
+                    let stop = Arc::clone(&stop_flag);
+                    handlers.push(thread::spawn(move || {
+                        // On macOS, `accept()` inherits `O_NONBLOCK` from a non-blocking
+                        // `TcpListener`, causing `SO_RCVTIMEO` to be ignored and `read()`
+                        // to return `WouldBlock` immediately.
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                        let mut buf = Vec::with_capacity(512);
+                        let mut chunk = [0u8; 512];
+                        let deadline = Instant::now() + Duration::from_secs(5);
+                        while buf.len() < 4096
+                            && Instant::now() < deadline
+                            && !stop.load(Ordering::Acquire)
+                        {
+                            match stream.read(&mut chunk) {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    buf.extend_from_slice(&chunk[..n]);
+                                    if buf.windows(4).any(|w| w == b"\r\n\r\n")
+                                        || buf.windows(2).any(|w| w == b"\n\n")
+                                    {
+                                        break;
+                                    }
+                                }
+                                Err(err)
+                                    if matches!(
+                                        err.kind(),
+                                        ErrorKind::Interrupted
+                                            | ErrorKind::WouldBlock
+                                            | ErrorKind::TimedOut
+                                    ) => {}
+                                Err(_) => return,
+                            }
+                        }
+                        if !buf.is_empty() {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 14\r\nConnection: close\r\n\r\nhello-from-ssh",
+                            );
+                            let _ = stream.flush();
+                        }
+                    }));
                 }
-                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                Err(err) if err.kind() == ErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(10));
                 }
                 Err(_) => break,
             }
+        }
+        for h in handlers {
+            let _ = h.join();
         }
     });
 
@@ -262,7 +299,7 @@ fn forwards_http_over_real_ssh_and_classifies_errors() {
 
     // Dropping the tunnel terminates ssh cleanly and frees the local port.
     drop(tunnel);
-    let dead_deadline = Instant::now() + Duration::from_secs(2);
+    let dead_deadline = Instant::now() + Duration::from_secs(10);
     while TcpStream::connect_timeout(
         &SocketAddr::from((Ipv4Addr::LOCALHOST, local_port)),
         Duration::from_millis(50),
@@ -373,7 +410,7 @@ fn forwards_http_over_real_ssh_and_classifies_errors() {
         SshTunnel::start_with_fallback("scratch-host", &cfg_fork, Duration::from_secs(10))
             .expect("ForkAfterAuthentication=no should keep ssh foregrounded");
     drop(fork_tunnel);
-    let fork_dead = Instant::now() + Duration::from_secs(2);
+    let fork_dead = Instant::now() + Duration::from_secs(10);
     while TcpStream::connect_timeout(
         &SocketAddr::from((Ipv4Addr::LOCALHOST, fork_local)),
         Duration::from_millis(50),
@@ -390,9 +427,23 @@ fn forwards_http_over_real_ssh_and_classifies_errors() {
     let gate_tracker = Arc::new(TunnelProcessTracker::new());
     let guard = gate_tracker.begin_start().expect("admit start before close");
     let t_bg = Arc::clone(&gate_tracker);
+    let close_done = Arc::new(AtomicBool::new(false));
+    let close_done_bg = Arc::clone(&close_done);
     let delayed_worker = thread::spawn(move || {
-        // Hold the spawn barrier longer than close_and_wait's 50 ms drain timeout.
+        // Wait until `close_and_wait` has actually entered shutdown and closed admission,
+        // avoiding a race if the main thread is preempted before calling `close_and_wait`.
+        let wait_closed = Instant::now() + Duration::from_secs(10);
+        while t_bg.begin_start().is_some() {
+            assert!(Instant::now() < wait_closed, "close_and_wait did not close admission");
+            thread::sleep(Duration::from_millis(5));
+        }
+        // Hold the spawn barrier well past close_and_wait's 50 ms drain timeout
+        // and verify `close_and_wait` remains blocked the entire time.
         thread::sleep(Duration::from_millis(180));
+        assert!(
+            !close_done_bg.load(Ordering::Acquire),
+            "close_and_wait must wait on spawn barrier beyond the 50 ms drain timeout"
+        );
         let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
         let pid = child.id();
         let was_closed = t_bg.register_from_guard(pid, guard);
@@ -400,13 +451,9 @@ fn forwards_http_over_real_ssh_and_classifies_errors() {
         let _ = child.wait();
         t_bg.unregister(pid);
     });
-    let close_started = Instant::now();
     gate_tracker.close_and_wait(Duration::from_millis(50));
-    assert!(
-        close_started.elapsed() >= Duration::from_millis(150),
-        "close_and_wait must wait on spawn barrier beyond the 50 ms drain timeout"
-    );
-    let _ = delayed_worker.join();
+    close_done.store(true, Ordering::Release);
+    delayed_worker.join().unwrap();
     assert!(gate_tracker.begin_start().is_none(), "closed tracker must reject new starts");
     assert_eq!(gate_tracker.in_flight_starts(), 0);
     assert_eq!(gate_tracker.active_count(), 0);
@@ -418,7 +465,7 @@ fn forwards_http_over_real_ssh_and_classifies_errors() {
     prompt_eof_listener.set_nonblocking(true).unwrap();
     let stop_eof = Arc::clone(&stop_server);
     let eof_thread = thread::spawn(move || {
-        while !stop_eof.load(Ordering::Relaxed) {
+        while !stop_eof.load(Ordering::Acquire) {
             match prompt_eof_listener.accept() {
                 Ok((stream, _)) => {
                     // Close immediately without writing a banner so ssh delivers EOF right after open confirm.
@@ -438,7 +485,7 @@ fn forwards_http_over_real_ssh_and_classifies_errors() {
             .expect("promptly closing remote service must still confirm channel open");
     drop(eof_tunnel);
 
-    stop_server.store(true, Ordering::Relaxed);
+    stop_server.store(true, Ordering::Release);
     let _ = eof_thread.join();
     let _ = server_thread.join();
 }

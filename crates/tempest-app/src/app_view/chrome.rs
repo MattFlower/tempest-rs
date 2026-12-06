@@ -372,7 +372,7 @@ impl AppView {
                                 window.defer(cx, move |window, cx| {
                                     let _ = view.update(cx, |this, cx| {
                                         if let Some(repo) = repo {
-                                            this.open_repo_settings(repo, window, cx);
+                                            this.open_manage_scripts(repo, window, cx);
                                         }
                                     });
                                 });

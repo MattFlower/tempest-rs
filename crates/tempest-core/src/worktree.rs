@@ -567,6 +567,13 @@ impl WorktreeManager {
             .unwrap_or_default()
     }
 
+    /// Like [`Self::branches`], each saying whether it is local or only on a remote.
+    pub fn branch_options(&self, repo_id: &str) -> Vec<crate::vcs::BranchOption> {
+        self.entry(repo_id)
+            .and_then(|entry| entry.provider.list_branch_options().ok())
+            .unwrap_or_default()
+    }
+
     /// Resolve a base specification for `repo_id` to an exact immutable commit.
     pub fn resolve_base(
         &self,

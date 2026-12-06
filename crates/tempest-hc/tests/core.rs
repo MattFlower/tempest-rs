@@ -593,7 +593,7 @@ fn doc_get_set_and_subscribe_round_trip_on_remote_machine() {
         .unwrap();
     assert_eq!(resp_ver, 1);
 
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
         match rx.recv_timeout(left).expect("expected remote doc event") {

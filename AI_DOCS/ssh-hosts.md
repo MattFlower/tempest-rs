@@ -91,7 +91,8 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   Removing the local repository clears the link.
 - **Making one.** `start_worktree`: if no checkout is known, clone the
   local repository's remote to `~/tempest/repos/<name>` with the host's
-  own git and access (a directory already there is used only if it is a
+  own git and access (or this Mac's keys, when the ssh-agent is forwarded
+  there: see "SSH agent" below) (a directory already there is used only if it is a
   main checkout of the same remote); fetch `origin` (a failure is a
   warning); `git worktree add` under `~/tempest/worktrees/<repo
   slug>/<name>`, a new branch from the remote's default branch, or an
@@ -392,6 +393,70 @@ supervises the user's own `ssh -N -L` to `Machine.target` off the main thread
   TOCTOU window if an alias is externally removed and re-added between
   `machine.list` and `terminal.run`/`machine.exec` requires `herdr-core` to
   accept an `expected_target` or opaque `machine_id` on those RPCs.
+
+## SSH agent (git on the host with this Mac's keys)
+
+A host's own key is often passphrase-protected, and the programs herdr-core
+runs there have no ssh-agent to unlock it, so `git clone`/`fetch`/`push`
+over ssh fail there with `Permission denied (publickey)` (as cloning for a
+new worktree did). The per-host checkbox **Forward SSH agent** in Settings →
+SSH Hosts lets git there use this Mac's agent instead.
+
+| Part | Where | Does |
+| --- | --- | --- |
+| `tempest-core::hosts` | `HostSettings::{forward_agent, forward_agent_target, forward_agent_socket}`, `forward_agent_socket_for`, `set_forward_agent_for`, `revoke_forward_agent_if_target_changed` | The grant: off by default, bound to the exact SSH target like `forwardKeys`, revoked when the target changes, gone with the host; with the path programs there are given. |
+| `tempest-core::port_forward::agent` | `AGENT_LINK_SCRIPT`, `socket_name`, `socket_path`, `build_agent_forward_args`, `AgentTunnel` | The forwarding session and the link it keeps there. |
+| `tempest-app/src/app_view/agent_forwards.rs` | `AppCore::supervise_agent_forwards`, `resolve_agent_socket`, `allow_agent_forward`, `disallow_agent_forward` | One session per allowed, connected, ssh-reached (not `via`) host, checked on every machine-list tick (3 s), started again when it ends (at once, then backing off to 5 min), stopped when turned off, when the host goes, and whenever herdr-core cannot be asked for its machines (`machines_verified`). The `ssh` processes are in `port_forward_tracker`, so quitting ends them. |
+| `tempest-app/src/host_fs.rs` | `set_agent_socket`, `agent_socket`, `agent_env` | Process-wide map of machine → path there, kept in step with the settings by the supervisor, read where git or a terminal starts on a host. |
+
+- **OpenSSH's own forwarding, not a socket tunnel.** The session is
+  `ssh -T -o ForwardAgent=<SSH_AUTH_SOCK here> -o ClearAllForwardings=yes
+  -o RemoteCommand=none … -- <target> "/bin/sh -c '<AGENT_LINK_SCRIPT>'
+  tempest-agent <path>"`. A raw `-R` of the agent socket would hide from
+  the agent that requests come from a forwarded session, losing the
+  restrictions OpenSSH's agent applies to those (`session-bind`, refusing
+  remote PKCS#11/FIDO provider loads). `ClearAllForwardings` keeps the
+  user's `LocalForward`/`RemoteForward`/`DynamicForward` from ssh_config
+  out of this session.
+- **The link.** sshd makes the session's agent socket at a path of its
+  own; the script points the fixed path at it (`ln -s` to a temporary name,
+  then `mv -f`), prints `TEMPEST-AGENT-READY` (`TEMPEST-AGENT-NONE` if sshd
+  gave the session no agent: `AllowAgentForwarding`), and waits on its
+  input. Tempest holds the session's stdin open; closing it (stop, quit,
+  crash) ends `cat`, and the script removes the link if it still points at
+  its own socket, so a newer session's link is left alone. Anything at the
+  path that is not a link or socket is refused, never removed.
+- **The path** is `~/.local/share/tempest/ssh-agent/<client id>-<hash of
+  machine name>.sock`, in a directory made `0700`: one per installation
+  and machine name, so two names for the same account never take each
+  other's link. It is worked out when the setting is turned on (the host
+  is asked for `$HOME`; the client id is made then if hosts were only ever
+  added with `hc machine add`) and kept in `hosts.json`, so terminals
+  started before the session is up, including at startup, are given it.
+  Only plain characters are allowed in it (it goes into a remote command).
+- **Who is given it**: `HcRunner` (clone, fetch, worktree add for new
+  worktrees, and the repository sync), `RemoteGit` (the Git view's fetch,
+  pull and push), and terminals and agents started by `host_terminal_for`
+  (not editor tabs). Terminals already running when it is turned on do not
+  get it. The variable is a path only; no key leaves this Mac.
+- **Starts and stops.** Each start has a cancel flag, set when its entry is
+  dropped (turned off, host gone, unverified, replaced); the start checks it
+  while waiting and puts its tunnel in `agent_tunnels` only under the lock
+  and only if not cancelled, and stops find tunnels by generation, so a
+  turned-off forward never comes up late and an old start never replaces a
+  new one.
+- **Trust**: while the session runs, anyone with root on the host can use
+  the agent. The confirmation says so.
+- **Testing**: `agent_forwards::tests` runs it against a scratch host with a
+  fake `ssh` (`AppCore::agent_forward_ssh`) that runs the session's command
+  locally with the scratch home and a stand-in agent socket, and a fake
+  agent path (`agent_forward_local`), so it never touches `SSH_AUTH_SOCK` or
+  the real home. A scratch host reached through `--via` has no ssh target,
+  so the test gives the machine one.
+- A clone refused with `Permission denied (publickey)` gets a hint in the
+  New Worktree dialog (`host_repos::agent_hint`): turn the setting on, why
+  the forward is not running, or, for a `via` host, set up credentials
+  there.
 
 ## What comes back from a host is not trusted with this machine
 

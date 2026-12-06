@@ -7,7 +7,6 @@
 //! that the local agent stayed idle, and keeping the local worktree marked as moved with a
 //! one-click jump to the host folder.
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -96,7 +95,14 @@ impl HostRunner for BoundHcRunner {
         let out = self
             .host
             .client()
-            .exec_argv(Some(&self.binding.machine), argv, cwd, &BTreeMap::new(), None, within)
+            .exec_argv(
+                Some(&self.binding.machine),
+                argv,
+                cwd,
+                &host_fs::agent_env(&self.binding.machine),
+                None,
+                within,
+            )
             .map_err(|error| host_fs::hc_error(&self.binding.machine, error))?;
         let stdout_lossy = std::str::from_utf8(&out.stdout).is_err();
         Ok(RunOutput {
@@ -2021,6 +2027,7 @@ fn describe_push(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
     use std::os::unix::fs::PermissionsExt;
 
     use gpui_kit::TestAppContext;

@@ -8,6 +8,7 @@
 //! worktrees never restarts one; a terminal that is not rendered costs
 //! parsing only.
 
+mod agent_forwards;
 mod agents;
 mod browser;
 mod chrome;

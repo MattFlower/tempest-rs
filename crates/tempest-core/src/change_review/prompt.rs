@@ -174,6 +174,43 @@ pub fn review_prompt(scope: &ChangeScope, request: Option<&str>) -> String {
     prompt
 }
 
+/// What the focused pass is asked: only to get past the filters the change
+/// adds and to find an output that skips one. The wording is the one
+/// measured (AI_DOCS/change-review.md); it is given no diff and no request,
+/// and reads the change itself.
+pub fn focused_prompt(scope: &ChangeScope) -> String {
+    let base = &scope.base[..scope.base.len().min(12)];
+    format!(
+        "You are doing one focused pass over a code change, not a general review. \
+         The change is everything in this worktree since it left `{}` at commit {base}, committed or not: `git diff {base}` shows it, and `git show {base}:<path>` shows a file as it was before. \
+         Read only: do not modify files, run tests or run builds.\n\n{FOCUSED}",
+        scope.base_name
+    )
+}
+
+const FOCUSED: &str = r#"Look for exactly two things the change adds or alters:
+
+A. A filter: any code meant to stop, hide, redact, sanitise, validate, classify, match, truncate or strip something.
+B. An output path: any code that returns, prints, logs, stores, sends or displays data, to a user, an agent, a file, an API response or another process.
+
+If the change has neither, answer with an empty findings list.
+
+For each filter, first state in one sentence what it must stop. Then act as someone trying to get past it, and try to construct concrete inputs that do. Work through these, in the actual code:
+- the same value in another form: escaped, encoded, quoted, wrapped in formatting or control sequences, different case;
+- a value that is short, partial, or embedded inside other text;
+- a value split across a boundary: chunks of a stream, lines, separate streams, separate calls, a size limit;
+- order of operations: anything cut, joined, transformed or decoded before or after the filter runs;
+- state the filter keeps between calls, and what happens to it at limits and at the end of input;
+- inputs the filter's pattern was not written for but real tools produce.
+
+For each output path, list every field or piece of text it emits, trace where each comes from, and check whether any of it can carry a value that other paths in this codebase pass through a filter (privacy, redaction, credentials, untrusted text) which this path skips or applies too late. Find how the existing paths do it and compare.
+
+Report a finding only when you have a concrete input or stored value and have traced the code that shows the wrong result. Do not report general concerns, style, missing tests, or anything outside A and B.
+
+Answer with one JSON object and nothing else:
+{"filters":["what each filter must stop"],"outputs":["each output path examined"],"findings":[{"title":"","file":"","line":0,"input":"the concrete input or stored value","trace":"file:line steps showing it gets through","consequence":""}]}
+"#;
+
 /// What the checker is asked about a batch of findings: three questions
 /// of fact each. The wording is the one measured on Limitless's dev cases
 /// (AI_DOCS/change-review.md); where a finding goes is worked out from

@@ -91,6 +91,19 @@ withhold a finding without quoting something written.
 
 ## Reviewers
 
+Beside the two reviewers, **where Codex is one of them, Codex makes a
+focused pass** (`prompt::focused_prompt`): find each filter the change adds
+or alters and construct inputs that get past it; find each output path and
+check whether it skips a filter other paths apply. It is given no diff and
+no request. General review, by every reviewer measured, missed those defects
+(a secret in another form, text cut before it is filtered, a new output that
+skips redaction); this pass, by Codex, found five of eight that nobody had
+found, and by Claude none, which is why only Codex runs it. Its findings
+join Codex's own (so the other reviewer's can pair with them), are rated
+major whatever the input takes (`RawFinding::focused`), must still be tied
+to the change, and go through the check like any other. It may repeat a
+finding Codex's general review also made; the two are not merged.
+
 Claude and Codex when both are installed, else the one there is, twice.
 Antigravity reviews only when named (`--agent antigravity`): headless, it
 runs in its plan mode with a short list of shell commands allowed, and `git`

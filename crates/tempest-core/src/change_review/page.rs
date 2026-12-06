@@ -99,6 +99,17 @@ pub fn written_at(check: &Check) -> String {
     }
 }
 
+/// The reviewers by name, and the focused pass when it ran.
+pub fn reviewers_line(report: &ReviewReport, reviewers: &[String]) -> String {
+    let named = reviewers.join(", ");
+    match &report.focused {
+        Some(run) if run.error.is_none() => {
+            format!("{named}; {} also tried to get past the change's filters", run.agent)
+        }
+        _ => named,
+    }
+}
+
 /// What the two lists are, as both the page and the command line say it.
 pub const FIX: &str = "Each of these holds, comes from this change, and nothing written says the behaviour is meant. Fix what each describes and no more.";
 pub const ASK: &str = "Each of these holds and comes from this change, but something written says the behaviour is meant, or it is a defect only under one reading of what was asked for. Whether to change it is the author's decision, not one to make while fixing.";
@@ -121,7 +132,7 @@ pub fn report_markdown(report: &ReviewReport) -> String {
         report.deletions,
         report.base_name.replace('`', "'"),
         short(&report.base),
-        reviewers.join(", "),
+        reviewers_line(report, &reviewers),
     );
     let fix: Vec<&Finding> = report.in_tier(Tier::Fix).collect();
     let ask: Vec<&Finding> = report.in_tier(Tier::Ask).collect();

@@ -483,7 +483,7 @@ pub fn change_review(report: &ReviewReport, all: bool) -> String {
             report.base_name,
             short(&report.base)
         ),
-        format!("Reviewers: {}", reviewers.join(", ")),
+        format!("Reviewers: {}", page::reviewers_line(report, &reviewers)),
     ];
     let fix: Vec<&Finding> = report.in_tier(Tier::Fix).collect();
     let ask: Vec<&Finding> = report.in_tier(Tier::Ask).collect();

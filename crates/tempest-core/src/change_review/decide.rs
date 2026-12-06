@@ -172,6 +172,11 @@ fn severity(
 ) -> (Severity, Option<String>) {
     use Consequence::*;
     let trigger_free = |severity| (severity, None);
+    // An input traced past a filter is not rated by how odd the input is:
+    // getting past it is what the pass was asked for. The check decides.
+    if raw.focused {
+        return trigger_free(Severity::Major);
+    }
     let class = match raw.consequence {
         DataLoss | SecretLeak | BoundaryBreak | Outage => Severity::Blocker,
         Crash | WrongResult | SilentFailure | LostWork | BypassableCheck | CompatBreak => {

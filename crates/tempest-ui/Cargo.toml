@@ -23,6 +23,7 @@ tempest-core = { path = "../tempest-core" }
 tempest-history = { path = "../tempest-history" }
 tempest-host-fs = { path = "../tempest-host-fs" }
 tempest-lsp = { path = "../tempest-lsp" }
+uuid = { version = "1.29.3", features = ["v4"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"

@@ -7870,6 +7870,7 @@ dependencies = [
  "tempest-host-fs",
  "tempest-lsp",
  "tempfile",
+ "uuid",
 ]
 
 [[package]]

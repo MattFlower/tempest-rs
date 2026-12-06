@@ -995,7 +995,8 @@ impl AppCore {
                 let machine = handover.binding.machine.clone();
                 let agent_name = handover.agent_name;
                 let has_local = handover.local_agent_terminal_id.is_some();
-                let is_fallback_handoff = handover.fallback_on_failure.is_some();
+                let is_fallback_handoff = handover.fallback_on_failure.take().is_some();
+                handover.fallback_handoff_prompt = None;
                 let warnings = handover.warnings.clone();
                 core.release_move_in_flight(&local_wt, &move_id);
                 if is_fallback_handoff
@@ -1062,8 +1063,12 @@ impl AppCore {
             return;
         }
 
-        // Persist `agent_carry = "handoff"` ONLY once an explicit hand-off fallback confirms readiness.
-        if handover.fallback_on_failure.is_some()
+        // Persist `agent_carry = "handoff"` ONLY once an explicit hand-off fallback confirms readiness,
+        // and clear any failure-fallback payloads so a later exit after readiness is never treated
+        // as a startup failure.
+        let is_fallback_handoff = handover.fallback_on_failure.take().is_some();
+        handover.fallback_handoff_prompt = None;
+        if is_fallback_handoff
             && let Some(mut rec) = self.moved_worktrees.get(&handover.local_worktree).cloned()
             && rec.host_worktree_path().as_deref() == Some(handover.host_worktree.as_str())
         {
@@ -1163,8 +1168,12 @@ impl AppCore {
         }
     }
 
-    /// Called if the newly launched host agent terminal exits before positive readiness
-    /// (for example `/bin/sh` exiting 127 when the agent CLI is not installed on the host).
+    /// Called if the newly launched host agent terminal exits.
+    /// Before readiness/settle (`!awaiting_confirmation`), an exit (for example `/bin/sh` exiting
+    /// 127 when the agent CLI is not installed) is a startup failure; AFTER readiness/settle
+    /// (`awaiting_confirmation == true`), the handover was only kept pending for manual
+    /// "Stop Local Agent" confirmation, so a later normal host exit simply retires that pending
+    /// confirmation without touching the completed host tab, `agent_carry`, or fallback state.
     pub(super) fn on_pending_move_handover_exited(
         &mut self,
         worktree_path: &str,
@@ -1172,11 +1181,17 @@ impl AppCore {
         code: Option<u32>,
         cx: &mut Context<Self>,
     ) {
-        let matches = self
+        let Some(awaiting_confirmation) = self
             .pending_move_handovers
             .get(terminal_id)
-            .is_some_and(|p| p.host_worktree == worktree_path);
-        if !matches {
+            .filter(|p| p.host_worktree == worktree_path)
+            .map(|p| p.awaiting_confirmation)
+        else {
+            return;
+        };
+        if awaiting_confirmation {
+            self.pending_move_handovers.remove(terminal_id);
+            cx.notify();
             return;
         }
         let reason = match code {
@@ -1188,7 +1203,9 @@ impl AppCore {
 
     /// Called if starting the host agent fails, exits early, or its tab is closed before ready.
     /// Leaves the local agent running, releases ONLY the matching `move_id` reservation, and
-    /// reports clearly.
+    /// reports clearly. If the handover already reached confirmed readiness / hookless settle
+    /// (`awaiting_confirmation == true`), simply retires the pending manual-stop entry without
+    /// treating it as a startup failure.
     pub(super) fn fail_pending_move_handover(
         &mut self,
         worktree_path: &str,
@@ -1206,6 +1223,11 @@ impl AppCore {
         let Some(handover) = self.pending_move_handovers.remove(terminal_id) else {
             return;
         };
+        if handover.awaiting_confirmation {
+            self.release_move_in_flight(&handover.local_worktree, &handover.move_id);
+            cx.notify();
+            return;
+        }
         self.first_prompts.remove(&(worktree_path.to_owned(), terminal_id.to_owned()));
         self.release_move_in_flight(&handover.local_worktree, &handover.move_id);
 
@@ -2449,7 +2471,7 @@ impl AppView {
                 })
                 .await;
 
-            let dispatched = core_handle.update(cx, |core, cx| -> Result<String, String> {
+            let dispatched = core_handle.update(cx, |core, cx| -> Result<(String, String), String> {
                 if let Err(err) = check {
                     core.release_move_in_flight(&fb.local_worktree, &move_id);
                     core.show_notice(
@@ -2540,7 +2562,7 @@ impl AppView {
                 }
                 core.pending_move_handovers.insert(host_term_id.clone(), handover);
                 core.latest_move_handover
-                    .insert(local_wt, (move_id.clone(), Some(host_term_id)));
+                    .insert(local_wt, (move_id.clone(), Some(host_term_id.clone())));
                 let tree = core.trees.get(&host_wt).cloned().unwrap_or_else(|| {
                     tempest_core::pane::PaneNode::Leaf(tempest_core::pane::Pane::new(Some(
                         tab.clone(),
@@ -2567,19 +2589,55 @@ impl AppView {
                     cx,
                 );
                 cx.notify();
-                Ok(host_wt)
+                Ok((host_wt, host_term_id))
             });
 
-            let _ = this.update_in(cx, |this, window, cx| match dispatched {
-                Ok(host_wt) => {
-                    this.select_worktree(&host_wt, window, cx);
-                    cx.notify();
+            match dispatched {
+                Ok((host_wt, launched_term_id)) => {
+                    let selected_in_origin = this
+                        .update_in(cx, |this, window, cx| {
+                            this.select_worktree(&host_wt, window, cx);
+                            cx.notify();
+                        })
+                        .is_ok();
+                    // If the initiating window closed during the off-thread checkout check,
+                    // route selection to a surviving window (or fail & reinstate cleanly if
+                    // no windows survive at all).
+                    if !selected_in_origin {
+                        let survivor = core_handle.read_with(cx, |core, _| {
+                            core.windows
+                                .iter()
+                                .find(|w| !w.detached)
+                                .or_else(|| core.windows.first())
+                                .map(|w| (w.handle, w.view.clone()))
+                        });
+                        if let Some((handle, view)) = survivor {
+                            let target_wt = host_wt.clone();
+                            let _ = handle.update(cx, |_, win, cx| {
+                                let _ = view.update(cx, |app, cx| {
+                                    app.select_worktree(&target_wt, win, cx);
+                                    cx.notify();
+                                });
+                            });
+                        } else {
+                            core_handle.update(cx, |core, cx| {
+                                core.fail_pending_move_handover(
+                                    &host_wt,
+                                    &launched_term_id,
+                                    "no open window remained to start the host agent".to_owned(),
+                                    cx,
+                                );
+                            });
+                        }
+                    }
                 }
                 Err(err) => {
-                    this.notice = Some(err);
-                    cx.notify();
+                    let _ = this.update_in(cx, |this, _window, cx| {
+                        this.notice = Some(err);
+                        cx.notify();
+                    });
                 }
-            });
+            }
         })
         .detach();
     }
@@ -4985,6 +5043,47 @@ mod tests {
                 "confirmed fallback must persist agent_carry = handoff"
             );
             assert!(core.failed_exact_resume_fallback_for(&feat_dest).is_none());
+            // Because `local_keep_id` has no `hosted` entry (unverified local status), the
+            // confirmed fallback remains pending strictly for manual local-stop confirmation.
+            assert!(
+                core.pending_move_handovers
+                    .get(&fb_term_id_2)
+                    .is_some_and(|h| h.awaiting_confirmation),
+                "expected confirmed fallback to stay awaiting manual local-stop confirmation"
+            );
+        });
+        // P2 verification: a later normal host exit AFTER readiness while manual local-stop
+        // confirmation is pending MUST NOT retire the completed host tab, MUST NOT reinstate
+        // the old fallback button, and MUST keep `agent_carry == Some("handoff")`!
+        view.update_in(cx, |app, _, cx| {
+            app.core.update(cx, |core, cx| {
+                core.on_pending_move_handover_exited(
+                    &expected_host_wt_c,
+                    &fb_term_id_2,
+                    Some(0),
+                    cx,
+                );
+            });
+        });
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            assert!(
+                !core.pending_move_handovers.contains_key(&fb_term_id_2),
+                "normal exit after readiness must retire the pending manual-stop entry"
+            );
+            assert!(
+                core.locate_terminal_in_any(&expected_host_wt_c, &fb_term_id_2).is_some(),
+                "normal exit after readiness must NOT retire the completed host tab"
+            );
+            assert_eq!(
+                core.moved_worktrees.get(&feat_dest).and_then(|r| r.agent_carry.as_deref()),
+                Some("handoff"),
+                "normal exit after readiness must keep agent_carry = handoff"
+            );
+            assert!(
+                core.failed_exact_resume_fallback_for(&feat_dest).is_none(),
+                "normal exit after readiness must NOT reinstate the old fallback button"
+            );
         });
     }
 }

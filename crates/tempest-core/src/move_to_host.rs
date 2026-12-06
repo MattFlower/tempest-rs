@@ -2143,8 +2143,50 @@ fn verify_host_branch_and_head(
     Ok(())
 }
 
-/// Verify before dispatching a delayed explicit hand-off fallback that `host_worktree_path`
-/// is STILL a registered worktree of `host_repo` on `expected_branch` at `expected_commit`.
+fn host_canonical_dir(runner: &dyn HostRunner, dir: &str) -> Result<String, String> {
+    let out = runner.run(&["/bin/sh", "-c", "cd -P -- \"$1\" && pwd -P", "_", dir], None, QUICK)?;
+    if !out.succeeded() {
+        return Err(format!("Could not resolve directory {dir}: {}", out.reason()));
+    }
+    out.require_complete_utf8("pwd -P")?;
+    let resolved = out.stdout.trim().trim_end_matches('/').to_owned();
+    if !is_safe_remote_abs_path(&resolved) {
+        return Err(format!("Unexpected canonical directory '{resolved}' for {dir}"));
+    }
+    Ok(resolved)
+}
+
+fn host_canonical_git_dir(
+    runner: &dyn HostRunner,
+    dir: &str,
+    flag: &str,
+) -> Result<String, String> {
+    let out = runner.run(
+        &[
+            "/bin/sh",
+            "-c",
+            "p=$(git rev-parse --path-format=absolute \"$1\" 2>/dev/null) || p=$(git rev-parse \"$1\") && cd -P -- \"$p\" && pwd -P",
+            "_",
+            flag,
+        ],
+        Some(dir),
+        QUICK,
+    )?;
+    if !out.succeeded() {
+        return Err(format!("Could not resolve git {flag} in {dir}: {}", out.reason()));
+    }
+    out.require_complete_utf8(flag)?;
+    let resolved = out.stdout.trim().trim_end_matches('/').to_owned();
+    if !is_safe_remote_abs_path(&resolved) {
+        return Err(format!("Unexpected git {flag} path '{resolved}' in {dir}"));
+    }
+    Ok(resolved)
+}
+
+/// Verify before dispatching a delayed explicit hand-off fallback that the live directory at
+/// `host_worktree_path` STILL belongs to `host_repo` (matching canonical `git-common-dir`,
+/// top-level worktree root, and linked worktree `gitdir` registration) AND is still on
+/// `expected_branch` at `expected_commit`.
 pub fn verify_host_worktree_for_fallback(
     runner: &dyn HostRunner,
     host_repo: &str,
@@ -2159,6 +2201,54 @@ pub fn verify_host_worktree_for_fallback(
         return Err(format!(
             "Host worktree {host_worktree_path} is no longer a registered checkout of {host_repo}; refusing to start hand-off fallback."
         ));
+    }
+    let repo_common = host_canonical_git_dir(runner, host_repo, "--git-common-dir")?;
+    let canon_wt = host_canonical_dir(runner, host_worktree_path)?;
+    let live_toplevel = host_canonical_git_dir(runner, host_worktree_path, "--show-toplevel")?;
+    if live_toplevel != canon_wt {
+        return Err(format!(
+            "Directory {host_worktree_path} is no longer the root of its Git worktree; refusing to start hand-off fallback."
+        ));
+    }
+    let live_common = host_canonical_git_dir(runner, host_worktree_path, "--git-common-dir")?;
+    if live_common != repo_common {
+        return Err(format!(
+            "Directory {host_worktree_path} now belongs to a different Git repository than {host_repo}; refusing to start hand-off fallback."
+        ));
+    }
+    let live_git_dir = host_canonical_git_dir(runner, host_worktree_path, "--git-dir")?;
+    if live_git_dir != repo_common {
+        let worktrees_prefix = format!("{repo_common}/worktrees/");
+        if !live_git_dir.starts_with(&worktrees_prefix) {
+            return Err(format!(
+                "Worktree gitdir for {host_worktree_path} is not registered under {host_repo}; refusing to start hand-off fallback."
+            ));
+        }
+        let gitdir_file = format!("{live_git_dir}/gitdir");
+        let gd_out = runner.run(
+            &[
+                "/bin/sh",
+                "-c",
+                "target=$(cat -- \"$1\") && d=$(dirname -- \"$target\") && cd -P -- \"$d\" && pwd -P",
+                "_",
+                &gitdir_file,
+            ],
+            None,
+            QUICK,
+        )?;
+        if !gd_out.succeeded() {
+            return Err(format!(
+                "Could not verify worktree registration for {host_worktree_path}: {}",
+                gd_out.reason()
+            ));
+        }
+        gd_out.require_complete_utf8("worktree gitdir")?;
+        let registered_root = gd_out.stdout.trim().trim_end_matches('/');
+        if registered_root != canon_wt {
+            return Err(format!(
+                "Worktree registration at {host_worktree_path} no longer matches {host_repo}; refusing to start hand-off fallback."
+            ));
+        }
     }
     verify_host_branch_and_head(runner, host_worktree_path, expected_branch, expected_commit)
 }
@@ -2861,33 +2951,24 @@ def publish_no_clobber(leaf_fd, tmp_name, tmp_dev, tmp_ino, filename, want_sha):
         die(18 if e.errno in (errno.ELOOP, errno.ENOTDIR, errno.EISDIR) else 1, str(e))
 
     # Verify the published destination inode AND content on an opened non-following FD
-    # BEFORE unlinking our staged temp file or reporting success.
+    # BEFORE unlinking our staged temp file or reporting success. Once `os.link` succeeds,
+    # NEVER unlink `filename` by name (a concurrent writer could replace it atomically);
+    # route ANY post-link verification mismatch or OSError through exit 44 (uncertain final).
     try:
         dfd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=leaf_fd)
     except OSError as e:
         safe_unlink_owned(leaf_fd, tmp_name, tmp_dev, tmp_ino)
         die(44, str(e))
     try:
-        dst = os.fstat(dfd)
-        bad_id = (not stat.S_ISREG(dst.st_mode)) or (dst.st_dev, dst.st_ino) != (tmp_dev, tmp_ino)
-        bad_sha = (not bad_id) and (sha256_fd(dfd) != want_sha)
-        if bad_id or bad_sha:
-            # If `tmp_name` still points to the exact inode we just linked into `filename`,
-            # roll back our newly created link so retries are not blocked by a substituted file.
-            rolled_back = False
-            try:
-                st_tmp_now = os.lstat(tmp_name, dir_fd=leaf_fd)
-                if stat.S_ISREG(dst.st_mode) and (st_tmp_now.st_dev, st_tmp_now.st_ino) == (dst.st_dev, dst.st_ino):
-                    st_dst_now = os.lstat(filename, dir_fd=leaf_fd)
-                    if (st_dst_now.st_dev, st_dst_now.st_ino) == (dst.st_dev, dst.st_ino):
-                        os.unlink(filename, dir_fd=leaf_fd)
-                        rolled_back = True
-            except OSError:
-                pass
-            if rolled_back:
-                die(18, "staged temp file was substituted during publication; rolled back link")
-            die(44, "published destination failed verification; destination state is uncertain")
-        os.fchmod(dfd, 0o600)
+        try:
+            dst = os.fstat(dfd)
+            if not stat.S_ISREG(dst.st_mode) or (dst.st_dev, dst.st_ino) != (tmp_dev, tmp_ino):
+                die(44, "published destination identity mismatch; destination state is uncertain")
+            if sha256_fd(dfd) != want_sha:
+                die(44, "published destination sha256 mismatch; destination state is uncertain")
+            os.fchmod(dfd, 0o600)
+        except OSError as e:
+            die(44, str(e))
     finally:
         os.close(dfd)
         safe_unlink_owned(leaf_fd, tmp_name, tmp_dev, tmp_ino)
@@ -5050,9 +5131,9 @@ mod tests {
         assert_eq!(fs::read(&target.full_path).unwrap(), payload);
         fs::remove_file(&target.full_path).unwrap();
 
-        // Direct test of `publish_no_clobber` post-link mismatch rollback: if `os.link` links a
-        // substituted inode into `filename` (bypassing pre-link lstat), the helper rolls back
-        // `filename` so the final directory has NO polluted session file!
+        // Direct test of `publish_no_clobber` post-link mismatch AND post-link OSError:
+        // once `os.link` succeeds, the helper MUST NEVER unlink `filename` by name; it MUST
+        // preserve `filename` untouched and exit 44 (uncertain final)!
         let probe_script = format!(
             "{}\n",
             REMOTE_TRANSCRIPT_HELPER_PY.replace(
@@ -5062,7 +5143,6 @@ mod tests {
         );
         let evil_tmp = ".tempest-tx-postlink0000000000000000";
         fs::write(leaf_dir.join(evil_tmp), b"wrong-inode-payload").unwrap();
-        // Run `publish_no_clobber` directly via python3 exec on our modified source with a mismatched (0, 0) expected inode!
         let rb_runner = "import os, sys\nns = {}\nsrc = sys.argv[1]\nsrc = src.split('\\ncmd = sys.argv[1]')[0]\nexec(src, ns)\nleaf = ns['open_dir_chain'](sys.argv[2], sys.argv[3], False)\ntry:\n    ns['publish_no_clobber'](leaf, sys.argv[4], 0, 0, sys.argv[5], sys.argv[6])\nfinally:\n    os.close(leaf)\n";
         let rb_status = Command::new("python3")
             .args([
@@ -5079,26 +5159,72 @@ mod tests {
             .unwrap();
         assert_eq!(
             rb_status.status.code(),
-            Some(18),
-            "{:?}",
+            Some(44),
+            "post-link mismatch must exit 44 (uncertain final), got {:?}",
             String::from_utf8_lossy(&rb_status.stderr)
         );
-        assert!(
-            !Path::new(&target.full_path).exists(),
-            "post-link mismatch must roll back our newly created hardlink from the final directory"
+        assert_eq!(
+            fs::read(&target.full_path).unwrap(),
+            b"wrong-inode-payload",
+            "post-link mismatch must preserve final pathname untouched rather than unlinking by name"
         );
+        let _ = fs::remove_file(&target.full_path);
         let _ = fs::remove_file(leaf_dir.join(evil_tmp));
 
-        // Exit 44 (uncertain post-link verification when destination was replaced again) MUST
-        // record `final_uncertain = true` and surface the uncertain state!
+        // Direct test of post-link OSError (e.g. fchmod failure after link succeeded): MUST exit 44!
+        let fchmod_fail_runner = "import os, sys\nns = {}\nsrc = sys.argv[1]\nsrc = src.split('\\ncmd = sys.argv[1]')[0]\nexec(src, ns)\norig_fchmod = os.fchmod\ndef boom(fd, mode):\n    raise OSError(5, 'EIO')\nos.fchmod = boom\nleaf = ns['open_dir_chain'](sys.argv[2], sys.argv[3], False)\ntry:\n    st = os.lstat(sys.argv[4], dir_fd=leaf)\n    ns['publish_no_clobber'](leaf, sys.argv[4], st.st_dev, st.st_ino, sys.argv[5], sys.argv[6])\nfinally:\n    os.fchmod = orig_fchmod\n    os.close(leaf)\n";
+        let eio_tmp = ".tempest-tx-posteio0000000000000000";
+        fs::write(leaf_dir.join(eio_tmp), payload).unwrap();
+        let eio_status = Command::new("python3")
+            .args([
+                "-c",
+                fchmod_fail_runner,
+                REMOTE_TRANSCRIPT_HELPER_PY,
+                &target.remote_home,
+                &target.rel_dir,
+                eio_tmp,
+                &target.filename,
+                &sha256_hex(payload),
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            eio_status.status.code(),
+            Some(44),
+            "post-link OSError must exit 44 (uncertain final), got {:?}",
+            String::from_utf8_lossy(&eio_status.stderr)
+        );
+        let _ = fs::remove_file(&target.full_path);
+        let _ = fs::remove_file(leaf_dir.join(eio_tmp));
+
+        // Exit 44 (uncertain post-link verification) MUST record `final_uncertain = true`
+        // for BOTH single-shot and multi-chunk publication!
         struct Exit44Runner;
         impl HostRunner for Exit44Runner {
             fn run(
                 &self,
-                _argv: &[&str],
+                argv: &[&str],
                 _cwd: Option<&str>,
                 _within: Duration,
             ) -> Result<host_worktrees::RunOutput, String> {
+                if argv.get(3) == Some(&"init") {
+                    return Ok(host_worktrees::RunOutput {
+                        code: Some(0),
+                        stdout: "1:1\n1:2\n".to_owned(),
+                        stderr: String::new(),
+                        truncated: false,
+                        stdout_lossy: false,
+                    });
+                }
+                if argv.get(3) == Some(&"commit") {
+                    return Ok(host_worktrees::RunOutput {
+                        code: Some(44),
+                        stdout: String::new(),
+                        stderr: "published destination failed verification".to_owned(),
+                        truncated: false,
+                        stdout_lossy: false,
+                    });
+                }
                 Ok(host_worktrees::RunOutput {
                     code: Some(0),
                     stdout: String::new(),
@@ -5109,25 +5235,92 @@ mod tests {
             }
             fn run_with_stdin(
                 &self,
-                _argv: &[&str],
+                argv: &[&str],
                 _cwd: Option<&str>,
                 _stdin: &[u8],
                 _within: Duration,
             ) -> Result<host_worktrees::RunOutput, String> {
+                let code = if argv.get(3) == Some(&"put-single") { Some(44) } else { Some(0) };
                 Ok(host_worktrees::RunOutput {
-                    code: Some(44),
+                    code,
                     stdout: String::new(),
-                    stderr: "published destination failed verification".to_owned(),
+                    stderr: if code == Some(44) {
+                        "published destination failed verification".to_owned()
+                    } else {
+                        String::new()
+                    },
                     truncated: false,
                     stdout_lossy: false,
                 })
             }
         }
-        let err44 =
+        let err44_single =
             upload_transcript_to_host_with_chunk_size(&Exit44Runner, &target, payload, 4096)
                 .unwrap_err();
-        assert!(err44.message.contains("uncertain"), "{}", err44.message);
-        let art44 = err44.artifact.expect("exit 44 must record uncertain artifact");
-        assert!(art44.final_uncertain);
+        assert!(err44_single.message.contains("uncertain"), "{}", err44_single.message);
+        assert!(
+            err44_single
+                .artifact
+                .expect("single-shot exit 44 must record artifact")
+                .final_uncertain
+        );
+        let err44_multi =
+            upload_transcript_to_host_with_chunk_size(&Exit44Runner, &target, payload, 16)
+                .unwrap_err();
+        assert!(err44_multi.message.contains("uncertain"), "{}", err44_multi.message);
+        assert!(
+            err44_multi.artifact.expect("multi-chunk exit 44 must record artifact").final_uncertain
+        );
+
+        // 11. `verify_host_worktree_for_fallback` refuses a moved-aside linked worktree replaced
+        //     at its former path by a separate clone of the exact same branch and commit SHA!
+        let real_wt = fx._dir.path().join("host-wt-fallback");
+        run_local_git_ok(
+            &fx.host_repo,
+            &["worktree", "add", "-q", "-b", "feat-sym", real_wt.to_str().unwrap()],
+        )
+        .unwrap();
+        let real_wt_canon = fs::canonicalize(&real_wt).unwrap();
+        let real_wt_str = real_wt_canon.to_string_lossy().into_owned();
+        let host_repo_str = fx.host_repo.to_string_lossy().into_owned();
+        let commit_sha = String::from_utf8(
+            Command::new("git")
+                .current_dir(&real_wt_canon)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_owned();
+        verify_host_worktree_for_fallback(
+            &fx.runner,
+            &host_repo_str,
+            &real_wt_str,
+            "feat-sym",
+            &commit_sha,
+        )
+        .expect("real linked worktree must pass fallback verification");
+        // Move the linked worktree aside and put an unrelated clone of the SAME branch+SHA there!
+        let moved_aside = fx._dir.path().join("host-wt-moved-aside");
+        fs::rename(&real_wt_canon, &moved_aside).unwrap();
+        let clone_status = Command::new("git")
+            .args(["clone", "-q", "-b", "feat-sym", fx.host_repo.to_str().unwrap(), &real_wt_str])
+            .status()
+            .unwrap();
+        assert!(clone_status.success());
+        let spoof_err = verify_host_worktree_for_fallback(
+            &fx.runner,
+            &host_repo_str,
+            &real_wt_str,
+            "feat-sym",
+            &commit_sha,
+        )
+        .unwrap_err();
+        assert!(
+            spoof_err.contains("different Git repository"),
+            "separate clone at former worktree path must be refused, got: {spoof_err}"
+        );
     }
 }

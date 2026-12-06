@@ -815,11 +815,12 @@ impl AppCore {
                     // preparing launch on the host so a rebound alias or removed link never
                     // receives local transcript excerpts.
                     let mut move_binding_check: Option<(String, String, u64)> = None;
-                    if let Some((local_repo, binding)) = self
+                    let mut require_exact_session = false;
+                    if let Some((local_repo, binding, exact_req)) = self
                         .pending_move_handovers
                         .get(id)
                         .filter(|h| h.host_worktree == worktree_path)
-                        .map(|h| (h.local_repo.clone(), h.binding.clone()))
+                        .map(|h| (h.local_repo.clone(), h.binding.clone(), h.require_exact_session))
                     {
                         if let Err(reason) = self.verify_move_host_binding(&local_repo, &binding) {
                             self.launching.remove(&launch_key);
@@ -830,6 +831,7 @@ impl AppCore {
                         }
                         move_binding_check =
                             Some((binding.machine_id, binding.target, binding.launch_epoch));
+                        require_exact_session = exact_req;
                     }
                     let terminal_id = id.to_owned();
                     let tab_id = tab.id.clone();
@@ -945,6 +947,7 @@ impl AppCore {
                                     kind,
                                     resume,
                                     session_id: session_id.as_deref(),
+                                    require_exact_session,
                                     prompt: prompt.as_deref(),
                                     config: &config,
                                     forward_keys,
@@ -4930,6 +4933,7 @@ mod tests {
                 kind: "claude",
                 resume: false,
                 session_id: None,
+                require_exact_session: false,
                 prompt: None,
                 config: &base_cfg,
                 forward_keys: false,
@@ -4996,6 +5000,7 @@ mod tests {
                 kind: "claude",
                 resume: false,
                 session_id: None,
+                require_exact_session: false,
                 prompt: None,
                 config: &base_cfg,
                 forward_keys: false,
@@ -5172,6 +5177,7 @@ mod tests {
                 kind: "claude",
                 resume: true,
                 session_id: Some(want_session),
+                require_exact_session: false,
                 prompt: None,
                 config: &base_cfg,
                 forward_keys: false,
@@ -5197,6 +5203,7 @@ mod tests {
                 kind: "claude",
                 resume: true,
                 session_id: Some("99999999-9999-9999-9999-999999999999"),
+                require_exact_session: false,
                 prompt: None,
                 config: &base_cfg,
                 forward_keys: false,
@@ -5241,6 +5248,7 @@ mod tests {
                 kind: "codex",
                 resume: false,
                 session_id: None,
+                require_exact_session: false,
                 prompt: None,
                 config: &kc_cfg,
                 forward_keys: false,
@@ -5280,6 +5288,7 @@ mod tests {
                 kind: "codex",
                 resume: false,
                 session_id: None,
+                require_exact_session: false,
                 prompt: None,
                 config: &kc_cfg,
                 forward_keys: true,

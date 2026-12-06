@@ -26,7 +26,7 @@ use tempest_core::hosts;
 use tempest_core::move_to_host::{
     self, CreatedHostWorktree, HandoffContext, HostMoveInspect, HostWorktreeSetup,
     LocalMoveInspect, LocalPushParams, LocalPushResult, MoveBlocker, MoveStepError,
-    MovedWorktreeRecord, PushSummary, SharedRemote,
+    MovedWorktreeRecord, PushSummary, RemoteTranscriptArtifact, SharedRemote, TranscriptPrepError,
 };
 use tempest_core::pane::PaneTab;
 use tempest_core::time::{iso8601, now_ms};
@@ -89,6 +89,8 @@ pub(super) struct MoveRecoveryState {
     pub(super) created_host_worktree: Option<CreatedHostWorktree>,
     /// True once a host worktree was created/reused whose prepare script has not yet succeeded.
     pub(super) prepare_incomplete: bool,
+    /// Partial temp file or uncertain finalization left on the host after a transport failure.
+    pub(super) transcript_artifact: Option<RemoteTranscriptArtifact>,
     pub(super) last_error: String,
 }
 
@@ -198,6 +200,9 @@ pub(super) struct PendingMoveHandover {
     pub(super) expect_hooks: bool,
     /// True once `TerminalViewEvent::Started` fired on the host terminal.
     pub(super) started: bool,
+    /// True when this handover used opt-in exact resume and MUST fail closed if the uploaded
+    /// session is missing on the host (never silently downgrading to a fresh session).
+    pub(super) require_exact_session: bool,
     /// True when automatic local-agent stop was deferred (hookless host OR unverified/hookless
     /// local agent), exposing an explicit "Stop Local Agent" action tied to this terminal ID.
     pub(super) awaiting_confirmation: bool,
@@ -221,6 +226,8 @@ pub(super) struct ExactResumeOffer {
     pub(super) expected_root: PathBuf,
     pub(super) local_transcript: PathBuf,
     pub(super) transcript_bytes: u64,
+    /// SHA-256 of the approved local transcript bytes captured at preflight.
+    pub(super) transcript_sha256: String,
 }
 
 /// Agent detected in the local worktree to carry on to the host.
@@ -413,33 +420,37 @@ fn inspect_local_agent(
         match kind {
             PaneTabKind::Claude => {
                 let claude_dir = home.join(".claude");
-                if let Some((path, bytes)) =
+                if let Some(snap) =
                     move_to_host::find_local_claude_transcript(&claude_dir, local_worktree, sid)
                 {
-                    if let Ok(msgs) = tempest_history::claude::parse_file(&path) {
+                    if let Ok(msgs) = tempest_history::claude::parse_file(&snap.path) {
                         (last_user, last_assistant) = last_user_and_assistant(&msgs);
                     }
                     exact_resume = Some(ExactResumeOffer {
                         session_id: sid.to_owned(),
                         expected_root: claude_dir.join("projects"),
-                        local_transcript: path,
-                        transcript_bytes: bytes,
+                        local_transcript: snap.path,
+                        transcript_bytes: snap.bytes,
+                        transcript_sha256: snap.sha256,
                     });
                 }
             }
             PaneTabKind::Pi => {
                 let pi_sessions = home.join(".pi/agent/sessions");
-                if let Some((path, bytes)) =
-                    move_to_host::validate_local_pi_transcript(&pi_sessions, Path::new(sid))
-                {
-                    if let Ok(msgs) = tempest_history::pi::parse_file(&path) {
+                if let Some(snap) = move_to_host::validate_local_pi_transcript(
+                    &pi_sessions,
+                    local_worktree,
+                    Path::new(sid),
+                ) {
+                    if let Ok(msgs) = tempest_history::pi::parse_file(&snap.path) {
                         (last_user, last_assistant) = last_user_and_assistant(&msgs);
                     }
                     exact_resume = Some(ExactResumeOffer {
                         session_id: sid.to_owned(),
                         expected_root: pi_sessions,
-                        local_transcript: path,
-                        transcript_bytes: bytes,
+                        local_transcript: snap.path,
+                        transcript_bytes: snap.bytes,
+                        transcript_sha256: snap.sha256,
                     });
                 }
             }
@@ -556,13 +567,18 @@ impl AppCore {
             .or_else(|| prev.as_ref().and_then(|p| p.created_host_worktree.clone()));
         let prepare_incomplete =
             err.prepare_incomplete || prev.as_ref().is_some_and(|p| p.prepare_incomplete);
-        if created.is_some() || prepare_incomplete {
+        let transcript_artifact = err
+            .transcript_artifact
+            .clone()
+            .or_else(|| prev.as_ref().and_then(|p| p.transcript_artifact.clone()));
+        if created.is_some() || prepare_incomplete || transcript_artifact.is_some() {
             self.move_recovery.insert(
                 key,
                 MoveRecoveryState {
                     binding,
                     created_host_worktree: created,
                     prepare_incomplete,
+                    transcript_artifact,
                     last_error: err.describe(),
                 },
             );
@@ -785,6 +801,7 @@ impl AppCore {
                 warnings,
                 expect_hooks,
                 started: false,
+                require_exact_session: outcome.exact_session_id.is_some(),
                 awaiting_confirmation: false,
             };
 
@@ -1593,7 +1610,8 @@ impl AppView {
             branch,
             shared_remote,
             worktree_name,
-            preflight_remote_home,
+            approved_transcript_dest,
+            prev_transcript_artifact,
             approved_wip,
             copy_transcript,
             retry_run_prepare,
@@ -1640,7 +1658,7 @@ impl AppView {
                     cx,
                 );
             };
-            if state.copy_transcript {
+            let approved_transcript_dest = if state.copy_transcript {
                 let (live_kind, live_term, live_sid, _) =
                     self.pick_local_agent(&state.worktree.path, cx);
                 let same_agent = live_kind == state.agent_offer.kind
@@ -1654,15 +1672,27 @@ impl AppView {
                         cx,
                     );
                 }
-            }
+                let Some(dest) = state.remote_transcript_dest() else {
+                    self.refresh_move_preflight(cx);
+                    return self.fail_dialog(
+                        "Could not verify the destination transcript path on the host; review the refreshed preflight.",
+                        cx,
+                    );
+                };
+                Some(dest)
+            } else {
+                None
+            };
             let core = self.core.read(cx);
             let Some(host_client) = core.host.clone() else {
                 return self.fail_dialog("herdr-core is not running.", cx);
             };
-            // Read persistent recovery prepare flag ONLY for this exact pinned host target.
+            // Read persistent recovery state ONLY for this exact pinned host target.
             let recovery_key = MoveRecoveryKey::new(&state.worktree.path, &binding);
-            let retry_run_prepare =
-                core.move_recovery.get(&recovery_key).is_some_and(|r| r.prepare_incomplete);
+            let recovery_entry = core.move_recovery.get(&recovery_key);
+            let retry_run_prepare = recovery_entry.is_some_and(|r| r.prepare_incomplete);
+            let prev_transcript_artifact =
+                recovery_entry.and_then(|r| r.transcript_artifact.clone());
             // Clone only the `Arc` handle on the UI thread; never lock the manager mutex here.
             let manager = core.manager.clone();
             let approved_wip = state.commit_wip.then_some(local.dirty_snapshot);
@@ -1674,7 +1704,8 @@ impl AppView {
                 branch,
                 shared_remote,
                 host_inspect.worktree_name,
-                host_inspect.remote_home,
+                approved_transcript_dest,
+                prev_transcript_artifact,
                 approved_wip,
                 state.copy_transcript,
                 retry_run_prepare,
@@ -1730,8 +1761,29 @@ impl AppView {
                             created_host_worktree: None,
                             prepare_incomplete: false,
                             wip_drifted: false,
+                            transcript_drifted: false,
                             copied_transcript: None,
+                            transcript_artifact: None,
                         }));
+                    }
+
+                    // Clean up any leftover partial temporary transcript from an interrupted
+                    // earlier attempt on this exact host target before proceeding.
+                    if let Some(prev_art) = &prev_transcript_artifact {
+                        let cleanup_art = if copy_transcript {
+                            // Keep an uncertain exact-SHA final file if retrying with exact resume
+                            // (idempotent retry will verify it); still remove any stale temp file.
+                            RemoteTranscriptArtifact {
+                                final_uncertain: false,
+                                ..prev_art.clone()
+                            }
+                        } else {
+                            prev_art.clone()
+                        };
+                        let _ = move_to_host::cleanup_remote_transcript_artifact(
+                            &runner,
+                            &cleanup_art,
+                        );
                     }
 
                     let push = move_to_host::prepare_and_push_local(LocalPushParams {
@@ -1763,42 +1815,52 @@ impl AppView {
                             && move_to_host::supports_exact_resume(kind_str)
                             && let Some(offer) = &agent_offer.exact_resume
                         {
-                            let make_tx_err = |message: String| {
-                                Box::new(MoveStepError {
-                                    message,
-                                    created_wip_commit: push.created_wip_commit,
-                                    pushed_branch: Some((
-                                        push.remote.clone(),
-                                        push.branch.clone(),
-                                        push.commit.clone(),
-                                    )),
-                                    created_host_worktree: setup.created_new.then(|| {
-                                        CreatedHostWorktree {
-                                            host_repo: binding.host_repo.clone(),
-                                            path: setup.host_worktree_path.clone(),
-                                            branch: push.branch.clone(),
-                                            expected_head: setup.head_commit.clone(),
-                                        }
-                                    }),
-                                    prepare_incomplete: false,
-                                    wip_drifted: false,
-                                    copied_transcript: None,
-                                })
+                            let make_tx_err =
+                                |message: String,
+                                 drifted: bool,
+                                 artifact: Option<RemoteTranscriptArtifact>| {
+                                    Box::new(MoveStepError {
+                                        message,
+                                        created_wip_commit: push.created_wip_commit,
+                                        pushed_branch: Some((
+                                            push.remote.clone(),
+                                            push.branch.clone(),
+                                            push.commit.clone(),
+                                        )),
+                                        created_host_worktree: setup.created_new.then(|| {
+                                            CreatedHostWorktree {
+                                                host_repo: binding.host_repo.clone(),
+                                                path: setup.host_worktree_path.clone(),
+                                                branch: push.branch.clone(),
+                                                expected_head: setup.head_commit.clone(),
+                                            }
+                                        }),
+                                        prepare_incomplete: false,
+                                        wip_drifted: false,
+                                        transcript_drifted: drifted,
+                                        copied_transcript: None,
+                                        transcript_artifact: artifact,
+                                    })
+                                };
+                            let Some(approved_dest) = approved_transcript_dest.as_deref() else {
+                                return Err(make_tx_err(
+                                    "Approved host transcript destination was missing; review the refreshed preflight."
+                                        .to_owned(),
+                                    true,
+                                    None,
+                                ));
                             };
                             let live_home =
-                                tempest_core::host_worktrees::home_dir(&runner).map_err(|e| {
-                                    make_tx_err(format!(
-                                        "Could not determine home directory on {}: {e}",
-                                        binding.machine
-                                    ))
+                                move_to_host::canonical_host_home(&runner).map_err(|e| {
+                                    make_tx_err(
+                                        format!(
+                                            "Could not determine home directory on {}: {e}",
+                                            binding.machine
+                                        ),
+                                        false,
+                                        None,
+                                    )
                                 })?;
-                            if live_home.trim_end_matches('/')
-                                != preflight_remote_home.trim_end_matches('/')
-                            {
-                                return Err(make_tx_err(format!(
-                                    "Host home directory changed during the move ('{preflight_remote_home}' → '{live_home}'); refusing to copy transcript."
-                                )));
-                            }
                             let target = move_to_host::remote_transcript_target(
                                 kind_str,
                                 &live_home,
@@ -1810,27 +1872,53 @@ impl AppView {
                                 make_tx_err(
                                     "Could not compute a safe destination transcript path on the host."
                                         .to_owned(),
+                                    false,
+                                    None,
                                 )
                             })?;
-                            let bytes = move_to_host::prepare_transcript_bytes(
+                            // Compare the COMPLETE destination path (home + project dir + filename)
+                            // against the exact preflight disclosure before uploading!
+                            if target.full_path != approved_dest {
+                                return Err(make_tx_err(
+                                    format!(
+                                        "Host transcript destination changed during the move ('{approved_dest}' → '{}'); review the refreshed preflight before opting in again.",
+                                        target.full_path
+                                    ),
+                                    true,
+                                    None,
+                                ));
+                            }
+                            let prepared = move_to_host::prepare_transcript_bytes(
                                 kind_str,
                                 &offer.expected_root,
                                 &offer.local_transcript,
                                 &worktree.path,
                                 &setup.host_worktree_path,
+                                Some(&offer.transcript_sha256),
                             )
-                            .map_err(|e| {
-                                make_tx_err(format!(
-                                    "Could not prepare transcript for transfer: {e}"
-                                ))
+                            .map_err(|err| match err {
+                                TranscriptPrepError::Drifted(msg) => make_tx_err(msg, true, None),
+                                TranscriptPrepError::Failed(msg) => make_tx_err(
+                                    format!("Could not prepare transcript for transfer: {msg}"),
+                                    false,
+                                    None,
+                                ),
                             })?;
-                            move_to_host::upload_transcript_to_host(&runner, &target, &bytes)
-                                .map_err(|e| {
-                                    make_tx_err(format!(
-                                        "Failed to copy transcript to {}: {e}",
-                                        binding.machine
-                                    ))
-                                })?;
+                            move_to_host::upload_transcript_to_host(
+                                &runner,
+                                &target,
+                                &prepared.bytes,
+                            )
+                            .map_err(|err| {
+                                make_tx_err(
+                                    format!(
+                                        "Failed to copy transcript to {}: {}",
+                                        binding.machine, err.message
+                                    ),
+                                    false,
+                                    err.artifact.map(|a| *a),
+                                )
+                            })?;
                             copied_transcript_dest = Some(target.full_path.clone());
                             exact_session_id = Some(if kind == PaneTabKind::Pi {
                                 target.full_path
@@ -1940,7 +2028,8 @@ impl AppView {
                 }
                 Err(step_err) => {
                     let message = step_err.describe();
-                    let drifted = step_err.wip_drifted;
+                    let wip_drifted = step_err.wip_drifted;
+                    let tx_drifted = step_err.transcript_drifted;
                     core_handle.update(cx, |core, cx| {
                         core.release_move_in_flight(&local_wt_guard, &move_id_for_err);
                         core.record_move_recovery(&local_wt_guard, binding_for_err, &step_err);
@@ -1960,8 +2049,13 @@ impl AppView {
                                 *busy = false;
                                 *error = Some(message.clone());
                                 state.last_step_error = Some(*step_err);
-                                if drifted {
-                                    state.commit_wip = false;
+                                if wip_drifted || tx_drifted {
+                                    if wip_drifted {
+                                        state.commit_wip = false;
+                                    }
+                                    if tx_drifted {
+                                        state.copy_transcript = false;
+                                    }
                                     this.refresh_move_preflight(cx);
                                     if let Some(DialogState { error, .. }) = &mut this.dialog {
                                         *error = Some(message.clone());
@@ -2000,6 +2094,7 @@ impl AppView {
             local_repo_path,
             recovery_key,
             created,
+            transcript_artifact,
             binding,
             host_client,
         ) = {
@@ -2016,11 +2111,15 @@ impl AppView {
             let Some(recovery) = core.move_recovery.get(&recovery_key) else {
                 return;
             };
-            let Some(created) = recovery.created_host_worktree.clone() else {
+            let created = recovery.created_host_worktree.clone();
+            let transcript_artifact = recovery.transcript_artifact.clone();
+            if created.is_none() && transcript_artifact.is_none() {
                 return;
-            };
+            }
             let binding = recovery.binding.clone();
-            if binding.host_repo != created.host_repo {
+            if let Some(created_wt) = &created
+                && binding.host_repo != created_wt.host_repo
+            {
                 return self.fail_dialog("Host repository changed; refusing to abandon.", cx);
             }
             let Some(host_client) = core.host.clone() else {
@@ -2032,6 +2131,7 @@ impl AppView {
                 state.repo.path.clone(),
                 recovery_key,
                 created,
+                transcript_artifact,
                 binding,
                 host_client,
             )
@@ -2064,7 +2164,13 @@ impl AppView {
                 .background_executor()
                 .spawn(async move {
                     let runner = BoundHcRunner { host: host_client, binding, epoch_atom };
-                    move_to_host::abandon_host_worktree(&runner, &created)
+                    if let Some(artifact) = &transcript_artifact {
+                        move_to_host::cleanup_remote_transcript_artifact(&runner, artifact)?;
+                    }
+                    if let Some(created_wt) = &created {
+                        move_to_host::abandon_host_worktree(&runner, created_wt)?;
+                    }
+                    Ok::<(), String>(())
                 })
                 .await;
 
@@ -2448,13 +2554,24 @@ impl AppView {
 
         // 7. Recovery button strictly bound to the currently displayed host target's recovery record.
         if let Some(rec) = &recovery
-            && let Some(created) = &rec.created_host_worktree
+            && (rec.created_host_worktree.is_some() || rec.transcript_artifact.is_some())
         {
-            let abandon_label = format!("Abandon Host Worktree on {}", rec.binding.machine);
-            let abandon_tip = format!(
-                "Remove incomplete checkout {} on {} ({})",
-                created.path, rec.binding.machine, rec.binding.target
-            );
+            let abandon_label = if rec.created_host_worktree.is_some() {
+                format!("Abandon Host Worktree on {}", rec.binding.machine)
+            } else {
+                format!("Clean Up Partial Transcript on {}", rec.binding.machine)
+            };
+            let abandon_tip = if let Some(created) = &rec.created_host_worktree {
+                format!(
+                    "Remove incomplete checkout {} on {} ({})",
+                    created.path, rec.binding.machine, rec.binding.target
+                )
+            } else {
+                format!(
+                    "Safely remove our partial/uncertain transcript artifact on {} ({})",
+                    rec.binding.machine, rec.binding.target
+                )
+            };
             body = body.child(
                 div().flex().items_center().gap_2().child(
                     Button::new("move-abandon-host-worktree")
@@ -3132,6 +3249,7 @@ mod tests {
                         warnings: Vec::new(),
                         expect_hooks: true,
                         started: true,
+                        require_exact_session: false,
                         awaiting_confirmation: false,
                     },
                 );
@@ -3206,6 +3324,7 @@ mod tests {
                         warnings: Vec::new(),
                         expect_hooks: true,
                         started: true,
+                        require_exact_session: false,
                         awaiting_confirmation: false,
                     },
                 );
@@ -3382,6 +3501,7 @@ mod tests {
                         warnings: Vec::new(),
                         expect_hooks: false,
                         started: false,
+                        require_exact_session: false,
                         awaiting_confirmation: false,
                     },
                 );
@@ -3440,7 +3560,9 @@ mod tests {
                 }),
                 prepare_incomplete: true,
                 wip_drifted: false,
+                transcript_drifted: false,
                 copied_transcript: None,
+                transcript_artifact: None,
             };
             let unrelated_err_b = MoveStepError {
                 message: "push rejected on B".into(),
@@ -3449,7 +3571,9 @@ mod tests {
                 created_host_worktree: None,
                 prepare_incomplete: false,
                 wip_drifted: false,
+                transcript_drifted: false,
                 copied_transcript: None,
+                transcript_artifact: None,
             };
             app.core.update(cx, |core, _| {
                 core.record_move_recovery(&feat_a, binding_a.clone(), &prep_err_a);
@@ -3637,7 +3761,7 @@ mod tests {
 
         let fake_local_home = tempfile::tempdir().unwrap();
         let (scratch, view, cx) = app_on_repo(cx);
-        let (_bare, _host_repo, _repo) =
+        let (_bare, host_repo, repo) =
             setup_shared_remote_and_host_repo(&scratch, &far_home, &view, &host, cx);
         view.update_in(cx, |app, _, cx| {
             app.core.update(cx, |core, _| {
@@ -3925,6 +4049,193 @@ mod tests {
             };
             assert!(s.agent_offer.exact_resume.is_none());
             assert!(s.agent_offer.handoff_reason.contains("not offered for Codex"));
+        });
+
+        // --- Part 5: Host destination drift between preflight and upload refuses copy ---
+        let feat_dest = add_second_worktree(&scratch, "feat-dest-drift", &view, cx);
+        std::fs::write(Path::new(&feat_dest).join("d.txt"), "d\n").unwrap();
+        git(Path::new(&feat_dest), &["add", "d.txt"]);
+        git(Path::new(&feat_dest), &["commit", "-q", "-m", "dest drift commit"]);
+        let sid_d = "33333333-4444-4555-8666-777777777777";
+        let claude_proj_d = fake_local_home
+            .path()
+            .join(".claude/projects")
+            .join(claude_project_dir_name(&feat_dest));
+        std::fs::create_dir_all(&claude_proj_d).unwrap();
+        let tx_d = claude_proj_d.join(format!("{sid_d}.jsonl"));
+        std::fs::write(
+            &tx_d,
+            format!(
+                "{{\"type\":\"user\",\"cwd\":\"{feat_dest}\",\"sessionId\":\"{sid_d}\",\"message\":{{\"role\":\"user\",\"content\":\"Dest drift test\"}}}}\n"
+            ),
+        )
+        .unwrap();
+        let wt_d = view.update_in(cx, |app, window, cx| {
+            let mut tab = PaneTab::new(PaneTabKind::Claude, "Claude");
+            tab.terminal_id = Some(uuid::Uuid::new_v4().to_string());
+            tab.session_id = Some(sid_d.to_owned());
+            let wt = app.core.update(cx, |core, _| {
+                core.trees.insert(
+                    feat_dest.clone(),
+                    tempest_core::pane::PaneNode::Leaf(tempest_core::pane::Pane::new(Some(tab))),
+                );
+                core.worktrees.values().flatten().find(|w| w.path == feat_dest).cloned().unwrap()
+            });
+            app.open_move_worktree_to_host(wt.clone(), window, cx);
+            wt
+        });
+        eventually(cx, "preflight dest drift finished", |cx| {
+            view.read_with(cx, |app, _| {
+                matches!(&app.dialog, Some(DialogState { dialog: Dialog::MoveToHost(s), .. }) if !s.preflight_loading)
+            })
+        });
+        // Between preflight and submit, check out `feat-dest-drift` at a DIFFERENT path on host!
+        let alt_host_wt = far_home.join("alt-checkout-drift");
+        git(
+            Path::new(&host_repo),
+            &["worktree", "add", "-q", "-b", "feat-dest-drift", &alt_host_wt.display().to_string()],
+        );
+        let alt_host_wt_canon = alt_host_wt.canonicalize().unwrap();
+        view.update_in(cx, |app, window, cx| {
+            let Some(DialogState { dialog: Dialog::MoveToHost(s), .. }) = &mut app.dialog else {
+                panic!("expected MoveToHost dialog");
+            };
+            s.copy_transcript = true;
+            app.submit_move_to_host(window, cx);
+        });
+        eventually(cx, "dest drift error surfaced and consent cleared", |cx| {
+            view.read_with(cx, |app, _| {
+                matches!(
+                    &app.dialog,
+                    Some(DialogState { busy: false, error: Some(e), dialog: Dialog::MoveToHost(s), .. })
+                    if !s.preflight_loading && e.contains("destination changed")
+                )
+            })
+        });
+        view.read_with(cx, |app, _| {
+            let Some(DialogState { dialog: Dialog::MoveToHost(s), .. }) = &app.dialog else {
+                panic!("expected MoveToHost dialog");
+            };
+            assert!(!s.copy_transcript, "destination drift must clear transcript consent");
+        });
+        let alt_tx = far_home
+            .join(".claude/projects")
+            .join(claude_project_dir_name(&alt_host_wt_canon.to_string_lossy()))
+            .join(format!("{sid_d}.jsonl"));
+        assert!(
+            !alt_tx.exists(),
+            "must never upload to undisclosed destination {}",
+            alt_tx.display()
+        );
+
+        // --- Part 6: Local transcript content drift after preflight refuses upload ---
+        // Preflight has now refreshed to `alt_host_wt_canon`. Modify local transcript before submit!
+        std::fs::write(
+            &tx_d,
+            format!(
+                "{{\"type\":\"user\",\"cwd\":\"{feat_dest}\",\"sessionId\":\"{sid_d}\",\"message\":{{\"role\":\"user\",\"content\":\"NEW UNREVIEWED SECRET\"}}}}\n"
+            ),
+        )
+        .unwrap();
+        view.update_in(cx, |app, window, cx| {
+            let Some(DialogState { dialog: Dialog::MoveToHost(s), .. }) = &mut app.dialog else {
+                panic!("expected MoveToHost dialog");
+            };
+            s.copy_transcript = true;
+            app.submit_move_to_host(window, cx);
+        });
+        eventually(cx, "content drift error surfaced and consent cleared", |cx| {
+            view.read_with(cx, |app, _| {
+                matches!(
+                    &app.dialog,
+                    Some(DialogState { busy: false, error: Some(e), dialog: Dialog::MoveToHost(s), .. })
+                    if !s.preflight_loading && e.contains("changed on disk")
+                )
+            })
+        });
+        view.read_with(cx, |app, _| {
+            let Some(DialogState { dialog: Dialog::MoveToHost(s), .. }) = &app.dialog else {
+                panic!("expected MoveToHost dialog");
+            };
+            assert!(!s.copy_transcript, "content drift must clear transcript consent");
+        });
+        assert!(!alt_tx.exists(), "must never upload modified unreviewed transcript bytes");
+        let _ = wt_d;
+
+        // --- Part 7: Missing exact session before host launch fails closed & keeps local agent ---
+        let missing_sid = "44444444-5555-4666-8777-888888888888";
+        let host_term_missing = uuid::Uuid::new_v4().to_string();
+        let local_keep_id = uuid::Uuid::new_v4().to_string();
+        let binding_live = view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            let m = core.machines.iter().find(|m| m.name == host.machine).unwrap();
+            HostTargetBinding {
+                machine: m.name.clone(),
+                machine_id: m.id.clone(),
+                target: m.target.clone(),
+                host_repo: host_repo.clone(),
+                launch_epoch: core.host_launch_epoch.get(&host.machine).copied().unwrap_or(0),
+            }
+        });
+        view.update_in(cx, |app, window, cx| {
+            app.close_dialog(window, cx);
+            app.core.update(cx, |core, _| {
+                let mut local_tab = PaneTab::new(PaneTabKind::Claude, "Claude");
+                local_tab.terminal_id = Some(local_keep_id.clone());
+                core.trees.insert(
+                    feat_dest.clone(),
+                    tempest_core::pane::PaneNode::Leaf(tempest_core::pane::Pane::new(Some(
+                        local_tab,
+                    ))),
+                );
+                let mut host_tab = PaneTab::new(PaneTabKind::Claude, "Claude");
+                host_tab.terminal_id = Some(host_term_missing.clone());
+                host_tab.resume = true;
+                host_tab.session_id = Some(missing_sid.to_owned());
+                core.trees.insert(
+                    expected_host_wt_c.clone(),
+                    tempest_core::pane::PaneNode::Leaf(tempest_core::pane::Pane::new(Some(
+                        host_tab,
+                    ))),
+                );
+                core.pending_move_handovers.insert(
+                    host_term_missing.clone(),
+                    PendingMoveHandover {
+                        move_id: "move-missing-exact".into(),
+                        local_worktree: feat_dest.clone(),
+                        local_repo: repo.path.clone(),
+                        host_worktree: expected_host_wt_c.clone(),
+                        binding: binding_live,
+                        branch: "feat-dest-drift".into(),
+                        agent_name: "Claude",
+                        local_agent_terminal_id: Some(local_keep_id.clone()),
+                        local_agent_session: None,
+                        local_agent_turn: None,
+                        agent_carry_description: "resumed exact Claude session".into(),
+                        warnings: Vec::new(),
+                        expect_hooks: false,
+                        started: false,
+                        require_exact_session: true,
+                        awaiting_confirmation: false,
+                    },
+                );
+            });
+            app.select_worktree(&expected_host_wt_c, window, cx);
+        });
+        eventually(cx, "missing exact session fails closed and keeps local agent", |cx| {
+            view.read_with(cx, |app, cx| {
+                let core = app.core.read(cx);
+                !core.pending_move_handovers.contains_key(&host_term_missing)
+                    && core.notice.as_deref().is_some_and(|n| {
+                        n.contains("refused to start a fresh session") && n.contains("left running")
+                    })
+            })
+        });
+        view.read_with(cx, |app, cx| {
+            assert!(
+                app.core.read(cx).locate_terminal_in_any(&feat_dest, &local_keep_id).is_some(),
+                "local agent must stay alive when uploaded exact session disappeared before launch"
+            );
         });
     }
 }

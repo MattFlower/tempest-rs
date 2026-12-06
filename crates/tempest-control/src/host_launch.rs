@@ -88,6 +88,10 @@ pub struct HostAgentLaunchRequest<'a> {
     pub kind: &'a str,
     pub resume: bool,
     pub session_id: Option<&'a str>,
+    /// When true (e.g. opt-in exact resume during Move Worktree to Host), `session_id` MUST be
+    /// valid and present at its exact expected path on the host; if missing or invalid, refuse
+    /// launch instead of silently starting a fresh session without a hand-off prompt.
+    pub require_exact_session: bool,
     pub prompt: Option<&'a str>,
     pub config: &'a tempest_core::config::AppConfig,
     /// Explicit per-host opt-in from `HostFolders::forward_keys(machine)`.
@@ -139,14 +143,29 @@ fn remote_session_exists(
     kind: &str,
     session_id: &str,
     remote_cwd: &str,
+    strict_exact: bool,
 ) -> Result<bool, String> {
+    const STRICT_CLAUDE_EXACT_SCRIPT: &str = "\
+id=$1 proj=$2
+case \"$id\" in ''|*/*|.*|*..*) exit 1;; esac
+case \"$proj\" in ''|*/*|.*|*..*) exit 1;; esac
+p=\"${HOME}/.claude/projects/$proj/$id.jsonl\"
+[ -f \"$p\" ] && [ ! -L \"$p\" ]";
+    const STRICT_PI_EXACT_SCRIPT: &str = "[ -f \"$1\" ] && [ ! -L \"$1\" ]";
     let (script, args): (&str, Vec<String>) = match kind {
         "claude" => (
-            hosts::REMOTE_CLAUDE_SESSION_EXISTS_SCRIPT,
+            if strict_exact {
+                STRICT_CLAUDE_EXACT_SCRIPT
+            } else {
+                hosts::REMOTE_CLAUDE_SESSION_EXISTS_SCRIPT
+            },
             vec![session_id.to_owned(), tempest_core::agents::claude_project_dir_name(remote_cwd)],
         ),
         "antigravity" => (hosts::REMOTE_AGY_SESSION_EXISTS_SCRIPT, vec![session_id.to_owned()]),
-        "pi" => (hosts::REMOTE_FILE_EXISTS_SCRIPT, vec![session_id.to_owned()]),
+        "pi" => (
+            if strict_exact { STRICT_PI_EXACT_SCRIPT } else { hosts::REMOTE_FILE_EXISTS_SCRIPT },
+            vec![session_id.to_owned()],
+        ),
         "codex" => (hosts::REMOTE_CODEX_SESSION_EXISTS_SCRIPT, vec![session_id.to_owned()]),
         _ => return Ok(false),
     };
@@ -318,14 +337,38 @@ pub fn prepare_host_agent_launch_with(
     let (effective_resume, valid_session) = match req.session_id {
         Some(raw) => match validate_remote_session_id(req.kind, raw) {
             Some(id) => {
-                if remote_session_exists(client, req.machine, req.kind, &id, req.remote_cwd)? {
+                if remote_session_exists(
+                    client,
+                    req.machine,
+                    req.kind,
+                    &id,
+                    req.remote_cwd,
+                    req.require_exact_session,
+                )? {
                     (true, Some(id))
+                } else if req.require_exact_session {
+                    return Err(format!(
+                        "Uploaded exact {} session was not found on {} at its expected path; refused to start a fresh session without a hand-off prompt.",
+                        req.kind, req.machine
+                    ));
                 } else {
                     (false, None)
                 }
             }
+            None if req.require_exact_session => {
+                return Err(format!(
+                    "Invalid exact {} session identifier for {}; refused to start a fresh session.",
+                    req.kind, req.machine
+                ));
+            }
             None => (false, None),
         },
+        None if req.require_exact_session => {
+            return Err(format!(
+                "Missing exact {} session identifier for {}; refused to start a fresh session.",
+                req.kind, req.machine
+            ));
+        }
         None => (req.resume, None),
     };
 

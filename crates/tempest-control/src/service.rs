@@ -2621,6 +2621,7 @@ impl Control {
             kind: agent.as_str(),
             resume: false,
             session_id: None,
+            require_exact_session: false,
             prompt: prompt.as_deref(),
             config: &config,
             forward_keys,

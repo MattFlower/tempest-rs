@@ -36,14 +36,14 @@ use crate::agents::claude_project_dir_name;
 use crate::config::{Paths, write_atomic};
 use crate::host_helpers::validate_remote_session_id;
 use crate::host_worktrees::{self, HostRunner, NETWORK, NewHostWorktree, QUICK, SLOW};
-use crate::hosts::{self, ListedHostWorktree, posix_cksum};
+use crate::hosts::{self, ListedHostWorktree};
 use crate::worktree::is_valid_worktree_name;
 use crate::worktree_include::WORKTREE_INCLUDE_FILE;
 
 /// Maximum local/transferred transcript size (50 MiB).
 pub const MAX_TRANSCRIPT_BYTES: u64 = 50 * 1024 * 1024;
-/// Raw bytes streamed per `machine.exec` stdin chunk (1 MiB, well below herdr-core's 8 MiB cap).
-const UPLOAD_CHUNK_BYTES: usize = 1024 * 1024;
+/// Raw bytes streamed per `machine.exec` stdin chunk (4 MiB, well below herdr-core's 8 MiB cap).
+const UPLOAD_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum characters kept for the last user prompt in a hand-off prompt.
 const MAX_HANDOFF_PROMPT_CHARS: usize = 2_000;
 /// Maximum characters kept for the last assistant summary in a hand-off prompt.
@@ -1188,7 +1188,7 @@ pub fn inspect_host(
         _ => None,
     };
 
-    let home = host_worktrees::home_dir(runner)?;
+    let home = canonical_host_home(runner)?;
     let listed = host_worktrees::list_worktrees(runner, host_repo)?;
     let existing_worktree = if let Some(branch) = local.branch.as_deref() {
         if let Some(found) = listed.iter().find(|w| w.branch.as_deref() == Some(branch)) {
@@ -1330,6 +1330,23 @@ pub struct LocalPushResult {
     pub created_wip_commit: bool,
 }
 
+/// Partial or uncertain remote transcript artifact recorded when an upload or its cleanup
+/// is interrupted (e.g., mid-transfer SSH disconnect), so recovery can safely inspect and
+/// remove ONLY our own temporary file or exact-SHA-256 final file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteTranscriptArtifact {
+    pub remote_home: String,
+    pub rel_dir: String,
+    pub filename: String,
+    pub full_path: String,
+    /// Temporary staged filename inside `rel_dir` if cleanup could not be confirmed.
+    pub staged_temp_name: Option<String>,
+    /// True when the connection dropped during finalization so `full_path` may already exist.
+    pub final_uncertain: bool,
+    /// SHA-256 of the rewritten transcript we attempted to publish.
+    pub expected_sha256: String,
+}
+
 /// Detailed error from a move step, explicitly reporting what was and was not done
 /// so the user can retry/resume or cleanly abandon.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1343,8 +1360,13 @@ pub struct MoveStepError {
     pub prepare_incomplete: bool,
     /// True when local uncommitted files drifted after preflight (UI should refresh preflight).
     pub wip_drifted: bool,
+    /// True when the approved transcript source or destination drifted (UI should clear consent
+    /// and refresh preflight).
+    pub transcript_drifted: bool,
     /// Remote transcript path if an opt-in transcript copy completed before a later error.
     pub copied_transcript: Option<String>,
+    /// Partial temp file or uncertain finalization left on the host after a transport failure.
+    pub transcript_artifact: Option<RemoteTranscriptArtifact>,
 }
 
 impl MoveStepError {
@@ -1365,6 +1387,18 @@ impl MoveStepError {
         }
         if let Some(tx) = &self.copied_transcript {
             done.push(format!("Copied transcript (0600) to {tx}."));
+        }
+        if let Some(art) = &self.transcript_artifact {
+            if art.final_uncertain {
+                done.push(format!(
+                    "Transcript finalization at {} was interrupted and may already have landed on the host (retry or Abandon will verify/clean up safely).",
+                    art.full_path
+                ));
+            } else if let Some(tmp) = &art.staged_temp_name {
+                done.push(format!(
+                    "A partial temporary transcript ({tmp}) may remain on the host after disconnect (retry or Abandon will clean it up)."
+                ));
+            }
         }
         if !done.is_empty() {
             lines.push(String::new());
@@ -1421,7 +1455,9 @@ fn prepare_and_push_local_inner(
             created_host_worktree: None,
             prepare_incomplete: false,
             wip_drifted: drifted,
+            transcript_drifted: false,
             copied_transcript: None,
+            transcript_artifact: None,
         })
     };
 
@@ -1837,7 +1873,9 @@ pub fn setup_host_worktree(
             created_host_worktree: created_wt,
             prepare_incomplete: prep_inc,
             wip_drifted: false,
+            transcript_drifted: false,
             copied_transcript: None,
+            transcript_artifact: None,
         })
     };
 
@@ -2181,62 +2219,206 @@ fn is_safe_remote_abs_path(path: &str) -> bool {
         && !path.split('/').any(|p| p == "..")
 }
 
-/// Ensure `candidate` is a regular file (not a symlink) whose canonical path is strictly inside
-/// `expected_root` and whose size does not exceed `MAX_TRANSCRIPT_BYTES`.
-fn verify_local_transcript(expected_root: &Path, candidate: &Path) -> Option<(PathBuf, u64)> {
-    let root = fs::canonicalize(expected_root).ok()?;
-    let meta = fs::symlink_metadata(candidate).ok()?;
-    if !meta.file_type().is_file() || meta.len() > MAX_TRANSCRIPT_BYTES {
-        return None;
+/// Resolve the canonical (`pwd -P`) `$HOME` directory on the host so disclosed destination paths
+/// match canonicalized worktree paths byte-for-byte even when `$HOME` traverses a symlink.
+pub fn canonical_host_home(runner: &dyn HostRunner) -> Result<String, String> {
+    let out = runner.run(&["/bin/sh", "-c", "cd -P -- \"$HOME\" && pwd -P"], None, QUICK)?;
+    if !out.succeeded() {
+        return Err(format!("Could not determine host home directory: {}", out.reason()));
     }
-    let canon = fs::canonicalize(candidate).ok()?;
-    if !canon.starts_with(&root) {
-        return None;
+    out.require_complete_utf8("pwd -P")?;
+    let home = out.stdout.trim().trim_end_matches('/').to_owned();
+    if !is_safe_remote_abs_path(&home) {
+        return Err(format!("Host returned an invalid home directory: '{home}'"));
     }
-    Some((canon, meta.len()))
+    Ok(home)
 }
 
-/// Locate a local Claude session transcript under `claude_dir/projects`.
+/// Verified snapshot of a local Claude or Pi transcript captured during preflight.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalTranscriptSnapshot {
+    pub path: PathBuf,
+    pub bytes: u64,
+    pub sha256: String,
+}
+
+/// Rewritten transcript payload ready for upload, with its post-rewrite SHA-256.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreparedTranscript {
+    pub bytes: Vec<u8>,
+    pub sha256: String,
+}
+
+/// Error from preparing a local transcript for upload (distinguishing drift so the UI clears
+/// stale consent and refreshes preflight).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TranscriptPrepError {
+    Drifted(String),
+    Failed(String),
+}
+
+impl TranscriptPrepError {
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Drifted(m) | Self::Failed(m) => m,
+        }
+    }
+
+    pub fn is_drifted(&self) -> bool {
+        matches!(self, Self::Drifted(_))
+    }
+}
+
+/// Error from uploading a transcript to the host, preserving any partial temp file or uncertain
+/// finalization artifact so recovery can safely inspect and clean up on reconnect.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TranscriptUploadError {
+    pub message: String,
+    pub artifact: Option<Box<RemoteTranscriptArtifact>>,
+}
+
+/// Safely open and read a local regular transcript file without following symlinks and without
+/// blocking on a substituted FIFO, verifying containment under `expected_root` and inode identity
+/// against the opened descriptor.
+fn read_verified_local_transcript(
+    expected_root: &Path,
+    candidate: &Path,
+) -> Result<(PathBuf, Vec<u8>), String> {
+    let root = fs::canonicalize(expected_root)
+        .map_err(|e| format!("Could not resolve local transcript root: {e}"))?;
+    let mut open_opts = OpenOptions::new();
+    open_opts.read(true);
+    #[cfg(unix)]
+    open_opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let file = open_opts
+        .open(candidate)
+        .map_err(|e| format!("Could not open local transcript (symlinks refused): {e}"))?;
+    let fd_meta =
+        file.metadata().map_err(|e| format!("Could not inspect opened local transcript: {e}"))?;
+    if !fd_meta.file_type().is_file() {
+        return Err("Local transcript is not a regular file.".to_owned());
+    }
+    if fd_meta.len() > MAX_TRANSCRIPT_BYTES {
+        return Err(format!(
+            "Local transcript exceeds the {} MiB transfer limit.",
+            MAX_TRANSCRIPT_BYTES / (1024 * 1024)
+        ));
+    }
+    let canon = fs::canonicalize(candidate)
+        .map_err(|e| format!("Could not resolve local transcript path: {e}"))?;
+    if !canon.starts_with(&root) {
+        return Err("Local transcript is outside the agent's session directory.".to_owned());
+    }
+    #[cfg(unix)]
+    {
+        let path_meta = fs::symlink_metadata(&canon)
+            .map_err(|e| format!("Could not verify local transcript identity: {e}"))?;
+        if path_meta.dev() != fd_meta.dev() || path_meta.ino() != fd_meta.ino() {
+            return Err("Local transcript changed on disk while opening; aborted.".to_owned());
+        }
+    }
+    let mut raw = Vec::new();
+    file.take(MAX_TRANSCRIPT_BYTES + 1)
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("Could not read local transcript: {e}"))?;
+    if raw.len() as u64 > MAX_TRANSCRIPT_BYTES {
+        return Err("Local transcript grew past the transfer size limit.".to_owned());
+    }
+    Ok((canon, raw))
+}
+
+fn cwd_matches_local_worktree(
+    cwd: &str,
+    local_worktree: &str,
+    local_canonical: Option<&str>,
+) -> bool {
+    if cwd == local_worktree || local_canonical == Some(cwd) {
+        return true;
+    }
+    if let Some(lc) = local_canonical
+        && let Ok(c) = fs::canonicalize(cwd)
+        && c.to_str() == Some(lc)
+    {
+        return true;
+    }
+    false
+}
+
+/// Locate a local Claude session transcript strictly within this worktree's own project directory
+/// under `claude_dir/projects` (never scanning unrelated project directories), verifying
+/// `O_NOFOLLOW | O_NONBLOCK`, bounded size, and positive source-worktree `"cwd"` ownership.
 pub fn find_local_claude_transcript(
     claude_dir: &Path,
     worktree_path: &str,
     session_id: &str,
-) -> Option<(PathBuf, u64)> {
+) -> Option<LocalTranscriptSnapshot> {
     let id = validate_remote_session_id("claude", session_id)?;
     let projects = claude_dir.join("projects");
     let filename = format!("{id}.jsonl");
-    let direct = projects.join(claude_project_dir_name(worktree_path)).join(&filename);
-    if let Some(found) = verify_local_transcript(&projects, &direct) {
-        return Some(found);
-    }
-    if let Ok(canon_wt) = fs::canonicalize(worktree_path)
-        && let Some(canon_str) = canon_wt.to_str()
-    {
+    let canon_wt = fs::canonicalize(worktree_path).ok().and_then(|p| p.to_str().map(str::to_owned));
+
+    let mut candidates =
+        vec![projects.join(claude_project_dir_name(worktree_path)).join(&filename)];
+    if let Some(canon_str) = canon_wt.as_deref() {
         let direct_canon = projects.join(claude_project_dir_name(canon_str)).join(&filename);
-        if let Some(found) = verify_local_transcript(&projects, &direct_canon) {
-            return Some(found);
+        if direct_canon != candidates[0] {
+            candidates.push(direct_canon);
         }
     }
-    let entries = fs::read_dir(&projects).ok()?;
-    for entry in entries.flatten() {
-        let candidate = entry.path().join(&filename);
-        if let Some(found) = verify_local_transcript(&projects, &candidate) {
-            return Some(found);
+
+    for candidate in candidates {
+        let Ok((canon_path, raw)) = read_verified_local_transcript(&projects, &candidate) else {
+            continue;
+        };
+        // Verify positive source ownership before ever offering exact resume.
+        if rewrite_claude_transcript_cwd_with_limit(
+            &raw,
+            worktree_path,
+            canon_wt.as_deref(),
+            worktree_path,
+            MAX_TRANSCRIPT_BYTES as usize,
+        )
+        .is_ok()
+        {
+            let sha256 = sha256_hex(&raw);
+            return Some(LocalTranscriptSnapshot {
+                path: canon_path,
+                bytes: raw.len() as u64,
+                sha256,
+            });
         }
     }
     None
 }
 
-/// Validate a local Pi session transcript file under `pi_sessions_dir`.
+/// Validate a local Pi session transcript file under `pi_sessions_dir`, verifying safe filename,
+/// `O_NOFOLLOW | O_NONBLOCK`, bounded size, and positive `"type":"session"` header `"cwd"`
+/// ownership matching `worktree_path`.
 pub fn validate_local_pi_transcript(
     pi_sessions_dir: &Path,
+    worktree_path: &str,
     transcript_path: &Path,
-) -> Option<(PathBuf, u64)> {
+) -> Option<LocalTranscriptSnapshot> {
     let name = transcript_path.file_name()?.to_str()?;
     if !is_safe_transcript_filename(name) {
         return None;
     }
-    verify_local_transcript(pi_sessions_dir, transcript_path)
+    let (canon_path, raw) =
+        read_verified_local_transcript(pi_sessions_dir, transcript_path).ok()?;
+    let canon_wt = fs::canonicalize(worktree_path).ok().and_then(|p| p.to_str().map(str::to_owned));
+    if rewrite_pi_transcript_cwd_with_limit(
+        &raw,
+        worktree_path,
+        canon_wt.as_deref(),
+        worktree_path,
+        MAX_TRANSCRIPT_BYTES as usize,
+    )
+    .is_err()
+    {
+        return None;
+    }
+    let sha256 = sha256_hex(&raw);
+    Some(LocalTranscriptSnapshot { path: canon_path, bytes: raw.len() as u64, sha256 })
 }
 
 /// Validated remote destination for a Claude or Pi transcript upload.
@@ -2315,58 +2497,107 @@ pub fn remote_transcript_dest(
         .map(|t| t.full_path)
 }
 
-/// Rewrite Claude JSONL records whose `"cwd"` matches the local worktree path to `host_worktree`.
+fn push_bounded(
+    out: &mut String,
+    piece: &str,
+    max_bytes: usize,
+    label: &str,
+) -> Result<(), String> {
+    if out.len().saturating_add(piece.len()) > max_bytes {
+        return Err(format!("Rewritten {label} transcript exceeds the transfer size limit."));
+    }
+    out.push_str(piece);
+    Ok(())
+}
+
+/// Rewrite Claude JSONL records whose `"cwd"` matches the local worktree path to `host_worktree`,
+/// enforcing the byte limit incrementally and requiring at least one matching source `"cwd"` record.
 pub fn rewrite_claude_transcript_cwd(
     raw: &[u8],
     local_worktree: &str,
     local_canonical: Option<&str>,
     host_worktree: &str,
 ) -> Result<Vec<u8>, String> {
+    rewrite_claude_transcript_cwd_with_limit(
+        raw,
+        local_worktree,
+        local_canonical,
+        host_worktree,
+        MAX_TRANSCRIPT_BYTES as usize,
+    )
+}
+
+fn rewrite_claude_transcript_cwd_with_limit(
+    raw: &[u8],
+    local_worktree: &str,
+    local_canonical: Option<&str>,
+    host_worktree: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
     let text =
         std::str::from_utf8(raw).map_err(|_| "Claude transcript is not valid UTF-8.".to_owned())?;
-    let mut out = String::with_capacity(text.len());
+    let mut out = String::with_capacity(text.len().min(max_bytes));
+    let mut matched_records = 0usize;
     for line in text.split_inclusive('\n') {
         let (body, nl) = match line.strip_suffix('\n') {
             Some(b) => (b, "\n"),
             None => (line, ""),
         };
         if body.trim().is_empty() {
-            out.push_str(line);
+            push_bounded(&mut out, line, max_bytes, "Claude")?;
             continue;
         }
         if let Ok(mut value) = serde_json::from_str::<serde_json::Value>(body)
             && let Some(obj) = value.as_object_mut()
             && let Some(cwd) = obj.get("cwd").and_then(serde_json::Value::as_str)
-            && (cwd == local_worktree || local_canonical == Some(cwd))
+            && cwd_matches_local_worktree(cwd, local_worktree, local_canonical)
         {
+            matched_records += 1;
             obj.insert("cwd".to_owned(), serde_json::Value::String(host_worktree.to_owned()));
             let serialized = serde_json::to_string(&value)
                 .map_err(|e| format!("Failed to serialize Claude transcript line: {e}"))?;
-            out.push_str(&serialized);
-            out.push_str(nl);
+            push_bounded(&mut out, &serialized, max_bytes, "Claude")?;
+            push_bounded(&mut out, nl, max_bytes, "Claude")?;
         } else {
-            out.push_str(line);
+            push_bounded(&mut out, line, max_bytes, "Claude")?;
         }
     }
-    let bytes = out.into_bytes();
-    if bytes.len() as u64 > MAX_TRANSCRIPT_BYTES {
-        return Err("Rewritten Claude transcript exceeds the transfer size limit.".to_owned());
+    if matched_records == 0 {
+        return Err(format!(
+            "Claude transcript contains no records owned by '{local_worktree}'; refusing to copy."
+        ));
     }
-    Ok(bytes)
+    Ok(out.into_bytes())
 }
 
 /// Rewrite Pi JSONL's first `"type": "session"` header line `"cwd"` to `host_worktree`,
-/// verifying that any recorded header `cwd` matches `local_worktree` (or its canonical path)
-/// so an unrelated worktree's transcript is never silently rewritten and uploaded.
+/// requiring a non-empty string `"cwd"` matching `local_worktree` (or its canonical path)
+/// and enforcing the byte limit incrementally.
 pub fn rewrite_pi_transcript_cwd(
     raw: &[u8],
     local_worktree: &str,
     local_canonical: Option<&str>,
     host_worktree: &str,
 ) -> Result<Vec<u8>, String> {
+    rewrite_pi_transcript_cwd_with_limit(
+        raw,
+        local_worktree,
+        local_canonical,
+        host_worktree,
+        MAX_TRANSCRIPT_BYTES as usize,
+    )
+}
+
+fn rewrite_pi_transcript_cwd_with_limit(
+    raw: &[u8],
+    local_worktree: &str,
+    local_canonical: Option<&str>,
+    host_worktree: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
     let text = std::str::from_utf8(raw)
         .map_err(|_| "Pi session transcript is not valid UTF-8.".to_owned())?;
-    let mut out = String::with_capacity(text.len());
+    let mut out = String::with_capacity(text.len().min(max_bytes));
     let mut rewrote_header = false;
     for line in text.split_inclusive('\n') {
         let (body, nl) = match line.strip_suffix('\n') {
@@ -2383,166 +2614,356 @@ pub fn rewrite_pi_transcript_cwd(
             if obj.get("type").and_then(serde_json::Value::as_str) != Some("session") {
                 return Err("Pi session file is missing its 'session' header.".to_owned());
             }
-            if let Some(cwd) = obj.get("cwd").and_then(serde_json::Value::as_str) {
-                let matches_local = cwd == local_worktree
-                    || local_canonical == Some(cwd)
-                    || local_canonical.is_some_and(|lc| {
-                        fs::canonicalize(cwd)
-                            .ok()
-                            .and_then(|p| p.to_str().map(str::to_owned))
-                            .as_deref()
-                            == Some(lc)
-                    });
-                if !matches_local {
-                    return Err(format!(
-                        "Pi session transcript belongs to '{cwd}', not '{local_worktree}'; refusing to copy."
-                    ));
-                }
+            let Some(cwd) = obj.get("cwd").and_then(serde_json::Value::as_str) else {
+                return Err("Pi session header is missing a valid string 'cwd'; refusing to copy."
+                    .to_owned());
+            };
+            if !cwd_matches_local_worktree(cwd, local_worktree, local_canonical) {
+                return Err(format!(
+                    "Pi session transcript belongs to '{cwd}', not '{local_worktree}'; refusing to copy."
+                ));
             }
             obj.insert("cwd".to_owned(), serde_json::Value::String(host_worktree.to_owned()));
             let serialized = serde_json::to_string(&value)
                 .map_err(|e| format!("Failed to serialize Pi session header: {e}"))?;
-            out.push_str(&serialized);
-            out.push_str(nl);
+            push_bounded(&mut out, &serialized, max_bytes, "Pi")?;
+            push_bounded(&mut out, nl, max_bytes, "Pi")?;
             rewrote_header = true;
         } else {
-            out.push_str(line);
+            push_bounded(&mut out, line, max_bytes, "Pi")?;
         }
     }
     if !rewrote_header {
         return Err("Pi session file is empty.".to_owned());
     }
-    let bytes = out.into_bytes();
-    if bytes.len() as u64 > MAX_TRANSCRIPT_BYTES {
-        return Err("Rewritten Pi transcript exceeds the transfer size limit.".to_owned());
-    }
-    Ok(bytes)
+    Ok(out.into_bytes())
 }
 
-/// Read a bounded local transcript file safely (no symlinks, verified inside `expected_root`
-/// with inode identity checked against the opened descriptor) and prepare rewritten bytes.
+/// Read a bounded local transcript file safely (`O_NOFOLLOW | O_NONBLOCK`, verified inside
+/// `expected_root` with inode identity checked against the opened descriptor), optionally verify
+/// its raw content digest matches the preflight-approved `expected_sha256`, and prepare rewritten
+/// bytes for upload.
 pub fn prepare_transcript_bytes(
     kind: &str,
     expected_root: &Path,
     local_transcript: &Path,
     local_worktree: &str,
     host_worktree: &str,
-) -> Result<Vec<u8>, String> {
-    let root = fs::canonicalize(expected_root)
-        .map_err(|e| format!("Could not resolve local transcript root: {e}"))?;
-    let mut open_opts = OpenOptions::new();
-    open_opts.read(true);
-    #[cfg(unix)]
-    open_opts.custom_flags(libc::O_NOFOLLOW);
-    let file = open_opts
-        .open(local_transcript)
-        .map_err(|e| format!("Could not open local transcript (symlinks refused): {e}"))?;
-    let fd_meta =
-        file.metadata().map_err(|e| format!("Could not inspect opened local transcript: {e}"))?;
-    if !fd_meta.file_type().is_file() {
-        return Err("Local transcript is not a regular file.".to_owned());
-    }
-    if fd_meta.len() > MAX_TRANSCRIPT_BYTES {
-        return Err(format!(
-            "Local transcript exceeds the {} MiB transfer limit.",
-            MAX_TRANSCRIPT_BYTES / (1024 * 1024)
-        ));
-    }
-    let canon = fs::canonicalize(local_transcript)
-        .map_err(|e| format!("Could not resolve local transcript path: {e}"))?;
-    if !canon.starts_with(&root) {
-        return Err("Local transcript is outside the agent's session directory.".to_owned());
-    }
-    #[cfg(unix)]
-    {
-        let path_meta = fs::symlink_metadata(&canon)
-            .map_err(|e| format!("Could not verify local transcript identity: {e}"))?;
-        if path_meta.dev() != fd_meta.dev() || path_meta.ino() != fd_meta.ino() {
-            return Err("Local transcript changed on disk while opening; aborted.".to_owned());
+    expected_sha256: Option<&str>,
+) -> Result<PreparedTranscript, TranscriptPrepError> {
+    let (_canon, raw) = read_verified_local_transcript(expected_root, local_transcript)
+        .map_err(TranscriptPrepError::Failed)?;
+    if let Some(want_sha) = expected_sha256 {
+        let actual_sha = sha256_hex(&raw);
+        if actual_sha != want_sha {
+            return Err(TranscriptPrepError::Drifted(
+                "Local transcript changed on disk after preflight; review the updated size before opting in to copy it."
+                    .to_owned(),
+            ));
         }
-    }
-    let mut raw = Vec::new();
-    file.take(MAX_TRANSCRIPT_BYTES + 1)
-        .read_to_end(&mut raw)
-        .map_err(|e| format!("Could not read local transcript: {e}"))?;
-    if raw.len() as u64 > MAX_TRANSCRIPT_BYTES {
-        return Err("Local transcript grew past the transfer size limit.".to_owned());
     }
     let canon_wt =
         fs::canonicalize(local_worktree).ok().and_then(|p| p.to_str().map(str::to_owned));
-    match kind {
+    let bytes = match kind {
         "claude" => {
             rewrite_claude_transcript_cwd(&raw, local_worktree, canon_wt.as_deref(), host_worktree)
         }
         "pi" => rewrite_pi_transcript_cwd(&raw, local_worktree, canon_wt.as_deref(), host_worktree),
         _ => Err(format!("Exact transcript transfer is not supported for '{kind}'.")),
     }
+    .map_err(TranscriptPrepError::Failed)?;
+    let sha256 = sha256_hex(&bytes);
+    Ok(PreparedTranscript { bytes, sha256 })
 }
 
-/// POSIX `/bin/sh` script (`$1` = remote_home, `$2` = rel_dir, `$3` = filename):
-/// Walks every component of `$rel_dir` under `$remote_home`, refuses symlinks on every
-/// traversed/created component and on the destination file (exit 18), creates missing
-/// directories with `umask 077`, enforces `0700` on the leaf project dir, allocates a
-/// `0600` temp file inside it, and prints its path.
-const TRANSCRIPT_STAGE_INIT_SCRIPT: &str = "\
-set -eu
-home=$1 rel=$2 name=$3
-case \"$home\" in /*) ;; *) exit 22;; esac
-[ \"$home\" != \"/\" ] || exit 22
-[ -d \"$home\" ] || exit 18
-case \"$rel\" in ''|/*|*/|*//*|..|*/..|../*|*/../*) exit 22;; esac
-case \"$name\" in ''|*/*|*..*) exit 22;; esac
-cur=$home
-OLDIFS=$IFS
-IFS=/
-for part in $rel; do
-  cur=\"$cur/$part\"
-  [ ! -L \"$cur\" ] || exit 18
-  if [ ! -e \"$cur\" ]; then
-    (umask 077 && mkdir -- \"$cur\")
-  fi
-  [ -d \"$cur\" ] && [ ! -L \"$cur\" ] || exit 18
-done
-IFS=$OLDIFS
-chmod 700 \"$cur\"
-[ ! -L \"$cur/$name\" ] && [ ! -d \"$cur/$name\" ] || exit 18
-umask 077
-tmp=$(mktemp \"$cur/.tempest-tx-XXXXXX\")
-chmod 600 \"$tmp\"
-printf '%s\\n' \"$tmp\"";
+/// FD-bound Python 3 helper run on the remote host over `machine.exec`:
+/// - Walks every path component under `remote_home` via `O_RDONLY | O_DIRECTORY | O_NOFOLLOW`
+///   with `dir_fd` (refusing any ancestor symlink with exit 18).
+/// - Opens every regular file with `O_NOFOLLOW | O_NONBLOCK` and verifies `S_ISREG` + `(dev, ino)`
+///   on the opened FD before writing, hashing, linking, or removing.
+/// - Streams transcript bytes strictly over `stdin` (never `argv`).
+/// - Publishes atomically via no-clobber `os.link(tmp, dest, src_dir_fd=leaf, dst_dir_fd=leaf)`:
+///   accepts an existing regular non-symlink file ONLY if its SHA-256 matches `want_sha`
+///   (idempotent retry), and refuses with exit 43 if a different file exists (never clobbering
+///   host-only session turns).
+const REMOTE_TRANSCRIPT_HELPER_PY: &str = r#"import errno, hashlib, os, secrets, stat, sys
 
-/// POSIX `/bin/sh` script (`$1` = tmp_path):
-/// Appends raw stdin bytes to the private temp file (never putting transcript contents in argv).
-const TRANSCRIPT_STAGE_APPEND_SCRIPT: &str = "\
-set -eu
-tmp=$1
-case \"$tmp\" in /*) ;; *) exit 22;; esac
-[ -f \"$tmp\" ] && [ ! -L \"$tmp\" ] || exit 18
-cat >> \"$tmp\"";
+def die(code, msg=""):
+    if msg:
+        sys.stderr.write(msg + "\n")
+    sys.exit(code)
 
-/// POSIX `/bin/sh` script (`$1` = tmp_path, `$2` = dest_path, `$3` = want_sha256, `$4` = want_cksum):
-/// Verifies cryptographic SHA-256 (falling back to POSIX `cksum` only if no SHA-256 tool exists),
-/// refuses symlink/directory destinations, enforces `0600`, and atomically moves into place.
-const TRANSCRIPT_STAGE_COMMIT_SCRIPT: &str = "\
-set -eu
-tmp=$1 dest=$2 want_sha=$3 want_ck=$4
-[ -f \"$tmp\" ] && [ ! -L \"$tmp\" ] || exit 18
-[ ! -L \"$dest\" ] && [ ! -d \"$dest\" ] || exit 18
-if command -v sha256sum >/dev/null 2>&1; then
-  got=$(sha256sum \"$tmp\" | awk '{print $1}')
-  [ \"$got\" = \"$want_sha\" ] || { rm -f -- \"$tmp\"; exit 41; }
-elif command -v shasum >/dev/null 2>&1; then
-  got=$(shasum -a 256 \"$tmp\" | awk '{print $1}')
-  [ \"$got\" = \"$want_sha\" ] || { rm -f -- \"$tmp\"; exit 41; }
-elif command -v openssl >/dev/null 2>&1; then
-  got=$(openssl dgst -sha256 \"$tmp\" | awk '{print $NF}')
-  [ \"$got\" = \"$want_sha\" ] || { rm -f -- \"$tmp\"; exit 41; }
-else
-  got=$(cksum < \"$tmp\" | awk '{print $1 \" \" $2}')
-  [ \"$got\" = \"$want_ck\" ] || { rm -f -- \"$tmp\"; exit 41; }
-fi
-chmod 600 \"$tmp\"
-mv -f -- \"$tmp\" \"$dest\"";
+def valid_part(p):
+    return bool(p) and p not in (".", "..") and "/" not in p and "\\" not in p and "\x00" not in p
+
+def open_dir_chain(home, rel, create):
+    if not home.startswith("/") or home == "/":
+        die(22, "invalid home")
+    parts = rel.split("/")
+    if not parts or not all(valid_part(p) for p in parts):
+        die(22, "invalid rel_dir")
+    try:
+        cur = os.open(home, os.O_RDONLY | os.O_DIRECTORY)
+    except OSError as e:
+        die(18, str(e))
+    for part in parts:
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        nxt = None
+        try:
+            nxt = os.open(part, flags, dir_fd=cur)
+        except FileNotFoundError:
+            if not create:
+                os.close(cur)
+                return None
+            try:
+                os.mkdir(part, 0o700, dir_fd=cur)
+            except FileExistsError:
+                pass
+            except OSError as e:
+                os.close(cur)
+                die(18, str(e))
+            try:
+                nxt = os.open(part, flags, dir_fd=cur)
+            except OSError as e:
+                os.close(cur)
+                die(18, str(e))
+        except OSError as e:
+            os.close(cur)
+            die(18, str(e))
+        os.close(cur)
+        cur = nxt
+    return cur
+
+def write_all_fd(fd, data):
+    view = memoryview(data)
+    total = 0
+    while total < len(view):
+        n = os.write(fd, view[total:])
+        if n <= 0:
+            die(1, "short write")
+        total += n
+
+def sha256_fd(fd):
+    h = hashlib.sha256()
+    while True:
+        chunk = os.read(fd, 65536)
+        if not chunk:
+            break
+        h.update(chunk)
+    return h.hexdigest()
+
+def parse_pair(s):
+    a, b = s.split(":", 1)
+    return int(a), int(b)
+
+def safe_unlink(leaf_fd, name):
+    try:
+        os.unlink(name, dir_fd=leaf_fd)
+    except FileNotFoundError:
+        pass
+
+def publish_no_clobber(leaf_fd, tmp_name, tmp_dev, tmp_ino, filename, want_sha):
+    try:
+        st_tmp = os.lstat(tmp_name, dir_fd=leaf_fd)
+    except OSError as e:
+        die(18, str(e))
+    if not stat.S_ISREG(st_tmp.st_mode) or (st_tmp.st_dev, st_tmp.st_ino) != (tmp_dev, tmp_ino):
+        die(18, "staged temp file changed")
+    try:
+        os.link(tmp_name, filename, src_dir_fd=leaf_fd, dst_dir_fd=leaf_fd)
+        safe_unlink(leaf_fd, tmp_name)
+        return
+    except FileExistsError:
+        safe_unlink(leaf_fd, tmp_name)
+        try:
+            efd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=leaf_fd)
+        except OSError as e:
+            die(18, str(e))
+        try:
+            est = os.fstat(efd)
+            if not stat.S_ISREG(est.st_mode):
+                die(18, "destination is not a regular file")
+            got = sha256_fd(efd)
+            if got == want_sha:
+                os.fchmod(efd, 0o600)
+                return
+            die(43, "a different transcript already exists at destination")
+        finally:
+            os.close(efd)
+    except OSError as e:
+        safe_unlink(leaf_fd, tmp_name)
+        die(18 if e.errno in (errno.ELOOP, errno.ENOTDIR, errno.EISDIR) else 1, str(e))
+
+cmd = sys.argv[1]
+if cmd == "put-single":
+    home, rel, filename, want_sha = sys.argv[2:6]
+    if not valid_part(filename):
+        die(22, "invalid filename")
+    leaf = open_dir_chain(home, rel, True)
+    tmp_name = None
+    try:
+        os.fchmod(leaf, 0o700)
+        try:
+            dst_st = os.lstat(filename, dir_fd=leaf)
+            if not stat.S_ISREG(dst_st.st_mode):
+                die(18, "destination is not a regular file")
+        except FileNotFoundError:
+            pass
+        tmp_name = ".tempest-tx-" + secrets.token_hex(8)
+        tfd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=leaf)
+        h = hashlib.sha256()
+        try:
+            while True:
+                buf = sys.stdin.buffer.read(65536)
+                if not buf:
+                    break
+                h.update(buf)
+                write_all_fd(tfd, buf)
+            os.fchmod(tfd, 0o600)
+            os.fsync(tfd)
+            tst = os.fstat(tfd)
+        finally:
+            os.close(tfd)
+        if h.hexdigest() != want_sha:
+            safe_unlink(leaf, tmp_name)
+            die(41, "sha256 mismatch")
+        publish_no_clobber(leaf, tmp_name, tst.st_dev, tst.st_ino, filename, want_sha)
+        tmp_name = None
+    finally:
+        if tmp_name is not None:
+            safe_unlink(leaf, tmp_name)
+        os.close(leaf)
+
+elif cmd == "init":
+    home, rel, filename = sys.argv[2:5]
+    if not valid_part(filename):
+        die(22, "invalid filename")
+    leaf = open_dir_chain(home, rel, True)
+    try:
+        os.fchmod(leaf, 0o700)
+        lst = os.fstat(leaf)
+        try:
+            dst_st = os.lstat(filename, dir_fd=leaf)
+            if not stat.S_ISREG(dst_st.st_mode):
+                die(18, "destination is not a regular file")
+        except FileNotFoundError:
+            pass
+        tmp_name = ".tempest-tx-" + secrets.token_hex(8)
+        tfd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=leaf)
+        try:
+            os.fchmod(tfd, 0o600)
+            tst = os.fstat(tfd)
+        finally:
+            os.close(tfd)
+        sys.stdout.write(f"{tmp_name}\n{lst.st_dev}:{lst.st_ino}\n{tst.st_dev}:{tst.st_ino}\n")
+    finally:
+        os.close(leaf)
+
+elif cmd == "append":
+    home, rel, tmp_name, leaf_id, tmp_id, offset_s = sys.argv[2:8]
+    if not valid_part(tmp_name) or not tmp_name.startswith(".tempest-tx-"):
+        die(22, "invalid tmp_name")
+    want_leaf = parse_pair(leaf_id)
+    want_tmp = parse_pair(tmp_id)
+    expected_offset = int(offset_s)
+    leaf = open_dir_chain(home, rel, False)
+    if leaf is None:
+        die(18, "directory missing")
+    try:
+        lst = os.fstat(leaf)
+        if (lst.st_dev, lst.st_ino) != want_leaf:
+            die(18, "directory identity changed")
+        try:
+            tfd = os.open(tmp_name, os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=leaf)
+        except OSError as e:
+            die(18, str(e))
+        try:
+            tst = os.fstat(tfd)
+            if not stat.S_ISREG(tst.st_mode) or (tst.st_dev, tst.st_ino) != want_tmp:
+                die(18, "temp file identity changed")
+            if tst.st_size != expected_offset:
+                die(18, "temp file offset mismatch")
+            os.lseek(tfd, expected_offset, os.SEEK_SET)
+            while True:
+                buf = sys.stdin.buffer.read(65536)
+                if not buf:
+                    break
+                write_all_fd(tfd, buf)
+        finally:
+            os.close(tfd)
+    finally:
+        os.close(leaf)
+
+elif cmd == "commit":
+    home, rel, tmp_name, filename, leaf_id, tmp_id, want_sha = sys.argv[2:9]
+    if not valid_part(tmp_name) or not tmp_name.startswith(".tempest-tx-") or not valid_part(filename):
+        die(22, "invalid args")
+    want_leaf = parse_pair(leaf_id)
+    want_tmp = parse_pair(tmp_id)
+    leaf = open_dir_chain(home, rel, False)
+    if leaf is None:
+        die(18, "directory missing")
+    try:
+        lst = os.fstat(leaf)
+        if (lst.st_dev, lst.st_ino) != want_leaf:
+            die(18, "directory identity changed")
+        try:
+            tfd = os.open(tmp_name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=leaf)
+        except OSError as e:
+            die(18, str(e))
+        try:
+            tst = os.fstat(tfd)
+            if not stat.S_ISREG(tst.st_mode) or (tst.st_dev, tst.st_ino) != want_tmp:
+                die(18, "temp file identity changed")
+            got = sha256_fd(tfd)
+            if got != want_sha:
+                safe_unlink(leaf, tmp_name)
+                die(41, "sha256 mismatch")
+            os.fchmod(tfd, 0o600)
+            os.fsync(tfd)
+        finally:
+            os.close(tfd)
+        publish_no_clobber(leaf, tmp_name, want_tmp[0], want_tmp[1], filename, want_sha)
+    finally:
+        os.close(leaf)
+
+elif cmd == "cleanup":
+    home, rel, tmp_name, filename, want_sha = sys.argv[2:7]
+    leaf = open_dir_chain(home, rel, False)
+    if leaf is None:
+        sys.exit(0)
+    try:
+        if tmp_name:
+            if not valid_part(tmp_name) or not tmp_name.startswith(".tempest-tx-"):
+                die(22, "invalid tmp_name")
+            try:
+                st = os.lstat(tmp_name, dir_fd=leaf)
+                if stat.S_ISREG(st.st_mode):
+                    safe_unlink(leaf, tmp_name)
+            except FileNotFoundError:
+                pass
+        if filename and want_sha:
+            if not valid_part(filename):
+                die(22, "invalid filename")
+            try:
+                efd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=leaf)
+            except FileNotFoundError:
+                sys.exit(0)
+            except OSError as e:
+                die(18, str(e))
+            try:
+                est = os.fstat(efd)
+                if stat.S_ISREG(est.st_mode) and sha256_fd(efd) == want_sha:
+                    cur_st = os.lstat(filename, dir_fd=leaf)
+                    if (cur_st.st_dev, cur_st.st_ino) == (est.st_dev, est.st_ino):
+                        safe_unlink(leaf, filename)
+            finally:
+                os.close(efd)
+    finally:
+        os.close(leaf)
+else:
+    die(22, "unknown cmd")
+"#;
 
 fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
@@ -2554,17 +2975,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
     hex
 }
 
-/// Upload `bytes` to `target` on the host over `machine.exec` stdin (never `argv`), enforcing
-/// ancestor symlink checks, `0600` permissions, SHA-256 integrity verification, atomic placement,
-/// and temp-file cleanup on any error.
-pub fn upload_transcript_to_host(
-    runner: &dyn HostRunner,
-    target: &RemoteTranscriptTarget,
-    bytes: &[u8],
-) -> Result<(), String> {
-    if bytes.len() as u64 > MAX_TRANSCRIPT_BYTES {
-        return Err("Transcript exceeds maximum transfer size.".to_owned());
-    }
+fn validate_upload_target(target: &RemoteTranscriptTarget) -> Result<String, String> {
     if !is_safe_remote_abs_path(&target.remote_home)
         || target.rel_dir.is_empty()
         || !target.rel_dir.split('/').all(is_safe_path_component)
@@ -2572,79 +2983,270 @@ pub fn upload_transcript_to_host(
     {
         return Err("Invalid remote transcript destination.".to_owned());
     }
-    let expected_parent = format!("{}/{}", target.remote_home, target.rel_dir);
-    let expected_full = format!("{expected_parent}/{}", target.filename);
+    let expected_full = format!("{}/{}/{}", target.remote_home, target.rel_dir, target.filename);
     if target.full_path != expected_full {
         return Err("Remote transcript destination path is inconsistent.".to_owned());
     }
+    Ok(expected_full)
+}
 
-    let init = runner.run(
+fn cleanup_temp_only(
+    runner: &dyn HostRunner,
+    target: &RemoteTranscriptTarget,
+    tmp_name: &str,
+) -> bool {
+    runner
+        .run(
+            &[
+                "python3",
+                "-c",
+                REMOTE_TRANSCRIPT_HELPER_PY,
+                "cleanup",
+                &target.remote_home,
+                &target.rel_dir,
+                tmp_name,
+                "",
+                "",
+            ],
+            None,
+            QUICK,
+        )
+        .is_ok_and(|out| out.succeeded())
+}
+
+/// Safely clean up a recorded partial temp file or uncertain exact-SHA-256 final transcript
+/// on the host using FD-bound directory traversal (never deleting a different transcript).
+pub fn cleanup_remote_transcript_artifact(
+    runner: &dyn HostRunner,
+    artifact: &RemoteTranscriptArtifact,
+) -> Result<(), String> {
+    if !is_safe_remote_abs_path(&artifact.remote_home)
+        || artifact.rel_dir.is_empty()
+        || !artifact.rel_dir.split('/').all(is_safe_path_component)
+        || !is_safe_transcript_filename(&artifact.filename)
+    {
+        return Err("Invalid remote transcript artifact metadata.".to_owned());
+    }
+    let tmp_arg = artifact.staged_temp_name.as_deref().unwrap_or("");
+    let (file_arg, sha_arg) = if artifact.final_uncertain {
+        (artifact.filename.as_str(), artifact.expected_sha256.as_str())
+    } else {
+        ("", "")
+    };
+    let out = runner.run(
         &[
-            "/bin/sh",
+            "python3",
             "-c",
-            TRANSCRIPT_STAGE_INIT_SCRIPT,
-            "_",
-            &target.remote_home,
-            &target.rel_dir,
-            &target.filename,
+            REMOTE_TRANSCRIPT_HELPER_PY,
+            "cleanup",
+            &artifact.remote_home,
+            &artifact.rel_dir,
+            tmp_arg,
+            file_arg,
+            sha_arg,
         ],
         None,
         QUICK,
     )?;
-    if !init.succeeded() {
-        return Err(if init.code == Some(18) {
-            format!(
-                "Refused to write transcript through a symlink or directory at {expected_full}."
-            )
-        } else {
-            format!("Could not prepare transcript directory on host: {}", init.reason())
+    if out.succeeded() {
+        Ok(())
+    } else if out.code == Some(18) {
+        Err(format!("Refused to clean up transcript through a symlink at {}.", artifact.full_path))
+    } else {
+        Err(format!("Could not clean up remote transcript artifact: {}", out.reason()))
+    }
+}
+
+/// Upload `bytes` to `target` on the host over `machine.exec` stdin (never `argv`), bound to
+/// verified directory/file descriptors (`O_DIRECTORY | O_NOFOLLOW`, `O_NOFOLLOW | O_NONBLOCK`,
+/// `(dev, ino)` across chunks), enforcing `0700` dir / `0600` file, SHA-256 verification, and
+/// atomic no-clobber publication (accepting an identical existing transcript as an idempotent
+/// retry, refusing to overwrite a different existing transcript).
+pub fn upload_transcript_to_host(
+    runner: &dyn HostRunner,
+    target: &RemoteTranscriptTarget,
+    bytes: &[u8],
+) -> Result<(), TranscriptUploadError> {
+    upload_transcript_to_host_with_chunk_size(runner, target, bytes, UPLOAD_CHUNK_BYTES)
+}
+
+fn upload_transcript_to_host_with_chunk_size(
+    runner: &dyn HostRunner,
+    target: &RemoteTranscriptTarget,
+    bytes: &[u8],
+    chunk_size: usize,
+) -> Result<(), TranscriptUploadError> {
+    if bytes.len() as u64 > MAX_TRANSCRIPT_BYTES {
+        return Err(TranscriptUploadError {
+            message: "Transcript exceeds maximum transfer size.".to_owned(),
+            artifact: None,
         });
     }
-    init.require_complete_utf8("transcript stage init")?;
-    let tmp = init.stdout.trim().to_owned();
-    let expected_prefix = format!("{expected_parent}/.tempest-tx-");
-    let Some(leaf) = tmp.strip_prefix(&expected_prefix) else {
-        return Err("Host returned an unexpected temporary transcript path.".to_owned());
-    };
-    if leaf.is_empty() || leaf.contains(['/', '\\', '\0']) || leaf.contains("..") {
-        return Err("Host returned an invalid temporary transcript path.".to_owned());
+    let expected_full = validate_upload_target(target)
+        .map_err(|message| TranscriptUploadError { message, artifact: None })?;
+    let expected_sha = sha256_hex(bytes);
+
+    // Single-shot FD-bound upload when the entire transcript fits in one stdin chunk.
+    if bytes.len() <= chunk_size {
+        let res = runner.run_with_stdin(
+            &[
+                "python3",
+                "-c",
+                REMOTE_TRANSCRIPT_HELPER_PY,
+                "put-single",
+                &target.remote_home,
+                &target.rel_dir,
+                &target.filename,
+                &expected_sha,
+            ],
+            None,
+            bytes,
+            QUICK,
+        );
+        return match res {
+            Ok(out) if out.succeeded() => Ok(()),
+            Ok(out) => Err(TranscriptUploadError {
+                message: map_transcript_exit_error(out.code, &expected_full, &out.reason()),
+                artifact: None,
+            }),
+            Err(err) => Err(TranscriptUploadError {
+                message: format!(
+                    "Connection dropped while transferring/finalizing transcript at {expected_full}: {err} (outcome on host is uncertain)."
+                ),
+                artifact: Some(Box::new(RemoteTranscriptArtifact {
+                    remote_home: target.remote_home.clone(),
+                    rel_dir: target.rel_dir.clone(),
+                    filename: target.filename.clone(),
+                    full_path: expected_full,
+                    staged_temp_name: None,
+                    final_uncertain: true,
+                    expected_sha256: expected_sha,
+                })),
+            }),
+        };
     }
 
-    let cleanup = |runner: &dyn HostRunner, tmp: &str| {
-        let _ = runner.run(&["rm", "-f", "--", tmp], None, QUICK);
+    // Multi-chunk FD-bound upload: bind `(leaf_dev, leaf_ino)` and `(tmp_dev, tmp_ino)` across
+    // every chunk and verify `offset` before each write.
+    let init = runner
+        .run(
+            &[
+                "python3",
+                "-c",
+                REMOTE_TRANSCRIPT_HELPER_PY,
+                "init",
+                &target.remote_home,
+                &target.rel_dir,
+                &target.filename,
+            ],
+            None,
+            QUICK,
+        )
+        .map_err(|err| TranscriptUploadError {
+            message: format!("Could not prepare transcript directory on host: {err}"),
+            artifact: None,
+        })?;
+    if !init.succeeded() {
+        return Err(TranscriptUploadError {
+            message: map_transcript_exit_error(init.code, &expected_full, &init.reason()),
+            artifact: None,
+        });
+    }
+    init.require_complete_utf8("transcript stage init")
+        .map_err(|message| TranscriptUploadError { message, artifact: None })?;
+    let mut lines = init.stdout.lines();
+    let (Some(tmp_name), Some(leaf_id), Some(tmp_id)) = (lines.next(), lines.next(), lines.next())
+    else {
+        return Err(TranscriptUploadError {
+            message: "Host returned an unexpected transcript staging response.".to_owned(),
+            artifact: None,
+        });
     };
+    if !tmp_name.starts_with(".tempest-tx-") || !is_safe_path_component(tmp_name) {
+        return Err(TranscriptUploadError {
+            message: "Host returned an invalid temporary transcript filename.".to_owned(),
+            artifact: None,
+        });
+    }
 
-    for chunk in bytes.chunks(UPLOAD_CHUNK_BYTES) {
+    let mut offset = 0usize;
+    for chunk in bytes.chunks(chunk_size.max(1)) {
+        let offset_s = offset.to_string();
         match runner.run_with_stdin(
-            &["/bin/sh", "-c", TRANSCRIPT_STAGE_APPEND_SCRIPT, "_", &tmp],
+            &[
+                "python3",
+                "-c",
+                REMOTE_TRANSCRIPT_HELPER_PY,
+                "append",
+                &target.remote_home,
+                &target.rel_dir,
+                tmp_name,
+                leaf_id,
+                tmp_id,
+                &offset_s,
+            ],
             None,
             chunk,
             QUICK,
         ) {
-            Ok(out) if out.succeeded() => {}
+            Ok(out) if out.succeeded() => {
+                offset += chunk.len();
+            }
             Ok(out) => {
-                cleanup(runner, &tmp);
-                return Err(format!("Transcript upload failed: {}", out.reason()));
+                let cleaned = cleanup_temp_only(runner, target, tmp_name);
+                return Err(TranscriptUploadError {
+                    message: map_transcript_exit_error(out.code, &expected_full, &out.reason()),
+                    artifact: (!cleaned).then(|| {
+                        Box::new(RemoteTranscriptArtifact {
+                            remote_home: target.remote_home.clone(),
+                            rel_dir: target.rel_dir.clone(),
+                            filename: target.filename.clone(),
+                            full_path: expected_full,
+                            staged_temp_name: Some(tmp_name.to_owned()),
+                            final_uncertain: false,
+                            expected_sha256: expected_sha,
+                        })
+                    }),
+                });
             }
             Err(err) => {
-                cleanup(runner, &tmp);
-                return Err(format!("Transcript upload interrupted: {err}"));
+                let cleaned = cleanup_temp_only(runner, target, tmp_name);
+                let tail = if cleaned {
+                    "Partial temporary file on host was removed."
+                } else {
+                    "Could not remove the partial temporary transcript on host (will clean up on retry/abandon)."
+                };
+                return Err(TranscriptUploadError {
+                    message: format!("Transcript upload interrupted: {err}. {tail}"),
+                    artifact: (!cleaned).then(|| {
+                        Box::new(RemoteTranscriptArtifact {
+                            remote_home: target.remote_home.clone(),
+                            rel_dir: target.rel_dir.clone(),
+                            filename: target.filename.clone(),
+                            full_path: expected_full,
+                            staged_temp_name: Some(tmp_name.to_owned()),
+                            final_uncertain: false,
+                            expected_sha256: expected_sha,
+                        })
+                    }),
+                });
             }
         }
     }
 
-    let expected_sha = sha256_hex(bytes);
-    let expected_ck = posix_cksum(bytes);
     let committed = runner.run(
         &[
-            "/bin/sh",
+            "python3",
             "-c",
-            TRANSCRIPT_STAGE_COMMIT_SCRIPT,
-            "_",
-            &tmp,
-            &expected_full,
+            REMOTE_TRANSCRIPT_HELPER_PY,
+            "commit",
+            &target.remote_home,
+            &target.rel_dir,
+            tmp_name,
+            &target.filename,
+            leaf_id,
+            tmp_id,
             &expected_sha,
-            &expected_ck,
         ],
         None,
         QUICK,
@@ -2652,19 +3254,54 @@ pub fn upload_transcript_to_host(
     match committed {
         Ok(out) if out.succeeded() => Ok(()),
         Ok(out) => {
-            cleanup(runner, &tmp);
-            Err(match out.code {
-                Some(41) => "Uploaded transcript checksum mismatch on host.".to_owned(),
-                Some(18) => {
-                    format!("Refused to overwrite a symlink or directory at {expected_full}.")
-                }
-                _ => format!("Could not finalize transcript on host: {}", out.reason()),
+            let cleaned = cleanup_temp_only(runner, target, tmp_name);
+            Err(TranscriptUploadError {
+                message: map_transcript_exit_error(out.code, &expected_full, &out.reason()),
+                artifact: (!cleaned).then(|| {
+                    Box::new(RemoteTranscriptArtifact {
+                        remote_home: target.remote_home.clone(),
+                        rel_dir: target.rel_dir.clone(),
+                        filename: target.filename.clone(),
+                        full_path: expected_full,
+                        staged_temp_name: Some(tmp_name.to_owned()),
+                        final_uncertain: false,
+                        expected_sha256: expected_sha,
+                    })
+                }),
             })
         }
         Err(err) => {
-            cleanup(runner, &tmp);
-            Err(format!("Transcript upload failed before finalizing: {err}"))
+            // Transport dropped during commit: the link may already have succeeded on the host!
+            // Do NOT blindly claim it failed "before finalizing"; record the uncertain artifact.
+            let cleaned_tmp = cleanup_temp_only(runner, target, tmp_name);
+            Err(TranscriptUploadError {
+                message: format!(
+                    "Connection dropped while finalizing transcript at {expected_full}: {err} (the file may already exist on the host)."
+                ),
+                artifact: Some(Box::new(RemoteTranscriptArtifact {
+                    remote_home: target.remote_home.clone(),
+                    rel_dir: target.rel_dir.clone(),
+                    filename: target.filename.clone(),
+                    full_path: expected_full,
+                    staged_temp_name: (!cleaned_tmp).then(|| tmp_name.to_owned()),
+                    final_uncertain: true,
+                    expected_sha256: expected_sha,
+                })),
+            })
         }
+    }
+}
+
+fn map_transcript_exit_error(code: Option<i32>, expected_full: &str, reason: &str) -> String {
+    match code {
+        Some(41) => "Uploaded transcript SHA-256 verification failed on host.".to_owned(),
+        Some(43) => format!(
+            "A different transcript already exists at {expected_full} on the host; refusing to overwrite existing host session history."
+        ),
+        Some(18) => format!(
+            "Refused to write transcript through a symlink, non-regular file, or changed directory at {expected_full}."
+        ),
+        _ => format!("Transcript transfer failed on host: {reason}"),
     }
 }
 
@@ -3757,7 +4394,7 @@ mod tests {
         let host_wt = "/srv/worktrees/app/feat-tx";
         let local_wt = fx.local_repo.to_string_lossy().into_owned();
 
-        // Claude rewrite + bounded O_NOFOLLOW local read + stdin 0600 upload.
+        // Claude rewrite + bounded O_NOFOLLOW|O_NONBLOCK local read + stdin 0600 upload.
         let claude_root = fx._dir.path().join("local-home/.claude/projects");
         let claude_proj = claude_root.join(claude_project_dir_name(&local_wt));
         fs::create_dir_all(&claude_proj).unwrap();
@@ -3768,15 +4405,74 @@ mod tests {
         );
         fs::write(&claude_file, &claude_raw).unwrap();
 
-        let (found_path, found_len) =
+        let snap =
             find_local_claude_transcript(claude_root.parent().unwrap(), &local_wt, "abc-123")
                 .unwrap();
-        assert_eq!(found_len, claude_raw.len() as u64);
+        assert_eq!(snap.bytes, claude_raw.len() as u64);
 
-        let rewritten =
-            prepare_transcript_bytes("claude", &claude_root, &found_path, &local_wt, host_wt)
-                .unwrap();
-        let text = String::from_utf8(rewritten.clone()).unwrap();
+        // Unrelated Claude project directory MUST NOT be returned as a fallback.
+        let other_proj = claude_root.join("-unrelated-project");
+        fs::create_dir_all(&other_proj).unwrap();
+        fs::write(
+            other_proj.join("other-sid.jsonl"),
+            "{\"type\":\"user\",\"cwd\":\"/unrelated/project\",\"sessionId\":\"other-sid\"}\n",
+        )
+        .unwrap();
+        assert!(
+            find_local_claude_transcript(claude_root.parent().unwrap(), &local_wt, "other-sid")
+                .is_none(),
+            "Claude lookup must never fall back to another project's transcript"
+        );
+
+        // Claude transcript with zero records matching local_wt MUST be refused.
+        let zero_match = claude_proj.join("zero-match.jsonl");
+        fs::write(
+            &zero_match,
+            "{\"type\":\"user\",\"cwd\":\"/someone/else\",\"sessionId\":\"zero-match\"}\n",
+        )
+        .unwrap();
+        assert!(
+            find_local_claude_transcript(claude_root.parent().unwrap(), &local_wt, "zero-match")
+                .is_none()
+        );
+        assert!(
+            prepare_transcript_bytes("claude", &claude_root, &zero_match, &local_wt, host_wt, None)
+                .is_err()
+        );
+
+        // Content SHA-256 drift between preflight and upload MUST return Drifted.
+        let drift_err = prepare_transcript_bytes(
+            "claude",
+            &claude_root,
+            &snap.path,
+            &local_wt,
+            host_wt,
+            Some("0000000000000000000000000000000000000000000000000000000000000000"),
+        )
+        .unwrap_err();
+        assert!(drift_err.is_drifted(), "{drift_err:?}");
+
+        // Incremental byte limit prevents unbounded expansion.
+        let exp_err = rewrite_claude_transcript_cwd_with_limit(
+            claude_raw.as_bytes(),
+            &local_wt,
+            None,
+            &format!("/{}", "a".repeat(200)),
+            claude_raw.len() + 10,
+        )
+        .unwrap_err();
+        assert!(exp_err.contains("transfer size limit"), "{exp_err}");
+
+        let prepared = prepare_transcript_bytes(
+            "claude",
+            &claude_root,
+            &snap.path,
+            &local_wt,
+            host_wt,
+            Some(&snap.sha256),
+        )
+        .unwrap();
+        let text = String::from_utf8(prepared.bytes.clone()).unwrap();
         assert!(text.contains(&format!("\"cwd\":\"{host_wt}\"")));
         assert!(text.contains("\"cwd\":\"/other\""));
 
@@ -3785,11 +4481,11 @@ mod tests {
             fx.host_home.to_str().unwrap(),
             host_wt,
             "abc-123",
-            &found_path,
+            &snap.path,
         )
         .unwrap();
-        upload_transcript_to_host(&fx.runner, &target, &rewritten).unwrap();
-        assert_eq!(fs::read(&target.full_path).unwrap(), rewritten);
+        upload_transcript_to_host(&fx.runner, &target, &prepared.bytes).unwrap();
+        assert_eq!(fs::read(&target.full_path).unwrap(), prepared.bytes);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -3803,7 +4499,18 @@ mod tests {
             assert_eq!(dir_mode, 0o700);
         }
 
-        // Pi rewrite + cwd verification + 0600 stdin upload.
+        // Idempotent retry with identical transcript bytes MUST succeed.
+        upload_transcript_to_host(&fx.runner, &target, &prepared.bytes).unwrap();
+
+        // Existing DIFFERENT transcript on host (e.g. host accumulated turns) MUST NOT be clobbered!
+        let host_extra = format!("{text}{{\"type\":\"assistant\",\"text\":\"host-only turn\"}}\n");
+        fs::write(&target.full_path, &host_extra).unwrap();
+        let clobber_err =
+            upload_transcript_to_host(&fx.runner, &target, &prepared.bytes).unwrap_err();
+        assert!(clobber_err.message.contains("refusing to overwrite"), "{}", clobber_err.message);
+        assert_eq!(fs::read_to_string(&target.full_path).unwrap(), host_extra);
+
+        // Pi rewrite + required string cwd verification + 0600 stdin upload.
         let pi_root = fx._dir.path().join("local-home/.pi/agent/sessions");
         let pi_proj = pi_root.join(pi_project_dir_name(&local_wt));
         fs::create_dir_all(&pi_proj).unwrap();
@@ -3813,31 +4520,42 @@ mod tests {
              {{\"type\":\"message\",\"id\":\"m1\",\"message\":{{\"role\":\"user\",\"content\":\"hello\"}}}}\n"
         );
         fs::write(&pi_file, &pi_raw).unwrap();
-        let (pi_found, _) = validate_local_pi_transcript(&pi_root, &pi_file).unwrap();
-        let pi_rewritten =
-            prepare_transcript_bytes("pi", &pi_root, &pi_found, &local_wt, host_wt).unwrap();
-        let pi_text = String::from_utf8(pi_rewritten.clone()).unwrap();
+        let pi_snap = validate_local_pi_transcript(&pi_root, &local_wt, &pi_file).unwrap();
+        let pi_prepared = prepare_transcript_bytes(
+            "pi",
+            &pi_root,
+            &pi_snap.path,
+            &local_wt,
+            host_wt,
+            Some(&pi_snap.sha256),
+        )
+        .unwrap();
+        let pi_text = String::from_utf8(pi_prepared.bytes.clone()).unwrap();
         assert!(pi_text.lines().next().unwrap().contains(&format!("\"cwd\":\"{host_wt}\"")));
         assert!(pi_text.contains("\"content\":\"hello\""));
         assert_eq!(pi_project_dir_name("/srv/my.repo_v2"), "--srv-my.repo_v2--");
 
-        // Pi header cwd mismatch MUST be refused.
-        let wrong_pi =
-            "{\"type\":\"session\",\"version\":3,\"id\":\"sid-2\",\"cwd\":\"/unrelated/wt\"}\n";
-        let err =
-            rewrite_pi_transcript_cwd(wrong_pi.as_bytes(), &local_wt, None, host_wt).unwrap_err();
-        assert!(err.contains("refusing to copy"), "{err}");
+        // Pi header cwd mismatch, missing cwd, and non-string cwd MUST all be refused!
+        for bad_pi in [
+            "{\"type\":\"session\",\"version\":3,\"id\":\"sid-2\",\"cwd\":\"/unrelated/wt\"}\n",
+            "{\"type\":\"session\",\"version\":3,\"id\":\"sid-3\"}\n",
+            "{\"type\":\"session\",\"version\":3,\"id\":\"sid-4\",\"cwd\":123}\n",
+        ] {
+            let err =
+                rewrite_pi_transcript_cwd(bad_pi.as_bytes(), &local_wt, None, host_wt).unwrap_err();
+            assert!(err.contains("refusing to copy"), "{bad_pi} -> {err}");
+        }
 
         let pi_target = remote_transcript_target(
             "pi",
             fx.host_home.to_str().unwrap(),
             host_wt,
             "sid-1",
-            &pi_found,
+            &pi_snap.path,
         )
         .unwrap();
-        upload_transcript_to_host(&fx.runner, &pi_target, &pi_rewritten).unwrap();
-        assert_eq!(fs::read(&pi_target.full_path).unwrap(), pi_rewritten);
+        upload_transcript_to_host(&fx.runner, &pi_target, &pi_prepared.bytes).unwrap();
+        assert_eq!(fs::read(&pi_target.full_path).unwrap(), pi_prepared.bytes);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -3854,7 +4572,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn transcript_transfer_refuses_local_and_remote_symlinks_and_cleans_up_temp_files() {
+    fn transcript_transfer_refuses_symlinks_fifos_ancestor_swaps_and_tracks_uncertain_recovery() {
         use std::os::unix::fs::symlink;
 
         let fx = make_fixture("feat-sym");
@@ -3870,10 +4588,20 @@ mod tests {
         let link_tx = proj.join("sym-1.jsonl");
         symlink(&outside_secret, &link_tx).unwrap();
         assert!(
-            prepare_transcript_bytes("claude", &claude_root, &link_tx, &local_wt, host_wt).is_err()
+            prepare_transcript_bytes("claude", &claude_root, &link_tx, &local_wt, host_wt, None)
+                .is_err()
         );
 
-        // 2. Remote ancestor symlink (`~/.claude/projects` -> outside dir) refused.
+        // 2. Local substituted FIFO fails immediately via O_NONBLOCK without blocking!
+        let fifo_tx = proj.join("fifo-1.jsonl");
+        let mkfifo = Command::new("mkfifo").arg(&fifo_tx).status().unwrap();
+        assert!(mkfifo.success());
+        let fifo_err =
+            prepare_transcript_bytes("claude", &claude_root, &fifo_tx, &local_wt, host_wt, None)
+                .unwrap_err();
+        assert!(fifo_err.message().contains("regular file"), "{fifo_err:?}");
+
+        // 3. Remote ancestor symlink (`~/.claude/projects` -> outside dir) refused.
         let outside_dir = fx._dir.path().join("outside-host");
         fs::create_dir_all(&outside_dir).unwrap();
         fs::create_dir_all(fx.host_home.join(".claude")).unwrap();
@@ -3888,10 +4616,10 @@ mod tests {
         .unwrap();
         let err =
             upload_transcript_to_host(&fx.runner, &target, b"{\"type\":\"user\"}\n").unwrap_err();
-        assert!(err.contains("symlink"), "{err}");
+        assert!(err.message.contains("symlink"), "{}", err.message);
         assert!(fs::read_dir(&outside_dir).unwrap().next().is_none());
 
-        // 3. Remote destination file symlink refused without modifying target.
+        // 4. Remote destination file symlink refused without modifying target.
         fs::remove_file(fx.host_home.join(".claude/projects")).unwrap();
         let leaf_dir = Path::new(&target.full_path).parent().unwrap();
         fs::create_dir_all(leaf_dir).unwrap();
@@ -3900,16 +4628,25 @@ mod tests {
         symlink(&victim, &target.full_path).unwrap();
         let err =
             upload_transcript_to_host(&fx.runner, &target, b"{\"type\":\"user\"}\n").unwrap_err();
-        assert!(err.contains("symlink"), "{err}");
+        assert!(err.message.contains("symlink"), "{}", err.message);
         assert_eq!(fs::read_to_string(&victim).unwrap(), "KEEP_ME");
         fs::remove_file(&target.full_path).unwrap();
 
-        // 4. Mid-upload transport failure cleans up staged temp file.
-        struct FailAppend<'a> {
+        // 5. Multi-chunk FD-bound upload refuses ancestor symlink swap BETWEEN chunks
+        //    without disclosing chunk bytes to the replacement directory!
+        let payload = b"{\"type\":\"user\",\"content\":\"CHUNK_ONE_AND_CHUNK_TWO_SECRET\"}\n";
+        let decoy_dir = fx._dir.path().join("decoy-projects");
+        let decoy_leaf = decoy_dir.join(claude_project_dir_name(host_wt));
+        fs::create_dir_all(&decoy_leaf).unwrap();
+        struct SwapAncestorBeforeSecondChunk<'a> {
             inner: &'a Scratch,
-            calls: std::cell::Cell<usize>,
+            host_home: PathBuf,
+            decoy_dir: PathBuf,
+            decoy_leaf: PathBuf,
+            append_calls: std::cell::Cell<usize>,
+            swapped: std::cell::Cell<bool>,
         }
-        impl HostRunner for FailAppend<'_> {
+        impl HostRunner for SwapAncestorBeforeSecondChunk<'_> {
             fn run(
                 &self,
                 argv: &[&str],
@@ -3925,19 +4662,139 @@ mod tests {
                 stdin: &[u8],
                 within: Duration,
             ) -> Result<host_worktrees::RunOutput, String> {
-                let n = self.calls.get();
-                self.calls.set(n + 1);
-                if n == 0 {
-                    return Err("simulated SSH disconnect".to_owned());
+                let n = self.append_calls.get();
+                self.append_calls.set(n + 1);
+                if n == 1 && !self.swapped.replace(true) {
+                    // Replace `~/.claude/projects` with a symlink to `decoy_dir` containing
+                    // a same-named regular file before chunk 2 is sent!
+                    let tmp_name = argv[6];
+                    fs::write(self.decoy_leaf.join(tmp_name), b"decoy").unwrap();
+                    let projects = self.host_home.join(".claude/projects");
+                    let moved_aside = self.host_home.join(".claude/projects.orig");
+                    fs::rename(&projects, &moved_aside).unwrap();
+                    symlink(&self.decoy_dir, &projects).unwrap();
                 }
                 self.inner.run_with_stdin(argv, cwd, stdin, within)
             }
         }
-        let failing = FailAppend { inner: &fx.runner, calls: std::cell::Cell::new(0) };
-        let err =
-            upload_transcript_to_host(&failing, &target, b"{\"type\":\"user\"}\n").unwrap_err();
-        assert!(err.contains("interrupted"), "{err}");
-        let leftover: Vec<_> = fs::read_dir(leaf_dir).unwrap().flatten().collect();
-        assert!(leftover.is_empty(), "temp file must be cleaned up on failure: {leftover:?}");
+        let swapper = SwapAncestorBeforeSecondChunk {
+            inner: &fx.runner,
+            host_home: fx.host_home.clone(),
+            decoy_dir: decoy_dir.clone(),
+            decoy_leaf: decoy_leaf.clone(),
+            append_calls: std::cell::Cell::new(0),
+            swapped: std::cell::Cell::new(false),
+        };
+        let swap_err =
+            upload_transcript_to_host_with_chunk_size(&swapper, &target, payload, 16).unwrap_err();
+        assert!(swap_err.message.contains("symlink"), "{}", swap_err.message);
+        // Decoy file MUST NOT have received chunk 2's secret bytes!
+        for entry in fs::read_dir(&decoy_leaf).unwrap().flatten() {
+            assert_eq!(fs::read(entry.path()).unwrap(), b"decoy");
+        }
+        // Restore original projects directory for step 6.
+        fs::remove_file(fx.host_home.join(".claude/projects")).unwrap();
+        fs::rename(
+            fx.host_home.join(".claude/projects.orig"),
+            fx.host_home.join(".claude/projects"),
+        )
+        .unwrap();
+        for entry in fs::read_dir(leaf_dir).unwrap().flatten() {
+            let _ = fs::remove_file(entry.path());
+        }
+
+        // 6. Disconnect during multi-chunk append where cleanup ALSO fails records partial temp
+        //    artifact; `cleanup_remote_transcript_artifact` removes it safely on reconnect.
+        struct DisconnectMidUpload<'a> {
+            inner: &'a Scratch,
+            disconnected: std::cell::Cell<bool>,
+        }
+        impl HostRunner for DisconnectMidUpload<'_> {
+            fn run(
+                &self,
+                argv: &[&str],
+                cwd: Option<&str>,
+                within: Duration,
+            ) -> Result<host_worktrees::RunOutput, String> {
+                if self.disconnected.get() {
+                    return Err("simulated SSH disconnect".to_owned());
+                }
+                self.inner.run(argv, cwd, within)
+            }
+            fn run_with_stdin(
+                &self,
+                argv: &[&str],
+                cwd: Option<&str>,
+                stdin: &[u8],
+                within: Duration,
+            ) -> Result<host_worktrees::RunOutput, String> {
+                if !self.disconnected.replace(true) {
+                    // Let chunk 1 succeed, then fail chunk 2 + cleanup!
+                    return self.inner.run_with_stdin(argv, cwd, stdin, within);
+                }
+                Err("simulated SSH disconnect".to_owned())
+            }
+        }
+        let drop_mid =
+            DisconnectMidUpload { inner: &fx.runner, disconnected: std::cell::Cell::new(false) };
+        let mid_err =
+            upload_transcript_to_host_with_chunk_size(&drop_mid, &target, payload, 16).unwrap_err();
+        let art = mid_err.artifact.expect("must record uncleaned temp artifact");
+        assert!(!art.final_uncertain);
+        assert!(art.staged_temp_name.is_some());
+        // Temp file is still on disk until recovery cleanup runs.
+        assert_eq!(fs::read_dir(leaf_dir).unwrap().count(), 1);
+        cleanup_remote_transcript_artifact(&fx.runner, &art).unwrap();
+        assert_eq!(fs::read_dir(leaf_dir).unwrap().count(), 0);
+
+        // 7. Disconnect during final commit records `final_uncertain = true`; cleanup removes
+        //    the final file ONLY if its SHA-256 matches our uploaded transcript!
+        struct DropAfterCommit<'a> {
+            inner: &'a Scratch,
+        }
+        impl HostRunner for DropAfterCommit<'_> {
+            fn run(
+                &self,
+                argv: &[&str],
+                cwd: Option<&str>,
+                within: Duration,
+            ) -> Result<host_worktrees::RunOutput, String> {
+                if argv.get(3) == Some(&"commit") {
+                    // Simulate commit succeeding on host before the reply drops on the wire!
+                    let _ = self.inner.run(argv, cwd, within)?;
+                    return Err("SSH link dropped while reading commit reply".to_owned());
+                }
+                self.inner.run(argv, cwd, within)
+            }
+            fn run_with_stdin(
+                &self,
+                argv: &[&str],
+                cwd: Option<&str>,
+                stdin: &[u8],
+                within: Duration,
+            ) -> Result<host_worktrees::RunOutput, String> {
+                self.inner.run_with_stdin(argv, cwd, stdin, within)
+            }
+        }
+        let drop_commit = DropAfterCommit { inner: &fx.runner };
+        let commit_err =
+            upload_transcript_to_host_with_chunk_size(&drop_commit, &target, payload, 16)
+                .unwrap_err();
+        assert!(
+            commit_err.message.contains("may already exist"),
+            "must report uncertain finalization, got: {}",
+            commit_err.message
+        );
+        let unc_art = commit_err.artifact.expect("must record uncertain final artifact");
+        assert!(unc_art.final_uncertain);
+        assert!(Path::new(&target.full_path).is_file());
+        // If the host file now holds different content, cleanup MUST leave it alone!
+        fs::write(&target.full_path, b"different-host-content").unwrap();
+        cleanup_remote_transcript_artifact(&fx.runner, &unc_art).unwrap();
+        assert_eq!(fs::read(&target.full_path).unwrap(), b"different-host-content");
+        // When the file matches our exact SHA-256, cleanup removes it cleanly!
+        fs::write(&target.full_path, payload).unwrap();
+        cleanup_remote_transcript_artifact(&fx.runner, &unc_art).unwrap();
+        assert!(!Path::new(&target.full_path).exists());
     }
 }

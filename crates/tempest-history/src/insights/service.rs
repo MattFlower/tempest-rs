@@ -860,6 +860,74 @@ mod tests {
     }
 
     #[test]
+    fn artifacts_published_through_the_claude_artifacts_server_are_listed() {
+        // Results as the server gives them: JSON, then a note.
+        let published = |id: &str, title: &str, version: &str| {
+            let answer = json!({"slug": "dc76", "title": title, "version": version,
+                "url": "https://claude.ai/artifact/UDyEucAu3QWdTsvYkjQ1aE"});
+            json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": id,
+                "content": [{"type": "text", "text": answer.to_string()},
+                            {"type": "text", "text": "Once this session's watch connects…"}]}]}})
+        };
+        let acc = claude_acc(&[
+            assistant(
+                json!([tool_use(
+                    "p1",
+                    "mcp__claude-artifacts__publish_files",
+                    json!({"title": "Feature \"Priorities\"", "files": [
+                        {"as": "style.css", "path": "/s/style.css"},
+                        {"as": "index.html", "path": "/s/index.html"}]})
+                )]),
+                None,
+            ),
+            published("p1", "Feature \"Priorities\"", "1"),
+            // A republish passes no title; a rename takes the result's.
+            assistant(
+                json!([tool_use(
+                    "p2",
+                    "mcp__claude-artifacts__edit_version",
+                    json!({"slug": "dc76", "base_version": "1", "edits": []})
+                )]),
+                None,
+            ),
+            published("p2", "Feature Priorities, revised", "2"),
+            assistant(
+                json!([
+                    tool_use(
+                        "p3",
+                        "mcp__claude-artifacts__publish_version",
+                        json!({"title": "Other", "content": "<!DOCTYPE html>"})
+                    ),
+                    tool_use("r1", "mcp__claude-artifacts__read_artifact", json!({"slug": "dc76"}))
+                ]),
+                None,
+            ),
+            tool_result("p3", "Publishing was refused."),
+            tool_result("r1", "https://claude.ai/artifact/Elsewhere"),
+        ]);
+        let artifacts: Vec<_> = acc.artifacts.values().collect();
+        assert_eq!(artifacts.len(), 1, "{artifacts:?}");
+        let artifact = artifacts[0];
+        assert_eq!(artifact.kind, ArtifactKind::Published);
+        assert_eq!(
+            artifact.url.as_deref(),
+            Some("https://claude.ai/artifact/UDyEucAu3QWdTsvYkjQ1aE")
+        );
+        assert_eq!(artifact.title, "Feature Priorities, revised");
+        assert_eq!(artifact.file_path.as_deref(), Some("/s/index.html"));
+        assert_eq!(artifact.updates, 2);
+        // The title is unescaped.
+        let acc = claude_acc(&[
+            assistant(
+                json!([tool_use("p", "mcp__claude-artifacts__publish_version", json!({}))]),
+                None,
+            ),
+            published("p", "Feature \"Priorities\"", "1"),
+        ]);
+        assert_eq!(acc.artifacts.values().next().unwrap().title, "Feature \"Priorities\"");
+    }
+
+    #[test]
     fn claudes_oldest_backup_of_a_file_is_kept() {
         let backup = |version: u64, name: Value| {
             json!({"type": "file-history-snapshot", "snapshot": {"trackedFileBackups": {

@@ -900,6 +900,7 @@ impl AppView {
     }
 
     pub(super) fn fail_dialog(&mut self, error: impl Into<String>, cx: &mut Context<Self>) {
+        self.forget_dialog_placement(cx);
         if let Some(state) = &mut self.dialog {
             state.error = Some(error.into());
             state.busy = false;
@@ -908,6 +909,11 @@ impl AppView {
     }
 
     pub(super) fn submit_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Where a new worktree goes is decided first, off this thread; this
+        // is called again when it has been.
+        if self.decide_place(window, cx) {
+            return;
+        }
         // A worktree that is to be made on another machine.
         if self.dialog.as_ref().is_some_and(|state| !state.busy)
             && let Some(request) = self.host_worktree_request(cx)
@@ -920,6 +926,8 @@ impl AppView {
         let Some(manager) = self.core.read(cx).manager.clone() else {
             return;
         };
+        let reservation = self.dialog_reservation();
+        let paths = self.core.read(cx).paths.clone();
         let Some(state) = &mut self.dialog else {
             return;
         };
@@ -951,6 +959,13 @@ impl AppView {
                                         branch,
                                         use_existing,
                                     )?;
+                                    if let Some(reservation) = &reservation {
+                                        tempest_core::placement::attach(
+                                            &paths,
+                                            reservation,
+                                            &created.worktree.path,
+                                        );
+                                    }
                                     Ok::<_, VcsError>((created, manager.worktrees(&repo_id)))
                                 })
                                 .await

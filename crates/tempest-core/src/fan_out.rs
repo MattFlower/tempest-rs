@@ -637,7 +637,7 @@ fn acquire_private_lock_mode(
     }
 }
 
-fn acquire_private_lock(paths: &Paths, lock_name: &str) -> std::io::Result<File> {
+pub(crate) fn acquire_private_lock(paths: &Paths, lock_name: &str) -> std::io::Result<File> {
     acquire_private_lock_mode(paths, lock_name, false, Duration::from_secs(2))
 }
 
@@ -682,7 +682,7 @@ pub fn try_acquire_worktree_launch_lock(
 /// so a symlink or FIFO can never redirect reads or hang app initialization.
 /// Returns `Ok(None)` when the file or directory does not exist (`NotFound`).
 #[cfg(unix)]
-fn read_private_file_bounded(
+pub(crate) fn read_private_file_bounded(
     dir: &Path,
     file_name: &str,
     max_bytes: usize,
@@ -745,7 +745,7 @@ fn read_private_file_bounded(
 }
 
 #[cfg(not(unix))]
-fn read_private_file_bounded(
+pub(crate) fn read_private_file_bounded(
     dir: &Path,
     file_name: &str,
     max_bytes: usize,
@@ -778,7 +778,11 @@ fn read_private_file_bounded(
 /// directory-relative `openat(..., O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC)`
 /// and `renameat` inside a verified owner-private directory.
 #[cfg(unix)]
-fn write_private_atomic(dir: &Path, file_name: &str, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_private_atomic(
+    dir: &Path,
+    file_name: &str,
+    bytes: &[u8],
+) -> std::io::Result<()> {
     use std::ffi::CString;
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::fs::PermissionsExt;
@@ -851,7 +855,11 @@ fn write_private_atomic(dir: &Path, file_name: &str, bytes: &[u8]) -> std::io::R
 }
 
 #[cfg(not(unix))]
-fn write_private_atomic(dir: &Path, file_name: &str, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_private_atomic(
+    dir: &Path,
+    file_name: &str,
+    bytes: &[u8],
+) -> std::io::Result<()> {
     if !dir.exists() {
         std::fs::create_dir_all(dir)?;
     }

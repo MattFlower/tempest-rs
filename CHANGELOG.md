@@ -13,9 +13,14 @@ here. `PORTING.md` has the full account of what was carried over and how.
 
 ### Added
 
+- **Agents and the `tempest` command line can make worktrees on SSH hosts too.** `create_worktree` (and `tempest worktree create`) now places a new worktree the way the New Worktree dialog's **Automatic** does: on this Mac unless it is busy and a host that takes new worktrees has room and already keeps a clone of the repository. Pass `place` (`--place`) as `here` to keep it on this Mac or a host's name to use that host. The reply says which machine it went to and why, the worktree's path is `ssh://host/path`, and an agent asked for starts there with the hooks and MCP tools the host's Tempest helpers allow and your Keychain variables only if you allowed them for that host. `launch_agent` (`tempest agent launch --worktree ssh://host/path`) can now start an agent in a host worktree from this Mac. Worktrees from a pull request or an issue, and Jujutsu repositories, stay on this Mac.
+- **Limits for each SSH host.** Each host that takes new worktrees has its own **Limits on** group in Settings → SSH Hosts (load for each core, working agents, agent sessions open), so a large server can take more than a small one. Each limit is this Mac's until changed there (`hostSettings.<host>.placement` in `hosts.json`).
+
 ### Fixed
 
 ### Changed
+
+- **Automatic placement spreads new worktrees across SSH hosts instead of piling them onto one.** Before, worktrees made one after another all went to the same host, because neither its load average nor its count of working agents moves for a minute or more after a worktree is made. Each placement is now remembered for ten minutes, or until an agent opens in the worktree, and counted as an agent starting on its machine, so the next one sees it, whether it is made in the dialog, by an agent, or from the command line. A host is chosen by how much room it has left against its own limits, counting its working agents as well as its load, rather than by load alone. Agents that have not yet reported what they are doing count as working, and a new limit, **Agent sessions open** in Settings → SSH Hosts (`placement.maxLiveAgents`, default 12, 0 for no limit), counts idle sessions too, so a machine full of sessions waiting for you is not treated as empty.
 
 ### Removed
 

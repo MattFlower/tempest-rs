@@ -815,6 +815,10 @@ pub struct HostSettings {
     /// ports on their own host).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub disable_agent_port_forwards: bool,
+    /// This host's own limits for when it counts as busy, each one set
+    /// replacing the one in `config.json`'s `placement`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement: Option<crate::placement::PlacementConfig>,
 }
 
 /// The folders on other machines, kept in `hosts.json` beside the settings.
@@ -980,6 +984,50 @@ impl HostFolders {
                 self.host_settings.remove(machine);
             }
         }
+    }
+
+    /// The limits this host has of its own, if any.
+    pub fn placement(&self, machine: &str) -> Option<&crate::placement::PlacementConfig> {
+        self.host_settings.get(machine).and_then(|settings| settings.placement.as_ref())
+    }
+
+    /// Set the limits this host has of its own; empty ones are dropped.
+    pub fn set_placement(&mut self, machine: &str, own: crate::placement::PlacementConfig) {
+        if !is_machine_name(machine) {
+            return;
+        }
+        if own.is_empty() {
+            if let Some(settings) = self.host_settings.get_mut(machine) {
+                settings.placement = None;
+                if *settings == HostSettings::default() {
+                    self.host_settings.remove(machine);
+                }
+            }
+        } else {
+            self.host_settings.entry(machine.to_owned()).or_default().placement = Some(own);
+        }
+    }
+
+    /// The repository kept on `machine` for the one at `local_repo` here:
+    /// one linked to it, or failing that one whose remote is `origin`.
+    pub fn repo_for(
+        &self,
+        machine: &str,
+        local_repo: &str,
+        origin: Option<&str>,
+    ) -> Option<&HostRepo> {
+        let linked = self
+            .repos
+            .iter()
+            .find(|repo| repo.machine == machine && repo.local_repo.as_deref() == Some(local_repo));
+        linked.or_else(|| {
+            let origin = origin?;
+            self.repos.iter().filter(|repo| repo.machine == machine).find(|repo| {
+                repo.origin
+                    .as_deref()
+                    .is_some_and(|theirs| crate::host_worktrees::same_remote(theirs, origin))
+            })
+        })
     }
 
     /// Whether coding agents running in worktrees on `machine` may start TCP

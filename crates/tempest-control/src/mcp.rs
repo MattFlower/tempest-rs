@@ -170,6 +170,7 @@ pub fn tools(config: Option<&McpToolConfig>) -> Vec<Value> {
                 "label": text("Optional tab label for the launched agent."),
                 "focus": flag("When true, switch Tempest's UI focus to the new worktree/tab. Defaults to false (background)."),
                 "no_header": flag("Suppress the automatic [Tempest message from ...] sender header on the initial prompt."),
+                "place": text("Optional machine to make it on: \"auto\" (default) makes it on this Mac unless the Mac is busy and an SSH host that takes new worktrees (Settings → SSH Hosts) has room and already keeps a clone of the repository; \"here\" always uses this Mac; an SSH host's name uses that host. A worktree on a host has an ssh://host/path path, and its agent runs there."),
             }),
             &[],
         ),
@@ -888,6 +889,7 @@ fn call_tool(
                 focus: args.flag("focus")?,
                 from_agent_id: None,
                 no_header: args.flag("no_header")?,
+                place: args.text("place")?,
             };
             let mut control = connect()?;
             control.serving_agent = true;

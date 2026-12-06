@@ -95,6 +95,12 @@ pub fn created_worktree(result: &CreateWorktreeResult) -> String {
     ];
     lines.extend(worktree.title.iter().map(|title| format!("  title: {title}")));
     lines.push(format!("  path: {}", worktree.path));
+    if let Some(machine) = &result.machine {
+        lines.push(format!("  host: {machine}"));
+    }
+    if let Some(placement) = &result.placement {
+        lines.push(format!("  note: {placement}"));
+    }
     if let Some(issue) = &result.issue {
         lines.push(format!("  issue: #{} {} ({})", issue.number, issue.title, issue.url));
     }
@@ -686,6 +692,8 @@ mod tests {
             pr_url: None,
             title_note: None,
             agent: None,
+            machine: None,
+            placement: None,
         };
         assert_eq!(
             created_worktree(&result),

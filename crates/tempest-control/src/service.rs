@@ -27,6 +27,7 @@ use tempest_core::fan_out::{
 };
 use tempest_core::host_helpers::format_remote_show_label;
 use tempest_core::hosts;
+use tempest_core::placement::{Placed, Placement, Want};
 use tempest_core::secrets::MacKeychain;
 use tempest_core::worktree::{SourceRepo, Worktree, WorktreeManager};
 use tempest_core::worktree_titles::{TitleOutcome, TitleSource};
@@ -1442,6 +1443,48 @@ impl Control {
             .or(params.cwd_fallback.clone())
             .unwrap_or_else(|| self.caller.context_path().to_owned());
         let repo = resolve::repo(&repos, &all, params.repo.as_deref(), Some(&context))?.clone();
+
+        // Which machine: only a plain new worktree of a Git repository can
+        // go to a host, where it is made by that machine's own git.
+        let want = crate::placement::parse_want(params.place.as_deref());
+        let plain = from_pr.is_none() && from_issue.is_none();
+        let can_go_to_host = plain && repo.vcs_type == tempest_core::types::VcsType::Git;
+        if let Want::Host(machine) = &want
+            && !can_go_to_host
+        {
+            return Err(ControlError::bad_request(format!(
+                "Only a plain new worktree of a Git repository can be made on {machine}: not one from a pull request or an issue."
+            )));
+        }
+        let want = if can_go_to_host { want } else { Want::Here };
+        let (placed, host_repo) = self.place_worktree(&repo, &want)?;
+        let reservation = crate::placement::ReservationGuard::new(&self.paths, placed.reservation);
+        if let Placement::Host { machine, because } = placed.placement {
+            let host_repo = host_repo.ok_or_else(|| {
+                ControlError::new(
+                    500,
+                    "placement_failed",
+                    format!("No clone of {} is kept on {machine}", repo.name),
+                )
+            })?;
+            return self.create_host_worktree(
+                &repo,
+                &machine,
+                &host_repo,
+                because,
+                &name,
+                params,
+                reservation,
+            );
+        }
+        let busy_note = match placed.placement {
+            Placement::Here { busy: Some(because) } => Some(format!(
+                "This Mac is busy ({because}), but no SSH host that takes new worktrees and keeps a clone of {} has room, so it was made here.",
+                repo.name
+            )),
+            _ => None,
+        };
+
         let mut linked_issue = None;
         let mut pr_url = None;
         let mut default_issue_prompt = None;
@@ -1517,6 +1560,7 @@ impl Control {
                 )
                 .map_err(|error| ControlError::new(400, "workspace_create_failed", error.0))?
         };
+        reservation.attach(&created.worktree.path);
 
         // Titled before any agent starts in it, so the app reads the title
         // when the agent's terminal makes it look. The worktree exists
@@ -1562,6 +1606,161 @@ impl Control {
             pr_url,
             title_note,
             agent,
+            machine: None,
+            placement: busy_note,
+        })
+    }
+
+    /// Decide which machine a new worktree of `repo` is made on, and
+    /// reserve its room there. With a host, also the clone kept there that
+    /// it is to be a worktree of.
+    fn place_worktree(
+        &mut self,
+        repo: &SourceRepo,
+        want: &Want,
+    ) -> Result<(Placed, Option<hosts::HostRepo>), ControlError> {
+        let host_folders = hosts::HostFolders::load(&self.paths);
+        let config = self.manager().config().placement.clone().unwrap_or_default();
+        let origin = match want {
+            Want::Here => None,
+            _ => self.manager().origin_url(&repo.path),
+        };
+        let kept = |machine: &str| host_folders.repo_for(machine, &repo.path, origin.as_deref());
+        if let Want::Host(machine) = want {
+            let machines = self.hc.machines().map_err(hc_error)?;
+            if !machines.iter().any(|known| known.name == *machine) {
+                return Err(ControlError::not_found(
+                    "host_not_found",
+                    format!("There is no SSH host called {machine} (Settings → SSH Hosts)."),
+                ));
+            }
+            if !machines.iter().any(|known| known.name == *machine && known.is_connected()) {
+                return Err(ControlError::new(
+                    503,
+                    "host_unreachable",
+                    format!("{machine} is out of reach."),
+                ));
+            }
+            if kept(machine).is_none() {
+                return Err(ControlError::new(
+                    400,
+                    "host_repo_missing",
+                    format!(
+                        "{machine} keeps no clone of {}. Make one worktree of it there from New Worktree in Tempest first (it clones the repository there).",
+                        repo.name
+                    ),
+                ));
+            }
+        }
+        let placed = crate::placement::place_new_worktree(
+            &self.hc,
+            &self.paths,
+            &config,
+            &host_folders,
+            want,
+            &|machine| kept(machine).is_some(),
+        );
+        let host_repo = placed.placement.machine().and_then(kept).cloned();
+        Ok((placed, host_repo))
+    }
+
+    /// Make a new worktree in the clone of `repo` kept on `machine`, run
+    /// the prepare script there, and start the agent asked for in it.
+    #[allow(clippy::too_many_arguments)]
+    fn create_host_worktree(
+        &mut self,
+        repo: &SourceRepo,
+        machine: &str,
+        host_repo: &hosts::HostRepo,
+        because: Option<String>,
+        name: &str,
+        params: CreateWorktreeParams,
+        reservation: crate::placement::ReservationGuard,
+    ) -> Result<CreateWorktreeResult, ControlError> {
+        if !tempest_core::worktree::is_valid_worktree_name(name) {
+            return Err(ControlError::bad_request("Worktree name contains invalid characters"));
+        }
+        let prepare = self.manager().repo_settings(&repo.path).prepare_script;
+        let runner =
+            crate::placement::HcRunner { client: self.hc.clone(), machine: machine.to_owned() };
+        let started = tempest_core::host_worktrees::start_worktree(
+            &runner,
+            &tempest_core::host_worktrees::StartHostWorktree {
+                repo: Some(host_repo.path.clone()),
+                origin: host_repo.origin.clone(),
+                name: name.to_owned(),
+                branch: params.branch.clone().filter(|branch| !branch.trim().is_empty()),
+                use_existing_branch: params.use_existing_branch,
+                prepare_script: Some(prepare),
+            },
+        )
+        .map_err(|error| ControlError::new(400, "workspace_create_failed", error))?;
+        let path = hosts::host_path(machine, &started.created.path).ok_or_else(|| {
+            ControlError::new(
+                500,
+                "workspace_create_failed",
+                format!(
+                    "{machine} made the worktree at a path Tempest cannot use: {}",
+                    started.created.path
+                ),
+            )
+        })?;
+        reservation.attach(&path);
+
+        let mut warnings = started.created.warnings.clone();
+        if let Some(base) = &started.created.base {
+            warnings.push(format!(
+                "It starts from {base} on {machine}: commits not pushed from this Mac are not in it."
+            ));
+        }
+        let title_note = params.title.as_ref().map(|_| {
+            "Titles are not kept for worktrees on SSH hosts yet; it is listed by its name."
+                .to_owned()
+        });
+        let placement = Some(match &because {
+            Some(because) => format!("This Mac is busy ({because}), so it was made on {machine}."),
+            None => format!("It was made on {machine}, as asked."),
+        });
+        let prompt = params.prompt.filter(|prompt| !prompt.trim().is_empty());
+        let agent = match params.agent {
+            Some(agent) => Some(self.launch(LaunchAgentParams {
+                agent: Some(agent),
+                prompt,
+                worktree: Some(path.clone()),
+                cwd_fallback: None,
+                model: params.model,
+                effort: params.effort,
+                plan_mode: params.plan_mode,
+                label: params.label,
+                focus: params.focus,
+                from_agent_id: params.from_agent_id,
+                no_header: params.no_header,
+                ..Default::default()
+            })?),
+            None => None,
+        };
+        Ok(CreateWorktreeResult {
+            worktree: WorktreeInfo {
+                id: path.clone(),
+                name: name.to_owned(),
+                path,
+                repo_id: repo.id.clone(),
+                repo_name: repo.name.clone(),
+                repo_path: repo.path.clone(),
+                title: None,
+                activity_state: "none".to_owned(),
+                status: "idle".to_owned(),
+            },
+            worktree_include: None,
+            prepare_script_error: started.prepare_error,
+            prepare_script_skipped: false,
+            warnings,
+            issue: None,
+            pr_url: None,
+            title_note,
+            agent,
+            machine: Some(machine.to_owned()),
+            placement,
         })
     }
 
@@ -2333,6 +2532,153 @@ impl Control {
         })
     }
 
+    /// Start an agent from this Mac in a folder on an SSH host, as the app
+    /// does when a tab is opened there: with the hooks and MCP tools the
+    /// helpers there allow, and Keychain variables only where the user
+    /// allowed them for that host's exact address.
+    fn launch_on_machine(
+        &mut self,
+        machine: &str,
+        folder: &str,
+        agent: AgentKind,
+        params: LaunchAgentParams,
+    ) -> Result<LaunchAgentResult, ControlError> {
+        let folder = if folder.len() > 1 { folder.trim_end_matches('/') } else { folder };
+        let worktree_path = hosts::host_path(machine, folder)
+            .ok_or_else(|| ControlError::bad_request(format!("Invalid host path: {folder}")))?;
+        let machines = self.hc.machines().map_err(hc_error)?;
+        let Some(live) = machines.iter().find(|known| known.name == machine) else {
+            return Err(ControlError::not_found(
+                "host_not_found",
+                format!("There is no SSH host called {machine} (Settings → SSH Hosts)."),
+            ));
+        };
+        if !live.is_connected() {
+            return Err(ControlError::new(
+                503,
+                "host_unreachable",
+                format!("{machine} is out of reach."),
+            ));
+        }
+        let host_folders = hosts::HostFolders::load(&self.paths);
+        let forward_keys = host_folders.forward_keys_for(machine, &live.target);
+        let keychain = if forward_keys {
+            Some(MacKeychain::from_env().map_err(|error| {
+                ControlError::new(
+                    500,
+                    "keychain_unavailable",
+                    format!("Invalid Keychain configuration: {error}"),
+                )
+            })?)
+        } else {
+            None
+        };
+        let folder_name = worktree_name_from_path(folder).unwrap_or_else(|| folder.to_owned());
+
+        let sender = self.sender(params.from_agent_id.as_deref())?;
+        let prompt = params.prompt.filter(|prompt| !prompt.trim().is_empty());
+        let header = sender.as_ref().filter(|_| prompt.is_some() && !params.no_header);
+        let mcp_hint = self.mcp_hint && agent != AgentKind::Pi;
+        let prompt = match (&prompt, header) {
+            (Some(prompt), Some(sender)) => {
+                Some(launch_prompt_with_header(prompt, sender, mcp_hint))
+            }
+            _ => prompt,
+        };
+
+        let terminal_id = uuid::Uuid::new_v4().to_string();
+        let config = self.manager().config().clone();
+        let request = crate::host_launch::HostAgentLaunchRequest {
+            machine,
+            remote_folder: folder,
+            remote_cwd: folder,
+            worktree_path: &worktree_path,
+            folder_name: &folder_name,
+            terminal_id: &terminal_id,
+            kind: agent.as_str(),
+            resume: false,
+            session_id: None,
+            prompt: prompt.as_deref(),
+            config: &config,
+            forward_keys,
+            secrets: keychain.as_ref().map(|k| k as &dyn tempest_core::secrets::SecretStore),
+            known_helpers: None,
+        };
+        let prepared = crate::host_launch::prepare_host_agent_launch_with(
+            &self.hc,
+            &request,
+            &crate::host_launch::HostAgentOptions {
+                model: params.model.as_deref(),
+                effort: params.effort.as_deref(),
+                plan_mode: params.plan_mode,
+            },
+        )
+        .map_err(|error| ControlError::new(500, "host_launch_failed", error))?;
+        let command = prepared.command;
+        let hooks_active = agent != AgentKind::Pi && command.hooks_active;
+        let label = params
+            .label
+            .map(|label| label.trim().to_owned())
+            .filter(|label| !label.is_empty())
+            .unwrap_or_else(|| agent.default_label().to_owned());
+        let parent = sender.as_ref().map(|sender| sender.id.clone());
+
+        let mut env = command.env;
+        env.insert("TEMPEST_PARENT_AGENT_ID".into(), parent.clone().unwrap_or_default());
+        // Only the app mints browser capabilities for host terminals.
+        env.insert(tempest_core::browser::protocol::BROWSER_TOKEN_ENV.into(), String::new());
+
+        let mut terminal_labels = BTreeMap::from([
+            (labels::OWNER.to_owned(), "1".to_owned()),
+            (labels::TERMINAL.to_owned(), terminal_id.clone()),
+            (labels::WORKTREE.to_owned(), worktree_path.clone()),
+            (labels::KIND.to_owned(), agent.to_string()),
+            (labels::LABEL.to_owned(), label.clone()),
+            (labels::HOOKS.to_owned(), if hooks_active { "1" } else { "0" }.to_owned()),
+        ]);
+        let optional = [
+            (labels::HOOKS_REASON, command.hooks_disabled_reason.clone()),
+            (labels::PARENT, parent.clone()),
+            (labels::FOCUS, params.focus.then(|| "1".to_owned())),
+            (labels::SCHEDULE, params.schedule_id.clone()),
+            (labels::SCHEDULE_RUN, params.schedule_run_id.clone()),
+        ];
+        for (name, value) in optional {
+            if let Some(value) = value {
+                terminal_labels.insert(name.to_owned(), value);
+            }
+        }
+        let terminal = self
+            .hc
+            .run(RunParams {
+                argv: command.command,
+                cwd: Some(folder.to_owned()),
+                env,
+                labels: terminal_labels,
+                cols: COLS,
+                rows: ROWS,
+                on: Some(machine.to_owned()),
+            })
+            .map_err(|error| ControlError::new(500, "pty_create_failed", error.to_string()))?;
+
+        Ok(LaunchAgentResult {
+            id: terminal_id,
+            kind: agent,
+            label,
+            worktree_path,
+            worktree_id: None,
+            worktree_name: Some(folder_name),
+            pid: terminal.pid,
+            parent_agent_id: parent,
+            activity_capabilities: ActivityCapabilities::of(
+                agent,
+                Some(hooks_active),
+                command.hooks_disabled_reason.as_deref(),
+            ),
+            header_attached: header.is_some(),
+        })
+    }
+
     /// Start an agent in a new terminal. The app, if it is open, gives the
     /// terminal a tab when it hears of it.
     pub fn launch(&mut self, params: LaunchAgentParams) -> Result<LaunchAgentResult, ControlError> {
@@ -2352,6 +2698,15 @@ impl Control {
         }
         if let Some(host) = self.caller.host.clone() {
             return self.launch_on_host(host, agent, params);
+        }
+        if let Some((machine, folder)) = params
+            .worktree
+            .as_deref()
+            .map(str::trim)
+            .and_then(hosts::parse_host_path)
+            .map(|(machine, folder)| (machine.to_owned(), folder.to_owned()))
+        {
+            return self.launch_on_machine(&machine, &folder, agent, params);
         }
         let (repos, worktrees) = self.repos_and_worktrees();
         let context =

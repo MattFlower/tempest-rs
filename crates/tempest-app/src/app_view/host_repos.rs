@@ -134,7 +134,7 @@ pub(super) fn place_hint(state: &PlaceState, chosen: &Placement, any_takes_work:
 
 impl AppView {
     /// Save the folders and repositories kept on hosts, and tell the windows.
-    fn host_folders_changed(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn host_folders_changed(&mut self, cx: &mut Context<Self>) {
         self.core.update(cx, |core, cx| {
             core.save_host_folders(cx);
             cx.notify();
@@ -515,7 +515,7 @@ impl AppView {
 
     /// Make the folders kept for a repository on a host those its git
     /// lists, letting go of what was open in any that are gone.
-    fn apply_listed_worktrees(
+    pub(super) fn apply_listed_worktrees(
         &mut self,
         machine: &str,
         repo: &str,

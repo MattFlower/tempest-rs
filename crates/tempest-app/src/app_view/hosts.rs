@@ -127,7 +127,7 @@ const HOST_ITEMS: [(&str, PaneTabKind, bool); 11] = [
 ];
 
 /// The commands that are still local-only on a host folder.
-const LOCAL_ONLY: [&str; 12] = [
+const LOCAL_ONLY: [&str; 13] = [
     "session-panel.toggle",
     "open-repo-in-browser",
     "view-pr-in-browser",
@@ -140,6 +140,7 @@ const LOCAL_ONLY: [&str; 12] = [
     "open-plan",
     "open-workspace-claude-settings",
     "fan-out.start",
+    "worktree.move-to-host",
 ];
 
 fn state_color(machine: Option<&Machine>) -> Hsla {
@@ -640,8 +641,9 @@ impl AppCore {
                     .to_owned();
             self.tab_errors.entry(tab.id.clone()).or_insert_with(|| message.clone());
             if self.pending_launch_comments.get(id).is_some_and(|p| p.worktree == worktree_path) {
-                self.fail_pending_launch_comments(id, message, cx);
+                self.fail_pending_launch_comments(id, message.clone(), cx);
             }
+            self.fail_pending_move_handover(worktree_path, id, message, cx);
             return None;
         };
         // Where the shell last was, if it said; else the folder.
@@ -918,10 +920,16 @@ impl AppCore {
                                     {
                                         this.fail_pending_launch_comments(
                                             &terminal_id,
-                                            error,
+                                            error.clone(),
                                             cx,
                                         );
                                     }
+                                    this.fail_pending_move_handover(
+                                        &worktree_owned,
+                                        &terminal_id,
+                                        error,
+                                        cx,
+                                    );
                                 }
                             }
                             cx.notify();
@@ -2489,6 +2497,9 @@ impl AppView {
                         }
                     }
                     core.host_folders.remove_machine(&machine);
+                    if core.moved_worktrees.remove_machine(&machine) {
+                        core.save_moved_worktrees(cx);
+                    }
                     core.host_helpers.remove(&machine);
                     core.bump_host_probe_gen(&machine);
                     core.bump_host_launch_epoch(&machine);

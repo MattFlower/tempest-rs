@@ -176,6 +176,7 @@ pub const COMMANDS: &[Command] = &[
     // Not in tempest2: another machine to run terminals and agents on.
     command("add-host", "Add SSH Host…", Repo, None, false),
     command("host.forward-port", "Forward Port from Host…", Worktree, None, false),
+    command("worktree.move-to-host", "Move Worktree to Host…", Worktree, None, false),
     command("install-herdr-core", "Install herdr-core…", App, None, false),
     // Not in tempest2, which had no updater.
     command("check-for-updates", "Check for Updates…", App, None, false),

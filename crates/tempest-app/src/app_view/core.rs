@@ -405,12 +405,17 @@ pub(crate) struct AppCore {
     pub(super) core_install_declined: bool,
     pub(super) updates: updates::Updates,
     pub(super) host_folders: tempest_core::hosts::HostFolders,
+    pub(super) moved_worktrees: tempest_core::move_to_host::MovedWorktreesStore,
+    pub(super) moves_in_flight: HashSet<String>,
+    pub(super) pending_move_handovers: HashMap<String, super::move_to_host::PendingMoveHandover>,
     pub(super) remembered_directories: BTreeMap<String, Vec<String>>,
     pub(super) checking_out: HashSet<(String, u64)>,
     pub(super) perf_trace: tempest_core::perf_trace::PerfTrace,
     pub(super) perf_monitor: Option<Task<()>>,
     #[cfg(test)]
     pub(super) keychain_service: Option<String>,
+    #[cfg(test)]
+    pub(super) home_override: Option<PathBuf>,
     pub(super) live: bool,
     pub(super) subscriptions: Option<tempest_core::subscription::Response>,
     pub(super) subscription_service: Arc<Mutex<Option<tempest_core::subscription::Service>>>,
@@ -675,12 +680,17 @@ impl AppCore {
             core_install_declined: false,
             updates: updates::Updates::default(),
             host_folders: Default::default(),
+            moved_worktrees: Default::default(),
+            moves_in_flight: HashSet::new(),
+            pending_move_handovers: HashMap::new(),
             remembered_directories: BTreeMap::new(),
             checking_out: Default::default(),
             perf_trace: tempest_core::perf_trace::PerfTrace::new(perf_log_file),
             perf_monitor: None,
             #[cfg(test)]
             keychain_service: None,
+            #[cfg(test)]
+            home_override: None,
             live,
             subscriptions: None,
             subscription_service: Arc::default(),
@@ -2010,6 +2020,7 @@ impl AppCore {
                 {
                     self.fail_pending_launch_comments(terminal_id, message.clone(), cx);
                 }
+                self.fail_pending_move_handover(worktree_path, terminal_id, message.clone(), cx);
             }
             TerminalViewEvent::Exited(code) => {
                 if self
@@ -2111,6 +2122,7 @@ impl AppCore {
             running,
             layout,
             host_folders,
+            moved_worktrees,
             issue_links,
             diff_comments,
             diff_comments_warning,
@@ -2130,6 +2142,7 @@ impl AppCore {
             self.save_review_sessions(cx);
         }
         self.host_folders = host_folders;
+        self.moved_worktrees = moved_worktrees;
         self.fan_out_runs = fan_out_runs;
         self.issue_links = issue_links;
         self.diff_comments.merge_from_disk(diff_comments);
@@ -2724,6 +2737,12 @@ impl AppCore {
                     cx,
                 );
             }
+            self.fail_pending_move_handover(
+                worktree,
+                id,
+                "Host agent tab was closed before starting.".to_owned(),
+                cx,
+            );
         }
         let still_open_ids: HashSet<&str> =
             self.tab_terminals.iter().map(|(_, id)| id.as_str()).collect();

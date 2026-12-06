@@ -1191,6 +1191,57 @@ impl AppView {
         self.add_tab(&pane_id, tab, window, cx);
     }
 
+    /// Open an address clicked in a terminal in a new browser tab. When
+    /// the window has another visible pane beside the terminal's own, open
+    /// the tab there so the terminal stays visible; otherwise open it in
+    /// front in the terminal's pane.
+    pub(super) fn open_url_from_terminal(
+        &mut self,
+        terminal_tab_id: Option<&str>,
+        url: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(path) = self.selected.clone() {
+            // Clicking a link in the Run pane while the Git/jj view covers
+            // the panes brings the panes back so the new tab is visible.
+            self.vcs_mode.remove(&path);
+        }
+        let pane_id = self
+            .current_tree(cx)
+            .and_then(|(path, tree)| {
+                if let Some(maximized) =
+                    self.maximized_panes.get(path).filter(|id| tree.find_pane(id).is_some())
+                {
+                    return Some(maximized.clone());
+                }
+                let panes = tree.all_panes();
+                if let Some(tab_id) = terminal_tab_id {
+                    let beside = panes
+                        .iter()
+                        .find(|pane| !pane.tabs.iter().any(|tab| tab.id == tab_id))
+                        .map(|pane| pane.id.clone());
+                    let same = panes
+                        .iter()
+                        .find(|pane| pane.tabs.iter().any(|tab| tab.id == tab_id))
+                        .map(|pane| pane.id.clone());
+                    beside.or(same)
+                } else {
+                    None
+                }
+            })
+            .or_else(|| self.current_pane(cx).map(|pane| pane.id.clone()));
+        let Some(pane_id) = pane_id else {
+            if !url.is_empty() {
+                cx.open_url(url);
+            }
+            return;
+        };
+        let mut tab = PaneTab::new(PaneTabKind::Browser, "Browser");
+        tab.browser_url = Some(url.to_owned());
+        self.add_tab(&pane_id, tab, window, cx);
+    }
+
     /// Open an address in a new browser tab beside `tab_id` (in its pane,
     /// falling back to the pane in front).
     fn open_url_in_pane_of(
@@ -5729,5 +5780,151 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(post_restart_stranger.code, "unauthorized");
+    }
+
+    #[gpui_kit::test]
+    fn clicking_terminal_url_opens_browser_tab_in_single_split_maximized_and_run_panes(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::app_view::test_support::app_on_repo;
+        use crate::terminal_view::TerminalViewEvent;
+        use tempest_core::pane::PaneNode;
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let worktree = scratch.worktree.clone();
+
+        // 1. Single pane: clicking a URL in the terminal opens a Browser tab in
+        // front in that pane (not hidden in the background with an agent notice).
+        let (pane1_id, term_id) = view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            let tree = core.trees.get(&worktree).expect("worktree tree");
+            let pane = tree.all_panes()[0];
+            let tab = pane.selected_tab().expect("initial shell tab");
+            (pane.id.clone(), tab.terminal_id.clone().expect("terminal id"))
+        });
+
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| {
+                core.on_terminal_event(
+                    &worktree,
+                    &term_id,
+                    &TerminalViewEvent::OpenUrl {
+                        url: "https://example.com/single".into(),
+                        in_pane: true,
+                    },
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            assert!(core.notice.is_none(), "should not show agent-page background notice");
+            let tree = core.trees.get(&worktree).unwrap();
+            let pane = tree.find_pane(&pane1_id).unwrap();
+            let selected = pane.selected_tab().expect("selected tab");
+            assert_eq!(selected.kind, PaneTabKind::Browser);
+            assert_eq!(selected.label, "Browser");
+            assert_eq!(selected.browser_url.as_deref(), Some("https://example.com/single"));
+        });
+
+        // 2. Split panes: clicking a URL in pane1 opens the Browser tab in front
+        // in the sibling pane so the terminal stays visible beside it.
+        let pane2 =
+            tempest_core::pane::Pane::new(Some(PaneTab::new(PaneTabKind::Shell, "Shell 2")));
+        let pane2_id = pane2.id.clone();
+        view.update_in(cx, |app, window, cx| {
+            let tree = app.core.read(cx).trees.get(&worktree).unwrap().clone();
+            let split = PaneNode::Split {
+                id: "split-url-test".into(),
+                children: vec![tree, PaneNode::Leaf(pane2)],
+                ratios: vec![0.5, 0.5],
+            };
+            app.set_tree(split, window, cx);
+        });
+        cx.run_until_parked();
+
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| {
+                core.on_terminal_event(
+                    &worktree,
+                    &term_id,
+                    &TerminalViewEvent::OpenUrl {
+                        url: "https://example.com/split".into(),
+                        in_pane: true,
+                    },
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            let tree = core.trees.get(&worktree).unwrap();
+            let second = tree.find_pane(&pane2_id).unwrap();
+            let selected = second.selected_tab().expect("selected tab in sibling pane");
+            assert_eq!(selected.kind, PaneTabKind::Browser);
+            assert_eq!(selected.browser_url.as_deref(), Some("https://example.com/split"));
+        });
+
+        // 3. Maximized terminal pane: clicking a URL opens the Browser tab in
+        // front in the maximized pane rather than in the hidden sibling pane.
+        view.update(cx, |app, _| {
+            app.maximized_panes.insert(worktree.clone(), pane1_id.clone());
+        });
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| {
+                core.on_terminal_event(
+                    &worktree,
+                    &term_id,
+                    &TerminalViewEvent::OpenUrl {
+                        url: "https://example.com/maximized".into(),
+                        in_pane: true,
+                    },
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            let tree = core.trees.get(&worktree).unwrap();
+            let first = tree.find_pane(&pane1_id).unwrap();
+            let selected = first.selected_tab().expect("selected tab in maximized pane");
+            assert_eq!(selected.kind, PaneTabKind::Browser);
+            assert_eq!(selected.browser_url.as_deref(), Some("https://example.com/maximized"));
+        });
+
+        // 4. Run pane (even while VCS view covers panes): opens a Browser tab
+        // in front and brings the panes back.
+        view.update(cx, |app, _| {
+            app.maximized_panes.remove(&worktree);
+            app.vcs_mode.insert(worktree.clone());
+        });
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| {
+                core.open_terminal_url_in_tab(&worktree, None, "https://example.com/run", cx);
+            });
+        });
+        cx.run_until_parked();
+
+        view.read_with(cx, |app, cx| {
+            assert!(
+                !app.vcs_mode.contains(&worktree),
+                "VCS overlay dismissed so browser tab is visible"
+            );
+            let core = app.core.read(cx);
+            let tree = core.trees.get(&worktree).unwrap();
+            let has_run_tab = tree.all_panes().into_iter().any(|pane| {
+                pane.selected_tab().is_some_and(|tab| {
+                    tab.kind == PaneTabKind::Browser
+                        && tab.browser_url.as_deref() == Some("https://example.com/run")
+                })
+            });
+            assert!(has_run_tab, "Run pane URL opened in a visible browser tab");
+        });
     }
 }

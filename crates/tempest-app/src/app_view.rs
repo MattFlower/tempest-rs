@@ -29,6 +29,7 @@ mod hosts;
 #[cfg(test)]
 mod language_tests;
 mod layout;
+mod linear;
 #[cfg(test)]
 mod multi_window_tests;
 mod phone;
@@ -504,6 +505,8 @@ pub struct AppView {
     settings_state: Option<Entity<gpui_kit::component::setting::SettingsState>>,
     /// Where a new environment variable for an agent is typed.
     env_inputs: Option<settings::EnvInputs>,
+    /// Where a personal Linear API key is pasted (Settings → Linear).
+    linear_key_input: Option<Entity<gpui_kit::component::input::InputState>>,
     /// Where each agent's extra arguments are typed.
     argument_inputs: Option<settings::ArgumentInputs>,
     /// The command whose shortcut the next key press sets.
@@ -727,6 +730,7 @@ impl AppView {
             settings_open: false,
             settings_state: None,
             env_inputs: None,
+            linear_key_input: None,
             argument_inputs: None,
             recording_key: None,
             session_panel_tabs: HashMap::new(),
@@ -1917,7 +1921,11 @@ impl AppView {
                         self.argument_inputs =
                             Some(settings::ArgumentInputs::new(&config, window, cx));
                         self.env_inputs = Some(settings::EnvInputs::new(window, cx));
+                        self.linear_key_input = Some(linear::key_input(window, cx));
                     }
+                    // Each time Settings opens: the sign-in may have changed
+                    // (the command line, a Keychain unlocked since).
+                    self.core.update(cx, |core, cx| core.load_linear_connection(cx));
                     cx.notify();
                 }
             }
@@ -4145,7 +4153,7 @@ impl AppView {
                                         .bg(theme::surface0())
                                         .text_size(px(10.))
                                         .text_color(theme::blue())
-                                        .child(format!("#{}", issue.number))
+                                        .child(issue.label())
                                 })),
                         )
                     })

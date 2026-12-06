@@ -1001,9 +1001,9 @@ impl WorktreeManager {
         branch_override: Option<&str>,
         issue: &crate::issue::IssueDetail,
     ) -> Result<CreatedWorktree, VcsError> {
-        let default_name = crate::issue::issue_worktree_name(issue.number, &issue.title);
+        let default_name = issue.worktree_name();
         let name = name_override.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&default_name);
-        let default_branch = crate::issue::issue_branch_name(issue.number, &issue.title);
+        let default_branch = issue.branch_name();
         let branch =
             branch_override.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&default_branch);
         let vcs_type = self.entry(repo_id).map(|e| e.provider.vcs_type());
@@ -2192,6 +2192,38 @@ mod tests {
     }
 
     #[test]
+    fn create_worktree_from_linear_issue_uses_its_identifier_and_branch() {
+        let fixture = Fixture::new();
+        let repo_path = git_repo(&fixture.root, "app");
+        let mut manager = fixture.manager();
+        let repo = manager.add_repo(repo_path.to_str().unwrap()).unwrap();
+
+        let detail = crate::issue::IssueDetail {
+            source: crate::issue::IssueSource::Linear,
+            repo_slug: String::new(),
+            number: 9,
+            title: "New session from Linear Ticket".into(),
+            body: String::new(),
+            url: "https://linear.app/acme/issue/TEM-9/new-session".into(),
+            state: "Todo".into(),
+            author: "Matt".into(),
+            labels: vec![],
+            identifier: Some("TEM-9".into()),
+            branch_name: Some("matt/tem-9-new-session-from-linear-ticket".into()),
+        };
+        let created = manager.create_worktree_from_issue(&repo.id, None, None, &detail).unwrap();
+        assert_eq!(created.worktree.name, "tem-9-new-session-from-linear-ticket");
+        assert_eq!(
+            manager.branch_name(&created.worktree.path).as_deref(),
+            Some("matt/tem-9-new-session-from-linear-ticket")
+        );
+        let links = crate::issue::IssueLinkStore::load(&fixture.paths);
+        let linked = links.get(&created.worktree.path).expect("link saved");
+        assert_eq!(linked.label(), "TEM-9");
+        assert_eq!(linked.source, crate::issue::IssueSource::Linear);
+    }
+
+    #[test]
     fn create_worktree_from_issue_persists_migrates_and_cleans_issue_link() {
         let fixture = Fixture::new();
         let repo_path = git_repo(&fixture.root, "app");
@@ -2208,6 +2240,8 @@ mod tests {
             state: "OPEN".into(),
             author: "alice".into(),
             labels: vec![],
+            identifier: None,
+            branch_name: None,
         };
         let created = manager.create_worktree_from_issue(&repo.id, None, None, &detail).unwrap();
         assert_eq!(created.worktree.name, "issue-42-fix-login-timeout");
@@ -2285,6 +2319,8 @@ mod tests {
             state: "OPEN".into(),
             author: "alice".into(),
             labels: vec![],
+            identifier: None,
+            branch_name: None,
         };
         let created = manager.create_worktree_from_issue(&repo.id, None, None, &detail).unwrap();
         assert!(created.warnings.is_empty(), "unexpected warnings: {:?}", created.warnings);

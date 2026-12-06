@@ -1066,7 +1066,8 @@ mod tests {
     fn the_phone_page_renders_and_a_test_never_touches_the_daemon(cx: &mut TestAppContext) {
         assert_eq!(page_index_for("phone"), Some(9));
         assert_eq!(page_index_for("9"), Some(9));
-        assert_eq!(page_index_for("10"), None);
+        assert_eq!(page_index_for("linear"), Some(10));
+        assert_eq!(page_index_for("11"), None);
 
         let (_scratch, view, cx) = app_on_repo(cx);
         view.update_in(cx, |app, window, cx| app.run_command("open-settings", window, cx));

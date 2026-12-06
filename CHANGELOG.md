@@ -17,6 +17,8 @@ here. `PORTING.md` has the full account of what was carried over and how.
 
 ### Changed
 
+- **Clicking a link in a terminal now opens it in a Tempest browser tab.** Click any `http://` or `https://` address or hyperlink in a terminal tab or the Run pane to open it in a browser tab (in a pane beside the terminal when the window is split, or in front in the same pane otherwise), even inside full-screen programs and coding agents that track the mouse — previously those programs swallowed plain clicks and links opened in the default browser unless you held ⌘. Hold **⌥** while clicking to open the link in your default browser instead, or right-click a link for **Open Link in Browser Tab**, **Open Link in Default Browser** and **Copy Link**.
+
 ### Removed
 
 ## [0.34.0] - 2026-12-05

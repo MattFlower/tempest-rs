@@ -1072,6 +1072,11 @@ impl Terminal {
 
     // --- Mouse ---
 
+    /// Whether the program has asked for mouse events.
+    pub fn wants_mouse(&self) -> bool {
+        self.term.lock().mode().intersects(TermMode::MOUSE_MODE)
+    }
+
     /// Report a mouse event to the program if it asked for mouse events.
     /// Returns false when it did not, so the UI can select text instead.
     pub fn report_mouse(&self, event: mouse::MouseEvent) -> bool {

@@ -27,15 +27,14 @@ fn plural(count: usize, one: &str, many: &str) -> String {
 
 /// What the notice says when a review is done.
 fn outcome(name: &str, report: &ReviewReport) -> String {
-    let must = report.in_tier(Tier::MustFix).count();
-    let look = report.in_tier(Tier::WorthALook).count();
-    if must + look == 0 {
+    let fix = report.in_tier(Tier::Fix).count();
+    let ask = report.in_tier(Tier::Ask).count();
+    if fix + ask == 0 {
         return format!("Change review of {name}: no findings.");
     }
     format!(
-        "Change review of {name}: {} to fix, {} worth a look.",
-        plural(must, "finding", "findings"),
-        look
+        "Change review of {name}: {} to fix, {ask} to ask about first.",
+        plural(fix, "finding", "findings"),
     )
 }
 
@@ -212,18 +211,18 @@ mod tests {
         assert!(notice.contains("nothing to review"), "{notice}");
 
         // One that finished is summed up and opened beside the work.
-        let done = report("cr-app-1", &scratch.worktree, &["must_fix", "worth_a_look", "withheld"]);
+        let done = report("cr-app-1", &scratch.worktree, &["fix", "ask", "withheld"]);
         save_report(&paths, &done).unwrap();
         view.update_in(cx, |app, window, cx| {
             app.change_review_finished(&paths, &scratch.worktree, Ok(done), window, cx);
         });
         let notice = view.read_with(cx, |app, _| app.notice.clone().unwrap());
-        assert!(notice.contains("1 finding to fix, 1 worth a look"), "{notice}");
+        assert!(notice.contains("1 finding to fix, 1 to ask about first"), "{notice}");
         let tabs = viewer_tabs(cx);
         assert_eq!(tabs.len(), 1);
         assert!(tabs[0].ends_with("change-reviews/cr-app-1.md"), "{tabs:?}");
         let page = std::fs::read_to_string(&tabs[0]).unwrap();
-        assert!(page.contains("## Must fix (1)") && page.contains("## Worth a look (1)"));
+        assert!(page.contains("## Fix (1)") && page.contains("## Ask first (1)"));
 
         // Showing it again finds the same page, in the same tab.
         view.update_in(cx, |app, window, cx| {

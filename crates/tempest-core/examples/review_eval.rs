@@ -16,9 +16,8 @@
 //!
 //! `--raw` measures an agent's own review command instead of Change Review:
 //! it is run on the case as shipped (no request, no prompt of ours), and what
-//! it reports is graded as it rates it. Its top ratings stand for Must fix
-//! (Codex P0 and P1; Claude "important" and above), its lowest for withheld
-//! (Codex P3; Claude "nit"), the rest for Worth a look.
+//! it reports is graded as what it would have fixed: its lowest ratings
+//! (Codex P3; Claude "nit") stand for withheld, everything else for Fix.
 //!
 //! Every review runs two real agents for several minutes: `--limit` and
 //! `--ids` keep a run small, and a run that is stopped picks up where it left
@@ -228,8 +227,8 @@ fn codex_findings(output: &str, repo: &Path) -> Vec<(String, usize, String, &'st
         let path = Path::new(path.trim());
         let path = path.strip_prefix(repo).unwrap_or(path).to_string_lossy().into_owned();
         let tier = match priority {
-            "0" | "1" => "must_fix",
-            "2" => "worth_a_look",
+            "0" | "1" => "fix",
+            "2" => "fix",
             _ => "withheld",
         };
         findings.push((path, first, title.trim().to_owned(), tier));
@@ -257,8 +256,8 @@ fn claude_findings(
             let path = path.strip_prefix(repo).unwrap_or(path).to_string_lossy().into_owned();
             let tier = match text("severity").to_lowercase().as_str() {
                 "nit" | "low" | "minor" | "trivial" | "style" => "withheld",
-                "important" | "critical" | "blocker" | "high" | "major" => "must_fix",
-                _ => "worth_a_look",
+                "important" | "critical" | "blocker" | "high" | "major" => "fix",
+                _ => "fix",
             };
             (path, finding["line"].as_u64().unwrap_or(0) as usize, text("summary"), tier)
         })
@@ -395,14 +394,14 @@ fn main() {
     let (grades, summary) = eval::grade_all(&cases, &labels, &reports);
     for grade in &grades {
         println!(
-            "{:<12} {:<5} required {} | must-fix {} shown {} reported {} || must fix {} shown {} (at nothing known {}) withheld {}{}",
+            "{:<12} {:<5} required {} | under fix {} shown {} reported {} || fix {} shown {} (at nothing known {}) withheld {}{}",
             grade.id,
             if grade.clean { "clean" } else { "real" },
             grade.required,
-            grade.found_must_fix,
+            grade.found_fix,
             grade.found_shown,
             grade.found_reported,
-            grade.must_fix,
+            grade.fix,
             grade.shown,
             grade.shown_unmatched,
             grade.withheld,

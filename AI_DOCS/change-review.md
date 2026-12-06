@@ -22,18 +22,43 @@ exists to stop that reaching the author:
   severity; a finding not tied to a changed line, pre-existing, minor or about
   style is **withheld**: kept in the report, counted, and not shown unless
   asked for (`--all`).
-- **Must fix takes two reviewers.** The only measured gain in the research is
-  the union of two independent reviews. A finding both reported, at major or
-  worse, with its quoted code found in the file, is Must fix. One reviewer's
-  word is Worth a look, at most five (`MAX_UNCONFIRMED`); the rest are
-  withheld as unconfirmed.
+- **The report is made to be fixed unread.** The owner hands it to an agent.
+  Two things go wrong then: a fix undoes something written that way on
+  purpose, and fixes for what the change did not cause make the change grow.
+  So what passes the rules above is **checked** by a third run
+  (`prompt::check_prompt`), which answers three questions of fact about each
+  finding: does it hold, did this change cause it, and does anything written
+  (a comment, a test asserting that very behaviour, the docs or rules, the
+  request) say the behaviour is meant, quoted with its place.
+  `decide::settle` places the finding from those answers; the checker's own
+  `hand_off` is not read.
+  - **Fix**: holds, caused by the change, nothing written against it.
+  - **Ask first**: holds and caused by the change, but something written says
+    it is meant. The quotation goes to the owner; agents are told to change
+    nothing. The quotation is looked up where the checker says it is
+    (`Sources::has_quote`) and the report says when it was not found; that
+    informs, it does not move the finding.
+  - **Withheld**: does not hold or could not be confirmed (`unconfirmed`), or
+    the code behaved that way before (`pre_existing`).
+- **The checker can withhold only on something written.** Its opinion that a
+  behaviour is reasonable is not an intent, and the prompt says so. Measured,
+  that is what kept it from dropping real defects.
+- **Claude checks** when installed, else the first reviewer. Measured, Codex
+  is the better finder and Claude the better checker (below).
+- **A finding the check did not answer stays under Fix, marked not checked**,
+  with a note; of those, one reviewer's word is listed five times at most
+  (`MAX_UNCONFIRMED`). At most 24 findings are checked, eight to a run, the
+  runs at once.
+- Two reviewers finding the same thing no longer decides where it goes, only
+  the order: it comes first, and the report says who found it.
 - **An empty report is a normal answer**, and the prompt, the report and the
   instructions to agents all say so.
 
 Do not add: a severity field for reviewers to fill in, majority voting among
-more reviewers, running code as a filter on findings, or deleting a finding
+more reviewers, running code as a filter on findings, deleting a finding
 that fails a check (demote it; the research found each of the first three made
-results worse, and deletion costs recall).
+results worse, and deletion costs recall), or a way for the checker to
+withhold a finding without quoting something written.
 
 ## The parts
 
@@ -41,11 +66,13 @@ results worse, and deletion costs recall).
   - `scope.rs`: what changed since the merge base with trunk (committed or
     not), by changed line. Rules (`CLAUDE.md`, `AGENTS.md`) are read from the
     **base** commit, so a change cannot write the rule it is judged by.
-  - `prompt.rs`: the reviewers' prompt and the pairing prompt.
-  - `decide.rs`: severity, scope and evidence checks, pairing, tiers.
+  - `prompt.rs`: the reviewers' prompt, the pairing prompt and the check's.
+  - `decide.rs`: severity, scope and evidence checks, pairing, and where a
+    checked finding goes.
   - `mod.rs`: `run_review` runs two reviewers in parallel through the headless
     runner Code Review's guides use (`pr/understanding.rs`), then a pairing
-    call (falling back to text similarity), and saves the report under
+    call (falling back to text similarity), then the check, and saves the
+    report under
     `change-reviews/<id>.json` in the data directory, readable by the user
     only.
 - `tempest-control/src/review.rs`: what agents are offered. `run` (the
@@ -62,10 +89,11 @@ results worse, and deletion costs recall).
 ## Reviewers
 
 Claude and Codex when both are installed, else the one there is, twice.
-Antigravity reviews only when named (`--agent antigravity`): headless, it is
-started with `--print` alone and has no read-only mode, so on an installation
-set to accept edits it could change the files under review. Claude runs in
-plan mode and Codex in a read-only sandbox.
+Antigravity reviews only when named (`--agent antigravity`): headless, it
+runs in its plan mode with a short list of shell commands allowed, and `git`
+is one of them, so it is not held to reading the way the others are. Claude
+runs in plan mode and Codex in a read-only sandbox. The checker runs the
+same way as a reviewer.
 
 Reviewers never see the conversation that wrote the change, only the diff,
 the base's rules and the request.
@@ -139,10 +167,11 @@ cargo run --release -p tempest-core --example review_eval -- \
   count false blocks.
 - **Held-out cases are never loaded.** They exist to check a decision once,
   and anything tuned on them stops being a check. Decide on `--split dev`.
-- **What it reports:** required defects under Must fix, shown at all, and
-  reported at all (the gaps are what pairing and the filter cost); on clean
-  changes, reviews with a Must fix (false blocks) and findings shown per
-  review; with `--repeats N`, how often the same defect got the same severity.
+- **What it reports:** required defects under Fix, shown at all (Fix or Ask
+  first), and reported at all; on clean changes, reviews with anything under
+  Fix and findings shown per review; with `--labels`, how much of the Fix
+  list is a defect the change brought, how much is no defect, and how many
+  such defects are not under Fix; with `--repeats N`, how often the same defect got the same severity.
 - **Each case runs in a scratch repository** made from its two commits alone,
   with `evals/` removed, so reviewers cannot read the answers or the commits
   that later fixed the defects.
@@ -169,9 +198,33 @@ cargo run --release -p tempest-core --example review_eval -- \
   antigravity`, and `--raw codex-review` or `--raw claude-code-review` for
   those commands as they ship, graded by their own ratings.
 
+### What the check was measured to do (2026-12-06)
+
+The check's prompt was run over all 211 findings Claude + Codex reported on
+a 17-case subset, each finding already judged by two readers ("genuine" =
+real and caused by the change). Of the 77 findings the old rules showed, 43
+were genuine (56%), 29 judgement calls, 1 older than the change, 2 not
+defects. With Claude checking, 48 go to Fix, 36 of them genuine (75%), none
+older and none not a defect. With Codex checking, 62 and 38 (61%): it found
+a stated intent for 22 of 199 findings and marked 167 to fix.
+
+Claude's check held back 12 of 107 genuine findings over all 211: nine to
+Ask first with a quotation (the request or a comment states an intent the
+finding says is wrong, which is the owner's call) and three as older than
+the change. It never marked a genuine finding as not holding. What it cannot
+catch: judgement calls where nothing is written either way ("is this worth
+doing at all"); 10 of the 48 are those.
+
+The full account is in the research repository (`agentic-dev-research`,
+`research/change-review-measurement`). Not measured yet: the check as built
+in, on fresh runs over the whole dev split, and how much applying a review's
+fixes grows a change.
+
 ### What the dev split showed (2026-12-04)
 
-All 49 dev cases, one review each (Claude and Codex), before the rule below:
+All 49 dev cases, one review each (Claude and Codex), with the report as it
+was then (**Must fix**: both reviewers; **Worth a look**: one reviewer, five
+at most), before the rule below:
 
 **These recall figures are too high.** They match a finding to a recorded
 defect by place (same file, within five lines), and judging findings by what

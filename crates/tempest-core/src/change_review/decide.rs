@@ -6,8 +6,11 @@
 //!   Limitless's review evals, with its wording made general).
 //! - A finding counts as part of the change only when it is tied to a
 //!   line the change touches. Otherwise it is kept, and not shown.
-//! - Must-fix takes two reviewers finding the same defect on their own.
-//!   One reviewer's word is "worth a look".
+//! - What is left is checked ([`settle`]): a finding goes to the author's
+//!   fix list only if it holds, this change caused it, and nothing written
+//!   says the behaviour is meant. Where something written does say so, the
+//!   finding is one to ask about, with the quotation. The checker answers
+//!   those three questions; where the finding goes is decided here.
 //!
 //! Nothing is deleted on the way: a finding that is not shown is withheld
 //! with its reason, and can be asked for.
@@ -16,14 +19,20 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use super::scope::{ChangeScope, relative_path};
-use super::{Consequence, Finding, Origin, RawFinding, Severity, Tier, Trigger, WithheldAs};
+use super::{
+    Cause, Check, Consequence, Finding, Holds, Intent, Origin, RawFinding, Severity, Tier, Trigger,
+    WithheldAs,
+};
 use crate::pr::understanding::{normalize_ws, strip_quote_marks};
 
 /// A quoted line shorter than this says too little to be looked for.
 const MIN_EVIDENCE_CHARS: usize = 6;
 const MIN_RULE_CHARS: usize = 12;
-/// How many findings that only one reviewer reported are shown.
+/// How many findings that only one reviewer reported are listed when
+/// they could not be checked.
 pub const MAX_UNCONFIRMED: usize = 5;
+/// A quotation shorter than this says too little to be looked for.
+const MIN_QUOTE_CHARS: usize = 12;
 /// Files larger than this are not read to check a quotation.
 const MAX_FILE_BYTES: u64 = 2_000_000;
 
@@ -65,6 +74,45 @@ impl<'a> Sources<'a> {
                 text
             })
             .as_deref()
+    }
+}
+
+/// Text with the marks that open a comment line taken out, so that a
+/// comment quoted as one sentence is found where it runs over lines.
+fn without_comment_marks(text: &str) -> String {
+    text.split_whitespace()
+        .filter(|word| {
+            !matches!(*word, "//" | "///" | "//!" | "/*" | "/**" | "*/" | "*" | "#" | ">")
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+impl Sources<'_> {
+    /// Whether `quote` is written where `source` says: a file of the
+    /// worktree (`src/a.rs:12`), or the request. An ellipsis in the
+    /// quotation stands for words left out.
+    pub fn has_quote(&mut self, source: &str, quote: &str, request: Option<&str>) -> bool {
+        let source = source.trim();
+        let haystack = if source.to_lowercase().starts_with("request") {
+            request.map(without_comment_marks)
+        } else {
+            // `src/a.rs:12-14`, `src/a.rs (some_function)`.
+            let path = source.split_whitespace().next().unwrap_or_default();
+            let path = path.split(':').next().unwrap_or_default();
+            relative_path(&self.scope.worktree, path)
+                .and_then(|path| self.text(&path).map(without_comment_marks))
+        };
+        let Some(haystack) = haystack else {
+            return false;
+        };
+        let quote = without_comment_marks(strip_quote_marks(quote)).replace('…', "...");
+        let pieces: Vec<&str> = quote
+            .split("...")
+            .map(str::trim)
+            .filter(|piece| piece.chars().count() >= MIN_QUOTE_CHARS)
+            .collect();
+        !pieces.is_empty() && pieces.iter().all(|piece| haystack.contains(piece))
     }
 }
 
@@ -224,7 +272,7 @@ fn words(finding: &RawFinding) -> HashSet<String> {
 
 /// Pair findings without a model, for when the pairing step fails: the
 /// same file, lines close together, and much the same words. Strict on
-/// purpose, since a wrong pair would promote a finding to must-fix.
+/// purpose, since a wrong pair would mark a finding as found by both.
 pub fn pair_by_text(a: &[RawFinding], b: &[RawFinding]) -> Vec<(usize, usize)> {
     const LINES_APART: usize = 20;
     const ALIKE: f64 = 0.7;
@@ -286,13 +334,13 @@ fn report_one(group: &[&Assessed], reviewer_names: &[String]) -> Finding {
         let (kind, why) = lead.withheld.clone().expect("not shown has a reason");
         (Tier::Withheld, Some(kind), why)
     } else if corroborated && all_shown && grounded {
-        (Tier::MustFix, None, "two reviewers found it independently".to_owned())
+        (Tier::Fix, None, "two reviewers found it independently".to_owned())
     } else if corroborated && !all_shown {
         let other = group.iter().find(|f| !shown(f)).and_then(|f| f.withheld.as_ref());
         let why = other.map_or_else(String::new, |(_, why)| format!(": {why}"));
-        (Tier::WorthALook, None, format!("the reviewers disagree on how much it matters{why}"))
+        (Tier::Fix, None, format!("the reviewers disagree on how much it matters{why}"))
     } else if corroborated {
-        (Tier::WorthALook, None, "the code it quotes was not found in the file".to_owned())
+        (Tier::Fix, None, "the code it quotes was not found in the file".to_owned())
     } else if !lead.on_written_line {
         // Measured on Limitless's dev cases: one reviewer's finding on a
         // line the change wrote was a known defect 18% of the time, and
@@ -303,7 +351,7 @@ fn report_one(group: &[&Assessed], reviewer_names: &[String]) -> Finding {
             "one reviewer only, and on a line the change did not write".to_owned(),
         )
     } else {
-        (Tier::WorthALook, None, "one reviewer only".to_owned())
+        (Tier::Fix, None, "one reviewer only".to_owned())
     };
 
     let raw = &lead.raw;
@@ -329,10 +377,25 @@ fn report_one(group: &[&Assessed], reviewer_names: &[String]) -> Finding {
         grounded,
         why,
         withheld_as,
+        check: None,
     }
 }
 
-/// Put assessed findings into the report's order: must-fix, worth a look,
+fn in_order(findings: &mut [Finding]) {
+    findings.sort_by(|x, y| {
+        // Within a tier: what both reviewers found, then the more
+        // severe, then what quotes code that is there.
+        let key =
+            |f: &Finding| (f.tier, !f.corroborated, std::cmp::Reverse(f.severity), !f.grounded);
+        (key(x), &x.file, x.line).cmp(&(key(y), &y.file, y.line))
+    });
+    for (index, finding) in findings.iter_mut().enumerate() {
+        finding.id = format!("F{}", index + 1);
+    }
+}
+
+/// Put assessed findings into order: those that passed the rules above
+/// (tier `Fix`, until [`settle`] has the checker's answers), then what is
 /// withheld; the more severe first within each. `pairs` are indices into
 /// `a` and `b` of findings that are the same defect.
 pub fn decide(
@@ -359,33 +422,73 @@ pub fn decide(
     let alone_a = a.iter().enumerate().filter(|(i, _)| !paired_a.contains(i)).map(|(_, f)| f);
     let alone_b = b.iter().enumerate().filter(|(j, _)| !paired_b.contains(j)).map(|(_, f)| f);
     findings.extend(alone_a.chain(alone_b).map(|f| report_one(&[f], reviewer_names)));
-    findings.sort_by(|x, y| {
-        // Within a tier: what both reviewers found, then the more
-        // severe, then what quotes code that is there.
-        let key =
-            |f: &Finding| (f.tier, !f.corroborated, std::cmp::Reverse(f.severity), !f.grounded);
-        (key(x), &x.file, x.line).cmp(&(key(y), &y.file, y.line))
-    });
-    // One reviewer's word is shown only so far: past a handful, a list of
-    // unconfirmed findings costs the author more than it gives.
+    in_order(&mut findings);
+    findings
+}
+
+/// Where a checked finding goes, and why.
+fn placed(check: &Check) -> Option<(Tier, Option<WithheldAs>, String)> {
+    match (check.holds, check.cause) {
+        (Holds::Yes, Cause::Unclear) => None,
+        (Holds::Yes, Cause::Change) if check.intent == Intent::Stated => Some((
+            Tier::Ask,
+            None,
+            "it holds and this change caused it, but something written says the behaviour is meant"
+                .to_owned(),
+        )),
+        (Holds::Yes, Cause::Change) => Some((
+            Tier::Fix,
+            None,
+            "it holds, this change caused it, and nothing written says the behaviour is meant"
+                .to_owned(),
+        )),
+        (Holds::Yes, Cause::Before) => Some((
+            Tier::Withheld,
+            Some(WithheldAs::PreExisting),
+            "the check found the code behaved this way before the change".to_owned(),
+        )),
+        (Holds::No | Holds::Unsure, _) => Some((
+            Tier::Withheld,
+            Some(WithheldAs::Unconfirmed),
+            "the check could not confirm that the code does this".to_owned(),
+        )),
+    }
+}
+
+/// Apply the checker's answers, by finding id, to the findings that
+/// passed the rules, and put the report in its final order: fix, ask,
+/// withheld. A finding with no usable answer stays under `Fix` unchecked,
+/// and of those only so many of one reviewer's are listed. Returns how
+/// many stay unchecked.
+pub fn settle(findings: &mut [Finding], mut checks: HashMap<String, Check>) -> usize {
+    let mut unchecked = 0;
     let mut unconfirmed = 0;
-    for finding in &mut findings {
-        if finding.tier == Tier::WorthALook && !finding.corroborated {
-            unconfirmed += 1;
-            if unconfirmed > MAX_UNCONFIRMED {
-                finding.tier = Tier::Withheld;
-                finding.withheld_as = Some(WithheldAs::Unconfirmed);
-                finding.why = format!(
-                    "one reviewer only, and past the first {MAX_UNCONFIRMED} such findings"
-                );
-            }
+    for finding in findings.iter_mut().filter(|finding| finding.tier == Tier::Fix) {
+        let answer = checks.remove(&finding.id).and_then(|check| Some((placed(&check)?, check)));
+        if let Some(((tier, withheld_as, why), check)) = answer {
+            finding.tier = tier;
+            finding.withheld_as = withheld_as;
+            finding.why = why;
+            finding.check = Some(check);
+            continue;
+        }
+        unchecked += 1;
+        if finding.corroborated {
+            continue;
+        }
+        // One reviewer's word, unchecked, is listed only so far: findings
+        // are in order of severity here, so the least severe are cut.
+        unconfirmed += 1;
+        if unconfirmed > MAX_UNCONFIRMED {
+            unchecked -= 1;
+            finding.tier = Tier::Withheld;
+            finding.withheld_as = Some(WithheldAs::Unconfirmed);
+            finding.why =
+                format!("one reviewer only, unchecked, and past the first {MAX_UNCONFIRMED} such");
         }
     }
-    findings.sort_by_key(|finding| finding.tier);
-    for (index, finding) in findings.iter_mut().enumerate() {
-        finding.id = format!("F{}", index + 1);
-    }
-    findings
+    in_order(findings);
+    unchecked
 }
 
 #[cfg(test)]
@@ -522,7 +625,7 @@ mod tests {
     }
 
     #[test]
-    fn must_fix_takes_two_reviewers_and_the_rest_is_ordered_and_explained() {
+    fn what_both_found_comes_first_and_the_rest_is_ordered_and_explained() {
         let dir = repository();
         let scope = scope(dir.path());
         let mut sources = Sources::new(&scope);
@@ -549,23 +652,24 @@ mod tests {
             got,
             [
                 // Rated differently by the two: the lower rating stands.
-                ("both", Tier::MustFix, Severity::Major),
+                ("both", Tier::Fix, Severity::Major),
                 // What both found comes before what one found.
-                ("split", Tier::WorthALook, Severity::Major),
-                ("only a", Tier::WorthALook, Severity::Blocker),
+                ("split", Tier::Fix, Severity::Major),
+                ("only a", Tier::Fix, Severity::Blocker),
                 ("nit", Tier::Withheld, Severity::Nit),
             ]
         );
         assert_eq!(report[0].id, "F1");
         assert_eq!(report[0].reviewers, ["Claude", "Codex"]);
         assert!(report[0].corroborated);
+        assert_eq!(report[0].why, "two reviewers found it independently");
         assert!(report[1].why.contains("disagree"), "{}", report[1].why);
         assert_eq!(report[2].why, "one reviewer only");
         assert_eq!(report[3].withheld_as, Some(WithheldAs::Nit));
     }
 
     #[test]
-    fn two_reviewers_quoting_code_that_is_not_there_do_not_make_a_must_fix() {
+    fn two_reviewers_quoting_code_that_is_not_there_are_not_taken_as_agreeing() {
         let dir = repository();
         let scope = scope(dir.path());
         let mut sources = Sources::new(&scope);
@@ -576,11 +680,90 @@ mod tests {
         let a = vec![assess(&mut sources, made_up(), 0, true)];
         let b = vec![assess(&mut sources, made_up(), 1, true)];
         let report = decide(&a, &b, &[(0, 0)], &names());
-        assert_eq!(report[0].tier, Tier::WorthALook);
+        assert_eq!(report[0].why, "the code it quotes was not found in the file");
+    }
+
+    fn check(holds: Holds, cause: Cause, intent: Intent) -> Check {
+        Check { holds, cause, intent, why: "Traced it.".to_owned(), ..Default::default() }
     }
 
     #[test]
-    fn one_reviewers_word_is_shown_only_so_far() {
+    fn the_checkers_answers_decide_what_is_fixed_asked_about_and_withheld() {
+        let dir = repository();
+        let scope = scope(dir.path());
+        let mut sources = Sources::new(&scope);
+        let major = || finding(Consequence::WrongResult, Trigger::NormalUse);
+        let a: Vec<Assessed> = ["meant", "older", "wrong", "real", "wanted", "half", "silent"]
+            .into_iter()
+            .map(|title| {
+                assess(&mut sources, RawFinding { title: title.to_owned(), ..major() }, 0, true)
+            })
+            .collect();
+        let mut report = decide(&a, &[], &[], &names());
+        let id = |title: &str| report.iter().find(|f| f.title == title).unwrap().id.clone();
+        let checks = HashMap::from([
+            (id("meant"), check(Holds::Yes, Cause::Change, Intent::Stated)),
+            (id("older"), check(Holds::Yes, Cause::Before, Intent::None)),
+            (id("wrong"), check(Holds::No, Cause::Change, Intent::None)),
+            (id("real"), check(Holds::Yes, Cause::Change, Intent::None)),
+            (id("wanted"), check(Holds::Yes, Cause::Change, Intent::RequiredOtherwise)),
+            // An answer that does not say what caused it is no answer.
+            (id("half"), check(Holds::Yes, Cause::Unclear, Intent::None)),
+        ]);
+        assert_eq!(settle(&mut report, checks), 2);
+        let got: Vec<(&str, Tier, Option<WithheldAs>, bool)> = report
+            .iter()
+            .map(|f| (f.title.as_str(), f.tier, f.withheld_as, f.check.is_some()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("real", Tier::Fix, None, true),
+                ("wanted", Tier::Fix, None, true),
+                ("half", Tier::Fix, None, false),
+                ("silent", Tier::Fix, None, false),
+                ("meant", Tier::Ask, None, true),
+                ("older", Tier::Withheld, Some(WithheldAs::PreExisting), true),
+                ("wrong", Tier::Withheld, Some(WithheldAs::Unconfirmed), true),
+            ]
+        );
+        // Numbered in the order shown.
+        let ids: Vec<&str> = report.iter().map(|f| f.id.as_str()).collect();
+        assert_eq!(ids, ["F1", "F2", "F3", "F4", "F5", "F6", "F7"]);
+        assert!(report[4].why.contains("something written"), "{}", report[4].why);
+        assert!(report[5].why.contains("before the change"), "{}", report[5].why);
+    }
+
+    #[test]
+    fn a_quotation_is_looked_for_where_it_is_said_to_be() {
+        let dir = repository();
+        std::fs::write(
+            dir.path().join("src/notes.rs"),
+            "// Numbers are spelled out on purpose:\n// readers asked for words.\nfn f() {}\n",
+        )
+        .unwrap();
+        let scope = scope(dir.path());
+        let mut sources = Sources::new(&scope);
+        let request = Some("Spell out the numbers.\nLeave the headings as they are.");
+        // A comment over two lines, quoted as one sentence, with a line number.
+        let quote = "Numbers are spelled out on purpose: readers asked for words.";
+        assert!(sources.has_quote("src/notes.rs:1-2", quote, request));
+        assert!(sources.has_quote(
+            "src/notes.rs",
+            "\"Numbers are spelled out ... asked for words.\"",
+            None
+        ));
+        assert!(!sources.has_quote("src/notes.rs:1", "Numbers are digits on purpose.", request));
+        assert!(!sources.has_quote("src/missing.rs:1", quote, request));
+        assert!(!sources.has_quote("../../etc/passwd", quote, request));
+        // Too short to mean anything.
+        assert!(!sources.has_quote("src/notes.rs:1", "on purpose", request));
+        assert!(sources.has_quote("request", "Leave the headings as they are.", request));
+        assert!(!sources.has_quote("request", "Leave the headings as they are.", None));
+    }
+
+    #[test]
+    fn one_reviewers_word_unchecked_is_listed_only_so_far() {
         let dir = repository();
         let scope = scope(dir.path());
         let mut sources = Sources::new(&scope);
@@ -598,11 +781,15 @@ mod tests {
             })
             .collect();
         let b = vec![assess(&mut sources, major(), 1, true)];
-        let report = decide(&a, &b, &[(0, 0)], &names());
+        let mut report = decide(&a, &b, &[(0, 0)], &names());
+        // Nothing is cut before the check: it is given all of them.
+        assert!(report.iter().all(|f| f.tier == Tier::Fix));
+        // The check answered nothing.
+        assert_eq!(settle(&mut report, HashMap::new()), MAX_UNCONFIRMED + 1);
         let count = |tier| report.iter().filter(|f| f.tier == tier).count();
         // The pair does not count against the limit.
-        assert_eq!(count(Tier::MustFix), 1);
-        assert_eq!(count(Tier::WorthALook), MAX_UNCONFIRMED);
+        assert_eq!(count(Tier::Fix), MAX_UNCONFIRMED + 1);
+        assert!(report[0].corroborated);
         assert_eq!(report[1].severity, Severity::Blocker);
         let cut: Vec<&Finding> =
             report.iter().filter(|f| f.withheld_as == Some(WithheldAs::Unconfirmed)).collect();
@@ -640,7 +827,7 @@ mod tests {
         let caused =
             RawFinding { caused_by_file: "src/lib.rs".to_owned(), caused_by_line: 20, ..beside() };
         let alone = vec![assess(&mut sources, caused, 0, true)];
-        assert_eq!(decide(&alone, &[], &[], &names())[0].tier, Tier::WorthALook);
+        assert_eq!(decide(&alone, &[], &[], &names())[0].tier, Tier::Fix);
 
         // Two reviewers saying so is enough, on a written line or beside one.
         let a = vec![assess(&mut sources, beside(), 0, true)];

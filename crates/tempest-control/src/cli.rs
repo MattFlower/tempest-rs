@@ -867,7 +867,8 @@ mod tests {
         assert!(out.contains("1 file, +1 -1 against main"), "{out}");
         assert!(out.contains("Reviewers: Claude 1, Claude 2"), "{out}");
         assert!(
-            out.contains("Must fix (1)\n  F1 [major] a.txt:2 — Digit where a word was"),
+            out.contains("nothing written says the behaviour is meant. Fix what each describes and no more.\n  F1 [major] a.txt:2 — Digit where a word was")
+                && out.contains("Fix (1): "),
             "{out}"
         );
         // What a reviewer wrote cannot colour or move the terminal.
@@ -881,28 +882,30 @@ mod tests {
         let (_, out, _) = review_in_scratch(findings, "review --agent claude --json");
         let value: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(
-            (&value["ok"], &value["mustFix"], &value["worthALook"]),
+            (&value["ok"], &value["fix"], &value["ask"]),
             (&json!(true), &json!(1), &json!(0))
         );
         assert_eq!(value["withheld"], json!({ "style": 2 }));
         assert_eq!(value["review"]["findings"].as_array().unwrap().len(), 1);
-        assert_eq!(value["review"]["findings"][0]["tier"], "must_fix");
+        assert_eq!(value["review"]["findings"][0]["tier"], "fix");
     }
 
     #[test]
     fn findings_cut_for_length_are_counted_and_listed_on_request() {
-        // Seven that the two runs are not told to pair: five are shown.
+        // The stand-in checks nothing. Of the seven findings left unchecked,
+        // six are one reviewer's word, and five of those are listed.
         let many: Vec<Value> =
             (0..4).map(|n| review_finding(&format!("Defect {n}"), "wrong_result")).collect();
         let (_, out, _) = review_in_scratch(json!(many), "review --agent claude");
         // One pair (the stand-in pairs the first of each), then 3 + 3 alone.
-        assert!(out.contains("Must fix (1)") && out.contains("Worth a look (5)"), "{out}");
         assert!(
-            out.contains("Not shown: 1 more from one reviewer only. `tempest review show"),
+            out.contains("Fix (6): ") && out.contains("Not checked: one reviewer only."),
             "{out}"
         );
+        assert!(out.contains("Note: 6 findings under Fix were not checked"), "{out}");
+        assert!(out.contains("Not shown: 1 not confirmed. `tempest review show"), "{out}");
         let (_, out, _) = review_in_scratch(json!(many), "review --agent claude --all");
-        assert!(out.contains("past the first 5 such findings"), "{out}");
+        assert!(out.contains("past the first 5 such"), "{out}");
     }
 
     #[test]

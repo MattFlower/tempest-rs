@@ -29,17 +29,22 @@ impl Agents {
     }
 
     /// A stand-in for `name`: it keeps the prompt it was given, answers a
-    /// pairing prompt with `pairing` and any other with `review`, and
-    /// exits `code`.
+    /// pairing prompt with `pairing`, a check with what [`Agents::checks`]
+    /// set (no answers, unless it was called) and any other with `review`,
+    /// and exits `code`.
     fn install(&self, name: &str, review: &Value, pairing: &Value, code: i32) {
         let root = self.dir.path().display().to_string();
         std::fs::write(format!("{root}/{name}.review"), review.to_string()).unwrap();
         std::fs::write(format!("{root}/{name}.pairing"), pairing.to_string()).unwrap();
+        if !Path::new(&format!("{root}/{name}.check")).exists() {
+            self.checks(name, &json!({ "findings": [] }));
+        }
         let script = format!(
             "#!/bin/sh\n\
              prompt=$(cat)\n\
              case \"$prompt\" in\n\
              'Two reviewers reviewed'*) printf '%s' \"$prompt\" > '{root}/{name}.pairing-prompt'; cat '{root}/{name}.pairing' ;;\n\
+             'You are deciding which review findings'*) printf '%s' \"$prompt\" > '{root}/{name}.check-prompt'; cat '{root}/{name}.check' ;;\n\
              *) printf '%s' \"$prompt\" > '{root}/{name}.prompt'; cat '{root}/{name}.review' ;;\n\
              esac\n\
              exit {code}\n"
@@ -47,6 +52,12 @@ impl Agents {
         let path = self.dir.path().join("bin").join(name);
         std::fs::write(&path, script).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// What `name` answers when it is asked to check findings.
+    fn checks(&self, name: &str, reply: &Value) {
+        let root = self.dir.path().display();
+        std::fs::write(format!("{root}/{name}.check"), reply.to_string()).unwrap();
     }
 
     fn read(&self, file: &str) -> String {
@@ -81,7 +92,7 @@ fn review(findings: Value) -> Value {
 const NO_PAIRS: fn() -> Value = || json!({ "pairs": [] });
 
 #[test]
-fn two_agents_review_and_only_what_both_found_is_must_fix() {
+fn two_agents_review_and_a_third_run_checks_what_they_found() {
     let agents = Agents::new();
     // Claude answers in its CLI's envelope and a fence, Codex bare.
     let claude = review(json!([
@@ -97,6 +108,17 @@ fn two_agents_review_and_only_what_both_found_is_must_fix() {
         finding("The number is gone", 21, "wrong_result", "normal_use"),
     ]));
     agents.install("codex", &codex, &NO_PAIRS(), 0);
+    // The checker says where each goes itself, and is not believed.
+    agents.checks(
+        "claude",
+        &json!({ "findings": [
+            { "key": "F1", "holds": "yes", "cause": "change", "intent": "none",
+              "hand_off": "drop", "why": "Line 20 no longer holds a number." },
+            { "key": "f2", "holds": "Yes", "cause": "change", "intent": "stated",
+              "quote": "Spell out the numbers.", "source": "request", "hand_off": "fix",
+              "why": "An empty file does crash, and the request asks for words." },
+        ] }),
+    );
 
     let repo = repository();
     let request = ReviewRequest { request: Some("Spell out the numbers."), ..Default::default() };
@@ -108,13 +130,25 @@ fn two_agents_review_and_only_what_both_found_is_must_fix() {
         got,
         [
             // Of two accounts of one defect, the fuller is shown.
-            ("The number is gone", Tier::MustFix),
-            ("Crash on empty", Tier::WorthALook),
+            ("The number is gone", Tier::Fix),
+            ("Crash on empty", Tier::Ask),
             ("Old bug", Tier::Withheld),
             ("Odd spacing", Tier::Withheld),
         ]
     );
     assert_eq!(report.findings[0].reviewers, ["Claude", "Codex"]);
+    assert_eq!(report.checker.as_deref(), Some("Claude"));
+    let fixed = report.findings[0].check.as_ref().unwrap();
+    assert_eq!((fixed.holds, fixed.intent), (Holds::Yes, Intent::None));
+    // What is said to be written is looked up, here in the request.
+    let asked = report.findings[1].check.as_ref().unwrap();
+    assert_eq!((asked.quote.as_str(), asked.quote_found), ("Spell out the numbers.", true));
+    assert!(report.notes.iter().all(|note| !note.contains("not checked")), "{:?}", report.notes);
+    // The checker is given what passed the rules, and nothing withheld.
+    let asked_of_it = agents.read("claude.check-prompt");
+    assert!(asked_of_it.contains("\"key\": \"F2\"") && asked_of_it.contains("Crash on empty"));
+    assert!(asked_of_it.contains("> Spell out the numbers."), "{asked_of_it}");
+    assert!(!asked_of_it.contains("Odd spacing") && !asked_of_it.contains("Old bug"));
     assert_eq!(report.withheld_counts(), [(WithheldAs::Nit, 1), (WithheldAs::OutOfScope, 1)]);
     assert_eq!(report.reviewers[0].reported, 3);
     assert_eq!(report.reviewers[1].summary, "Read the diff and its callers.");
@@ -143,7 +177,7 @@ fn a_review_asked_for_in_a_subdirectory_is_of_the_whole_change() {
     let report = agents.review(&repo.path().join("src"), &ReviewRequest::default()).unwrap();
     // Paths are the repository's, so the finding is found in the change.
     assert_eq!(report.files_changed, 3);
-    assert_eq!(report.findings[0].tier, Tier::MustFix);
+    assert_eq!(report.findings[0].tier, Tier::Fix);
     assert!(!report.worktree.ends_with("src"), "{}", report.worktree);
     // The report is the user's alone to read.
     let saved = agents.dir.path().join("data/change-reviews").join(format!("{}.json", report.id));
@@ -190,7 +224,10 @@ fn a_review_has_a_page_and_a_worktree_has_a_latest_review() {
 
     let first = agents.review(repo.path(), &ReviewRequest::default()).unwrap();
     let text = page::report_markdown(&first);
-    assert!(text.contains("## Must fix (1)"), "{text}");
+    assert!(text.contains("## Fix (1)"), "{text}");
+    // The check answered nothing, and the page says so.
+    assert!(text.contains("Found by Claude 1 and Claude 2. Not checked:"), "{text}");
+    assert!(text.contains("> One finding under Fix was not checked"), "{text}");
     // Reviewers' words are text, not markup.
     assert!(text.contains(r"Number &lt;b>lost&lt;/b> in \`total\`"), "{text}");
     assert!(text.contains("`src/lib.rs:20`"));
@@ -209,6 +246,20 @@ fn a_review_has_a_page_and_a_worktree_has_a_latest_review() {
     save_report(&paths, &second).unwrap();
     assert_eq!(page::latest_report(&paths, &worktree).unwrap().id, "cr-later");
     assert!(page::latest_report(&paths, "/somewhere/else").is_none());
+
+    // A finding to ask about carries what is written, and where.
+    let mut asked = first.clone();
+    asked.findings[0].tier = Tier::Ask;
+    asked.findings[0].check = Some(Check {
+        quote: "Numbers are *words* here.".to_owned(),
+        source: "src/lib.rs:3".to_owned(),
+        why: "The comment says so.".to_owned(),
+        ..Default::default()
+    });
+    let text = page::report_markdown(&asked);
+    assert!(text.contains("## Ask first (1)") && !text.contains("## Fix"), "{text}");
+    assert!(text.contains(r"> Numbers are \*words\* here."), "{text}");
+    assert!(text.contains("Said to be written in src/lib.rs:3; the quotation was not found"));
 
     let clean = ReviewReport { findings: Vec::new(), ..first };
     assert!(page::report_markdown(&clean).contains("**No findings.**"));
@@ -229,7 +280,7 @@ fn a_clean_change_gets_an_empty_report() {
 }
 
 #[test]
-fn one_reviewer_failing_leaves_a_review_with_no_must_fix() {
+fn one_reviewer_failing_leaves_one_reviewers_review() {
     let agents = Agents::new();
     let found = review(json!([finding("Number lost", 20, "wrong_result", "normal_use")]));
     agents.install("claude", &found, &NO_PAIRS(), 0);
@@ -237,7 +288,7 @@ fn one_reviewer_failing_leaves_a_review_with_no_must_fix() {
     let repo = repository();
     let report = agents.review(repo.path(), &ReviewRequest::default()).unwrap();
     assert_eq!(report.findings.len(), 1);
-    assert_eq!(report.findings[0].tier, Tier::WorthALook);
+    assert_eq!((report.findings[0].tier, report.findings[0].corroborated), (Tier::Fix, false));
     assert!(report.reviewers[1].error.is_some());
     assert!(report.notes[0].contains("Codex did not finish"), "{:?}", report.notes);
 }
@@ -251,8 +302,11 @@ fn a_failed_pairing_step_falls_back_to_wording() {
     let report = agents.review(repo.path(), &ReviewRequest::default()).unwrap();
     // The same words at the same place still pair.
     assert_eq!(report.findings.len(), 1);
-    assert_eq!(report.findings[0].tier, Tier::MustFix);
+    assert!(report.findings[0].corroborated);
     assert!(report.notes.iter().any(|note| note.contains("matched by their wording")));
+    // The check answered nothing: the finding stays, marked as not checked.
+    assert_eq!((report.findings[0].tier, report.checker.as_deref()), (Tier::Fix, None));
+    assert!(report.notes.iter().any(|note| note.contains("was not checked")), "{:?}", report.notes);
 }
 
 #[test]
@@ -292,6 +346,17 @@ fn replies_are_read_leniently() {
 
     let pairs = json!({ "pairs": [{ "a": "A2", "b": "b1" }, { "a": "B1", "b": "A1" }, { "a": "A0", "b": "B1" }] });
     assert_eq!(parse_pairs(&pairs.to_string()).unwrap(), [(1, 0)]);
+
+    let checks = json!({ "findings": [
+        { "key": " f3 ", "holds": true, "cause": "Before", "intent": null, "quote": ["a", "b"] },
+        { "key": "F4" },
+    ] });
+    let checks = parse_checks(&checks.to_string()).unwrap();
+    // A bare `true` is not one of the answers asked for.
+    assert_eq!((checks["F3"].holds, checks["F3"].cause), (Holds::Unsure, Cause::Before));
+    assert_eq!((checks["F3"].intent, checks["F3"].quote.as_str()), (Intent::None, "a\nb"));
+    assert_eq!((checks["F4"].holds, checks["F4"].cause), (Holds::Unsure, Cause::Unclear));
+    assert!(parse_checks(r#"{"summary":"none"}"#).is_err());
 
     // A reply in some other shape is a failure, not an empty answer.
     assert!(parse_pairs(r#"{"pairs":[]}"#).unwrap().is_empty());

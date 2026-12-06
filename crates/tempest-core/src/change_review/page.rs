@@ -1,11 +1,11 @@
 //! A review as a page the author reads in the app: Markdown, shown in the
 //! Markdown viewer. The same three parts as the command line prints: what
-//! must be fixed, what is worth a look, and a count of the rest.
+//! to fix, what to ask about first, and a count of the rest.
 
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
-use super::{Finding, REVIEWS_DIR, ReviewReport, Tier, reviews_dir};
+use super::{Check, Finding, REVIEWS_DIR, ReviewReport, Tier, reviews_dir};
 use crate::config::{Paths, write_atomic_private_under};
 
 /// Reviewers' words on one line, with nothing in them read as markup.
@@ -48,11 +48,37 @@ fn finding(page: &mut String, finding: &Finding) {
             writeln!(page, "~~~~~~\n{}\n~~~~~~\n", finding.evidence.replace("~~~~~~", "~~~~~ ~"));
     }
     let by = finding.reviewers.join(" and ");
-    let _ = match finding.tier {
-        Tier::MustFix => writeln!(page, "Found by {by}, independently.\n"),
-        _ => writeln!(page, "Found by {by}. Here because: {}.\n", inline(&finding.why)),
-    };
+    let _ = writeln!(page, "{}\n", inline(&found_by(finding, &by)));
+    if let Some(check) = finding.check.as_ref().filter(|_| finding.tier == Tier::Ask) {
+        let _ = writeln!(page, "> {}\n\n{}\n", inline(&check.quote), inline(&written_at(check)));
+    }
 }
+
+/// Who found it and what the check made of it, in a sentence or two.
+pub fn found_by(finding: &Finding, by: &str) -> String {
+    match (&finding.check, finding.tier) {
+        (Some(check), Tier::Fix | Tier::Ask) if !check.why.trim().is_empty() => {
+            format!("Found by {by}. Checked: {}", check.why.trim())
+        }
+        (Some(_), Tier::Fix | Tier::Ask) => format!("Found by {by}. Checked."),
+        (None, Tier::Fix) => format!("Found by {by}. Not checked: {}.", finding.why),
+        _ => format!("Found by {by}. Withheld because: {}.", finding.why),
+    }
+}
+
+/// Where what the checker quotes is written, and whether it was found there.
+pub fn written_at(check: &Check) -> String {
+    let place = if check.source.trim().is_empty() { "somewhere" } else { check.source.trim() };
+    if check.quote_found {
+        format!("Written in {place}.")
+    } else {
+        format!("Said to be written in {place}; the quotation was not found there, so check it.")
+    }
+}
+
+/// What the two lists are, as both the page and the command line say it.
+pub const FIX: &str = "Each of these holds, comes from this change, and nothing written says the behaviour is meant. Fix what each describes and no more.";
+pub const ASK: &str = "Each of these holds and comes from this change, but something written says the behaviour is meant. Whether to change it is the author's decision, not one to make while fixing.";
 
 /// The report as Markdown. What it withheld is counted, not listed.
 pub fn report_markdown(report: &ReviewReport) -> String {
@@ -74,9 +100,9 @@ pub fn report_markdown(report: &ReviewReport) -> String {
         short(&report.base),
         reviewers.join(", "),
     );
-    let must: Vec<&Finding> = report.in_tier(Tier::MustFix).collect();
-    let look: Vec<&Finding> = report.in_tier(Tier::WorthALook).collect();
-    if must.is_empty() && look.is_empty() {
+    let fix: Vec<&Finding> = report.in_tier(Tier::Fix).collect();
+    let ask: Vec<&Finding> = report.in_tier(Tier::Ask).collect();
+    if fix.is_empty() && ask.is_empty() {
         // One reviewer finding nothing is half a review.
         page.push_str(if report.reviewers.iter().any(|run| run.error.is_some()) {
             "**No findings from the one reviewer that finished.** Review again for a full review.\n\n"
@@ -84,17 +110,13 @@ pub fn report_markdown(report: &ReviewReport) -> String {
             "**No findings.** Nothing here needs fixing before a pull request.\n\n"
         });
     }
-    if !must.is_empty() {
-        let _ = writeln!(page, "## Must fix ({})\n\nBoth reviewers found these.\n", must.len());
-        must.iter().for_each(|found| finding(&mut page, found));
+    if !fix.is_empty() {
+        let _ = writeln!(page, "## Fix ({})\n\n{FIX}\n", fix.len());
+        fix.iter().for_each(|found| finding(&mut page, found));
     }
-    if !look.is_empty() {
-        let _ = writeln!(
-            page,
-            "## Worth a look ({})\n\nOne reviewer's word. Check each, and fix it only if it is right.\n",
-            look.len()
-        );
-        look.iter().for_each(|found| finding(&mut page, found));
+    if !ask.is_empty() {
+        let _ = writeln!(page, "## Ask first ({})\n\n{ASK}\n", ask.len());
+        ask.iter().for_each(|found| finding(&mut page, found));
     }
     let counts = report.withheld_counts();
     if !counts.is_empty() {

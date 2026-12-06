@@ -9,10 +9,10 @@
 //!
 //! What is measured is what the author would be shown:
 //!
-//! - of the defects that had to be found, how many are under Must fix, how
+//! - of the defects that had to be found, how many are under Fix, how
 //!   many are shown at all, and how many a reviewer reported even if the
 //!   report then withheld it (the gap is what the filter costs);
-//! - on clean changes, how often anything is under Must fix (a false block)
+//! - on clean changes, how often anything is under Fix (a false block)
 //!   and how many findings are shown;
 //! - across repeats of one case, whether the same defect gets the same
 //!   severity.
@@ -266,15 +266,15 @@ pub fn truth_of(case: &EvalCase, judged: &[Judgement], finding: &Finding) -> Tru
 }
 
 /// Findings counted by what they turned out to be (in `Truth::ALL`'s order)
-/// and by where the report put them (Must fix, Worth a look, withheld).
+/// and by where the report put them (fix, ask, withheld).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Outcomes(pub [[usize; 3]; 6]);
 
 impl Outcomes {
     fn add(&mut self, truth: Truth, tier: Tier) {
         let column = match tier {
-            Tier::MustFix => 0,
-            Tier::WorthALook => 1,
+            Tier::Fix => 0,
+            Tier::Ask => 1,
             Tier::Withheld => 2,
         };
         self.0[truth as usize][column] += 1;
@@ -288,12 +288,14 @@ impl Outcomes {
         }
     }
 
-    /// `[must fix, worth a look, withheld]` for one kind.
+    /// `[fix, ask, withheld]` for one kind.
     pub fn of(&self, truth: Truth) -> [usize; 3] {
         self.0[truth as usize]
     }
 
-    /// The table, and the three figures it is kept for.
+    /// The table, and the three figures it is kept for: how much of the
+    /// fix list is a defect the change brought, how much of it is no
+    /// defect at all, and how many such defects the report keeps back.
     pub fn text(&self) -> String {
         let shown = |truth: Truth| self.of(truth)[0] + self.of(truth)[1];
         let all_shown: usize = Truth::ALL.iter().map(|truth| shown(*truth)).sum();
@@ -302,25 +304,28 @@ impl Outcomes {
             format!(
                 "Findings, by what they turned out to be ({judged_shown} of the {all_shown} shown are judged):"
             ),
-            format!("  {:<27}{:>8}{:>14}{:>10}", "", "Must fix", "Worth a look", "Withheld"),
+            format!("  {:<27}{:>8}{:>8}{:>10}", "", "Fix", "Ask", "Withheld"),
         ];
         for truth in Truth::ALL {
-            let [must, look, withheld] = self.of(truth);
-            lines.push(format!("  {:<27}{must:>8}{look:>14}{withheld:>10}", truth.label()));
+            let [fix, ask, withheld] = self.of(truth);
+            lines.push(format!("  {:<27}{fix:>8}{ask:>8}{withheld:>10}", truth.label()));
         }
         let small = self.of(Truth::Small);
         let serious = self.of(Truth::Serious);
+        let genuine = [small[0] + serious[0], small[1] + serious[1], small[2] + serious[2]];
+        let judged_fix: usize =
+            Truth::ALL.iter().filter(|t| **t != Truth::Unjudged).map(|t| self.of(*t)[0]).sum();
         lines.push(format!(
-            "  Shown where there is no defect:            {} of the shown that are judged",
-            share(shown(Truth::NotADefect), judged_shown)
+            "  Under Fix and a defect the change brought:  {} of those under Fix that are judged",
+            share(genuine[0], judged_fix)
         ));
         lines.push(format!(
-            "  Small defects rated as Must fix:           {} of the small defects shown",
-            share(small[0], small[0] + small[1])
+            "  Under Fix where there is no defect:         {} of those under Fix that are judged",
+            share(self.of(Truth::NotADefect)[0], judged_fix)
         ));
         lines.push(format!(
-            "  Serious defects not under Must fix:        {} of the serious defects reported",
-            share(serious[1] + serious[2], serious.iter().sum())
+            "  Defects the change brought, not under Fix:  {} of those reported",
+            share(genuine[1] + genuine[2], genuine.iter().sum())
         ));
         lines.join("\n")
     }
@@ -355,13 +360,13 @@ pub struct CaseGrade {
     pub clean: bool,
     /// Defects that had to be found.
     pub required: usize,
-    /// Of those, how many are under Must fix.
-    pub found_must_fix: usize,
-    /// How many are shown at all (Must fix or Worth a look).
+    /// Of those, how many are under Fix.
+    pub found_fix: usize,
+    /// How many are shown at all (to fix or to ask about).
     pub found_shown: usize,
     /// How many a reviewer reported, shown or withheld.
     pub found_reported: usize,
-    pub must_fix: usize,
+    pub fix: usize,
     pub shown: usize,
     /// Shown findings that point at no known defect, required or not. On a
     /// real case these are not known to be wrong, only not known to be right.
@@ -395,10 +400,10 @@ pub fn grade(case: &EvalCase, judged: &[Judgement], report: &ReviewReport) -> Ca
         id: case.id.clone(),
         clean: case.kind == CaseKind::Clean,
         required: case.defects.iter().filter(|defect| defect.required).count(),
-        found_must_fix: found(&|finding| finding.tier == Tier::MustFix),
+        found_fix: found(&|finding| finding.tier == Tier::Fix),
         found_shown: found(&shown),
         found_reported: found(&|_| true),
-        must_fix: report.in_tier(Tier::MustFix).count(),
+        fix: report.in_tier(Tier::Fix).count(),
         shown: report.findings.iter().filter(shown).count(),
         shown_unmatched: report
             .findings
@@ -456,15 +461,15 @@ pub struct Summary {
     pub real_reviews: usize,
     pub clean_reviews: usize,
     pub required_defects: usize,
-    pub found_must_fix: usize,
+    pub found_fix: usize,
     pub found_shown: usize,
     pub found_reported: usize,
     /// Shown on real cases and pointing at no known defect.
     pub real_shown_unmatched: usize,
     pub real_shown: usize,
-    /// Clean reviews with anything under Must fix.
+    /// Clean reviews with anything under Fix.
     pub clean_blocked: usize,
-    pub clean_must_fix: usize,
+    pub clean_fix: usize,
     pub clean_shown: usize,
     pub clean_withheld: usize,
     /// Reviews in which a reviewer did not finish.
@@ -490,14 +495,14 @@ pub fn summarize(grades: &[CaseGrade], agreement: (usize, usize)) -> Summary {
         summary.findings += grade.findings;
         if grade.clean {
             summary.clean_reviews += 1;
-            summary.clean_blocked += usize::from(grade.must_fix > 0);
-            summary.clean_must_fix += grade.must_fix;
+            summary.clean_blocked += usize::from(grade.fix > 0);
+            summary.clean_fix += grade.fix;
             summary.clean_shown += grade.shown;
             summary.clean_withheld += grade.withheld;
         } else {
             summary.real_reviews += 1;
             summary.required_defects += grade.required;
-            summary.found_must_fix += grade.found_must_fix;
+            summary.found_fix += grade.found_fix;
             summary.found_shown += grade.found_shown;
             summary.found_reported += grade.found_reported;
             summary.real_shown += grade.shown;
@@ -531,8 +536,8 @@ impl Summary {
             ),
             format!("Changes with known defects: {} reviews", self.real_reviews),
             format!(
-                "  Required defects under Must fix:   {}",
-                share(self.found_must_fix, self.required_defects)
+                "  Required defects under Fix:        {}",
+                share(self.found_fix, self.required_defects)
             ),
             format!(
                 "  Required defects shown at all:     {}",
@@ -548,7 +553,7 @@ impl Summary {
             ),
             format!("Clean changes: {} reviews", self.clean_reviews),
             format!(
-                "  Reviews with a Must fix:           {}",
+                "  Reviews with anything under Fix:   {}",
                 share(self.clean_blocked, self.clean_reviews)
             ),
             format!(
@@ -567,7 +572,7 @@ impl Summary {
         ];
         if self.half_reviews > 0 {
             lines.push(format!(
-                "{} reviews had a reviewer that did not finish; nothing in them could be Must fix.",
+                "{} reviews had a reviewer that did not finish; nothing in them was found by both.",
                 self.half_reviews
             ));
         }
@@ -666,22 +671,22 @@ mod tests {
         let case = &cases[0];
         let review = report(&[
             // Five lines before the first defect: it.
-            ("src/a.rs", 15, "must_fix", "major"),
+            ("src/a.rs", 15, "fix", "major"),
             // Six after the second: not it. Shown, and at nothing known.
-            ("src/b.rs", 13, "worth_a_look", "major"),
+            ("src/b.rs", 13, "ask", "major"),
             // The second, but withheld.
             ("src/b.rs", 7, "withheld", "minor"),
             // The optional one: not required, and not unmatched either.
-            ("src/a.rs", 92, "worth_a_look", "major"),
+            ("src/a.rs", 92, "ask", "major"),
             // About the file as a whole: points at nothing.
-            ("src/a.rs", 0, "worth_a_look", "major"),
+            ("src/a.rs", 0, "ask", "major"),
         ]);
         let graded = grade(case, &[], &review);
         assert_eq!(
-            (graded.required, graded.found_must_fix, graded.found_shown, graded.found_reported),
+            (graded.required, graded.found_fix, graded.found_shown, graded.found_reported),
             (2, 1, 1, 2)
         );
-        assert_eq!((graded.must_fix, graded.shown, graded.withheld), (1, 4, 1));
+        assert_eq!((graded.fix, graded.shown, graded.withheld), (1, 4, 1));
         assert_eq!(graded.shown_unmatched, 2);
         assert_eq!(graded.reviewers_failed, 1);
     }
@@ -707,22 +712,22 @@ mod tests {
         .unwrap();
         let mut review = report(&[
             // A small defect, rated too high.
-            ("x.rs", 11, "must_fix", "major"),
+            ("x.rs", 11, "fix", "major"),
             // The same one, shown lower, and once withheld.
-            ("x.rs", 12, "worth_a_look", "major"),
+            ("x.rs", 12, "ask", "major"),
             ("x.rs", 10, "withheld", "minor"),
             // Nothing is wrong here.
-            ("x.rs", 40, "worth_a_look", "major"),
+            ("x.rs", 40, "ask", "major"),
             // Real, and older than the change.
-            ("x.rs", 70, "must_fix", "major"),
+            ("x.rs", 70, "fix", "major"),
             // Two judgements of this place disagree and none names it.
-            ("w.rs", 5, "worth_a_look", "major"),
+            ("w.rs", 5, "ask", "major"),
             // Only the judgement of the place applies: the other names its finding.
-            ("y.rs", 5, "worth_a_look", "major"),
+            ("y.rs", 5, "ask", "major"),
             // One names this.
-            ("y.rs", 6, "worth_a_look", "major"),
+            ("y.rs", 6, "ask", "major"),
             // Nobody looked.
-            ("z.rs", 1, "must_fix", "major"),
+            ("z.rs", 1, "fix", "major"),
         ]);
         review.findings[7].title = "Named".to_owned();
         let graded = grade(&cases[1], &labels["clean-1"], &review);
@@ -745,14 +750,14 @@ mod tests {
         .unwrap();
         let mut by_claim = report(&[
             // On the first defect's lines, and about something else.
-            ("src/a.rs", 21, "must_fix", "major"),
+            ("src/a.rs", 21, "fix", "major"),
             // Nowhere near the second defect's lines, and it.
-            ("src/b.rs", 40, "worth_a_look", "major"),
+            ("src/b.rs", 40, "ask", "major"),
         ]);
         by_claim.findings[0].title = "Beside it".to_owned();
         by_claim.findings[1].title = "Far from it".to_owned();
         let by_claim = grade(&cases[0], &labels["real-1"], &by_claim);
-        assert_eq!((by_claim.found_must_fix, by_claim.found_shown), (0, 1));
+        assert_eq!((by_claim.found_fix, by_claim.found_shown), (0, 1));
         assert_eq!(by_claim.shown_unmatched, 1);
         assert_eq!((by_claim.named, by_claim.findings), (2, 2));
         // The recorded defect's severity speaks, not the judgement's.
@@ -761,9 +766,9 @@ mod tests {
 
         // A recorded defect is a judgement too, by its severity.
         let real = report(&[
-            ("src/a.rs", 21, "worth_a_look", "major"),
+            ("src/a.rs", 21, "ask", "major"),
             ("src/b.rs", 7, "withheld", "minor"),
-            ("src/a.rs", 92, "must_fix", "major"),
+            ("src/a.rs", 92, "fix", "major"),
         ]);
         let real = grade(&cases[0], &[], &real);
         assert_eq!(real.outcomes.of(Truth::Serious), [0, 1, 1]);
@@ -772,9 +777,9 @@ mod tests {
         let summary = summarize(&[graded, real], (0, 0));
         let text = summary.text();
         assert!(text.contains("(8 of the 10 shown are judged)"), "{text}");
-        assert!(text.contains("Shown where there is no defect:            1/8 (12%)"), "{text}");
-        assert!(text.contains("Small defects rated as Must fix:           2/4 (50%)"), "{text}");
-        assert!(text.contains("Serious defects not under Must fix:        2/2 (100%)"), "{text}");
+        assert!(text.contains("Under Fix and a defect the change brought:  2/3 (67%)"), "{text}");
+        assert!(text.contains("Under Fix where there is no defect:         0/3 (0%)"), "{text}");
+        assert!(text.contains("Defects the change brought, not under Fix:  5/7 (71%)"), "{text}");
     }
 
     #[test]
@@ -784,23 +789,14 @@ mod tests {
         reports.insert(
             "real-1".to_owned(),
             vec![
-                report(&[
-                    ("src/a.rs", 20, "must_fix", "major"),
-                    ("src/b.rs", 7, "withheld", "minor"),
-                ]),
-                report(&[
-                    ("src/a.rs", 22, "worth_a_look", "blocker"),
-                    ("src/b.rs", 7, "withheld", "minor"),
-                ]),
-                report(&[("src/a.rs", 21, "must_fix", "major")]),
+                report(&[("src/a.rs", 20, "fix", "major"), ("src/b.rs", 7, "withheld", "minor")]),
+                report(&[("src/a.rs", 22, "ask", "blocker"), ("src/b.rs", 7, "withheld", "minor")]),
+                report(&[("src/a.rs", 21, "fix", "major")]),
             ],
         );
         reports.insert(
             "clean-1".to_owned(),
-            vec![
-                report(&[("x.rs", 1, "must_fix", "major")]),
-                report(&[("x.rs", 1, "withheld", "nit")]),
-            ],
+            vec![report(&[("x.rs", 1, "fix", "major")]), report(&[("x.rs", 1, "withheld", "nit")])],
         );
         let (grades, summary) = grade_all(&cases, &Labels::new(), &reports);
         assert_eq!(grades.len(), 5);
@@ -808,7 +804,7 @@ mod tests {
         assert_eq!(
             (
                 summary.required_defects,
-                summary.found_must_fix,
+                summary.found_fix,
                 summary.found_shown,
                 summary.found_reported
             ),
@@ -819,8 +815,8 @@ mod tests {
         // three. The second: minor twice gives one in one.
         assert_eq!((summary.severity_pairs_agreeing, summary.severity_pairs), (2, 4));
         let text = summary.text();
-        assert!(text.contains("Required defects under Must fix:   2/6 (33%)"), "{text}");
-        assert!(text.contains("Reviews with a Must fix:           1/2 (50%)"), "{text}");
+        assert!(text.contains("Required defects under Fix:        2/6 (33%)"), "{text}");
+        assert!(text.contains("Reviews with anything under Fix:   1/2 (50%)"), "{text}");
         assert!(
             text.contains("Findings shown:                    0.5 per review (1 in 2)"),
             "{text}"

@@ -1,6 +1,6 @@
 //! What the `tempest` command line prints when `--json` is not given.
 
-use tempest_core::change_review::{Finding, ReviewReport, Tier, WithheldAs};
+use tempest_core::change_review::{Finding, ReviewReport, Tier, WithheldAs, page};
 use tempest_core::schedule::{RunRecord, ScheduleTarget};
 
 use crate::schedule::{
@@ -336,14 +336,16 @@ fn review_finding(lines: &mut Vec<String>, finding: &Finding) {
         lines.push(format!("     Rule: {}", finding.rule));
     }
     let by = finding.reviewers.join(" and ");
-    lines.push(match finding.tier {
-        Tier::MustFix => format!("     Found by {by}, independently."),
-        _ => format!("     Found by {by}. Here because: {}.", finding.why),
-    });
+    lines.push(format!("     {}", page::found_by(finding, &by)));
+    if let Some(check) = finding.check.as_ref().filter(|_| finding.tier == Tier::Ask) {
+        let quote = check.quote.split_whitespace().collect::<Vec<_>>().join(" ");
+        lines.push(format!("     \"{quote}\""));
+        lines.push(format!("     {}", page::written_at(check)));
+    }
 }
 
-/// A change review as the author reads it: what must be fixed, what is
-/// worth a look, and a count of the rest. `all` lists the rest too.
+/// A change review as the author reads it: what to fix, what to ask
+/// about first, and a count of the rest. `all` lists the rest too.
 pub fn change_review(report: &ReviewReport, all: bool) -> String {
     let short = |sha: &str| sha.chars().take(8).collect::<String>();
     let reviewers: Vec<String> = report
@@ -366,9 +368,9 @@ pub fn change_review(report: &ReviewReport, all: bool) -> String {
         ),
         format!("Reviewers: {}", reviewers.join(", ")),
     ];
-    let must: Vec<&Finding> = report.in_tier(Tier::MustFix).collect();
-    let look: Vec<&Finding> = report.in_tier(Tier::WorthALook).collect();
-    if must.is_empty() && look.is_empty() {
+    let fix: Vec<&Finding> = report.in_tier(Tier::Fix).collect();
+    let ask: Vec<&Finding> = report.in_tier(Tier::Ask).collect();
+    if fix.is_empty() && ask.is_empty() {
         lines.push(String::new());
         // One reviewer finding nothing is half a review.
         lines.push(if report.reviewers.iter().any(|run| run.error.is_some()) {
@@ -378,29 +380,26 @@ pub fn change_review(report: &ReviewReport, all: bool) -> String {
             "No findings. Nothing here needs fixing before a pull request.".to_owned()
         });
     }
-    if !must.is_empty() {
+    if !fix.is_empty() {
         lines.push(String::new());
-        lines.push(format!("Must fix ({})", must.len()));
-        must.iter().for_each(|finding| review_finding(&mut lines, finding));
+        lines.push(format!("Fix ({}): {}", fix.len(), page::FIX));
+        fix.iter().for_each(|finding| review_finding(&mut lines, finding));
     }
-    if !look.is_empty() {
+    if !ask.is_empty() {
         lines.push(String::new());
-        lines.push(format!(
-            "Worth a look ({}): one reviewer's word. Check each, and fix it only if it is right.",
-            look.len()
-        ));
-        look.iter().for_each(|finding| review_finding(&mut lines, finding));
+        lines.push(format!("Ask first ({}): {}", ask.len(), page::ASK));
+        ask.iter().for_each(|finding| review_finding(&mut lines, finding));
     }
     let counts = report.withheld_counts();
     if !counts.is_empty() {
         lines.push(String::new());
-        // What was cut for length is unconfirmed, not unimportant.
+        // What could not be confirmed is unconfirmed, not unimportant.
         let cut = counts
             .iter()
             .any(|(kind, _)| matches!(kind, WithheldAs::Unconfirmed | WithheldAs::BesideChange));
         if all {
             lines.push(
-                "Withheld: minor, pre-existing, not part of this change, or one reviewer's word past the limit."
+                "Withheld: minor, pre-existing, not part of this change, or not confirmed."
                     .to_owned(),
             );
             report.in_tier(Tier::Withheld).for_each(|finding| review_finding(&mut lines, finding));

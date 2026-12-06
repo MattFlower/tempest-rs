@@ -4,11 +4,14 @@
 //! Two reviewers, each a fresh read-only agent run that has not seen the
 //! author's conversation, look for defects on their own ([`prompt`]).
 //! They report facts, not severities. What happens next is code
-//! ([`decide`]): each finding is checked against the diff, rated by a
-//! fixed table, and placed in one of three tiers. Only a defect both
-//! reviewers found is "must fix"; what is minor, pre-existing or not tied
-//! to the change is withheld and counted, not shown. A review that finds
-//! nothing says so, and that is an ordinary result.
+//! ([`decide`]): each finding is checked against the diff and rated by a
+//! fixed table, and what is minor, pre-existing or not tied to the change
+//! is withheld and counted, not shown. A third run then checks what is
+//! left against the code: does it hold, did this change cause it, and
+//! does anything written say the behaviour is meant. The report is made
+//! to be handed to an agent unread: **fix** holds what passed, **ask**
+//! what would undo something written down as intended. A review that
+//! finds nothing says so, and that is an ordinary result.
 //!
 //! Everything here blocks (agent runs take minutes) and touches disk;
 //! callers run it off the main thread. No GPUI.
@@ -32,14 +35,21 @@ use crate::pr::understanding::{
 };
 use decide::{Assessed, Sources, assess, pair_by_text};
 use scope::ChangeScope;
+use std::collections::HashMap;
 
-pub const REPORT_SCHEMA_VERSION: u32 = 1;
+pub const REPORT_SCHEMA_VERSION: u32 = 2;
 /// How long one reviewer may take.
 pub const REVIEW_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 /// How long pairing the two reviewers' findings may take.
 const PAIRING_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 /// More findings than this from one reviewer are not paired by a model.
 const MAX_PAIRED: usize = 60;
+/// How long checking one batch of findings may take.
+const CHECK_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+/// How many findings one checker run is given, and how many are checked
+/// at all: the batches run at once.
+const CHECK_BATCH: usize = 8;
+const MAX_CHECKED: usize = 3 * CHECK_BATCH;
 
 lenient_enum! {
     /// What a defect costs. The classes of the review rubric.
@@ -111,12 +121,67 @@ impl Severity {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Tier {
-    /// Major or worse, and found by both reviewers independently.
-    MustFix,
-    /// Major or worse, on one reviewer's word.
-    WorthALook,
+    /// To be fixed: it holds, this change caused it, and nothing written
+    /// says the behaviour is meant. (Reports from before the check called
+    /// these "must fix" and "worth a look".)
+    #[serde(alias = "must_fix", alias = "worth_a_look")]
+    Fix,
+    /// It holds and this change caused it, but something written says
+    /// the behaviour is meant: the author decides.
+    Ask,
     /// Kept, and not shown unless asked for.
     Withheld,
+}
+
+lenient_enum! {
+    /// Whether the code does what a finding says, by the checker's reading.
+    pub enum Holds {
+        Yes => "yes" | "true",
+        No => "no" | "false",
+        Unsure => "unsure",
+    }
+    default Unsure
+}
+
+lenient_enum! {
+    /// Whether the change brought the problem, by the checker's reading.
+    pub enum Cause {
+        Change => "change",
+        Before => "before" | "pre_existing",
+        Unclear => "unclear",
+    }
+    default Unclear
+}
+
+lenient_enum! {
+    /// What is written down about the behaviour a finding objects to:
+    /// that it is meant (`stated`), nothing, or that it should be as the
+    /// finding wants.
+    pub enum Intent {
+        Stated => "stated",
+        None => "none",
+        RequiredOtherwise => "required_otherwise",
+    }
+    default None
+}
+
+/// What the checker made of a finding.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Check {
+    pub holds: Holds,
+    pub cause: Cause,
+    pub intent: Intent,
+    /// What is written, in its own words, when `intent` is not `none`.
+    #[serde(deserialize_with = "lenient_text")]
+    pub quote: String,
+    /// Where: `path:line`, or `request`.
+    #[serde(deserialize_with = "lenient_text")]
+    pub source: String,
+    /// The quotation is where the checker says it is.
+    pub quote_found: bool,
+    #[serde(deserialize_with = "lenient_text")]
+    pub why: String,
 }
 
 /// Why a finding is not shown.
@@ -129,7 +194,8 @@ pub enum WithheldAs {
     PreExisting,
     /// It is not tied to a line the change touches.
     OutOfScope,
-    /// Only one reviewer reported it, and enough of those are shown already.
+    /// The check could not confirm it, or it is one reviewer's word that
+    /// went unchecked with enough of those listed already.
     Unconfirmed,
     /// Only one reviewer reported it, and it is on a line the change left
     /// as it was, beside one it wrote.
@@ -153,7 +219,7 @@ impl WithheldAs {
             Self::Nit => "style",
             Self::PreExisting => "pre-existing",
             Self::OutOfScope => "not tied to the change",
-            Self::Unconfirmed => "more from one reviewer only",
+            Self::Unconfirmed => "not confirmed",
             Self::BesideChange => "from one reviewer, beside the change",
         }
     }
@@ -238,6 +304,41 @@ fn parse_review(raw: &str) -> Result<RawReview, String> {
     Ok(review)
 }
 
+/// The checker's answers, by the id of the finding each is about. The
+/// reply's own `hand_off` is not read: where a finding goes is `decide`'s.
+fn parse_checks(raw: &str) -> Result<HashMap<String, Check>, String> {
+    #[derive(Deserialize)]
+    struct Answer {
+        #[serde(default, deserialize_with = "lenient_text")]
+        key: String,
+        #[serde(flatten)]
+        check: Check,
+    }
+    let json = extract_json_object(raw)?;
+    let mut value: Value =
+        serde_json::from_str(&json).map_err(|e| format!("The check is not valid JSON: {e}"))?;
+    strip_nulls(&mut value);
+    let answers = value
+        .get_mut("findings")
+        .map(Value::take)
+        .filter(Value::is_array)
+        .ok_or_else(|| "The checker's reply has no list of findings.".to_owned())?;
+    let answers: Vec<Answer> = serde_json::from_value(answers)
+        .map_err(|e| format!("The check does not match the schema: {e}"))?;
+    Ok(answers.into_iter().map(|answer| (answer.key.trim().to_uppercase(), answer.check)).collect())
+}
+
+/// Who checks: Claude where it is installed (measured, it found the
+/// written intent four times as often as Codex did), else the first reviewer.
+fn choose_checker(context: &AgentContext<'_>, reviewers: &[ReviewAgentKind; 2]) -> ReviewAgentKind {
+    let installed = ReviewAgentKind::available_agents(context.config, context.resolver);
+    if installed.contains(&ReviewAgentKind::Claude) {
+        ReviewAgentKind::Claude
+    } else {
+        reviewers[0]
+    }
+}
+
 /// The pairs a pairing reply names, as indices: `{"a":"A1","b":"B2"}` is `(0, 1)`.
 fn parse_pairs(raw: &str) -> Result<Vec<(usize, usize)>, String> {
     let json = extract_json_object(raw)?;
@@ -293,6 +394,9 @@ pub struct Finding {
     pub why: String,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub withheld_as: Option<WithheldAs>,
+    /// What the checker made of it, when it was checked.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub check: Option<Check>,
 }
 
 /// How one reviewer's run went.
@@ -323,7 +427,10 @@ pub struct ReviewReport {
     pub additions: usize,
     pub deletions: usize,
     pub reviewers: Vec<ReviewerRun>,
-    /// Must-fix first, then worth a look, then what is withheld.
+    /// Who checked the findings, when anything was checked.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub checker: Option<String>,
+    /// To fix first, then to ask about, then what is withheld.
     pub findings: Vec<Finding>,
     /// What a reader should know about how far the review reached.
     pub notes: Vec<String>,
@@ -502,7 +609,7 @@ pub fn run_review(
         };
         if error.is_some() {
             notes.push(format!(
-                "{name} did not finish, so this is one reviewer's review: nothing in it could be confirmed by a second, and nothing is marked must-fix."
+                "{name} did not finish, so this is one reviewer's review: nothing in it was found by both."
             ));
         }
         runs.push(ReviewerRun { agent: name.clone(), summary, reported: findings.len(), error });
@@ -515,7 +622,7 @@ pub fn run_review(
         Vec::new()
     } else if raw[0].len() > MAX_PAIRED || raw[1].len() > MAX_PAIRED {
         notes.push(format!(
-            "A reviewer reported more than {MAX_PAIRED} findings, so the two reviewers' findings were matched by their wording. Fewer may be marked must-fix than should be."
+            "A reviewer reported more than {MAX_PAIRED} findings, so the two reviewers' findings were matched by their wording. Fewer may be marked as found by both than should be."
         ));
         pair_by_text(&raw[0], &raw[1])
     } else {
@@ -524,7 +631,7 @@ pub fn run_review(
             .and_then(|printed| parse_pairs(&printed));
         asked.unwrap_or_else(|_| {
             notes.push(
-                "The reviewers' findings were matched by their wording, because the step that compares them failed. Fewer may be marked must-fix than should be."
+                "The reviewers' findings were matched by their wording, because the step that compares them failed. Fewer may be marked as found by both than should be."
                     .to_owned(),
             );
             pair_by_text(&raw[0], &raw[1])
@@ -538,7 +645,55 @@ pub fn run_review(
             findings.into_iter().map(|f| assess(&mut sources, f, reviewer, has_request)).collect(),
         );
     }
-    let findings = decide::decide(&assessed[0], &assessed[1], &pairs, &names);
+    let mut findings = decide::decide(&assessed[0], &assessed[1], &pairs, &names);
+
+    // What passed the rules is checked against the code, in batches at once.
+    let to_check: Vec<&Finding> =
+        findings.iter().filter(|finding| finding.tier == Tier::Fix).take(MAX_CHECKED).collect();
+    let mut checks: HashMap<String, Check> = HashMap::new();
+    let mut checker = None;
+    if !to_check.is_empty() {
+        let agent = choose_checker(context, &agents);
+        let prompts: Vec<String> = to_check
+            .chunks(CHECK_BATCH)
+            .map(|batch| prompt::check_prompt(&scope, request.request, batch))
+            .collect();
+        let answers: Vec<Result<HashMap<String, Check>, String>> = std::thread::scope(|threads| {
+            let running: Vec<_> = prompts
+                .iter()
+                .map(|prompt| {
+                    threads.spawn(move || {
+                        context
+                            .run(agent, worktree, prompt, CHECK_TIMEOUT)
+                            .and_then(|printed| parse_checks(&printed))
+                    })
+                })
+                .collect();
+            running
+                .into_iter()
+                .map(|thread| {
+                    thread.join().unwrap_or_else(|_| Err("The check panicked.".to_owned()))
+                })
+                .collect()
+        });
+        for (id, mut check) in answers.into_iter().flatten().flatten() {
+            check.quote_found = check.intent != Intent::None
+                && sources.has_quote(&check.source, &check.quote, request.request);
+            checks.insert(id, check);
+        }
+        if !checks.is_empty() {
+            checker = Some(agent.display_name().to_owned());
+        }
+    }
+    let unchecked = decide::settle(&mut findings, checks);
+    if unchecked > 0 {
+        notes.push(format!(
+            "{} under Fix {} not checked against the code, because that step did not finish for {}. Check that each is right, comes from this change and is not something done on purpose before fixing it.",
+            if unchecked == 1 { "One finding".to_owned() } else { format!("{unchecked} findings") },
+            if unchecked == 1 { "was" } else { "were" },
+            if unchecked == 1 { "it" } else { "them" },
+        ));
+    }
 
     if !scope.untracked.is_empty() {
         let shown: Vec<&str> = scope.untracked.iter().take(5).map(String::as_str).collect();
@@ -563,6 +718,7 @@ pub fn run_review(
         additions: scope.additions(),
         deletions: scope.deletions(),
         reviewers: runs,
+        checker,
         findings,
         notes,
     };

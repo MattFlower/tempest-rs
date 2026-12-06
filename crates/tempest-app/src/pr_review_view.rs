@@ -114,6 +114,15 @@ pub enum PrReviewEvent {
         fresh: bool,
         link_session: bool,
     },
+    /// Re-run failed GitHub Actions workflow runs for this pull request (shared
+    /// across windows in `AppCore` so two windows cannot dispatch duplicates).
+    RerunFailedChecks {
+        owner: String,
+        repo: String,
+        number: u64,
+        head_oid: String,
+        run_ids: Vec<u64>,
+    },
     /// Request `AppView` to push fresh `pr_watch`, sending locks, and running
     /// worktree agents into this PR Review view (e.g. after `detail` loads).
     SyncCheckContext,
@@ -348,21 +357,9 @@ impl Focusable for PrReviewView {
 }
 
 /// Allow only `http://` and `https://` URLs with a non-empty host and no
-/// control characters, matching tempest2's PR Markdown link policy.
+/// control characters, delegating to the UTF-8-safe helper in `tempest_core`.
 fn safe_http_url(raw: &str) -> Option<&str> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
-        return None;
-    }
-    let rest = if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
-        &trimmed[8..]
-    } else if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
-        &trimmed[7..]
-    } else {
-        return None;
-    };
-    let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    (!host.is_empty() && !host.chars().any(char::is_whitespace)).then_some(trimmed)
+    tempest_core::pr::checks::safe_http_url(raw)
 }
 
 pub(crate) fn open_safe_markdown_link(
@@ -1015,6 +1012,13 @@ impl PrReviewView {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if this.request == request {
+                    let detail_head_moved = matches!(
+                        (&detail, &this.detail),
+                        (Ok(new_detail), Some(Ok(old_detail)))
+                            if !old_detail.head_ref_oid.is_empty()
+                                && !new_detail.head_ref_oid.is_empty()
+                                && old_detail.head_ref_oid != new_detail.head_ref_oid
+                    );
                     let head_moved = matches!(
                         (&detail, &this.diff),
                         (Ok(detail), Some(Ok(shown)))
@@ -1036,6 +1040,7 @@ impl PrReviewView {
                         this.triage.insert(key, updated);
                     }
                     this.detail = Some(detail);
+                    this.reconcile_checks_after_detail_refresh(detail_head_moved || head_moved, cx);
                     if head_moved {
                         // The branch moved since this diff snapshot was fetched:
                         // drop the stale diff/threads so comments cannot attach to old lines.
@@ -1050,9 +1055,6 @@ impl PrReviewView {
                         this.loading_markdown = None;
                         this.show_full_context = false;
                         this.diff_list.reset(0);
-                        this.checks.log_cache.clear();
-                        this.checks.composer = None;
-                        this.checks.cancel_log_load();
                         if this.page == Page::Changes {
                             this.load_diff(cx);
                             this.load_threads(cx);

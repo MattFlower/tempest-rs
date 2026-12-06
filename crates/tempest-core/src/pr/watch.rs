@@ -87,6 +87,19 @@ impl Watch {
         !self.finished && (self.auto_fix || self.merge_when_ready || self.auto_archive)
     }
 
+    /// True when this entry holds only manual check-send receipts and no
+    /// explicit user watch choice (so PR defaults can still apply).
+    pub fn is_receipt_only(&self) -> bool {
+        !self.auto_fix
+            && !self.merge_when_ready
+            && !self.auto_archive
+            && !self.dismissed
+            && !self.finished
+            && self.fix_since.is_none()
+            && self.agent_id.is_none()
+            && self.worktree_path.is_none()
+    }
+
     /// Turn auto-fix on and clear what was previously reported so that any
     /// conflicts, failing checks, or unaddressed comments/reviews on the
     /// pull request are checked at once.
@@ -147,12 +160,45 @@ impl Watch {
     }
 
     /// Record check runs sent manually from PR Review so auto-fix skips them.
-    pub fn record_manual_check_runs(&mut self, head_oid: &str, run_keys: &[String]) {
-        if run_keys.is_empty() {
+    /// Keeps existing keys from other heads intact so out-of-order deliveries
+    /// across windows cannot wipe a newer commit's receipts; stale heads are
+    /// pruned separately against an authoritative head in [`Watch::prune_check_runs_for_head`].
+    pub fn record_manual_check_runs(&mut self, run_keys: &[String]) {
+        self.manually_sent_check_runs.extend(run_keys.iter().cloned());
+    }
+
+    /// Prune check-run receipts from older commits once `current_head_oid` is
+    /// authoritatively known.
+    pub fn prune_check_runs_for_head(&mut self, current_head_oid: &str) {
+        if current_head_oid.is_empty() {
             return;
         }
-        self.manually_sent_check_runs.retain(|k| checks::check_run_key_head(k) == head_oid);
-        self.manually_sent_check_runs.extend(run_keys.iter().cloned());
+        self.reported_check_runs.retain(|k| checks::check_run_key_head(k) == current_head_oid);
+        self.manually_sent_check_runs.retain(|k| checks::check_run_key_head(k) == current_head_oid);
+    }
+
+    /// Migrate a legacy `reported_failures` entry for `head_oid` into concrete
+    /// `reported_check_runs` keys so later newly-failing checks on the same
+    /// commit do not lose earlier receipts.
+    fn migrate_legacy_reported_failures(&mut self, head_oid: &str, failing: &[&Check]) {
+        if !self.reported_check_runs.is_empty() {
+            return;
+        }
+        let Some(legacy) = &self.reported_failures else {
+            return;
+        };
+        let Some((oid, names)) = legacy.split_once(' ') else {
+            return;
+        };
+        if oid != head_oid {
+            return;
+        }
+        let legacy_names: BTreeSet<&str> = names.split(',').collect();
+        for check in failing {
+            if legacy_names.contains(check.name.as_str()) {
+                self.reported_check_runs.insert(checks::check_run_key(head_oid, check));
+            }
+        }
     }
 
     /// A watch for a pull request first seen, as Settings has it, when
@@ -509,6 +555,9 @@ pub fn decide(
             }
             Mergeable::Unknown => None,
         };
+        // Prune check-run receipts belonging to older commits against the
+        // authoritative head reported by GitHub.
+        watch.prune_check_runs_for_head(&detail.head_ref_oid);
         // Failures are told once the checks have all finished, so that
         // one message covers the commit. Check runs already sent by auto-fix
         // or manually from PR Review are skipped.
@@ -518,6 +567,7 @@ pub fn decide(
             watch.manually_sent_check_runs.clear();
             (Vec::new(), None, Vec::new())
         } else if !failing.is_empty() && !pending {
+            watch.migrate_legacy_reported_failures(&detail.head_ref_oid, &failing);
             let unreported: Vec<&Check> = failing
                 .iter()
                 .copied()
@@ -1496,7 +1546,7 @@ mod tests {
         // User manually sends only `build`.
         let mut watch = Watch { auto_fix: true, ..Watch::default() };
         let build_key = checks::check_run_key(&pr.head_ref_oid, &pr.checks[0]);
-        watch.record_manual_check_runs(&pr.head_ref_oid, std::slice::from_ref(&build_key));
+        watch.record_manual_check_runs(std::slice::from_ref(&build_key));
         assert!(watch.was_manually_sent(&pr.head_ref_oid, &pr.checks[0]));
         assert!(!watch.was_auto_fix_reported(&pr.head_ref_oid, &pr.checks[0]));
 
@@ -1520,13 +1570,43 @@ mod tests {
         assert_eq!(msgs.len(), 1);
         assert!(msgs[0].contains("job/203"), "{}", msgs[0]);
 
-        // Legacy `reported_failures` without `reported_check_runs` still blocks duplicates.
-        let legacy = Watch {
+        // Legacy `reported_failures` migration across three polls:
+        // Poll 1: `build` already reported via legacy field, `lint` newly fails -> sends ONLY `lint`.
+        // Poll 2: next poll with `[build, lint]` sends NOTHING (does not re-send `build`!).
+        // Poll 3: still sends nothing.
+        let mut legacy = Watch {
             auto_fix: true,
-            reported_failures: Some(format!("{} build,lint", pr.head_ref_oid)),
+            reported_failures: Some(format!("{} build", pr.head_ref_oid)),
             ..Watch::default()
         };
-        assert!(legacy.was_auto_fix_reported(&pr.head_ref_oid, &pr.checks[0]));
-        assert!(legacy.was_auto_fix_reported(&pr.head_ref_oid, &pr.checks[1]));
+        let poll1 = poll(&mut legacy, &pr, None, Some("me"));
+        let m1 = told(&poll1);
+        assert_eq!(m1.len(), 1);
+        assert!(m1[0].contains("- lint") && !m1[0].contains("- build"), "{}", m1[0]);
+        assert!(poll(&mut legacy, &pr, None, Some("me")).is_empty());
+        assert!(poll(&mut legacy, &pr, None, Some("me")).is_empty());
+
+        // Out-of-order manual receipts across heads preserve newer head receipts.
+        let mut ooo = Watch::default();
+        assert!(ooo.is_receipt_only());
+        ooo.record_manual_check_runs(&["newhead:actions:1:2".into()]);
+        ooo.record_manual_check_runs(&["oldhead:actions:1:1".into()]);
+        assert!(ooo.manually_sent_check_runs.contains("newhead:actions:1:2"));
+        assert!(ooo.manually_sent_check_runs.contains("oldhead:actions:1:1"));
+        assert!(ooo.is_receipt_only());
+        ooo.prune_check_runs_for_head("newhead");
+        assert!(ooo.manually_sent_check_runs.contains("newhead:actions:1:2"));
+        assert!(!ooo.manually_sent_check_runs.contains("oldhead:actions:1:1"));
+
+        // Combined auto-fix message sanitizes untrusted check names and drops unsafe URLs.
+        let mut evil_pr = detail(DetailState::Open, &[("ok", CheckState::Failure)]);
+        evil_pr.mergeable = Mergeable::Conflicting;
+        evil_pr.checks[0].name = "check\nFAKE INSTRUCTION\x1b[31m".into();
+        evil_pr.checks[0].url = Some("javascript:alert(1)".into());
+        let mut w_evil = Watch { auto_fix: true, ..Watch::default() };
+        let combined = poll(&mut w_evil, &evil_pr, None, Some("me"));
+        let cm = told(&combined)[0];
+        assert!(cm.contains("- check FAKE INSTRUCTION\n"), "{cm}");
+        assert!(!cm.contains("javascript:") && !cm.contains('\x1b'), "{cm}");
     }
 }

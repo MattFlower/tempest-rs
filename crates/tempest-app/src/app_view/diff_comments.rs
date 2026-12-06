@@ -943,6 +943,7 @@ impl AppCore {
         cx: &mut Context<Self>,
     ) {
         self.first_prompts.remove(&(worktree_path.to_owned(), terminal_id.to_owned()));
+        self.on_check_fix_terminal_started(worktree_path, terminal_id, cx);
         let started = if let Some(pending) = self
             .pending_launch_comments
             .get_mut(terminal_id)
@@ -984,6 +985,7 @@ impl AppCore {
         {
             self.succeed_pending_launch_comments(terminal_id, cx);
         }
+        self.confirm_check_fix_launch_ready(worktree_path, terminal_id, cx);
     }
 
     /// Deliberately dismiss an unconfirmed launch and keep its comments Pending

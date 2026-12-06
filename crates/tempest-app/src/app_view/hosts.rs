@@ -671,7 +671,11 @@ impl AppCore {
                     .to_owned();
             self.tab_errors.entry(tab.id.clone()).or_insert_with(|| message.clone());
             if self.pending_launch_comments.get(id).is_some_and(|p| p.worktree == worktree_path) {
-                self.fail_pending_launch_comments(id, message, cx);
+                self.fail_pending_launch_comments(id, message.clone(), cx);
+            }
+            if self.pending_check_fix_launches.get(id).is_some_and(|p| p.worktree == worktree_path)
+            {
+                self.fail_pending_check_fix_launch(id, message, cx);
             }
             return None;
         };
@@ -948,6 +952,17 @@ impl AppCore {
                                         .is_some_and(|p| p.worktree == worktree_owned)
                                     {
                                         this.fail_pending_launch_comments(
+                                            &terminal_id,
+                                            error.clone(),
+                                            cx,
+                                        );
+                                    }
+                                    if this
+                                        .pending_check_fix_launches
+                                        .get(&terminal_id)
+                                        .is_some_and(|p| p.worktree == worktree_owned)
+                                    {
+                                        this.fail_pending_check_fix_launch(
                                             &terminal_id,
                                             error,
                                             cx,

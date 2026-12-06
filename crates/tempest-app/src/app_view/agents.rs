@@ -312,6 +312,10 @@ impl AppCore {
                 self.pending_launch_comments
                     .get(*id)
                     .is_some_and(|p| !p.started && p.worktree == hosted.worktree)
+                    || self
+                        .pending_check_fix_launches
+                        .get(*id)
+                        .is_some_and(|p| !p.started && p.worktree == hosted.worktree)
             })
             .map(|(id, hosted)| (hosted.worktree.clone(), id.clone()))
             .collect();
@@ -427,6 +431,10 @@ impl AppCore {
                     .pending_launch_comments
                     .get(&id)
                     .is_some_and(|p| !p.started && p.worktree == created_worktree)
+                    || self
+                        .pending_check_fix_launches
+                        .get(&id)
+                        .is_some_and(|p| !p.started && p.worktree == created_worktree)
                 {
                     self.on_launch_terminal_started(&created_worktree, &id, cx);
                 }
@@ -454,12 +462,23 @@ impl AppCore {
                 self.hosted_addresses.remove(&address);
                 self.remote_show.remove(&id);
                 self.revoke_terminal_browser_grant(&id);
-                if removed.is_some_and(|h| {
-                    self.pending_launch_comments.get(&id).is_some_and(|p| p.worktree == h.worktree)
-                }) {
+                if let Some(h) = removed {
                     let exit_code =
                         event.data.get("exit_code").and_then(|v| v.as_u64()).map(|c| c as u32);
-                    self.on_launch_terminal_exited(&id, exit_code, cx);
+                    if self
+                        .pending_launch_comments
+                        .get(&id)
+                        .is_some_and(|p| p.worktree == h.worktree)
+                    {
+                        self.on_launch_terminal_exited(&id, exit_code, cx);
+                    }
+                    if self
+                        .pending_check_fix_launches
+                        .get(&id)
+                        .is_some_and(|p| p.worktree == h.worktree)
+                    {
+                        self.on_check_fix_terminal_exited(&id, exit_code, cx);
+                    }
                 }
                 self.titles_read.remove(&id);
             }
@@ -1565,7 +1584,14 @@ impl AppCore {
                             .get(&launch_key.1)
                             .is_some_and(|p| p.worktree == launch_key.0)
                         {
-                            this.fail_pending_launch_comments(&launch_key.1, error, cx);
+                            this.fail_pending_launch_comments(&launch_key.1, error.clone(), cx);
+                        }
+                        if this
+                            .pending_check_fix_launches
+                            .get(&launch_key.1)
+                            .is_some_and(|p| p.worktree == launch_key.0)
+                        {
+                            this.fail_pending_check_fix_launch(&launch_key.1, error, cx);
                         }
                     }
                 }

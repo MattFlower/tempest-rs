@@ -294,6 +294,17 @@ impl Tool {
         Self { binary: binary.to_owned(), configured, resolver }
     }
 
+    /// Build a [`Command`] with the resolved binary and login-shell `PATH`.
+    pub(crate) fn command(&self, args: &[&str]) -> Result<Command, VcsError> {
+        let program = self
+            .resolver
+            .resolve(&self.binary, self.configured.as_deref())
+            .map_err(|error| VcsError::new(error.to_string()))?;
+        let mut cmd = Command::new(program);
+        cmd.args(args).env("PATH", self.resolver.search_path());
+        Ok(cmd)
+    }
+
     /// Run to completion, whatever the exit status.
     pub(crate) fn output(&self, args: &[&str], cwd: &Path) -> Result<Output, VcsError> {
         self.output_with_env(args, cwd, &[])

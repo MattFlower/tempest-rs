@@ -20,8 +20,8 @@ use std::path::Path;
 
 use super::scope::{ChangeScope, relative_path};
 use super::{
-    Cause, Check, Consequence, Finding, Holds, Intent, Origin, RawFinding, Severity, Tier, Trigger,
-    WithheldAs,
+    Cause, Check, Consequence, Finding, Holds, Intent, Origin, RawFinding, Reading, Severity, Tier,
+    Trigger, WithheldAs,
 };
 use crate::pr::understanding::{normalize_ws, strip_quote_marks};
 
@@ -436,6 +436,12 @@ fn placed(check: &Check) -> Option<(Tier, Option<WithheldAs>, String)> {
             "it holds and this change caused it, but something written says the behaviour is meant"
                 .to_owned(),
         )),
+        (Holds::Yes, Cause::Change) if check.reading == Reading::Open => Some((
+            Tier::Ask,
+            None,
+            "it holds and this change caused it, but it is a defect only under one reading of what was asked for"
+                .to_owned(),
+        )),
         (Holds::Yes, Cause::Change) => Some((
             Tier::Fix,
             None,
@@ -453,6 +459,11 @@ fn placed(check: &Check) -> Option<(Tier, Option<WithheldAs>, String)> {
             "the check could not confirm that the code does this".to_owned(),
         )),
     }
+}
+
+/// Whether the first question's answers alone put a finding under Fix.
+pub fn would_be_fixed(check: &Check) -> bool {
+    placed(check).is_some_and(|(tier, ..)| tier == Tier::Fix)
 }
 
 /// Apply the checker's answers, by finding id, to the findings that

@@ -165,6 +165,16 @@ lenient_enum! {
     default None
 }
 
+lenient_enum! {
+    /// Whether a finding is a defect however the request is read (`one`),
+    /// or only under one of the readings the request's words allow (`open`).
+    pub enum Reading {
+        One => "one",
+        Open => "open",
+    }
+    default One
+}
+
 /// What the checker made of a finding.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -182,6 +192,72 @@ pub struct Check {
     pub quote_found: bool,
     #[serde(deserialize_with = "lenient_text")]
     pub why: String,
+    /// Asked only of what would otherwise be fixed.
+    pub reading: Reading,
+    /// When the reading is open: the passage that can be read two ways,
+    /// where it is, whether it was found there, and the reading under
+    /// which the code is right.
+    #[serde(deserialize_with = "lenient_text")]
+    pub passage: String,
+    #[serde(deserialize_with = "lenient_text")]
+    pub passage_source: String,
+    pub passage_found: bool,
+    #[serde(deserialize_with = "lenient_text")]
+    pub other_reading: String,
+}
+
+/// The second question's answer about one finding.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+struct ReadingAnswer {
+    #[serde(deserialize_with = "lenient_text")]
+    key: String,
+    reading: Reading,
+    #[serde(deserialize_with = "lenient_text")]
+    quote: String,
+    #[serde(deserialize_with = "lenient_text")]
+    source: String,
+    #[serde(deserialize_with = "lenient_text")]
+    other_reading: String,
+}
+
+fn parse_readings(raw: &str) -> Result<Vec<ReadingAnswer>, String> {
+    let json = extract_json_object(raw)?;
+    let mut value: Value =
+        serde_json::from_str(&json).map_err(|e| format!("The check is not valid JSON: {e}"))?;
+    strip_nulls(&mut value);
+    let answers = value
+        .get_mut("findings")
+        .map(Value::take)
+        .filter(Value::is_array)
+        .ok_or_else(|| "The checker's reply has no list of findings.".to_owned())?;
+    serde_json::from_value(answers).map_err(|e| format!("The check does not match the schema: {e}"))
+}
+
+/// Run the checker on each prompt at once, and read each reply.
+fn ask_checker<T: Send>(
+    context: &AgentContext<'_>,
+    agent: ReviewAgentKind,
+    worktree: &Path,
+    prompts: &[String],
+    parse: fn(&str) -> Result<T, String>,
+) -> Vec<Result<T, String>> {
+    std::thread::scope(|threads| {
+        let running: Vec<_> = prompts
+            .iter()
+            .map(|prompt| {
+                threads.spawn(move || {
+                    context
+                        .run(agent, worktree, prompt, CHECK_TIMEOUT)
+                        .and_then(|printed| parse(&printed))
+                })
+            })
+            .collect();
+        running
+            .into_iter()
+            .map(|thread| thread.join().unwrap_or_else(|_| Err("The check panicked.".to_owned())))
+            .collect()
+    })
 }
 
 /// Why a finding is not shown.
@@ -658,31 +734,49 @@ pub fn run_review(
             .chunks(CHECK_BATCH)
             .map(|batch| prompt::check_prompt(&scope, request.request, batch))
             .collect();
-        let answers: Vec<Result<HashMap<String, Check>, String>> = std::thread::scope(|threads| {
-            let running: Vec<_> = prompts
-                .iter()
-                .map(|prompt| {
-                    threads.spawn(move || {
-                        context
-                            .run(agent, worktree, prompt, CHECK_TIMEOUT)
-                            .and_then(|printed| parse_checks(&printed))
-                    })
-                })
-                .collect();
-            running
-                .into_iter()
-                .map(|thread| {
-                    thread.join().unwrap_or_else(|_| Err("The check panicked.".to_owned()))
-                })
-                .collect()
-        });
+        let answers = ask_checker(context, agent, worktree, &prompts, parse_checks);
         for (id, mut check) in answers.into_iter().flatten().flatten() {
             check.quote_found = check.intent != Intent::None
                 && sources.has_quote(&check.source, &check.quote, request.request);
+            // Only the second question may say how the request reads.
+            check.reading = Reading::One;
             checks.insert(id, check);
         }
         if !checks.is_empty() {
             checker = Some(agent.display_name().to_owned());
+        }
+
+        // What would be fixed is asked one thing more: whether it is a
+        // defect only under one reading of what was asked for.
+        let to_read: Vec<&Finding> = to_check
+            .iter()
+            .copied()
+            .filter(|finding| checks.get(&finding.id).is_some_and(decide::would_be_fixed))
+            .collect();
+        let prompts: Vec<String> = to_read
+            .chunks(CHECK_BATCH)
+            .map(|batch| prompt::reading_prompt(&scope, request.request, batch))
+            .collect();
+        let answers = ask_checker(context, agent, worktree, &prompts, parse_readings);
+        let unread = answers.iter().filter(|answer| answer.is_err()).count();
+        for answer in answers.into_iter().flatten().flatten() {
+            let Some(check) = checks.get_mut(&answer.key.trim().to_uppercase()) else {
+                continue;
+            };
+            check.reading = answer.reading;
+            if answer.reading == Reading::Open {
+                check.passage_found =
+                    sources.has_quote(&answer.source, &answer.quote, request.request);
+                check.passage = answer.quote;
+                check.passage_source = answer.source;
+                check.other_reading = answer.other_reading;
+            }
+        }
+        if unread > 0 {
+            notes.push(
+                "Some findings under Fix were not checked for resting on one reading of the request, because that step did not finish. If a fix seems to go beyond what was asked for, ask before making it."
+                    .to_owned(),
+            );
         }
     }
     let unchecked = decide::settle(&mut findings, checks);

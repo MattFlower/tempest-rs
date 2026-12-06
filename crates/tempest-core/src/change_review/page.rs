@@ -5,7 +5,7 @@
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
-use super::{Check, Finding, REVIEWS_DIR, ReviewReport, Tier, reviews_dir};
+use super::{Check, Finding, Intent, REVIEWS_DIR, ReviewReport, Tier, reviews_dir};
 use crate::config::{Paths, write_atomic_private_under};
 
 /// Reviewers' words on one line, with nothing in them read as markup.
@@ -50,7 +50,8 @@ fn finding(page: &mut String, finding: &Finding) {
     let by = finding.reviewers.join(" and ");
     let _ = writeln!(page, "{}\n", inline(&found_by(finding, &by)));
     if let Some(check) = finding.check.as_ref().filter(|_| finding.tier == Tier::Ask) {
-        let _ = writeln!(page, "> {}\n\n{}\n", inline(&check.quote), inline(&written_at(check)));
+        let (quote, _) = asked_about(check);
+        let _ = writeln!(page, "> {}\n\n{}\n", inline(quote), inline(&written_at(check)));
     }
 }
 
@@ -66,19 +67,41 @@ pub fn found_by(finding: &Finding, by: &str) -> String {
     }
 }
 
-/// Where what the checker quotes is written, and whether it was found there.
+/// What a finding to ask about turns on: the passage quoted, and whether
+/// it is the request read two ways and not a statement of intent.
+pub fn asked_about(check: &Check) -> (&str, bool) {
+    if check.intent == Intent::Stated {
+        (check.quote.trim(), false)
+    } else {
+        (check.passage.trim(), true)
+    }
+}
+
+/// Where what the checker quotes is written, and whether it was found
+/// there; for an open reading, the reading under which the code is right.
 pub fn written_at(check: &Check) -> String {
-    let place = if check.source.trim().is_empty() { "somewhere" } else { check.source.trim() };
-    if check.quote_found {
+    let (_, open) = asked_about(check);
+    let (source, found) = if open {
+        (check.passage_source.trim(), check.passage_found)
+    } else {
+        (check.source.trim(), check.quote_found)
+    };
+    let place = if source.is_empty() { "somewhere" } else { source };
+    let written = if found {
         format!("Written in {place}.")
     } else {
         format!("Said to be written in {place}; the quotation was not found there, so check it.")
+    };
+    if open && !check.other_reading.trim().is_empty() {
+        format!("{written} Read another way, the code is right: {}", check.other_reading.trim())
+    } else {
+        written
     }
 }
 
 /// What the two lists are, as both the page and the command line say it.
 pub const FIX: &str = "Each of these holds, comes from this change, and nothing written says the behaviour is meant. Fix what each describes and no more.";
-pub const ASK: &str = "Each of these holds and comes from this change, but something written says the behaviour is meant. Whether to change it is the author's decision, not one to make while fixing.";
+pub const ASK: &str = "Each of these holds and comes from this change, but something written says the behaviour is meant, or it is a defect only under one reading of what was asked for. Whether to change it is the author's decision, not one to make while fixing.";
 
 /// The report as Markdown. What it withheld is counted, not listed.
 pub fn report_markdown(report: &ReviewReport) -> String {

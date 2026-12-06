@@ -38,6 +38,7 @@ impl Agents {
         std::fs::write(format!("{root}/{name}.pairing"), pairing.to_string()).unwrap();
         if !Path::new(&format!("{root}/{name}.check")).exists() {
             self.checks(name, &json!({ "findings": [] }));
+            self.readings(name, &json!({ "findings": [] }));
         }
         let script = format!(
             "#!/bin/sh\n\
@@ -45,6 +46,7 @@ impl Agents {
              case \"$prompt\" in\n\
              'Two reviewers reviewed'*) printf '%s' \"$prompt\" > '{root}/{name}.pairing-prompt'; cat '{root}/{name}.pairing' ;;\n\
              'You are deciding which review findings'*) printf '%s' \"$prompt\" > '{root}/{name}.check-prompt'; cat '{root}/{name}.check' ;;\n\
+             'You are helping decide which review findings'*) printf '%s' \"$prompt\" > '{root}/{name}.reading-prompt'; cat '{root}/{name}.reading' ;;\n\
              *) printf '%s' \"$prompt\" > '{root}/{name}.prompt'; cat '{root}/{name}.review' ;;\n\
              esac\n\
              exit {code}\n"
@@ -58,6 +60,12 @@ impl Agents {
     fn checks(&self, name: &str, reply: &Value) {
         let root = self.dir.path().display();
         std::fs::write(format!("{root}/{name}.check"), reply.to_string()).unwrap();
+    }
+
+    /// What `name` answers when it is asked how the request reads.
+    fn readings(&self, name: &str, reply: &Value) {
+        let root = self.dir.path().display();
+        std::fs::write(format!("{root}/{name}.reading"), reply.to_string()).unwrap();
     }
 
     fn read(&self, file: &str) -> String {
@@ -149,6 +157,9 @@ fn two_agents_review_and_a_third_run_checks_what_they_found() {
     assert!(asked_of_it.contains("\"key\": \"F2\"") && asked_of_it.contains("Crash on empty"));
     assert!(asked_of_it.contains("> Spell out the numbers."), "{asked_of_it}");
     assert!(!asked_of_it.contains("Odd spacing") && !asked_of_it.contains("Old bug"));
+    // Only what would be fixed is asked how the request reads.
+    let read = agents.read("claude.reading-prompt");
+    assert!(read.contains("The number is gone") && !read.contains("Crash on empty"), "{read}");
     assert_eq!(report.withheld_counts(), [(WithheldAs::Nit, 1), (WithheldAs::OutOfScope, 1)]);
     assert_eq!(report.reviewers[0].reported, 3);
     assert_eq!(report.reviewers[1].summary, "Read the diff and its callers.");
@@ -251,6 +262,7 @@ fn a_review_has_a_page_and_a_worktree_has_a_latest_review() {
     let mut asked = first.clone();
     asked.findings[0].tier = Tier::Ask;
     asked.findings[0].check = Some(Check {
+        intent: Intent::Stated,
         quote: "Numbers are *words* here.".to_owned(),
         source: "src/lib.rs:3".to_owned(),
         why: "The comment says so.".to_owned(),
@@ -263,6 +275,54 @@ fn a_review_has_a_page_and_a_worktree_has_a_latest_review() {
 
     let clean = ReviewReport { findings: Vec::new(), ..first };
     assert!(page::report_markdown(&clean).contains("**No findings.**"));
+}
+
+#[test]
+fn a_finding_that_rests_on_one_reading_of_the_request_is_asked_about() {
+    let agents = Agents::new();
+    let found = review(json!([
+        finding("Number lost", 20, "wrong_result", "normal_use"),
+        finding("Crash on empty", 3, "crash", "normal_use"),
+    ]));
+    agents.install(
+        "claude",
+        &found,
+        &json!({ "pairs": [{ "a": "A1", "b": "B1" }, { "a": "A2", "b": "B2" }] }),
+        0,
+    );
+    let fix = |key: &str| {
+        json!({ "key": key, "holds": "yes", "cause": "change", "intent": "none",
+        // Said in the first answer, it is not taken.
+        "reading": "open" })
+    };
+    agents.checks("claude", &json!({ "findings": [fix("F1"), fix("F2")] }));
+    agents.readings(
+        "claude",
+        &json!({ "findings": [
+            { "key": "F2", "reading": "open", "quote": "Spell out the numbers.", "source": "request",
+              "other_reading": "Words were asked for, so a reader that parses digits is not served." },
+            { "key": "F1", "reading": "one", "quote": "ignored" },
+        ] }),
+    );
+    let repo = repository();
+    let request = ReviewRequest { request: Some("Spell out the numbers."), ..Default::default() };
+    let report = agents.review(repo.path(), &request).unwrap();
+    let got: Vec<(&str, Tier)> =
+        report.findings.iter().map(|f| (f.title.as_str(), f.tier)).collect();
+    assert_eq!(got, [("Crash on empty", Tier::Fix), ("Number lost", Tier::Ask)]);
+    let asked = report.findings[1].check.as_ref().unwrap();
+    assert_eq!((asked.reading, asked.passage_found), (Reading::Open, true));
+    assert!(report.findings[1].why.contains("one reading"), "{}", report.findings[1].why);
+    let fixed = report.findings[0].check.as_ref().unwrap();
+    assert_eq!((fixed.reading, fixed.passage.as_str()), (Reading::One, ""));
+    let text = page::report_markdown(&report);
+    assert!(text.contains("> Spell out the numbers.\n\nWritten in request. Read another way, the code is right: Words were asked for"), "{text}");
+
+    // When that step fails, the findings stay to be fixed, and the report says so.
+    agents.readings("claude", &json!("no"));
+    let report = agents.review(repo.path(), &request).unwrap();
+    assert!(report.findings.iter().all(|f| f.tier == Tier::Fix));
+    assert!(report.notes.iter().any(|note| note.contains("one reading of the request")));
 }
 
 #[test]

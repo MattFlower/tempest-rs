@@ -34,7 +34,10 @@ exists to stop that reaching the author:
   `hand_off` is not read.
   - **Fix**: holds, caused by the change, nothing written against it.
   - **Ask first**: holds and caused by the change, but something written says
-    it is meant. The quotation goes to the owner; agents are told to change
+    it is meant, or (a second question, `prompt::reading_prompt`, asked only
+    of what would otherwise be fixed) it is a defect only under one reading
+    of the request where another reading, under which the code is right, is
+    defensible. The passage and the other reading are shown. The quotation goes to the owner; agents are told to change
     nothing. The quotation is looked up where the checker says it is
     (`Sources::has_quote`) and the report says when it was not found; that
     informs, it does not move the finding.
@@ -214,6 +217,22 @@ finding says is wrong, which is the owner's call) and three as older than
 the change. It never marked a genuine finding as not holding. What it cannot
 catch: judgement calls where nothing is written either way ("is this worth
 doing at all"); 10 of the 48 are those.
+
+**The second question** (is the finding a defect only under one reading of
+the request?) came from reading the 25 judgement calls that still reached
+Fix on fresh runs: about half rested on an open reading of the request, the
+rest were true but rare or diagnostic-only. Asked of the 82 findings under
+Fix in the wording now built in, it moved 28 to Ask first: 17 judgement
+calls, 1 non-defect, 9 genuine defects (7 minor, 2 major, one of them a
+recorded defect) and 1 the judges split on. The Fix list went from 66% to
+83% genuine (45 of 54), with 8 judgement calls left. The answer varies from
+run to run: an earlier run, with the companion question below in the same
+prompt, moved 15 (12 judgement calls, 3 genuine), and the two runs agreed on
+67 of 82 findings. A companion
+question (does the program do something wrong or is only a message affected;
+does it need a rare condition) was **rejected on the numbers**: "rare"
+removed 28 genuine findings for 19 judgement calls, "diagnostic only" 14 for
+10. Do not add a likelihood or cost question to the check.
 
 The full account is in the research repository (`agentic-dev-research`,
 `research/change-review-measurement`). Not measured yet: the check as built

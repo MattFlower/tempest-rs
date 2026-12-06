@@ -338,7 +338,7 @@ fn review_finding(lines: &mut Vec<String>, finding: &Finding) {
     let by = finding.reviewers.join(" and ");
     lines.push(format!("     {}", page::found_by(finding, &by)));
     if let Some(check) = finding.check.as_ref().filter(|_| finding.tier == Tier::Ask) {
-        let quote = check.quote.split_whitespace().collect::<Vec<_>>().join(" ");
+        let quote = page::asked_about(check).0.split_whitespace().collect::<Vec<_>>().join(" ");
         lines.push(format!("     \"{quote}\""));
         lines.push(format!("     {}", page::written_at(check)));
     }

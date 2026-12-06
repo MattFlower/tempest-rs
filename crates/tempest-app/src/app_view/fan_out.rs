@@ -3776,6 +3776,7 @@ mod tests {
             machine: None,
             restored: None,
             attach_only: false,
+            expected_machine_id: None,
             expected_machine_target: None,
             launch_guard: None,
             pre_launch_lock: Some(crate::app_view::local_worktree_launch_lock(

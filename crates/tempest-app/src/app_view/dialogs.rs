@@ -252,6 +252,8 @@ pub(super) enum Dialog {
         name: Entity<InputState>,
         branch: Entity<InputState>,
     },
+    /// Move a local Git worktree's work to a linked repository on an SSH host.
+    MoveToHost(Box<super::move_to_host::MoveToHostDialogState>),
     /// The address of an existing pull request, to make it the worktree's.
     LinkPr { worktree: String, url: Entity<InputState> },
     /// The number of a pull request of this repository (or one named in
@@ -344,6 +346,7 @@ impl AppView {
                 self.submit_on_enter(branch, window, cx);
                 Some(name.clone())
             }
+            Dialog::MoveToHost(_) => None,
             Dialog::ReviewPr { number, .. } => Some(number.clone()),
             Dialog::Clone { url, path, .. } => {
                 self.submit_on_enter(path, window, cx);
@@ -930,6 +933,12 @@ impl AppView {
                 Err(error) => self.fail_dialog(error, cx),
             };
         }
+        if matches!(
+            &self.dialog,
+            Some(DialogState { busy: false, dialog: Dialog::MoveToHost(_), .. })
+        ) {
+            return self.submit_move_to_host(window, cx);
+        }
         let Some(manager) = self.core.read(cx).manager.clone() else {
             return;
         };
@@ -1425,7 +1434,7 @@ impl AppView {
                 .detach();
             }
             // Taken above: it is always made on its host.
-            Dialog::NewHostWorktree { .. } => {}
+            Dialog::NewHostWorktree { .. } | Dialog::MoveToHost(_) => {}
             Dialog::LinkPr { worktree, url } => {
                 let url = url.read(cx).value().trim().to_owned();
                 // An address, or `owner/repo#12`; kept as the address.
@@ -3065,6 +3074,9 @@ impl AppView {
                     .into_any_element();
                 (format!("New Worktree on {machine}").into(), body, "Create")
             }
+            Dialog::MoveToHost(move_state) => {
+                self.render_move_to_host_dialog(move_state, state.busy, cx)
+            }
             Dialog::LinkPr { url, .. } => {
                 let body = div()
                     .flex()
@@ -3477,7 +3489,10 @@ impl AppView {
             }
         };
 
-        let is_tall = matches!(state.dialog, Dialog::RepoSettings { .. } | Dialog::FanOut { .. });
+        let is_tall = matches!(
+            state.dialog,
+            Dialog::RepoSettings { .. } | Dialog::FanOut { .. } | Dialog::MoveToHost(_)
+        );
         let card = div()
             .track_focus(&state.focus)
             .w(if is_tall { px(580.) } else { px(440.) })
@@ -3505,12 +3520,18 @@ impl AppView {
             }))
             .child({
                 let pending = matches!(
-                    state.dialog,
+                    &state.dialog,
                     Dialog::Archive { branch: ArchiveBranchState::Pending, .. }
+                ) || matches!(
+                    &state.dialog,
+                    Dialog::MoveToHost(move_state) if move_state.preflight_loading
                 );
                 let dirty_unconfirmed = matches!(
-                    state.dialog,
+                    &state.dialog,
                     Dialog::Archive { dirty_warning: Some(_), dirty_confirmed: false, .. }
+                ) || matches!(
+                    &state.dialog,
+                    Dialog::MoveToHost(move_state) if self.move_dialog_disabled(move_state, cx)
                 );
                 let has_keep_queue = matches!(
                     &state.dialog,
@@ -4577,7 +4598,15 @@ impl AppView {
                             }
                             core.repos = repos;
                             // Its counterparts on hosts are listed under their hosts again.
+                            let affected_machines: Vec<String> = core
+                                .host_folders
+                                .repos_linked_to(&repo.path)
+                                .map(|r| r.machine.clone())
+                                .collect();
                             if core.host_folders.unlink_local_repo(&repo.path) {
+                                for machine in affected_machines {
+                                    core.bump_host_launch_epoch(&machine);
+                                }
                                 core.save_host_folders(cx);
                             }
                             let other_views: Vec<_> = core
@@ -4711,13 +4740,48 @@ impl AppView {
         } else {
             "Mute Notifications"
         };
-        list = list
-            .child(item("menu-mute", mute_label, false).on_click(cx.listener(
-                move |this, _, _, cx| {
+        list = list.child(item("menu-mute", mute_label, false).on_click(cx.listener(
+            move |this, _, _, cx| {
+                this.context_menu = None;
+                this.core.update(cx, |core, cx| core.toggle_worktree_muted(&mute_target, cx));
+            },
+        )));
+        let moved_record = self.core.read(cx).moved_worktrees.get(&menu.worktree.path).cloned();
+        if self.can_show_move_to_host_menu(&menu.worktree, cx) {
+            let move_wt = menu.worktree.clone();
+            list = list.child(item("menu-move-to-host", "Move Worktree to Host…", false).on_click(
+                cx.listener(move |this, _, window, cx| {
                     this.context_menu = None;
-                    this.core.update(cx, |core, cx| core.toggle_worktree_muted(&mute_target, cx));
-                },
-            )))
+                    this.open_move_worktree_to_host(move_wt.clone(), window, cx);
+                }),
+            ));
+        }
+        if let Some(moved) = moved_record {
+            let jump_path = menu.worktree.path.clone();
+            let clear_path = menu.worktree.path.clone();
+            list = list
+                .child(
+                    div()
+                        .id("menu-jump-moved-host")
+                        .px_3()
+                        .py_1p5()
+                        .text_size(px(12.))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(theme::surface1()))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.context_menu = None;
+                            this.jump_to_moved_host_worktree(&jump_path, window, cx);
+                        }))
+                        .child(format!("Open on {}", moved.machine)),
+                )
+                .child(item("menu-clear-moved", "Clear Moved Status", false).on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        this.context_menu = None;
+                        this.clear_moved_worktree_mark(&clear_path, cx);
+                    }),
+                ));
+        }
+        list = list
             .child(div().h(px(1.)).mx_2().my_1().bg(theme::surface1()))
             // What it is called here, which any worktree can be given.
             .child(item("menu-title", "Rename…", false).on_click(cx.listener(
@@ -4954,6 +5018,9 @@ impl AppCore {
         }
         if let Some(issue) = self.issue_links.remove(old_path) {
             self.issue_links.insert(new_path.to_owned(), issue);
+        }
+        if self.moved_worktrees.rename_local(old_path, new_path) {
+            self.save_moved_worktrees(cx);
         }
         for win in &mut self.windows {
             if win.worktree.as_deref() == Some(old_path) {
@@ -5804,6 +5871,9 @@ impl AppCore {
         self.on_worktree_forgotten_forwards(path, cx);
         self.sidebar_info.remove(path);
         self.issue_links.remove(path);
+        if self.moved_worktrees.remove(path) {
+            self.save_moved_worktrees(cx);
+        }
         self.browser_tokens.retain(|_, grant| grant.worktree != path);
         self.trusted_terminal_worktrees.retain(|_, wt| wt != path);
         self.worktree_canon_cache.remove(path);
@@ -5852,6 +5922,9 @@ impl AppCore {
         self.on_worktree_forgotten_forwards(path, cx);
         self.sidebar_info.remove(path);
         self.issue_links.remove(path);
+        if self.moved_worktrees.remove(path) {
+            self.save_moved_worktrees(cx);
+        }
         self.browser_tokens.retain(|_, grant| grant.worktree != path);
         self.trusted_terminal_worktrees.retain(|_, wt| wt != path);
         self.worktree_canon_cache.remove(path);

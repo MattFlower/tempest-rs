@@ -15,6 +15,8 @@ here. `PORTING.md` has the full account of what was carried over and how.
 
 ### Fixed
 
+- Scanning an agent's past sessions for the first time (when opening Chat History, the Git or Jujutsu view's AI Context panel, or PR Review's Agent History) used to hold up the Session panel, other Chat History tabs, and session change markers until the whole scan finished. Each agent's history now scans without blocking other views from reading sessions.
+
 ### Changed
 
 ### Removed

@@ -108,21 +108,39 @@ impl MetadataCache {
 
     /// Read what was saved. A missing or damaged file means starting afresh.
     pub fn load(&mut self) {
-        let saved = std::fs::read(&self.cache_file).ok().and_then(|bytes| {
-            serde_json::from_slice::<BTreeMap<String, CachedSession>>(&bytes).ok()
-        });
-        if let Some(entries) = saved {
-            self.entries = entries;
-            self.index_paths();
+        if let Some(entries) = Self::load_entries(&self.cache_file) {
+            self.replace_entries(entries);
         }
     }
 
     pub fn save(&self) -> std::io::Result<()> {
-        if let Some(dir) = self.cache_file.parent() {
+        Self::save_entries(&self.cache_file, &self.entries)
+    }
+
+    pub(crate) fn load_entries(cache_file: &Path) -> Option<BTreeMap<String, CachedSession>> {
+        std::fs::read(cache_file).ok().and_then(|bytes| {
+            serde_json::from_slice::<BTreeMap<String, CachedSession>>(&bytes).ok()
+        })
+    }
+
+    pub(crate) fn save_entries(
+        cache_file: &Path,
+        entries: &BTreeMap<String, CachedSession>,
+    ) -> std::io::Result<()> {
+        if let Some(dir) = cache_file.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let text = serde_json::to_string_pretty(&self.entries).map_err(std::io::Error::other)?;
-        tempest_core::config::write_atomic(&self.cache_file, text.as_bytes())
+        let text = serde_json::to_string_pretty(entries).map_err(std::io::Error::other)?;
+        tempest_core::config::write_atomic(cache_file, text.as_bytes())
+    }
+
+    pub(crate) fn entries_cloned(&self) -> BTreeMap<String, CachedSession> {
+        self.entries.clone()
+    }
+
+    pub(crate) fn replace_entries(&mut self, entries: BTreeMap<String, CachedSession>) {
+        self.entries = entries;
+        self.index_paths();
     }
 
     fn index_paths(&mut self) {
@@ -130,13 +148,14 @@ impl MetadataCache {
             self.entries.iter().map(|(id, entry)| (entry.file_path.clone(), id.clone())).collect();
     }
 
-    /// Look for sessions on disk. A file whose time and size are as they
-    /// were keeps what was known about it; the rest are read again.
-    pub fn scan(&mut self) {
-        let projects = self.claude_dir.join("projects");
-        let Ok(project_dirs) = std::fs::read_dir(&projects) else {
-            return;
-        };
+    /// Look for sessions on disk without mutating a cache. Returns `None`
+    /// when the projects directory cannot be read.
+    pub(crate) fn scan_entries(
+        claude_dir: &Path,
+        known_entries: &BTreeMap<String, CachedSession>,
+    ) -> Option<BTreeMap<String, CachedSession>> {
+        let projects = claude_dir.join("projects");
+        let project_dirs = std::fs::read_dir(&projects).ok()?;
         let mut found = BTreeMap::new();
         for project in project_dirs.flatten().filter(|entry| entry.path().is_dir()) {
             let encoded = project.file_name().to_string_lossy().into_owned();
@@ -157,7 +176,7 @@ impl MetadataCache {
                     continue;
                 };
                 let file_path = path.to_string_lossy().into_owned();
-                let unchanged = self.entries.get(&session_id).filter(|known| {
+                let unchanged = known_entries.get(&session_id).filter(|known| {
                     known.file_mtime == mtime
                         && known.file_size == size
                         && known.file_path == file_path
@@ -185,8 +204,15 @@ impl MetadataCache {
                 found.insert(session_id, entry);
             }
         }
-        self.entries = found;
-        self.index_paths();
+        Some(found)
+    }
+
+    /// Look for sessions on disk. A file whose time and size are as they
+    /// were keeps what was known about it; the rest are read again.
+    pub fn scan(&mut self) {
+        if let Some(found) = Self::scan_entries(&self.claude_dir, &self.entries) {
+            self.replace_entries(found);
+        }
     }
 
     /// Sessions, newest first.

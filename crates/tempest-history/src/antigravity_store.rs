@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use tempest_core::config::PathResolver;
 use tempest_core::time::iso8601;
@@ -238,10 +239,7 @@ impl AntigravityMetadataCache {
     }
 
     pub fn load(&mut self) {
-        let saved = std::fs::read(&self.cache_file)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<CacheFile>(&bytes).ok());
-        if let Some(saved) = saved {
+        if let Some(saved) = Self::load_file(&self.cache_file) {
             self.entries = saved.sessions;
             self.hook_workspaces = saved.hook_workspaces;
             self.index_paths();
@@ -249,14 +247,61 @@ impl AntigravityMetadataCache {
     }
 
     pub fn save(&mut self) -> std::io::Result<()> {
-        let file = CacheFile {
-            sessions: self.entries.clone(),
-            hook_workspaces: self.hook_workspaces.clone(),
-        };
-        let text = serde_json::to_string_pretty(&file).map_err(std::io::Error::other)?;
-        tempest_core::config::write_atomic(&self.cache_file, text.as_bytes())?;
+        Self::save_file(&self.cache_file, &self.entries, &self.hook_workspaces)?;
         self.dirty = false;
         Ok(())
+    }
+
+    fn load_file(cache_file: &Path) -> Option<CacheFile> {
+        std::fs::read(cache_file)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<CacheFile>(&bytes).ok())
+    }
+
+    fn save_file(
+        cache_file: &Path,
+        sessions: &BTreeMap<String, AntigravityCachedSession>,
+        hook_workspaces: &BTreeMap<String, String>,
+    ) -> std::io::Result<()> {
+        let file =
+            CacheFile { sessions: sessions.clone(), hook_workspaces: hook_workspaces.clone() };
+        let text = serde_json::to_string_pretty(&file).map_err(std::io::Error::other)?;
+        tempest_core::config::write_atomic(cache_file, text.as_bytes())
+    }
+
+    pub(crate) fn entries_cloned(&self) -> BTreeMap<String, AntigravityCachedSession> {
+        self.entries.clone()
+    }
+
+    pub(crate) fn hook_workspaces_cloned(&self) -> BTreeMap<String, String> {
+        self.hook_workspaces.clone()
+    }
+
+    pub(crate) fn replace_entries(
+        &mut self,
+        mut entries: BTreeMap<String, AntigravityCachedSession>,
+    ) {
+        // Any hook workspace recorded before or during a scan always wins.
+        for (id, entry) in &mut entries {
+            if let Some(ws) = self.hook_workspaces.get(id) {
+                entry.workspace_path = Some(ws.clone());
+            }
+        }
+        self.entries = entries;
+        self.index_paths();
+    }
+
+    /// Merge persisted hook workspaces without overwriting newer in-memory ones.
+    pub(crate) fn merge_disk_hook_workspaces(&mut self, disk_hooks: BTreeMap<String, String>) {
+        for (id, ws) in disk_hooks {
+            if self.hook_workspaces.contains_key(&id) {
+                continue;
+            }
+            if let Some(entry) = self.entries.get_mut(&id) {
+                entry.workspace_path = Some(ws.clone());
+            }
+            self.hook_workspaces.insert(id, ws);
+        }
     }
 
     /// Whether something was recorded since the last save.
@@ -287,19 +332,23 @@ impl AntigravityMetadataCache {
         true
     }
 
-    /// Look for conversations with a transcript. One whose transcript is
-    /// as it was keeps what was known about it.
-    pub fn scan(&mut self) {
-        let Ok(names) = std::fs::read_dir(&self.brain_dir) else {
-            return;
-        };
+    /// Look for conversations with a transcript without mutating a cache.
+    /// Returns `None` when `brain_dir` cannot be read.
+    pub(crate) fn scan_entries(
+        brain_dir: &Path,
+        conversations_dir: &Path,
+        db: &MetadataDb,
+        known_entries: &BTreeMap<String, AntigravityCachedSession>,
+        hook_workspaces: &BTreeMap<String, String>,
+    ) -> Option<BTreeMap<String, AntigravityCachedSession>> {
+        let names = std::fs::read_dir(brain_dir).ok()?;
         let mut found = BTreeMap::new();
         for name in names.flatten().map(|entry| entry.file_name().to_string_lossy().into_owned()) {
             if !is_conversation_id(&name) {
                 continue;
             }
             let id = name.to_ascii_lowercase();
-            let paths = transcript_paths_for(&name, &self.brain_dir);
+            let paths = transcript_paths_for(&name, brain_dir);
             // The whole transcript if there is one.
             let Some(path) = [&paths.full, &paths.truncated].into_iter().find(|path| path.exists())
             else {
@@ -309,8 +358,8 @@ impl AntigravityMetadataCache {
                 continue;
             };
             let file_path = path.to_string_lossy().into_owned();
-            let hook_workspace = self.hook_workspaces.get(&id).cloned();
-            let existing = self.entries.get(&id);
+            let hook_workspace = hook_workspaces.get(&id).cloned();
+            let existing = known_entries.get(&id);
             let unchanged = existing.filter(|known| {
                 known.file_path == file_path && known.file_mtime == mtime && known.file_size == size
             });
@@ -326,9 +375,7 @@ impl AntigravityMetadataCache {
                     let (first_prompt, created_at) = prompt_and_time(&head);
                     let workspace_path = hook_workspace
                         .or_else(|| existing.and_then(|known| known.workspace_path.clone()))
-                        .or_else(|| {
-                            self.db.workspace(&self.conversations_dir.join(format!("{name}.db")))
-                        });
+                        .or_else(|| db.workspace(&conversations_dir.join(format!("{name}.db"))));
                     AntigravityCachedSession {
                         conversation_id: id.clone(),
                         file_path,
@@ -343,8 +390,21 @@ impl AntigravityMetadataCache {
             };
             found.insert(id, entry);
         }
-        self.entries = found;
-        self.index_paths();
+        Some(found)
+    }
+
+    /// Look for conversations with a transcript. One whose transcript is
+    /// as it was keeps what was known about it.
+    pub fn scan(&mut self) {
+        if let Some(found) = Self::scan_entries(
+            &self.brain_dir,
+            &self.conversations_dir,
+            &self.db,
+            &self.entries,
+            &self.hook_workspaces,
+        ) {
+            self.replace_entries(found);
+        }
     }
 
     fn in_scope<'a>(
@@ -375,19 +435,45 @@ impl AntigravityMetadataCache {
     }
 }
 
-pub struct AntigravityStore {
+struct AntigravityState {
     cache: AntigravityMetadataCache,
-    searcher: Ripgrep,
     initialized: bool,
+    cache_loaded: bool,
+    next_scan_seq: u64,
+    applied_scan_seq: u64,
+    mutation_seq: u64,
+}
+
+pub struct AntigravityStore {
+    brain_dir: PathBuf,
+    conversations_dir: PathBuf,
+    cache_file: PathBuf,
+    db: MetadataDb,
+    searcher: Ripgrep,
+    state: RwLock<AntigravityState>,
+    save_lock: Mutex<()>,
 }
 
 impl AntigravityStore {
     /// `cli_root` is `~/.gemini/antigravity-cli`.
     pub fn new(cli_root: &Path, cache_file: PathBuf, resolver: &PathResolver) -> Self {
+        let db = MetadataDb::new(resolver);
+        let cache = AntigravityMetadataCache::new(cli_root, cache_file.clone(), db.clone());
         Self {
-            cache: AntigravityMetadataCache::new(cli_root, cache_file, MetadataDb::new(resolver)),
+            brain_dir: cli_root.join("brain"),
+            conversations_dir: cli_root.join("conversations"),
+            cache_file,
+            db,
             searcher: Ripgrep::new(resolver),
-            initialized: false,
+            state: RwLock::new(AntigravityState {
+                cache,
+                initialized: false,
+                cache_loaded: false,
+                next_scan_seq: 0,
+                applied_scan_seq: 0,
+                mutation_seq: 0,
+            }),
+            save_lock: Mutex::new(()),
         }
     }
 
@@ -398,16 +484,102 @@ impl AntigravityStore {
     }
 
     /// Note where a conversation ran, as its hooks reported it.
-    pub fn record_workspace(&mut self, conversation_id: &str, workspace_path: &str) {
-        self.cache.record_workspace(conversation_id, workspace_path);
+    pub fn record_workspace(&self, conversation_id: &str, workspace_path: &str) {
+        let mut state = self.state.write();
+        if state.cache.record_workspace(conversation_id, workspace_path) {
+            state.mutation_seq += 1;
+        }
     }
 
     /// The id to give `agy --conversation` for a transcript.
     pub fn resolve_conversation_id(&self, file_path: &str) -> Option<String> {
-        self.cache
+        self.state
+            .read()
+            .cache
             .session_by_file_path(file_path)
             .map(|session| session.conversation_id.clone())
-            .or_else(|| conversation_id_from_transcript_path(file_path, self.cache.brain_dir()))
+            .or_else(|| conversation_id_from_transcript_path(file_path, &self.brain_dir))
+    }
+
+    fn save_latest(&self) {
+        let _guard = self.save_lock.lock();
+        let (entries, hooks, snap_mutation) = {
+            let state = self.state.read();
+            (state.cache.entries_cloned(), state.cache.hook_workspaces_cloned(), state.mutation_seq)
+        };
+        if AntigravityMetadataCache::save_file(&self.cache_file, &entries, &hooks).is_ok() {
+            let mut state = self.state.write();
+            if state.mutation_seq == snap_mutation {
+                state.cache.dirty = false;
+            }
+        }
+    }
+
+    fn scan_and_commit_inner(&self, for_init: bool, after_scan: impl FnOnce()) {
+        let (seq, load_from_disk, seed_entries, seed_hooks) = {
+            let mut state = self.state.write();
+            if for_init && state.initialized {
+                return;
+            }
+            state.next_scan_seq += 1;
+            (
+                state.next_scan_seq,
+                !state.cache_loaded,
+                state.cache.entries_cloned(),
+                state.cache.hook_workspaces_cloned(),
+            )
+        };
+
+        let disk_file = if load_from_disk {
+            AntigravityMetadataCache::load_file(&self.cache_file)
+        } else {
+            None
+        };
+        let (merged_entries, merged_hooks, disk_sessions, disk_hooks) = match disk_file {
+            Some(saved) => {
+                let mut entries = saved.sessions.clone();
+                entries.extend(seed_entries);
+                let mut hooks = saved.hook_workspaces.clone();
+                hooks.extend(seed_hooks);
+                (entries, hooks, Some(saved.sessions), Some(saved.hook_workspaces))
+            }
+            None => (seed_entries, seed_hooks, None, None),
+        };
+        let found = AntigravityMetadataCache::scan_entries(
+            &self.brain_dir,
+            &self.conversations_dir,
+            &self.db,
+            &merged_entries,
+            &merged_hooks,
+        );
+        after_scan();
+
+        let should_save = {
+            let mut state = self.state.write();
+            if let Some(disk_hooks) = disk_hooks {
+                state.cache.merge_disk_hook_workspaces(disk_hooks);
+            }
+            state.cache_loaded = true;
+            state.initialized = true;
+            if seq > state.applied_scan_seq {
+                if let Some(found) = found {
+                    state.cache.replace_entries(found);
+                } else if let Some(disk) = disk_sessions
+                    && state.applied_scan_seq == 0
+                {
+                    state.cache.replace_entries(disk);
+                }
+                state.applied_scan_seq = seq;
+                state.mutation_seq += 1;
+                true
+            } else {
+                state.cache.is_dirty()
+            }
+        };
+
+        if should_save {
+            self.save_latest();
+        }
     }
 }
 
@@ -420,33 +592,29 @@ impl HistoryProvider for AntigravityStore {
         self.searcher.is_available()
     }
 
-    fn initialize(&mut self) {
-        if self.initialized {
+    fn initialize(&self) {
+        if self.state.read().initialized {
             return;
         }
-        self.cache.load();
-        self.refresh();
-        self.initialized = true;
+        self.scan_and_commit_inner(true, || {});
     }
 
-    fn sessions(&mut self, scope: Scope, workspace: Option<&str>) -> Vec<SessionSummary> {
+    fn sessions(&self, scope: Scope, workspace: Option<&str>) -> Vec<SessionSummary> {
         self.initialize();
-        self.cache.sessions(scope, workspace)
+        self.state.read().cache.sessions(scope, workspace)
     }
 
-    fn search(
-        &mut self,
-        query: &str,
-        scope: Scope,
-        workspace: Option<&str>,
-    ) -> Vec<SessionSummary> {
+    fn search(&self, query: &str, scope: Scope, workspace: Option<&str>) -> Vec<SessionSummary> {
         self.initialize();
         if !self.searcher.is_available() {
-            return matching_first_prompt(self.cache.sessions(scope, workspace), query);
+            let sessions = self.state.read().cache.sessions(scope, workspace);
+            return matching_first_prompt(sessions, query);
         }
-        let brain = self.cache.brain_dir().to_path_buf();
-        let allowed: HashSet<&str> =
-            self.cache.in_scope(scope, workspace).map(|s| s.conversation_id.as_str()).collect();
+        let brain = self.brain_dir.clone();
+        let allowed: HashSet<String> = {
+            let state = self.state.read();
+            state.cache.in_scope(scope, workspace).map(|s| s.conversation_id.clone()).collect()
+        };
         let dirs: Vec<PathBuf> = match scope {
             Scope::All => vec![brain.clone()],
             Scope::Project => allowed.iter().map(|id| brain.join(id)).collect(),
@@ -457,39 +625,40 @@ impl HistoryProvider for AntigravityStore {
             hidden: true,
             search_zip: false,
         };
+        let matches = self.searcher.search_in(query, &dirs, &options);
         let mut seen = HashSet::new();
-        let mut found: Vec<SessionSummary> = self
-            .searcher
-            .search_in(query, &dirs, &options)
+        let state = self.state.read();
+        let mut found: Vec<SessionSummary> = matches
             .iter()
             .filter_map(|path| conversation_id_from_transcript_path(path, &brain))
             // A conversation's two transcripts both match; it is listed once.
             .filter(|id| allowed.contains(id.as_str()) && seen.insert(id.clone()))
-            .filter_map(|id| self.cache.session_by_conversation_id(&id))
+            .filter_map(|id| state.cache.session_by_conversation_id(&id))
             .map(AntigravityCachedSession::summary)
             .collect();
+        drop(state);
         newest_first(&mut found);
         found
     }
 
-    fn messages(&mut self, session_file: &str) -> Vec<SessionMessage> {
+    fn messages(&self, session_file: &str) -> Vec<SessionMessage> {
         let parsed = parse_file(Path::new(session_file)).unwrap_or_default();
         parsed.iter().map(SessionMessage::from).collect()
     }
 
     fn owns(&self, session_file: &str) -> bool {
-        conversation_id_from_transcript_path(session_file, self.cache.brain_dir()).is_some()
+        conversation_id_from_transcript_path(session_file, &self.brain_dir).is_some()
     }
 
     fn sessions_touching_file(
-        &mut self,
+        &self,
         file_path: &str,
         scope: Scope,
         workspace: Option<&str>,
     ) -> Vec<SessionSummary> {
         self.initialize();
-        self.cache
-            .sessions(scope, workspace)
+        let sessions = self.state.read().cache.sessions(scope, workspace);
+        sessions
             .into_iter()
             .filter(|session| {
                 let messages = parse_file(Path::new(&session.file_path)).unwrap_or_default();
@@ -498,9 +667,8 @@ impl HistoryProvider for AntigravityStore {
             .collect()
     }
 
-    fn refresh(&mut self) {
-        self.cache.scan();
-        let _ = self.cache.save();
+    fn refresh(&self) {
+        self.scan_and_commit_inner(false, || {});
     }
 
     fn resume_id(&self, session_file: &str) -> Option<String> {
@@ -720,7 +888,7 @@ mod tests {
             &[user("Write a"), write("/ws/app/src/a.rs")],
         );
         fixture.transcript(ID_B, "transcript.jsonl", &[user("Write b"), write("/ws/other/b.rs")]);
-        let mut store = fixture.store();
+        let store = fixture.store();
         store.record_workspace(ID_A, "/ws/app");
         store.record_workspace(ID_B, "/ws/other");
         assert_eq!(store.id(), ProviderId::Antigravity);
@@ -781,18 +949,18 @@ mod tests {
             "transcript.jsonl",
             &[user("Tidy up"), write("/ws/other/auth.rs")],
         );
-        let ready = |store: &mut AntigravityStore| {
+        let ready = |store: &AntigravityStore| {
             store.record_workspace(ID_A, "/ws/app");
             store.record_workspace(ID_B, "/ws/other");
         };
 
-        let mut plain = fixture.store().with_searcher(Ripgrep::unavailable());
-        ready(&mut plain);
+        let plain = fixture.store().with_searcher(Ripgrep::unavailable());
+        ready(&plain);
         assert_eq!(prompts(&plain.search("LOGIN", Scope::All, None)), ["Fix the login"]);
         assert!(plain.search("auth.rs", Scope::All, None).is_empty());
 
-        let mut store = fixture.store();
-        ready(&mut store);
+        let store = fixture.store();
+        ready(&store);
         if !store.search_available() {
             eprintln!("skipped: rg is not installed");
             return;
@@ -807,5 +975,84 @@ mod tests {
         );
         assert!(store.search("auth.rs", Scope::Project, Some("/ws/none")).is_empty());
         assert!(store.search("auth.rs", Scope::Project, None).is_empty());
+    }
+
+    #[test]
+    fn incremental_updates_during_first_scan_and_newer_scans_are_never_overwritten() {
+        use std::sync::Arc;
+        use std::time::Duration;
+        let fixture = Fixture::new();
+        let path_a = fixture.transcript(ID_A, "transcript.jsonl", &[user("Old A")]);
+        fixture.metadata_db(ID_A, &proto_string("file:///from/db", 0x0a));
+        let store = Arc::new(fixture.store());
+
+        // 1. Incremental `record_workspace` arrives while the first scan is paused
+        //    mid-scan: it must not block and must win when the first scan commits.
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let worker = store.clone();
+        let handle = std::thread::spawn(move || {
+            worker.scan_and_commit_inner(true, || {
+                entered_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            });
+        });
+        entered_rx.recv_timeout(Duration::from_secs(5)).expect("first scan paused");
+
+        // Readers and incremental hook updates run without waiting for the scan.
+        assert_eq!(store.messages(&path_a).len(), 1);
+        assert_eq!(store.resume_id(&path_a).as_deref(), Some(ID_A));
+        store.record_workspace(ID_A, "/from/hook");
+        store.record_workspace(ID_B, "/early-hook");
+
+        release_tx.send(()).unwrap();
+        handle.join().unwrap();
+        assert_eq!(
+            prompts(&store.sessions(Scope::Project, Some("/from/hook"))),
+            ["Old A"],
+            "hook workspace recorded during first scan must survive commit"
+        );
+        assert!(store.sessions(Scope::Project, Some("/from/db")).is_empty());
+
+        // 2. A newer refresh commits while an older scan is paused: the older
+        //    scan must not overwrite the newer entries, and ID_B's early hook
+        //    workspace must still apply.
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let worker = store.clone();
+        let handle = std::thread::spawn(move || {
+            worker.scan_and_commit_inner(false, || {
+                entered_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            });
+        });
+        entered_rx.recv_timeout(Duration::from_secs(5)).expect("older refresh paused");
+
+        fixture.transcript(ID_A, "transcript.jsonl", &[user("A much longer newer A")]);
+        fixture.transcript(ID_B, "transcript.jsonl", &[user("Early B")]);
+        store.refresh();
+        assert_eq!(
+            prompts(&store.sessions(Scope::All, None)),
+            ["A much longer newer A", "Early B"]
+        );
+        assert_eq!(prompts(&store.sessions(Scope::Project, Some("/early-hook"))), ["Early B"]);
+
+        release_tx.send(()).unwrap();
+        handle.join().unwrap();
+        assert_eq!(
+            prompts(&store.sessions(Scope::All, None)),
+            ["A much longer newer A", "Early B"]
+        );
+        assert_eq!(
+            prompts(&store.sessions(Scope::Project, Some("/from/hook"))),
+            ["A much longer newer A"]
+        );
+        assert_eq!(prompts(&store.sessions(Scope::Project, Some("/early-hook"))), ["Early B"]);
+        let mut reloaded = fixture.cache();
+        reloaded.load();
+        assert_eq!(
+            prompts(&reloaded.sessions(Scope::All, None)),
+            ["A much longer newer A", "Early B"]
+        );
     }
 }

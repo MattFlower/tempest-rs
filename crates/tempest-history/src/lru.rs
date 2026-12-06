@@ -13,6 +13,11 @@ impl<V> Lru<V> {
         Self { limit, tick: 0, entries: HashMap::new() }
     }
 
+    /// Look an entry up without updating its recency.
+    pub fn peek(&self, key: &str) -> Option<&V> {
+        self.entries.get(key).map(|(_, value)| value)
+    }
+
     /// Look an entry up, which counts as using it.
     pub fn get(&mut self, key: &str) -> Option<&V> {
         self.tick += 1;

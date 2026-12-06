@@ -10,6 +10,7 @@ doctest = false
 
 [dependencies]
 indexmap = "2.14.2"
+parking_lot = "0.13.0"
 regex = "1.13.2"
 ruzstd = "0.9.1"
 serde = { version = "1.0.229", features = ["derive"] }

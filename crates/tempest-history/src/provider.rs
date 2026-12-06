@@ -121,7 +121,11 @@ pub(crate) fn matching_first_prompt(
 }
 
 /// One agent's past sessions.
-pub trait HistoryProvider: Send {
+///
+/// Implementations synchronize their own internal state with short locks so
+/// that slow disk scans, searches and transcript reads run without blocking
+/// concurrent readers.
+pub trait HistoryProvider: Send + Sync {
     fn id(&self) -> ProviderId;
 
     /// Whether [`HistoryProvider::search`] looks inside sessions, rather
@@ -129,22 +133,21 @@ pub trait HistoryProvider: Send {
     fn search_available(&self) -> bool;
 
     /// Load what was cached and scan for what is new. Safe to call again.
-    fn initialize(&mut self);
+    fn initialize(&self);
 
     /// `workspace` is an absolute path; it matters for [`Scope::Project`].
-    fn sessions(&mut self, scope: Scope, workspace: Option<&str>) -> Vec<SessionSummary>;
+    fn sessions(&self, scope: Scope, workspace: Option<&str>) -> Vec<SessionSummary>;
 
-    fn search(&mut self, query: &str, scope: Scope, workspace: Option<&str>)
-    -> Vec<SessionSummary>;
+    fn search(&self, query: &str, scope: Scope, workspace: Option<&str>) -> Vec<SessionSummary>;
 
-    fn messages(&mut self, session_file: &str) -> Vec<SessionMessage>;
+    fn messages(&self, session_file: &str) -> Vec<SessionMessage>;
 
     /// Whether a session file is one of this provider's.
     fn owns(&self, session_file: &str) -> bool;
 
     /// The sessions in which the agent edited or wrote this file.
     fn sessions_touching_file(
-        &mut self,
+        &self,
         file_path: &str,
         scope: Scope,
         workspace: Option<&str>,
@@ -153,13 +156,13 @@ pub trait HistoryProvider: Send {
     /// Whether a session is worth reading to find out which of these
     /// files the agent edited or wrote in it. A provider that keeps no
     /// record of what its sessions edited says yes: the reading decides.
-    fn may_have_edited(&mut self, session_file: &str, file_paths: &[String]) -> bool {
+    fn may_have_edited(&self, session_file: &str, file_paths: &[String]) -> bool {
         let _ = (session_file, file_paths);
         true
     }
 
     /// Scan again for new and changed sessions.
-    fn refresh(&mut self);
+    fn refresh(&self);
 
     /// What to give the agent to continue a session: Claude's session
     /// id, Codex's, Antigravity's conversation id, Pi's session file.
@@ -179,17 +182,17 @@ impl Aggregator {
         self.providers.push(provider);
     }
 
-    pub fn provider(&mut self, id: ProviderId) -> Option<&mut (dyn HistoryProvider + 'static)> {
-        self.providers.iter_mut().find(|provider| provider.id() == id).map(Box::as_mut)
+    pub fn provider(&self, id: ProviderId) -> Option<&(dyn HistoryProvider + 'static)> {
+        self.providers.iter().find(|provider| provider.id() == id).map(Box::as_ref)
     }
 
-    pub fn providers(&mut self) -> impl Iterator<Item = &mut (dyn HistoryProvider + 'static)> {
-        self.providers.iter_mut().map(Box::as_mut)
+    pub fn providers(&self) -> impl Iterator<Item = &(dyn HistoryProvider + 'static)> {
+        self.providers.iter().map(Box::as_ref)
     }
 
     /// A session's messages, from whichever provider owns the file. A file
     /// nobody owns is tried as a Claude session.
-    pub fn messages(&mut self, session_file: &str) -> Vec<SessionMessage> {
+    pub fn messages(&self, session_file: &str) -> Vec<SessionMessage> {
         match self.owner(session_file) {
             Some(index) => self.providers[index].messages(session_file),
             None => Vec::new(),
@@ -207,23 +210,23 @@ impl Aggregator {
     /// these files: `None` when its provider knows that it did not. The
     /// session is read once at most.
     pub fn messages_if_edited(
-        &mut self,
+        &self,
         session_file: &str,
         file_paths: &[String],
     ) -> Option<Vec<SessionMessage>> {
         let owner = self.owner(session_file)?;
-        let provider = &mut self.providers[owner];
+        let provider = &self.providers[owner];
         provider.may_have_edited(session_file, file_paths).then(|| provider.messages(session_file))
     }
 
-    pub fn initialize_all(&mut self) {
-        for provider in &mut self.providers {
+    pub fn initialize_all(&self) {
+        for provider in &self.providers {
             provider.initialize();
         }
     }
 
-    pub fn refresh_all(&mut self) {
-        for provider in &mut self.providers {
+    pub fn refresh_all(&self) {
+        for provider in &self.providers {
             provider.refresh();
         }
     }

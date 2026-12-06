@@ -167,7 +167,7 @@ impl Service {
 
     /// What a session has done. Without a session, or when its
     /// transcript cannot be read, only the basics.
-    pub fn insights(&mut self, aggregator: &mut Aggregator, request: &Request) -> Insights {
+    pub fn insights(&mut self, aggregator: &Aggregator, request: &Request) -> Insights {
         let transcript = self.transcript_for(request);
         let path = transcript.as_ref().map(|(_, path)| path.clone());
         let parsed = transcript.and_then(|(kind, path)| self.parse(aggregator, kind, &path));
@@ -179,7 +179,7 @@ impl Service {
     /// backup, else by undoing the session's edits, else the last commit.
     pub fn file_baseline(
         &mut self,
-        aggregator: &mut Aggregator,
+        aggregator: &Aggregator,
         request: &Request,
         file_path: &str,
         config: &AppConfig,
@@ -232,7 +232,7 @@ impl Service {
     #[allow(clippy::too_many_arguments)]
     pub fn file_baseline_bounded(
         &mut self,
-        aggregator: &mut Aggregator,
+        aggregator: &Aggregator,
         request: &Request,
         file_path: &str,
         current_content: Option<&str>,
@@ -409,7 +409,7 @@ impl Service {
     /// [`Self::parse`], again until all of the transcript has been read.
     fn parse_to_end(
         &mut self,
-        aggregator: &mut Aggregator,
+        aggregator: &Aggregator,
         kind: AgentKind,
         path: &str,
     ) -> Option<String> {
@@ -427,12 +427,7 @@ impl Service {
 
     /// Read a transcript, or what was added to it since it was last
     /// read. Returns the cache key to find the result under.
-    fn parse(
-        &mut self,
-        aggregator: &mut Aggregator,
-        kind: AgentKind,
-        path: &str,
-    ) -> Option<String> {
+    fn parse(&mut self, aggregator: &Aggregator, kind: AgentKind, path: &str) -> Option<String> {
         let (mtime, size) = file_stamp(Path::new(path))?;
         let known = self.cache.remove(path).filter(|entry| entry.kind == kind);
         if let Some(entry) =
@@ -502,7 +497,7 @@ impl Service {
 
 /// For agents whose transcripts are only read as messages: count the
 /// turns and take in the tool calls.
-fn ingest_messages(acc: &mut Accumulator, aggregator: &mut Aggregator, path: &str) {
+fn ingest_messages(acc: &mut Accumulator, aggregator: &Aggregator, path: &str) {
     for message in aggregator.messages(path) {
         match message.kind.as_str() {
             "user" => {
@@ -1062,9 +1057,9 @@ mod tests {
             SESSION,
             &[json!({"type": "user", "cwd": "/ws/proj", "message": {"content": "hello"}})],
         );
-        let (mut service, mut aggregator) = (fixture.service(), Aggregator::default());
+        let (mut service, aggregator) = (fixture.service(), Aggregator::default());
         let ask = request(AgentKind::Claude, Some(SESSION), "/ws/proj");
-        let first = service.insights(&mut aggregator, &ask);
+        let first = service.insights(&aggregator, &ask);
         assert_eq!(first.transcript_path.as_deref(), Some(file.to_string_lossy().as_ref()));
         assert_eq!((first.turns, first.files.len(), first.cwd.as_str()), (1, 0, "/ws/proj"));
         assert!(!first.machine.hostname.is_empty());
@@ -1083,9 +1078,9 @@ mod tests {
         );
         let mut append = std::fs::File::options().append(true).open(&file).unwrap();
         append.write_all(&edit.as_bytes()[..20]).unwrap();
-        assert!(service.insights(&mut aggregator, &ask).files.is_empty());
+        assert!(service.insights(&aggregator, &ask).files.is_empty());
         append.write_all(&edit.as_bytes()[20..]).unwrap();
-        let second = service.insights(&mut aggregator, &ask);
+        let second = service.insights(&aggregator, &ask);
         assert_eq!(
             second.files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(),
             ["/ws/proj/n.ts"]
@@ -1095,7 +1090,7 @@ mod tests {
         // Found from another workspace too, and not at all by a name that is not an id.
         assert!(
             service
-                .insights(&mut aggregator, &request(AgentKind::Claude, Some(SESSION), "/renamed"))
+                .insights(&aggregator, &request(AgentKind::Claude, Some(SESSION), "/renamed"))
                 .transcript_path
                 .is_some()
         );
@@ -1106,7 +1101,7 @@ mod tests {
             format!("{}\n", json!({"type": "user", "message": {"content": "again"}})),
         )
         .unwrap();
-        let third = service.insights(&mut aggregator, &ask);
+        let third = service.insights(&aggregator, &ask);
         assert_eq!((third.turns, third.files.len()), (1, 0));
     }
 
@@ -1125,16 +1120,16 @@ mod tests {
         )
         .unwrap();
         let (mut service, mut aggregator) = (fixture.service(), Aggregator::default());
-        let codex = service.insights(&mut aggregator, &request(AgentKind::Codex, Some(id), "/c"));
+        let codex = service.insights(&aggregator, &request(AgentKind::Codex, Some(id), "/c"));
         assert_eq!((codex.model.as_deref(), codex.cwd.as_str()), (Some("gpt-6"), "/c"));
 
-        let none = service.insights(&mut aggregator, &request(AgentKind::Claude, None, "/ws"));
+        let none = service.insights(&aggregator, &request(AgentKind::Claude, None, "/ws"));
         assert_eq!(
             (none.cwd.as_str(), &none.context, &none.transcript_path),
             ("/ws", &None, &None)
         );
         let missing = service
-            .insights(&mut aggregator, &request(AgentKind::Claude, Some("no-such-session"), "/ws"));
+            .insights(&aggregator, &request(AgentKind::Claude, Some("no-such-session"), "/ws"));
         assert_eq!((missing.turns, missing.transcript_path), (0, None));
 
         // Pi is read as messages, through its store.
@@ -1157,7 +1152,7 @@ mod tests {
             &resolver,
         )));
         let pi = service.insights(
-            &mut aggregator,
+            &aggregator,
             &request(AgentKind::Pi, Some(&pi_file.to_string_lossy()), "/ws"),
         );
         assert_eq!((pi.turns, pi.tool_calls, pi.pull_requests.len()), (1, 1, 1));
@@ -1195,8 +1190,8 @@ mod tests {
         let mut service = fixture.service().with_artifact_files(Box::new(move |kind, id| {
             (kind == ArtifactKind::Webpage && id == wanted).then(|| "/previews/x.html".to_owned())
         }));
-        let found = service
-            .insights(&mut Aggregator::default(), &request(AgentKind::Claude, Some(id), "/p"));
+        let found =
+            service.insights(&Aggregator::default(), &request(AgentKind::Claude, Some(id), "/p"));
         assert_eq!(found.artifacts.len(), 1, "the one whose result never came is dropped");
         let artifact = &found.artifacts[0];
         assert_eq!(
@@ -1232,11 +1227,11 @@ mod tests {
         std::fs::create_dir_all(&history).unwrap();
         std::fs::write(history.join("h@v1"), "exactly before").unwrap();
 
-        let (mut service, mut aggregator) = (fixture.service(), Aggregator::default());
+        let (mut service, aggregator) = (fixture.service(), Aggregator::default());
         let (config, resolver) = (AppConfig::default(), PathResolver::default());
         let ask = request(AgentKind::Claude, Some(SESSION), "/w");
         let mut baseline =
-            |file: &str| service.file_baseline(&mut aggregator, &ask, file, &config, &resolver);
+            |file: &str| service.file_baseline(&aggregator, &ask, file, &config, &resolver);
         // Claude's own first backup.
         assert_eq!(baseline(&backed), Baseline::SessionStart("exactly before".into()));
         // Else the session's edits, undone.

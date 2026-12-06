@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use tempest_core::config::PathResolver;
 use tempest_core::time::iso8601;
@@ -157,14 +158,33 @@ impl CodexMetadataCache {
     }
 
     pub fn load(&mut self) {
-        if let Some(entries) = cache_file::load(&self.cache_file) {
-            self.entries = entries;
-            self.index_paths();
+        if let Some(entries) = Self::load_entries(&self.cache_file) {
+            self.replace_entries(entries);
         }
     }
 
     pub fn save(&self) -> std::io::Result<()> {
-        cache_file::save(&self.cache_file, &self.entries)
+        Self::save_entries(&self.cache_file, &self.entries)
+    }
+
+    pub(crate) fn load_entries(cache_file: &Path) -> Option<BTreeMap<String, CodexCachedSession>> {
+        cache_file::load(cache_file)
+    }
+
+    pub(crate) fn save_entries(
+        cache_file: &Path,
+        entries: &BTreeMap<String, CodexCachedSession>,
+    ) -> std::io::Result<()> {
+        cache_file::save(cache_file, entries)
+    }
+
+    pub(crate) fn entries_cloned(&self) -> BTreeMap<String, CodexCachedSession> {
+        self.entries.clone()
+    }
+
+    pub(crate) fn replace_entries(&mut self, entries: BTreeMap<String, CodexCachedSession>) {
+        self.entries = entries;
+        self.index_paths();
     }
 
     fn index_paths(&mut self) {
@@ -176,30 +196,32 @@ impl CodexMetadataCache {
         self.scan_within(COMPRESSED_SCAN_BUDGET);
     }
 
-    /// Look for rollouts. One whose time and size are as they were keeps
-    /// what was known about it. New compressed ones are read, newest
-    /// first, until the budget runs out.
-    fn scan_within(&mut self, compressed_budget: Duration) {
-        if !self.sessions_dir.exists() {
-            return;
+    /// Look for rollouts on disk without mutating a cache. Returns `None`
+    /// when `sessions_dir` does not exist.
+    pub(crate) fn scan_entries(
+        sessions_dir: &Path,
+        known_entries: &BTreeMap<String, CodexCachedSession>,
+        compressed_budget: Duration,
+    ) -> Option<BTreeMap<String, CodexCachedSession>> {
+        if !sessions_dir.exists() {
+            return None;
         }
         let mut rollouts = Vec::new();
-        walk_for_rollouts(&self.sessions_dir, &mut rollouts);
+        walk_for_rollouts(sessions_dir, &mut rollouts);
         // The directories are dates, so this is newest first.
         rollouts.sort();
         rollouts.reverse();
         let deadline = Instant::now() + compressed_budget;
         let mut found = BTreeMap::new();
         for path in rollouts {
-            let Ok(relative) = path.strip_prefix(&self.sessions_dir) else {
+            let Ok(relative) = path.strip_prefix(sessions_dir) else {
                 continue;
             };
             let session_id = relative.to_string_lossy().into_owned();
             let Some((mtime, size)) = file_stamp(&path) else {
                 continue;
             };
-            let unchanged = self
-                .entries
+            let unchanged = known_entries
                 .get(&session_id)
                 .filter(|known| known.file_mtime == mtime && known.file_size == size);
             if let Some(known) = unchanged {
@@ -226,8 +248,18 @@ impl CodexMetadataCache {
                 },
             );
         }
-        self.entries = found;
-        self.index_paths();
+        Some(found)
+    }
+
+    /// Look for rollouts. One whose time and size are as they were keeps
+    /// what was known about it. New compressed ones are read, newest
+    /// first, until the budget runs out.
+    fn scan_within(&mut self, compressed_budget: Duration) {
+        if let Some(found) =
+            Self::scan_entries(&self.sessions_dir, &self.entries, compressed_budget)
+        {
+            self.replace_entries(found);
+        }
     }
 
     fn in_scope<'a>(
@@ -263,21 +295,38 @@ impl CodexMetadataCache {
     }
 }
 
+struct CodexState {
+    cache: CodexMetadataCache,
+    initialized: bool,
+    cache_loaded: bool,
+    next_scan_seq: u64,
+    applied_scan_seq: u64,
+}
+
 pub struct CodexStore {
     sessions_dir: PathBuf,
-    cache: CodexMetadataCache,
+    cache_file: PathBuf,
     searcher: Ripgrep,
-    initialized: bool,
+    state: RwLock<CodexState>,
+    save_lock: Mutex<()>,
 }
 
 impl CodexStore {
     /// `sessions_dir` is `~/.codex/sessions`.
     pub fn new(sessions_dir: PathBuf, cache_file: PathBuf, resolver: &PathResolver) -> Self {
+        let cache = CodexMetadataCache::new(sessions_dir.clone(), cache_file.clone());
         Self {
-            cache: CodexMetadataCache::new(sessions_dir.clone(), cache_file),
             sessions_dir,
+            cache_file,
             searcher: Ripgrep::new(resolver),
-            initialized: false,
+            state: RwLock::new(CodexState {
+                cache,
+                initialized: false,
+                cache_loaded: false,
+                next_scan_seq: 0,
+                applied_scan_seq: 0,
+            }),
+            save_lock: Mutex::new(()),
         }
     }
 
@@ -289,10 +338,70 @@ impl CodexStore {
 
     /// The id to give `codex resume` for a session file.
     pub fn resolve_codex_session_id(&self, file_path: &str) -> Option<String> {
-        self.cache
+        self.state
+            .read()
+            .cache
             .session_by_file_path(file_path)
             .and_then(|session| session.codex_session_id.clone())
             .or_else(|| session_id_from_file_name(file_path))
+    }
+
+    fn save_latest(&self) {
+        let _guard = self.save_lock.lock();
+        let entries = self.state.read().cache.entries_cloned();
+        let _ = CodexMetadataCache::save_entries(&self.cache_file, &entries);
+    }
+
+    fn scan_and_commit_inner(&self, for_init: bool, after_scan: impl FnOnce()) {
+        let (seq, load_from_disk, seed) = {
+            let mut state = self.state.write();
+            if for_init && state.initialized {
+                return;
+            }
+            state.next_scan_seq += 1;
+            (state.next_scan_seq, !state.cache_loaded, state.cache.entries_cloned())
+        };
+
+        let disk_entries =
+            if load_from_disk { CodexMetadataCache::load_entries(&self.cache_file) } else { None };
+        let merged_seed = match &disk_entries {
+            Some(disk) if !seed.is_empty() => {
+                let mut merged = disk.clone();
+                merged.extend(seed);
+                merged
+            }
+            Some(disk) => disk.clone(),
+            None => seed,
+        };
+        let found = CodexMetadataCache::scan_entries(
+            &self.sessions_dir,
+            &merged_seed,
+            COMPRESSED_SCAN_BUDGET,
+        );
+        after_scan();
+
+        let should_save = {
+            let mut state = self.state.write();
+            state.cache_loaded = true;
+            state.initialized = true;
+            if seq > state.applied_scan_seq {
+                if let Some(found) = found {
+                    state.cache.replace_entries(found);
+                } else if let Some(disk) = disk_entries
+                    && state.applied_scan_seq == 0
+                {
+                    state.cache.replace_entries(disk);
+                }
+                state.applied_scan_seq = seq;
+                true
+            } else {
+                false
+            }
+        };
+
+        if should_save {
+            self.save_latest();
+        }
     }
 }
 
@@ -305,53 +414,50 @@ impl HistoryProvider for CodexStore {
         self.searcher.is_available()
     }
 
-    fn initialize(&mut self) {
-        if self.initialized {
+    fn initialize(&self) {
+        if self.state.read().initialized {
             return;
         }
-        self.cache.load();
-        self.refresh();
-        self.initialized = true;
+        self.scan_and_commit_inner(true, || {});
     }
 
-    fn sessions(&mut self, scope: Scope, workspace: Option<&str>) -> Vec<SessionSummary> {
+    fn sessions(&self, scope: Scope, workspace: Option<&str>) -> Vec<SessionSummary> {
         self.initialize();
-        self.cache.sessions(scope, workspace)
+        self.state.read().cache.sessions(scope, workspace)
     }
 
-    fn search(
-        &mut self,
-        query: &str,
-        scope: Scope,
-        workspace: Option<&str>,
-    ) -> Vec<SessionSummary> {
+    fn search(&self, query: &str, scope: Scope, workspace: Option<&str>) -> Vec<SessionSummary> {
         self.initialize();
         if !self.searcher.is_available() {
-            return matching_first_prompt(self.cache.sessions(scope, workspace), query);
+            let sessions = self.state.read().cache.sessions(scope, workspace);
+            return matching_first_prompt(sessions, query);
         }
         let dirs = match (scope, workspace) {
             (Scope::All, _) => vec![self.sessions_dir.clone()],
-            (Scope::Project, Some(workspace)) => self.cache.project_dirs_for_workspace(workspace),
+            (Scope::Project, Some(workspace)) => {
+                self.state.read().cache.project_dirs_for_workspace(workspace)
+            }
             (Scope::Project, None) => Vec::new(),
         };
-        let mut found: Vec<SessionSummary> = self
-            .searcher
-            .search_in(
-                query,
-                &dirs,
-                &Options { globs: &[ROLLOUT_GLOB], search_zip: true, hidden: false },
-            )
+        let matches = self.searcher.search_in(
+            query,
+            &dirs,
+            &Options { globs: &[ROLLOUT_GLOB], search_zip: true, hidden: false },
+        );
+        let state = self.state.read();
+        let mut found: Vec<SessionSummary> = matches
             .iter()
-            .filter_map(|path| self.cache.session_by_file_path(path))
+            .filter_map(|path| state.cache.session_by_file_path(path))
             // A date directory holds other workspaces' sessions too.
             .filter(|session| scope == Scope::All || session.workspace_path.as_deref() == workspace)
             .map(CodexCachedSession::summary)
             .collect();
+        drop(state);
         newest_first(&mut found);
         found
     }
 
-    fn messages(&mut self, session_file: &str) -> Vec<SessionMessage> {
+    fn messages(&self, session_file: &str) -> Vec<SessionMessage> {
         let parsed = parse_file(Path::new(session_file)).unwrap_or_default();
         parsed.iter().map(SessionMessage::from).collect()
     }
@@ -361,14 +467,14 @@ impl HistoryProvider for CodexStore {
     }
 
     fn sessions_touching_file(
-        &mut self,
+        &self,
         file_path: &str,
         scope: Scope,
         workspace: Option<&str>,
     ) -> Vec<SessionSummary> {
         self.initialize();
-        self.cache
-            .sessions(scope, workspace)
+        let sessions = self.state.read().cache.sessions(scope, workspace);
+        sessions
             .into_iter()
             .filter(|session| {
                 let messages = parse_file(Path::new(&session.file_path)).unwrap_or_default();
@@ -377,9 +483,8 @@ impl HistoryProvider for CodexStore {
             .collect()
     }
 
-    fn refresh(&mut self) {
-        self.cache.scan();
-        let _ = self.cache.save();
+    fn refresh(&self) {
+        self.scan_and_commit_inner(false, || {});
     }
 
     fn resume_id(&self, session_file: &str) -> Option<String> {
@@ -557,7 +662,7 @@ mod tests {
             "rollout-b.jsonl",
             &[header("id-b", "/ws/other"), user("Edit lib"), patch("src/lib.rs")],
         );
-        let mut store = fixture.store();
+        let store = fixture.store();
         assert_eq!(store.sessions(Scope::All, None).len(), 3);
         assert!(fixture.cache_file().exists());
 
@@ -610,11 +715,11 @@ mod tests {
             &[header("b", "/ws/other"), user("Tidy up"), patch("auth/session.rs")],
         );
 
-        let mut plain = fixture.store().with_searcher(Ripgrep::unavailable());
+        let plain = fixture.store().with_searcher(Ripgrep::unavailable());
         assert_eq!(prompts(&plain.search("LOGIN", Scope::All, None)), ["Fix the login"]);
         assert!(plain.search("session.rs", Scope::All, None).is_empty());
 
-        let mut store = fixture.store();
+        let store = fixture.store();
         if !store.search_available() {
             eprintln!("skipped: rg is not installed");
             return;
@@ -629,5 +734,62 @@ mod tests {
         );
         assert!(store.search("session.rs", Scope::Project, Some("/ws/none")).is_empty());
         assert!(store.search("session.rs", Scope::Project, None).is_empty());
+    }
+
+    #[test]
+    fn readers_stay_unblocked_and_stale_scan_does_not_overwrite_newer_state() {
+        use std::sync::Arc;
+        let fixture = Fixture::new();
+        let old_path = fixture.rollout(
+            "2026/01/01",
+            "rollout-a.jsonl",
+            &[header("id-a", "/ws/app"), user("Old prompt")],
+        );
+        let store = Arc::new(fixture.store());
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let worker = store.clone();
+        let handle = std::thread::spawn(move || {
+            worker.scan_and_commit_inner(true, || {
+                entered_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            });
+        });
+        entered_rx.recv_timeout(Duration::from_secs(5)).expect("first scan paused");
+
+        // Readers proceed immediately while the first scan is running.
+        assert!(store.owns(&old_path));
+        assert_eq!(store.messages(&old_path).len(), 1);
+
+        // Disk updates and a newer refresh completes before the first scan commits.
+        fixture.rollout(
+            "2026/01/01",
+            "rollout-a.jsonl",
+            &[header("id-a", "/ws/app"), user("A much longer newer prompt")],
+        );
+        fixture.rollout(
+            "2026/01/02",
+            "rollout-b.jsonl",
+            &[header("id-b", "/ws/app"), user("Second rollout")],
+        );
+        store.refresh();
+        assert_eq!(
+            prompts(&store.sessions(Scope::All, None)),
+            ["A much longer newer prompt", "Second rollout"]
+        );
+
+        release_tx.send(()).unwrap();
+        handle.join().unwrap();
+        assert_eq!(
+            prompts(&store.sessions(Scope::All, None)),
+            ["A much longer newer prompt", "Second rollout"]
+        );
+        let mut reloaded = fixture.cache();
+        reloaded.load();
+        assert_eq!(
+            prompts(&reloaded.sessions(Scope::All, None)),
+            ["A much longer newer prompt", "Second rollout"]
+        );
     }
 }

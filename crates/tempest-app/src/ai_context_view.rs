@@ -6,7 +6,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use gpui_kit::component::text::{TextView, TextViewState};
 use gpui_kit::prelude::*;
@@ -15,7 +15,7 @@ use gpui_kit::{
     MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, SharedString, WeakEntity, canvas, div, list,
     px,
 };
-use parking_lot::{Mutex, MutexGuard};
+use parking_lot::Mutex;
 use tempest_core::config::{PathResolver, Paths, home_dir};
 use tempest_core::diff::{self, Row, RowKind};
 use tempest_core::time::now_ms;
@@ -30,7 +30,7 @@ use crate::history_view::{ago, readable};
 use crate::theme;
 use crate::vcs_view::{button, plain_unified_row};
 
-/// Every agent's past sessions. Reading them blocks, so [`History::lock`]
+/// Every agent's past sessions. Reading them blocks, so [`History::aggregator`]
 /// is only ever called on a background executor.
 #[derive(Clone, Default)]
 pub(crate) struct History(Arc<HistoryInner>);
@@ -40,32 +40,36 @@ type Opener = Box<dyn FnOnce(&mut Aggregator) + Send>;
 
 #[derive(Default)]
 struct HistoryInner {
-    aggregator: Mutex<Aggregator>,
-    /// Registers the providers, on the first lock: finding `rg` and
+    aggregator: OnceLock<Aggregator>,
+    /// Registers the providers, on the first access: finding `rg` and
     /// `sqlite3` waits on the login shell's `PATH`.
     open: Mutex<Option<Opener>>,
 }
 
 impl History {
     /// The providers, opened first if this is the first time.
-    pub(crate) fn lock(&self) -> MutexGuard<'_, Aggregator> {
-        let mut aggregator = self.0.aggregator.lock();
-        if let Some(open) = self.0.open.lock().take() {
-            open(&mut aggregator);
-        }
-        aggregator
+    pub(crate) fn aggregator(&self) -> &Aggregator {
+        self.0.aggregator.get_or_init(|| {
+            let mut aggregator = Aggregator::default();
+            if let Some(open) = self.0.open.lock().take() {
+                open(&mut aggregator);
+            }
+            aggregator
+        })
     }
 }
 
 impl From<Aggregator> for History {
     fn from(aggregator: Aggregator) -> Self {
-        Self(Arc::new(HistoryInner { aggregator: Mutex::new(aggregator), open: Mutex::default() }))
+        let cell = OnceLock::new();
+        let _ = cell.set(aggregator);
+        Self(Arc::new(HistoryInner { aggregator: cell, open: Mutex::default() }))
     }
 }
 
 /// The four providers, reading the agents' own directories and keeping
 /// their caches in Tempest's data directory. Nothing is done here, on the
-/// main thread: the providers are made on the first [`History::lock`],
+/// main thread: the providers are made on the first [`History::aggregator`],
 /// and nothing is scanned until the first question is asked.
 pub(crate) fn open_history(paths: &Paths) -> History {
     let paths = paths.clone();
@@ -93,7 +97,7 @@ pub(crate) fn open_history(paths: &Paths) -> History {
         )));
     };
     History(Arc::new(HistoryInner {
-        aggregator: Mutex::default(),
+        aggregator: OnceLock::new(),
         open: Mutex::new(Some(Box::new(open))),
     }))
 }
@@ -247,7 +251,7 @@ fn conversation(context: &FileContext, timeline: &Timeline, now: u64) -> Convers
 }
 
 fn gather(history: &History, file_path: &str, worktree: &str) -> Option<Conversation> {
-    let context = ai_context::context_for_file(&mut history.lock(), file_path, Some(worktree))?;
+    let context = ai_context::context_for_file(history.aggregator(), file_path, Some(worktree))?;
     let timeline = ai_context::timeline_of(&context);
     Some(conversation(&context, &timeline, now_ms()))
 }
@@ -467,9 +471,7 @@ pub(crate) fn mark<V: 'static>(
         let found = cx
             .background_executor()
             .spawn(async move {
-                // The history is let go between sessions, for the
-                // others that ask it things.
-                ai_context::files_with_context(|| history.lock(), &files, Some(&worktree))
+                ai_context::files_with_context(history.aggregator(), &files, Some(&worktree))
             })
             .await;
         let _ = this.update(cx, |view, cx| {
@@ -842,14 +844,14 @@ pub(crate) mod tests {
     use tempest_history::{SessionMessage, ToolCallInfo};
 
     #[test]
-    fn the_providers_are_made_on_the_first_lock() {
+    fn the_providers_are_made_on_the_first_access() {
         let dir = tempfile::tempdir().unwrap();
         let history = open_history(&Paths::new(dir.path()));
         assert!(history.0.open.lock().is_some(), "nothing is done when it is opened");
         let clone = history.clone();
-        assert!(clone.lock().provider(tempest_history::ProviderId::Claude).is_some());
+        assert!(clone.aggregator().provider(tempest_history::ProviderId::Claude).is_some());
         assert!(history.0.open.lock().is_none());
-        assert!(history.lock().provider(tempest_history::ProviderId::Antigravity).is_some());
+        assert!(history.aggregator().provider(tempest_history::ProviderId::Antigravity).is_some());
     }
 
     /// A history with one Claude session, in which the agent was asked

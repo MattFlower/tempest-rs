@@ -349,8 +349,7 @@ impl HistoryView {
             let found = cx
                 .background_executor()
                 .spawn(async move {
-                    let mut history = history.lock();
-                    let provider = history.provider(provider)?;
+                    let provider = history.aggregator().provider(provider)?;
                     if rescan {
                         provider.refresh();
                     }
@@ -416,7 +415,7 @@ impl HistoryView {
             let (messages, matches, open_calls, prepared_calls) = cx
                 .background_executor()
                 .spawn(async move {
-                    let messages = history.lock().messages(&loaded_path);
+                    let messages = history.aggregator().messages(&loaded_path);
                     // What has nothing to show is left out here, once.
                     let messages: Vec<SessionMessage> = messages
                         .into_iter()
@@ -475,7 +474,9 @@ impl HistoryView {
         cx.spawn(async move |this, cx| {
             let id = cx
                 .background_executor()
-                .spawn(async move { history.lock().provider(provider)?.resume_id(&file_path) })
+                .spawn(
+                    async move { history.aggregator().provider(provider)?.resume_id(&file_path) },
+                )
                 .await;
             if let Some(id) = id {
                 let _ = this.update(cx, |_, cx| cx.emit(HistoryViewEvent::Resume(provider, id)));

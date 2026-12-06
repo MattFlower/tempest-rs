@@ -14,43 +14,82 @@ pub(super) fn git(dir: &Path, args: &[&str]) {
     assert!(done.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&done.stderr));
 }
 
-/// A pre-initialized git repository with one commit (`notes.txt`), created once
-/// per test binary and copied into each test's scratch directory to avoid
-/// spawning six `git` processes per `app_on_repo` call.
-fn template_repo() -> &'static Path {
-    static TEMPLATE: OnceLock<tempfile::TempDir> = OnceLock::new();
-    TEMPLATE
-        .get_or_init(|| {
-            let dir = tempfile::tempdir().unwrap();
-            let repo = dir.path();
-            git(repo, &["init", "-q", "-b", "main"]);
-            for (key, value) in [
-                ("user.name", "Tester"),
-                ("user.email", "t@example.com"),
-                ("commit.gpgsign", "false"),
-            ] {
-                git(repo, &["config", key, value]);
-            }
-            std::fs::write(repo.join("notes.txt"), "one\ntwo\n").unwrap();
-            git(repo, &["add", "-A"]);
-            git(repo, &["commit", "-q", "-m", "first"]);
-            dir
-        })
-        .path()
+/// An in-memory snapshot of a pre-initialized git repository (`notes.txt`, one
+/// commit on `main`), built once per test binary and materialized directly into
+/// each test's scratch directory without touching a shared template directory
+/// on disk or spawning six `git` processes per `app_on_repo` call.
+struct TemplateRepo {
+    dirs: Vec<PathBuf>,
+    files: Vec<(PathBuf, Vec<u8>)>,
 }
 
-fn copy_dir_all(src: &Path, dst: &Path) {
-    std::fs::create_dir_all(dst).unwrap();
-    for entry in std::fs::read_dir(src).unwrap() {
-        let entry = entry.unwrap();
-        let kind = entry.file_type().unwrap();
-        let target = dst.join(entry.file_name());
-        if kind.is_dir() {
-            copy_dir_all(&entry.path(), &target);
-        } else {
-            std::fs::copy(entry.path(), target).unwrap();
+impl TemplateRepo {
+    fn snapshot(root: &Path) -> Self {
+        fn walk(
+            root: &Path,
+            dir: &Path,
+            dirs: &mut Vec<PathBuf>,
+            files: &mut Vec<(PathBuf, Vec<u8>)>,
+        ) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                let kind = entry.file_type().unwrap();
+                let path = entry.path();
+                let rel = path.strip_prefix(root).unwrap().to_path_buf();
+                if kind.is_dir() {
+                    dirs.push(rel);
+                    walk(root, &path, dirs, files);
+                } else if kind.is_file() {
+                    files.push((rel, std::fs::read(&path).unwrap()));
+                }
+            }
+        }
+        let mut dirs = Vec::new();
+        let mut files = Vec::new();
+        walk(root, root, &mut dirs, &mut files);
+        Self { dirs, files }
+    }
+
+    fn write_to(&self, dst: &Path) {
+        std::fs::create_dir_all(dst).unwrap();
+        for dir in &self.dirs {
+            std::fs::create_dir_all(dst.join(dir)).unwrap();
+        }
+        for (rel, bytes) in &self.files {
+            std::fs::write(dst.join(rel), bytes).unwrap();
         }
     }
+}
+
+fn template_repo() -> &'static TemplateRepo {
+    static TEMPLATE: OnceLock<TemplateRepo> = OnceLock::new();
+    TEMPLATE.get_or_init(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        let git_clean = |args: &[&str]| {
+            let done = std::process::Command::new("git")
+                .args(args)
+                .current_dir(repo)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output()
+                .unwrap();
+            assert!(
+                done.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&done.stderr)
+            );
+        };
+        git_clean(&["init", "--template=", "-q", "-b", "main"]);
+        for (key, value) in
+            [("user.name", "Tester"), ("user.email", "t@example.com"), ("commit.gpgsign", "false")]
+        {
+            git_clean(&["config", key, value]);
+        }
+        std::fs::write(repo.join("notes.txt"), "one\ntwo\n").unwrap();
+        git_clean(&["add", "-A"]);
+        git_clean(&["commit", "-q", "-m", "first"]);
+        TemplateRepo::snapshot(repo)
+    })
 }
 
 /// Wait for something that background work brings about.
@@ -151,7 +190,7 @@ fn app_on_repo_with_root(
     let root = dir.path().canonicalize().unwrap();
     let (config, repo) = (root.join("config"), root.join("repo"));
     std::fs::create_dir_all(&config).unwrap();
-    copy_dir_all(template_repo(), &repo);
+    template_repo().write_to(&repo);
     std::fs::write(
         config.join("config.json"),
         r#"{"worktreeRoot":"/tmp","defaultPaneKind":"shell","editor":"monaco"}"#,

@@ -244,7 +244,9 @@ pub struct Worktree {
     /// `working`, `finishedUnseen`, `idle` that any of its running agents
     /// and terminals reports now, in the order `status` uses. Only running
     /// ones that report a status count, so it is never `exited`, and null
-    /// when none does (no dot). Null from daemons older than Tempest 0.34.
+    /// when none does. The sidebar draws `idle` as it draws null (an empty
+    /// dot); `idle` still says something there is running and waiting.
+    /// Null from daemons older than Tempest 0.34.
     #[serde(default)]
     pub dot: Option<AgentStatus>,
     /// For a folder on an SSH host, the machine's name. Such a folder has

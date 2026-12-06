@@ -137,7 +137,7 @@
               "type": "null"
             }
           ],
-          "description": "The dot beside it in Tempest's sidebar: the first of `needsInput`,\n`working`, `finishedUnseen`, `idle` that any of its running agents\nand terminals reports now, in the order `status` uses. Only running\nones that report a status count, so it is never `exited`, and null\nwhen none does (no dot). Null from daemons older than Tempest 0.34.",
+          "description": "The dot beside it in Tempest's sidebar: the first of `needsInput`,\n`working`, `finishedUnseen`, `idle` that any of its running agents\nand terminals reports now, in the order `status` uses. Only running\nones that report a status count, so it is never `exited`, and null\nwhen none does. The sidebar draws `idle` as it draws null (an empty\ndot); `idle` still says something there is running and waiting.\nNull from daemons older than Tempest 0.34.",
           "default": null
         },
         "host": {

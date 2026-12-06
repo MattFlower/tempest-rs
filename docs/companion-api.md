@@ -448,9 +448,12 @@ A **worktree** carries two summaries:
   (`Activity::summary`): over its *running* agents and terminals *that
   report a status now*, the first of `needsInput`, `working`,
   `finishedUnseen`, `idle` that any of them has. It is null when none
-  counts (no dot), and never `exited`. Shells that report count;
-  agents that have ended or not yet reported do not. Use it to draw what
-  the sidebar draws.
+  counts, and never `exited`. Shells that report count; agents that
+  have ended or not yet reported do not. Use it to draw what the sidebar
+  draws: a red, green or blue dot for the first three, and for `idle`
+  the same as for null, since the sidebar shows an idle worktree just as
+  one with nothing reporting (an empty dot). `idle` still tells the
+  phone that something there is running and waiting for a prompt.
 
 In both, it is `working` while anything still is, and `finishedUnseen`
 only once nothing is, with one exception: only Claude and Codex report

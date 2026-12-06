@@ -13,6 +13,8 @@ here. `PORTING.md` has the full account of what was carried over and how.
 
 ### Added
 
+- **Review a change before opening a pull request.** `tempest review`, run in a worktree, has two reviewers look independently at everything the worktree has changed since it left trunk (committed or not; `--base` names another branch). The reviewers are two different installed agents among Claude, Codex and Antigravity, or one agent twice, and neither sees the conversation that wrote the change. The report is short on purpose. **Must fix** lists only what both reviewers found; **Worth a look** lists what one found, five at most. Anything minor, about style, already there before the change, or not tied to a line the change touches is counted and not shown (`--all` lists it), and a review that finds nothing says so. How serious a finding is comes from a fixed table (what goes wrong, and what it takes for it to happen), not from the reviewer's own opinion, so the same finding is rated the same way every time. `--request` or `--request-file` says what the change is for, so that missing requirements can be found. It works with Tempest closed, takes a few minutes, keeps each report (`tempest review show <id>`), and is documented in `tempest --skill`. Not available on SSH host folders.
+
 ### Fixed
 
 ### Changed

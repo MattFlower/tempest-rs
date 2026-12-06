@@ -1,0 +1,237 @@
+//! Whole reviews, with shell scripts standing in for the agents.
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+
+use serde_json::{Value, json};
+
+use super::scope::tests::repository;
+use super::*;
+use crate::config::{AppConfig, PathResolver};
+use crate::pr::understanding::ProcessRunner;
+
+struct Agents {
+    dir: tempfile::TempDir,
+    resolver: PathResolver,
+    config: AppConfig,
+}
+
+impl Agents {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("bin")).unwrap();
+        let search = format!("{}:/usr/bin:/bin", dir.path().join("bin").display());
+        Agents {
+            resolver: PathResolver::with_search_path(search),
+            config: AppConfig::default(),
+            dir,
+        }
+    }
+
+    /// A stand-in for `name`: it keeps the prompt it was given, answers a
+    /// pairing prompt with `pairing` and any other with `review`, and
+    /// exits `code`.
+    fn install(&self, name: &str, review: &Value, pairing: &Value, code: i32) {
+        let root = self.dir.path().display().to_string();
+        std::fs::write(format!("{root}/{name}.review"), review.to_string()).unwrap();
+        std::fs::write(format!("{root}/{name}.pairing"), pairing.to_string()).unwrap();
+        let script = format!(
+            "#!/bin/sh\n\
+             prompt=$(cat)\n\
+             case \"$prompt\" in\n\
+             'Two reviewers reviewed'*) printf '%s' \"$prompt\" > '{root}/{name}.pairing-prompt'; cat '{root}/{name}.pairing' ;;\n\
+             *) printf '%s' \"$prompt\" > '{root}/{name}.prompt'; cat '{root}/{name}.review' ;;\n\
+             esac\n\
+             exit {code}\n"
+        );
+        let path = self.dir.path().join("bin").join(name);
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn read(&self, file: &str) -> String {
+        std::fs::read_to_string(self.dir.path().join(file)).unwrap_or_default()
+    }
+
+    fn review(&self, worktree: &Path, request: &ReviewRequest<'_>) -> Result<ReviewReport, String> {
+        let context = AgentContext {
+            config: &self.config,
+            resolver: &self.resolver,
+            secrets: None,
+            runner: &ProcessRunner,
+        };
+        run_review(&context, &Paths::new(self.dir.path().join("data")), worktree, request)
+    }
+}
+
+fn finding(title: &str, line: usize, consequence: &str, trigger: &str) -> Value {
+    json!({
+        "title": title, "file": "src/lib.rs", "line": line,
+        "caused_by_file": "src/lib.rs", "caused_by_line": line,
+        "failure_scenario": format!("{title}: a reader gets the wrong line."),
+        "consequence": consequence, "trigger": trigger, "origin": "introduced",
+        "evidence": "line twenty", "rule": "", "security": false
+    })
+}
+
+fn review(findings: Value) -> Value {
+    json!({ "summary": "Read the diff and its callers.", "findings": findings })
+}
+
+const NO_PAIRS: fn() -> Value = || json!({ "pairs": [] });
+
+#[test]
+fn two_agents_review_and_only_what_both_found_is_must_fix() {
+    let agents = Agents::new();
+    // Claude answers in its CLI's envelope and a fence, Codex bare.
+    let claude = review(json!([
+        finding("Number lost", 20, "wrong_result", "normal_use"),
+        finding("Odd spacing", 20, "style", "normal_use"),
+        finding("Old bug", 35, "data_loss", "normal_use"),
+    ]));
+    let envelope =
+        json!({ "type": "result", "is_error": false, "result": format!("```json\n{claude}\n```") });
+    agents.install("claude", &envelope, &json!({ "pairs": [{ "a": "A1", "b": "B2" }] }), 0);
+    let codex = review(json!([
+        finding("Crash on empty", 3, "crash", "Normal Use"),
+        finding("The number is gone", 21, "wrong_result", "normal_use"),
+    ]));
+    agents.install("codex", &codex, &NO_PAIRS(), 0);
+
+    let repo = repository();
+    let request = ReviewRequest { request: Some("Spell out the numbers."), ..Default::default() };
+    let report = agents.review(repo.path(), &request).unwrap();
+
+    let got: Vec<(&str, Tier)> =
+        report.findings.iter().map(|f| (f.title.as_str(), f.tier)).collect();
+    assert_eq!(
+        got,
+        [
+            // Of two accounts of one defect, the fuller is shown.
+            ("The number is gone", Tier::MustFix),
+            ("Crash on empty", Tier::WorthALook),
+            ("Old bug", Tier::Withheld),
+            ("Odd spacing", Tier::Withheld),
+        ]
+    );
+    assert_eq!(report.findings[0].reviewers, ["Claude", "Codex"]);
+    assert_eq!(report.withheld_counts(), [(WithheldAs::Nit, 1), (WithheldAs::OutOfScope, 1)]);
+    assert_eq!(report.reviewers[0].reported, 3);
+    assert_eq!(report.reviewers[1].summary, "Read the diff and its callers.");
+    assert_eq!((report.base_name.as_str(), report.files_changed), ("main", 3));
+    // The file git does not track is named, not passed over in silence.
+    assert!(report.notes.iter().any(|note| note.contains("scratch.txt")), "{:?}", report.notes);
+
+    // Each reviewer got the same prompt, and the pairing step only labels.
+    assert_eq!(agents.read("claude.prompt"), agents.read("codex.prompt"));
+    assert!(agents.read("claude.prompt").contains("> Spell out the numbers."));
+    assert!(agents.read("claude.pairing-prompt").contains("- B2: The number is gone"));
+
+    // The report is kept, and read back by its id.
+    let paths = Paths::new(agents.dir.path().join("data"));
+    assert_eq!(load_report(&paths, &report.id).unwrap(), report);
+    assert!(load_report(&paths, "../config").is_err());
+    assert!(load_report(&paths, "cr-missing").unwrap_err().contains("no review"));
+}
+
+#[test]
+fn a_review_asked_for_in_a_subdirectory_is_of_the_whole_change() {
+    let agents = Agents::new();
+    let found = review(json!([finding("Number lost", 20, "wrong_result", "normal_use")]));
+    agents.install("claude", &found, &json!({ "pairs": [{ "a": "A1", "b": "B1" }] }), 0);
+    let repo = repository();
+    let report = agents.review(&repo.path().join("src"), &ReviewRequest::default()).unwrap();
+    // Paths are the repository's, so the finding is found in the change.
+    assert_eq!(report.files_changed, 3);
+    assert_eq!(report.findings[0].tier, Tier::MustFix);
+    assert!(!report.worktree.ends_with("src"), "{}", report.worktree);
+    // The report is the user's alone to read.
+    let saved = agents.dir.path().join("data/change-reviews").join(format!("{}.json", report.id));
+    assert_eq!(std::fs::metadata(saved).unwrap().permissions().mode() & 0o777, 0o600);
+}
+
+#[test]
+fn a_clean_change_gets_an_empty_report() {
+    let agents = Agents::new();
+    agents.install("claude", &review(json!([])), &NO_PAIRS(), 0);
+    let repo = repository();
+    let report = agents.review(repo.path(), &ReviewRequest::default()).unwrap();
+    assert!(report.findings.is_empty());
+    // One agent installed: it reviews twice.
+    let reviewers: Vec<&str> = report.reviewers.iter().map(|r| r.agent.as_str()).collect();
+    assert_eq!(reviewers, ["Claude 1", "Claude 2"]);
+    // With nothing to pair, the pairing step is not run.
+    assert_eq!(agents.read("claude.pairing-prompt"), "");
+}
+
+#[test]
+fn one_reviewer_failing_leaves_a_review_with_no_must_fix() {
+    let agents = Agents::new();
+    let found = review(json!([finding("Number lost", 20, "wrong_result", "normal_use")]));
+    agents.install("claude", &found, &NO_PAIRS(), 0);
+    agents.install("codex", &json!("quota exceeded"), &NO_PAIRS(), 1);
+    let repo = repository();
+    let report = agents.review(repo.path(), &ReviewRequest::default()).unwrap();
+    assert_eq!(report.findings.len(), 1);
+    assert_eq!(report.findings[0].tier, Tier::WorthALook);
+    assert!(report.reviewers[1].error.is_some());
+    assert!(report.notes[0].contains("Codex did not finish"), "{:?}", report.notes);
+}
+
+#[test]
+fn a_failed_pairing_step_falls_back_to_wording() {
+    let agents = Agents::new();
+    let found = review(json!([finding("Number lost", 20, "wrong_result", "normal_use")]));
+    agents.install("claude", &found, &json!("I cannot compare these."), 0);
+    let repo = repository();
+    let report = agents.review(repo.path(), &ReviewRequest::default()).unwrap();
+    // The same words at the same place still pair.
+    assert_eq!(report.findings.len(), 1);
+    assert_eq!(report.findings[0].tier, Tier::MustFix);
+    assert!(report.notes.iter().any(|note| note.contains("matched by their wording")));
+}
+
+#[test]
+fn no_reviewer_and_no_agent_are_errors() {
+    let agents = Agents::new();
+    let repo = repository();
+    let error = agents.review(repo.path(), &ReviewRequest::default()).unwrap_err();
+    assert!(error.contains("No agent to review with"), "{error}");
+
+    agents.install("claude", &json!({ "note": "no findings key" }), &NO_PAIRS(), 0);
+    let error = agents.review(repo.path(), &ReviewRequest::default()).unwrap_err();
+    assert!(error.starts_with("Neither reviewer finished"), "{error}");
+}
+
+#[test]
+fn replies_are_read_leniently() {
+    let reply = json!({
+        "summary": ["Checked a.", "Checked b."],
+        "findings": [
+            { "title": "T", "line": "42", "consequence": "Data Loss", "trigger": "REALISTIC",
+              "origin": null, "security": "yes", "evidence": ["a", "b"], "caused_by_line": null },
+            { "title": "", "failure_scenario": "  " },
+        ]
+    });
+    let review = parse_review(&reply.to_string()).unwrap();
+    assert_eq!(review.summary, "Checked a.\nChecked b.");
+    assert_eq!(review.findings.len(), 1);
+    let finding = &review.findings[0];
+    assert_eq!(
+        (finding.line, finding.consequence, finding.trigger),
+        (42, Consequence::DataLoss, Trigger::NormalUse)
+    );
+    assert_eq!(
+        (finding.origin, finding.security, finding.evidence.as_str()),
+        (Origin::Unclear, true, "a\nb")
+    );
+
+    let pairs = json!({ "pairs": [{ "a": "A2", "b": "b1" }, { "a": "B1", "b": "A1" }, { "a": "A0", "b": "B1" }] });
+    assert_eq!(parse_pairs(&pairs.to_string()).unwrap(), [(1, 0)]);
+
+    // A reply in some other shape is a failure, not an empty answer.
+    assert!(parse_pairs(r#"{"pairs":[]}"#).unwrap().is_empty());
+    assert!(parse_pairs(r#"{"pairs":[{"a":1,"b":2}]}"#).is_err());
+    assert!(parse_review(r#"{"findings":[]}"#).unwrap().findings.is_empty());
+    assert!(parse_review(r#"{"findings":[{"description":"It breaks."}]}"#).is_err());
+}

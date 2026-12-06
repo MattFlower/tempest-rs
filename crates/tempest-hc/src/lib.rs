@@ -521,6 +521,167 @@ pub fn socket_path(session: &str) -> PathBuf {
     state_dir(session).join(name)
 }
 
+/// A herdr-core of a test's own, in a scratch state directory, that is
+/// stopped when this is dropped: when the test ends, and also when it
+/// panics. A core is a daemon, so one that is not stopped outlives the
+/// test, and once the scratch directory is deleted nothing can reach its
+/// socket to stop it. Make this after the directory, so that it is dropped
+/// first.
+pub struct ScratchCore {
+    hc: PathBuf,
+    session: String,
+    state_home: PathBuf,
+    /// For a far core: the local core whose link reaches it, stopped first.
+    local: Option<Box<ScratchCore>>,
+}
+
+impl ScratchCore {
+    /// Start a core named `session` with `state_home` as its
+    /// `XDG_STATE_HOME`, and wait until it takes connections.
+    pub fn start(hc: &Path, session: &str, state_home: &Path) -> Result<ScratchCore, String> {
+        let core = ScratchCore::watch(hc, session, state_home);
+        let started = core
+            .command()
+            .args(["server", "start"])
+            .output()
+            .map_err(|error| format!("cannot run {}: {error}", hc.display()))?;
+        if !started.status.success() {
+            return Err(format!(
+                "hc server start failed: {}",
+                String::from_utf8_lossy(&started.stderr).trim()
+            ));
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            match HcClient::connect_socket(&core.socket()) {
+                Ok(_) => return Ok(core),
+                Err(error) if std::time::Instant::now() >= deadline => {
+                    return Err(error.to_string());
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(50)),
+            }
+        }
+    }
+
+    /// Stop on drop a core that something else starts, or may start, there:
+    /// a far core started through a stand-in for ssh, say.
+    pub fn watch(hc: &Path, session: &str, state_home: &Path) -> ScratchCore {
+        ScratchCore {
+            hc: hc.to_owned(),
+            session: session.to_owned(),
+            state_home: state_home.to_owned(),
+            local: None,
+        }
+    }
+
+    /// As [`ScratchCore::watch`], for a far core that `local` reaches through
+    /// a link (a stand-in for ssh). Dropping it stops `local` first and waits
+    /// for the programs `local` had started, its links among them, to end;
+    /// then it stops the far core. Stopped while `local` still ran, the far
+    /// core would be started again by `local` reconnecting, and outlive the
+    /// test. `local` is stopped again when it is dropped, which does nothing.
+    pub fn watch_far(
+        hc: &Path,
+        session: &str,
+        state_home: &Path,
+        local: &ScratchCore,
+    ) -> ScratchCore {
+        let mut far = ScratchCore::watch(hc, session, state_home);
+        far.local =
+            Some(Box::new(ScratchCore::watch(&local.hc, &local.session, &local.state_home)));
+        far
+    }
+
+    /// Where the core listens.
+    pub fn socket(&self) -> PathBuf {
+        self.state_home
+            .join("herdr-core")
+            .join(&self.session)
+            .join(format!("{}.sock", self.session))
+    }
+
+    /// A new connection to the core.
+    pub fn connect(&self) -> Result<HcClient, HcError> {
+        HcClient::connect_socket(&self.socket())
+    }
+
+    pub fn session(&self) -> &str {
+        &self.session
+    }
+
+    /// Stop the core and every terminal in it now; nothing if it is not
+    /// running. Dropping this does it again.
+    pub fn stop(&self) {
+        let _ = self.command().args(["server", "stop"]).output();
+    }
+
+    /// Stop the core, then wait (ten seconds at most) for the programs it
+    /// had started to end.
+    fn stop_and_wait_for_its_programs(&self) {
+        let started = self.pid().map(descendants).unwrap_or_default();
+        self.stop();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        // SAFETY: signal 0 only asks whether the process is there.
+        while started.iter().any(|&pid| unsafe { libc::kill(pid, 0) } == 0)
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// The core's process, if it is running.
+    fn pid(&self) -> Option<libc::pid_t> {
+        let status = self.command().args(["server", "status", "--json"]).output().ok()?;
+        let status: Value = serde_json::from_slice(&status.stdout).ok()?;
+        status["pid"].as_i64().and_then(|pid| libc::pid_t::try_from(pid).ok())
+    }
+
+    fn command(&self) -> Command {
+        let mut command = Command::new(&self.hc);
+        command
+            .env("HC_SESSION", &self.session)
+            .env("XDG_STATE_HOME", &self.state_home)
+            .env_remove("XDG_RUNTIME_DIR")
+            .env_remove("HC_SOCKET")
+            .stdin(Stdio::null());
+        command
+    }
+}
+
+impl Drop for ScratchCore {
+    fn drop(&mut self) {
+        if let Some(local) = &self.local {
+            local.stop_and_wait_for_its_programs();
+        }
+        self.stop();
+    }
+}
+
+/// Every process descended from `root`, as `ps` lists them now.
+fn descendants(root: libc::pid_t) -> Vec<libc::pid_t> {
+    let Ok(listed) = Command::new("ps").args(["-axo", "pid=,ppid="]).output() else {
+        return Vec::new();
+    };
+    let pairs: Vec<(libc::pid_t, libc::pid_t)> = String::from_utf8_lossy(&listed.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace().map(str::parse::<libc::pid_t>);
+            Some((fields.next()?.ok()?, fields.next()?.ok()?))
+        })
+        .collect();
+    let mut found = Vec::new();
+    let mut parents = vec![root];
+    while let Some(parent) = parents.pop() {
+        for &(pid, ppid) in &pairs {
+            if ppid == parent && !found.contains(&pid) {
+                found.push(pid);
+                parents.push(pid);
+            }
+        }
+    }
+    found
+}
+
 /// The sessions whose socket is on disk, by name, with that socket, by the
 /// same rules as [`socket_path`]. A socket left by a core that has since
 /// died is listed too: only connecting tells. With `HC_SOCKET` set there is

@@ -27,8 +27,8 @@ mod macos {
     use std::cell::RefCell;
     use std::collections::BTreeSet;
     use std::ffi::CString;
-    use std::io::{Read as _, Write as _};
-    use std::net::{Ipv4Addr, TcpListener};
+    use std::io::{ErrorKind, Read as _, Write as _};
+    use std::net::{Ipv4Addr, TcpListener, TcpStream};
     use std::rc::Rc;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -98,6 +98,93 @@ mod macos {
         }
     }
 
+    fn is_loading(web_view: &AnyObject) -> bool {
+        unsafe {
+            let loading: Bool = msg_send![web_view, isLoading];
+            loading.as_bool()
+        }
+    }
+
+    fn current_url(web_view: &AnyObject) -> String {
+        unsafe {
+            let url: *mut AnyObject = msg_send![web_view, URL];
+            if url.is_null() {
+                return String::new();
+            }
+            let abs: *mut AnyObject = msg_send![url, absoluteString];
+            text_of(abs)
+        }
+    }
+
+    fn pump_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if pred() {
+                return true;
+            }
+            pump_runloop(0.02);
+        }
+        pred()
+    }
+
+    fn remove_rule_list(id: &str) {
+        let ns_id = ns_string(id);
+        let done = Rc::new(RefCell::new(false));
+        let done_cb = done.clone();
+        let block = RcBlock::new(move |_err: *mut AnyObject| {
+            *done_cb.borrow_mut() = true;
+        });
+        unsafe {
+            let store: *mut AnyObject = msg_send![class!(WKContentRuleListStore), defaultStore];
+            if store.is_null() {
+                return;
+            }
+            let _: () = msg_send![
+                store,
+                removeContentRuleListForIdentifier: &*ns_id,
+                completionHandler: &*block
+            ];
+        }
+        let _ = pump_until(Duration::from_secs(5), || *done.borrow());
+    }
+
+    fn read_http_request(stream: &mut TcpStream, stop: &AtomicBool) -> Option<String> {
+        // On macOS, `accept()` inherits `O_NONBLOCK` from a non-blocking
+        // `TcpListener`, which causes `SO_RCVTIMEO` to be ignored and `read()`
+        // to fail immediately with `WouldBlock`. Switch the accepted socket
+        // back to blocking mode before reading the HTTP request.
+        let _ = stream.set_nonblocking(false);
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+
+        let mut buf = Vec::with_capacity(1024);
+        let mut chunk = [0u8; 1024];
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while buf.len() < 8192 && Instant::now() < deadline && !stop.load(Ordering::Acquire) {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n")
+                        || buf.windows(2).any(|w| w == b"\n\n")
+                    {
+                        break;
+                    }
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        ErrorKind::Interrupted | ErrorKind::WouldBlock | ErrorKind::TimedOut
+                    ) => {}
+                Err(_) => return None,
+            }
+        }
+        if buf.is_empty() {
+            return None;
+        }
+        Some(String::from_utf8_lossy(&buf).into_owned())
+    }
+
     type CompileSlot = Rc<RefCell<Option<Result<Retained<AnyObject>, String>>>>;
 
     fn compile_rule_list(id: &str, json: &str) -> Result<Retained<AnyObject>, String> {
@@ -130,7 +217,7 @@ mod macos {
                 completionHandler: &*block
             ];
         }
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while Instant::now() < deadline {
             if let Some(res) = result.borrow_mut().take() {
                 return res;
@@ -177,11 +264,13 @@ mod macos {
                     match blocked_listener.accept() {
                         Ok((mut s, _)) => {
                             hits.fetch_add(1, Ordering::AcqRel);
+                            let _ = s.set_nonblocking(false);
+                            let _ = s.set_write_timeout(Some(Duration::from_secs(2)));
                             let _ = s.write_all(
                                 b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nsecret",
                             );
                         }
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => {
                             std::thread::sleep(Duration::from_millis(10));
                         }
                         Err(_) => break,
@@ -190,13 +279,18 @@ mod macos {
             })
         };
 
-        let html = format!(
+        let html = Arc::new(format!(
             "<!doctype html><html><body><h1>Host App</h1>\
              <img src=\"http://127.0.0.1:{blocked_port}/img.png\">\
              <iframe src=\"http://127.0.0.1:{blocked_port}/frame\"></iframe>\
              <script>\
              (async () => {{\
+               const loaded = new Promise(resolve => {{\
+                 if (document.readyState === 'complete') resolve();\
+                 else window.addEventListener('load', resolve, {{ once: true }});\
+               }});\
                await Promise.allSettled([\
+                 loaded,\
                  fetch('http://127.0.0.1:{blocked_port}/api'),\
                  fetch('http://localtest.me:{blocked_port}/dns'),\
                  fetch('http://127.0.0.1:{allowed_port}/ok')\
@@ -204,7 +298,7 @@ mod macos {
                await fetch('http://127.0.0.1:{allowed_port}/done');\
              }})();\
              </script></body></html>"
-        );
+        ));
         let allowed_thread = {
             let stop = Arc::clone(&stop);
             let root_hits = Arc::clone(&allowed_root_hits);
@@ -212,44 +306,63 @@ mod macos {
             let done_hits = Arc::clone(&allowed_done_hits);
             let after_hits = Arc::clone(&allowed_after_revoke_hits);
             std::thread::spawn(move || {
+                let mut handlers = Vec::new();
                 while !stop.load(Ordering::Acquire) {
                     match allowed_listener.accept() {
                         Ok((mut s, _)) => {
-                            let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
-                            let mut buf = [0u8; 2048];
-                            let n = s.read(&mut buf).unwrap_or(0);
-                            let req = String::from_utf8_lossy(&buf[..n]);
-                            let first_line = req.lines().next().unwrap_or("");
-                            let path = first_line.split_whitespace().nth(1).unwrap_or("/");
-                            let (ctype, body) = match path {
-                                "/ok" => {
-                                    ok_hits.fetch_add(1, Ordering::AcqRel);
-                                    ("text/plain", "ok".to_owned())
-                                }
-                                "/done" => {
-                                    done_hits.fetch_add(1, Ordering::AcqRel);
-                                    ("text/plain", "done".to_owned())
-                                }
-                                "/after-revoke" => {
-                                    after_hits.fetch_add(1, Ordering::AcqRel);
-                                    ("text/plain", "nope".to_owned())
-                                }
-                                _ => {
-                                    root_hits.fetch_add(1, Ordering::AcqRel);
-                                    ("text/html", html.clone())
-                                }
-                            };
-                            let resp = format!(
-                                "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                                body.len()
-                            );
-                            let _ = s.write_all(resp.as_bytes());
+                            // Handle each connection on its own short-lived thread so
+                            // speculative/keep-alive connections from WebKit's
+                            // Networking process never head-of-line block `/ok` or `/done`.
+                            let stop = Arc::clone(&stop);
+                            let root_hits = Arc::clone(&root_hits);
+                            let ok_hits = Arc::clone(&ok_hits);
+                            let done_hits = Arc::clone(&done_hits);
+                            let after_hits = Arc::clone(&after_hits);
+                            let html = Arc::clone(&html);
+                            handlers.push(std::thread::spawn(move || {
+                                let Some(req) = read_http_request(&mut s, &stop) else {
+                                    return;
+                                };
+                                let first_line = req.lines().next().unwrap_or("");
+                                let Some(raw_path) = first_line.split_whitespace().nth(1) else {
+                                    return;
+                                };
+                                let path = raw_path.split('?').next().unwrap_or(raw_path);
+                                let (status, ctype, body): (&str, &str, &str) = match path {
+                                    "/" => {
+                                        root_hits.fetch_add(1, Ordering::AcqRel);
+                                        ("200 OK", "text/html", html.as_str())
+                                    }
+                                    "/ok" => {
+                                        ok_hits.fetch_add(1, Ordering::AcqRel);
+                                        ("200 OK", "text/plain", "ok")
+                                    }
+                                    "/done" => {
+                                        done_hits.fetch_add(1, Ordering::AcqRel);
+                                        ("200 OK", "text/plain", "done")
+                                    }
+                                    "/after-revoke" => {
+                                        after_hits.fetch_add(1, Ordering::AcqRel);
+                                        ("200 OK", "text/plain", "nope")
+                                    }
+                                    _ => ("404 Not Found", "text/plain", "not found"),
+                                };
+                                let resp = format!(
+                                    "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                    body.len()
+                                );
+                                let _ = s.write_all(resp.as_bytes());
+                                let _ = s.flush();
+                            }));
                         }
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => {
                             std::thread::sleep(Duration::from_millis(10));
                         }
                         Err(_) => break,
                     }
+                }
+                for h in handlers {
+                    let _ = h.join();
                 }
             })
         };
@@ -264,20 +377,16 @@ mod macos {
 
         // 1. Compile BOTH the static deny-all rule list AND the dynamic
         //    allowed-endpoint rule list through real macOS WebKit.
-        let deny_all = compile_rule_list(
-            &format!("tempest-test-deny-{}", uuid::Uuid::new_v4().simple()),
-            WEBKIT_DENY_ALL_RULE_LIST_JSON,
-        )
-        .expect("WEBKIT_DENY_ALL_RULE_LIST_JSON must compile cleanly in real WebKit");
+        let deny_id = format!("tempest-test-deny-{}", uuid::Uuid::new_v4().simple());
+        let deny_all = compile_rule_list(&deny_id, WEBKIT_DENY_ALL_RULE_LIST_JSON)
+            .expect("WEBKIT_DENY_ALL_RULE_LIST_JSON must compile cleanly in real WebKit");
 
         let scope = vec![AllowedLoopbackEndpoint::new(allowed_port, true, false)];
         let extra = BTreeSet::from(["https://docs.example.com".to_owned()]);
         let allow_json = webkit_loopback_rule_list_json(&scope, &extra);
-        let allow_list = compile_rule_list(
-            &format!("tempest-test-allow-{}", uuid::Uuid::new_v4().simple()),
-            &allow_json,
-        )
-        .expect("webkit_loopback_rule_list_json must compile cleanly in real WebKit");
+        let allow_id = format!("tempest-test-allow-{}", uuid::Uuid::new_v4().simple());
+        let allow_list = compile_rule_list(&allow_id, &allow_json)
+            .expect("webkit_loopback_rule_list_json must compile cleanly in real WebKit");
 
         // 2. Attach `allow_list` to a real WKWebView and load the allowed page.
         let web_view: Retained<AnyObject> = unsafe {
@@ -306,30 +415,34 @@ mod macos {
             let _: *mut AnyObject = msg_send![&*web_view, loadRequest: req];
         };
 
+        let load_started = Instant::now();
         load_url(&format!("http://127.0.0.1:{allowed_port}/"));
 
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while allowed_done_hits.load(Ordering::Acquire) == 0 && Instant::now() < deadline {
-            pump_runloop(0.05);
-        }
-        // Let any stray delayed subresources finish settling.
-        pump_runloop(0.2);
+        let _ =
+            pump_until(Duration::from_secs(30), || allowed_done_hits.load(Ordering::Acquire) >= 1);
+        // Let any stray delayed subresources finish settling after `/done`.
+        pump_runloop(0.3);
+
+        let elapsed = load_started.elapsed();
+        let root_count = allowed_root_hits.load(Ordering::Acquire);
+        let ok_count = allowed_ok_hits.load(Ordering::Acquire);
+        let done_count = allowed_done_hits.load(Ordering::Acquire);
+        let blocked_count = blocked_hits.load(Ordering::Acquire);
 
         assert!(
-            allowed_root_hits.load(Ordering::Acquire) >= 1,
-            "allowed page must actually load in real WebKit"
+            root_count >= 1,
+            "allowed page must actually load in real WebKit (root={root_count}, ok={ok_count}, done={done_count}, blocked={blocked_count}, elapsed={elapsed:?})"
         );
         assert!(
-            allowed_ok_hits.load(Ordering::Acquire) >= 1,
-            "allowed same-origin fetch(/ok) must succeed in real WebKit"
+            ok_count >= 1,
+            "allowed same-origin fetch(/ok) must succeed in real WebKit (root={root_count}, ok={ok_count}, done={done_count}, blocked={blocked_count}, elapsed={elapsed:?})"
         );
         assert!(
-            allowed_done_hits.load(Ordering::Acquire) >= 1,
-            "allowed page JS must execute to completion (/done) in real WebKit"
+            done_count >= 1,
+            "allowed page JS must execute to completion (/done) in real WebKit (root={root_count}, ok={ok_count}, done={done_count}, blocked={blocked_count}, elapsed={elapsed:?})"
         );
         assert_eq!(
-            blocked_hits.load(Ordering::Acquire),
-            0,
+            blocked_count, 0,
             "unrelated Mac loopback listener on port {blocked_port} must receive ZERO requests (img, iframe, fetch 127.0.0.1, fetch localtest.me)"
         );
 
@@ -343,8 +456,19 @@ mod macos {
             let _: () = msg_send![&*web_view, stopLoading];
         }
         load_url("about:blank");
-        pump_runloop(0.1);
+        let blanked = pump_until(Duration::from_secs(10), || {
+            !is_loading(&web_view) && current_url(&web_view) == "about:blank"
+        });
+        assert!(
+            blanked,
+            "web view must settle on about:blank after revocation (url={:?}, loading={})",
+            current_url(&web_view),
+            is_loading(&web_view)
+        );
         load_url(&format!("http://127.0.0.1:{allowed_port}/after-revoke"));
+        pump_runloop(0.05);
+        let _ = pump_until(Duration::from_secs(10), || !is_loading(&web_view));
+        // Negative-assertion settle window: give any unblocked request ample time to arrive.
         pump_runloop(0.5);
 
         assert_eq!(
@@ -356,6 +480,8 @@ mod macos {
         stop.store(true, Ordering::Release);
         let _ = blocked_thread.join();
         let _ = allowed_thread.join();
+        remove_rule_list(&deny_id);
+        remove_rule_list(&allow_id);
         println!("webkit_confinement: ok");
     }
 }

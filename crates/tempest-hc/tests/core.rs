@@ -2,18 +2,16 @@
 //! installed.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
-use tempest_hc::{AttachSink, HcClient, HcError, HcNotice, RunParams, find_hc};
+use tempest_hc::{AttachSink, HcClient, HcError, HcNotice, RunParams, ScratchCore, find_hc};
 
 /// A core of its own, with its state in a scratch directory, stopped at the end.
 struct Scratch {
     client: HcClient,
-    hc: PathBuf,
-    session: String,
+    core: ScratchCore,
     _state: tempfile::TempDir,
 }
 
@@ -26,43 +24,14 @@ impl Scratch {
         // Short, so the socket path fits; scratch, so no real state is touched.
         let state = tempfile::Builder::new().prefix("hc").tempdir_in("/tmp").unwrap();
         let session = format!("t3-{name}-{}", std::process::id());
-        let socket = state.path().join("herdr-core").join(&session).join(format!("{session}.sock"));
-        let started = std::process::Command::new(&hc)
-            .args(["server", "start"])
-            .env("HC_SESSION", &session)
-            .env("XDG_STATE_HOME", state.path())
-            .env_remove("XDG_RUNTIME_DIR")
-            .env_remove("HC_SOCKET")
-            .output()
-            .unwrap();
-        assert!(started.status.success(), "{}", String::from_utf8_lossy(&started.stderr));
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let client = loop {
-            match HcClient::connect_socket(&socket) {
-                Ok(client) => break client,
-                Err(error) => assert!(Instant::now() < deadline, "{error}"),
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        };
-        Some(Scratch { client, hc, session, _state: state })
+        let core = ScratchCore::start(&hc, &session, state.path()).unwrap();
+        let client = core.connect().unwrap();
+        Some(Scratch { client, core, _state: state })
     }
 
     /// Run `hc` against this core, as a process inside one of its terminals would.
     fn reconnect(&self) -> HcClient {
-        let socket = self
-            ._state
-            .path()
-            .join("herdr-core")
-            .join(&self.session)
-            .join(format!("{}.sock", self.session));
-        HcClient::connect_socket(&socket).unwrap()
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = self.client.stop_server();
-        let _ = &self.hc;
+        self.core.connect().unwrap()
     }
 }
 
@@ -293,14 +262,20 @@ fn a_dropped_connection_fails_calls_and_closes_streams() {
 /// A second core in a scratch directory of its own, reached through a
 /// command as another machine would be through ssh.
 struct Far {
+    // Before `state`, so the core is stopped before its directory goes.
+    core: ScratchCore,
     state: tempfile::TempDir,
     session: String,
 }
 
 impl Far {
-    fn new(name: &str) -> Far {
+    /// A far machine that `scratch`'s core reaches.
+    fn new(name: &str, scratch: &Scratch) -> Far {
         let state = tempfile::Builder::new().prefix("hf").tempdir_in("/tmp").unwrap();
-        Far { state, session: format!("t3-far-{name}-{}", std::process::id()) }
+        let session = format!("t3-far-{name}-{}", std::process::id());
+        let hc = find_hc(&std::env::var("PATH").unwrap_or_default()).unwrap();
+        let core = ScratchCore::watch_far(&hc, &session, state.path(), &scratch.core);
+        Far { core, state, session }
     }
 
     /// The command that stands in for ssh: a script that runs the line it
@@ -340,21 +315,7 @@ impl Far {
     }
 
     fn client(&self) -> Option<HcClient> {
-        let socket = self
-            .state
-            .path()
-            .join("herdr-core")
-            .join(&self.session)
-            .join(format!("{}.sock", self.session));
-        HcClient::connect_socket(&socket).ok()
-    }
-}
-
-impl Drop for Far {
-    fn drop(&mut self) {
-        if let Some(client) = self.client() {
-            let _ = client.stop_server();
-        }
+        self.core.connect().ok()
     }
 }
 
@@ -373,7 +334,7 @@ fn a_program_runs_on_another_machine_and_is_seen_from_here() {
     };
     let client = &scratch.client;
     assert!(client.machines().unwrap().is_empty());
-    let far = Far::new("run");
+    let far = Far::new("run", &scratch);
     let added = client.add_machine_via(&far.via(), "box", Some(&far.session)).unwrap();
     assert_eq!((added.name.as_str(), added.via), ("box", true));
     wait_for("the machine connects", || {
@@ -444,7 +405,7 @@ fn a_machine_that_cannot_be_reached_keeps_its_terminals_for_later() {
         return;
     };
     let client = &scratch.client;
-    let far = Far::new("loss");
+    let far = Far::new("loss", &scratch);
     client.add_machine_via(&far.via(), "box", Some(&far.session)).unwrap();
     let state = || client.machines().unwrap().first().map(|machine| machine.state.clone());
     wait_for("the machine connects", || state().as_deref() == Some("connected"));
@@ -491,7 +452,7 @@ fn exec_argv_and_file_read_write_work_on_another_machine() {
         return;
     };
     let client = &scratch.client;
-    let far = Far::new("files");
+    let far = Far::new("files", &scratch);
     client.add_machine_via(&far.via(), "box", Some(&far.session)).unwrap();
     wait_for("the machine connects", || {
         client
@@ -560,7 +521,7 @@ fn doc_get_set_and_subscribe_round_trip_on_remote_machine() {
     let Some(scratch) = Scratch::start("doc-remote") else {
         return;
     };
-    let far = Far::new("doc-far");
+    let far = Far::new("doc-far", &scratch);
     let client = &scratch.client;
     client.add_machine_via(&far.via(), "box", Some(&far.session)).unwrap();
     wait_for("the machine connects", || {
@@ -593,7 +554,7 @@ fn doc_get_set_and_subscribe_round_trip_on_remote_machine() {
         .unwrap();
     assert_eq!(resp_ver, 1);
 
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
         match rx.recv_timeout(left).expect("expected remote doc event") {
@@ -608,4 +569,46 @@ fn doc_get_set_and_subscribe_round_trip_on_remote_machine() {
     let (reply, rver) = far_client.doc_get(None, "tempest-brp-0123456789abcdef").unwrap();
     assert_eq!(reply["ok"], true);
     assert_eq!(rver, 1);
+}
+
+#[test]
+fn a_scratch_core_is_stopped_when_its_test_panics() {
+    let Some(hc) = find_hc(&std::env::var("PATH").unwrap_or_default()) else {
+        return;
+    };
+    let state = tempfile::Builder::new().prefix("hp").tempdir_in("/tmp").unwrap();
+    let session = format!("t3-panic-{}", std::process::id());
+    let panicked = std::panic::catch_unwind(|| {
+        let core = ScratchCore::start(&hc, &session, state.path()).unwrap();
+        core.connect().unwrap();
+        std::panic::panic_any(core.socket());
+    });
+    let socket = panicked.unwrap_err().downcast::<std::path::PathBuf>().unwrap();
+    assert!(HcClient::connect_socket(&socket).is_err(), "the core outlived its test");
+}
+
+#[test]
+fn a_far_core_stays_stopped_once_its_guard_is_dropped() {
+    let Some(scratch) = Scratch::start("farstop") else {
+        return;
+    };
+    let client = &scratch.client;
+    let far = Far::new("farstop", &scratch);
+    client.add_machine_via(&far.via(), "box", Some(&far.session)).unwrap();
+    wait_for("the machine connects", || {
+        client
+            .machines()
+            .unwrap()
+            .iter()
+            .any(|machine| machine.name == "box" && machine.is_connected())
+    });
+    let socket = far.core.socket();
+    // The far core's directory outlives its guard, so a far core started
+    // again would be found.
+    let Far { core, state: _state, .. } = far;
+    drop(core);
+    // Stopped while the local core still ran, the far core would be started
+    // again by the local core reconnecting to it.
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(HcClient::connect_socket(&socket).is_err(), "the far core was started again");
 }

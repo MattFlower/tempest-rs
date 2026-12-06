@@ -384,6 +384,7 @@ impl ServerProcess {
         if let Some(search_path) = &config.search_path {
             command.env("PATH", search_path);
         }
+        crate::keep_only_standard_descriptors(&mut command);
         let mut child = match command.spawn() {
             Ok(child) => child,
             Err(error) => return fail(events.as_ref(), format!("Failed to spawn {name}: {error}")),

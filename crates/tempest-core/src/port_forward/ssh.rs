@@ -581,6 +581,7 @@ impl SshTunnel {
         {
             use std::os::unix::process::CommandExt as _;
             cmd.process_group(0);
+            crate::process::keep_only_standard_descriptors(&mut cmd);
         }
 
         let mut child = cmd.spawn().map_err(|err| ForwardError::Other {

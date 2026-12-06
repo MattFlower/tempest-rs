@@ -393,7 +393,7 @@ impl AppView {
                     None,
                 )
             }
-            Dialog::New { repo, name, branch, branches, from }
+            Dialog::New { repo, name, branch, branches, from, .. }
                 if from.mode == NewWorktreeMode::Blank =>
             {
                 let place = from.place.as_ref()?;
@@ -406,7 +406,7 @@ impl AppView {
                     },
                 };
                 let branch = branch.read(cx).value().trim().to_owned();
-                let existing = branches.contains(&branch);
+                let existing = branches.iter().any(|option| option.name == branch);
                 (
                     machine,
                     None,

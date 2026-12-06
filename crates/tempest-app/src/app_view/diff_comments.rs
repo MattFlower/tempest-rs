@@ -2893,11 +2893,21 @@ mod tests {
         );
 
         // Now test an intervening mutation during an in-flight StartNew launch:
-        // a stand-in agent script sleeps briefly while pending_launch_comments holds
-        // the submitted snapshot; mutating id3 mid-flight must leave id3 Pending
-        // while unmodified id4 is marked Sent.
+        // a stand-in agent runs until the test opens its gate, while
+        // pending_launch_comments holds the submitted snapshot; mutating id3
+        // mid-flight must leave id3 Pending while unmodified id4 is marked Sent.
+        // A gate rather than a short sleep: on a busy machine the agent could
+        // exit before the test ever saw the batch registered.
         let slow_claude = scratch.config.join("slow-claude");
-        std::fs::write(&slow_claude, "#!/bin/sh\nsleep 0.05\n").unwrap();
+        let gate = scratch.config.join("slow-claude-gate");
+        std::fs::write(
+            &slow_claude,
+            format!(
+                "#!/bin/sh\ni=0\nwhile [ ! -e '{}' ] && [ $i -lt 3000 ]; do sleep 0.02; i=$((i+1)); done\n",
+                gate.display()
+            ),
+        )
+        .unwrap();
         std::fs::set_permissions(&slow_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
         let zdotdir = scratch.config.join("empty-zdotdir-inflight");
         std::fs::create_dir_all(&zdotdir).unwrap();
@@ -2948,6 +2958,7 @@ mod tests {
                 ));
             });
         });
+        std::fs::write(&gate, "").unwrap();
         eventually(cx, "launch batch completes", |cx| {
             view.read_with(cx, |app, cx| {
                 let core = app.core.read(cx);

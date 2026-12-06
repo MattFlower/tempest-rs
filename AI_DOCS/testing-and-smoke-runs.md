@@ -29,6 +29,39 @@ eventually(cx, "the tree is listed", |cx| view.read_with(cx, |app, _| /* … */)
   `status.rs` gives it a debug selector under `cfg(test)`, read back with
   `cx.debug_bounds("status-lsp")`.
 
+The whole suite runs in parallel, often beside other suites on a busy
+machine. What has made it unreliable, and what to do instead:
+
+- **Windows outlive a test unless closed.** GPUI's harness ends a test with
+  `App::quit`, which the test platform ignores, so a window and everything
+  in it (terminals, with a shell on a PTY each) lived until the process
+  exited, and a full run ran the machine out of PTYs. `app_on_repo`'s
+  `Scratch` closes its windows when dropped (`ClosesWindows`); a test that
+  makes its own window with `add_window_view` and starts terminals in it
+  holds a `ClosesWindows` too (see `terminal_view.rs`).
+- **A herdr-core of a test's own is a `tempest_hc::ScratchCore`**:
+  `ScratchCore::start` for one the test starts, `ScratchCore::watch` for
+  one started some other way. It stops the core when dropped, also when
+  the test panics. Make it after the scratch directory, so it is dropped
+  first: once the directory is gone nothing can reach the core's socket,
+  and it runs on for ever.
+- **A far core (one a local core reaches through a stand-in for ssh) is a
+  `ScratchCore::watch_far(…, &local)`.** Stopped while the local core still
+  runs, it is started again by the local core reconnecting, every time.
+  `watch_far` stops the local core first, waits for the programs it had
+  started (its links) to end, then stops the far core.
+- **Do not wait for a moment you cannot hold.** Polling with `eventually`
+  for a state that lasts as long as a short `sleep` misses it on a loaded
+  machine. Hold the state open instead, for example with a stand-in agent
+  that waits for a file the test creates (`diff_comments.rs`).
+- **A long-running child gets only its standard descriptors**
+  (`keep_only_standard_descriptors`, in `tempest-core::process` and
+  `tempest-lsp`). On macOS std makes a pipe and then marks it
+  close-on-exec, so a program started at that moment on another thread
+  inherits it, and whoever reads the pipe (a `git` call's output) waits
+  until that program exits. Language servers, their installers and SSH
+  port forwards are started this way.
+
 Keep tests off the network: a tab of kind `PrDashboard` asks GitHub. Use
 `HistoryViewer` or `KeymapHelp` when a test just needs a second tab.
 

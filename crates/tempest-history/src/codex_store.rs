@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::{Mutex, RwLock};
@@ -83,11 +84,68 @@ pub fn session_id_from_file_name(file_path: &str) -> Option<String> {
     shaped.then(|| id.to_ascii_lowercase())
 }
 
+/// Immutable indexed snapshot of cached Codex rollouts, built outside locks
+/// and swapped in under a short write lock.
+#[derive(Clone, Default)]
+pub(crate) struct CodexSnapshot {
+    entries: BTreeMap<String, CodexCachedSession>,
+    by_path: HashMap<String, String>,
+}
+
+impl CodexSnapshot {
+    fn from_entries(entries: BTreeMap<String, CodexCachedSession>) -> Arc<Self> {
+        let by_path =
+            entries.iter().map(|(id, entry)| (entry.file_path.clone(), id.clone())).collect();
+        Arc::new(Self { entries, by_path })
+    }
+
+    fn entries(&self) -> &BTreeMap<String, CodexCachedSession> {
+        &self.entries
+    }
+
+    fn in_scope<'a>(
+        &'a self,
+        scope: Scope,
+        workspace: Option<&'a str>,
+    ) -> impl Iterator<Item = &'a CodexCachedSession> {
+        self.entries.values().filter(move |entry| match scope {
+            Scope::All => true,
+            Scope::Project => workspace.is_some() && entry.workspace_path.as_deref() == workspace,
+        })
+    }
+
+    fn sessions(&self, scope: Scope, workspace: Option<&str>) -> Vec<SessionSummary> {
+        let mut sessions: Vec<SessionSummary> =
+            self.in_scope(scope, workspace).map(CodexCachedSession::summary).collect();
+        newest_first(&mut sessions);
+        sessions
+    }
+
+    fn session_by_file_path(&self, path: &str) -> Option<&CodexCachedSession> {
+        self.entries.get(self.by_path.get(path)?)
+    }
+
+    fn project_dirs_for_workspace(&self, sessions_dir: &Path, workspace: &str) -> Vec<PathBuf> {
+        let dirs: BTreeSet<PathBuf> = self
+            .in_scope(Scope::Project, Some(workspace))
+            .filter_map(|entry| Path::new(&entry.session_id).parent().map(Path::to_path_buf))
+            .collect();
+        dirs.into_iter().map(|dir| sessions_dir.join(dir)).collect()
+    }
+}
+
+/// Result of a detached Codex disk scan: indexed entries plus any compressed
+/// rollouts skipped only because the scan's budget ran out.
+struct CodexScanResult {
+    snapshot: Arc<CodexSnapshot>,
+    /// `(session_id, file_mtime, file_size)` for budget-deferred compressed rollouts.
+    deferred: Vec<(String, u64, u64)>,
+}
+
 pub struct CodexMetadataCache {
     sessions_dir: PathBuf,
     cache_file: PathBuf,
-    entries: BTreeMap<String, CodexCachedSession>,
-    by_path: HashMap<String, String>,
+    snapshot: Arc<CodexSnapshot>,
 }
 
 #[derive(Default)]
@@ -154,17 +212,17 @@ fn walk_for_rollouts(dir: &Path, found: &mut Vec<PathBuf>) {
 impl CodexMetadataCache {
     /// `sessions_dir` is `~/.codex/sessions`.
     pub fn new(sessions_dir: PathBuf, cache_file: PathBuf) -> Self {
-        Self { sessions_dir, cache_file, entries: BTreeMap::new(), by_path: HashMap::new() }
+        Self { sessions_dir, cache_file, snapshot: Arc::default() }
     }
 
     pub fn load(&mut self) {
         if let Some(entries) = Self::load_entries(&self.cache_file) {
-            self.replace_entries(entries);
+            self.snapshot = CodexSnapshot::from_entries(entries);
         }
     }
 
     pub fn save(&self) -> std::io::Result<()> {
-        Self::save_entries(&self.cache_file, &self.entries)
+        Self::save_entries(&self.cache_file, &self.snapshot.entries)
     }
 
     pub(crate) fn load_entries(cache_file: &Path) -> Option<BTreeMap<String, CodexCachedSession>> {
@@ -178,18 +236,12 @@ impl CodexMetadataCache {
         cache_file::save(cache_file, entries)
     }
 
-    pub(crate) fn entries_cloned(&self) -> BTreeMap<String, CodexCachedSession> {
-        self.entries.clone()
+    fn snapshot(&self) -> Arc<CodexSnapshot> {
+        Arc::clone(&self.snapshot)
     }
 
-    pub(crate) fn replace_entries(&mut self, entries: BTreeMap<String, CodexCachedSession>) {
-        self.entries = entries;
-        self.index_paths();
-    }
-
-    fn index_paths(&mut self) {
-        self.by_path =
-            self.entries.iter().map(|(id, entry)| (entry.file_path.clone(), id.clone())).collect();
+    fn swap_snapshot(&mut self, snapshot: Arc<CodexSnapshot>) -> Arc<CodexSnapshot> {
+        std::mem::replace(&mut self.snapshot, snapshot)
     }
 
     pub fn scan(&mut self) {
@@ -198,11 +250,11 @@ impl CodexMetadataCache {
 
     /// Look for rollouts on disk without mutating a cache. Returns `None`
     /// when `sessions_dir` does not exist.
-    pub(crate) fn scan_entries(
+    fn scan_entries(
         sessions_dir: &Path,
         known_entries: &BTreeMap<String, CodexCachedSession>,
         compressed_budget: Duration,
-    ) -> Option<BTreeMap<String, CodexCachedSession>> {
+    ) -> Option<CodexScanResult> {
         if !sessions_dir.exists() {
             return None;
         }
@@ -213,6 +265,7 @@ impl CodexMetadataCache {
         rollouts.reverse();
         let deadline = Instant::now() + compressed_budget;
         let mut found = BTreeMap::new();
+        let mut deferred = Vec::new();
         for path in rollouts {
             let Ok(relative) = path.strip_prefix(sessions_dir) else {
                 continue;
@@ -230,6 +283,7 @@ impl CodexMetadataCache {
             }
             let file_path = path.to_string_lossy().into_owned();
             if is_compressed_rollout(&file_path) && Instant::now() > deadline {
+                deferred.push((session_id, mtime, size));
                 continue;
             }
             let head = head_metadata(&path);
@@ -248,50 +302,32 @@ impl CodexMetadataCache {
                 },
             );
         }
-        Some(found)
+        Some(CodexScanResult { snapshot: CodexSnapshot::from_entries(found), deferred })
     }
 
     /// Look for rollouts. One whose time and size are as they were keeps
     /// what was known about it. New compressed ones are read, newest
     /// first, until the budget runs out.
     fn scan_within(&mut self, compressed_budget: Duration) {
-        if let Some(found) =
-            Self::scan_entries(&self.sessions_dir, &self.entries, compressed_budget)
+        if let Some(result) =
+            Self::scan_entries(&self.sessions_dir, &self.snapshot.entries, compressed_budget)
         {
-            self.replace_entries(found);
+            self.snapshot = result.snapshot;
         }
-    }
-
-    fn in_scope<'a>(
-        &'a self,
-        scope: Scope,
-        workspace: Option<&'a str>,
-    ) -> impl Iterator<Item = &'a CodexCachedSession> {
-        self.entries.values().filter(move |entry| match scope {
-            Scope::All => true,
-            Scope::Project => workspace.is_some() && entry.workspace_path.as_deref() == workspace,
-        })
     }
 
     /// Sessions, newest first. A project's are those that ran in it.
     pub fn sessions(&self, scope: Scope, workspace: Option<&str>) -> Vec<SessionSummary> {
-        let mut sessions: Vec<SessionSummary> =
-            self.in_scope(scope, workspace).map(CodexCachedSession::summary).collect();
-        newest_first(&mut sessions);
-        sessions
+        self.snapshot.sessions(scope, workspace)
     }
 
     pub fn session_by_file_path(&self, path: &str) -> Option<&CodexCachedSession> {
-        self.entries.get(self.by_path.get(path)?)
+        self.snapshot.session_by_file_path(path)
     }
 
     /// The date directories that hold a workspace's sessions.
     pub fn project_dirs_for_workspace(&self, workspace: &str) -> Vec<PathBuf> {
-        let dirs: BTreeSet<PathBuf> = self
-            .in_scope(Scope::Project, Some(workspace))
-            .filter_map(|entry| Path::new(&entry.session_id).parent().map(Path::to_path_buf))
-            .collect();
-        dirs.into_iter().map(|dir| self.sessions_dir.join(dir)).collect()
+        self.snapshot.project_dirs_for_workspace(&self.sessions_dir, workspace)
     }
 }
 
@@ -307,6 +343,7 @@ pub struct CodexStore {
     sessions_dir: PathBuf,
     cache_file: PathBuf,
     searcher: Ripgrep,
+    init_lock: Mutex<()>,
     state: RwLock<CodexState>,
     save_lock: Mutex<()>,
 }
@@ -319,6 +356,7 @@ impl CodexStore {
             sessions_dir,
             cache_file,
             searcher: Ripgrep::new(resolver),
+            init_lock: Mutex::new(()),
             state: RwLock::new(CodexState {
                 cache,
                 initialized: false,
@@ -338,9 +376,8 @@ impl CodexStore {
 
     /// The id to give `codex resume` for a session file.
     pub fn resolve_codex_session_id(&self, file_path: &str) -> Option<String> {
-        self.state
-            .read()
-            .cache
+        let snapshot = self.state.read().cache.snapshot();
+        snapshot
             .session_by_file_path(file_path)
             .and_then(|session| session.codex_session_id.clone())
             .or_else(|| session_id_from_file_name(file_path))
@@ -348,56 +385,107 @@ impl CodexStore {
 
     fn save_latest(&self) {
         let _guard = self.save_lock.lock();
-        let entries = self.state.read().cache.entries_cloned();
-        let _ = CodexMetadataCache::save_entries(&self.cache_file, &entries);
+        let snapshot = self.state.read().cache.snapshot();
+        let _ = CodexMetadataCache::save_entries(&self.cache_file, snapshot.entries());
+    }
+
+    fn initialize_with_hook(&self, after_scan: impl FnOnce()) {
+        if self.state.read().initialized {
+            return;
+        }
+        let _init = self.init_lock.lock();
+        if self.state.read().initialized {
+            return;
+        }
+        self.scan_and_commit_with_budget(true, COMPRESSED_SCAN_BUDGET, after_scan);
     }
 
     fn scan_and_commit_inner(&self, for_init: bool, after_scan: impl FnOnce()) {
-        let (seq, load_from_disk, seed) = {
+        self.scan_and_commit_with_budget(for_init, COMPRESSED_SCAN_BUDGET, after_scan);
+    }
+
+    fn scan_and_commit_with_budget(
+        &self,
+        for_init: bool,
+        compressed_budget: Duration,
+        after_scan: impl FnOnce(),
+    ) {
+        let (seq, start_applied_seq, load_from_disk, seed_snapshot) = {
             let mut state = self.state.write();
             if for_init && state.initialized {
                 return;
             }
             state.next_scan_seq += 1;
-            (state.next_scan_seq, !state.cache_loaded, state.cache.entries_cloned())
+            (
+                state.next_scan_seq,
+                state.applied_scan_seq,
+                !state.cache_loaded,
+                state.cache.snapshot(),
+            )
         };
 
         let disk_entries =
             if load_from_disk { CodexMetadataCache::load_entries(&self.cache_file) } else { None };
-        let merged_seed = match &disk_entries {
-            Some(disk) if !seed.is_empty() => {
-                let mut merged = disk.clone();
-                merged.extend(seed);
-                merged
-            }
-            Some(disk) => disk.clone(),
-            None => seed,
+        let scan_result = {
+            let known = match &disk_entries {
+                Some(disk) if !seed_snapshot.entries().is_empty() => {
+                    let mut merged = disk.clone();
+                    merged.extend(
+                        seed_snapshot.entries().iter().map(|(k, v)| (k.clone(), v.clone())),
+                    );
+                    Some(merged)
+                }
+                _ => None,
+            };
+            let seed_ref =
+                known.as_ref().or(disk_entries.as_ref()).unwrap_or_else(|| seed_snapshot.entries());
+            CodexMetadataCache::scan_entries(&self.sessions_dir, seed_ref, compressed_budget)
         };
-        let found = CodexMetadataCache::scan_entries(
-            &self.sessions_dir,
-            &merged_seed,
-            COMPRESSED_SCAN_BUDGET,
-        );
+        let disk_snapshot = disk_entries.map(CodexSnapshot::from_entries);
+        drop(seed_snapshot);
         after_scan();
 
-        let should_save = {
+        let (should_save, displaced_snapshot) = {
             let mut state = self.state.write();
+            let was_loaded = state.cache_loaded;
             state.cache_loaded = true;
             state.initialized = true;
-            if seq > state.applied_scan_seq {
-                if let Some(found) = found {
-                    state.cache.replace_entries(found);
-                } else if let Some(disk) = disk_entries
-                    && state.applied_scan_seq == 0
-                {
-                    state.cache.replace_entries(disk);
+            match scan_result {
+                Some(mut result) if seq > state.applied_scan_seq => {
+                    // Preserve unchanged compressed rollouts indexed by an overlapping
+                    // scan that committed while our scan hit its decompression budget.
+                    if !result.deferred.is_empty() && state.applied_scan_seq != start_applied_seq {
+                        let current = state.cache.snapshot();
+                        let next = Arc::make_mut(&mut result.snapshot);
+                        for (session_id, mtime, size) in result.deferred {
+                            if let Some(known) = current.entries.get(&session_id)
+                                && known.file_mtime == mtime
+                                && known.file_size == size
+                            {
+                                next.by_path.insert(known.file_path.clone(), session_id.clone());
+                                next.entries.insert(session_id, known.clone());
+                            }
+                        }
+                    }
+                    let old = state.cache.swap_snapshot(result.snapshot);
+                    state.applied_scan_seq = seq;
+                    (true, Some(old))
                 }
-                state.applied_scan_seq = seq;
-                true
-            } else {
-                false
+                Some(stale) => (false, Some(stale.snapshot)),
+                None => {
+                    let old = if !was_loaded && state.applied_scan_seq == 0 {
+                        disk_snapshot
+                            .as_ref()
+                            .map(|disk| state.cache.swap_snapshot(Arc::clone(disk)))
+                    } else {
+                        None
+                    };
+                    (false, old)
+                }
             }
         };
+        drop(displaced_snapshot);
+        drop(disk_snapshot);
 
         if should_save {
             self.save_latest();
@@ -415,27 +503,25 @@ impl HistoryProvider for CodexStore {
     }
 
     fn initialize(&self) {
-        if self.state.read().initialized {
-            return;
-        }
-        self.scan_and_commit_inner(true, || {});
+        self.initialize_with_hook(|| {});
     }
 
     fn sessions(&self, scope: Scope, workspace: Option<&str>) -> Vec<SessionSummary> {
         self.initialize();
-        self.state.read().cache.sessions(scope, workspace)
+        self.state.read().cache.snapshot().sessions(scope, workspace)
     }
 
     fn search(&self, query: &str, scope: Scope, workspace: Option<&str>) -> Vec<SessionSummary> {
         self.initialize();
         if !self.searcher.is_available() {
-            let sessions = self.state.read().cache.sessions(scope, workspace);
+            let sessions = self.state.read().cache.snapshot().sessions(scope, workspace);
             return matching_first_prompt(sessions, query);
         }
         let dirs = match (scope, workspace) {
             (Scope::All, _) => vec![self.sessions_dir.clone()],
             (Scope::Project, Some(workspace)) => {
-                self.state.read().cache.project_dirs_for_workspace(workspace)
+                let snapshot = self.state.read().cache.snapshot();
+                snapshot.project_dirs_for_workspace(&self.sessions_dir, workspace)
             }
             (Scope::Project, None) => Vec::new(),
         };
@@ -444,15 +530,14 @@ impl HistoryProvider for CodexStore {
             &dirs,
             &Options { globs: &[ROLLOUT_GLOB], search_zip: true, hidden: false },
         );
-        let state = self.state.read();
+        let snapshot = self.state.read().cache.snapshot();
         let mut found: Vec<SessionSummary> = matches
             .iter()
-            .filter_map(|path| state.cache.session_by_file_path(path))
+            .filter_map(|path| snapshot.session_by_file_path(path))
             // A date directory holds other workspaces' sessions too.
             .filter(|session| scope == Scope::All || session.workspace_path.as_deref() == workspace)
             .map(CodexCachedSession::summary)
             .collect();
-        drop(state);
         newest_first(&mut found);
         found
     }
@@ -473,7 +558,7 @@ impl HistoryProvider for CodexStore {
         workspace: Option<&str>,
     ) -> Vec<SessionSummary> {
         self.initialize();
-        let sessions = self.state.read().cache.sessions(scope, workspace);
+        let sessions = self.state.read().cache.snapshot().sessions(scope, workspace);
         sessions
             .into_iter()
             .filter(|session| {
@@ -791,5 +876,54 @@ mod tests {
             prompts(&reloaded.sessions(Scope::All, None)),
             ["A much longer newer prompt", "Second rollout"]
         );
+    }
+
+    #[test]
+    fn overlapping_budget_exhausted_scan_keeps_newly_indexed_compressed_rollouts() {
+        use std::sync::Arc;
+        let fixture = Fixture::new();
+        fixture.rollout("2026/01/01", "rollout-plain.jsonl", &[header("p", "/ws"), user("Plain")]);
+        let packed = fixture.sessions_dir().join("2026/01/02/rollout-packed.jsonl.zst");
+        std::fs::create_dir_all(packed.parent().unwrap()).unwrap();
+        std::fs::write(&packed, COMPRESSED).unwrap();
+        let store = Arc::new(fixture.store());
+
+        // Scan A (seq 1) starts with generous budget and indexes the compressed rollout.
+        let (a_entered_tx, a_entered_rx) = std::sync::mpsc::channel();
+        let (a_release_tx, a_release_rx) = std::sync::mpsc::channel();
+        let worker_a = store.clone();
+        let handle_a = std::thread::spawn(move || {
+            worker_a.scan_and_commit_with_budget(false, Duration::from_secs(5), || {
+                a_entered_tx.send(()).unwrap();
+                a_release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            });
+        });
+        a_entered_rx.recv_timeout(Duration::from_secs(5)).expect("scan A paused");
+
+        // Scan B (seq 2) starts before A commits, hits a zero decompression budget,
+        // and pauses before committing.
+        let (b_entered_tx, b_entered_rx) = std::sync::mpsc::channel();
+        let (b_release_tx, b_release_rx) = std::sync::mpsc::channel();
+        let worker_b = store.clone();
+        let handle_b = std::thread::spawn(move || {
+            worker_b.scan_and_commit_with_budget(false, Duration::ZERO, || {
+                b_entered_tx.send(()).unwrap();
+                b_release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            });
+        });
+        b_entered_rx.recv_timeout(Duration::from_secs(5)).expect("scan B paused");
+
+        // A commits first, publishing the compressed rollout; B then commits with
+        // higher seq and must retain A's unchanged compressed rollout.
+        a_release_tx.send(()).unwrap();
+        handle_a.join().unwrap();
+        assert_eq!(prompts(&store.sessions(Scope::All, None)), ["Compressed hello", "Plain"]);
+
+        b_release_tx.send(()).unwrap();
+        handle_b.join().unwrap();
+        assert_eq!(prompts(&store.sessions(Scope::All, None)), ["Compressed hello", "Plain"]);
+        let mut reloaded = fixture.cache();
+        reloaded.load();
+        assert_eq!(prompts(&reloaded.sessions(Scope::All, None)), ["Compressed hello", "Plain"]);
     }
 }

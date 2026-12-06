@@ -38,8 +38,18 @@ impl<V> Lru<V> {
     }
 
     /// Keep only the entries whose key passes.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn retain(&mut self, mut keep: impl FnMut(&str) -> bool) {
         self.entries.retain(|key, _| keep(key));
+    }
+
+    /// Keep only the entries whose key passes, returning displaced values so
+    /// callers can drop them outside a lock.
+    pub fn retain_returning_dropped(&mut self, mut keep: impl FnMut(&str) -> bool) -> Vec<V> {
+        let dead: Vec<String> = self.entries.keys().filter(|key| !keep(key)).cloned().collect();
+        dead.into_iter()
+            .filter_map(|key| self.entries.remove(&key).map(|(_, value)| value))
+            .collect()
     }
 
     fn prune(&mut self) {

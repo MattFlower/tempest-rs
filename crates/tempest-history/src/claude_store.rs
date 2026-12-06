@@ -9,7 +9,7 @@ use serde_json::Value;
 use tempest_core::config::PathResolver;
 
 use crate::claude::parse_file;
-use crate::claude_cache::{CachedSession, MetadataCache, encode_workspace_path};
+use crate::claude_cache::{CachedSession, ClaudeSnapshot, MetadataCache, encode_workspace_path};
 use crate::lru::Lru;
 use crate::message::{MessageKind, ParsedMessage};
 use crate::provider::{
@@ -86,12 +86,21 @@ struct ClaudeDerived {
     edit_indexes: Lru<Arc<EditIndex>>,
 }
 
+struct DroppedDerived {
+    _parsed: Vec<Parsed>,
+    _edit_indexes: Vec<Arc<EditIndex>>,
+}
+
 impl ClaudeDerived {
-    /// Forget what was derived from sessions that are gone.
-    fn retain_live(&mut self, cache: &MetadataCache) {
-        let live: HashSet<&str> = cache.file_paths().collect();
-        self.parsed.retain(|path| live.contains(path));
-        self.edit_indexes.retain(|path| live.contains(path));
+    /// Forget what was derived from sessions that are gone, returning displaced
+    /// entries so they can be dropped outside the locks.
+    fn retain_live(&mut self, snapshot: &ClaudeSnapshot) -> DroppedDerived {
+        DroppedDerived {
+            _parsed: self.parsed.retain_returning_dropped(|path| snapshot.contains_file_path(path)),
+            _edit_indexes: self
+                .edit_indexes
+                .retain_returning_dropped(|path| snapshot.contains_file_path(path)),
+        }
     }
 }
 
@@ -100,6 +109,9 @@ pub struct ClaudeStore {
     projects_root: PathBuf,
     cache_file: PathBuf,
     searcher: Ripgrep,
+    /// Coalesces simultaneous cold initializations without blocking direct reads
+    /// or explicit refreshes.
+    init_lock: Mutex<()>,
     state: RwLock<ClaudeState>,
     derived: Mutex<ClaudeDerived>,
     save_lock: Mutex<()>,
@@ -116,6 +128,7 @@ impl ClaudeStore {
             projects_root,
             cache_file,
             searcher: Ripgrep::new(resolver),
+            init_lock: Mutex::new(()),
             state: RwLock::new(ClaudeState {
                 cache,
                 initialized: false,
@@ -139,57 +152,89 @@ impl ClaudeStore {
 
     fn save_latest(&self) {
         let _guard = self.save_lock.lock();
-        let entries = self.state.read().cache.entries_cloned();
+        let snapshot = self.state.read().cache.snapshot();
         // The cache is a convenience: failing to save it loses nothing.
-        let _ = MetadataCache::save_entries(&self.cache_file, &entries);
+        let _ = MetadataCache::save_entries(&self.cache_file, snapshot.entries());
     }
 
-    /// Scan on disk outside the store lock and swap the result in under a
-    /// short lock, ignoring stale results when a newer scan already committed.
+    fn initialize_with_hook(&self, after_scan: impl FnOnce()) {
+        if self.state.read().initialized {
+            return;
+        }
+        let _init = self.init_lock.lock();
+        if self.state.read().initialized {
+            return;
+        }
+        self.scan_and_commit_inner(true, after_scan);
+    }
+
+    /// Scan on disk outside the store lock and swap the indexed snapshot in
+    /// under a short lock, ignoring stale results when a newer scan already
+    /// committed.
     fn scan_and_commit_inner(&self, for_init: bool, after_scan: impl FnOnce()) {
-        let (seq, load_from_disk, seed) = {
+        let (seq, load_from_disk, seed_snapshot) = {
             let mut state = self.state.write();
             if for_init && state.initialized {
                 return;
             }
             state.next_scan_seq += 1;
-            (state.next_scan_seq, !state.cache_loaded, state.cache.entries_cloned())
+            (state.next_scan_seq, !state.cache_loaded, state.cache.snapshot())
         };
 
         let disk_entries =
             if load_from_disk { MetadataCache::load_entries(&self.cache_file) } else { None };
-        let merged_seed = match &disk_entries {
-            Some(disk) if !seed.is_empty() => {
-                let mut merged = disk.clone();
-                merged.extend(seed);
-                merged
-            }
-            Some(disk) => disk.clone(),
-            None => seed,
+        let found_snapshot = {
+            let known = match &disk_entries {
+                Some(disk) if !seed_snapshot.entries().is_empty() => {
+                    let mut merged = disk.clone();
+                    merged.extend(
+                        seed_snapshot.entries().iter().map(|(k, v)| (k.clone(), v.clone())),
+                    );
+                    Some(merged)
+                }
+                _ => None,
+            };
+            let seed_ref =
+                known.as_ref().or(disk_entries.as_ref()).unwrap_or_else(|| seed_snapshot.entries());
+            MetadataCache::scan_entries(&self.claude_dir, seed_ref)
+                .map(ClaudeSnapshot::from_entries)
         };
-        let found = MetadataCache::scan_entries(&self.claude_dir, &merged_seed);
+        let disk_snapshot = disk_entries.map(ClaudeSnapshot::from_entries);
+        drop(seed_snapshot);
         after_scan();
 
-        let should_save = {
+        let (should_save, displaced_snapshot, displaced_derived) = {
             let mut state = self.state.write();
+            let was_loaded = state.cache_loaded;
             state.cache_loaded = true;
             state.initialized = true;
-            if seq > state.applied_scan_seq {
-                if let Some(found) = found {
-                    state.cache.replace_entries(found);
-                } else if let Some(disk) = disk_entries
-                    && state.applied_scan_seq == 0
-                {
-                    state.cache.replace_entries(disk);
+            match found_snapshot {
+                Some(new_snapshot) if seq > state.applied_scan_seq => {
+                    let old = state.cache.swap_snapshot(new_snapshot);
+                    state.applied_scan_seq = seq;
+                    let live = state.cache.snapshot();
+                    let dropped = self.derived.lock().retain_live(&live);
+                    (true, Some(old), Some(dropped))
                 }
-                state.applied_scan_seq = seq;
-                let mut derived = self.derived.lock();
-                derived.retain_live(&state.cache);
-                true
-            } else {
-                false
+                Some(stale) => (false, Some(stale), None),
+                None => {
+                    // Root directory was missing/unreadable: leave `applied_scan_seq`
+                    // untouched so a concurrent scan that read the root can still commit,
+                    // and avoid overwriting the cache file with an empty snapshot.
+                    let old = if !was_loaded && state.applied_scan_seq == 0 {
+                        disk_snapshot
+                            .as_ref()
+                            .map(|disk| state.cache.swap_snapshot(Arc::clone(disk)))
+                    } else {
+                        None
+                    };
+                    (false, old, None)
+                }
             }
         };
+        drop(displaced_snapshot);
+        drop(displaced_derived);
+        drop(disk_snapshot);
 
         if should_save {
             self.save_latest();
@@ -214,11 +259,11 @@ impl ClaudeStore {
             .is_some_and(|known| (known.file_mtime, known.file_size) == stamp);
         if still_current {
             let mut derived = self.derived.lock();
-            let keep_existing = derived
+            let already_same = derived
                 .parsed
                 .peek(&session.file_path)
-                .is_some_and(|(existing, _)| existing.0 > stamp.0 || *existing == stamp);
-            if !keep_existing {
+                .is_some_and(|(existing, _)| *existing == stamp);
+            if !already_same {
                 derived.parsed.insert(session.file_path.clone(), (stamp, messages.clone()));
             }
         }
@@ -244,11 +289,11 @@ impl ClaudeStore {
             .is_some_and(|known| (known.file_mtime, known.file_size) == stamp);
         if still_current {
             let mut derived = self.derived.lock();
-            let keep_existing = derived
+            let already_same = derived
                 .edit_indexes
                 .peek(&session.file_path)
-                .is_some_and(|existing| existing.stamp.0 > stamp.0 || existing.stamp == stamp);
-            if !keep_existing {
+                .is_some_and(|existing| existing.stamp == stamp);
+            if !already_same {
                 derived.edit_indexes.insert(session.file_path.clone(), index.clone());
             }
         }
@@ -266,15 +311,13 @@ impl HistoryProvider for ClaudeStore {
     }
 
     fn initialize(&self) {
-        if self.state.read().initialized {
-            return;
-        }
-        self.scan_and_commit_inner(true, || {});
+        self.initialize_with_hook(|| {});
     }
 
     fn sessions(&self, scope: Scope, workspace: Option<&str>) -> Vec<SessionSummary> {
         self.initialize();
-        self.state.read().cache.sessions(scope, workspace)
+        let snapshot = self.state.read().cache.snapshot();
+        snapshot.sessions(scope, workspace)
     }
 
     fn search(&self, query: &str, scope: Scope, workspace: Option<&str>) -> Vec<SessionSummary> {
@@ -282,8 +325,9 @@ impl HistoryProvider for ClaudeStore {
         if !self.searcher.is_available() {
             // Without ripgrep, only the first prompts can be searched.
             let query = query.to_lowercase();
-            let sessions = self.state.read().cache.sessions(scope, workspace);
-            return sessions
+            let snapshot = self.state.read().cache.snapshot();
+            return snapshot
+                .sessions(scope, workspace)
                 .into_iter()
                 .filter(|session| session.first_prompt.to_lowercase().contains(&query))
                 .collect();
@@ -296,19 +340,20 @@ impl HistoryProvider for ClaudeStore {
             (Scope::Project, None) => return Vec::new(),
         };
         let matches = self.searcher.search(query, &dir, "*.jsonl");
-        let state = self.state.read();
+        let snapshot = self.state.read().cache.snapshot();
         let mut found: Vec<SessionSummary> = matches
             .iter()
-            .filter_map(|path| state.cache.session_by_file_path(path))
+            .filter_map(|path| snapshot.session_by_file_path(path))
             .map(CachedSession::summary)
             .collect();
-        drop(state);
         newest_first(&mut found);
         found
     }
 
     fn messages(&self, session_file: &str) -> Vec<SessionMessage> {
-        let cached = self.state.read().cache.session_by_file_path(session_file).cloned();
+        let snapshot = self.state.read().cache.snapshot();
+        let cached = snapshot.session_by_file_path(session_file).cloned();
+        drop(snapshot);
         let parsed = match cached {
             Some(session) => self.parsed(&session),
             // Not a session the scan found: read it all the same.
@@ -330,18 +375,16 @@ impl HistoryProvider for ClaudeStore {
         self.initialize();
         let file_name = file_path.rsplit('/').next().unwrap_or(file_path);
         // Already newest first.
-        let candidates: Vec<(SessionSummary, CachedSession)> = {
-            let state = self.state.read();
-            state
-                .cache
-                .sessions(scope, workspace)
-                .into_iter()
-                .filter_map(|summary| {
-                    let session = state.cache.session_by_file_path(&summary.file_path)?.clone();
-                    Some((summary, session))
-                })
-                .collect()
-        };
+        let snapshot = self.state.read().cache.snapshot();
+        let candidates: Vec<(SessionSummary, CachedSession)> = snapshot
+            .sessions(scope, workspace)
+            .into_iter()
+            .filter_map(|summary| {
+                let session = snapshot.session_by_file_path(&summary.file_path)?.clone();
+                Some((summary, session))
+            })
+            .collect();
+        drop(snapshot);
         candidates
             .into_iter()
             .filter(|(_, session)| self.edit_index(session).touches(file_path, file_name))
@@ -350,10 +393,11 @@ impl HistoryProvider for ClaudeStore {
     }
 
     fn may_have_edited(&self, session_file: &str, file_paths: &[String]) -> bool {
-        let Some(session) = self.state.read().cache.session_by_file_path(session_file).cloned()
-        else {
+        let snapshot = self.state.read().cache.snapshot();
+        let Some(session) = snapshot.session_by_file_path(session_file).cloned() else {
             return false;
         };
+        drop(snapshot);
         let index = self.edit_index(&session);
         file_paths.iter().any(|file_path| {
             index.touches(file_path, file_path.rsplit('/').next().unwrap_or(file_path))
@@ -605,5 +649,102 @@ mod tests {
             prompts(&reloaded.sessions(Scope::All, None)),
             ["A much longer newer version", "Added later"]
         );
+    }
+
+    #[test]
+    fn simultaneous_cold_lists_coalesce_to_one_scan_without_blocking_direct_reads() {
+        let fixture = Fixture::new();
+        let path = fixture.session("-ws-app", "s1", &[user("Cold prompt"), edit("Edit", "/a.rs")]);
+        let store = Arc::new(store(&fixture));
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let first_worker = store.clone();
+        let first = std::thread::spawn(move || {
+            first_worker.initialize_with_hook(|| {
+                entered_tx.send(()).unwrap();
+                release_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            });
+            first_worker.sessions(Scope::All, None)
+        });
+        entered_rx.recv_timeout(std::time::Duration::from_secs(5)).expect("cold scan started");
+
+        // A second concurrent cold `sessions()` waits on `init_lock` instead of
+        // duplicating the disk scan, while direct reads proceed immediately.
+        let second_worker = store.clone();
+        let second = std::thread::spawn(move || second_worker.sessions(Scope::All, None));
+        assert_eq!(store.messages(&path).len(), 2);
+        assert_eq!(store.resume_id(&path).as_deref(), Some("s1"));
+
+        release_tx.send(()).unwrap();
+        assert_eq!(prompts(&first.join().unwrap()), ["Cold prompt"]);
+        assert_eq!(prompts(&second.join().unwrap()), ["Cold prompt"]);
+        assert_eq!(store.state.read().next_scan_seq, 1, "cold scans must coalesce");
+    }
+
+    #[test]
+    fn a_temporarily_unreadable_root_does_not_discard_an_earlier_valid_scan() {
+        let fixture = Fixture::new();
+        fixture.session("-ws-app", "s1", &[user("Valid session")]);
+        let store = Arc::new(store(&fixture));
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let worker = store.clone();
+        let handle = std::thread::spawn(move || {
+            worker.scan_and_commit_inner(true, || {
+                entered_tx.send(()).unwrap();
+                release_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            });
+        });
+        entered_rx.recv_timeout(std::time::Duration::from_secs(5)).expect("valid scan paused");
+
+        // Temporarily rename the projects root away and run a refresh that sees None.
+        let projects = fixture.claude_dir().join("projects");
+        let away = fixture.claude_dir().join("projects.away");
+        std::fs::rename(&projects, &away).unwrap();
+        store.refresh();
+        assert!(!fixture.cache_file().exists(), "empty unavailable scan must not write cache");
+        std::fs::rename(&away, &projects).unwrap();
+
+        // The earlier valid scan must still commit because the failed refresh did
+        // not advance `applied_scan_seq`.
+        release_tx.send(()).unwrap();
+        handle.join().unwrap();
+        assert_eq!(prompts(&store.sessions(Scope::All, None)), ["Valid session"]);
+    }
+
+    #[test]
+    fn restoring_a_file_with_an_older_mtime_replaces_cached_derived_entries() {
+        use std::time::{Duration, UNIX_EPOCH};
+        let fixture = Fixture::new();
+        let path = fixture.session("-ws-app", "s1", &[user("Newer"), edit("Edit", "/a.rs")]);
+        let set_time = |seconds: u64| {
+            let time = UNIX_EPOCH + Duration::from_secs(seconds);
+            std::fs::File::options().write(true).open(&path).unwrap().set_modified(time).unwrap();
+        };
+        set_time(1_800_000_000);
+        let store = store(&fixture);
+        assert_eq!(store.messages(&path).len(), 2);
+        assert_eq!(store.sessions_touching_file("/a.rs", Scope::All, None).len(), 1);
+
+        // Restore an older version of the file with a smaller mtime and refresh.
+        fixture.session(
+            "-ws-app",
+            "s1",
+            &[user("Restored"), edit("Edit", "/a.rs"), edit("Write", "/b.rs")],
+        );
+        set_time(1_700_000_000);
+        store.refresh();
+        let expected_stamp = {
+            let snapshot = store.state.read().cache.snapshot();
+            let entry = snapshot.session_by_file_path(&path).unwrap();
+            (entry.file_mtime, entry.file_size)
+        };
+        assert_eq!(store.messages(&path).len(), 3);
+        assert_eq!(store.sessions_touching_file("/b.rs", Scope::All, None).len(), 1);
+        let derived = store.derived.lock();
+        assert_eq!(derived.parsed.peek(&path).map(|(stamp, _)| *stamp), Some(expected_stamp));
+        assert_eq!(derived.edit_indexes.peek(&path).map(|index| index.stamp), Some(expected_stamp));
     }
 }

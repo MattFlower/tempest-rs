@@ -13,7 +13,9 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::InputState;
 use gpui_kit::component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
-use gpui_kit::component::setting::{NumberFieldOptions, SettingGroup, SettingItem, SettingPage};
+use gpui_kit::component::setting::{
+    NumberFieldOptions, SettingField, SettingGroup, SettingItem, SettingPage,
+};
 use gpui_kit::component::{Disableable, Icon, Sizable};
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, App, Context, Entity, Hsla, SharedString, WeakEntity, Window, div, px};
@@ -28,7 +30,9 @@ use tempest_core::host_helpers::{
 };
 use tempest_core::hosts::{self, HostFolder};
 use tempest_core::pane::PaneTab;
-use tempest_core::placement::{DEFAULT_MAX_LOAD_PER_CORE, DEFAULT_MAX_WORKING_AGENTS};
+use tempest_core::placement::{
+    DEFAULT_MAX_LIVE_AGENTS, DEFAULT_MAX_LOAD_PER_CORE, DEFAULT_MAX_WORKING_AGENTS, PlacementConfig,
+};
 use tempest_core::secrets::MacKeychain;
 use tempest_core::types::PaneTabKind;
 use tempest_hc::Machine;
@@ -2707,11 +2711,17 @@ impl AppView {
 
 /// Settings, SSH Hosts: the machines, whether there is a line to each,
 /// and adding, dialling and removing them.
-pub(super) fn hosts_page(view: &WeakEntity<AppView>) -> SettingPage {
+pub(super) fn hosts_page(view: &WeakEntity<AppView>, app: &AppCore) -> SettingPage {
     let view = view.clone();
     let forwards_view = view.clone();
     let limits = view.clone();
-    SettingPage::new("SSH Hosts")
+    let takers: Vec<String> = app
+        .machines
+        .iter()
+        .map(|machine| machine.name.clone())
+        .filter(|machine| app.host_folders.takes_work(machine))
+        .collect();
+    let page = SettingPage::new("SSH Hosts")
         .icon(Icon::new(IconName::Globe))
         .description(
             "Other machines to run terminals and agents on, reached with ssh. herdr-core keeps what runs there alive when the line drops or Tempest quits.",
@@ -2780,11 +2790,124 @@ pub(super) fn hosts_page(view: &WeakEntity<AppView>) -> SettingPage {
                         ),
                     )
                     .description(format!(
-                        "Busy when this many agents are working on the machine (default {DEFAULT_MAX_WORKING_AGENTS}; 0 for no limit)."
+                        "Busy when this many agents are working, or just starting, on the machine (default {DEFAULT_MAX_WORKING_AGENTS}; 0 for no limit)."
                     ))
                     .keywords(["placement", "agents", "busy", "overloaded", "maxWorkingAgents"]),
+                )
+                .item(
+                    SettingItem::new(
+                        "Agent sessions open",
+                        super::settings::number(
+                            &limits,
+                            NumberFieldOptions { min: 0.0, max: 200.0, step: 1.0 },
+                            |config| {
+                                config
+                                    .placement
+                                    .clone()
+                                    .unwrap_or_default()
+                                    .limits()
+                                    .max_live_agents
+                                    .map_or(0.0, f64::from)
+                            },
+                            |config, value| {
+                                let mut placement = config.placement.clone().unwrap_or_default();
+                                placement.max_live_agents = Some(value.clamp(0.0, 200.0) as u32);
+                                config.placement = Some(placement);
+                            },
+                        ),
+                    )
+                    .description(format!(
+                        "Busy when this many agent sessions are open on the machine, working or not (default {DEFAULT_MAX_LIVE_AGENTS}; 0 for no limit)."
+                    ))
+                    .keywords(["placement", "sessions", "busy", "overloaded", "maxLiveAgents"]),
                 ),
-        )
+        );
+    takers.into_iter().fold(page, |page, machine| page.group(host_limits_group(&limits, machine)))
+}
+
+/// One limit of a host's own: what it reads, and what it changes.
+type HostLimit = (
+    &'static str,
+    &'static str,
+    NumberFieldOptions,
+    fn(&PlacementConfig) -> f64,
+    fn(&mut PlacementConfig, Option<f64>),
+);
+
+/// The limits of one host that takes new worktrees, each one this Mac's
+/// until it is changed here (`hosts.json`, `hostSettings.<host>.placement`).
+fn host_limits_group(view: &WeakEntity<AppView>, machine: String) -> SettingGroup {
+    let fields: [HostLimit; 3] = [
+        (
+            "Load for each core",
+            "maxLoadPerCore",
+            NumberFieldOptions { min: 0.1, max: 64.0, step: 0.1 },
+            |limits| limits.limits().max_load_per_core,
+            |own, value| own.max_load_per_core = value.map(|v| (v * 10.0).round() / 10.0),
+        ),
+        (
+            "Working agents",
+            "maxWorkingAgents",
+            NumberFieldOptions { min: 0.0, max: 100.0, step: 1.0 },
+            |limits| limits.limits().max_working_agents.map_or(0.0, f64::from),
+            |own, value| own.max_working_agents = value.map(|v| v.clamp(0.0, 100.0) as u32),
+        ),
+        (
+            "Agent sessions open",
+            "maxLiveAgents",
+            NumberFieldOptions { min: 0.0, max: 200.0, step: 1.0 },
+            |limits| limits.limits().max_live_agents.map_or(0.0, f64::from),
+            |own, value| own.max_live_agents = value.map(|v| v.clamp(0.0, 200.0) as u32),
+        ),
+    ];
+    let mut group = SettingGroup::new().title(format!("Limits on {machine}")).description(
+        "When this host counts as busy and takes no more new worktrees. Each is this Mac's until changed here.",
+    );
+    for (title, key, options, get, set) in fields {
+        let (reader, writer) = (view.clone(), view.clone());
+        let (read_machine, write_machine) = (machine.clone(), machine.clone());
+        let field = SettingField::number_input(
+            options,
+            move |cx| {
+                reader
+                    .upgrade()
+                    .map(|view| {
+                        let core = view.read(cx).core.read(cx);
+                        let mine = core.config.placement.clone().unwrap_or_default();
+                        get(&mine.with_overrides(core.host_folders.placement(&read_machine)))
+                    })
+                    .unwrap_or_default()
+            },
+            move |value, cx| {
+                let _ = writer.update(cx, |this, cx| {
+                    this.core.update(cx, |core, cx| {
+                        let mine = core.config.placement.clone().unwrap_or_default();
+                        let mut own = core
+                            .host_folders
+                            .placement(&write_machine)
+                            .cloned()
+                            .unwrap_or_default();
+                        set(&mut own, Some(value));
+                        // The same as this Mac's is no limit of its own.
+                        if get(&mine) == get(&mine.with_overrides(Some(&own))) {
+                            set(&mut own, None);
+                        }
+                        core.host_folders.set_placement(&write_machine, own);
+                        core.save_host_folders(cx);
+                        cx.notify();
+                    });
+                });
+            },
+        );
+        group = group.item(SettingItem::new(title, field).keywords([
+            "placement",
+            "busy",
+            "host",
+            "limit",
+            key,
+        ]));
+    }
+    group
 }
 
 fn hosts_field(view: &WeakEntity<AppView>, cx: &App) -> AnyElement {

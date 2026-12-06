@@ -65,7 +65,9 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
 | --- | --- | --- |
 | `tempest-core::hosts` | `HostRepo`, `HostFolder::{repo, branch}`, `HostFolders::{add_repo, sync_worktrees, worktrees_of, repos_linked_to, remove_repo, takes_work}` | The model. `sync_worktrees` makes the kept folders those git lists. |
 | `tempest-core::host_worktrees` | `HostRunner`, `probe_repo`, `list_worktrees`, `ensure_clone`, `create_worktree`, `remove_worktree`, `run_prepare_script`, `start_worktree`, `normalize_remote_url` | What git is asked on the machine. No UI and no herdr-core: the tests' runner runs the same calls here, against real repositories in a scratch home. |
-| `tempest-core::placement` | `PlacementConfig` (`config.json`, `placement`), `MachineLoad`, `local_load`, `LOAD_SCRIPT` / `parse_load`, `choose` | When a machine is busy, and which host gets the work. |
+| `tempest-core::placement` | `PlacementConfig` (`config.json`'s `placement`, and a host's own in `hosts.json`'s `hostSettings.<host>.placement`), `MachineLoad`, `choose`, `Snapshot`, `place` / `attach` / `release` / `preview` / `counted` (the reservations in `placement-reservations.json`) | When a machine is busy, which host gets the work, and remembering placements until they show up in the measurements. Pure apart from the reservations file. |
+| `tempest-control::placement` | `snapshot`, `count_agents`, `host_load`, `candidate_hosts`, `place_new_worktree`, `parse_want`, `ReservationGuard`, `HcRunner` | Measuring against herdr-core: this Mac's `getloadavg`, each host's `LOAD_SCRIPT`, Tempest's agent terminals on each machine. Shared by the dialog, `create_worktree` and fan-out. |
+| `tempest-control::host_launch` | `prepare_host_agent_launch(_with)`, `probe_host_helpers` | Preparing an agent's command on a host (helpers, hooks, MCP, Keychain only where allowed). The app re-exports it from `host_fs`; `Control::launch_on_machine` uses it for agents the command line starts in host worktrees from this Mac. |
 | `tempest-app/src/app_view/host_repos.rs` | `HcRunner`, `PlaceState`, `host_worktree_request`, `start_host_worktree`, `sync_host_repos`, `remove_host_worktree`, `remove_host_repo`, `render_host_repo`, `render_place` | The app's side. |
 
 - **Finding them.** `sync_host_repos(machine, probe)` asks each kept
@@ -105,14 +107,63 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   the question says; the branch too if asked), after its tabs are closed.
   The main checkout's × takes the repository and its worktrees out of the
   sidebar and touches nothing on the host. A plain folder's × is as before.
-- **Placement.** The New Worktree dialog (Blank mode, Git repositories, a
+- **Placement.** Why reservations: a host's load average and its count
+  of working agents both lag a placement by a minute or more, so without
+  them every worktree made in a burst sees the same numbers and goes to
+  the same host. `place` runs under a lock (`.placement-reservations.lock`):
+  it reads the ledger, drops entries older than `RESERVATION_TTL_MS` (ten
+  minutes) or whose worktree now has a live agent terminal (the snapshot's
+  `occupied`; that terminal is counted itself from then on), counts each
+  remaining one as `starting` on its machine, chooses, and writes the new
+  entry before letting go. The worktree's path is attached after it is
+  made (`attach`), or the entry is let go if making it failed (`release`,
+  or `ReservationGuard`'s drop). Counting: an agent terminal (kind label
+  is an agent) is live while herdr-core says so, and working when its
+  reported state is `working` or it has reported none yet. Busy is load
+  per core over `maxLoadPerCore`, or working + starting at
+  `maxWorkingAgents`, or live + starting at `maxLiveAgents`. Hosts are
+  ranked by `utilization` (the fullest of those three as a share of the
+  host's own limits), then fewest committed sessions, then name.
+  The New Worktree dialog (Blank mode, Git repositories, a
   connected host) carries a `PlaceState`: Automatic, This Mac, or a host.
-  `measure_place` reads this Mac's load (`getloadavg`) and each host's
-  (`LOAD_SCRIPT` over `machine.exec`), with the count of agents whose
-  status is `working` on each. Automatic is `placement::choose`: here
-  unless this Mac is over a limit and a host with `takesWork` is under
-  both, then the one with the least load for each core.
-  `host_worktree_request` is what `submit_dialog` consults first.
+  `measure_place` takes a `tempest_control::placement::snapshot` of this
+  Mac and every connected host, with the reservations on file counted, for
+  the hint. Submitting first calls `decide_place`, which runs `place` off
+  the main thread against the hosts that take work and stores the result
+  in `PlaceState::decided`, then submits again; `host_worktree_request`
+  follows `decided`. A failed creation lets the reservation go
+  (`fail_dialog` → `forget_dialog_placement`), so submitting again decides
+  afresh.
+- **From the command line.** `Control::create_worktree` places plain new
+  worktrees of Git repositories (`place`: auto, here, or a host's name)
+  with `place_new_worktree`, which measures the hosts only when this Mac is
+  busy. A host is a candidate only if it is connected, takes work, and
+  keeps a clone of the repository (`HostFolders::repo_for`: linked to it,
+  or with the same remote) — the command line reads `hosts.json` but never
+  writes it, since the app holds it in memory and would overwrite it, so
+  it clones nothing. The worktree is made with `start_worktree` through
+  `HcRunner`; the app finds it on its next `sync_host_repos` of that
+  repository, and adopts the agent's terminal when it appears
+  (`adopt_created`). `Control::launch` sends an `ssh://` worktree to
+  `launch_on_machine`, which prepares the command as the app does and
+  runs it with `RunParams::on`.
+- **Fan-out.** `ContestantPlacer` (control) places each contestant in turn
+  with a reservation, so a run spreads over this Mac and the hosts. A host
+  qualifies only if it keeps a clone (`repo_for`) that has, or can fetch,
+  the run's base commit (`ensure_commit`, memoized per host); the
+  contestant is then made by `create_worktree_at_commit` (a new branch at
+  that exact commit, `--no-track`), and its prepare script runs there.
+  Otherwise it stays here. Both the dialog and `fan_out_agents` use it. A
+  host contestant has no `WorktreeIdentity`: its path is its `ssh://`
+  path. In the Agent Runs view its numbers come from `changes_since`
+  (numstat, untracked files and their lines, status, by the host's git);
+  Agent and Diff work, Open PR and the side-by-side file compare do not.
+  Keep checks a host contestant by finding it in its host's
+  `git worktree list` at its path on its branch (`WinnerIdentity::Host`),
+  counts its agents there as busy (`is_worktree_agent_busy` with host
+  addresses), asks once for all losers on hosts (`delete_host_losers`),
+  removes them with `remove_worktree`, and then goes on to the local
+  losers' Archive dialogs as before.
 
 ## Files, editor and Git over herdr-core
 
@@ -540,9 +591,12 @@ over the line, scripts and pull requests for host folders, moving a session
 between machines, detecting a dev server's port automatically from terminal
 output, history and AI Context for host sessions.
 
-Of worktrees on hosts and placement, which are built: the command line and
-the MCP tools still make worktrees on this Mac only (`create_worktree`,
-`list_worktrees`, `launch_agent` from the Mac do not know host worktrees),
-as do From Issue, From PR, fan-out runs and Scheduled Work; `.worktreeinclude`
+Of worktrees on hosts and placement, which are built: `list_worktrees` does
+not list host worktrees, the command line does not clone a repository onto
+a host, and From Issue, From PR and Scheduled Work make worktrees on this
+Mac only; `.worktreeinclude`
 and archive scripts are not run on a host; titles, hiding and the Worktree
 Manager do not cover host worktrees; Jujutsu repositories are not placed.
+Fan-out contestants on hosts cannot open a pull request from Agent Runs,
+are left out of the side-by-side file compare, and are not archived (no
+archive script, no archive lock) but deleted.

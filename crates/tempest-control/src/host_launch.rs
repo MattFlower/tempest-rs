@@ -1,0 +1,540 @@
+//! Preparing a coding agent's launch on an SSH host: the helpers there,
+//! the hooks and MCP configuration written for it, a resumed session's
+//! check, and the Keychain variables sent only where the user allowed.
+//!
+//! Shared by the app (a tab opened in a host folder) and the `tempest`
+//! command line on this Mac (an agent started in a worktree placed on a
+//! host).
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use tempest_core::hosts;
+use tempest_hc::{HcClient, HcError};
+
+/// Timeout for quick filesystem steps on the host.
+const FS_TIMEOUT: Duration = Duration::from_secs(20);
+/// Timeout for probing Codex hook trust on a remote host.
+const CODEX_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Probe a connected SSH host (read-only) for OS/arch, `$HOME`, and installed
+/// `tempest` / `tempest-hook` versions. Installs nothing.
+pub fn probe_host_helpers(
+    client: &HcClient,
+    machine: &str,
+    expected_version: &str,
+) -> Result<tempest_core::host_helpers::HostHelpersStatus, String> {
+    let out = client
+        .exec_argv(
+            Some(machine),
+            &["/bin/sh", "-c", tempest_core::host_helpers::PROBE_HOST_HELPERS_SCRIPT],
+            None,
+            &BTreeMap::new(),
+            None,
+            FS_TIMEOUT,
+        )
+        .map_err(|error| hc_error(machine, error))?;
+    if out.timed_out {
+        return Err(format!("Checking Tempest helpers on {machine} timed out."));
+    }
+    if !out.succeeded() {
+        let reason = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        return Err(if reason.is_empty() {
+            format!("Could not check Tempest helpers on {machine}.")
+        } else {
+            reason
+        });
+    }
+    tempest_core::host_helpers::parse_probe_output(
+        &String::from_utf8_lossy(&out.stdout),
+        expected_version,
+    )
+}
+
+fn hc_error(machine: &str, error: HcError) -> String {
+    match error.kind() {
+        Some("unavailable") => format!("{machine} is out of reach."),
+        Some("machine_unknown") => format!("{machine} is no longer one of the hosts."),
+        Some("not_found") => "Not found".to_owned(),
+        Some("not_text") => "This file is not text.".to_owned(),
+        _ => error.to_string(),
+    }
+}
+
+static CODEX_HOST_TRUST_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<
+        std::collections::HashMap<(String, String), tempest_core::agents::CodexHookTrust>,
+    >,
+> = std::sync::OnceLock::new();
+
+/// Clear cached Codex hook trust hashes for `machine` (e.g. after updating helpers).
+pub fn clear_codex_host_trust_cache(machine: &str) {
+    if let Some(cache) = CODEX_HOST_TRUST_CACHE.get() {
+        cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|(m, _), _| m != machine);
+    }
+}
+
+/// Inputs for preparing a coding agent launch on an SSH host off the main thread.
+pub struct HostAgentLaunchRequest<'a> {
+    pub machine: &'a str,
+    pub remote_folder: &'a str,
+    pub remote_cwd: &'a str,
+    pub worktree_path: &'a str,
+    pub folder_name: &'a str,
+    pub terminal_id: &'a str,
+    pub kind: &'a str,
+    pub resume: bool,
+    pub session_id: Option<&'a str>,
+    pub prompt: Option<&'a str>,
+    pub config: &'a tempest_core::config::AppConfig,
+    /// Explicit per-host opt-in from `HostFolders::forward_keys(machine)`.
+    pub forward_keys: bool,
+    /// Keychain store, consulted *only* when `forward_keys` is true.
+    pub secrets: Option<&'a dyn tempest_core::secrets::SecretStore>,
+    /// Cached helper status if already probed; when `None`, probes now.
+    pub known_helpers: Option<tempest_core::host_helpers::HostHelpersStatus>,
+}
+
+/// Result of preparing a coding agent launch on an SSH host.
+pub struct PreparedHostAgent {
+    pub command: tempest_core::agents::AgentCommand,
+    /// Fresh helper probe result, when this launch probed the host.
+    pub probed_helpers: Option<tempest_core::host_helpers::HostHelpersStatus>,
+}
+
+fn write_remote_private_file(
+    client: &HcClient,
+    machine: &str,
+    dir: &str,
+    name: &str,
+    contents: &str,
+) -> Result<String, String> {
+    let out = client
+        .exec_argv(
+            Some(machine),
+            &["/bin/sh", "-c", hosts::REMOTE_WRITE_PRIVATE_FILE_SCRIPT, "_", dir, name],
+            None,
+            &BTreeMap::new(),
+            Some(contents.as_bytes()),
+            FS_TIMEOUT,
+        )
+        .map_err(|error| hc_error(machine, error))?;
+    if !out.succeeded() {
+        let reason = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        return Err(if reason.is_empty() {
+            format!("Could not write {name} on {machine}")
+        } else {
+            reason
+        });
+    }
+    Ok(format!("{}/{name}", dir.trim_end_matches('/')))
+}
+
+fn remote_session_exists(
+    client: &HcClient,
+    machine: &str,
+    kind: &str,
+    session_id: &str,
+    remote_cwd: &str,
+) -> Result<bool, String> {
+    let (script, args): (&str, Vec<String>) = match kind {
+        "claude" => (
+            hosts::REMOTE_CLAUDE_SESSION_EXISTS_SCRIPT,
+            vec![session_id.to_owned(), tempest_core::agents::claude_project_dir_name(remote_cwd)],
+        ),
+        "antigravity" => (hosts::REMOTE_AGY_SESSION_EXISTS_SCRIPT, vec![session_id.to_owned()]),
+        "pi" => (hosts::REMOTE_FILE_EXISTS_SCRIPT, vec![session_id.to_owned()]),
+        "codex" => (hosts::REMOTE_CODEX_SESSION_EXISTS_SCRIPT, vec![session_id.to_owned()]),
+        _ => return Ok(false),
+    };
+    let mut argv = vec!["/bin/sh", "-c", script, "_"];
+    for arg in &args {
+        argv.push(arg.as_str());
+    }
+    let out = client
+        .exec_argv(Some(machine), &argv, None, &BTreeMap::new(), None, FS_TIMEOUT)
+        .map_err(|error| hc_error(machine, error))?;
+    if out.succeeded() {
+        Ok(true)
+    } else if !out.timed_out && out.code == Some(1) {
+        Ok(false)
+    } else {
+        let detail = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        Err(if out.timed_out {
+            format!("Session check timed out on {machine}")
+        } else if detail.is_empty() {
+            format!("Session check failed on {machine} (exit {:?})", out.code)
+        } else {
+            detail
+        })
+    }
+}
+
+fn probe_remote_codex_trust(
+    client: &HcClient,
+    machine: &str,
+    hooks_toml: &str,
+    remote_cwd: &str,
+) -> Option<tempest_core::agents::CodexHookTrust> {
+    let cache = CODEX_HOST_TRUST_CACHE.get_or_init(Default::default);
+    let key = (machine.to_owned(), hooks_toml.to_owned());
+    if let Some(found) = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&key) {
+        return Some(found.clone());
+    }
+    let (carried, req) = hosts::codex_probe_inputs(hooks_toml, remote_cwd);
+    let out = client
+        .exec_argv(
+            Some(machine),
+            &["/bin/sh", "-c", hosts::REMOTE_CODEX_PROBE_SCRIPT, "_", remote_cwd, &carried, &req],
+            None,
+            &BTreeMap::new(),
+            None,
+            CODEX_PROBE_TIMEOUT,
+        )
+        .ok()?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let trust = stdout.lines().find_map(|line| {
+        let message: serde_json::Value = serde_json::from_str(line).ok()?;
+        (message["id"] == 2)
+            .then(|| tempest_core::agents::parse_hooks_list_trust(&message))
+            .flatten()
+    })?;
+    cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(key, trust.clone());
+    Some(trust)
+}
+
+/// Prepare a coding agent launch on an SSH host: probe helpers if needed,
+/// inject hooks and MCP config when matching helpers are installed, check
+/// remote session existence for resume, and attach Keychain env vars *only*
+/// when the user opted in for this host.
+pub fn prepare_host_agent_launch(
+    client: &HcClient,
+    req: &HostAgentLaunchRequest<'_>,
+) -> Result<PreparedHostAgent, String> {
+    prepare_host_agent_launch_with(client, req, &HostAgentOptions::default())
+}
+
+/// What a launch from the command line may ask of the agent beyond what
+/// a tab opened in the app does.
+#[derive(Clone, Debug, Default)]
+pub struct HostAgentOptions<'a> {
+    pub model: Option<&'a str>,
+    pub effort: Option<&'a str>,
+    pub plan_mode: bool,
+}
+
+/// [`prepare_host_agent_launch`], with a model, effort or plan mode.
+pub fn prepare_host_agent_launch_with(
+    client: &HcClient,
+    req: &HostAgentLaunchRequest<'_>,
+    options: &HostAgentOptions<'_>,
+) -> Result<PreparedHostAgent, String> {
+    use std::path::Path;
+    use tempest_core::agents::{
+        AgentCommand, GIVEN_ENV_NAMES, HOST_AGENT_ARGS_ENV, HOST_FOLDER_ENV, HOST_MACHINE_ENV,
+        HostAgentArgs, MCP_TOOLS_ENV, PI_EXTENSION, antigravity_hooks_json, claude_hook_settings,
+        codex_args_override_hooks, codex_hooks_toml, codex_mcp_server_toml, mcp_servers_json,
+        short_hash, terminal_context_env,
+    };
+    use tempest_core::config::McpToolConfig;
+    use tempest_core::host_helpers::{
+        HostHelperPaths, HostHelpersStatus, validate_remote_session_id,
+    };
+    use tempest_core::hosts::{HostAgentInjection, HostAgentSpec, host_agent_command};
+
+    let configured: &[String] = match req.kind {
+        "claude" => &req.config.claude_args,
+        "codex" => req.config.codex_args.as_deref().unwrap_or(&[]),
+        "pi" => req.config.pi_args.as_deref().unwrap_or(&[]),
+        "antigravity" => req.config.antigravity_args.as_deref().unwrap_or(&[]),
+        other => return Err(format!("Unsupported host agent kind: {other}")),
+    };
+
+    let mut probed_helpers = None;
+    let helpers_status = match req.known_helpers.clone() {
+        Some(status) => Some(status),
+        None => match probe_host_helpers(client, req.machine, env!("CARGO_PKG_VERSION")) {
+            Ok(status) => {
+                probed_helpers = Some(status.clone());
+                Some(status)
+            }
+            Err(_) => None,
+        },
+    };
+
+    let mut env = terminal_context_env(req.terminal_id, req.worktree_path, None, None, req.kind);
+    env.insert("TEMPEST_WORKTREE_NAME".to_owned(), req.folder_name.to_owned());
+    env.insert("TEMPEST_WORKSPACE_NAME".to_owned(), req.folder_name.to_owned());
+    env.insert(HOST_MACHINE_ENV.to_owned(), req.machine.to_owned());
+    env.insert(HOST_FOLDER_ENV.to_owned(), req.remote_folder.to_owned());
+    let resolved_mcp = McpToolConfig::resolved(req.config.mcp_tools.as_ref());
+    if let Ok(text) = serde_json::to_string(&resolved_mcp) {
+        env.insert(MCP_TOOLS_ENV.to_owned(), text);
+    }
+    if let Ok(text) = serde_json::to_string(&HostAgentArgs::from_config(req.config)) {
+        env.insert(HOST_AGENT_ARGS_ENV.to_owned(), text);
+    }
+    env.extend([
+        ("TERM".to_owned(), "xterm-256color".to_owned()),
+        ("COLORTERM".to_owned(), "truecolor".to_owned()),
+        ("TERM_PROGRAM".to_owned(), "tempest".to_owned()),
+        ("TERM_PROGRAM_VERSION".to_owned(), env!("CARGO_PKG_VERSION").to_owned()),
+    ]);
+
+    // Forward Keychain variables ONLY when the user explicitly opted in for this host.
+    if req.forward_keys
+        && let Some(secrets) = req.secrets
+    {
+        let names = match req.kind {
+            "claude" => req.config.claude_env_var_names.as_deref(),
+            "codex" => req.config.codex_env_var_names.as_deref(),
+            "pi" => req.config.pi_env_var_names.as_deref(),
+            "antigravity" => req.config.antigravity_env_var_names.as_deref(),
+            _ => None,
+        };
+        if let Some(names) = names {
+            let mut sent = Vec::new();
+            for name in names {
+                if let Ok(Some(value)) = secrets.get(name) {
+                    env.insert(name.clone(), value);
+                    sent.push(name.as_str());
+                }
+            }
+            if !sent.is_empty() {
+                env.insert(GIVEN_ENV_NAMES.to_owned(), sent.join(","));
+            }
+        }
+    }
+
+    // Preserve exact-session vs generic-continue semantics:
+    // - If a specific saved `session_id` was requested, verify it exists on the
+    //   host; if confirmed missing (or invalid), start a fresh session rather
+    //   than silently resuming a different conversation with `-c`/`--continue`.
+    // - If checking the remote session fails due to a transient transport or
+    //   probe error, surface that error instead of opening the wrong session.
+    let (effective_resume, valid_session) = match req.session_id {
+        Some(raw) => match validate_remote_session_id(req.kind, raw) {
+            Some(id) => {
+                if remote_session_exists(client, req.machine, req.kind, &id, req.remote_cwd)? {
+                    (true, Some(id))
+                } else {
+                    (false, None)
+                }
+            }
+            None => (false, None),
+        },
+        None => (req.resume, None),
+    };
+
+    let mcp_enabled = McpToolConfig::any_enabled(req.config.mcp_tools.as_ref());
+    let mut injection = HostAgentInjection::default();
+    let mut hooks_active = false;
+    let mut hooks_disabled_reason = None;
+    let mut mcp_active = false;
+
+    match helpers_status {
+        Some(HostHelpersStatus::Ready { ref home, .. }) => {
+            if let Some(paths) = HostHelperPaths::from_home(home) {
+                let hook_bin = paths.tempest_hook();
+                let tempest_bin = paths.tempest();
+                let runtime_dir = paths.runtime_dir();
+                injection.bin_dir = Some(paths.bin_dir());
+
+                match req.kind {
+                    "claude" => {
+                        let settings_val = claude_hook_settings(Path::new(&hook_bin));
+                        let settings_text =
+                            serde_json::to_string_pretty(&settings_val).unwrap_or_default();
+                        let settings_name =
+                            format!("settings-{}.json", &short_hash(&settings_text)[..12]);
+                        match write_remote_private_file(
+                            client,
+                            req.machine,
+                            &runtime_dir,
+                            &settings_name,
+                            &settings_text,
+                        ) {
+                            Ok(path) => {
+                                injection.claude_settings = Some(path);
+                                hooks_active = true;
+                            }
+                            Err(err) => {
+                                hooks_disabled_reason =
+                                    Some(format!("Failed to write Claude hooks on host: {err}"));
+                            }
+                        }
+                        if mcp_enabled {
+                            let mcp_text = mcp_servers_json(Path::new(&tempest_bin));
+                            let mcp_name = format!("mcp-{}.json", &short_hash(&mcp_text)[..12]);
+                            if let Ok(path) = write_remote_private_file(
+                                client,
+                                req.machine,
+                                &runtime_dir,
+                                &mcp_name,
+                                &mcp_text,
+                            ) {
+                                injection.claude_mcp_config = Some(path);
+                                mcp_active = true;
+                            }
+                        }
+                    }
+                    "codex" => {
+                        let untrusted_toml = codex_hooks_toml(Path::new(&hook_bin), None);
+                        let trust = probe_remote_codex_trust(
+                            client,
+                            req.machine,
+                            &untrusted_toml,
+                            req.remote_cwd,
+                        );
+                        if trust.is_some() && mcp_enabled {
+                            injection.codex_mcp_toml =
+                                Some(codex_mcp_server_toml(Path::new(&tempest_bin)));
+                            mcp_active = true;
+                        }
+                        if codex_args_override_hooks(configured) {
+                            hooks_disabled_reason =
+                                Some("codexArgs overrides Codex hooks".to_owned());
+                        } else if let Some(trust) = trust {
+                            injection.codex_hooks_toml =
+                                Some(codex_hooks_toml(Path::new(&hook_bin), Some(&trust)));
+                            hooks_active = true;
+                        } else {
+                            hooks_disabled_reason = Some(
+                                "Codex on host did not report hook trust hashes (older Codex CLI or hook probe failed)"
+                                    .to_owned(),
+                            );
+                        }
+                    }
+                    "antigravity" => {
+                        let canonical_cwd = client
+                            .exec_argv(
+                                Some(req.machine),
+                                &[
+                                    "/bin/sh",
+                                    "-c",
+                                    hosts::REMOTE_CANONICAL_DIR_SCRIPT,
+                                    "_",
+                                    req.remote_cwd,
+                                ],
+                                None,
+                                &BTreeMap::new(),
+                                None,
+                                FS_TIMEOUT,
+                            )
+                            .ok()
+                            .filter(|out| out.succeeded())
+                            .map(|out| out.text())
+                            .filter(|p| !p.is_empty())
+                            .unwrap_or_else(|| req.remote_cwd.to_owned());
+
+                        let hooks_json = antigravity_hooks_json(Path::new(&hook_bin));
+                        let mcp_json = if mcp_enabled {
+                            mcp_servers_json(Path::new(&tempest_bin))
+                        } else {
+                            r#"{"mcpServers":{}}"#.to_owned()
+                        };
+                        match client.exec_argv(
+                            Some(req.machine),
+                            &[
+                                "/bin/sh",
+                                "-c",
+                                hosts::REMOTE_AGY_INJECT_SCRIPT,
+                                "_",
+                                req.remote_cwd,
+                                &canonical_cwd,
+                                &hooks_json,
+                                &mcp_json,
+                            ],
+                            None,
+                            &BTreeMap::new(),
+                            None,
+                            FS_TIMEOUT,
+                        ) {
+                            Ok(out) if out.succeeded() => {
+                                let add_dir = out.text();
+                                if add_dir.starts_with('/') {
+                                    injection.antigravity_add_dir = Some(add_dir);
+                                    hooks_active = true;
+                                    mcp_active = mcp_enabled;
+                                } else {
+                                    hooks_disabled_reason = Some(format!(
+                                        "Unexpected Antigravity hook directory returned by {}",
+                                        req.machine
+                                    ));
+                                }
+                            }
+                            Ok(out) if out.code == Some(43) => {
+                                hooks_disabled_reason = Some(
+                                    "Antigravity hook directory sorts before host folder; hooks were not injected"
+                                        .to_owned(),
+                                );
+                            }
+                            _ => {
+                                hooks_disabled_reason = Some(format!(
+                                    "Failed to write Antigravity hook directory on {}",
+                                    req.machine
+                                ));
+                            }
+                        }
+                    }
+                    "pi" => {
+                        if let Ok(ext_path) = write_remote_private_file(
+                            client,
+                            req.machine,
+                            &runtime_dir,
+                            "pi-tempest-extension.ts",
+                            PI_EXTENSION,
+                        ) {
+                            injection.pi_extension = Some(ext_path);
+                            env.insert("TEMPEST_HOOK".to_owned(), hook_bin);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Some(HostHelpersStatus::VersionMismatch { ref expected, .. }) => {
+            let found = helpers_status
+                .as_ref()
+                .and_then(HostHelpersStatus::installed_summary)
+                .unwrap_or_else(|| "unknown".to_owned());
+            hooks_disabled_reason = Some(format!(
+                "Tempest helpers on {} are {found} (this app is {expected})",
+                req.machine
+            ));
+        }
+        Some(HostHelpersStatus::Unsupported { ref os, ref arch, .. }) => {
+            hooks_disabled_reason = Some(format!(
+                "Tempest helpers are not available for {os}/{arch} on {}",
+                req.machine
+            ));
+        }
+        Some(HostHelpersStatus::Missing { .. }) | None => {
+            hooks_disabled_reason =
+                Some(format!("Tempest helpers are not installed on {}", req.machine));
+        }
+    }
+
+    let has_injection = injection != HostAgentInjection::default();
+    let command = host_agent_command(&HostAgentSpec {
+        kind: req.kind,
+        resume: effective_resume,
+        session_id: valid_session.as_deref(),
+        plan_mode: options.plan_mode,
+        configured,
+        folder: Some(req.remote_cwd),
+        model: options.model,
+        effort: options.effort,
+        prompt: req.prompt,
+        injection: has_injection.then_some(&injection),
+    })
+    .ok_or_else(|| format!("Could not build host command for {}", req.kind))?;
+
+    Ok(PreparedHostAgent {
+        command: AgentCommand { command, env, hooks_active, hooks_disabled_reason, mcp_active },
+        probed_helpers,
+    })
+}

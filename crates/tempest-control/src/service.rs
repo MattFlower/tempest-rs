@@ -2622,6 +2622,7 @@ impl Control {
             resume: false,
             session_id: None,
             require_exact_session: false,
+            expected_session_sha256: None,
             prompt: prompt.as_deref(),
             config: &config,
             forward_keys,

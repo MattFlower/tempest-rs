@@ -178,6 +178,26 @@ impl BoundHcRunner {
     }
 }
 
+/// Explicit opt-in hand-off fallback preserved when an exact-resume pre-launch probe or
+/// host launch fails. Never triggers automatically: the user must click "Continue with
+/// Hand-off Prompt", which re-verifies host identity and starts a fresh agent clearly
+/// recorded as a hand-off (never exact resume).
+#[derive(Clone, Debug)]
+pub(super) struct FailedExactResumeFallback {
+    pub(super) local_worktree: String,
+    pub(super) local_repo: String,
+    pub(super) host_worktree: String,
+    pub(super) binding: HostTargetBinding,
+    pub(super) branch: String,
+    pub(super) agent_kind: PaneTabKind,
+    pub(super) agent_name: &'static str,
+    pub(super) local_agent_terminal_id: Option<String>,
+    pub(super) local_agent_session: Option<String>,
+    pub(super) local_agent_turn: Option<u64>,
+    pub(super) handoff_prompt: String,
+    pub(super) warnings: Vec<String>,
+}
+
 /// In-flight handover waiting for positive provider startup/readiness (or explicit confirmation
 /// on hookless launches) before stopping the local agent in the source worktree.
 #[derive(Clone, Debug)]
@@ -190,6 +210,7 @@ pub(super) struct PendingMoveHandover {
     /// Original pinned host binding verified through launch preparation, dispatch, and readiness.
     pub(super) binding: HostTargetBinding,
     pub(super) branch: String,
+    pub(super) agent_kind: PaneTabKind,
     pub(super) agent_name: &'static str,
     pub(super) local_agent_terminal_id: Option<String>,
     pub(super) local_agent_session: Option<String>,
@@ -203,6 +224,12 @@ pub(super) struct PendingMoveHandover {
     /// True when this handover used opt-in exact resume and MUST fail closed if the uploaded
     /// session is missing on the host (never silently downgrading to a fresh session).
     pub(super) require_exact_session: bool,
+    /// Post-rewrite SHA-256 of the uploaded transcript verified by the FD-bound strict probe
+    /// right before launching the remote agent.
+    pub(super) expected_session_sha256: Option<String>,
+    /// Pre-built hand-off prompt offered ONLY if the user explicitly clicks "Continue with
+    /// Hand-off Prompt" after an exact-resume probe or launch failure (never auto-sent).
+    pub(super) fallback_handoff_prompt: Option<String>,
     /// True when automatic local-agent stop was deferred (hookless host OR unverified/hookless
     /// local agent), exposing an explicit "Stop Local Agent" action tied to this terminal ID.
     pub(super) awaiting_confirmation: bool,
@@ -270,6 +297,11 @@ impl MoveToHostDialogState {
     pub(super) fn selected_candidate(&self) -> Option<&HostCandidate> {
         let machine = self.selected_machine.as_deref()?;
         self.candidates.iter().find(|c| c.machine == machine)
+    }
+
+    /// Reason `python3` 3.6+ is unavailable on the selected host (greys out exact resume).
+    pub(super) fn python3_unavailable_reason(&self) -> Option<&str> {
+        self.host_inspect.as_ref()?.python3_unavailable_reason.as_deref()
     }
 
     /// Disclosed destination transcript path on the selected host (uses an existing host
@@ -423,9 +455,10 @@ fn inspect_local_agent(
                 if let Some(snap) =
                     move_to_host::find_local_claude_transcript(&claude_dir, local_worktree, sid)
                 {
-                    if let Ok(msgs) = tempest_history::claude::parse_file(&snap.path) {
-                        (last_user, last_assistant) = last_user_and_assistant(&msgs);
-                    }
+                    // Parse hand-off excerpts strictly from the verified snapshot bytes (never
+                    // reopening the pathname on disk, preventing TOCTOU substitution or FIFO hangs).
+                    let msgs = tempest_history::claude::parse_text(&snap.text);
+                    (last_user, last_assistant) = last_user_and_assistant(&msgs);
                     exact_resume = Some(ExactResumeOffer {
                         session_id: sid.to_owned(),
                         expected_root: claude_dir.join("projects"),
@@ -442,9 +475,8 @@ fn inspect_local_agent(
                     local_worktree,
                     Path::new(sid),
                 ) {
-                    if let Ok(msgs) = tempest_history::pi::parse_file(&snap.path) {
-                        (last_user, last_assistant) = last_user_and_assistant(&msgs);
-                    }
+                    let msgs = tempest_history::pi::parse_text(&snap.text);
+                    (last_user, last_assistant) = last_user_and_assistant(&msgs);
                     exact_resume = Some(ExactResumeOffer {
                         session_id: sid.to_owned(),
                         expected_root: pi_sessions,
@@ -520,7 +552,9 @@ struct MoveExecutionOutcome {
     local_agent_session: Option<String>,
     local_agent_turn: Option<u64>,
     exact_session_id: Option<String>,
+    expected_session_sha256: Option<String>,
     handoff_prompt: Option<String>,
+    fallback_handoff_prompt: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -696,8 +730,9 @@ impl AppCore {
             return Err("Invalid host worktree path.".to_owned());
         };
 
-        // Git & prepare succeeded on this exact host target: clear its recovery record.
+        // Git & prepare succeeded on this exact host target: clear its recovery & stale fallback.
         self.move_recovery.remove(&MoveRecoveryKey::new(local_worktree_path, &outcome.binding));
+        self.failed_exact_resume_fallbacks.remove(local_worktree_path);
 
         let agent_carry_tag = match (&outcome.agent_kind, &outcome.exact_session_id) {
             (Some(_), Some(_)) => Some("exact_resume".to_owned()),
@@ -793,6 +828,7 @@ impl AppCore {
                 host_worktree: host_wt_path.clone(),
                 binding: outcome.binding.clone(),
                 branch: outcome.push.branch.clone(),
+                agent_kind: kind,
                 agent_name,
                 local_agent_terminal_id: outcome.local_agent_terminal_id.clone(),
                 local_agent_session: outcome.local_agent_session.clone(),
@@ -802,6 +838,8 @@ impl AppCore {
                 expect_hooks,
                 started: false,
                 require_exact_session: outcome.exact_session_id.is_some(),
+                expected_session_sha256: outcome.expected_session_sha256.clone(),
+                fallback_handoff_prompt: outcome.fallback_handoff_prompt.clone(),
                 awaiting_confirmation: false,
             };
 
@@ -1133,8 +1171,48 @@ impl AppCore {
         };
         self.first_prompts.remove(&(worktree_path.to_owned(), terminal_id.to_owned()));
         self.release_move_in_flight(&handover.local_worktree, &handover.move_id);
+
+        // If an opt-in exact resume failed at pre-launch probe or launch, NEVER leave the
+        // moved record claiming `exact_resume`; clear `agent_carry` and expose an explicit
+        // user-chosen "Continue with Hand-off Prompt" button (leaving the local agent intact).
+        let mut offered_fallback = false;
+        if handover.require_exact_session {
+            if let Some(mut rec) = self.moved_worktrees.get(&handover.local_worktree).cloned()
+                && rec.host_worktree_path().as_deref() == Some(handover.host_worktree.as_str())
+                && rec.agent_carry.as_deref() == Some("exact_resume")
+            {
+                rec.agent_carry = None;
+                self.moved_worktrees.set(rec);
+                self.save_moved_worktrees(cx);
+            }
+            if let Some(prompt) = handover.fallback_handoff_prompt.clone() {
+                self.failed_exact_resume_fallbacks.insert(
+                    handover.local_worktree.clone(),
+                    FailedExactResumeFallback {
+                        local_worktree: handover.local_worktree.clone(),
+                        local_repo: handover.local_repo.clone(),
+                        host_worktree: handover.host_worktree.clone(),
+                        binding: handover.binding.clone(),
+                        branch: handover.branch.clone(),
+                        agent_kind: handover.agent_kind,
+                        agent_name: handover.agent_name,
+                        local_agent_terminal_id: handover.local_agent_terminal_id.clone(),
+                        local_agent_session: handover.local_agent_session.clone(),
+                        local_agent_turn: handover.local_agent_turn,
+                        handoff_prompt: prompt,
+                        warnings: handover.warnings.clone(),
+                    },
+                );
+                offered_fallback = true;
+            }
+        }
+        let fallback_hint = if offered_fallback {
+            " Click 'Continue with Hand-off Prompt' in the toolbar to start a fresh agent with a hand-off prompt instead."
+        } else {
+            ""
+        };
         let mut msg = format!(
-            "Branch '{}' was pushed and created on {}, but starting the host agent failed: {reason}. Your local worktree and local agent were left running.",
+            "Branch '{}' was pushed and created on {}, but starting the host agent failed: {reason}. Your local worktree and local agent were left running.{fallback_hint}",
             handover.branch, handover.binding.machine
         );
         if !handover.warnings.is_empty() {
@@ -1143,6 +1221,24 @@ impl AppCore {
         }
         self.show_notice(msg, cx);
         cx.notify();
+    }
+
+    /// Return `(local_worktree_key, tooltip)` when `worktree_path` (either the host worktree or
+    /// its source local worktree) has an explicit hand-off fallback available after a failed
+    /// exact-resume probe or launch.
+    pub(super) fn failed_exact_resume_fallback_for(
+        &self,
+        worktree_path: &str,
+    ) -> Option<(String, String)> {
+        let fb = self
+            .failed_exact_resume_fallbacks
+            .values()
+            .find(|f| f.host_worktree == worktree_path || f.local_worktree == worktree_path)?;
+        let tip = format!(
+            "Exact resume failed; start a fresh {} on {} with a hand-off prompt instead (local agent stays running until confirmed)",
+            fb.agent_name, fb.binding.machine
+        );
+        Some((fb.local_worktree.clone(), tip))
     }
 }
 
@@ -1658,7 +1754,10 @@ impl AppView {
                     cx,
                 );
             };
-            let approved_transcript_dest = if state.copy_transcript {
+            let copy_transcript = state.copy_transcript
+                && state.agent_offer.exact_resume.is_some()
+                && state.python3_unavailable_reason().is_none();
+            let approved_transcript_dest = if copy_transcript {
                 let (live_kind, live_term, live_sid, _) =
                     self.pick_local_agent(&state.worktree.path, cx);
                 let same_agent = live_kind == state.agent_offer.kind
@@ -1707,7 +1806,7 @@ impl AppView {
                 approved_transcript_dest,
                 prev_transcript_artifact,
                 approved_wip,
-                state.copy_transcript,
+                copy_transcript,
                 retry_run_prepare,
                 state.agent_offer.clone(),
                 local.recent_commits,
@@ -1768,22 +1867,27 @@ impl AppView {
                     }
 
                     // Clean up any leftover partial temporary transcript from an interrupted
-                    // earlier attempt on this exact host target before proceeding.
-                    if let Some(prev_art) = &prev_transcript_artifact {
-                        let cleanup_art = if copy_transcript {
-                            // Keep an uncertain exact-SHA final file if retrying with exact resume
-                            // (idempotent retry will verify it); still remove any stale temp file.
-                            RemoteTranscriptArtifact {
-                                final_uncertain: false,
-                                ..prev_art.clone()
-                            }
-                        } else {
-                            prev_art.clone()
-                        };
-                        let _ = move_to_host::cleanup_remote_transcript_artifact(
-                            &runner,
-                            &cleanup_art,
-                        );
+                    // earlier attempt on this exact host target before proceeding. Fail closed on
+                    // cleanup failure so recovery is preserved instead of stranding staging data.
+                    if let Some(prev_art) = &prev_transcript_artifact
+                        && prev_art.staged_temp_name.is_some()
+                        && let Err(err) =
+                            move_to_host::cleanup_remote_transcript_artifact(&runner, prev_art)
+                    {
+                        return Err(Box::new(MoveStepError {
+                            message: format!(
+                                "Could not clean up previous partial transcript on {}: {err}",
+                                binding.machine
+                            ),
+                            created_wip_commit: false,
+                            pushed_branch: None,
+                            created_host_worktree: None,
+                            prepare_incomplete: false,
+                            wip_drifted: false,
+                            transcript_drifted: false,
+                            copied_transcript: None,
+                            transcript_artifact: Some(prev_art.clone()),
+                        }));
                     }
 
                     let push = move_to_host::prepare_and_push_local(LocalPushParams {
@@ -1807,10 +1911,24 @@ impl AppView {
 
                     let mut copied_transcript_dest = None;
                     let mut exact_session_id = None;
+                    let mut expected_session_sha256 = None;
                     let mut handoff_prompt = None;
+                    let mut fallback_handoff_prompt = None;
 
                     if let Some(kind) = agent_offer.kind {
                         let kind_str = agent_kind_str(kind).unwrap_or("");
+                        let built_handoff = move_to_host::build_handoff_prompt(&HandoffContext {
+                            repo_name: repo.name.clone(),
+                            machine: binding.machine.clone(),
+                            branch: push.branch.clone(),
+                            commit: push.commit.clone(),
+                            remote: push.remote.clone(),
+                            created_wip_commit: push.created_wip_commit,
+                            previous_agent_kind: Some(agent_display_name(kind).to_owned()),
+                            last_user_request: agent_offer.last_user_request.clone(),
+                            last_assistant_summary: agent_offer.last_assistant_summary.clone(),
+                            recent_commits,
+                        });
                         if copy_transcript
                             && move_to_host::supports_exact_resume(kind_str)
                             && let Some(offer) = &agent_offer.exact_resume
@@ -1920,25 +2038,15 @@ impl AppView {
                                 )
                             })?;
                             copied_transcript_dest = Some(target.full_path.clone());
+                            expected_session_sha256 = Some(prepared.sha256);
+                            fallback_handoff_prompt = Some(built_handoff);
                             exact_session_id = Some(if kind == PaneTabKind::Pi {
                                 target.full_path
                             } else {
                                 offer.session_id.clone()
                             });
                         } else {
-                            let ctx = HandoffContext {
-                                repo_name: repo.name.clone(),
-                                machine: binding.machine.clone(),
-                                branch: push.branch.clone(),
-                                commit: push.commit.clone(),
-                                remote: push.remote.clone(),
-                                created_wip_commit: push.created_wip_commit,
-                                previous_agent_kind: Some(agent_display_name(kind).to_owned()),
-                                last_user_request: agent_offer.last_user_request.clone(),
-                                last_assistant_summary: agent_offer.last_assistant_summary.clone(),
-                                recent_commits,
-                            };
-                            handoff_prompt = Some(move_to_host::build_handoff_prompt(&ctx));
+                            handoff_prompt = Some(built_handoff);
                         }
                     }
 
@@ -1953,7 +2061,9 @@ impl AppView {
                         local_agent_session: agent_offer.session_id,
                         local_agent_turn: agent_offer.turn,
                         exact_session_id,
+                        expected_session_sha256,
                         handoff_prompt,
+                        fallback_handoff_prompt,
                     })
                 })
                 .await;
@@ -2112,7 +2222,8 @@ impl AppView {
                 return;
             };
             let created = recovery.created_host_worktree.clone();
-            let transcript_artifact = recovery.transcript_artifact.clone();
+            let transcript_artifact =
+                recovery.transcript_artifact.clone().filter(|art| art.staged_temp_name.is_some());
             if created.is_none() && transcript_artifact.is_none() {
                 return;
             }
@@ -2205,6 +2316,120 @@ impl AppView {
             });
         })
         .detach();
+    }
+
+    /// Explicitly continue with a fresh host agent + hand-off prompt after an exact-resume
+    /// pre-launch probe or launch failure (user-initiated button only; never automatic).
+    pub(super) fn continue_failed_exact_resume_with_handoff(
+        &mut self,
+        local_worktree_key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let launched = self.core.update(cx, |core, cx| -> Result<String, String> {
+            let Some(fb) = core.failed_exact_resume_fallbacks.get(local_worktree_key).cloned()
+            else {
+                return Err("No failed exact-resume handover is pending.".to_owned());
+            };
+            core.verify_move_host_binding(&fb.local_repo, &fb.binding)?;
+            let Some(move_id) = core.acquire_move_in_flight(&fb.local_worktree) else {
+                return Err(MoveBlocker::MoveAlreadyInFlight.message());
+            };
+            core.failed_exact_resume_fallbacks.remove(local_worktree_key);
+
+            if let Some(mut rec) = core.moved_worktrees.get(&fb.local_worktree).cloned()
+                && rec.host_worktree_path().as_deref() == Some(fb.host_worktree.as_str())
+            {
+                rec.agent_carry = Some("handoff".to_owned());
+                core.moved_worktrees.set(rec);
+                core.save_moved_worktrees(cx);
+            }
+
+            core.ensure_worktree_tree(&fb.host_worktree, cx);
+            let host_term_id = uuid::Uuid::new_v4().to_string();
+            let mut tab = PaneTab::new(fb.agent_kind, fb.agent_name);
+            tab.terminal_id = Some(host_term_id.clone());
+            tab.resume = false;
+            tab.session_id = None;
+            let carry_description =
+                format!("started a fresh {} with a hand-off prompt", fb.agent_name);
+            let expect_hooks = matches!(
+                core.host_helpers.get(&fb.binding.machine),
+                Some(HostHelperUiState::Status(HostHelpersStatus::Ready { .. }))
+            );
+            let handover = PendingMoveHandover {
+                move_id: move_id.clone(),
+                local_worktree: fb.local_worktree.clone(),
+                local_repo: fb.local_repo.clone(),
+                host_worktree: fb.host_worktree.clone(),
+                binding: fb.binding.clone(),
+                branch: fb.branch.clone(),
+                agent_kind: fb.agent_kind,
+                agent_name: fb.agent_name,
+                local_agent_terminal_id: fb.local_agent_terminal_id.clone(),
+                local_agent_session: fb.local_agent_session.clone(),
+                local_agent_turn: fb.local_agent_turn,
+                agent_carry_description: carry_description.clone(),
+                warnings: fb.warnings.clone(),
+                expect_hooks,
+                started: false,
+                require_exact_session: false,
+                expected_session_sha256: None,
+                fallback_handoff_prompt: None,
+                awaiting_confirmation: false,
+            };
+            core.first_prompts.insert((fb.host_worktree.clone(), host_term_id.clone()), fb.handoff_prompt);
+            // Retire any superseded earlier handovers for this source worktree.
+            let superseded: Vec<(String, String)> = core
+                .pending_move_handovers
+                .iter()
+                .filter(|(_, h)| h.local_worktree == fb.local_worktree)
+                .map(|(tid, h)| (tid.clone(), h.host_worktree.clone()))
+                .collect();
+            for (tid, wt) in superseded {
+                core.pending_move_handovers.remove(&tid);
+                core.first_prompts.remove(&(wt, tid));
+            }
+            core.pending_move_handovers.insert(host_term_id.clone(), handover);
+            core.latest_move_handover
+                .insert(fb.local_worktree.clone(), (move_id, Some(host_term_id)));
+            let tree = core.trees.get(&fb.host_worktree).cloned().unwrap_or_else(|| {
+                tempest_core::pane::PaneNode::Leaf(tempest_core::pane::Pane::new(Some(tab.clone())))
+            });
+            let updated = if tree.all_panes().iter().any(|p| p.tabs.iter().any(|t| t.id == tab.id))
+            {
+                tree
+            } else {
+                let pane_id = tree.all_panes()[0].id.clone();
+                tree.updating_pane(&pane_id, &|pane| {
+                    let mut pane = pane.clone();
+                    pane.selected_tab_id = Some(tab.id.clone());
+                    pane.tabs.push(tab.clone());
+                    pane
+                })
+            };
+            core.trees.insert(fb.host_worktree.clone(), updated);
+            core.save_tree(&fb.host_worktree, cx);
+            core.show_notice(
+                format!(
+                    "Starting a fresh {} on {} ({carry_description})… Your local agent stays running until confirmed.",
+                    fb.agent_name, fb.binding.machine
+                ),
+                cx,
+            );
+            cx.notify();
+            Ok(fb.host_worktree)
+        });
+        match launched {
+            Ok(host_wt) => {
+                self.select_worktree(&host_wt, window, cx);
+                cx.notify();
+            }
+            Err(err) => {
+                self.notice = Some(err);
+                cx.notify();
+            }
+        }
     }
 
     /// Jump from a local worktree marked as moved to its host folder.
@@ -2432,44 +2657,61 @@ impl AppView {
                         .child(state.agent_offer.handoff_reason.clone()),
                 );
             if let Some(offer) = &state.agent_offer.exact_resume {
-                let checked = state.copy_transcript;
+                let py_reason = state.python3_unavailable_reason().map(str::to_owned);
+                let checked = state.copy_transcript && py_reason.is_none();
                 let dest_note = state
                     .remote_transcript_dest()
                     .unwrap_or_else(|| "the agent's directory on the host".to_owned());
+                let file_name = offer
+                    .local_transcript
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("transcript.jsonl");
                 let size_str = format_bytes(offer.transcript_bytes);
                 let machine_name =
                     state.selected_machine.as_deref().unwrap_or("the host").to_owned();
-                agent_box = agent_box
-                    .child(
-                        Checkbox::new("move-copy-transcript")
-                            .debug_selector(|| "move-copy-transcript".to_owned())
-                            .checked(checked)
-                            .disabled(busy)
-                            .label(format!(
-                                "Copy transcript ({size_str}) to {machine_name} with 0600 permissions for exact resume"
-                            ))
-                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                if let Some(DialogState {
-                                    busy: false,
-                                    dialog: Dialog::MoveToHost(state),
-                                    error,
-                                    ..
-                                }) = &mut this.dialog
-                                {
-                                    state.copy_transcript = *checked;
-                                    *error = None;
-                                    cx.notify();
-                                }
-                            })),
-                    )
-                    .child(
+                agent_box = agent_box.child(
+                    Checkbox::new("move-copy-transcript")
+                        .debug_selector(|| "move-copy-transcript".to_owned())
+                        .checked(checked)
+                        .disabled(busy || py_reason.is_some())
+                        .label(format!(
+                            "Copy {file_name} ({size_str}) to {machine_name} for exact resume (stores this conversation's contents on {machine_name}, mode 0600)"
+                        ))
+                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                            if let Some(DialogState {
+                                busy: false,
+                                dialog: Dialog::MoveToHost(state),
+                                error,
+                                ..
+                            }) = &mut this.dialog
+                                && state.python3_unavailable_reason().is_none()
+                            {
+                                state.copy_transcript = *checked;
+                                *error = None;
+                                cx.notify();
+                            }
+                        })),
+                );
+                if let Some(reason) = py_reason {
+                    agent_box = agent_box.child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(theme::yellow())
+                            .child(format!(
+                                "Exact resume unavailable on {machine_name}: {reason} (hand-off prompt remains available)."
+                            )),
+                    );
+                } else {
+                    agent_box = agent_box.child(
                         div()
                             .text_size(px(11.))
                             .text_color(theme::overlay())
                             .child(format!(
-                                "Destination on {machine_name}: {dest_note} (mode 0600)"
+                                "Destination on {machine_name}: {dest_note} (mode 0600; only this session file is copied)"
                             )),
                     );
+                }
             }
             body = body.child(agent_box);
 
@@ -2552,28 +2794,63 @@ impl AppView {
             body = body.child(disclose);
         }
 
-        // 7. Recovery button strictly bound to the currently displayed host target's recovery record.
-        if let Some(rec) = &recovery
-            && (rec.created_host_worktree.is_some() || rec.transcript_artifact.is_some())
-        {
-            let abandon_label = if rec.created_host_worktree.is_some() {
-                format!("Abandon Host Worktree on {}", rec.binding.machine)
-            } else {
-                format!("Clean Up Partial Transcript on {}", rec.binding.machine)
-            };
-            let abandon_tip = if let Some(created) = &rec.created_host_worktree {
-                format!(
-                    "Remove incomplete checkout {} on {} ({})",
-                    created.path, rec.binding.machine, rec.binding.target
-                )
-            } else {
-                format!(
-                    "Safely remove our partial/uncertain transcript artifact on {} ({})",
-                    rec.binding.machine, rec.binding.target
-                )
-            };
-            body = body.child(
-                div().flex().items_center().gap_2().child(
+        // 7. Recovery & explicit hand-off fallback actions strictly bound to the displayed target.
+        let show_abandon = recovery.as_ref().is_some_and(|rec| {
+            rec.created_host_worktree.is_some()
+                || rec
+                    .transcript_artifact
+                    .as_ref()
+                    .is_some_and(|art| art.staged_temp_name.is_some())
+        });
+        let show_handoff_fallback = state.copy_transcript
+            && state.last_step_error.is_some()
+            && state.agent_offer.kind.is_some();
+        if show_abandon || show_handoff_fallback {
+            let mut actions = div().flex().flex_wrap().items_center().gap_2();
+            if show_handoff_fallback {
+                actions = actions.child(
+                    Button::new("move-continue-with-handoff")
+                        .debug_selector(|| "move-continue-with-handoff".to_owned())
+                        .xsmall()
+                        .outline()
+                        .disabled(busy)
+                        .label("Continue with Hand-off Prompt Instead")
+                        .tooltip(
+                            "Skip copying the transcript and start a fresh agent on the host with a hand-off prompt (never reported as exact resume; local agent stays intact)",
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            if let Some(DialogState {
+                                busy: false,
+                                dialog: Dialog::MoveToHost(state),
+                                error,
+                                ..
+                            }) = &mut this.dialog
+                            {
+                                state.copy_transcript = false;
+                                *error = None;
+                                this.submit_move_to_host(window, cx);
+                            }
+                        })),
+                );
+            }
+            if show_abandon && let Some(rec) = &recovery {
+                let abandon_label = if rec.created_host_worktree.is_some() {
+                    format!("Abandon Host Worktree on {}", rec.binding.machine)
+                } else {
+                    format!("Clean Up Partial Transcript on {}", rec.binding.machine)
+                };
+                let abandon_tip = if let Some(created) = &rec.created_host_worktree {
+                    format!(
+                        "Remove incomplete checkout {} on {} ({})",
+                        created.path, rec.binding.machine, rec.binding.target
+                    )
+                } else {
+                    format!(
+                        "Safely remove our partial temporary transcript on {} ({})",
+                        rec.binding.machine, rec.binding.target
+                    )
+                };
+                actions = actions.child(
                     Button::new("move-abandon-host-worktree")
                         .debug_selector(|| "move-abandon-host-worktree".to_owned())
                         .xsmall()
@@ -2584,8 +2861,9 @@ impl AppView {
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.abandon_failed_move_host_worktree(window, cx);
                         })),
-                ),
-            );
+                );
+            }
+            body = body.child(actions);
         }
 
         let confirm = if state.last_step_error.is_some() || recovery.is_some() {
@@ -2759,12 +3037,14 @@ mod tests {
         let bin = far_home.join("stub-bin");
         std::fs::create_dir_all(&bin).unwrap();
         let log_file = far_home.join("claude-args.txt");
+        let log_tmp = far_home.join("claude-args.txt.tmp");
         let stub = bin.join("claude");
         std::fs::write(
             &stub,
             format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$@\" > {}\nsleep 30\n",
-                tempest_core::agents::shell_quote(&log_file.to_string_lossy())
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > {tmp} && mv {tmp} {dst}\nsleep 30\n",
+                tmp = tempest_core::agents::shell_quote(&log_tmp.to_string_lossy()),
+                dst = tempest_core::agents::shell_quote(&log_file.to_string_lossy()),
             ),
         )
         .unwrap();
@@ -3241,6 +3521,7 @@ mod tests {
                         host_worktree: expected_host_wt_a.clone(),
                         binding: binding_live.clone(),
                         branch: "feat-handoff".into(),
+                        agent_kind: PaneTabKind::Claude,
                         agent_name: "Claude",
                         local_agent_terminal_id: Some(local_hookless_id.clone()),
                         local_agent_session: None,
@@ -3250,6 +3531,8 @@ mod tests {
                         expect_hooks: true,
                         started: true,
                         require_exact_session: false,
+                        expected_session_sha256: None,
+                        fallback_handoff_prompt: None,
                         awaiting_confirmation: false,
                     },
                 );
@@ -3316,6 +3599,7 @@ mod tests {
                         host_worktree: expected_host_wt_a.clone(),
                         binding: binding_live.clone(),
                         branch: "feat-handoff".into(),
+                        agent_kind: PaneTabKind::Claude,
                         agent_name: "Claude",
                         local_agent_terminal_id: Some(local_agent_b_id.clone()),
                         local_agent_session: None,
@@ -3325,6 +3609,8 @@ mod tests {
                         expect_hooks: true,
                         started: true,
                         require_exact_session: false,
+                        expected_session_sha256: None,
+                        fallback_handoff_prompt: None,
                         awaiting_confirmation: false,
                     },
                 );
@@ -3493,6 +3779,7 @@ mod tests {
                         host_worktree: expected_host_wt_a.clone(),
                         binding: binding_live.clone(),
                         branch: "feat-handoff".into(),
+                        agent_kind: PaneTabKind::Claude,
                         agent_name: "Claude",
                         local_agent_terminal_id: None,
                         local_agent_session: None,
@@ -3502,6 +3789,8 @@ mod tests {
                         expect_hooks: false,
                         started: false,
                         require_exact_session: false,
+                        expected_session_sha256: None,
+                        fallback_handoff_prompt: None,
                         awaiting_confirmation: false,
                     },
                 );
@@ -3748,12 +4037,14 @@ mod tests {
         let claude_log = install_stub_claude(&far_home);
         // Also install a stub `pi` binary alongside stub `claude` in `far_home/stub-bin`.
         let pi_log = far_home.join("pi-args.txt");
+        let pi_tmp = far_home.join("pi-args.txt.tmp");
         let pi_stub = far_home.join("stub-bin/pi");
         std::fs::write(
             &pi_stub,
             format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$@\" > {}\nsleep 30\n",
-                tempest_core::agents::shell_quote(&pi_log.to_string_lossy())
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > {tmp} && mv {tmp} {dst}\nsleep 30\n",
+                tmp = tempest_core::agents::shell_quote(&pi_tmp.to_string_lossy()),
+                dst = tempest_core::agents::shell_quote(&pi_log.to_string_lossy()),
             ),
         )
         .unwrap();
@@ -4207,6 +4498,7 @@ mod tests {
                         host_worktree: expected_host_wt_c.clone(),
                         binding: binding_live,
                         branch: "feat-dest-drift".into(),
+                        agent_kind: PaneTabKind::Claude,
                         agent_name: "Claude",
                         local_agent_terminal_id: Some(local_keep_id.clone()),
                         local_agent_session: None,
@@ -4216,6 +4508,11 @@ mod tests {
                         expect_hooks: false,
                         started: false,
                         require_exact_session: true,
+                        expected_session_sha256: Some(
+                            "0000000000000000000000000000000000000000000000000000000000000000"
+                                .into(),
+                        ),
+                        fallback_handoff_prompt: None,
                         awaiting_confirmation: false,
                     },
                 );
@@ -4235,6 +4532,135 @@ mod tests {
             assert!(
                 app.core.read(cx).locate_terminal_in_any(&feat_dest, &local_keep_id).is_some(),
                 "local agent must stay alive when uploaded exact session disappeared before launch"
+            );
+        });
+
+        // --- Part 8: Tampered transcript SHA-256 before host launch ALSO fails closed ---
+        let host_term_tampered = uuid::Uuid::new_v4().to_string();
+        let binding_live_2 = view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            let m = core.machines.iter().find(|m| m.name == host.machine).unwrap();
+            HostTargetBinding {
+                machine: m.name.clone(),
+                machine_id: m.id.clone(),
+                target: m.target.clone(),
+                host_repo: host_repo.clone(),
+                launch_epoch: core.host_launch_epoch.get(&host.machine).copied().unwrap_or(0),
+            }
+        });
+        view.update_in(cx, |app, window, cx| {
+            app.core.update(cx, |core, _| {
+                core.notice = None;
+                let mut host_tab = PaneTab::new(PaneTabKind::Claude, "Claude");
+                host_tab.terminal_id = Some(host_term_tampered.clone());
+                host_tab.resume = true;
+                // `sid_c` exists on host (uploaded in Part 1), but pass a mismatched SHA-256!
+                host_tab.session_id = Some(sid_c.to_owned());
+                core.trees.insert(
+                    expected_host_wt_c.clone(),
+                    tempest_core::pane::PaneNode::Leaf(tempest_core::pane::Pane::new(Some(
+                        host_tab,
+                    ))),
+                );
+                core.pending_move_handovers.insert(
+                    host_term_tampered.clone(),
+                    PendingMoveHandover {
+                        move_id: "move-tampered-exact".into(),
+                        local_worktree: feat_dest.clone(),
+                        local_repo: repo.path.clone(),
+                        host_worktree: expected_host_wt_c.clone(),
+                        binding: binding_live_2,
+                        branch: "feat-dest-drift".into(),
+                        agent_kind: PaneTabKind::Claude,
+                        agent_name: "Claude",
+                        local_agent_terminal_id: Some(local_keep_id.clone()),
+                        local_agent_session: None,
+                        local_agent_turn: None,
+                        agent_carry_description: "resumed exact Claude session".into(),
+                        warnings: Vec::new(),
+                        expect_hooks: false,
+                        started: false,
+                        require_exact_session: true,
+                        expected_session_sha256: Some(
+                            "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+                                .into(),
+                        ),
+                        fallback_handoff_prompt: Some(
+                            "Explicit fallback hand-off prompt for feat-dest-drift".into(),
+                        ),
+                        awaiting_confirmation: false,
+                    },
+                );
+                core.moved_worktrees.set(MovedWorktreeRecord {
+                    local_path: feat_dest.clone(),
+                    machine: host.machine.clone(),
+                    host_path: host_dir_c.to_string_lossy().into_owned(),
+                    branch: "feat-dest-drift".into(),
+                    commit: "deadbeef".into(),
+                    remote: "origin".into(),
+                    moved_at: "2026-12-06T00:00:00Z".into(),
+                    agent_carry: Some("exact_resume".into()),
+                });
+            });
+            app.select_worktree(&expected_host_wt_c, window, cx);
+        });
+        eventually(cx, "tampered exact session sha256 fails closed and keeps local agent", |cx| {
+            view.read_with(cx, |app, cx| {
+                let core = app.core.read(cx);
+                !core.pending_move_handovers.contains_key(&host_term_tampered)
+                    && core.notice.as_deref().is_some_and(|n| {
+                        n.contains("refused to start a fresh session")
+                            && n.contains("left running")
+                            && n.contains("Continue with Hand-off Prompt")
+                    })
+            })
+        });
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            assert!(
+                core.locate_terminal_in_any(&feat_dest, &local_keep_id).is_some(),
+                "local agent must stay alive when host session file SHA-256 does not match uploaded bytes"
+            );
+            assert_eq!(
+                core.moved_worktrees.get(&feat_dest).and_then(|r| r.agent_carry.as_deref()),
+                None,
+                "failed exact resume must clear exact_resume tag so it is never reported as exact resume"
+            );
+            assert!(core.failed_exact_resume_fallback_for(&expected_host_wt_c).is_some());
+            assert!(core.failed_exact_resume_fallback_for(&feat_dest).is_some());
+        });
+
+        // Clicking the explicit "Continue with Hand-off Prompt" button launches a fresh agent
+        // with the hand-off prompt and marks `agent_carry = Some("handoff")`.
+        let _ = std::fs::remove_file(&claude_log);
+        view.update_in(cx, |app, window, cx| {
+            app.continue_failed_exact_resume_with_handoff(&feat_dest, window, cx);
+        });
+        eventually(
+            cx,
+            "explicit hand-off fallback launched fresh claude with handoff prompt",
+            |_cx| claude_log.exists(),
+        );
+        let fb_args = std::fs::read_to_string(&claude_log).unwrap();
+        assert!(
+            !fb_args.contains("--resume"),
+            "explicit hand-off fallback must not pass --resume: {fb_args}"
+        );
+        assert!(
+            fb_args.contains("Explicit fallback hand-off prompt for feat-dest-drift"),
+            "explicit hand-off fallback must pass the hand-off prompt: {fb_args}"
+        );
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            assert_eq!(
+                core.moved_worktrees.get(&feat_dest).and_then(|r| r.agent_carry.as_deref()),
+                Some("handoff"),
+                "explicit fallback must record agent_carry = handoff"
+            );
+            assert!(core.failed_exact_resume_fallback_for(&feat_dest).is_none());
+            assert!(
+                core.locate_terminal_in_any(&feat_dest, &local_keep_id).is_some(),
+                "local agent stays alive until fallback host agent confirms readiness"
             );
         });
     }

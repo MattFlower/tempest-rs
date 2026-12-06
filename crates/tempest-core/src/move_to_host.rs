@@ -263,6 +263,9 @@ pub struct HostMoveInspect {
     pub remote_home: String,
     /// Host checkout's `origin` URL, if any.
     pub repo_origin: Option<String>,
+    /// Reason `python3` 3.6+ is unavailable on this host (if any); when `Some`, exact
+    /// transcript resume is greyed out in the Move dialog with this explanation.
+    pub python3_unavailable_reason: Option<String>,
 }
 
 /// Plain-English reasons a move cannot start yet.
@@ -1219,6 +1222,8 @@ pub fn inspect_host(
         pick_host_worktree_name(&home, host_repo, local_worktree_name, &listed)
     };
 
+    let python3_unavailable_reason = probe_host_python3(runner);
+
     Ok(HostMoveInspect {
         shared_remote,
         push_summary,
@@ -1227,7 +1232,31 @@ pub fn inspect_host(
         dest_path,
         remote_home: home,
         repo_origin: probe.origin,
+        python3_unavailable_reason,
     })
+}
+
+/// Probe whether `python3` >= 3.6 is available on the host for the FD-bound transcript transfer
+/// and pre-launch probe helpers. Returns `None` when usable, or a plain-English reason when
+/// missing or too old so Move preflight can grey out exact resume instead of failing mid-move.
+pub fn probe_host_python3(runner: &dyn HostRunner) -> Option<String> {
+    const CHECK_PY: &str = "import sys; sys.stdout.write('%d.%d' % sys.version_info[:2]); sys.exit(0 if sys.version_info >= (3, 6) else 2)";
+    match runner.run(&["python3", "-c", CHECK_PY], None, QUICK) {
+        Ok(out) if out.succeeded() => None,
+        Ok(out) if out.code == Some(2) => {
+            let ver = out.stdout.trim();
+            Some(if ver.is_empty() {
+                "python3 on this host is older than the 3.6 minimum required for exact transcript transfer."
+                    .to_owned()
+            } else {
+                format!(
+                    "python3 {ver} on this host is older than the 3.6 minimum required for exact transcript transfer."
+                )
+            })
+        }
+        Ok(out) => Some(format!("python3 3.6+ is not available on this host ({}).", out.reason())),
+        Err(err) => Some(format!("Could not verify python3 3.6+ on this host: {err}")),
+    }
 }
 
 /// Inputs for [`evaluate_blockers`].
@@ -1331,17 +1360,18 @@ pub struct LocalPushResult {
 }
 
 /// Partial or uncertain remote transcript artifact recorded when an upload or its cleanup
-/// is interrupted (e.g., mid-transfer SSH disconnect), so recovery can safely inspect and
-/// remove ONLY our own temporary file or exact-SHA-256 final file.
+/// is interrupted (e.g., mid-transfer SSH disconnect or timeout), so recovery can safely
+/// remove ONLY our own caller-reserved temporary staging file without ever deleting an
+/// uncertain final transcript (which might have predated this move).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RemoteTranscriptArtifact {
     pub remote_home: String,
     pub rel_dir: String,
     pub filename: String,
     pub full_path: String,
-    /// Temporary staged filename inside `rel_dir` if cleanup could not be confirmed.
+    /// Caller-reserved temporary staged filename inside `rel_dir` if cleanup could not be confirmed.
     pub staged_temp_name: Option<String>,
-    /// True when the connection dropped during finalization so `full_path` may already exist.
+    /// True when the connection dropped or timed out during finalization so `full_path` may already exist.
     pub final_uncertain: bool,
     /// SHA-256 of the rewritten transcript we attempted to publish.
     pub expected_sha256: String,
@@ -1390,10 +1420,17 @@ impl MoveStepError {
         }
         if let Some(art) = &self.transcript_artifact {
             if art.final_uncertain {
-                done.push(format!(
-                    "Transcript finalization at {} was interrupted and may already have landed on the host (retry or Abandon will verify/clean up safely).",
-                    art.full_path
-                ));
+                if let Some(tmp) = &art.staged_temp_name {
+                    done.push(format!(
+                        "Transcript finalization at {} was interrupted and may already have landed on the host; any final file will not be deleted automatically, and the leftover temporary file ({tmp}) will be cleaned up on retry or Abandon.",
+                        art.full_path
+                    ));
+                } else {
+                    done.push(format!(
+                        "Transcript finalization at {} was interrupted and may already have landed on the host (it will not be deleted automatically; retrying with exact resume verifies it safely).",
+                        art.full_path
+                    ));
+                }
             } else if let Some(tmp) = &art.staged_temp_name {
                 done.push(format!(
                     "A partial temporary transcript ({tmp}) may remain on the host after disconnect (retry or Abandon will clean it up)."
@@ -2235,11 +2272,14 @@ pub fn canonical_host_home(runner: &dyn HostRunner) -> Result<String, String> {
 }
 
 /// Verified snapshot of a local Claude or Pi transcript captured during preflight.
+/// Holds the exact verified UTF-8 text read from the opened descriptor so preflight
+/// excerpt parsing never reopens the pathname on disk.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LocalTranscriptSnapshot {
     pub path: PathBuf,
     pub bytes: u64,
     pub sha256: String,
+    pub text: String,
 }
 
 /// Rewritten transcript payload ready for upload, with its post-rewrite SHA-256.
@@ -2379,13 +2419,11 @@ pub fn find_local_claude_transcript(
             MAX_TRANSCRIPT_BYTES as usize,
         )
         .is_ok()
+            && let Ok(text) = String::from_utf8(raw)
         {
-            let sha256 = sha256_hex(&raw);
-            return Some(LocalTranscriptSnapshot {
-                path: canon_path,
-                bytes: raw.len() as u64,
-                sha256,
-            });
+            let bytes = text.len() as u64;
+            let sha256 = sha256_hex(text.as_bytes());
+            return Some(LocalTranscriptSnapshot { path: canon_path, bytes, sha256, text });
         }
     }
     None
@@ -2417,8 +2455,10 @@ pub fn validate_local_pi_transcript(
     {
         return None;
     }
-    let sha256 = sha256_hex(&raw);
-    Some(LocalTranscriptSnapshot { path: canon_path, bytes: raw.len() as u64, sha256 })
+    let text = String::from_utf8(raw).ok()?;
+    let bytes = text.len() as u64;
+    let sha256 = sha256_hex(text.as_bytes());
+    Some(LocalTranscriptSnapshot { path: canon_path, bytes, sha256, text })
 }
 
 /// Validated remote destination for a Claude or Pi transcript upload.
@@ -2682,11 +2722,14 @@ pub fn prepare_transcript_bytes(
 /// - Opens every regular file with `O_NOFOLLOW | O_NONBLOCK` and verifies `S_ISREG` + `(dev, ino)`
 ///   on the opened FD before writing, hashing, linking, or removing.
 /// - Streams transcript bytes strictly over `stdin` (never `argv`).
-/// - Publishes atomically via no-clobber `os.link(tmp, dest, src_dir_fd=leaf, dst_dir_fd=leaf)`:
-///   accepts an existing regular non-symlink file ONLY if its SHA-256 matches `want_sha`
-///   (idempotent retry), and refuses with exit 43 if a different file exists (never clobbering
-///   host-only session turns).
-const REMOTE_TRANSCRIPT_HELPER_PY: &str = r#"import errno, hashlib, os, secrets, stat, sys
+/// - Uses a caller-reserved `.tempest-tx-*` staging filename so recovery can always clean up
+///   an interrupted single-shot or multi-chunk temp file without touching final transcripts.
+/// - Publishes atomically via no-clobber `os.link(tmp, dest, src_dir_fd=leaf, dst_dir_fd=leaf)`
+///   and verifies the published destination FD (`S_ISREG`, `(dev, ino) == (tmp_dev, tmp_ino)`,
+///   `sha256 == want_sha`, `0600`) BEFORE unlinking `tmp` and reporting success; accepts an
+///   existing regular non-symlink file ONLY if its SHA-256 matches `want_sha` (idempotent retry),
+///   and refuses with exit 43 if a different file exists (never clobbering host-only turns).
+const REMOTE_TRANSCRIPT_HELPER_PY: &str = r#"import errno, hashlib, os, stat, sys
 
 def die(code, msg=""):
     if msg:
@@ -2695,6 +2738,9 @@ def die(code, msg=""):
 
 def valid_part(p):
     return bool(p) and p not in (".", "..") and "/" not in p and "\\" not in p and "\x00" not in p
+
+def valid_tmp(p):
+    return valid_part(p) and p.startswith(".tempest-tx-")
 
 def open_dir_chain(home, rel, create):
     if not home.startswith("/") or home == "/":
@@ -2756,9 +2802,11 @@ def parse_pair(s):
     a, b = s.split(":", 1)
     return int(a), int(b)
 
-def safe_unlink(leaf_fd, name):
+def safe_unlink_owned(leaf_fd, name, dev, ino):
     try:
-        os.unlink(name, dir_fd=leaf_fd)
+        st = os.lstat(name, dir_fd=leaf_fd)
+        if stat.S_ISREG(st.st_mode) and (st.st_dev, st.st_ino) == (dev, ino):
+            os.unlink(name, dir_fd=leaf_fd)
     except FileNotFoundError:
         pass
 
@@ -2771,10 +2819,8 @@ def publish_no_clobber(leaf_fd, tmp_name, tmp_dev, tmp_ino, filename, want_sha):
         die(18, "staged temp file changed")
     try:
         os.link(tmp_name, filename, src_dir_fd=leaf_fd, dst_dir_fd=leaf_fd)
-        safe_unlink(leaf_fd, tmp_name)
-        return
     except FileExistsError:
-        safe_unlink(leaf_fd, tmp_name)
+        safe_unlink_owned(leaf_fd, tmp_name, tmp_dev, tmp_ino)
         try:
             efd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=leaf_fd)
         except OSError as e:
@@ -2791,16 +2837,34 @@ def publish_no_clobber(leaf_fd, tmp_name, tmp_dev, tmp_ino, filename, want_sha):
         finally:
             os.close(efd)
     except OSError as e:
-        safe_unlink(leaf_fd, tmp_name)
+        safe_unlink_owned(leaf_fd, tmp_name, tmp_dev, tmp_ino)
         die(18 if e.errno in (errno.ELOOP, errno.ENOTDIR, errno.EISDIR) else 1, str(e))
+
+    # Verify the published destination inode AND content on an opened non-following FD
+    # BEFORE unlinking our staged temp file or reporting success.
+    try:
+        dfd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=leaf_fd)
+    except OSError as e:
+        safe_unlink_owned(leaf_fd, tmp_name, tmp_dev, tmp_ino)
+        die(18, str(e))
+    try:
+        dst = os.fstat(dfd)
+        if not stat.S_ISREG(dst.st_mode) or (dst.st_dev, dst.st_ino) != (tmp_dev, tmp_ino):
+            die(18, "published transcript identity changed")
+        if sha256_fd(dfd) != want_sha:
+            die(41, "published transcript sha256 mismatch")
+        os.fchmod(dfd, 0o600)
+    finally:
+        os.close(dfd)
+        safe_unlink_owned(leaf_fd, tmp_name, tmp_dev, tmp_ino)
 
 cmd = sys.argv[1]
 if cmd == "put-single":
-    home, rel, filename, want_sha = sys.argv[2:6]
-    if not valid_part(filename):
-        die(22, "invalid filename")
+    home, rel, tmp_name, filename, want_sha = sys.argv[2:7]
+    if not valid_tmp(tmp_name) or not valid_part(filename):
+        die(22, "invalid args")
     leaf = open_dir_chain(home, rel, True)
-    tmp_name = None
+    owned_tmp = None
     try:
         os.fchmod(leaf, 0o700)
         try:
@@ -2809,10 +2873,11 @@ if cmd == "put-single":
                 die(18, "destination is not a regular file")
         except FileNotFoundError:
             pass
-        tmp_name = ".tempest-tx-" + secrets.token_hex(8)
         tfd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=leaf)
         h = hashlib.sha256()
         try:
+            tst = os.fstat(tfd)
+            owned_tmp = (tst.st_dev, tst.st_ino)
             while True:
                 buf = sys.stdin.buffer.read(65536)
                 if not buf:
@@ -2822,22 +2887,24 @@ if cmd == "put-single":
             os.fchmod(tfd, 0o600)
             os.fsync(tfd)
             tst = os.fstat(tfd)
+            owned_tmp = (tst.st_dev, tst.st_ino)
         finally:
             os.close(tfd)
         if h.hexdigest() != want_sha:
-            safe_unlink(leaf, tmp_name)
+            safe_unlink_owned(leaf, tmp_name, owned_tmp[0], owned_tmp[1])
+            owned_tmp = None
             die(41, "sha256 mismatch")
-        publish_no_clobber(leaf, tmp_name, tst.st_dev, tst.st_ino, filename, want_sha)
-        tmp_name = None
+        publish_no_clobber(leaf, tmp_name, owned_tmp[0], owned_tmp[1], filename, want_sha)
+        owned_tmp = None
     finally:
-        if tmp_name is not None:
-            safe_unlink(leaf, tmp_name)
+        if owned_tmp is not None:
+            safe_unlink_owned(leaf, tmp_name, owned_tmp[0], owned_tmp[1])
         os.close(leaf)
 
 elif cmd == "init":
-    home, rel, filename = sys.argv[2:5]
-    if not valid_part(filename):
-        die(22, "invalid filename")
+    home, rel, tmp_name, filename = sys.argv[2:6]
+    if not valid_tmp(tmp_name) or not valid_part(filename):
+        die(22, "invalid args")
     leaf = open_dir_chain(home, rel, True)
     try:
         os.fchmod(leaf, 0o700)
@@ -2848,20 +2915,19 @@ elif cmd == "init":
                 die(18, "destination is not a regular file")
         except FileNotFoundError:
             pass
-        tmp_name = ".tempest-tx-" + secrets.token_hex(8)
         tfd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=leaf)
         try:
             os.fchmod(tfd, 0o600)
             tst = os.fstat(tfd)
         finally:
             os.close(tfd)
-        sys.stdout.write(f"{tmp_name}\n{lst.st_dev}:{lst.st_ino}\n{tst.st_dev}:{tst.st_ino}\n")
+        sys.stdout.write(f"{lst.st_dev}:{lst.st_ino}\n{tst.st_dev}:{tst.st_ino}\n")
     finally:
         os.close(leaf)
 
 elif cmd == "append":
     home, rel, tmp_name, leaf_id, tmp_id, offset_s = sys.argv[2:8]
-    if not valid_part(tmp_name) or not tmp_name.startswith(".tempest-tx-"):
+    if not valid_tmp(tmp_name):
         die(22, "invalid tmp_name")
     want_leaf = parse_pair(leaf_id)
     want_tmp = parse_pair(tmp_id)
@@ -2896,7 +2962,7 @@ elif cmd == "append":
 
 elif cmd == "commit":
     home, rel, tmp_name, filename, leaf_id, tmp_id, want_sha = sys.argv[2:9]
-    if not valid_part(tmp_name) or not tmp_name.startswith(".tempest-tx-") or not valid_part(filename):
+    if not valid_tmp(tmp_name) or not valid_part(filename):
         die(22, "invalid args")
     want_leaf = parse_pair(leaf_id)
     want_tmp = parse_pair(tmp_id)
@@ -2917,7 +2983,7 @@ elif cmd == "commit":
                 die(18, "temp file identity changed")
             got = sha256_fd(tfd)
             if got != want_sha:
-                safe_unlink(leaf, tmp_name)
+                safe_unlink_owned(leaf, tmp_name, want_tmp[0], want_tmp[1])
                 die(41, "sha256 mismatch")
             os.fchmod(tfd, 0o600)
             os.fsync(tfd)
@@ -2928,37 +2994,22 @@ elif cmd == "commit":
         os.close(leaf)
 
 elif cmd == "cleanup":
-    home, rel, tmp_name, filename, want_sha = sys.argv[2:7]
+    home, rel, tmp_name = sys.argv[2:5]
+    if not valid_tmp(tmp_name):
+        die(22, "invalid tmp_name")
     leaf = open_dir_chain(home, rel, False)
     if leaf is None:
         sys.exit(0)
     try:
-        if tmp_name:
-            if not valid_part(tmp_name) or not tmp_name.startswith(".tempest-tx-"):
-                die(22, "invalid tmp_name")
-            try:
-                st = os.lstat(tmp_name, dir_fd=leaf)
-                if stat.S_ISREG(st.st_mode):
-                    safe_unlink(leaf, tmp_name)
-            except FileNotFoundError:
-                pass
-        if filename and want_sha:
-            if not valid_part(filename):
-                die(22, "invalid filename")
-            try:
-                efd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=leaf)
-            except FileNotFoundError:
-                sys.exit(0)
-            except OSError as e:
-                die(18, str(e))
-            try:
-                est = os.fstat(efd)
-                if stat.S_ISREG(est.st_mode) and sha256_fd(efd) == want_sha:
-                    cur_st = os.lstat(filename, dir_fd=leaf)
-                    if (cur_st.st_dev, cur_st.st_ino) == (est.st_dev, est.st_ino):
-                        safe_unlink(leaf, filename)
-            finally:
-                os.close(efd)
+        try:
+            st = os.lstat(tmp_name, dir_fd=leaf)
+            if stat.S_ISREG(st.st_mode):
+                try:
+                    os.unlink(tmp_name, dir_fd=leaf)
+                except FileNotFoundError:
+                    pass
+        except FileNotFoundError:
+            pass
     finally:
         os.close(leaf)
 else:
@@ -3005,8 +3056,6 @@ fn cleanup_temp_only(
                 &target.remote_home,
                 &target.rel_dir,
                 tmp_name,
-                "",
-                "",
             ],
             None,
             QUICK,
@@ -3014,8 +3063,9 @@ fn cleanup_temp_only(
         .is_ok_and(|out| out.succeeded())
 }
 
-/// Safely clean up a recorded partial temp file or uncertain exact-SHA-256 final transcript
-/// on the host using FD-bound directory traversal (never deleting a different transcript).
+/// Safely clean up a recorded caller-reserved partial temporary staging file on the host using
+/// FD-bound directory traversal. Never deletes an uncertain final transcript (which may have
+/// predated this move and been matched by an idempotent retry before an acknowledgement dropped).
 pub fn cleanup_remote_transcript_artifact(
     runner: &dyn HostRunner,
     artifact: &RemoteTranscriptArtifact,
@@ -3027,12 +3077,12 @@ pub fn cleanup_remote_transcript_artifact(
     {
         return Err("Invalid remote transcript artifact metadata.".to_owned());
     }
-    let tmp_arg = artifact.staged_temp_name.as_deref().unwrap_or("");
-    let (file_arg, sha_arg) = if artifact.final_uncertain {
-        (artifact.filename.as_str(), artifact.expected_sha256.as_str())
-    } else {
-        ("", "")
+    let Some(tmp_name) = artifact.staged_temp_name.as_deref() else {
+        return Ok(());
     };
+    if !tmp_name.starts_with(".tempest-tx-") || !is_safe_path_component(tmp_name) {
+        return Err("Invalid remote temporary transcript filename.".to_owned());
+    }
     let out = runner.run(
         &[
             "python3",
@@ -3041,9 +3091,7 @@ pub fn cleanup_remote_transcript_artifact(
             "cleanup",
             &artifact.remote_home,
             &artifact.rel_dir,
-            tmp_arg,
-            file_arg,
-            sha_arg,
+            tmp_name,
         ],
         None,
         QUICK,
@@ -3085,6 +3133,21 @@ fn upload_transcript_to_host_with_chunk_size(
     let expected_full = validate_upload_target(target)
         .map_err(|message| TranscriptUploadError { message, artifact: None })?;
     let expected_sha = sha256_hex(bytes);
+    // Reserve our own staging filename upfront so timeout/disconnect recovery on EITHER
+    // single-shot or multi-chunk uploads knows the exact temp file to clean up.
+    let tmp_name = format!(".tempest-tx-{}", uuid::Uuid::new_v4().simple());
+
+    let make_artifact = |staged_temp_name: Option<String>, final_uncertain: bool| {
+        Box::new(RemoteTranscriptArtifact {
+            remote_home: target.remote_home.clone(),
+            rel_dir: target.rel_dir.clone(),
+            filename: target.filename.clone(),
+            full_path: expected_full.clone(),
+            staged_temp_name,
+            final_uncertain,
+            expected_sha256: expected_sha.clone(),
+        })
+    };
 
     // Single-shot FD-bound upload when the entire transcript fits in one stdin chunk.
     if bytes.len() <= chunk_size {
@@ -3096,6 +3159,7 @@ fn upload_transcript_to_host_with_chunk_size(
                 "put-single",
                 &target.remote_home,
                 &target.rel_dir,
+                &tmp_name,
                 &target.filename,
                 &expected_sha,
             ],
@@ -3105,69 +3169,92 @@ fn upload_transcript_to_host_with_chunk_size(
         );
         return match res {
             Ok(out) if out.succeeded() => Ok(()),
-            Ok(out) => Err(TranscriptUploadError {
-                message: map_transcript_exit_error(out.code, &expected_full, &out.reason()),
-                artifact: None,
-            }),
-            Err(err) => Err(TranscriptUploadError {
-                message: format!(
-                    "Connection dropped while transferring/finalizing transcript at {expected_full}: {err} (outcome on host is uncertain)."
-                ),
-                artifact: Some(Box::new(RemoteTranscriptArtifact {
-                    remote_home: target.remote_home.clone(),
-                    rel_dir: target.rel_dir.clone(),
-                    filename: target.filename.clone(),
-                    full_path: expected_full,
-                    staged_temp_name: None,
-                    final_uncertain: true,
-                    expected_sha256: expected_sha,
-                })),
-            }),
+            Ok(out) if out.code.is_some() => {
+                let cleaned = cleanup_temp_only(runner, target, &tmp_name);
+                Err(TranscriptUploadError {
+                    message: map_transcript_exit_error(out.code, &expected_full, &out.reason()),
+                    artifact: (!cleaned).then(|| make_artifact(Some(tmp_name), false)),
+                })
+            }
+            Ok(out) => {
+                // Timed out or killed by signal (`code == None`): remote helper may have
+                // written a partial temp file or already published the final transcript.
+                let cleaned_tmp = cleanup_temp_only(runner, target, &tmp_name);
+                Err(TranscriptUploadError {
+                    message: format!(
+                        "Transcript transfer timed out or was interrupted while finalizing {expected_full}: {} (outcome on host is uncertain).",
+                        out.reason()
+                    ),
+                    artifact: Some(make_artifact((!cleaned_tmp).then_some(tmp_name), true)),
+                })
+            }
+            Err(err) => {
+                let cleaned_tmp = cleanup_temp_only(runner, target, &tmp_name);
+                Err(TranscriptUploadError {
+                    message: format!(
+                        "Connection dropped while transferring/finalizing transcript at {expected_full}: {err} (outcome on host is uncertain)."
+                    ),
+                    artifact: Some(make_artifact((!cleaned_tmp).then_some(tmp_name), true)),
+                })
+            }
         };
     }
 
     // Multi-chunk FD-bound upload: bind `(leaf_dev, leaf_ino)` and `(tmp_dev, tmp_ino)` across
     // every chunk and verify `offset` before each write.
-    let init = runner
-        .run(
-            &[
-                "python3",
-                "-c",
-                REMOTE_TRANSCRIPT_HELPER_PY,
-                "init",
-                &target.remote_home,
-                &target.rel_dir,
-                &target.filename,
-            ],
-            None,
-            QUICK,
-        )
-        .map_err(|err| TranscriptUploadError {
-            message: format!("Could not prepare transcript directory on host: {err}"),
-            artifact: None,
-        })?;
-    if !init.succeeded() {
+    let init = match runner.run(
+        &[
+            "python3",
+            "-c",
+            REMOTE_TRANSCRIPT_HELPER_PY,
+            "init",
+            &target.remote_home,
+            &target.rel_dir,
+            &tmp_name,
+            &target.filename,
+        ],
+        None,
+        QUICK,
+    ) {
+        Ok(out) if out.succeeded() => out,
+        Ok(out) => {
+            let cleaned = cleanup_temp_only(runner, target, &tmp_name);
+            let message = if out.code.is_some() {
+                map_transcript_exit_error(out.code, &expected_full, &out.reason())
+            } else {
+                format!(
+                    "Preparing transcript staging file on host timed out or was interrupted: {}",
+                    out.reason()
+                )
+            };
+            return Err(TranscriptUploadError {
+                message,
+                artifact: (!cleaned).then(|| make_artifact(Some(tmp_name), false)),
+            });
+        }
+        Err(err) => {
+            let cleaned = cleanup_temp_only(runner, target, &tmp_name);
+            return Err(TranscriptUploadError {
+                message: format!("Could not prepare transcript directory on host: {err}"),
+                artifact: (!cleaned).then(|| make_artifact(Some(tmp_name), false)),
+            });
+        }
+    };
+    if let Err(message) = init.require_complete_utf8("transcript stage init") {
+        let cleaned = cleanup_temp_only(runner, target, &tmp_name);
         return Err(TranscriptUploadError {
-            message: map_transcript_exit_error(init.code, &expected_full, &init.reason()),
-            artifact: None,
+            message,
+            artifact: (!cleaned).then(|| make_artifact(Some(tmp_name), false)),
         });
     }
-    init.require_complete_utf8("transcript stage init")
-        .map_err(|message| TranscriptUploadError { message, artifact: None })?;
     let mut lines = init.stdout.lines();
-    let (Some(tmp_name), Some(leaf_id), Some(tmp_id)) = (lines.next(), lines.next(), lines.next())
-    else {
+    let (Some(leaf_id), Some(tmp_id)) = (lines.next(), lines.next()) else {
+        let cleaned = cleanup_temp_only(runner, target, &tmp_name);
         return Err(TranscriptUploadError {
             message: "Host returned an unexpected transcript staging response.".to_owned(),
-            artifact: None,
+            artifact: (!cleaned).then(|| make_artifact(Some(tmp_name), false)),
         });
     };
-    if !tmp_name.starts_with(".tempest-tx-") || !is_safe_path_component(tmp_name) {
-        return Err(TranscriptUploadError {
-            message: "Host returned an invalid temporary transcript filename.".to_owned(),
-            artifact: None,
-        });
-    }
 
     let mut offset = 0usize;
     for chunk in bytes.chunks(chunk_size.max(1)) {
@@ -3180,7 +3267,7 @@ fn upload_transcript_to_host_with_chunk_size(
                 "append",
                 &target.remote_home,
                 &target.rel_dir,
-                tmp_name,
+                &tmp_name,
                 leaf_id,
                 tmp_id,
                 &offset_s,
@@ -3193,24 +3280,14 @@ fn upload_transcript_to_host_with_chunk_size(
                 offset += chunk.len();
             }
             Ok(out) => {
-                let cleaned = cleanup_temp_only(runner, target, tmp_name);
+                let cleaned = cleanup_temp_only(runner, target, &tmp_name);
                 return Err(TranscriptUploadError {
                     message: map_transcript_exit_error(out.code, &expected_full, &out.reason()),
-                    artifact: (!cleaned).then(|| {
-                        Box::new(RemoteTranscriptArtifact {
-                            remote_home: target.remote_home.clone(),
-                            rel_dir: target.rel_dir.clone(),
-                            filename: target.filename.clone(),
-                            full_path: expected_full,
-                            staged_temp_name: Some(tmp_name.to_owned()),
-                            final_uncertain: false,
-                            expected_sha256: expected_sha,
-                        })
-                    }),
+                    artifact: (!cleaned).then(|| make_artifact(Some(tmp_name), false)),
                 });
             }
             Err(err) => {
-                let cleaned = cleanup_temp_only(runner, target, tmp_name);
+                let cleaned = cleanup_temp_only(runner, target, &tmp_name);
                 let tail = if cleaned {
                     "Partial temporary file on host was removed."
                 } else {
@@ -3218,17 +3295,7 @@ fn upload_transcript_to_host_with_chunk_size(
                 };
                 return Err(TranscriptUploadError {
                     message: format!("Transcript upload interrupted: {err}. {tail}"),
-                    artifact: (!cleaned).then(|| {
-                        Box::new(RemoteTranscriptArtifact {
-                            remote_home: target.remote_home.clone(),
-                            rel_dir: target.rel_dir.clone(),
-                            filename: target.filename.clone(),
-                            full_path: expected_full,
-                            staged_temp_name: Some(tmp_name.to_owned()),
-                            final_uncertain: false,
-                            expected_sha256: expected_sha,
-                        })
-                    }),
+                    artifact: (!cleaned).then(|| make_artifact(Some(tmp_name), false)),
                 });
             }
         }
@@ -3242,7 +3309,7 @@ fn upload_transcript_to_host_with_chunk_size(
             "commit",
             &target.remote_home,
             &target.rel_dir,
-            tmp_name,
+            &tmp_name,
             &target.filename,
             leaf_id,
             tmp_id,
@@ -3253,40 +3320,32 @@ fn upload_transcript_to_host_with_chunk_size(
     );
     match committed {
         Ok(out) if out.succeeded() => Ok(()),
-        Ok(out) => {
-            let cleaned = cleanup_temp_only(runner, target, tmp_name);
+        Ok(out) if out.code.is_some() => {
+            let cleaned = cleanup_temp_only(runner, target, &tmp_name);
             Err(TranscriptUploadError {
                 message: map_transcript_exit_error(out.code, &expected_full, &out.reason()),
-                artifact: (!cleaned).then(|| {
-                    Box::new(RemoteTranscriptArtifact {
-                        remote_home: target.remote_home.clone(),
-                        rel_dir: target.rel_dir.clone(),
-                        filename: target.filename.clone(),
-                        full_path: expected_full,
-                        staged_temp_name: Some(tmp_name.to_owned()),
-                        final_uncertain: false,
-                        expected_sha256: expected_sha,
-                    })
-                }),
+                artifact: (!cleaned).then(|| make_artifact(Some(tmp_name), false)),
+            })
+        }
+        Ok(out) => {
+            // Timed out or killed by signal during commit: the link may already have succeeded!
+            let cleaned_tmp = cleanup_temp_only(runner, target, &tmp_name);
+            Err(TranscriptUploadError {
+                message: format!(
+                    "Timed out or interrupted while finalizing transcript at {expected_full}: {} (the file may already exist on the host).",
+                    out.reason()
+                ),
+                artifact: Some(make_artifact((!cleaned_tmp).then_some(tmp_name), true)),
             })
         }
         Err(err) => {
             // Transport dropped during commit: the link may already have succeeded on the host!
-            // Do NOT blindly claim it failed "before finalizing"; record the uncertain artifact.
-            let cleaned_tmp = cleanup_temp_only(runner, target, tmp_name);
+            let cleaned_tmp = cleanup_temp_only(runner, target, &tmp_name);
             Err(TranscriptUploadError {
                 message: format!(
                     "Connection dropped while finalizing transcript at {expected_full}: {err} (the file may already exist on the host)."
                 ),
-                artifact: Some(Box::new(RemoteTranscriptArtifact {
-                    remote_home: target.remote_home.clone(),
-                    rel_dir: target.rel_dir.clone(),
-                    filename: target.filename.clone(),
-                    full_path: expected_full,
-                    staged_temp_name: (!cleaned_tmp).then(|| tmp_name.to_owned()),
-                    final_uncertain: true,
-                    expected_sha256: expected_sha,
-                })),
+                artifact: Some(make_artifact((!cleaned_tmp).then_some(tmp_name), true)),
             })
         }
     }
@@ -4747,8 +4806,9 @@ mod tests {
         cleanup_remote_transcript_artifact(&fx.runner, &art).unwrap();
         assert_eq!(fs::read_dir(leaf_dir).unwrap().count(), 0);
 
-        // 7. Disconnect during final commit records `final_uncertain = true`; cleanup removes
-        //    the final file ONLY if its SHA-256 matches our uploaded transcript!
+        // 7. Lost ack on an idempotent upload against a PRE-EXISTING identical host file MUST
+        //    record `final_uncertain = true`, and cleanup MUST NEVER delete the host's final file!
+        fs::write(&target.full_path, payload).unwrap();
         struct DropAfterCommit<'a> {
             inner: &'a Scratch,
         }
@@ -4760,7 +4820,7 @@ mod tests {
                 within: Duration,
             ) -> Result<host_worktrees::RunOutput, String> {
                 if argv.get(3) == Some(&"commit") {
-                    // Simulate commit succeeding on host before the reply drops on the wire!
+                    // Simulate idempotent commit succeeding on host before the reply drops!
                     let _ = self.inner.run(argv, cwd, within)?;
                     return Err("SSH link dropped while reading commit reply".to_owned());
                 }
@@ -4787,14 +4847,105 @@ mod tests {
         );
         let unc_art = commit_err.artifact.expect("must record uncertain final artifact");
         assert!(unc_art.final_uncertain);
-        assert!(Path::new(&target.full_path).is_file());
-        // If the host file now holds different content, cleanup MUST leave it alone!
-        fs::write(&target.full_path, b"different-host-content").unwrap();
+        // Cleanup MUST preserve the pre-existing identical host transcript!
         cleanup_remote_transcript_artifact(&fx.runner, &unc_art).unwrap();
-        assert_eq!(fs::read(&target.full_path).unwrap(), b"different-host-content");
-        // When the file matches our exact SHA-256, cleanup removes it cleanly!
-        fs::write(&target.full_path, payload).unwrap();
-        cleanup_remote_transcript_artifact(&fx.runner, &unc_art).unwrap();
-        assert!(!Path::new(&target.full_path).exists());
+        assert_eq!(
+            fs::read(&target.full_path).unwrap(),
+            payload,
+            "cleanup must never delete an uncertain final transcript that may have predated the move"
+        );
+        fs::remove_file(&target.full_path).unwrap();
+
+        // 8. Single-shot `machine.exec` timeout arrives as `Ok(RunOutput { code: None })` —
+        //    must treat as interrupted/uncertain, record caller-reserved `staged_temp_name` when
+        //    immediate cleanup fails, and clean up that exact temp file on reconnect.
+        struct TimeoutSingleShot<'a> {
+            inner: &'a Scratch,
+            leaf_dir: PathBuf,
+        }
+        impl HostRunner for TimeoutSingleShot<'_> {
+            fn run(
+                &self,
+                argv: &[&str],
+                cwd: Option<&str>,
+                within: Duration,
+            ) -> Result<host_worktrees::RunOutput, String> {
+                if argv.get(3) == Some(&"cleanup") {
+                    return Err("still disconnected during immediate cleanup".to_owned());
+                }
+                self.inner.run(argv, cwd, within)
+            }
+            fn run_with_stdin(
+                &self,
+                argv: &[&str],
+                _cwd: Option<&str>,
+                _stdin: &[u8],
+                _within: Duration,
+            ) -> Result<host_worktrees::RunOutput, String> {
+                // Simulate helper having created the caller-reserved temp file before timing out.
+                let tmp_name = argv[6];
+                fs::write(self.leaf_dir.join(tmp_name), b"partial-single-shot").unwrap();
+                Ok(host_worktrees::RunOutput {
+                    code: None,
+                    stdout: String::new(),
+                    stderr: "timed out".to_owned(),
+                    truncated: false,
+                    stdout_lossy: false,
+                })
+            }
+        }
+        let timeout_runner =
+            TimeoutSingleShot { inner: &fx.runner, leaf_dir: leaf_dir.to_path_buf() };
+        let timeout_err =
+            upload_transcript_to_host_with_chunk_size(&timeout_runner, &target, payload, 4096)
+                .unwrap_err();
+        assert!(
+            timeout_err.message.contains("timed out") && timeout_err.message.contains("uncertain"),
+            "{}",
+            timeout_err.message
+        );
+        let timeout_art = timeout_err.artifact.expect("must record artifact on code: None timeout");
+        assert!(timeout_art.final_uncertain);
+        let staged = timeout_art
+            .staged_temp_name
+            .as_deref()
+            .expect("must record caller-reserved staged_temp_name on single-shot timeout");
+        assert!(leaf_dir.join(staged).is_file());
+        cleanup_remote_transcript_artifact(&fx.runner, &timeout_art).unwrap();
+        assert!(!leaf_dir.join(staged).exists(), "cleanup must remove caller-reserved temp file");
+
+        // 9. `probe_host_python3` accepts >= 3.6 and reports clear reasons for missing or < 3.6.
+        assert_eq!(probe_host_python3(&fx.runner), None);
+        struct FakePyRunner {
+            code: Option<i32>,
+            stdout: &'static str,
+            stderr: &'static str,
+        }
+        impl HostRunner for FakePyRunner {
+            fn run(
+                &self,
+                _argv: &[&str],
+                _cwd: Option<&str>,
+                _within: Duration,
+            ) -> Result<host_worktrees::RunOutput, String> {
+                Ok(host_worktrees::RunOutput {
+                    code: self.code,
+                    stdout: self.stdout.to_owned(),
+                    stderr: self.stderr.to_owned(),
+                    truncated: false,
+                    stdout_lossy: false,
+                })
+            }
+        }
+        let old_py = probe_host_python3(&FakePyRunner { code: Some(2), stdout: "3.5", stderr: "" })
+            .expect("3.5 must be rejected");
+        assert!(old_py.contains("3.5") && old_py.contains("3.6"), "{old_py}");
+        let missing_py = probe_host_python3(&FakePyRunner {
+            code: Some(127),
+            stdout: "",
+            stderr: "python3: not found",
+        })
+        .expect("missing python3 must be rejected");
+        assert!(missing_py.contains("3.6"), "{missing_py}");
     }
 }

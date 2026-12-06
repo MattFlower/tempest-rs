@@ -427,12 +427,33 @@ pub(crate) struct AppCore {
     pub(super) core_install_declined: bool,
     pub(super) updates: updates::Updates,
     pub(super) host_folders: tempest_core::hosts::HostFolders,
+    pub(super) moved_worktrees: tempest_core::move_to_host::MovedWorktreesStore,
+    pub(super) moved_worktrees_latest: Arc<Mutex<tempest_core::move_to_host::MovedWorktreesStore>>,
+    pub(super) moved_worktrees_save_lock: Arc<std::sync::Mutex<()>>,
+    /// Active moves keyed by local worktree path -> unique move reservation ID.
+    pub(super) moves_in_flight: HashMap<String, String>,
+    /// Recovery state for incomplete/failed moves, keyed by
+    /// `(local_worktree, machine, machine_id, target, host_repo)` so recovery authority is
+    /// strictly isolated per host registration and target and never transfers across rebinds.
+    pub(super) move_recovery:
+        HashMap<super::move_to_host::MoveRecoveryKey, super::move_to_host::MoveRecoveryState>,
+    pub(super) pending_move_handovers: HashMap<String, super::move_to_host::PendingMoveHandover>,
+    /// Latest completed move's `(move_id, launched_host_term_id)` per local worktree path,
+    /// binding the toolbar "Stop Local Agent" action to that exact handover so a superseded
+    /// earlier confirmation can never surface under a newer moved badge.
+    pub(super) latest_move_handover: HashMap<String, (String, Option<String>)>,
+    /// Explicit opt-in hand-off fallback offered after an exact-resume pre-launch probe or
+    /// launch failure (keyed by local worktree path; never auto-triggered).
+    pub(super) failed_exact_resume_fallbacks:
+        HashMap<String, super::move_to_host::FailedExactResumeFallback>,
     pub(super) remembered_directories: BTreeMap<String, Vec<String>>,
     pub(super) checking_out: HashSet<(String, u64)>,
     pub(super) perf_trace: tempest_core::perf_trace::PerfTrace,
     pub(super) perf_monitor: Option<Task<()>>,
     #[cfg(test)]
     pub(super) keychain_service: Option<String>,
+    #[cfg(test)]
+    pub(super) home_override: Option<PathBuf>,
     pub(super) live: bool,
     pub(super) subscriptions: Option<tempest_core::subscription::Response>,
     pub(super) subscription_service: Arc<Mutex<Option<tempest_core::subscription::Service>>>,
@@ -457,6 +478,15 @@ pub(crate) struct AppCore {
     pub(super) pr_details: HashMap<String, (Instant, Option<tempest_core::pr::detail::PrDetail>)>,
     pub(super) pr_watch: tempest_core::pr::watch::WatchStore,
     pub(super) pr_work: pr_watch::PrWork,
+    /// In-flight check-fix sends (shared by BOTH manual sends and PR Auto-fix)
+    /// keyed by `"{pr_key}\0{run_key}"` so neither two windows nor Auto-fix
+    /// can double-send the same check run.
+    pub(super) pr_checks_sending: HashSet<String>,
+    /// Newly launched agent tabs for manual check-fix sends awaiting launch
+    /// confirmation before recording receipts in `pr-watch.json`.
+    pub(super) pending_check_fix_launches: HashMap<String, super::pr::PendingCheckFixLaunch>,
+    /// Workflow run IDs currently being re-run across any window.
+    pub(super) pr_checks_rerunning: HashSet<u64>,
     pub(super) pr_statuses: HashMap<String, (Instant, Option<tempest_core::pr::review::Detail>)>,
     pub(super) panel_prs: HashMap<String, Vec<String>>,
     pub(super) pr_viewer: Option<String>,
@@ -717,12 +747,22 @@ impl AppCore {
             core_install_declined: false,
             updates: updates::Updates::default(),
             host_folders: Default::default(),
+            moved_worktrees: Default::default(),
+            moved_worktrees_latest: Arc::new(Mutex::new(Default::default())),
+            moved_worktrees_save_lock: Arc::new(std::sync::Mutex::new(())),
+            moves_in_flight: HashMap::new(),
+            move_recovery: HashMap::new(),
+            pending_move_handovers: HashMap::new(),
+            latest_move_handover: HashMap::new(),
+            failed_exact_resume_fallbacks: HashMap::new(),
             remembered_directories: BTreeMap::new(),
             checking_out: Default::default(),
             perf_trace: tempest_core::perf_trace::PerfTrace::new(perf_log_file),
             perf_monitor: None,
             #[cfg(test)]
             keychain_service: None,
+            #[cfg(test)]
+            home_override: None,
             live,
             subscriptions: None,
             subscription_service: Arc::default(),
@@ -746,6 +786,9 @@ impl AppCore {
             pr_details: HashMap::new(),
             pr_watch: Default::default(),
             pr_work: Default::default(),
+            pr_checks_sending: HashSet::new(),
+            pending_check_fix_launches: HashMap::new(),
+            pr_checks_rerunning: HashSet::new(),
             pr_statuses: HashMap::new(),
             panel_prs: HashMap::new(),
             pr_viewer: None,
@@ -2052,6 +2095,14 @@ impl AppCore {
                 {
                     self.fail_pending_launch_comments(terminal_id, message.clone(), cx);
                 }
+                if self
+                    .pending_check_fix_launches
+                    .get(terminal_id)
+                    .is_some_and(|p| p.worktree == worktree_path)
+                {
+                    self.fail_pending_check_fix_launch(terminal_id, message.clone(), cx);
+                }
+                self.fail_pending_move_handover(worktree_path, terminal_id, message.clone(), cx);
             }
             TerminalViewEvent::Exited(code) => {
                 if self
@@ -2061,6 +2112,14 @@ impl AppCore {
                 {
                     self.on_launch_terminal_exited(terminal_id, *code, cx);
                 }
+                if self
+                    .pending_check_fix_launches
+                    .get(terminal_id)
+                    .is_some_and(|p| p.worktree == worktree_path)
+                {
+                    self.on_check_fix_terminal_exited(terminal_id, *code, cx);
+                }
+                self.on_pending_move_handover_exited(worktree_path, terminal_id, *code, cx);
             }
             TerminalViewEvent::CloseRequested => {
                 let Some((detached_win, pane_id, tab_id)) =
@@ -2179,6 +2238,7 @@ impl AppCore {
             running,
             layout,
             host_folders,
+            moved_worktrees,
             issue_links,
             diff_comments,
             diff_comments_warning,
@@ -2198,6 +2258,7 @@ impl AppCore {
             self.save_review_sessions(cx);
         }
         self.host_folders = host_folders;
+        self.moved_worktrees = moved_worktrees;
         self.fan_out_runs = fan_out_runs;
         self.issue_links = issue_links;
         self.diff_comments.merge_from_disk(diff_comments);
@@ -2792,6 +2853,19 @@ impl AppCore {
                     cx,
                 );
             }
+            if self.pending_check_fix_launches.get(id).is_some_and(|p| p.worktree == *worktree) {
+                self.fail_pending_check_fix_launch(
+                    id,
+                    "Agent tab was closed before starting.".to_owned(),
+                    cx,
+                );
+            }
+            self.fail_pending_move_handover(
+                worktree,
+                id,
+                "Host agent tab was closed before starting.".to_owned(),
+                cx,
+            );
         }
         let still_open_ids: HashSet<&str> =
             self.tab_terminals.iter().map(|(_, id)| id.as_str()).collect();

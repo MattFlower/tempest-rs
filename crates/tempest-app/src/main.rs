@@ -7,34 +7,22 @@
 //! tempest-app --background N
 //! ```
 
-mod ai_context_view;
 mod app_view;
-mod assets;
 mod bench;
-mod browser_server;
-mod browser_view;
-mod diff_comments_ui;
-mod editor_view;
-mod fan_out_view;
-mod history_view;
-mod host_fs;
-mod jj_view;
-mod lsp;
-mod markdown_diff_view;
-mod mermaid_render;
-mod native;
-mod palette;
-mod pr_review_guide;
-mod pr_review_panels;
-mod pr_review_view;
-mod scheduled_work_view;
-mod session_manager_view;
-mod session_panel;
 mod terminal_view;
-mod theme;
-mod vcs_view;
-mod workspace_edit;
-mod worktree_manager_view;
+
+pub(crate) use tempest_browser::{browser_server, browser_view};
+pub(crate) use tempest_editor::editor_view;
+pub(crate) use tempest_host_fs as host_fs;
+pub(crate) use tempest_panels::{
+    fan_out_view, palette, scheduled_work_view, session_manager_view, session_panel,
+    worktree_manager_view,
+};
+pub(crate) use tempest_pr_review::pr_review_view;
+pub(crate) use tempest_ui::{
+    ai_context_view, assets, diff_comments_ui, history_view, lsp, native, theme,
+};
+pub(crate) use tempest_vcs_ui::{jj_view, vcs_view};
 
 use std::time::Duration;
 

@@ -217,6 +217,57 @@ impl AppView {
                     })),
             );
         }
+        if let Some(moved) = self.core.read(cx).moved_worktrees.get(&worktree_path).cloned() {
+            let jump_path = worktree_path.clone();
+            let tip = format!("Open moved worktree on {} ({})", moved.machine, moved.host_path);
+            left = left.child(
+                Button::new("toolbar-moved-to-host")
+                    .debug_selector(|| "toolbar-moved-to-host".to_owned())
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Server)
+                    .label(format!("Moved to {}", moved.machine))
+                    .tooltip(tip)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.jump_to_moved_host_worktree(&jump_path, window, cx);
+                    })),
+            );
+            let stop_term_id =
+                self.core.read(cx).stop_local_agent_button_target(&worktree_path, &moved);
+            if let Some(stop_term_id) = stop_term_id {
+                left = left.child(
+                    Button::new("toolbar-stop-moved-local-agent")
+                        .debug_selector(|| "toolbar-stop-moved-local-agent".to_owned())
+                        .outline()
+                        .xsmall()
+                        .label("Stop Local Agent")
+                        .tooltip("Stop the local agent now that the host agent is running")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.confirm_stop_moved_local_agent(&stop_term_id, cx);
+                        })),
+                );
+            }
+        }
+        if let Some((fallback_key, fallback_move_id, fallback_tip)) =
+            self.core.read(cx).failed_exact_resume_fallback_for(&worktree_path)
+        {
+            left = left.child(
+                Button::new("toolbar-continue-move-handoff")
+                    .debug_selector(|| "toolbar-continue-move-handoff".to_owned())
+                    .outline()
+                    .xsmall()
+                    .label("Continue with Hand-off Prompt")
+                    .tooltip(fallback_tip)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.continue_failed_exact_resume_with_handoff(
+                            &fallback_key,
+                            &fallback_move_id,
+                            window,
+                            cx,
+                        );
+                    })),
+            );
+        }
 
         // New and Split offer the same things, in a tab or in a pane.
         let menu_of = |split: bool| {

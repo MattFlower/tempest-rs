@@ -122,6 +122,7 @@ fn main() {
 
     hub::follow_core(hub.clone(), core);
     hub::follow_worktrees(hub.clone(), paths.clone(), Duration::from_secs(10));
+    hub::follow_saved(hub.clone(), paths.clone(), Duration::from_millis(250));
     watch_core(hub, files.clone(), session.clone());
     if let Err(error) = files.write_state(&state) {
         log(&files, &format!("cannot write {}: {error}", files.state().display()));

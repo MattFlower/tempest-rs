@@ -12,7 +12,10 @@
       "worktreeName": "default",
       "host": null,
       "parentId": null,
-      "createdAt": 1796000000000
+      "createdAt": 1796000000000,
+      "placement": "inTab",
+      "exitCode": null,
+      "reportsStatus": true
     }
   ]
 }

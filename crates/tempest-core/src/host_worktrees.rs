@@ -22,11 +22,32 @@ pub struct RunOutput {
     pub code: Option<i32>,
     pub stdout: String,
     pub stderr: String,
+    /// True when the transport truncated stdout/stderr (never treat as authoritative).
+    pub truncated: bool,
+    /// True when stdout contained invalid UTF-8 bytes that had to be replaced.
+    pub stdout_lossy: bool,
 }
 
 impl RunOutput {
     pub fn succeeded(&self) -> bool {
         self.code == Some(0)
+    }
+
+    /// True when output was neither truncated by the transport nor corrupted by invalid UTF-8.
+    pub fn is_complete_utf8(&self) -> bool {
+        !self.truncated && !self.stdout_lossy
+    }
+
+    /// Verify output is complete valid UTF-8, returning an error suitable for refusing
+    /// partial or undecodable identity-bearing host responses.
+    pub fn require_complete_utf8(&self, command: &str) -> Result<(), String> {
+        if self.truncated {
+            return Err(format!("output from '{command}' on the host was truncated"));
+        }
+        if self.stdout_lossy {
+            return Err(format!("output from '{command}' on the host was not valid UTF-8"));
+        }
+        Ok(())
     }
 
     /// What it said went wrong, or failing that what it printed.
@@ -41,6 +62,18 @@ impl RunOutput {
 /// (the machine is out of reach); a program that fails is an `Ok`.
 pub trait HostRunner {
     fn run(&self, argv: &[&str], cwd: Option<&str>, within: Duration) -> Result<RunOutput, String>;
+
+    /// Like [`Self::run`], streaming raw bytes on stdin (so sensitive data never enters `argv`).
+    fn run_with_stdin(
+        &self,
+        argv: &[&str],
+        cwd: Option<&str>,
+        stdin: &[u8],
+        within: Duration,
+    ) -> Result<RunOutput, String> {
+        let _ = (argv, cwd, stdin, within);
+        Err("Host runner does not support stdin streaming.".to_owned())
+    }
 }
 
 /// For what answers at once.
@@ -70,13 +103,15 @@ fn git_ok(
     within: Duration,
 ) -> Result<String, String> {
     let out = git(runner, cwd, args, within)?;
+    let sub = args.first().copied().unwrap_or_default();
     if out.succeeded() {
+        out.require_complete_utf8(&format!("git {sub}"))?;
         return Ok(out.stdout);
     }
     let reason = out.reason();
     Err(match (out.code, reason.is_empty()) {
-        (None, _) => format!("git {} took too long", args.first().copied().unwrap_or_default()),
-        (_, true) => format!("git {} failed", args.first().copied().unwrap_or_default()),
+        (None, _) => format!("git {sub} took too long"),
+        (_, true) => format!("git {sub} failed"),
         (_, false) => reason,
     })
 }
@@ -151,6 +186,7 @@ pub fn probe_repo(runner: &dyn HostRunner, dir: &str) -> Result<Option<RepoProbe
     if !out.succeeded() {
         return Ok(None);
     }
+    out.require_complete_utf8("git rev-parse")?;
     let mut lines = out.stdout.lines();
     let (Some(toplevel), Some(common)) = (lines.next(), lines.next()) else {
         return Ok(None);
@@ -222,6 +258,9 @@ pub fn list_worktrees(
 /// The account's home directory on the machine.
 pub fn home_dir(runner: &dyn HostRunner) -> Result<String, String> {
     let out = runner.run(&["/bin/sh", "-c", "printf %s \"$HOME\""], None, QUICK)?;
+    if out.succeeded() {
+        out.require_complete_utf8("home_dir")?;
+    }
     let home = out.stdout.trim_end_matches('/').to_owned();
     if out.succeeded() && home.starts_with('/') {
         Ok(home)
@@ -726,10 +765,13 @@ mod tests {
                 command.current_dir(cwd);
             }
             let out = command.output().map_err(|error| error.to_string())?;
+            let stdout_lossy = std::str::from_utf8(&out.stdout).is_err();
             Ok(RunOutput {
                 code: out.status.code(),
                 stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
                 stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+                truncated: false,
+                stdout_lossy,
             })
         }
     }

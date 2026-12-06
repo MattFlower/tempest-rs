@@ -583,13 +583,24 @@ loop --session tempest3-smoke-far`, write a `hosts.json` naming a folder on
 `TEMPEST_NO_DAEMON`. Afterwards remove the machine and stop both cores
 (`hc server stop` with each `HC_SESSION`).
 
+## Moving a local worktree to a host
+
+**Move Worktree to Host…** (`worktree.move-to-host`, in-app only — intentionally no CLI command or MCP tool) moves a local Git worktree's branch and agent session from this Mac to a linked checkout on a connected SSH host (`tempest-core::move_to_host`, `tempest-app/src/app_view/move_to_host.rs`):
+
+- **Preflight & safety invariants**: refuses unreachable hosts, unlinked repositories, detached HEAD, unborn branches, the repository's default branch (and shared remote's default branch), missing shared remotes (local filesystem paths never match), dirty worktrees unless the user explicitly opts in to a WIP commit (file list shown; gitignored files such as `.env` are never committed or copied), and busy/permission-waiting agents (offering **Wait for Agent to Finish**, reacting via `AppCore` notifications with no polling).
+- **Git transport**: pushes locally with `-c push.default=nothing push -- <remote> refs/heads/<branch>:refs/heads/<branch>` (never `--force`, never the default branch), fetches the shared remote on the host, creates the worktree via `host_worktrees::create_worktree` (running the repository's prepare script), and verifies the host worktree's `HEAD` equals the pushed commit before carrying the agent on. A half-finished move can be retried/resumed (reusing a clean existing host worktree on the branch) or abandoned (`abandon_host_worktree`); any pushed branch remains on the remote and is stated plainly.
+- **Agent carry-on**:
+  - By default starts a fresh agent of the same kind on the host with a structured hand-off prompt (branch, commit, recent commits, last user request and assistant summary read off-thread via `tempest-history`, and WIP note).
+  - Opt-in exact session resume is offered only for agents proved with the real CLI: **Claude Code** (`~/.claude/projects/<encoded(host_cwd)>/<id>.jsonl` with `cwd` rewritten, resumed via `--resume <id>`) and **Pi** (`~/.pi/agent/sessions/--<encoded(host_cwd)>--/<file>.jsonl` with the required string `"session"` header `cwd` verified and rewritten, resumed via `--session <path>`). Consent defaults off, names the file and discloses that its conversation contents will be stored on the host at the exact destination path, binds to that destination and the preflight local transcript SHA-256, and resets on host switch, preflight refresh, or drift. **Host dependency: Python 3.6+** (`python3`, required for `dir_fd`-based `O_DIRECTORY | O_NOFOLLOW` traversal, `O_CREAT | O_EXCL` staging, `os.link` no-clobber publication, post-link FD+SHA-256 verification, and the FD-bound strict pre-launch probe — guarantees the existing `file_write` helper cannot provide). Move preflight checks `python3` ≥ 3.6 and greys out the exact-resume checkbox with the reason when it is missing or too old instead of failing mid-move. Transcripts are read locally with `O_NOFOLLOW | O_NONBLOCK` + root/inode/ownership checks and incremental output bounds, streamed over `machine.exec` stdin (never `argv`), verified by SHA-256, and published atomically without clobbering (`os.link`, accepting identical retries and refusing to overwrite different host transcripts) with `0600` permissions; cleanup removes only caller-reserved temporary staging files and never deletes an uncertain final transcript. On any copy, strict pre-launch probe, or launch failure, Tempest fails closed (no automatic downgrade), leaves the local agent intact, reports what failed, and offers an explicit **Continue with Hand-off Prompt** button (clearly recorded as a hand-off, never as exact resume). **Codex** and **Antigravity** always use the hand-off prompt.
+- **Local retention, handover, and multi-window coordination**: the local worktree is kept on disk and recorded in `moved-worktrees.json` (`AppCore::moved_worktrees`, migrated on directory rename and cleared on archive or host removal), shown as a clickable **Moved to `<host>`** badge in the sidebar and toolbar to jump to the host folder. The local agent is stopped **only after** the host agent tab fires `TerminalViewEvent::Started` (`AppCore::pending_move_handovers`); if starting the host agent fails, the local agent stays running. `AppCore::moves_in_flight` prevents a second window on the same worktree from starting a doubled move, and completing a move closes stale move dialogs for that worktree in other windows.
+
 ## Not built
 
 From the design agreed for tempest2's `ssh-remotes` workspace (its
 `AI_DOCS/ssh-hosts.md`): Find in Files, jj view, external formatters and LSP
 over the line, scripts and pull requests for host folders, moving a session
-between machines, detecting a dev server's port automatically from terminal
-output, history and AI Context for host sessions.
+host → Mac or host → host, detecting a dev server's port automatically from
+terminal output, history and AI Context for host sessions.
 
 Of worktrees on hosts and placement, which are built: `list_worktrees` does
 not list host worktrees, the command line does not clone a repository onto

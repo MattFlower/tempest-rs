@@ -1,0 +1,287 @@
+#!/usr/bin/env bash
+# Ephemeral Apple Silicon macOS runner for Tempest CI/Release using Tart VMs.
+#
+# Each CI job gets a fresh APFS copy-on-write clone of a golden macOS VM image
+# (`tempest-ci-base`), runs exactly one GitHub Actions job (`--ephemeral`), and
+# is destroyed immediately afterward. Only a shared `sccache` + Cargo registry
+# cache directory on the host persists across runs.
+#
+# Usage:
+#   scripts/tart-runner.sh init-base         # one-time: pull & provision golden VM image
+#   scripts/tart-runner.sh run [--once]      # start ephemeral runner loop (Ctrl-C to stop)
+#   scripts/tart-runner.sh cleanup           # delete any leftover ephemeral run VMs
+#
+# See docs/self-hosted-mac-runners.md for full setup instructions and security model.
+set -euo pipefail
+
+REPO="${TEMPEST_RUNNER_REPO:-MattFlower/tempest-rs}"
+BASE_IMAGE="${TEMPEST_TART_SOURCE:-ghcr.io/cirruslabs/macos-sequoia-xcode:latest}"
+BASE_VM="${TEMPEST_TART_BASE_VM:-tempest-ci-base}"
+VM_USER="${TEMPEST_TART_USER:-admin}"
+VM_PASS="${TEMPEST_TART_PASS:-admin}"
+VM_CPUS="${TEMPEST_TART_CPUS:-6}"
+VM_MEM_MB="${TEMPEST_TART_MEM_MB:-12288}"
+VM_DISK_GB="${TEMPEST_TART_DISK_GB:-80}"
+CACHE_DIR="${TEMPEST_TART_CACHE_DIR:-$HOME/.cache/tempest-ci-runner}"
+RUNNER_LABEL="${TEMPEST_RUNNER_LABEL:-tempest-macos}"
+RUNNER_PREFIX="${TEMPEST_RUNNER_NAME:-$(scutil --get LocalHostName 2>/dev/null || hostname -s)}"
+SLOT="${TEMPEST_RUNNER_SLOT:-1}"
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+RUST_CHANNEL="$(sed -n 's/^channel = "\(.*\)"/\1/p' "$REPO_ROOT/rust-toolchain.toml" | head -1)"
+RUST_CHANNEL="${RUST_CHANNEL:-stable}"
+
+need() {
+  if ! command -v "$1" >/dev/null 2>&1; then
+    echo "error: missing required command '$1'" >&2
+    exit 1
+  fi
+}
+
+vm_ssh() {
+  local ip="$1"
+  shift
+  sshpass -p "$VM_PASS" ssh \
+    -o StrictHostKeyChecking=no \
+    -o UserKnownHostsFile=/dev/null \
+    -o LogLevel=ERROR \
+    -o ConnectTimeout=5 \
+    "${VM_USER}@${ip}" "$@"
+}
+
+wait_for_vm_ssh() {
+  local vm="$1"
+  local ip=""
+  for _ in $(seq 1 60); do
+    ip="$(tart ip "$vm" 2>/dev/null || true)"
+    if [ -n "$ip" ] && vm_ssh "$ip" "true" >/dev/null 2>&1; then
+      printf '%s\n' "$ip"
+      return 0
+    fi
+    sleep 2
+  done
+  echo "error: timed out waiting for SSH on VM '$vm'" >&2
+  return 1
+}
+
+init_base() {
+  need tart
+  need sshpass
+  need curl
+  need jq
+
+  echo "==> Cloning $BASE_IMAGE into $BASE_VM..."
+  if tart list -q | grep -Fxq "$BASE_VM"; then
+    echo "error: VM '$BASE_VM' already exists. Delete it first with: tart delete $BASE_VM" >&2
+    exit 1
+  fi
+  tart clone "$BASE_IMAGE" "$BASE_VM"
+  tart set "$BASE_VM" --cpu "$VM_CPUS" --memory "$VM_MEM_MB" --disk-size "$VM_DISK_GB"
+
+  echo "==> Starting $BASE_VM to install Rust ($RUST_CHANNEL), sccache, and actions-runner..."
+  tart run "$BASE_VM" --no-graphics &
+  INIT_RUN_PID=$!
+  trap 'tart stop "$BASE_VM" >/dev/null 2>&1 || true; [ -n "${INIT_RUN_PID:-}" ] && wait "$INIT_RUN_PID" 2>/dev/null || true' EXIT
+
+  local ip
+  ip="$(wait_for_vm_ssh "$BASE_VM")"
+  echo "==> VM reachable at $ip; provisioning..."
+
+  # Fetch latest GitHub Actions macOS ARM64 runner URL on the host so the VM
+  # does not need GitHub API credentials.
+  local runner_url
+  runner_url="$(curl -sf https://api.github.com/repos/actions/runner/releases/latest \
+    | jq -r '.assets[] | select(.name | test("actions-runner-osx-arm64-[0-9.]+\\.tar\\.gz$")) | .browser_download_url' \
+    | head -1)"
+  if [ -z "$runner_url" ]; then
+    echo "error: could not resolve latest actions-runner-osx-arm64 tarball URL" >&2
+    exit 1
+  fi
+
+  vm_ssh "$ip" "bash -euo pipefail -s" "$RUST_CHANNEL" "$runner_url" <<'EOF'
+RUST_CHANNEL="$1"
+RUNNER_URL="$2"
+export PATH="/opt/homebrew/bin:$HOME/.cargo/bin:$PATH"
+
+# 1. Install sccache + jq via Homebrew if not present.
+if ! command -v sccache >/dev/null 2>&1; then
+  brew install sccache
+fi
+
+# 2. Install rustup and the pinned workspace toolchain + Intel cross-target.
+if ! command -v rustup >/dev/null 2>&1; then
+  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+    | sh -s -- -y --default-toolchain "$RUST_CHANNEL" --component rustfmt,clippy
+fi
+export PATH="$HOME/.cargo/bin:$PATH"
+rustup toolchain install "$RUST_CHANNEL" --component rustfmt,clippy
+rustup default "$RUST_CHANNEL"
+rustup target add x86_64-apple-darwin
+
+# 3. Install the GitHub Actions runner binary (unconfigured — configured per ephemeral run).
+mkdir -p "$HOME/actions-runner"
+cd "$HOME/actions-runner"
+curl -sSfL "$RUNNER_URL" -o runner.tar.gz
+tar -xzf runner.tar.gz
+rm -f runner.tar.gz
+
+echo "Provisioned: $(rustc --version), $(sccache --version), runner $(./config.sh --version)"
+EOF
+
+  echo "==> Stopping $BASE_VM cleanly..."
+  tart stop "$BASE_VM"
+  wait "$INIT_RUN_PID" 2>/dev/null || true
+  INIT_RUN_PID=""
+  trap - EXIT
+  echo "==> Base image '$BASE_VM' is ready."
+}
+
+run_one_job() {
+  local vm="tempest-ci-run-${SLOT}-$$"
+  local runner_name="${RUNNER_PREFIX}-slot${SLOT}-$(date +%s)"
+  local run_pid=""
+  local interrupted=0
+
+  deregister_runner() {
+    # Immediately remove an idle runner registration from GitHub when stopped
+    # early (e.g. Ctrl-C) so the workflow router does not see a ghost online
+    # runner while GitHub waits for heartbeat timeout.
+    local rid
+    rid="$(gh api "repos/${REPO}/actions/runners?per_page=100" 2>/dev/null \
+      | jq -r --arg name "$runner_name" '.runners[]? | select(.name == $name and .busy == false) | .id' 2>/dev/null \
+      | head -1 || true)"
+    if [ -n "$rid" ]; then
+      gh api -X DELETE "repos/${REPO}/actions/runners/${rid}" >/dev/null 2>&1 || true
+    fi
+  }
+  cleanup_vm() {
+    deregister_runner
+    tart stop "$vm" >/dev/null 2>&1 || true
+    if [ -n "$run_pid" ]; then
+      wait "$run_pid" 2>/dev/null || true
+    fi
+    tart delete "$vm" >/dev/null 2>&1 || true
+  }
+  on_signal() {
+    interrupted=1
+    cleanup_vm
+    exit 130
+  }
+  trap cleanup_vm RETURN
+  trap on_signal INT TERM
+
+  mkdir -p "$CACHE_DIR/sccache" "$CACHE_DIR/cargo-slot-${SLOT}" || return 1
+
+  echo "==> Requesting ephemeral registration token for $REPO..."
+  local reg_token
+  reg_token="$(gh api -X POST "repos/${REPO}/actions/runners/registration-token" --jq .token)" || return 1
+  if [ -z "$reg_token" ]; then
+    echo "error: failed to get registration token (check 'gh auth status' and repo admin rights)" >&2
+    return 1
+  fi
+
+  echo "==> Cloning $BASE_VM -> $vm (APFS copy-on-write)..."
+  tart clone "$BASE_VM" "$vm" || return 1
+  tart set "$vm" --cpu "$VM_CPUS" --memory "$VM_MEM_MB" || return 1
+
+  echo "==> Booting ephemeral VM $vm (mounting $CACHE_DIR)..."
+  tart run "$vm" --no-graphics --dir="tempest-cache:${CACHE_DIR}" &
+  run_pid=$!
+
+  local ip
+  ip="$(wait_for_vm_ssh "$vm")" || return 1
+  echo "==> Registering ephemeral runner '$runner_name' (label: $RUNNER_LABEL) on $ip..."
+
+  vm_ssh "$ip" "bash -euo pipefail -s" "$REPO" "$runner_name" "$RUNNER_LABEL" "$reg_token" "$SLOT" <<'EOF' || return 1
+REPO="$1"
+RUNNER_NAME="$2"
+RUNNER_LABEL="$3"
+REG_TOKEN="$4"
+SLOT="$5"
+
+export PATH="/opt/homebrew/bin:$HOME/.cargo/bin:$PATH"
+SHARED_CACHE="/Volumes/My Shared Files/tempest-cache"
+if [ -d "$SHARED_CACHE" ]; then
+  mkdir -p "$SHARED_CACHE/sccache" "$SHARED_CACHE/cargo-slot-${SLOT}"
+  export SCCACHE_DIR="$SHARED_CACHE/sccache"
+  export SCCACHE_CACHE_SIZE="${SCCACHE_CACHE_SIZE:-20G}"
+  export CARGO_HOME="$SHARED_CACHE/cargo-slot-${SLOT}"
+fi
+
+cd "$HOME/actions-runner"
+./config.sh \
+  --url "https://github.com/${REPO}" \
+  --token "$REG_TOKEN" \
+  --name "$RUNNER_NAME" \
+  --labels "$RUNNER_LABEL" \
+  --ephemeral \
+  --unattended \
+  --replace
+
+./run.sh
+EOF
+  echo "==> Job complete on $runner_name; destroying ephemeral VM $vm..."
+  [ "$interrupted" = 0 ]
+}
+
+run_loop() {
+  need tart
+  need sshpass
+  need gh
+  need jq
+
+  local once=0
+  if [ "${1:-}" = "--once" ]; then
+    once=1
+  fi
+
+  if ! tart list -q | grep -Fxq "$BASE_VM"; then
+    echo "error: base VM '$BASE_VM' not found. Run: scripts/tart-runner.sh init-base" >&2
+    exit 1
+  fi
+
+  if [ "$once" = 1 ]; then
+    run_one_job
+    return $?
+  fi
+
+  while true; do
+    local status=0
+    run_one_job || status=$?
+    if [ "$status" -ne 0 ]; then
+      echo "warning: runner iteration exited with status $status; retrying in 10s..." >&2
+      sleep 10
+    else
+      sleep 2
+    fi
+  done
+}
+
+cleanup_all() {
+  need tart
+  local found=0
+  while IFS= read -r vm; do
+    case "$vm" in
+      tempest-ci-run-*)
+        found=1
+        echo "Removing leftover ephemeral VM: $vm"
+        tart stop "$vm" >/dev/null 2>&1 || true
+        tart delete "$vm" || true
+        ;;
+    esac
+  done < <(tart list -q)
+  if [ "$found" = 0 ]; then
+    echo "No leftover tempest-ci-run-* VMs found."
+  fi
+}
+
+case "${1:-}" in
+  init-base) init_base ;;
+  run) shift; run_loop "$@" ;;
+  cleanup) cleanup_all ;;
+  *)
+    echo "Usage: $0 {init-base|run [--once]|cleanup}" >&2
+    exit 2
+    ;;
+esac

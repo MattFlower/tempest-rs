@@ -1165,6 +1165,7 @@ fn pages(view: &WeakEntity<AppView>, app: &AppCore) -> Vec<SettingPage> {
         programs,
         diagnostics_page(view, app),
         super::phone::phone_page(view),
+        super::linear::linear_page(view),
     ]
 }
 
@@ -1173,7 +1174,7 @@ fn pages(view: &WeakEntity<AppView>, app: &AppCore) -> Vec<SettingPage> {
 pub(super) fn page_index_for(wanted: &str) -> Option<usize> {
     let trimmed = wanted.trim();
     if let Ok(index) = trimmed.parse::<usize>() {
-        return (index < 10).then_some(index);
+        return (index < 11).then_some(index);
     }
     match trimmed.to_ascii_lowercase().as_str() {
         "general" => Some(0),
@@ -1186,6 +1187,7 @@ pub(super) fn page_index_for(wanted: &str) -> Option<usize> {
         "programs" => Some(7),
         "diagnostics" => Some(8),
         "phone" => Some(9),
+        "linear" => Some(10),
         _ => None,
     }
 }

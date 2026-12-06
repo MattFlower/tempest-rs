@@ -532,12 +532,16 @@ impl SessionPanel {
 
         let view = cx.entity().downgrade();
         let menu_url = issue.url.clone();
+        let open_label = match issue.source {
+            tempest_core::issue::IssueSource::Github => "Open on GitHub",
+            tempest_core::issue::IssueSource::Linear => "Open in Linear",
+        };
         let more =
             Button::new("issue-menu").ghost().xsmall().icon(IconName::Ellipsis).dropdown_menu(
                 move |menu, _, _| {
                     let open_ext = {
                         let (view, url) = (view.clone(), menu_url.clone());
-                        PopupMenuItem::new("Open on GitHub").on_click(move |_, window, cx| {
+                        PopupMenuItem::new(open_label).on_click(move |_, window, cx| {
                             let (view, url) = (view.clone(), url.clone());
                             window.defer(cx, move |_, cx| {
                                 let _ = view.update(cx, |_, cx| {
@@ -558,6 +562,9 @@ impl SessionPanel {
 
         let subtitle = match &issue.repo_slug {
             Some(slug) if !slug.is_empty() => format!("{slug}#{} · issue", issue.number),
+            _ if issue.source == tempest_core::issue::IssueSource::Linear => {
+                format!("{} · Linear issue", issue.label())
+            }
             _ => format!("#{} · issue", issue.number),
         };
         let open_url = issue.url.clone();
@@ -1122,6 +1129,7 @@ mod tests {
             title: "Fix login timeout".into(),
             url: "https://github.com/o/r/issues/42".into(),
             repo_slug: Some("o/r".into()),
+            identifier: None,
         };
         let target = Target {
             request: Request {

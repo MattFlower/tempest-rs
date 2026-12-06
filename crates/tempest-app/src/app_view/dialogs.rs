@@ -137,6 +137,8 @@ pub(super) struct FanOutContestantRow {
 pub(super) enum NewWorktreeMode {
     Blank,
     Issue,
+    /// From a Linear issue (`TEM-9`).
+    Linear,
     Pr,
 }
 
@@ -150,11 +152,25 @@ pub(super) enum IssuePickerState {
 pub(super) struct NewWorktreeFrom {
     pub mode: NewWorktreeMode,
     pub source_ref: Entity<InputState>,
+    /// Open GitHub issues, for From Issue.
     pub issues: IssuePickerState,
+    /// Open Linear issues, for From Linear.
+    pub linear_issues: IssuePickerState,
     pub start_agent: bool,
     pub agent_kind: tempest_core::types::PaneTabKind,
     /// Where a blank worktree is made, when there is a host it could go to.
     pub place: Option<super::host_repos::PlaceState>,
+}
+
+impl NewWorktreeFrom {
+    /// The issue picker shown in `mode`, if it has one.
+    pub(super) fn picker_mut(&mut self, mode: NewWorktreeMode) -> Option<&mut IssuePickerState> {
+        match mode {
+            NewWorktreeMode::Issue => Some(&mut self.issues),
+            NewWorktreeMode::Linear => Some(&mut self.linear_issues),
+            NewWorktreeMode::Blank | NewWorktreeMode::Pr => None,
+        }
+    }
 }
 
 pub(super) enum Dialog {
@@ -632,6 +648,7 @@ impl AppView {
             mode: NewWorktreeMode::Blank,
             source_ref,
             issues: IssuePickerState::Idle,
+            linear_issues: IssuePickerState::Idle,
             start_agent,
             agent_kind,
             place: self.initial_place(&repo, cx),
@@ -859,10 +876,13 @@ impl AppView {
         let repo_path = repo.path.clone();
         let focus_target = match mode {
             NewWorktreeMode::Blank => name.clone(),
-            NewWorktreeMode::Issue | NewWorktreeMode::Pr => from.source_ref.clone(),
+            NewWorktreeMode::Issue | NewWorktreeMode::Linear | NewWorktreeMode::Pr => {
+                from.source_ref.clone()
+            }
         };
         let placeholder = match mode {
             NewWorktreeMode::Issue => "Issue #42, owner/repo#42, or GitHub URL",
+            NewWorktreeMode::Linear => "Linear issue TEM-9, or its URL",
             NewWorktreeMode::Pr => "PR #142, owner/repo#142, or GitHub URL",
             NewWorktreeMode::Blank => "",
         };
@@ -872,32 +892,28 @@ impl AppView {
             });
         }
         let should_fetch_issues =
-            mode == NewWorktreeMode::Issue && matches!(from.issues, IssuePickerState::Idle);
-        if should_fetch_issues {
-            from.issues = IssuePickerState::Loading;
+            from.picker_mut(mode).is_some_and(|picker| matches!(picker, IssuePickerState::Idle));
+        if should_fetch_issues && let Some(picker) = from.picker_mut(mode) {
+            *picker = IssuePickerState::Loading;
         }
         focus_target.update(cx, |input, cx| input.focus(window, cx));
         cx.notify();
 
-        if should_fetch_issues {
-            let tools = self.core.read(cx).pr_tools();
+        if should_fetch_issues && let Some(provider) = self.core.read(cx).issue_provider(mode) {
             cx.spawn(async move |this, cx| {
                 let fetched = cx
                     .background_executor()
-                    .spawn(async move {
-                        let provider = tempest_core::issue::GithubIssueProvider::new(tools);
-                        tempest_core::issue::IssueProvider::list_open_issues(
-                            &provider,
-                            std::path::Path::new(&repo_path),
-                        )
-                    })
+                    .spawn(
+                        async move { provider.list_open_issues(std::path::Path::new(&repo_path)) },
+                    )
                     .await;
                 let _ = this.update(cx, |this, cx| {
                     if let Some(DialogState { id, dialog: Dialog::New { from, .. }, .. }) =
                         &mut this.dialog
                         && *id == dialog_id
+                        && let Some(picker) = from.picker_mut(mode)
                     {
-                        from.issues = match fetched {
+                        *picker = match fetched {
                             Ok(list) => IssuePickerState::Ready(list),
                             Err(error) => IssuePickerState::Error(error),
                         };
@@ -1022,7 +1038,7 @@ impl AppView {
                     self.close_dialog(window, cx);
                     self.check_out_pr(repo_id, slug, number, window, cx);
                 }
-                NewWorktreeMode::Issue => {
+                mode @ (NewWorktreeMode::Issue | NewWorktreeMode::Linear) => {
                     let typed = from.source_ref.read(cx).value().trim().to_owned();
                     if tempest_core::issue::detect_github_url_kind(&typed)
                         == Some(tempest_core::issue::DetectedUrlKind::PullRequest)
@@ -1032,11 +1048,31 @@ impl AppView {
                             cx,
                         );
                     }
-                    let Some(issue_ref) = tempest_core::issue::parse_issue_target(&typed) else {
-                        return self.fail_dialog(
-                            "Enter an issue number, owner/repo#n, or GitHub issue URL",
-                            cx,
-                        );
+                    let linear_ref = tempest_core::issue::linear::parse_linear_target(&typed);
+                    let parsed = if mode == NewWorktreeMode::Linear {
+                        if tempest_core::issue::parse_issue_target(&typed).is_some() {
+                            return self.fail_dialog(
+                                "That looks like a GitHub issue — switch to From Issue.",
+                                cx,
+                            );
+                        }
+                        linear_ref.ok_or("Enter a Linear issue ID such as TEM-9, or its URL")
+                    } else {
+                        if linear_ref.is_some() {
+                            return self.fail_dialog(
+                                "That looks like a Linear issue — switch to From Linear.",
+                                cx,
+                            );
+                        }
+                        tempest_core::issue::parse_issue_target(&typed)
+                            .ok_or("Enter an issue number, owner/repo#n, or GitHub issue URL")
+                    };
+                    let issue_ref = match parsed {
+                        Ok(issue_ref) => issue_ref,
+                        Err(error) => return self.fail_dialog(error, cx),
+                    };
+                    let Some(provider) = self.core.read(cx).issue_provider(mode) else {
+                        return;
                     };
                     let repo_id = repo.id.clone();
                     let repo_path = repo.path.clone();
@@ -1045,16 +1081,12 @@ impl AppView {
                     let dialog_id = state.id;
                     state.busy = true;
                     state.error = None;
-                    let tools = self.core.read(cx).pr_tools();
                     cx.spawn_in(window, async move |this, cx| {
                         let made = {
                             let repo_id = repo_id.clone();
                             cx.background_executor()
                                 .spawn(async move {
-                                    let provider =
-                                        tempest_core::issue::GithubIssueProvider::new(tools);
-                                    let detail = tempest_core::issue::IssueProvider::fetch_issue(
-                                        &provider,
+                                    let detail = provider.fetch_issue(
                                         std::path::Path::new(&repo_path),
                                         &issue_ref,
                                     )?;
@@ -1904,6 +1936,12 @@ impl AppView {
                         NewWorktreeMode::Issue,
                         cx,
                     ))
+                    .child(mode_tab(
+                        "new-worktree-mode-linear",
+                        "From Linear",
+                        NewWorktreeMode::Linear,
+                        cx,
+                    ))
                     .child(mode_tab("new-worktree-mode-pr", "From PR", NewWorktreeMode::Pr, cx));
 
                 let (content, confirm_label): (AnyElement, &'static str) = match from.mode {
@@ -1966,9 +2004,11 @@ impl AppView {
                             "Create",
                         )
                     }
-                    NewWorktreeMode::Issue => {
+                    mode @ (NewWorktreeMode::Issue | NewWorktreeMode::Linear) => {
+                        let linear = mode == NewWorktreeMode::Linear;
                         let query = from.source_ref.read(cx).value().to_string();
-                        let picker: AnyElement = match &from.issues {
+                        let picker_state = if linear { &from.linear_issues } else { &from.issues };
+                        let picker: AnyElement = match picker_state {
                             IssuePickerState::Idle | IssuePickerState::Loading => div()
                                 .text_size(px(11.))
                                 .text_color(theme::overlay())
@@ -1985,17 +2025,25 @@ impl AppView {
                                     div()
                                         .text_size(px(11.))
                                         .text_color(theme::overlay())
-                                        .child("No open issues assigned to or created by you.")
+                                        .child(if linear {
+                                            "No open Linear issues assigned to or created by you."
+                                        } else {
+                                            "No open issues assigned to or created by you."
+                                        })
                                         .into_any_element()
                                 } else if matches.is_empty() {
                                     div()
                                         .text_size(px(11.))
                                         .text_color(theme::overlay())
-                                        .child("No matching open issues (you can still enter any number or URL).")
+                                        .child(if linear {
+                                            "No matching open issues (you can still enter any ID or URL)."
+                                        } else {
+                                            "No matching open issues (you can still enter any number or URL)."
+                                        })
                                         .into_any_element()
                                 } else {
-                                    let selected_num = tempest_core::issue::parse_issue_target(&query)
-                                        .map(|r| r.number);
+                                    let selected = tempest_core::issue::parse_any_issue_target(&query)
+                                        .map(|r| r.label());
                                     let mut list = div()
                                         .id("new-worktree-issue-picker")
                                         .debug_selector(|| "new-worktree-issue-picker".to_owned())
@@ -2010,17 +2058,19 @@ impl AppView {
                                         .flex_col()
                                         .gap_0p5();
                                     for issue in matches.into_iter().take(20) {
-                                        let number = issue.number;
-                                        let is_selected = selected_num == Some(number);
+                                        let label = issue.label();
+                                        // `issue-picker-row-42`, `issue-picker-row-TEM-9`.
+                                        let row_id = format!(
+                                            "issue-picker-row-{}",
+                                            issue.identifier.clone().unwrap_or_else(|| issue.number.to_string())
+                                        );
+                                        let is_selected = selected.as_deref() == Some(label.as_str());
                                         let source_ref = from.source_ref.clone();
+                                        let value = label.clone();
                                         list = list.child(
                                             div()
-                                                .id(SharedString::from(format!(
-                                                    "issue-picker-row-{number}"
-                                                )))
-                                                .debug_selector(move || {
-                                                    format!("issue-picker-row-{number}")
-                                                })
+                                                .id(SharedString::from(row_id.clone()))
+                                                .debug_selector(move || row_id.clone())
                                                 .px_2()
                                                 .py_1()
                                                 .rounded_sm()
@@ -2033,18 +2083,14 @@ impl AppView {
                                                 .hover(|style| style.bg(theme::surface0()))
                                                 .on_click(move |_, window, cx| {
                                                     source_ref.update(cx, |input, cx| {
-                                                        input.set_value(
-                                                            format!("#{number}"),
-                                                            window,
-                                                            cx,
-                                                        );
+                                                        input.set_value(value.clone(), window, cx);
                                                     });
                                                 })
                                                 .child(
                                                     div()
                                                         .flex_none()
                                                         .text_color(theme::blue())
-                                                        .child(format!("#{number}")),
+                                                        .child(label),
                                                 )
                                                 .child(
                                                     div()
@@ -2101,7 +2147,11 @@ impl AppView {
                                 .flex()
                                 .flex_col()
                                 .gap_2()
-                                .child(label("GitHub issue (number, owner/repo#n, or URL)"))
+                                .child(label(if linear {
+                                    "Linear issue (ID such as TEM-9, or URL)"
+                                } else {
+                                    "GitHub issue (number, owner/repo#n, or URL)"
+                                }))
                                 .child(
                                     div()
                                         .debug_selector(|| "new-worktree-source-ref".to_owned())
@@ -5000,6 +5050,21 @@ fn matching_branches<'a>(branches: impl IntoIterator<Item = &'a str>, typed: &st
 }
 
 impl AppCore {
+    /// Where the issues for From Issue (GitHub) or From Linear come from;
+    /// `None` for the other modes.
+    pub(super) fn issue_provider(
+        &self,
+        mode: NewWorktreeMode,
+    ) -> Option<Box<dyn tempest_core::issue::IssueProvider>> {
+        match mode {
+            NewWorktreeMode::Issue => {
+                Some(Box::new(tempest_core::issue::GithubIssueProvider::new(self.pr_tools())))
+            }
+            NewWorktreeMode::Linear => Some(Box::new(self.linear.clone())),
+            NewWorktreeMode::Blank | NewWorktreeMode::Pr => None,
+        }
+    }
+
     /// Carry a renamed worktree's layout, selection and saved state to its new path.
     pub(super) fn worktree_moved(
         &mut self,
@@ -8047,6 +8112,142 @@ exit 1
         assert!(args_text.contains("GitHub issue owner/repo#43"), "{args_text}");
         assert!(args_text.contains("quoted issue content"), "{args_text}");
         assert!(args_text.contains("> Retry transient errors"), "{args_text}");
+    }
+
+    #[gpui_kit::test]
+    fn new_worktree_dialog_creates_from_linear_issue_and_starts_agent(cx: &mut TestAppContext) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let root = scratch.config.parent().unwrap().to_path_buf();
+        let wt_root = root.join("worktrees");
+
+        // A stand-in Linear with one open issue, signed in with a key.
+        let linear = tempest_linear::fake::FakeLinear::start();
+        linear.accept_api_key("lin_api_test");
+        linear.add_issue(tempest_linear::fake::issue_json(
+            "TEM-9",
+            "New session from Linear Ticket",
+            "Add a new option.",
+            "matt/tem-9-new-session",
+        ));
+        let store =
+            tempest_linear::credentials::MemoryStore::with(tempest_linear::credentials::Saved {
+                credentials: tempest_linear::Credentials::ApiKey { key: "lin_api_test".into() },
+                account: None,
+            });
+        let auth = tempest_linear::Auth::new(std::sync::Arc::new(store), linear.endpoints.clone());
+
+        let captured = root.join("standin-claude-args.txt");
+        let standin = root.join("standin-claude.sh");
+        std::fs::write(
+            &standin,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{0}.part' && mv '{0}.part' '{0}'\n",
+                captured.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&standin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.linear = tempest_linear::LinearIssueProvider::new(
+                    tempest_linear::LinearClient::new(auth),
+                );
+            });
+            app.change_config(
+                |c| {
+                    c.worktree_root = wt_root.to_string_lossy().into_owned();
+                    c.claude_path = Some(standin.to_string_lossy().into_owned());
+                },
+                cx,
+            );
+        });
+        eventually(cx, "config saved", |cx| {
+            view.read_with(cx, |app, cx| !app.core.read(cx).saving_config)
+        });
+        let repo = view.read_with(cx, |app, cx| app.core.read(cx).repos[0].clone());
+
+        view.update_in(cx, |app, window, cx| {
+            app.open_new_worktree(&repo.id, window, cx);
+            app.set_new_worktree_mode(NewWorktreeMode::Linear, window, cx);
+        });
+        eventually(cx, "open Linear issues loaded in picker", |cx| {
+            view.read_with(cx, |app, _| {
+                matches!(
+                    &app.dialog,
+                    Some(DialogState {
+                        dialog: Dialog::New {
+                            from: NewWorktreeFrom { linear_issues: IssuePickerState::Ready(list), .. },
+                            ..
+                        },
+                        ..
+                    }) if list.len() == 1 && list[0].label() == "TEM-9"
+                )
+            })
+        });
+        if cfg!(debug_assertions) {
+            let row = cx
+                .debug_bounds("issue-picker-row-TEM-9")
+                .expect("Linear picker row TEM-9 is drawn")
+                .center();
+            cx.simulate_click(row, gpui_kit::Modifiers::default());
+            cx.run_until_parked();
+        } else {
+            view.update_in(cx, |app, window, cx| {
+                let Some(DialogState { dialog: Dialog::New { from, .. }, .. }) = &app.dialog else {
+                    panic!();
+                };
+                from.source_ref.update(cx, |input, cx| input.set_value("TEM-9", window, cx));
+            });
+        }
+
+        // A GitHub reference is turned away in From Linear.
+        view.update_in(cx, |app, window, cx| {
+            let Some(DialogState { dialog: Dialog::New { from, .. }, .. }) = &mut app.dialog else {
+                panic!();
+            };
+            assert_eq!(from.source_ref.read(cx).value().as_ref(), "TEM-9");
+            from.source_ref.update(cx, |input, cx| input.set_value("#42", window, cx));
+            app.submit_dialog(window, cx);
+            assert_eq!(
+                app.dialog.as_ref().and_then(|state| state.error.as_deref()),
+                Some("That looks like a GitHub issue — switch to From Issue.")
+            );
+        });
+
+        view.update_in(cx, |app, window, cx| {
+            if let Some(DialogState { dialog: Dialog::New { from, .. }, .. }) = &mut app.dialog {
+                from.start_agent = true;
+                from.agent_kind = tempest_core::types::PaneTabKind::Claude;
+                from.source_ref.update(cx, |input, cx| input.set_value("TEM-9", window, cx));
+            }
+            app.submit_dialog(window, cx);
+        });
+        eventually(cx, "Linear worktree created and stand-in agent received prompt", |cx| {
+            captured.exists()
+                && view.read_with(cx, |app, _| {
+                    app.selected
+                        .as_deref()
+                        .is_some_and(|p| p.ends_with("tem-9-new-session-from-linear-ticket"))
+                })
+        });
+        view.read_with(cx, |app, cx| {
+            let path = app.selected.clone().unwrap();
+            let linked =
+                app.core.read(cx).issue_links.get(&path).cloned().expect("link remembered");
+            assert_eq!(linked.label(), "TEM-9");
+            let head = std::process::Command::new("git")
+                .args(["rev-parse", "--abbrev-ref", "HEAD"])
+                .current_dir(&path)
+                .output()
+                .unwrap();
+            assert_eq!(String::from_utf8_lossy(&head.stdout).trim(), "matt/tem-9-new-session");
+        });
+        let args_text = std::fs::read_to_string(&captured).unwrap();
+        assert!(args_text.contains("Linear issue TEM-9"), "{args_text}");
+        assert!(args_text.contains("> Add a new option."), "{args_text}");
     }
 
     #[gpui_kit::test]

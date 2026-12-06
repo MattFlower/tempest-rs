@@ -866,6 +866,8 @@ pub struct Control {
     /// helper address and immediately before `attach_checked`, allowing tests
     /// to rebind an SSH alias between helper creation and attach.
     before_helper_attach_hook: Option<HelperAttachHook>,
+    /// Asks Linear about issues for `from_issue`; tests give a stand-in.
+    linear: tempest_linear::LinearIssueProvider,
 }
 
 impl Control {
@@ -888,6 +890,7 @@ impl Control {
             before_machine_id_lookup_hook: None,
             after_remote_ack_hook: None,
             before_helper_attach_hook: None,
+            linear: Default::default(),
         }
     }
 
@@ -916,6 +919,11 @@ impl Control {
     }
 
     #[doc(hidden)]
+    /// Use `provider` for Linear issues instead of Linear's API.
+    pub fn set_linear_provider(&mut self, provider: tempest_linear::LinearIssueProvider) {
+        self.linear = provider;
+    }
+
     pub fn set_before_helper_attach_hook(&mut self, hook: Option<HelperAttachHook>) {
         self.before_helper_attach_hook = hook;
     }
@@ -1524,19 +1532,32 @@ impl Control {
                 )
                 .map_err(|error| ControlError::new(400, "workspace_create_failed", error.0))?
         } else if let Some(issue_spec) = from_issue {
-            let issue_ref = tempest_core::issue::parse_issue_target(&issue_spec).ok_or_else(|| {
-                ControlError::bad_request(format!(
-                    "Invalid issue reference '{issue_spec}'. Expected a number, owner/repo#n, or GitHub issue URL."
-                ))
-            })?;
+            let issue_ref =
+                tempest_core::issue::parse_any_issue_target(&issue_spec).ok_or_else(|| {
+                    ControlError::bad_request(format!(
+                        "Invalid issue reference '{issue_spec}'. Expected a number, owner/repo#n, GitHub issue URL, Linear issue ID (TEM-9) or Linear issue URL."
+                    ))
+                })?;
+            let linear = self.linear.clone();
             let manager = self.manager();
-            let tools = tempest_core::pr::Tools::new(manager.config(), manager.resolver());
-            let provider = tempest_core::issue::GithubIssueProvider::new(tools);
-            let detail = tempest_core::issue::IssueProvider::fetch_issue(
-                &provider,
-                Path::new(&repo.path),
-                &issue_ref,
-            )
+            let detail = match issue_ref.source {
+                tempest_core::issue::IssueSource::Github => {
+                    let tools = tempest_core::pr::Tools::new(manager.config(), manager.resolver());
+                    let provider = tempest_core::issue::GithubIssueProvider::new(tools);
+                    tempest_core::issue::IssueProvider::fetch_issue(
+                        &provider,
+                        Path::new(&repo.path),
+                        &issue_ref,
+                    )
+                }
+                tempest_core::issue::IssueSource::Linear => {
+                    tempest_core::issue::IssueProvider::fetch_issue(
+                        &linear,
+                        Path::new(&repo.path),
+                        &issue_ref,
+                    )
+                }
+            }
             .map_err(|error| ControlError::new(400, "workspace_create_failed", error))?;
             let created = manager
                 .create_worktree_from_issue(

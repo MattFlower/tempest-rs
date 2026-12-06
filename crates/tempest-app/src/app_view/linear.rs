@@ -1,0 +1,536 @@
+//! Settings → Linear: connecting Tempest to Linear ("Connect with Linear",
+//! or a personal API key), seeing who it is connected as, and
+//! disconnecting. The work is `tempest_linear`'s; this keeps what the page
+//! shows and runs each step off the main thread.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::setting::{SettingGroup, SettingItem, SettingPage};
+use gpui_kit::component::{Disableable, Icon, Sizable};
+use gpui_kit::prelude::*;
+use gpui_kit::{AnyElement, App, Context, Entity, SharedString, WeakEntity, Window, div, px};
+use tempest_linear::oauth::{SIGN_IN_TIMEOUT, SignIn};
+use tempest_linear::{Connection, Credentials, LinearClient};
+
+use super::AppView;
+use super::core::AppCore;
+use crate::theme;
+
+/// What Settings → Linear shows.
+#[derive(Default)]
+pub(super) struct LinearSettings {
+    /// How Tempest is connected; `None` until looked at.
+    pub connection: Option<Result<Connection, String>>,
+    /// Set from "Connect with Linear" until that attempt has ended, even
+    /// when cancelled (it still holds the loopback port until then); the
+    /// flag cancels it.
+    pub connecting: Option<Arc<AtomicBool>>,
+    /// Checking a key, or disconnecting.
+    pub busy: bool,
+    /// Why the last attempt failed.
+    pub error: Option<String>,
+}
+
+impl LinearSettings {
+    /// Nothing under way: one step at a time, so two cannot both keep a
+    /// sign-in, the slower one winning.
+    pub fn idle(&self) -> bool {
+        self.connecting.is_none() && !self.busy
+    }
+
+    /// A Connect with Linear attempt that was cancelled and has not ended.
+    pub fn cancelling(&self) -> bool {
+        self.connecting.as_ref().is_some_and(|flag| flag.load(Ordering::SeqCst))
+    }
+}
+
+impl AppCore {
+    fn linear_client(&self) -> LinearClient {
+        self.linear.client().clone()
+    }
+
+    /// Look at the kept sign-in again (Keychain, so off this thread).
+    pub(super) fn load_linear_connection(&mut self, cx: &mut Context<Self>) {
+        let auth = self.linear_client().auth().clone();
+        cx.spawn(async move |this, cx| {
+            let connection = cx
+                .background_executor()
+                .spawn(async move { auth.connection().map_err(|error| error.to_string()) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                // A step under way says how it ended itself.
+                if this.linear_settings.idle() {
+                    this.linear_settings.connection = Some(connection);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// "Connect with Linear": listen on the loopback, send the browser to
+    /// Linear, and keep what comes back.
+    pub(super) fn connect_linear(&mut self, cx: &mut Context<Self>) {
+        if !self.linear_settings.idle() {
+            return;
+        }
+        let client = self.linear_client();
+        let port = self.linear_redirect_port;
+        let cancelled = Arc::new(AtomicBool::new(false));
+        self.linear_settings.connecting = Some(cancelled.clone());
+        self.linear_settings.error = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let endpoints = client.auth().endpoints().clone();
+            let started = cx
+                .background_executor()
+                .spawn(async move {
+                    SignIn::start_with(&endpoints, tempest_linear::oauth::CLIENT_ID, port)
+                })
+                .await;
+            let outcome = match started {
+                Ok(sign_in) => {
+                    let url = sign_in.url.clone();
+                    if this.update(cx, |this, cx| this.open_linear_page(&url, cx)).is_err() {
+                        return;
+                    }
+                    cx.background_executor()
+                        .spawn(async move {
+                            let is_cancelled = || cancelled.load(Ordering::SeqCst);
+                            // Kept before the browser is told it worked, and
+                            // not at all once cancelled.
+                            sign_in.finish_with(SIGN_IN_TIMEOUT, &is_cancelled, |credentials| {
+                                let viewer = client.viewer_for(&credentials)?;
+                                if is_cancelled() {
+                                    return Err(tempest_linear::oauth::cancelled_error());
+                                }
+                                client.auth().save(credentials, Some(viewer.account()))?;
+                                client.auth().connection()
+                            })
+                        })
+                        .await
+                }
+                Err(error) => Err(error),
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.linear_settings.connecting = None;
+                match outcome {
+                    Ok(connection) => this.linear_settings.connection = Some(Ok(connection)),
+                    // Cancelling says nothing more.
+                    Err(tempest_linear::Error::SignIn(message))
+                        if message.contains("cancelled") => {}
+                    Err(error) => this.linear_settings.error = Some(error.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Open Linear's approval page in the browser (tests watch instead).
+    fn open_linear_page(&self, url: &str, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        if let Some(browser) = &self.linear_browser {
+            browser(url.to_owned());
+            return;
+        }
+        cx.open_url(url);
+    }
+
+    /// Cancel Connect with Linear. The attempt ends on its own shortly
+    /// (it lets go of the loopback port), and only then can another start.
+    pub(super) fn cancel_linear_connect(&mut self, cx: &mut Context<Self>) {
+        if let Some(cancelled) = &self.linear_settings.connecting {
+            cancelled.store(true, Ordering::SeqCst);
+        }
+        cx.notify();
+    }
+
+    /// Check a pasted personal API key with Linear, then keep it.
+    pub(super) fn save_linear_key(&mut self, key: String, cx: &mut Context<Self>) {
+        let key = key.trim().to_owned();
+        if key.is_empty() || !self.linear_settings.idle() {
+            return;
+        }
+        self.linear_settings.busy = true;
+        self.linear_settings.error = None;
+        cx.notify();
+        let client = self.linear_client();
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    let credentials = Credentials::ApiKey { key };
+                    let viewer = client.viewer_for(&credentials)?;
+                    client.auth().save(credentials, Some(viewer.account()))?;
+                    client.auth().connection()
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.linear_settings.busy = false;
+                match outcome {
+                    Ok(connection) => this.linear_settings.connection = Some(Ok(connection)),
+                    Err(tempest_linear::Error::SignInExpired(_)) => {
+                        this.linear_settings.error =
+                            Some("Linear did not accept that key.".to_owned())
+                    }
+                    Err(error) => this.linear_settings.error = Some(error.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Revoke and forget the kept sign-in.
+    pub(super) fn disconnect_linear(&mut self, cx: &mut Context<Self>) {
+        if !self.linear_settings.idle() {
+            return;
+        }
+        self.linear_settings.busy = true;
+        self.linear_settings.error = None;
+        cx.notify();
+        let auth = self.linear_client().auth().clone();
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move { auth.disconnect().and_then(|()| auth.connection()) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.linear_settings.busy = false;
+                match outcome {
+                    Ok(connection) => this.linear_settings.connection = Some(Ok(connection)),
+                    Err(error) => this.linear_settings.error = Some(error.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+}
+
+/// Where a personal API key is pasted.
+pub(super) fn key_input(window: &mut Window, cx: &mut Context<AppView>) -> Entity<InputState> {
+    cx.new(|cx| InputState::new(window, cx).placeholder("lin_api_…").masked(true))
+}
+
+pub(super) fn linear_page(view: &WeakEntity<AppView>) -> SettingPage {
+    let (account_view, key_view) = (view.clone(), view.clone());
+    SettingPage::new("Linear")
+        .icon(Icon::new(IconName::CircleDot))
+        .description(
+            "Lets New Worktree start a worktree from a Linear issue (From Linear), as the tempest command line does with --from-issue TEM-9.",
+        )
+        .group(
+            SettingGroup::new().title("Account").item(
+                SettingItem::render(move |_, _, cx| account_field(&account_view, cx))
+                    .keywords(["linear", "connect", "sign in", "oauth", "account", "disconnect"]),
+            ),
+        )
+        .group(
+            SettingGroup::new()
+                .title("Personal API key")
+                .description(
+                    "Instead of connecting, paste a personal API key from Linear (Settings → Security & access → Personal API keys). It is kept in your Keychain, and no agent is given it.",
+                )
+                .item(
+                    SettingItem::render(move |_, _, cx| key_field(&key_view, cx))
+                        .keywords(["linear", "api key", "token", "personal"]),
+                ),
+        )
+}
+
+fn note(text: impl Into<SharedString>) -> gpui_kit::Div {
+    div().text_size(px(12.)).text_color(theme::overlay()).child(text.into())
+}
+
+fn account_words(connection: &Connection) -> (bool, String) {
+    let who = |account: &Option<tempest_linear::Account>| match account {
+        Some(account) => format!("{} in {}", account.name, account.organization),
+        None => "Linear".to_owned(),
+    };
+    match connection {
+        Connection::NotConnected => (false, "Not connected.".into()),
+        Connection::OAuth(account) => (true, format!("Connected as {}.", who(account))),
+        Connection::ApiKey(account) => {
+            (true, format!("Connected as {}, with a personal API key.", who(account)))
+        }
+        Connection::Environment => {
+            (true, "Using LINEAR_API_KEY from the environment Tempest started in.".into())
+        }
+    }
+}
+
+fn account_field(view: &WeakEntity<AppView>, cx: &App) -> AnyElement {
+    let Some(app) = view.upgrade() else {
+        return div().into_any_element();
+    };
+    let core = app.read(cx).core.read(cx);
+    let state = &core.linear_settings;
+    let mut body = div().w_full().flex().flex_col().gap_2();
+    let core_entity = app.read(cx).core.clone();
+
+    if state.connecting.is_some() {
+        let cancel = core_entity.clone();
+        body = body.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    note(if state.cancelling() {
+                        "Cancelling…"
+                    } else {
+                        "Waiting for you to approve Tempest in your browser…"
+                    })
+                    .flex_1(),
+                )
+                .child(
+                    Button::new("linear-cancel-connect")
+                        .debug_selector(|| "linear-cancel-connect".to_owned())
+                        .outline()
+                        .xsmall()
+                        .disabled(state.cancelling())
+                        .label("Cancel")
+                        .on_click(move |_, _, cx| {
+                            cancel.update(cx, |core, cx| core.cancel_linear_connect(cx));
+                        }),
+                ),
+        );
+    } else {
+        match &state.connection {
+            None => body = body.child(note("Looking…")),
+            Some(Err(error)) => {
+                body = body
+                    .child(div().text_size(px(12.)).text_color(theme::red()).child(error.clone()))
+            }
+            Some(Ok(connection)) => {
+                let (connected, words) = account_words(connection);
+                let color = if connected { theme::green() } else { theme::overlay() };
+                let mut row = div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().size(px(7.)).flex_none().rounded_full().bg(color))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(12.))
+                            .debug_selector(|| "linear-connection".to_owned())
+                            .child(words),
+                    );
+                let kept = matches!(connection, Connection::OAuth(_) | Connection::ApiKey(_));
+                if kept {
+                    let disconnect = core_entity.clone();
+                    row = row.child(
+                        Button::new("linear-disconnect")
+                            .debug_selector(|| "linear-disconnect".to_owned())
+                            .outline()
+                            .xsmall()
+                            .disabled(state.busy)
+                            .label("Disconnect")
+                            .on_click(move |_, _, cx| {
+                                disconnect.update(cx, |core, cx| core.disconnect_linear(cx));
+                            }),
+                    );
+                } else {
+                    let connect = core_entity.clone();
+                    row = row.child(
+                        Button::new("linear-connect")
+                            .debug_selector(|| "linear-connect".to_owned())
+                            .primary()
+                            .xsmall()
+                            .disabled(state.busy)
+                            .label("Connect with Linear")
+                            .on_click(move |_, _, cx| {
+                                connect.update(cx, |core, cx| core.connect_linear(cx));
+                            }),
+                    );
+                }
+                body = body.child(row);
+                if !kept {
+                    body = body.child(note(
+                        "Opens Linear in your browser to approve Tempest. Tempest asks only to read.",
+                    ));
+                }
+            }
+        }
+    }
+    if let Some(error) = &state.error {
+        body = body.child(div().text_size(px(12.)).text_color(theme::red()).child(error.clone()));
+    }
+    body.into_any_element()
+}
+
+fn key_field(view: &WeakEntity<AppView>, cx: &App) -> AnyElement {
+    let Some(app) = view.upgrade() else {
+        return div().into_any_element();
+    };
+    let app_ref = app.read(cx);
+    let Some(input) = app_ref.linear_key_input.clone() else {
+        return div().into_any_element();
+    };
+    let busy = !app_ref.core.read(cx).linear_settings.idle();
+    let save = view.clone();
+    div()
+        .w_full()
+        .flex()
+        .items_center()
+        .gap_2()
+        .child(
+            div()
+                .flex_1()
+                .rounded_md()
+                .border_1()
+                .border_color(theme::surface1())
+                .child(Input::new(&input).appearance(false)),
+        )
+        .child(
+            Button::new("linear-save-key")
+                .debug_selector(|| "linear-save-key".to_owned())
+                .outline()
+                .xsmall()
+                .disabled(busy)
+                .label("Save")
+                .on_click(move |_, window, cx| {
+                    let _ = save.update(cx, |this, cx| this.save_linear_key(window, cx));
+                }),
+        )
+        .into_any_element()
+}
+
+impl AppView {
+    fn save_linear_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(input) = self.linear_key_input.clone() else {
+            return;
+        };
+        let key = input.read(cx).value().to_string();
+        input.update(cx, |input, cx| input.set_value("", window, cx));
+        self.core.update(cx, |core, cx| core.save_linear_key(key, cx));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app_view::test_support::{app_on_repo, eventually};
+    use gpui_kit::TestAppContext;
+    use tempest_linear::credentials::MemoryStore;
+    use tempest_linear::fake::FakeLinear;
+    use tempest_linear::{Auth, LinearIssueProvider};
+
+    fn connection(app: &AppView, cx: &App) -> Option<Result<Connection, String>> {
+        app.core.read(cx).linear_settings.connection.clone()
+    }
+
+    #[gpui_kit::test]
+    fn connect_with_linear_disconnect_and_use_a_key(cx: &mut TestAppContext) {
+        let (_scratch, view, cx) = app_on_repo(cx);
+        let fake = Arc::new(FakeLinear::start());
+        let auth = Auth::new(Arc::new(MemoryStore::default()), fake.endpoints.clone());
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| {
+                core.linear = LinearIssueProvider::new(LinearClient::new(auth));
+                core.linear_redirect_port = 0;
+                // The person approves in the browser.
+                let fake = fake.clone();
+                core.linear_browser = Some(Arc::new(move |url| {
+                    let fake = fake.clone();
+                    std::thread::spawn(move || fake.approve(&url));
+                }));
+                core.load_linear_connection(cx);
+            });
+        });
+        eventually(cx, "not connected yet", |cx| {
+            view.read_with(cx, |app, cx| {
+                matches!(connection(app, cx), Some(Ok(Connection::NotConnected)))
+            })
+        });
+
+        view.update(cx, |app, cx| app.core.update(cx, |core, cx| core.connect_linear(cx)));
+        eventually(cx, "connected through Linear's sign-in", |cx| {
+            view.read_with(cx, |app, cx| {
+                matches!(
+                    connection(app, cx),
+                    Some(Ok(Connection::OAuth(Some(account)))) if account.organization == "Acme"
+                ) && app.core.read(cx).linear_settings.connecting.is_none()
+            })
+        });
+        let words =
+            view.read_with(cx, |app, cx| account_words(&connection(app, cx).unwrap().unwrap()).1);
+        assert_eq!(words, "Connected as Matt in Acme.");
+
+        // Linear cannot be told: still connected, and the page says why.
+        fake.fail_revocations(true);
+        view.update(cx, |app, cx| app.core.update(cx, |core, cx| core.disconnect_linear(cx)));
+        eventually(cx, "disconnect refused", |cx| {
+            view.read_with(cx, |app, cx| {
+                let settings = &app.core.read(cx).linear_settings;
+                !settings.busy
+                    && settings
+                        .error
+                        .as_deref()
+                        .is_some_and(|error| error.starts_with("Tempest is still connected"))
+            })
+        });
+        view.read_with(cx, |app, cx| {
+            assert!(matches!(connection(app, cx), Some(Ok(Connection::OAuth(_)))));
+        });
+        fake.fail_revocations(false);
+
+        view.update(cx, |app, cx| app.core.update(cx, |core, cx| core.disconnect_linear(cx)));
+        eventually(cx, "disconnected", |cx| {
+            view.read_with(cx, |app, cx| {
+                matches!(connection(app, cx), Some(Ok(Connection::NotConnected)))
+            })
+        });
+        assert_eq!(fake.revoked().len(), 1, "the refresh token was revoked");
+
+        // Cancelled before the browser comes back: nothing is kept, and the
+        // attempt holds until it has let go of the port. No key can be
+        // saved meanwhile.
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| {
+                core.linear_browser = Some(Arc::new(|_| {}));
+                core.connect_linear(cx);
+                core.save_linear_key("lin_api_ok".into(), cx);
+                assert!(!core.linear_settings.busy, "no key save while connecting");
+                core.cancel_linear_connect(cx);
+                assert!(core.linear_settings.cancelling());
+            });
+        });
+        eventually(cx, "cancelled attempt ended", |cx| {
+            view.read_with(cx, |app, cx| app.core.read(cx).linear_settings.connecting.is_none())
+        });
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            assert!(matches!(connection(app, cx), Some(Ok(Connection::NotConnected))));
+            assert_eq!(core.linear_settings.error, None, "cancelling says nothing");
+        });
+
+        // A key Linear refuses is not kept; one it accepts is.
+        fake.accept_api_key("lin_api_ok");
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| core.save_linear_key("lin_api_bad".into(), cx))
+        });
+        eventually(cx, "bad key refused", |cx| {
+            view.read_with(cx, |app, cx| {
+                app.core.read(cx).linear_settings.error.as_deref()
+                    == Some("Linear did not accept that key.")
+            })
+        });
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| core.save_linear_key(" lin_api_ok ".into(), cx))
+        });
+        eventually(cx, "key kept", |cx| {
+            view.read_with(cx, |app, cx| {
+                matches!(connection(app, cx), Some(Ok(Connection::ApiKey(Some(_)))))
+            })
+        });
+    }
+}

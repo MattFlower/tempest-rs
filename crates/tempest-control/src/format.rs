@@ -103,7 +103,7 @@ pub fn created_worktree(result: &CreateWorktreeResult) -> String {
         lines.push(format!("  note: {placement}"));
     }
     if let Some(issue) = &result.issue {
-        lines.push(format!("  issue: #{} {} ({})", issue.number, issue.title, issue.url));
+        lines.push(format!("  issue: {} {} ({})", issue.label(), issue.title, issue.url));
     }
     if let Some(url) = &result.pr_url {
         lines.push(format!("  pr:   {url}"));

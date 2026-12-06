@@ -162,7 +162,7 @@ pub fn tools(config: Option<&McpToolConfig>) -> Vec<Value> {
                 "branch": text("Optional base or existing branch name."),
                 "use_existing_branch": flag("When true, check out the existing branch instead of creating a new one."),
                 "from_pr": text("Optional GitHub pull request number, owner/repo#n, or URL to check out into the new worktree. Skips the repository prepare script for safety."),
-                "from_issue": text("Optional GitHub issue number, owner/repo#n, or URL. Creates a branch named from the issue, links the issue to the worktree, and builds a quoted issue prompt if agent is set without prompt."),
+                "from_issue": text("Optional GitHub issue number, owner/repo#n, or URL, or a Linear issue ID (TEM-9) or URL. Creates a branch named from the issue, links the issue to the worktree, and builds a quoted issue prompt if agent is set without prompt."),
                 "agent": agent_choice("Optional coding agent to launch immediately in the new worktree."),
                 "prompt": text("Optional initial prompt for the launched agent (requires agent)."),
                 "model": text("Optional model name passed to the launched agent CLI."),

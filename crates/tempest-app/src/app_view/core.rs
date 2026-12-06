@@ -360,6 +360,17 @@ pub(crate) struct AppCore {
         Option<(futures::channel::oneshot::Sender<()>, futures::channel::oneshot::Receiver<()>)>,
     pub(super) repo_settings: HashMap<String, tempest_core::config::RepoSettings>,
     pub(super) issue_links: BTreeMap<String, tempest_core::issue::LinkedIssue>,
+    /// Asks Linear about issues for New Worktree's From Linear; tests give
+    /// a stand-in.
+    pub(super) linear: tempest_linear::LinearIssueProvider,
+    /// What Settings → Linear shows.
+    pub(super) linear_settings: super::linear::LinearSettings,
+    /// Where Linear sends the browser back to; tests use 0 (any free port).
+    pub(super) linear_redirect_port: u16,
+    /// Stands in for the browser in tests: given Linear's approval page.
+    #[cfg(test)]
+    #[allow(clippy::type_complexity)]
+    pub(super) linear_browser: Option<Arc<dyn Fn(String) + Send + Sync>>,
     pub(super) saving_config: bool,
     pub(super) config_changed_while_saving: bool,
     pub(super) git_list_width: Option<f32>,
@@ -691,6 +702,20 @@ impl AppCore {
             keep_phase2_gate: None,
             repo_settings: HashMap::new(),
             issue_links: BTreeMap::new(),
+            // Tests never read the real Keychain or reach Linear.
+            #[cfg(not(test))]
+            linear: Default::default(),
+            #[cfg(test)]
+            linear: tempest_linear::LinearIssueProvider::new(tempest_linear::LinearClient::new(
+                tempest_linear::Auth::new(
+                    Arc::new(tempest_linear::credentials::MemoryStore::default()),
+                    tempest_linear::Endpoints::at("http://127.0.0.1:9"),
+                ),
+            )),
+            linear_settings: Default::default(),
+            linear_redirect_port: tempest_linear::oauth::REDIRECT_PORT,
+            #[cfg(test)]
+            linear_browser: None,
             saving_config: false,
             config_changed_while_saving: false,
             git_list_width: None,

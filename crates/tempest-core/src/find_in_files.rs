@@ -7,7 +7,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use serde::Deserialize;
-use serde::de::{self, Deserializer, SeqAccess, Visitor};
 
 use crate::config::PathResolver;
 use crate::file_tree::DEFAULT_IGNORED_DIRS;
@@ -15,17 +14,13 @@ use crate::file_tree::DEFAULT_IGNORED_DIRS;
 mod replace;
 
 pub use replace::{
-    CompiledQuery, CroppedMatchWindow, FileReplaceTarget, FileSearchGroup, LinePreview,
-    LineReplaceTarget, MAX_LINES_PER_FILE, MAX_MATCHES_PER_LINE, MAX_PREVIEW_LINE_BYTES,
-    MAX_REPLACE_FILE_BYTES, MAX_STORED_LINE_BYTES, MAX_TOTAL_CAPTURE_BYTES,
-    MAX_TOTAL_CAPTURE_SLOTS, MAX_TOTAL_OCCURRENCES, MatchRangePair, ParsedReplacement,
-    REPLACE_BACKUP_MAX_AGE_SECS, REPLACE_BACKUP_MAX_COUNT, ReplaceBackupFile,
-    ReplaceBackupManifest, ReplaceOptions, ReplaceProgress, ReplaceSummary, ReplacedFile,
-    SearchLine, SearchWithSnapshots, SkipReason, SkippedFile, SplitLine, TextEncoding, UndoSummary,
-    WindowMatch, apply_replace_in_memory, apply_replace_in_memory_bounded,
-    apply_replace_with_progress, decode_text, encode_text, list_replace_backups,
-    prune_replace_backups, replace_backup_retention_rule, resolve_contained_path,
-    search_with_snapshots, sha256_hex, split_lines_preserving_endings, undo_replace_batch,
+    CompiledQuery, FileReplaceTarget, FileSearchGroup, LineReplaceTarget, MAX_LINES_PER_FILE,
+    MAX_MATCHES_PER_LINE, MAX_PREVIEW_LINE_BYTES, MAX_REPLACE_FILE_BYTES, MAX_STORED_LINE_BYTES,
+    MAX_TOTAL_OCCURRENCES, MatchRangePair, REPLACE_BACKUP_MAX_AGE_SECS, REPLACE_BACKUP_MAX_COUNT,
+    ReplaceBackupFile, ReplaceBackupManifest, ReplaceOptions, ReplaceProgress, ReplaceSummary,
+    ReplacedFile, SearchLine, SearchWithSnapshots, SkipReason, SkippedFile, UndoSummary,
+    apply_replace_in_memory, apply_replace_with_progress, crop_snippet, list_replace_backups,
+    replace_backup_retention_rule, search_with_snapshots, undo_replace_batch,
 };
 
 /// How many matches a search returns before it is cut short.
@@ -65,8 +60,6 @@ pub struct Query {
     pub case_sensitive: bool,
 }
 
-/// Maximum raw bytes buffered for one `rg --json` line before falling back to
-/// streaming discard + header extraction (prevents OOM on multi-MiB minified lines).
 const MAX_RG_JSON_LINE_BYTES: usize = 512 * 1024;
 
 #[derive(Deserialize)]
@@ -85,8 +78,8 @@ struct RgData {
     line_number: Option<u64>,
     #[serde(default)]
     lines: Option<RgText>,
-    #[serde(default, deserialize_with = "deserialize_bounded_submatches")]
-    submatches: BoundedSubmatches,
+    #[serde(default)]
+    submatches: Vec<RgSubmatch>,
 }
 
 #[derive(Deserialize)]
@@ -95,49 +88,10 @@ struct RgText {
     text: Option<String>,
 }
 
-#[derive(Default)]
-struct BoundedSubmatches {
-    items: Vec<(usize, usize)>,
-    truncated: bool,
-}
-
 #[derive(Deserialize)]
 struct RgSubmatch {
     start: Option<u64>,
     end: Option<u64>,
-}
-
-fn deserialize_bounded_submatches<'de, D>(deserializer: D) -> Result<BoundedSubmatches, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    struct BoundedVisitor;
-    impl<'de> Visitor<'de> for BoundedVisitor {
-        type Value = BoundedSubmatches;
-        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("a sequence of ripgrep submatches")
-        }
-        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
-        where
-            A: SeqAccess<'de>,
-        {
-            let mut items = Vec::new();
-            let mut truncated = false;
-            while let Some(sub) = seq.next_element::<RgSubmatch>()? {
-                if items.len() >= MAX_MATCHES_PER_LINE {
-                    truncated = true;
-                    // Drain remaining elements without storing them.
-                    while seq.next_element::<de::IgnoredAny>()?.is_some() {}
-                    break;
-                }
-                if let (Some(s), Some(e)) = (sub.start, sub.end) {
-                    items.push((s as usize, e as usize));
-                }
-            }
-            Ok(BoundedSubmatches { items, truncated })
-        }
-    }
-    deserializer.deserialize_seq(BoundedVisitor)
 }
 
 fn truncate_utf8_prefix(s: &str, max_bytes: usize) -> String {
@@ -151,88 +105,37 @@ fn truncate_utf8_prefix(s: &str, max_bytes: usize) -> String {
     s[..end].to_owned()
 }
 
-fn extract_json_string_after(haystack: &str, needle: &str) -> Option<String> {
-    let idx = haystack.find(needle)? + needle.len();
-    let rest = &haystack[idx..];
-    // Parse a JSON string starting at the opening quote.
-    let mut end = 1usize;
-    let bytes = rest.as_bytes();
-    if bytes.first() != Some(&b'"') {
-        return None;
-    }
-    while end < bytes.len() {
-        match bytes[end] {
-            b'\\' => end += 2,
-            b'"' => {
-                return serde_json::from_str::<String>(&rest[..=end]).ok();
-            }
-            _ => end += 1,
-        }
-    }
-    None
-}
-
-fn extract_u64_after(haystack: &[u8], needle: &[u8]) -> Option<u64> {
-    let pos = haystack.windows(needle.len()).position(|w| w == needle)?;
-    let rest = &haystack[pos + needle.len()..];
-    let digits_end = rest.iter().take_while(|b| b.is_ascii_digit()).count();
-    if digits_end == 0 {
-        return None;
-    }
-    std::str::from_utf8(&rest[..digits_end]).ok()?.parse::<u64>().ok()
-}
-
-/// Read one newline-delimited line from `reader` into `buf` up to `max_bytes`.
-/// If the line exceeds `max_bytes`, discards the remainder streamingly while
-/// scanning for `"line_number":<N>` so huge minified JSON lines never OOM.
-fn read_bounded_rg_line(
+/// Read one newline-delimited line up to `max_bytes`; if longer, drain the rest
+/// without buffering so oversized minified lines cannot OOM discovery.
+fn read_line_capped(
     reader: &mut impl BufRead,
     buf: &mut Vec<u8>,
     max_bytes: usize,
-) -> std::io::Result<(usize, bool, Option<u64>)> {
+) -> std::io::Result<(usize, bool)> {
     buf.clear();
-    let mut total = 0usize;
-    let mut overflowed = false;
-    let mut scanned_line_number = None;
-    let mut tail = Vec::new();
+    let (mut total, mut overflowed) = (0usize, false);
     loop {
         let avail = reader.fill_buf()?;
         if avail.is_empty() {
             break;
         }
-        let nl_pos = avail.iter().position(|&b| b == b'\n');
-        let take = nl_pos.map_or(avail.len(), |i| i + 1);
-        let chunk = &avail[..take];
+        let nl = avail.iter().position(|&b| b == b'\n');
+        let take = nl.map_or(avail.len(), |i| i + 1);
         total += take;
         if !overflowed {
-            if buf.len() + chunk.len() <= max_bytes {
-                buf.extend_from_slice(chunk);
+            if buf.len() + take <= max_bytes {
+                buf.extend_from_slice(&avail[..take]);
             } else {
-                let room = max_bytes.saturating_sub(buf.len());
-                buf.extend_from_slice(&chunk[..room]);
                 overflowed = true;
-                let spill = &chunk[room..];
-                tail.extend_from_slice(spill);
-                if scanned_line_number.is_none() {
-                    scanned_line_number = extract_u64_after(&tail, b"\"line_number\":");
-                }
-                if tail.len() > 64 {
-                    tail.drain(..tail.len() - 64);
-                }
-            }
-        } else if scanned_line_number.is_none() {
-            tail.extend_from_slice(chunk);
-            scanned_line_number = extract_u64_after(&tail, b"\"line_number\":");
-            if tail.len() > 64 {
-                tail.drain(..tail.len() - 64);
+                buf.clear();
             }
         }
         reader.consume(take);
-        if nl_pos.is_some() {
+        if nl.is_some() {
             break;
         }
     }
-    Ok((total, overflowed, scanned_line_number))
+    Ok((total, overflowed))
 }
 
 fn parse_matches_streaming(
@@ -242,46 +145,14 @@ fn parse_matches_streaming(
 ) -> SearchResult {
     let mut result = SearchResult::default();
     let mut total_occurrences = 0usize;
-    let mut current_begin_path: Option<String> = None;
     let mut buf = Vec::new();
-    while let Ok((n, overflowed, scanned_line_no)) =
-        read_bounded_rg_line(&mut reader, &mut buf, MAX_RG_JSON_LINE_BYTES)
+    while let Ok((n, overflowed)) = read_line_capped(&mut reader, &mut buf, MAX_RG_JSON_LINE_BYTES)
     {
         if n == 0 {
             break;
         }
         if overflowed {
-            let prefix = String::from_utf8_lossy(&buf);
-            if !prefix.contains("\"type\":\"match\"") {
-                continue;
-            }
-            if result.matches.len() >= max_results || total_occurrences >= MAX_TOTAL_OCCURRENCES {
-                result.truncated = true;
-                if let Some(flag) = hit_limit {
-                    flag.store(true, Ordering::Relaxed);
-                    break;
-                }
-                continue;
-            }
-            let file_path = extract_json_string_after(&prefix, "\"path\":{\"text\":")
-                .or_else(|| current_begin_path.clone());
-            let Some(file_path) = file_path.filter(|p| !p.is_empty()) else { continue };
-            let line_number = scanned_line_no
-                .or_else(|| extract_u64_after(&buf, b"\"line_number\":"))
-                .unwrap_or(1) as u32;
-            let preview = extract_json_string_after(&prefix, "\"lines\":{\"text\":")
-                .map(|s| {
-                    truncate_utf8_prefix(s.trim_end_matches(['\r', '\n']), MAX_STORED_LINE_BYTES)
-                })
-                .unwrap_or_default();
             result.truncated = true;
-            total_occurrences += 1;
-            result.matches.push(Match {
-                file_path,
-                line_number,
-                line_text: preview,
-                submatches: Vec::new(),
-            });
             continue;
         }
         let Ok(line_str) = std::str::from_utf8(&buf) else { continue };
@@ -290,47 +161,45 @@ fn parse_matches_streaming(
             continue;
         }
         let Ok(event) = serde_json::from_str::<RgEvent>(trimmed) else { continue };
-        match event.kind.as_str() {
-            "begin" => {
-                current_begin_path =
-                    event.data.and_then(|d| d.path).and_then(|p| p.text).filter(|p| !p.is_empty());
-            }
-            "match" => {
-                let Some(data) = event.data else { continue };
-                let (Some(file_path), Some(line_number), Some(text)) = (
-                    data.path.and_then(|p| p.text).filter(|p| !p.is_empty()),
-                    data.line_number,
-                    data.lines.and_then(|l| l.text),
-                ) else {
-                    continue;
-                };
-                if result.matches.len() >= max_results || total_occurrences >= MAX_TOTAL_OCCURRENCES
-                {
-                    result.truncated = true;
-                    if let Some(flag) = hit_limit {
-                        flag.store(true, Ordering::Relaxed);
-                        break;
-                    }
-                    continue;
-                }
-                let text = text.strip_suffix('\n').unwrap_or(&text);
-                let text = text.strip_suffix('\r').unwrap_or(text);
-                let remaining = MAX_TOTAL_OCCURRENCES.saturating_sub(total_occurrences);
-                let mut submatches = data.submatches.items;
-                if data.submatches.truncated || submatches.len() > remaining {
-                    submatches.truncate(remaining);
-                    result.truncated = true;
-                }
-                total_occurrences += submatches.len().max(1);
-                result.matches.push(Match {
-                    file_path,
-                    line_number: line_number as u32,
-                    line_text: truncate_utf8_prefix(text, MAX_STORED_LINE_BYTES),
-                    submatches,
-                });
-            }
-            _ => {}
+        if event.kind != "match" {
+            continue;
         }
+        let Some(data) = event.data else { continue };
+        let (Some(file_path), Some(line_number), Some(text)) = (
+            data.path.and_then(|p| p.text).filter(|p| !p.is_empty()),
+            data.line_number,
+            data.lines.and_then(|l| l.text),
+        ) else {
+            continue;
+        };
+        if result.matches.len() >= max_results || total_occurrences >= MAX_TOTAL_OCCURRENCES {
+            result.truncated = true;
+            if let Some(flag) = hit_limit {
+                flag.store(true, Ordering::Relaxed);
+                break;
+            }
+            continue;
+        }
+        let text = text.strip_suffix('\n').unwrap_or(&text);
+        let text = text.strip_suffix('\r').unwrap_or(text);
+        let remaining = MAX_TOTAL_OCCURRENCES.saturating_sub(total_occurrences);
+        let cap = MAX_MATCHES_PER_LINE.min(remaining);
+        let mut submatches: Vec<(usize, usize)> = data
+            .submatches
+            .into_iter()
+            .filter_map(|s| Some((s.start? as usize, s.end? as usize)))
+            .collect();
+        if submatches.len() > cap {
+            submatches.truncate(cap);
+            result.truncated = true;
+        }
+        total_occurrences += submatches.len().max(1);
+        result.matches.push(Match {
+            file_path,
+            line_number: line_number as u32,
+            line_text: truncate_utf8_prefix(text, MAX_STORED_LINE_BYTES),
+            submatches,
+        });
     }
     result
 }
@@ -469,18 +338,14 @@ mod tests {
         assert_eq!(parsed.matches[0].submatches.len(), MAX_MATCHES_PER_LINE);
         assert!(parsed.matches[0].line_text.len() <= MAX_STORED_LINE_BYTES);
 
-        // 2. Single JSON event larger than MAX_RG_JSON_LINE_BYTES (700 KiB line) is streamed
-        //    without buffering the whole line and still extracts path + exact line_number.
+        // 2. Single JSON event larger than MAX_RG_JSON_LINE_BYTES is drained without OOM and marks truncated.
         let huge_text = "x".repeat(700 * 1024);
         let huge_json = format!(
             "{{\"type\":\"match\",\"data\":{{\"path\":{{\"text\":\"/ws/huge.min.js\"}},\"lines\":{{\"text\":\"{huge_text}\\n\"}},\"line_number\":42,\"submatches\":[{{\"start\":0,\"end\":716800}}]}}}}\n"
         );
         let parsed_huge = parse_matches(&huge_json, 10);
         assert!(parsed_huge.truncated);
-        assert_eq!(parsed_huge.matches.len(), 1);
-        assert_eq!(parsed_huge.matches[0].file_path, "/ws/huge.min.js");
-        assert_eq!(parsed_huge.matches[0].line_number, 42);
-        assert!(parsed_huge.matches[0].line_text.len() <= MAX_STORED_LINE_BYTES);
+        assert!(parsed_huge.matches.is_empty());
     }
 
     #[test]

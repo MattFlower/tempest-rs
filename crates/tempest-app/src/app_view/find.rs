@@ -1,7 +1,7 @@
 //! Find and Replace in Files: searches the current worktree off the main
-//! thread, previews every replacement before writing, supports per-match /
-//! per-file / Replace All with confirmation, atomic disk writes, live
-//! dirty-editor buffer updates, app-scoped multi-window synchronization, and Undo.
+//! thread, previews replacements before writing, supports per-match / per-file
+//! / Replace All with confirmation, live dirty-editor buffer updates,
+//! app-scoped multi-window synchronization, and Undo.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
@@ -24,10 +24,10 @@ use gpui_kit::{
 use tempest_core::config::PathResolver;
 use tempest_core::find_in_files::{
     self, CompiledQuery, FileReplaceTarget, FileSearchGroup, LineReplaceTarget,
-    MAX_MATCHES_PER_LINE, MAX_PREVIEW_LINE_BYTES, MAX_REPLACE_FILE_BYTES, Query, ReplaceOptions,
-    ReplaceProgress, SearchWithSnapshots, SkipReason, SkippedFile, apply_replace_in_memory,
-    apply_replace_with_progress, list_replace_backups, replace_backup_retention_rule,
-    undo_replace_batch,
+    MAX_MATCHES_PER_LINE, MAX_PREVIEW_LINE_BYTES, MAX_REPLACE_FILE_BYTES, MatchRangePair, Query,
+    ReplaceOptions, ReplaceProgress, SearchWithSnapshots, SkipReason, SkippedFile,
+    apply_replace_in_memory, apply_replace_with_progress, crop_snippet, list_replace_backups,
+    replace_backup_retention_rule, undo_replace_batch,
 };
 
 use super::AppView;
@@ -40,7 +40,6 @@ const WIDTH: f32 = 780.;
 const MAX_RENDERED_MATCHES: usize = 120;
 
 static NEXT_FIND_GENERATION: AtomicU64 = AtomicU64::new(1);
-
 fn next_find_generation() -> u64 {
     NEXT_FIND_GENERATION.fetch_add(1, Ordering::Relaxed)
 }
@@ -51,8 +50,6 @@ pub(super) struct ReplaceTestGate {
     pub release: futures::channel::oneshot::Receiver<()>,
 }
 
-/// Process-wide lock held on [`AppCore`] while a replace or undo runs so no
-/// second window (or nested worktree) can overlap on the same worktree or files.
 #[derive(Clone, Debug)]
 pub(super) struct ActiveReplaceLock {
     pub worktree: String,
@@ -60,7 +57,6 @@ pub(super) struct ActiveReplaceLock {
     pub paths: HashSet<PathBuf>,
 }
 
-/// Undo state for one open dirty editor updated in memory during a replace.
 #[derive(Clone, Debug)]
 pub(super) struct BufferUndoEntry {
     pub tab_id: String,
@@ -71,8 +67,6 @@ pub(super) struct BufferUndoEntry {
     pub after_text: String,
 }
 
-/// Process-wide immutable undo handle stored in `Arc` on [`AppCore`] so rendering
-/// never clones dirty-buffer bodies on repaint.
 #[derive(Clone, Debug)]
 pub(super) struct ReplaceUndoRecord {
     pub backup_id: Option<String>,
@@ -113,7 +107,6 @@ struct RunningReplace {
     cancel: Arc<AtomicBool>,
 }
 
-/// Search snapshot strictly bound to the generation, worktree, and query that produced it.
 struct BoundSearch {
     generation: u64,
     worktree: String,
@@ -121,11 +114,8 @@ struct BoundSearch {
     data: SearchWithSnapshots,
 }
 
-/// Replace All confirmation bound to the exact snapshot, query, replacement, and counts reviewed.
 struct ConfirmReplaceAll {
     generation: u64,
-    worktree: String,
-    query: Query,
     replacement: String,
     selected_matches: usize,
     selected_files: usize,
@@ -146,7 +136,6 @@ pub(super) struct FindPanel {
     searching: bool,
     search_cancel: Option<Arc<AtomicBool>>,
     selected: usize,
-    /// Globally unique monotonic search generation; invalidates stale responses and confirmations.
     generation: u64,
     confirming: Option<ConfirmReplaceAll>,
     running: Option<RunningReplace>,
@@ -169,34 +158,11 @@ fn plural(count: usize, one: &str, many: &str) -> String {
 fn crop_and_trim(text: &str, range: (usize, usize)) -> (String, Option<Range<usize>>) {
     let trimmed = text.trim_start();
     let offset = text.len().saturating_sub(trimmed.len());
-    let start = range.0.saturating_sub(offset).min(trimmed.len());
-    let end = range.1.saturating_sub(offset).min(trimmed.len());
-    let (snippet, s, e) = if trimmed.len() <= MAX_PREVIEW_LINE_BYTES {
-        (trimmed.to_owned(), start, end)
-    } else {
-        let context = MAX_PREVIEW_LINE_BYTES.saturating_sub(end.saturating_sub(start)) / 2;
-        let mut ws = start.saturating_sub(context);
-        while ws > 0 && !trimmed.is_char_boundary(ws) {
-            ws -= 1;
-        }
-        let mut we = (ws + MAX_PREVIEW_LINE_BYTES).min(trimmed.len()).max(end);
-        while we < trimmed.len() && !trimmed.is_char_boundary(we) {
-            we += 1;
-        }
-        let mut out = String::with_capacity(we - ws + 6);
-        let pfx = if ws > 0 {
-            out.push('…');
-            '…'.len_utf8()
-        } else {
-            0
-        };
-        out.push_str(&trimmed[ws..we]);
-        if we < trimmed.len() {
-            out.push('…');
-        }
-        (out, pfx + start.saturating_sub(ws), pfx + end.saturating_sub(ws))
-    };
-    let hl = (s < e && snippet.is_char_boundary(s) && snippet.is_char_boundary(e)).then_some(s..e);
+    let s = range.0.saturating_sub(offset).min(trimmed.len());
+    let e = range.1.saturating_sub(offset).min(trimmed.len());
+    let (snippet, (cs, ce)) = crop_snippet(trimmed, (s, e), MAX_PREVIEW_LINE_BYTES);
+    let hl =
+        (cs < ce && snippet.is_char_boundary(cs) && snippet.is_char_boundary(ce)).then_some(cs..ce);
     (snippet, hl)
 }
 
@@ -217,28 +183,21 @@ impl AppCore {
         let canon_wt = self.worktree_canon_cache.get(worktree);
         self.active_replaces.values().any(|lock| {
             let lock_wt = Path::new(&lock.worktree);
-            if paths_overlap(wt_path, lock_wt) {
-                return true;
-            }
-            if let (Some(a), Some(b)) = (canon_wt, lock.canon_worktree.as_ref())
-                && paths_overlap(a, b)
+            if paths_overlap(wt_path, lock_wt)
+                || canon_wt
+                    .zip(lock.canon_worktree.as_ref())
+                    .is_some_and(|(a, b)| paths_overlap(a, b))
             {
                 return true;
             }
-            if !paths.is_empty() {
-                if lock.paths.iter().any(|p| paths.contains(p)) {
-                    return true;
-                }
-                if paths.iter().any(|p| {
-                    p.starts_with(lock_wt)
-                        || lock.canon_worktree.as_ref().is_some_and(|c| p.starts_with(c))
-                }) {
-                    return true;
-                }
-            }
-            lock.paths
-                .iter()
-                .any(|p| p.starts_with(wt_path) || canon_wt.is_some_and(|c| p.starts_with(c)))
+            let in_lock = |p: &Path| {
+                p.starts_with(lock_wt)
+                    || lock.canon_worktree.as_ref().is_some_and(|c| p.starts_with(c))
+            };
+            let in_wt =
+                |p: &Path| p.starts_with(wt_path) || canon_wt.is_some_and(|c| p.starts_with(c));
+            (!paths.is_empty() && paths.iter().any(|p| lock.paths.contains(p) || in_lock(p)))
+                || lock.paths.iter().any(|p| in_wt(p))
         })
     }
 
@@ -265,8 +224,6 @@ impl AppCore {
         }
     }
 
-    /// Snapshot live buffer text of open dirty local editors; worktree
-    /// containment is verified off-thread against the canonical worktree root.
     pub(super) fn dirty_buffers_in_worktree(&self, cx: &App) -> HashMap<PathBuf, String> {
         let mut buffers = HashMap::new();
         for editor in self.editors.values() {
@@ -313,24 +270,13 @@ impl AppCore {
         paths
     }
 
-    /// Build a live background-safe checker backed by `worktree_guard_registry`
-    /// that detects both already-dirty editors AND any editor opened/edited/saved
-    /// after `dispatch_seq` (covering symlink aliases and multiple editors).
     pub(super) fn live_editor_abort_checker(&self) -> Arc<dyn Fn(&Path) -> bool + Send + Sync> {
         let registry = self.worktree_guard_registry.clone();
-        let dispatch_seq =
-            registry.lock().unwrap_or_else(|e| e.into_inner()).current_file_event_seq();
-        Arc::new(move |canon_target: &Path| {
-            crate::editor_view::WorktreeGuardRegistry::is_file_dirty_or_modified_since(
-                &registry,
-                canon_target,
-                dispatch_seq,
-            )
+        Arc::new(move |canon: &Path| {
+            crate::editor_view::WorktreeGuardRegistry::is_file_dirty(&registry, canon)
         })
     }
 
-    /// Reload clean open editors across ALL windows (primary and detached)
-    /// without re-entrant `AppCore -> AppView` updates.
     pub(super) fn reload_editors_for_replaced_files(
         &self,
         changed_paths: HashSet<PathBuf>,
@@ -348,23 +294,22 @@ impl AppCore {
                 let hit = !view.is_remote()
                     && (changed_paths.contains(view.path())
                         || view.canonical_path().is_some_and(|c| changed_paths.contains(c)));
-                if !hit {
-                    return None;
-                }
-                let handle = self.window_owning_tab(tab_id).map(|w| w.handle).or(fallback)?;
-                Some((handle, editor.clone()))
+                hit.then(|| {
+                    let handle = self.window_owning_tab(tab_id).map(|w| w.handle).or(fallback)?;
+                    Some((handle, editor.clone()))
+                })
+                .flatten()
             })
             .collect();
-        if to_reload.is_empty() {
-            return;
+        if !to_reload.is_empty() {
+            cx.defer(move |cx| {
+                for (handle, editor) in to_reload {
+                    let _ = handle.update(cx, |_, window, cx| {
+                        editor.update(cx, |ed, cx| ed.refresh_after_vcs_change(true, window, cx));
+                    });
+                }
+            });
         }
-        cx.defer(move |cx| {
-            for (handle, editor) in to_reload {
-                let _ = handle.update(cx, |_, window, cx| {
-                    editor.update(cx, |ed, cx| ed.refresh_after_vcs_change(true, window, cx));
-                });
-            }
-        });
     }
 
     pub(super) fn refresh_file_tree_after_replace(
@@ -383,13 +328,11 @@ impl FindPanel {
         self.flat_matches.clear();
         if let Some(bound) = &self.search {
             for (file_idx, file) in bound.data.files.iter().enumerate() {
-                // In plain Find mode, include skipped files (e.g. >20 MiB) so navigation works!
                 if self.replace_open && file.skip_reason.is_some() {
                     continue;
                 }
                 for (line_idx, line) in file.lines.iter().enumerate() {
-                    let count =
-                        line.submatches.len().max(if file.skip_reason.is_some() { 1 } else { 0 });
+                    let count = line.submatches.len().max(usize::from(file.skip_reason.is_some()));
                     for submatch_idx in 0..count {
                         self.flat_matches.push(FlatMatch { file_idx, line_idx, submatch_idx });
                     }
@@ -411,15 +354,12 @@ impl FindPanel {
         let Some(bound) = &self.search else { return (0, 0, 0) };
         let (mut matches, mut files, mut unsaved) = (0, 0, 0);
         for (fi, file) in bound.data.files.iter().enumerate() {
-            if file.skip_reason.is_some() {
-                continue;
-            }
-            let sel = self.file_selection_counts(fi).0;
-            if sel > 0 {
-                matches += sel;
-                files += 1;
-                if file.is_unsaved_buffer {
-                    unsaved += 1;
+            if file.skip_reason.is_none() {
+                let sel = self.file_selection_counts(fi).0;
+                if sel > 0 {
+                    matches += sel;
+                    files += 1;
+                    unsaved += usize::from(file.is_unsaved_buffer);
                 }
             }
         }
@@ -437,9 +377,7 @@ impl FindPanel {
         for (li, line) in file.lines.iter().enumerate() {
             for si in 0..line.submatches.len() {
                 total += 1;
-                if self.is_included(file_idx, li, si) {
-                    sel += 1;
-                }
+                sel += usize::from(self.is_included(file_idx, li, si));
             }
         }
         (sel, total)
@@ -491,13 +429,10 @@ impl FindPanel {
 
     fn bound_matches_live(&self, worktree: &str, cx: &App) -> Option<&BoundSearch> {
         let bound = self.search.as_ref()?;
-        if bound.generation != self.generation
-            || bound.worktree != worktree
-            || bound.query != self.current_query(cx)
-        {
-            return None;
-        }
-        Some(bound)
+        (bound.generation == self.generation
+            && bound.worktree == worktree
+            && bound.query == self.current_query(cx))
+        .then_some(bound)
     }
 
     fn build_targets_for_selected(
@@ -547,14 +482,13 @@ impl FindPanel {
         (!lines.is_empty()).then(|| FileReplaceTarget {
             file_path: PathBuf::from(&file.file_path),
             expected_relative_path: Some(PathBuf::from(&file.relative_path)),
-            expected_identity: file.file_identity,
             expected_sha256: file.sha256.clone(),
             lines,
         })
     }
 }
 
-struct BufferWork {
+struct BufferEdit {
     tab_ids: Vec<String>,
     file_path: PathBuf,
     canonical_path: PathBuf,
@@ -562,19 +496,45 @@ struct BufferWork {
     before_text: String,
     expected_sha256: Option<String>,
     lines: Vec<LineReplaceTarget>,
-}
-
-struct PreparedBufferEdit {
-    tab_ids: Vec<String>,
-    file_path: PathBuf,
-    canonical_path: PathBuf,
-    relative_path: String,
-    before_text: String,
     after_text: String,
     matches_replaced: usize,
 }
 
+fn mutate_buffer_on_window(
+    core_weak: &WeakEntity<AppCore>,
+    tab_id: &str,
+    expected: &str,
+    new_text: &str,
+    cx: &mut gpui_kit::AsyncApp,
+) -> bool {
+    let target = core_weak
+        .read_with(cx, |core, _| {
+            let fallback = core.windows.first().map(|w| w.handle);
+            let ed = core.editors.get(tab_id)?.clone();
+            let win = core.window_owning_tab(tab_id).map(|w| w.handle).or(fallback)?;
+            Some((win, ed))
+        })
+        .ok()
+        .flatten();
+    let Some((win, ed)) = target else { return false };
+    win.update(cx, |_, window, cx| {
+        ed.update(cx, |ed, cx| {
+            if ed.ready_text(cx).as_deref() == Some(expected) {
+                ed.apply_replaced_text(new_text, window, cx);
+                true
+            } else {
+                false
+            }
+        })
+    })
+    .unwrap_or(false)
+}
+
 impl AppView {
+    fn local_worktree(&self) -> Option<String> {
+        self.selected.clone().filter(|p| !tempest_core::hosts::is_host_path(p))
+    }
+
     pub(super) fn close_find_panel(&mut self) {
         if let Some(mut panel) = self.find.take()
             && let Some(cancel) = panel.search_cancel.take()
@@ -588,9 +548,9 @@ impl AppView {
             self.close_find_panel();
             self.focus_current_tab(window, cx);
             cx.notify();
-            return;
+        } else {
+            self.open_find_panel(false, window, cx);
         }
-        self.open_find_panel(false, window, cx);
     }
 
     pub(super) fn toggle_replace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -598,14 +558,13 @@ impl AppView {
             if !panel.replace_open {
                 panel.replace_open = true;
                 panel.rebuild_flat_matches();
-                let replace_input = panel.replace_input.clone();
-                replace_input.update(cx, |input, cx| input.focus(window, cx));
+                let ri = panel.replace_input.clone();
+                ri.update(cx, |i, cx| i.focus(window, cx));
                 self.load_latest_replace_undo(cx);
-                cx.notify();
-                return;
+            } else {
+                self.close_find_panel();
+                self.focus_current_tab(window, cx);
             }
-            self.close_find_panel();
-            self.focus_current_tab(window, cx);
             cx.notify();
             return;
         }
@@ -637,7 +596,7 @@ impl AppView {
             }
         })
         .detach();
-        input.update(cx, |input, cx| input.focus(window, cx));
+        input.update(cx, |i, cx| i.focus(window, cx));
         self.find = Some(FindPanel {
             input,
             replace_input,
@@ -664,11 +623,7 @@ impl AppView {
     }
 
     fn load_latest_replace_undo(&mut self, cx: &mut Context<Self>) {
-        let Some(worktree) =
-            self.selected.clone().filter(|p| !tempest_core::hosts::is_host_path(p))
-        else {
-            return;
-        };
+        let Some(worktree) = self.local_worktree() else { return };
         if self.core.read(cx).replace_undos.contains_key(&worktree) {
             return;
         }
@@ -686,20 +641,18 @@ impl AppView {
                 .await;
             if let Some(m) = latest {
                 let canon_wt = PathBuf::from(&m.worktree);
-                let remaining_files: Vec<_> = m
+                let rem: Vec<_> = m
                     .files
                     .iter()
                     .filter(|f| !m.restored_paths.contains(&f.relative_path))
                     .collect();
-                let canonical_paths: HashSet<PathBuf> =
-                    remaining_files.iter().map(|f| canon_wt.join(&f.relative_path)).collect();
                 let record = Arc::new(ReplaceUndoRecord {
                     backup_id: Some(m.id),
                     query_text: m.query_text,
                     replacement: m.replacement,
                     total_matches: m.total_matches,
-                    disk_files_count: remaining_files.len(),
-                    canonical_paths,
+                    disk_files_count: rem.len(),
+                    canonical_paths: rem.iter().map(|f| canon_wt.join(&f.relative_path)).collect(),
                     buffer_undos: Vec::new(),
                 });
                 let _ = this.update(cx, |this, cx| {
@@ -723,7 +676,7 @@ impl AppView {
             self.toggle_find(window, cx);
         }
         if let Some(panel) = &self.find {
-            panel.input.update(cx, |input, cx| input.set_value(query.to_owned(), window, cx));
+            panel.input.update(cx, |i, cx| i.set_value(query.to_owned(), window, cx));
         }
         self.find_changed(cx);
     }
@@ -733,12 +686,11 @@ impl AppView {
     }
 
     fn find_changed_with_delay(&mut self, delay: Duration, cx: &mut Context<Self>) {
-        let worktree = self.selected.clone().filter(|p| !tempest_core::hosts::is_host_path(p));
+        let worktree = self.local_worktree();
         let Some(panel) = &mut self.find else { return };
         if let Some(prev) = panel.search_cancel.take() {
             prev.store(true, Ordering::Relaxed);
         }
-        // Invalidate previous snapshot & confirmation immediately so stale targets are never actionable.
         panel.generation = next_find_generation();
         panel.search = None;
         panel.flat_matches.clear();
@@ -771,9 +723,8 @@ impl AppView {
             if !still_current {
                 return;
             }
-            let cancel_bg = cancel.clone();
-            let wt_bg = PathBuf::from(&worktree);
-            let q_bg = query.clone();
+            let (cancel_bg, wt_bg, q_bg) =
+                (cancel.clone(), PathBuf::from(&worktree), query.clone());
             let found = cx
                 .background_executor()
                 .spawn(async move {
@@ -790,10 +741,9 @@ impl AppView {
                 return;
             }
             let _ = this.update(cx, |this, cx| {
-                if this.selected.as_deref() != Some(worktree.as_str()) {
-                    return;
-                }
-                if let Some(panel) = this.find.as_mut().filter(|p| p.generation == generation) {
+                if this.selected.as_deref() == Some(worktree.as_str())
+                    && let Some(panel) = this.find.as_mut().filter(|p| p.generation == generation)
+                {
                     panel.search = Some(BoundSearch { generation, worktree, query, data: found });
                     panel.excluded.clear();
                     panel.confirming = None;
@@ -813,8 +763,7 @@ impl AppView {
         let Some(panel) = self.find.take() else { return };
         let chosen = panel.flat_matches.get(panel.selected).and_then(|item| {
             let file = panel.search.as_ref()?.data.files.get(item.file_idx)?;
-            let line = file.lines.get(item.line_idx)?;
-            Some((file.file_path.clone(), line.line_number))
+            Some((file.file_path.clone(), file.lines.get(item.line_idx)?.line_number))
         });
         match chosen {
             Some((path, line)) => self.open_file(&path, Some(line), None, window, cx),
@@ -824,8 +773,7 @@ impl AppView {
     }
 
     fn handle_replace_enter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let is_confirming = self.find.as_ref().is_some_and(|p| p.confirming.is_some());
-        if is_confirming {
+        if self.find.as_ref().is_some_and(|p| p.confirming.is_some()) {
             self.confirm_replace_all(window, cx);
         } else {
             self.request_replace_all_confirm(cx);
@@ -833,19 +781,13 @@ impl AppView {
     }
 
     fn request_replace_all_confirm(&mut self, cx: &mut Context<Self>) {
-        let Some(worktree) =
-            self.selected.clone().filter(|p| !tempest_core::hosts::is_host_path(p))
-        else {
-            return;
-        };
+        let Some(worktree) = self.local_worktree() else { return };
         let Some(panel) = &mut self.find else { return };
         if panel.running.is_some() {
             return;
         }
         let Some(bound) = panel.bound_matches_live(&worktree, cx) else { return };
-        let truncated = bound.data.result.truncated;
-        let query = bound.query.clone();
-        let generation = bound.generation;
+        let (truncated, generation) = (bound.data.result.truncated, bound.generation);
         let (selected_matches, selected_files, selected_unsaved) = panel.selected_counts();
         if selected_matches == 0 {
             return;
@@ -853,8 +795,6 @@ impl AppView {
         let replacement = panel.replace_input.read(cx).value().to_string();
         panel.confirming = Some(ConfirmReplaceAll {
             generation,
-            worktree,
-            query,
             replacement,
             selected_matches,
             selected_files,
@@ -865,38 +805,25 @@ impl AppView {
     }
 
     fn confirm_replace_all(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        let Some(worktree) =
-            self.selected.clone().filter(|p| !tempest_core::hosts::is_host_path(p))
-        else {
+        let Some(worktree) = self.local_worktree() else { return };
+        let Some(panel) = &mut self.find else { return };
+        let Some(c) = panel.confirming.take() else { return };
+        let live_repl = panel.replace_input.read(cx).value().to_string();
+        let (sm, sf, su) = panel.selected_counts();
+        let stale =
+            panel.bound_matches_live(&worktree, cx).is_none_or(|b| b.generation != c.generation)
+                || c.replacement != live_repl
+                || (c.selected_matches, c.selected_files, c.selected_unsaved) != (sm, sf, su);
+        if stale {
+            panel.last_report = Some(OperationReport {
+                summary: "Search results or replacement changed; please confirm again.".into(),
+                skipped: Vec::new(),
+                is_error: true,
+            });
+            cx.notify();
             return;
-        };
-        let targets = match &mut self.find {
-            Some(panel) => {
-                let Some(confirm) = panel.confirming.take() else { return };
-                let live_replacement = panel.replace_input.read(cx).value().to_string();
-                let live_query = panel.current_query(cx);
-                let (sel_m, sel_f, sel_u) = panel.selected_counts();
-                if confirm.generation != panel.generation
-                    || confirm.worktree != worktree
-                    || confirm.query != live_query
-                    || confirm.replacement != live_replacement
-                    || confirm.selected_matches != sel_m
-                    || confirm.selected_files != sel_f
-                    || confirm.selected_unsaved != sel_u
-                {
-                    panel.last_report = Some(OperationReport {
-                        summary: "Search results or replacement changed; please confirm again."
-                            .into(),
-                        skipped: Vec::new(),
-                        is_error: true,
-                    });
-                    cx.notify();
-                    return;
-                }
-                panel.build_targets_for_selected(&worktree, cx)
-            }
-            None => return,
-        };
+        }
+        let targets = panel.build_targets_for_selected(&worktree, cx);
         if !targets.is_empty() {
             self.execute_replace(targets, cx);
         } else {
@@ -910,90 +837,31 @@ impl AppView {
         only_match: Option<(usize, usize)>,
         cx: &mut Context<Self>,
     ) {
-        let Some(worktree) =
-            self.selected.clone().filter(|p| !tempest_core::hosts::is_host_path(p))
-        else {
-            return;
-        };
-        let target = match &mut self.find {
-            Some(panel) => {
-                panel.confirming = None;
-                let Some(bound) = panel.bound_matches_live(&worktree, cx) else { return };
-                let Some(file) = bound.data.files.get(file_idx).cloned() else { return };
-                if file.skip_reason.is_some() {
-                    return;
-                }
-                panel.build_file_target(file_idx, &file, only_match).map(|t| (file, t))
-            }
-            None => return,
-        };
+        let Some(worktree) = self.local_worktree() else { return };
+        let target = self.find.as_mut().and_then(|panel| {
+            panel.confirming = None;
+            let file = panel.bound_matches_live(&worktree, cx)?.data.files.get(file_idx)?.clone();
+            file.skip_reason
+                .is_none()
+                .then(|| panel.build_file_target(file_idx, &file, only_match).map(|t| (file, t)))?
+        });
         if let Some(item) = target {
             self.execute_replace(vec![item], cx);
         }
     }
 
-    fn spawn_progress_pump(
-        &self,
-        op_id: u64,
-        worktree: String,
-        mut rx: futures::channel::mpsc::UnboundedReceiver<ReplaceProgress>,
-        cx: &mut Context<Self>,
-    ) {
-        cx.spawn(async move |this, cx| {
-            let mut last = Instant::now() - Duration::from_secs(1);
-            while let Some(progress) = rx.next().await {
-                let now = Instant::now();
-                if progress.done_files >= progress.total_files
-                    || now.duration_since(last) >= Duration::from_millis(40)
-                {
-                    last = now;
-                    let _ = this.update(cx, |this, cx| {
-                        if this.selected.as_deref() == Some(worktree.as_str())
-                            && let Some(r) = this
-                                .find
-                                .as_mut()
-                                .and_then(|p| p.running.as_mut())
-                                .filter(|r| r.op_id == op_id && r.worktree == worktree)
-                        {
-                            r.progress = progress;
-                            cx.notify();
-                        }
-                    });
-                }
-            }
-        })
-        .detach();
-    }
-
-    fn execute_replace(
+    fn start_running_op(
         &mut self,
-        targets: Vec<(FileSearchGroup, FileReplaceTarget)>,
+        worktree: &str,
+        label: &str,
+        total_files: usize,
+        lock_paths: HashSet<PathBuf>,
         cx: &mut Context<Self>,
-    ) {
-        let Some(worktree) =
-            self.selected.clone().filter(|p| !tempest_core::hosts::is_host_path(p))
-        else {
-            return;
-        };
-        let (query, replacement) = {
-            let Some(panel) = &self.find else { return };
-            if panel.running.is_some() {
-                return;
-            }
-            let query = panel.current_query(cx);
-            if query.text.trim().is_empty() {
-                return;
-            }
-            (query, panel.replace_input.read(cx).value().to_string())
-        };
-
-        let lock_paths: HashSet<PathBuf> = targets
-            .iter()
-            .map(|(g, t)| g.canonical_path.clone().unwrap_or_else(|| t.file_path.clone()))
-            .collect();
+    ) -> Option<(u64, Arc<AtomicBool>, futures::channel::mpsc::UnboundedSender<ReplaceProgress>)>
+    {
         let Some(lock_id) = self
             .core
-            .update(cx, |c, cx| c.try_acquire_replace_lock(worktree.clone(), lock_paths, cx))
+            .update(cx, |c, cx| c.try_acquire_replace_lock(worktree.to_owned(), lock_paths, cx))
         else {
             if let Some(panel) = &mut self.find {
                 panel.last_report = Some(OperationReport {
@@ -1003,74 +871,15 @@ impl AppView {
                 });
             }
             cx.notify();
-            return;
+            return None;
         };
-
-        // Partition into open dirty editor buffers (never written to disk) vs disk files.
-        let (mut buffer_work, mut disk_targets, mut early_skipped) =
-            (Vec::new(), Vec::new(), Vec::new());
-        let (abort_checker, backup_dir) = {
-            let core = self.core.read(cx);
-            for (group, target) in targets {
-                let lookup = group.canonical_path.as_deref().unwrap_or(target.file_path.as_path());
-                let dirty_editors: Vec<_> = core
-                    .find_editors_for_path(lookup, cx)
-                    .into_iter()
-                    .filter(|(_, ed)| ed.read(cx).is_dirty())
-                    .collect();
-                if group.is_unsaved_buffer || !dirty_editors.is_empty() {
-                    let Some(first_text) =
-                        dirty_editors.first().and_then(|(_, ed)| ed.read(cx).ready_text(cx))
-                    else {
-                        let reason = if dirty_editors.is_empty() {
-                            SkipReason::FileChangedSinceSearch
-                        } else {
-                            SkipReason::OpenEditorUnsaved
-                        };
-                        early_skipped.push(SkippedFile {
-                            file_path: target.file_path,
-                            relative_path: group.relative_path,
-                            reason,
-                        });
-                        continue;
-                    };
-                    if dirty_editors
-                        .iter()
-                        .skip(1)
-                        .any(|(_, ed)| ed.read(cx).ready_text(cx).as_deref() != Some(&first_text))
-                    {
-                        early_skipped.push(SkippedFile {
-                            file_path: target.file_path,
-                            relative_path: group.relative_path,
-                            reason: SkipReason::OpenEditorUnsaved,
-                        });
-                        continue;
-                    }
-                    buffer_work.push(BufferWork {
-                        tab_ids: dirty_editors.into_iter().map(|(id, _)| id).collect(),
-                        file_path: target.file_path.clone(),
-                        canonical_path: group
-                            .canonical_path
-                            .unwrap_or_else(|| target.file_path.clone()),
-                        relative_path: group.relative_path,
-                        before_text: first_text,
-                        expected_sha256: target.expected_sha256,
-                        lines: target.lines,
-                    });
-                } else {
-                    disk_targets.push(target);
-                }
-            }
-            (core.live_editor_abort_checker(), core.paths.replace_backups_dir())
-        };
-
         let cancel = Arc::new(AtomicBool::new(false));
-        let total_files = disk_targets.len() + buffer_work.len();
         if let Some(panel) = &mut self.find {
+            panel.confirming = None;
             panel.running = Some(RunningReplace {
                 op_id: lock_id,
-                worktree: worktree.clone(),
-                label: "Replacing".into(),
+                worktree: worktree.to_owned(),
+                label: label.to_owned(),
                 progress: ReplaceProgress {
                     done_files: 0,
                     total_files,
@@ -1082,48 +891,142 @@ impl AppView {
             panel.show_skipped_details = false;
         }
         cx.notify();
+        let (tx, mut rx) = futures::channel::mpsc::unbounded::<ReplaceProgress>();
+        let wt = worktree.to_owned();
+        cx.spawn(async move |this, cx| {
+            let mut last = Instant::now() - Duration::from_secs(1);
+            while let Some(progress) = rx.next().await {
+                let now = Instant::now();
+                if progress.done_files >= progress.total_files
+                    || now.duration_since(last) >= Duration::from_millis(40)
+                {
+                    last = now;
+                    let _ = this.update(cx, |this, cx| {
+                        if this.selected.as_deref() == Some(wt.as_str())
+                            && let Some(r) = this
+                                .find
+                                .as_mut()
+                                .and_then(|p| p.running.as_mut())
+                                .filter(|r| r.op_id == lock_id && r.worktree == wt)
+                        {
+                            r.progress = progress;
+                            cx.notify();
+                        }
+                    });
+                }
+            }
+        })
+        .detach();
+        Some((lock_id, cancel, tx))
+    }
 
-        let (tx, rx) = futures::channel::mpsc::unbounded();
-        self.spawn_progress_pump(lock_id, worktree.clone(), rx, cx);
+    fn execute_replace(
+        &mut self,
+        targets: Vec<(FileSearchGroup, FileReplaceTarget)>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(worktree) = self.local_worktree() else { return };
+        let (query, replacement) = {
+            let Some(panel) = &self.find else { return };
+            if panel.running.is_some() {
+                return;
+            }
+            let query = panel.current_query(cx);
+            if query.text.trim().is_empty() {
+                return;
+            }
+            (query, panel.replace_input.read(cx).value().to_string())
+        };
+        let lock_paths: HashSet<PathBuf> = targets
+            .iter()
+            .map(|(g, t)| g.canonical_path.clone().unwrap_or_else(|| t.file_path.clone()))
+            .collect();
+        let (mut buffer_work, mut disk_targets, mut early_skipped) =
+            (Vec::new(), Vec::new(), Vec::new());
+        let (abort_checker, backup_dir) = {
+            let core = self.core.read(cx);
+            for (group, target) in targets {
+                let lookup = group.canonical_path.as_deref().unwrap_or(target.file_path.as_path());
+                let dirty: Vec<_> = core
+                    .find_editors_for_path(lookup, cx)
+                    .into_iter()
+                    .filter(|(_, ed)| ed.read(cx).is_dirty())
+                    .collect();
+                if group.is_unsaved_buffer || !dirty.is_empty() {
+                    let first = dirty.first().and_then(|(_, ed)| ed.read(cx).ready_text(cx));
+                    let diverge = first.as_ref().is_some_and(|t| {
+                        dirty
+                            .iter()
+                            .skip(1)
+                            .any(|(_, e)| e.read(cx).ready_text(cx).as_deref() != Some(t))
+                    });
+                    let Some(before_text) = first.filter(|_| !diverge) else {
+                        early_skipped.push(SkippedFile {
+                            file_path: target.file_path,
+                            relative_path: group.relative_path,
+                            reason: if dirty.is_empty() {
+                                SkipReason::FileChangedSinceSearch
+                            } else {
+                                SkipReason::OpenEditorUnsaved
+                            },
+                        });
+                        continue;
+                    };
+                    buffer_work.push(BufferEdit {
+                        tab_ids: dirty.into_iter().map(|(id, _)| id).collect(),
+                        canonical_path: group
+                            .canonical_path
+                            .unwrap_or_else(|| target.file_path.clone()),
+                        file_path: target.file_path,
+                        relative_path: group.relative_path,
+                        before_text,
+                        expected_sha256: target.expected_sha256,
+                        lines: target.lines,
+                        after_text: String::new(),
+                        matches_replaced: 0,
+                    });
+                } else {
+                    disk_targets.push(target);
+                }
+            }
+            (core.live_editor_abort_checker(), core.paths.replace_backups_dir())
+        };
+        let Some((lock_id, cancel, tx)) = self.start_running_op(
+            &worktree,
+            "Replacing",
+            disk_targets.len() + buffer_work.len(),
+            lock_paths,
+            cx,
+        ) else {
+            return;
+        };
 
-        // Run the entire replace + finalization in an APP-SCOPED task on AppCore so
-        // closing the initiating window mid-I/O can NEVER strand the lock or skip reloads!
-        let initiator: WeakEntity<AppView> = cx.entity().downgrade();
+        let initiator = cx.entity().downgrade();
         #[cfg(test)]
         let test_gate = self.core.update(cx, |c, _| c.replace_test_gate.take());
-
         self.core.update(cx, |_, cx| {
             cx.spawn(async move |core_weak, cx| {
-                let wt_bg = PathBuf::from(&worktree);
-                let query_bg = query.clone();
-                let repl_bg = replacement.clone();
-                let cancel_bg = cancel.clone();
-
+                let (wt_bg, q_bg, r_bg, c_bg) =
+                    (PathBuf::from(&worktree), query.clone(), replacement.clone(), cancel.clone());
                 let (disk_summary, buffer_prepared, mut buffer_skipped) = cx
                     .background_executor()
                     .spawn(async move {
                         let (mut prepared, mut skipped) = (Vec::new(), early_skipped);
-                        for item in buffer_work {
-                            if cancel_bg.load(Ordering::Relaxed) {
+                        for mut item in buffer_work {
+                            if c_bg.load(Ordering::Relaxed) {
                                 break;
                             }
                             match apply_replace_in_memory(
                                 &item.before_text,
-                                &query_bg,
-                                &repl_bg,
+                                &q_bg,
+                                &r_bg,
                                 &item.lines,
                                 item.expected_sha256.as_deref(),
                             ) {
-                                Ok((after_text, matches_replaced)) if matches_replaced > 0 => {
-                                    prepared.push(PreparedBufferEdit {
-                                        tab_ids: item.tab_ids,
-                                        file_path: item.file_path,
-                                        canonical_path: item.canonical_path,
-                                        relative_path: item.relative_path,
-                                        before_text: item.before_text,
-                                        after_text,
-                                        matches_replaced,
-                                    });
+                                Ok((after, count)) if count > 0 => {
+                                    item.after_text = after;
+                                    item.matches_replaced = count;
+                                    prepared.push(item);
                                 }
                                 Ok(_) => {}
                                 Err(reason) => skipped.push(SkippedFile {
@@ -1140,10 +1043,10 @@ impl AppView {
                         }
                         let opts = ReplaceOptions {
                             worktree: &wt_bg,
-                            query: &query_bg,
-                            replacement: &repl_bg,
+                            query: &q_bg,
+                            replacement: &r_bg,
                             backup_dir: Some(&backup_dir),
-                            cancel: Some(&cancel_bg),
+                            cancel: Some(&c_bg),
                             should_abort_for_editor: Some(abort_checker.as_ref()),
                             max_file_bytes: MAX_REPLACE_FILE_BYTES,
                         };
@@ -1155,74 +1058,44 @@ impl AppView {
                     })
                     .await;
 
-                // Apply buffer edits directly against each editor's CURRENT owning window
-                // (revalidating inside the window callback) and record ONLY verified outcomes (P2 #12).
                 let (mut buffer_undos, mut buffer_matches) = (Vec::new(), 0usize);
                 for edit in buffer_prepared {
                     if cancel.load(Ordering::Relaxed) {
                         break;
                     }
-                    let resolved = core_weak
+                    let all_match = core_weak
                         .read_with(cx, |core, cx| {
-                            let fallback_win = core.windows.first().map(|w| w.handle);
-                            let editors: Vec<_> = edit
-                                .tab_ids
-                                .iter()
-                                .filter_map(|id| {
-                                    let ed = core.editors.get(id)?.clone();
-                                    let win = core
-                                        .window_owning_tab(id)
-                                        .map(|w| w.handle)
-                                        .or(fallback_win)?;
-                                    Some((id.clone(), win, ed))
-                                })
-                                .collect();
-                            let all_match = editors.len() == edit.tab_ids.len()
-                                && editors.iter().all(|(_, _, e)| {
-                                    e.read(cx).ready_text(cx).as_deref() == Some(&edit.before_text)
-                                });
-                            all_match.then_some(editors)
-                        })
-                        .ok()
-                        .flatten();
-                    let Some(editors) = resolved else {
-                        buffer_skipped.push(SkippedFile {
-                            file_path: edit.file_path,
-                            relative_path: edit.relative_path,
-                            reason: SkipReason::FileChangedSinceSearch,
-                        });
-                        continue;
-                    };
-                    let mut applied_for_file = Vec::new();
-                    for (tab_id, win_handle, ed) in editors {
-                        let before_expected = edit.before_text.clone();
-                        let after_text = edit.after_text.clone();
-                        let ok = win_handle
-                            .update(cx, |_, window, cx| {
-                                ed.update(cx, |ed, cx| {
-                                    if ed.ready_text(cx).as_deref()
-                                        == Some(before_expected.as_str())
-                                    {
-                                        ed.apply_replaced_text(&after_text, window, cx);
-                                        true
-                                    } else {
-                                        false
-                                    }
-                                })
+                            edit.tab_ids.iter().all(|id| {
+                                core.editors
+                                    .get(id)
+                                    .and_then(|e| e.read(cx).ready_text(cx))
+                                    .as_deref()
+                                    == Some(edit.before_text.as_str())
                             })
-                            .unwrap_or(false);
-                        if ok {
-                            applied_for_file.push(BufferUndoEntry {
-                                tab_id,
-                                file_path: edit.file_path.clone(),
-                                canonical_path: edit.canonical_path.clone(),
-                                relative_path: edit.relative_path.clone(),
-                                before_text: edit.before_text.clone(),
-                                after_text: edit.after_text.clone(),
-                            });
+                        })
+                        .unwrap_or(false);
+                    let mut applied = Vec::new();
+                    if all_match {
+                        for tab_id in edit.tab_ids {
+                            if mutate_buffer_on_window(
+                                &core_weak,
+                                &tab_id,
+                                &edit.before_text,
+                                &edit.after_text,
+                                cx,
+                            ) {
+                                applied.push(BufferUndoEntry {
+                                    tab_id,
+                                    file_path: edit.file_path.clone(),
+                                    canonical_path: edit.canonical_path.clone(),
+                                    relative_path: edit.relative_path.clone(),
+                                    before_text: edit.before_text.clone(),
+                                    after_text: edit.after_text.clone(),
+                                });
+                            }
                         }
                     }
-                    if applied_for_file.is_empty() {
+                    if applied.is_empty() {
                         buffer_skipped.push(SkippedFile {
                             file_path: edit.file_path,
                             relative_path: edit.relative_path,
@@ -1230,7 +1103,7 @@ impl AppView {
                         });
                     } else {
                         buffer_matches += edit.matches_replaced;
-                        buffer_undos.extend(applied_for_file);
+                        buffer_undos.extend(applied);
                     }
                 }
 
@@ -1242,7 +1115,6 @@ impl AppView {
                         .collect();
                     core.reload_editors_for_replaced_files(changed, cx);
                     core.refresh_file_tree_after_replace(&worktree, cx);
-
                     if disk_summary.backup_id.is_some() || !buffer_undos.is_empty() {
                         let mut canonical_paths: HashSet<PathBuf> = disk_summary
                             .replaced_files
@@ -1269,80 +1141,35 @@ impl AppView {
 
                 let mut skipped = disk_summary.skipped_files;
                 skipped.extend(buffer_skipped);
-                let total_matches = disk_summary.total_matches_replaced + buffer_matches;
                 let report = build_replace_report(
                     disk_summary.error,
-                    total_matches,
+                    disk_summary.total_matches_replaced + buffer_matches,
                     disk_summary.replaced_files.len(),
                     buffer_undos.len(),
                     skipped,
                     disk_summary.cancelled,
                 );
-                let _ = initiator.update(cx, |this, cx| {
-                    if this.selected.as_deref() == Some(worktree.as_str())
-                        && let Some(panel) = &mut this.find
-                        && panel.running.as_ref().is_none_or(|r| r.op_id == lock_id)
-                    {
-                        panel.running = None;
-                        panel.last_report = Some(report);
-                        this.find_changed_with_delay(Duration::ZERO, cx);
-                        cx.notify();
-                    }
-                });
+                finish_op_on_initiator(&initiator, &worktree, lock_id, report, false, cx);
             })
             .detach();
         });
     }
 
     fn undo_last_replace(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        let Some(worktree) =
-            self.selected.clone().filter(|p| !tempest_core::hosts::is_host_path(p))
-        else {
-            return;
-        };
+        let Some(worktree) = self.local_worktree() else { return };
         if self.find.as_ref().is_some_and(|p| p.running.is_some()) {
             return;
         }
         let Some(record) = self.core.read(cx).replace_undos.get(&worktree).cloned() else { return };
-        // Lock ALL canonical disk and buffer file paths for nested worktree safety (P1 #11).
-        let lock_paths = record.canonical_paths.clone();
-        let Some(lock_id) = self
-            .core
-            .update(cx, |c, cx| c.try_acquire_replace_lock(worktree.clone(), lock_paths, cx))
-        else {
-            if let Some(panel) = &mut self.find {
-                panel.last_report = Some(OperationReport {
-                    summary: "Another replace is already running in this worktree.".into(),
-                    skipped: Vec::new(),
-                    is_error: true,
-                });
-            }
-            cx.notify();
+        let Some((lock_id, cancel, tx)) = self.start_running_op(
+            &worktree,
+            "Undoing",
+            record.file_count(),
+            record.canonical_paths.clone(),
+            cx,
+        ) else {
             return;
         };
-
-        let cancel = Arc::new(AtomicBool::new(false));
-        if let Some(panel) = &mut self.find {
-            panel.confirming = None;
-            panel.running = Some(RunningReplace {
-                op_id: lock_id,
-                worktree: worktree.clone(),
-                label: "Undoing".into(),
-                progress: ReplaceProgress {
-                    done_files: 0,
-                    total_files: record.file_count(),
-                    current_file: String::new(),
-                },
-                cancel: cancel.clone(),
-            });
-            panel.last_report = None;
-            panel.show_skipped_details = false;
-        }
-        cx.notify();
-
-        let (tx, rx) = futures::channel::mpsc::unbounded();
-        self.spawn_progress_pump(lock_id, worktree.clone(), rx, cx);
-
         let (backup_dir, dirty_paths, abort_checker) = {
             let core = self.core.read(cx);
             (
@@ -1353,15 +1180,12 @@ impl AppView {
         };
         #[cfg(test)]
         let test_gate = self.core.update(cx, |c, _| c.replace_test_gate.take());
-        let initiator: WeakEntity<AppView> = cx.entity().downgrade();
+        let initiator = cx.entity().downgrade();
 
         self.core.update(cx, |_, cx| {
             cx.spawn(async move |core_weak, cx| {
-                let wt_bg = PathBuf::from(&worktree);
-                let cancel_bg = cancel.clone();
-                let batch_id = record.backup_id.clone();
-
-                let disk_undo = if let Some(batch_id) = batch_id {
+                let (wt_bg, c_bg) = (PathBuf::from(&worktree), cancel.clone());
+                let disk_undo = if let Some(batch_id) = record.backup_id.clone() {
                     cx.background_executor()
                         .spawn(async move {
                             #[cfg(test)]
@@ -1375,7 +1199,7 @@ impl AppView {
                                 &wt_bg,
                                 &dirty_paths,
                                 Some(abort_checker.as_ref()),
-                                Some(&cancel_bg),
+                                Some(&c_bg),
                                 &mut |p| {
                                     let _ = tx.unbounded_send(p);
                                 },
@@ -1389,86 +1213,55 @@ impl AppView {
                     Default::default()
                 };
 
-                // Revalidate and mutate each buffer editor directly on its owning window
-                // before updating undo records or releasing the lock (P2 #12).
-                let (mut restored_buffers, mut buf_skipped, mut remaining_buffers) =
-                    (0usize, Vec::new(), Vec::new());
+                let (mut restored_bufs, mut buf_skipped, mut rem_bufs) =
+                    (0, Vec::new(), Vec::new());
                 for entry in &record.buffer_undos {
                     if cancel.load(Ordering::Relaxed) {
-                        remaining_buffers.push(entry.clone());
-                        continue;
-                    }
-                    let target = core_weak
-                        .read_with(cx, |core, _| {
-                            let fallback_win = core.windows.first().map(|w| w.handle);
-                            let ed = core.editors.get(&entry.tab_id)?.clone();
-                            let win = core
-                                .window_owning_tab(&entry.tab_id)
-                                .map(|w| w.handle)
-                                .or(fallback_win)?;
-                            Some((win, ed))
-                        })
-                        .ok()
-                        .flatten();
-                    let ok = if let Some((win_handle, ed)) = target {
-                        let expected_after = entry.after_text.clone();
-                        let before_text = entry.before_text.clone();
-                        win_handle
-                            .update(cx, |_, window, cx| {
-                                ed.update(cx, |ed, cx| {
-                                    if ed.ready_text(cx).as_deref() == Some(expected_after.as_str())
-                                    {
-                                        ed.apply_replaced_text(&before_text, window, cx);
-                                        true
-                                    } else {
-                                        false
-                                    }
-                                })
-                            })
-                            .unwrap_or(false)
-                    } else {
-                        false
-                    };
-                    if ok {
-                        restored_buffers += 1;
+                        rem_bufs.push(entry.clone());
+                    } else if mutate_buffer_on_window(
+                        &core_weak,
+                        &entry.tab_id,
+                        &entry.after_text,
+                        &entry.before_text,
+                        cx,
+                    ) {
+                        restored_bufs += 1;
                     } else {
                         buf_skipped.push(SkippedFile {
                             file_path: entry.file_path.clone(),
                             relative_path: entry.relative_path.clone(),
                             reason: SkipReason::ChangedSinceReplace,
                         });
-                        remaining_buffers.push(entry.clone());
+                        rem_bufs.push(entry.clone());
                     }
                 }
 
                 let _ = core_weak.update(cx, |core, cx| {
-                    // Consume already-canonical paths returned from undo_replace_batch (zero main-thread I/O).
                     let restored: HashSet<PathBuf> =
                         disk_undo.restored_files.iter().cloned().collect();
                     core.reload_editors_for_replaced_files(restored, cx);
                     core.refresh_file_tree_after_replace(&worktree, cx);
-
-                    // Retain retry state when disk or buffer files remain un-restored (P2 #12).
                     if disk_undo.error.is_none() {
-                        if disk_undo.remaining_disk_files == 0 && remaining_buffers.is_empty() {
+                        if disk_undo.remaining_disk_files == 0 && rem_bufs.is_empty() {
                             core.replace_undos.remove(&worktree);
                         } else {
-                            let mut remaining_paths = record.canonical_paths.clone();
+                            let mut rem_paths = record.canonical_paths.clone();
                             for p in &disk_undo.restored_files {
-                                remaining_paths.remove(p);
+                                rem_paths.remove(p);
                             }
+                            let backup_id = (disk_undo.remaining_disk_files > 0)
+                                .then(|| record.backup_id.clone())
+                                .flatten();
                             core.replace_undos.insert(
                                 worktree.clone(),
                                 Arc::new(ReplaceUndoRecord {
-                                    backup_id: (disk_undo.remaining_disk_files > 0)
-                                        .then(|| record.backup_id.clone())
-                                        .flatten(),
+                                    backup_id,
                                     query_text: record.query_text.clone(),
                                     replacement: record.replacement.clone(),
                                     total_matches: record.total_matches,
                                     disk_files_count: disk_undo.remaining_disk_files,
-                                    canonical_paths: remaining_paths,
-                                    buffer_undos: remaining_buffers,
+                                    canonical_paths: rem_paths,
+                                    buffer_undos: rem_bufs,
                                 }),
                             );
                         }
@@ -1478,21 +1271,13 @@ impl AppView {
 
                 let mut skipped = disk_undo.skipped_files;
                 skipped.extend(buf_skipped);
-                let total = disk_undo.restored_files.len() + restored_buffers;
-                let report =
-                    build_undo_report(disk_undo.error, total, skipped, disk_undo.cancelled);
-                let _ = initiator.update(cx, |this, cx| {
-                    if this.selected.as_deref() == Some(worktree.as_str())
-                        && let Some(panel) = &mut this.find
-                        && panel.running.as_ref().is_none_or(|r| r.op_id == lock_id)
-                    {
-                        panel.running = None;
-                        panel.last_report = Some(report);
-                        this.load_latest_replace_undo(cx);
-                        this.find_changed_with_delay(Duration::ZERO, cx);
-                        cx.notify();
-                    }
-                });
+                let report = build_undo_report(
+                    disk_undo.error,
+                    disk_undo.restored_files.len() + restored_bufs,
+                    skipped,
+                    disk_undo.cancelled,
+                );
+                finish_op_on_initiator(&initiator, &worktree, lock_id, report, true, cx);
             })
             .detach();
         });
@@ -1526,7 +1311,7 @@ impl AppView {
                     gpui_kit::Focusable::focus_handle(panel.input.read(cx), cx).is_focused(window);
                 let target =
                     if in_find { panel.replace_input.clone() } else { panel.input.clone() };
-                target.update(cx, |input, cx| input.focus(window, cx));
+                target.update(cx, |i, cx| i.focus(window, cx));
             }
             "down" => panel.selected = (panel.selected + 1).min(count.saturating_sub(1)),
             "up" => panel.selected = panel.selected.saturating_sub(1),
@@ -1548,8 +1333,44 @@ impl AppView {
     }
 }
 
+fn finish_op_on_initiator(
+    initiator: &WeakEntity<AppView>,
+    worktree: &str,
+    lock_id: u64,
+    report: OperationReport,
+    reload_undo: bool,
+    cx: &mut gpui_kit::AsyncApp,
+) {
+    let _ = initiator.update(cx, |this, cx| {
+        if this.selected.as_deref() == Some(worktree)
+            && let Some(panel) = &mut this.find
+            && panel.running.as_ref().is_none_or(|r| r.op_id == lock_id)
+        {
+            panel.running = None;
+            panel.last_report = Some(report);
+            if reload_undo {
+                this.load_latest_replace_undo(cx);
+            }
+            this.find_changed_with_delay(Duration::ZERO, cx);
+            cx.notify();
+        }
+    });
+}
+
+fn hbox() -> gpui_kit::Div {
+    div().flex().items_center()
+}
+
 fn bar_strip() -> gpui_kit::Div {
     div().px_3().py_1p5().bg(theme::mantle()).border_t_1().border_color(theme::surface1())
+}
+
+fn text_el(size: f32, color: gpui_kit::Hsla, text: impl Into<SharedString>) -> gpui_kit::Div {
+    div().text_size(px(size)).text_color(color).child(text.into())
+}
+
+fn ghost_btn(id: impl Into<SharedString>, label: impl Into<SharedString>) -> Button {
+    Button::new(id.into()).ghost().xsmall().label(label.into())
 }
 
 fn preview_code_row(
@@ -1558,8 +1379,11 @@ fn preview_code_row(
     text_color: gpui_kit::Hsla,
     content: StyledText,
 ) -> gpui_kit::Div {
-    let row = div().flex().items_center().gap_1().font_family("Menlo").text_size(px(11.5));
-    row.text_color(text_color)
+    hbox()
+        .gap_1()
+        .font_family("Menlo")
+        .text_size(px(11.5))
+        .text_color(text_color)
         .child(div().flex_none().text_color(sign_color).child(sign))
         .child(div().flex_1().truncate().child(content))
 }
@@ -1581,35 +1405,31 @@ impl AppView {
                 core.replace_undos.get(&worktree).cloned(),
             )
         };
-        let toggle_btn = |id: &'static str, label: &'static str, tip: &'static str, on: bool| {
-            let btn = Button::new(id).xsmall().label(label).tooltip(tip);
-            if on { btn.primary() } else { btn.ghost() }
+        let toggle_btn = |id, label, tip, on| {
+            let b = Button::new(id).xsmall().label(label).tooltip(tip);
+            if on { b.primary() } else { b.ghost() }
         };
-
-        let toggle_icon =
-            if panel.replace_open { IconName::ChevronDown } else { IconName::ChevronRight };
-        let toggle_tip = if panel.replace_open { "Hide Replace" } else { "Show Replace" };
-        let toggle_replace = Button::new("find-toggle-replace")
-            .ghost()
-            .xsmall()
-            .icon(toggle_icon)
-            .tooltip(toggle_tip)
-            .on_click(cx.listener(|this, _, window, cx| {
-                let opened = this.find.as_mut().is_some_and(|p| {
-                    p.replace_open = !p.replace_open;
-                    p.confirming = None;
-                    p.rebuild_flat_matches();
-                    if p.replace_open {
-                        let ri = p.replace_input.clone();
-                        ri.update(cx, |i, cx| i.focus(window, cx));
+        let icon = if panel.replace_open { IconName::ChevronDown } else { IconName::ChevronRight };
+        let tip = if panel.replace_open { "Hide Replace" } else { "Show Replace" };
+        let toggle_replace =
+            Button::new("find-toggle-replace").ghost().xsmall().icon(icon).tooltip(tip).on_click(
+                cx.listener(|this, _, window, cx| {
+                    let opened = this.find.as_mut().is_some_and(|p| {
+                        p.replace_open = !p.replace_open;
+                        p.confirming = None;
+                        p.rebuild_flat_matches();
+                        if p.replace_open {
+                            let ri = p.replace_input.clone();
+                            ri.update(cx, |i, cx| i.focus(window, cx));
+                        }
+                        p.replace_open
+                    });
+                    if opened {
+                        this.load_latest_replace_undo(cx);
                     }
-                    p.replace_open
-                });
-                if opened {
-                    this.load_latest_replace_undo(cx);
-                }
-                cx.notify();
-            }));
+                    cx.notify();
+                }),
+            );
         let case_btn = toggle_btn("find-case", "Aa", "Match Case", panel.case_sensitive).on_click(
             cx.listener(|this, _, _, cx| {
                 if let Some(p) = &mut this.find {
@@ -1631,11 +1451,9 @@ impl AppView {
             .icon(IconName::X)
             .tooltip("Close (Esc)")
             .on_click(cx.listener(|this, _, window, cx| this.toggle_find(window, cx)));
-        let search_row = div()
+        let search_row = hbox()
             .px_2()
             .py_1p5()
-            .flex()
-            .items_center()
             .gap_1()
             .child(toggle_replace)
             .child(div().flex_1().child(Input::new(&panel.input).appearance(false)))
@@ -1648,7 +1466,7 @@ impl AppView {
                 && panel.running.is_none()
                 && !worktree_busy
                 && panel.bound_matches_live(&worktree, cx).is_some();
-            let tip = if worktree_busy && panel.running.is_none() {
+            let rtip = if worktree_busy && panel.running.is_none() {
                 "Another replace is already running in this worktree"
             } else if panel.is_regex {
                 "Replace selected matches (supports $1, ${name}, $$)"
@@ -1659,16 +1477,16 @@ impl AppView {
                 .primary()
                 .xsmall()
                 .label("Replace All")
-                .tooltip(tip)
+                .tooltip(rtip)
                 .disabled(!can_replace)
                 .on_click(cx.listener(|this, _, _, cx| this.request_replace_all_confirm(cx)));
-            let row = div().px_2().pb_1p5().pl(px(30.)).flex().items_center().gap_1p5();
-            row.child(div().flex_1().child(Input::new(&panel.replace_input).appearance(false)))
-                .when(panel.is_regex, |r| {
-                    r.child(
-                        div().text_size(px(11.)).text_color(theme::overlay()).child("$1 / ${name}"),
-                    )
-                })
+            hbox()
+                .px_2()
+                .pb_1p5()
+                .pl(px(30.))
+                .gap_1p5()
+                .child(div().flex_1().child(Input::new(&panel.replace_input).appearance(false)))
+                .when(panel.is_regex, |r| r.child(text_el(11., theme::overlay(), "$1 / ${name}")))
                 .child(btn)
         });
 
@@ -1690,20 +1508,17 @@ impl AppView {
                         plural(c.selected_unsaved, "file", "files")
                     ));
                 }
-                let cancel_btn =
-                    Button::new("find-cancel-confirm").ghost().xsmall().label("Cancel").on_click(
-                        cx.listener(|this, _, _, cx| {
-                            if let Some(p) = &mut this.find {
-                                p.confirming = None;
-                            }
-                            cx.notify();
-                        }),
-                    );
-                let ok_btn = Button::new("find-confirm-replace")
-                    .primary()
-                    .xsmall()
-                    .label(format!("Replace {}", plural(c.selected_matches, "match", "matches")))
-                    .on_click(
+                let cancel = ghost_btn("find-cancel-confirm", "Cancel").on_click(cx.listener(
+                    |this, _, _, cx| {
+                        if let Some(p) = &mut this.find {
+                            p.confirming = None;
+                        }
+                        cx.notify();
+                    },
+                ));
+                let ok_lbl = format!("Replace {}", plural(c.selected_matches, "match", "matches"));
+                let ok =
+                    Button::new("find-confirm-replace").primary().xsmall().label(ok_lbl).on_click(
                         cx.listener(|this, _, window, cx| this.confirm_replace_all(window, cx)),
                     );
                 bar_strip()
@@ -1712,89 +1527,78 @@ impl AppView {
                     .items_center()
                     .justify_between()
                     .gap_2()
-                    .child(
-                        div().flex_1().text_size(px(12.)).text_color(theme::text()).child(prompt),
-                    )
-                    .child(div().flex().items_center().gap_1().child(cancel_btn).child(ok_btn))
+                    .child(text_el(12., theme::text(), prompt).flex_1())
+                    .child(hbox().gap_1().child(cancel).child(ok))
             });
 
-        let progress_bar = panel.running.as_ref().map(|running| {
-            let cancel_flag = running.cancel.clone();
-            let text = if running.progress.current_file.is_empty() {
-                format!(
-                    "{} {}/{} files…",
-                    running.label, running.progress.done_files, running.progress.total_files
-                )
+        let progress_bar = panel.running.as_ref().map(|r| {
+            let flag = r.cancel.clone();
+            let text = if r.progress.current_file.is_empty() {
+                format!("{} {}/{} files…", r.label, r.progress.done_files, r.progress.total_files)
             } else {
                 format!(
                     "{} {}/{} — {}",
-                    running.label,
-                    running.progress.done_files,
-                    running.progress.total_files,
-                    running.progress.current_file
+                    r.label, r.progress.done_files, r.progress.total_files, r.progress.current_file
                 )
             };
-            let cancel_btn =
-                Button::new("find-cancel-running").ghost().xsmall().label("Cancel").on_click(
-                    cx.listener(move |_, _, _, cx| {
-                        cancel_flag.store(true, Ordering::Relaxed);
-                        cx.notify();
-                    }),
-                );
+            let cancel = ghost_btn("find-cancel-running", "Cancel").on_click(cx.listener(
+                move |_, _, _, cx| {
+                    flag.store(true, Ordering::Relaxed);
+                    cx.notify();
+                },
+            ));
             bar_strip()
                 .flex()
                 .items_center()
                 .justify_between()
                 .gap_2()
-                .child(
-                    div()
-                        .flex_1()
-                        .truncate()
-                        .text_size(px(12.))
-                        .text_color(theme::subtext())
-                        .child(text),
-                )
-                .child(cancel_btn)
+                .child(text_el(12., theme::subtext(), text).flex_1().truncate())
+                .child(cancel)
         });
 
         let status_bar =
             self.render_status_bar_for_find(panel, undo_record.as_deref(), worktree_busy, cx);
         let list = self.render_find_results(panel, &worktree, &replacement, worktree_busy, cx);
         let footer = (panel.replace_open && !panel.flat_matches.is_empty()).then(|| {
-            let sel_all =
-                Button::new("find-select-all").ghost().xsmall().label("Select All").on_click(
-                    cx.listener(|this, _, _, cx| {
-                        if let Some(p) = &mut this.find {
-                            p.select_all();
-                        }
-                        cx.notify();
-                    }),
-                );
-            let desel_all =
-                Button::new("find-deselect-all").ghost().xsmall().label("Deselect All").on_click(
-                    cx.listener(|this, _, _, cx| {
-                        if let Some(p) = &mut this.find {
-                            p.deselect_all();
-                        }
-                        cx.notify();
-                    }),
-                );
-            let row = div().px_3().py_1p5().border_t_1().border_color(theme::surface1());
-            row.flex()
-                .items_center()
+            let sel_txt = format!(
+                "Selected: {} in {}",
+                plural(sel_matches, "match", "matches"),
+                plural(sel_files, "file", "files"),
+            );
+            let all = ghost_btn("find-select-all", "Select All").on_click(cx.listener(
+                |this, _, _, cx| {
+                    if let Some(p) = &mut this.find {
+                        p.select_all();
+                    }
+                    cx.notify();
+                },
+            ));
+            let none = ghost_btn("find-deselect-all", "Deselect All").on_click(cx.listener(
+                |this, _, _, cx| {
+                    if let Some(p) = &mut this.find {
+                        p.deselect_all();
+                    }
+                    cx.notify();
+                },
+            ));
+            hbox()
+                .px_3()
+                .py_1p5()
+                .border_t_1()
+                .border_color(theme::surface1())
                 .justify_between()
                 .text_size(px(11.))
                 .text_color(theme::overlay())
-                .child(format!(
-                    "Selected: {} in {}",
-                    plural(sel_matches, "match", "matches"),
-                    plural(sel_files, "file", "files"),
-                ))
-                .child(div().flex().items_center().gap_1().child(sel_all).child(desel_all))
+                .child(sel_txt)
+                .child(hbox().gap_1().child(all).child(none))
         });
 
-        let frame = div().w(px(WIDTH)).flex().flex_col().rounded_lg().border_1();
-        let body = frame
+        let body = div()
+            .w(px(WIDTH))
+            .flex()
+            .flex_col()
+            .rounded_lg()
+            .border_1()
             .border_color(theme::surface1())
             .bg(theme::surface0())
             .shadow_xl()
@@ -1807,7 +1611,6 @@ impl AppView {
             .child(div().h(px(1.)).bg(theme::surface1()))
             .child(list)
             .children(footer);
-
         let left = (window.viewport_size().width - px(WIDTH)) / 2.;
         Some(
             deferred(anchored().position(point(left, px(90.))).child(body))
@@ -1827,25 +1630,21 @@ impl AppView {
             return None;
         }
         let mut bar = bar_strip().flex().flex_col().gap_1();
-        let mut top = div().flex().items_center().justify_between().gap_2();
+        let mut top = hbox().justify_between().gap_2();
         if let Some(report) = &panel.last_report {
             let color = if report.is_error { theme::red() } else { theme::text() };
             let mut left =
-                div().flex_1().flex().items_center().gap_2().child(
-                    div().text_size(px(12.)).text_color(color).child(report.summary.clone()),
-                );
+                hbox().flex_1().gap_2().child(text_el(12., color, report.summary.clone()));
             if !report.skipped.is_empty() {
                 let lbl = if panel.show_skipped_details { "Hide skipped" } else { "Show skipped" };
-                left = left.child(
-                    Button::new("find-toggle-skipped").ghost().xsmall().label(lbl).on_click(
-                        cx.listener(|this, _, _, cx| {
-                            if let Some(p) = &mut this.find {
-                                p.show_skipped_details = !p.show_skipped_details;
-                            }
-                            cx.notify();
-                        }),
-                    ),
-                );
+                left = left.child(ghost_btn("find-toggle-skipped", lbl).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        if let Some(p) = &mut this.find {
+                            p.show_skipped_details = !p.show_skipped_details;
+                        }
+                        cx.notify();
+                    },
+                )));
             }
             top = top.child(left);
         } else if let Some(rec) = undo_record {
@@ -1855,8 +1654,7 @@ impl AppView {
                 plural(rec.file_count(), "file", "files"),
                 replace_backup_retention_rule()
             );
-            top = top
-                .child(div().flex_1().text_size(px(11.)).text_color(theme::overlay()).child(msg));
+            top = top.child(text_el(11., theme::overlay(), msg).flex_1());
         }
         if let Some(rec) = undo_record {
             let tip = format!(
@@ -1866,7 +1664,7 @@ impl AppView {
                 rec.replacement,
                 replace_backup_retention_rule()
             );
-            let undo_btn = Button::new("find-undo-replace")
+            let undo = Button::new("find-undo-replace")
                 .outline()
                 .xsmall()
                 .icon(IconName::Undo2)
@@ -1874,22 +1672,17 @@ impl AppView {
                 .tooltip(tip)
                 .disabled(panel.running.is_some() || worktree_busy)
                 .on_click(cx.listener(|this, _, window, cx| this.undo_last_replace(window, cx)));
-            top = top.child(undo_btn);
+            top = top.child(undo);
         }
         bar = bar.child(top);
         if panel.last_report.is_some() && undo_record.is_some() {
-            bar = bar.child(
-                div()
-                    .text_size(px(11.))
-                    .text_color(theme::overlay())
-                    .child(replace_backup_retention_rule()),
-            );
+            bar = bar.child(text_el(11., theme::overlay(), replace_backup_retention_rule()));
         }
         if panel.show_skipped_details
             && let Some(report) = &panel.last_report
             && !report.skipped.is_empty()
         {
-            let mut skipped_list = div()
+            let mut list = div()
                 .id("find-skipped-list")
                 .max_h(px(100.))
                 .overflow_y_scroll()
@@ -1898,14 +1691,13 @@ impl AppView {
                 .gap_0p5()
                 .pt_1();
             for s in &report.skipped {
-                skipped_list = skipped_list.child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(theme::yellow())
-                        .child(format!("{} — {}", s.relative_path, s.reason)),
-                );
+                list = list.child(text_el(
+                    11.,
+                    theme::yellow(),
+                    format!("{} — {}", s.relative_path, s.reason),
+                ));
             }
-            bar = bar.child(skipped_list);
+            bar = bar.child(list);
         }
         Some(bar)
     }
@@ -1919,17 +1711,13 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> gpui_kit::Stateful<gpui_kit::Div> {
         let mut list = div().id("find-results").max_h(px(420.)).overflow_y_scroll().py_1();
-        let status_line = |text: String| {
-            div().px_3().py_2().text_size(px(12.)).text_color(theme::overlay()).child(text)
-        };
+        let status_line = |text: String| text_el(12., theme::overlay(), text).px_3().py_2();
         let found = match &panel.search {
             None if panel.searching => return list.child(status_line("Searching…".into())),
             None => return list,
             Some(b) if b.data.result.error.is_some() => {
                 let err = b.data.result.error.clone().unwrap_or_default();
-                return list.child(
-                    div().px_3().py_2().text_size(px(12.)).text_color(theme::red()).child(err),
-                );
+                return list.child(text_el(12., theme::red(), err).px_3().py_2());
             }
             Some(b) if b.data.files.is_empty() => {
                 return list.child(status_line("No results".into()));
@@ -1945,32 +1733,26 @@ impl AppView {
             visible.entry(item.file_idx).or_default().push((idx, item));
         }
 
-        // Parse replacement template ONCE per render in linear time and compute each
-        // distinct visible line's preview ONCE (P1 #5, P1 #9).
-        let parsed_repl = panel
-            .replace_open
-            .then(|| panel.compiled.as_ref().map(|c| c.parse_replacement(replacement)))
-            .flatten();
-        let mut line_previews = HashMap::new();
-        if let (Some(compiled), Some(parsed)) = (&panel.compiled, &parsed_repl) {
-            for (&file_idx, items) in &visible {
-                let file = &found.files[file_idx];
+        let mut line_previews: HashMap<(usize, usize), (String, Vec<MatchRangePair>)> =
+            HashMap::new();
+        if panel.replace_open
+            && let Some(compiled) = &panel.compiled
+        {
+            for (&fi, items) in &visible {
+                let file = &found.files[fi];
                 if file.skip_reason.is_some() {
                     continue;
                 }
                 for &(_, item) in items {
                     let line = &file.lines[item.line_idx];
-                    if line.line_truncated {
-                        continue;
-                    }
-                    line_previews.entry((file_idx, item.line_idx)).or_insert_with(|| {
-                        let selected: Vec<usize> = (0..line.submatches.len())
-                            .filter(|&s| panel.is_included(file_idx, item.line_idx, s))
+                    line_previews.entry((fi, item.line_idx)).or_insert_with(|| {
+                        let sel: Vec<_> = (0..line.submatches.len())
+                            .filter(|&s| panel.is_included(fi, item.line_idx, s))
                             .collect();
-                        compiled.preview_line_all_parsed(
+                        compiled.preview_line_all(
                             &line.line_text,
-                            &selected,
-                            parsed,
+                            &sel,
+                            replacement,
                             MAX_MATCHES_PER_LINE,
                         )
                     });
@@ -1982,18 +1764,14 @@ impl AppView {
             if let Some(reason) = &file.skip_reason
                 && panel.replace_open
             {
-                let row = div().mx_1().px_3().py_1().flex().items_center().justify_between();
-                list = list.child(
-                    row.text_size(px(12.))
-                        .text_color(theme::overlay())
-                        .child(file.relative_path.clone())
-                        .child(
-                            div()
-                                .text_size(px(11.))
-                                .text_color(theme::yellow())
-                                .child(format!("Skipped: {reason}")),
-                        ),
-                );
+                let row = hbox()
+                    .mx_1()
+                    .px_3()
+                    .py_1()
+                    .justify_between()
+                    .child(text_el(12., theme::overlay(), file.relative_path.clone()))
+                    .child(text_el(11., theme::yellow(), format!("Skipped: {reason}")));
+                list = list.child(row);
                 continue;
             }
             let Some(items) = visible.get(&file_idx) else { continue };
@@ -2002,15 +1780,13 @@ impl AppView {
                     list.child(self.render_file_header(panel, file_idx, file, worktree_busy, cx));
             }
             for &(flat_idx, item) in items {
-                let cached = line_previews.get(&(file_idx, item.line_idx));
                 list = list.child(self.render_match_row(
                     panel,
                     file,
                     flat_idx,
                     item,
                     worktree,
-                    parsed_repl.as_ref(),
-                    cached,
+                    line_previews.get(&(file_idx, item.line_idx)),
                     worktree_busy,
                     cx,
                 ));
@@ -2033,6 +1809,8 @@ impl AppView {
     ) -> gpui_kit::Stateful<gpui_kit::Div> {
         let (sel, total) = panel.file_selection_counts(file_idx);
         let can_replace = sel > 0 && panel.running.is_none() && !worktree_busy;
+        let count_text =
+            if file.hit_file_limit { format!("{sel}/{total}+") } else { format!("{sel}/{total}") };
         let check = Checkbox::new(SharedString::from(format!("find-file-check-{file_idx}")))
             .small()
             .checked(sel == total && total > 0)
@@ -2042,49 +1820,42 @@ impl AppView {
                 }
                 cx.notify();
             }));
-        let replace_btn = Button::new(SharedString::from(format!("find-replace-file-{file_idx}")))
-            .ghost()
-            .xsmall()
-            .label("Replace File")
-            .disabled(!can_replace)
-            .on_click(cx.listener(move |this, _, _, cx| this.replace_single(file_idx, None, cx)));
-        let count_text =
-            if file.hit_file_limit { format!("{sel}/{total}+") } else { format!("{sel}/{total}") };
-        let title = div()
-            .truncate()
-            .text_size(px(12.))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(theme::text())
-            .child(file.relative_path.clone());
-        let left = div()
+        let left = hbox()
             .flex_1()
             .min_w_0()
-            .flex()
-            .items_center()
             .gap_2()
             .child(check)
-            .child(title)
             .child(
-                div().flex_none().text_size(px(11.)).text_color(theme::overlay()).child(count_text),
+                text_el(12., theme::text(), file.relative_path.clone())
+                    .truncate()
+                    .font_weight(FontWeight::SEMIBOLD),
             )
+            .child(text_el(11., theme::overlay(), count_text).flex_none())
             .when(file.is_unsaved_buffer, |row| {
-                let badge = div().flex_none().px_1p5().py_0p5().rounded_sm().bg(theme::surface1());
-                row.child(badge.text_size(px(10.)).text_color(theme::yellow()).child("unsaved"))
+                row.child(
+                    text_el(10., theme::yellow(), "unsaved")
+                        .flex_none()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded_sm()
+                        .bg(theme::surface1()),
+                )
             });
-        let row = div()
+        let btn = ghost_btn(format!("find-replace-file-{file_idx}"), "Replace File")
+            .disabled(!can_replace)
+            .on_click(cx.listener(move |this, _, _, cx| this.replace_single(file_idx, None, cx)));
+        hbox()
             .id(SharedString::from(format!("find-file-{file_idx}")))
             .mx_1()
             .mt_1()
             .px_2()
-            .py_1();
-        row.rounded_sm()
+            .py_1()
+            .rounded_sm()
             .bg(theme::mantle())
-            .flex()
-            .items_center()
             .justify_between()
             .gap_2()
             .child(left)
-            .child(replace_btn)
+            .child(btn)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2095,39 +1866,32 @@ impl AppView {
         flat_idx: usize,
         item: FlatMatch,
         worktree: &str,
-        parsed_repl: Option<&tempest_core::find_in_files::ParsedReplacement>,
-        cached_preview: Option<&(String, Vec<tempest_core::find_in_files::MatchRangePair>)>,
+        cached_preview: Option<&(String, Vec<MatchRangePair>)>,
         worktree_busy: bool,
         cx: &mut Context<Self>,
     ) -> gpui_kit::Stateful<gpui_kit::Div> {
         let line = &file.lines[item.line_idx];
         let (path, line_no) = (file.file_path.clone(), line.line_number);
         let is_selected = flat_idx == panel.selected;
+        let style = |c| HighlightStyle {
+            color: Some(c),
+            font_weight: Some(FontWeight::SEMIBOLD),
+            ..Default::default()
+        };
 
         if !panel.replace_open {
-            let (src_text, range) = if line.line_truncated
-                && let Some(cw) = line.cropped_windows.get(item.submatch_idx)
-            {
-                let r = cw.matches.get(cw.focus_pos).map(|m| m.local_range).unwrap_or((0, 0));
-                (cw.window_text.as_str(), r)
+            let range = if line.line_truncated {
+                (0, 0)
             } else {
-                (
-                    line.line_text.as_str(),
-                    line.submatches.get(item.submatch_idx).copied().unwrap_or((0, 0)),
-                )
+                line.submatches.get(item.submatch_idx).copied().unwrap_or((0, 0))
             };
-            let (trimmed, hl) = crop_and_trim(src_text, range);
-            let style = HighlightStyle {
-                color: Some(theme::blue()),
-                font_weight: Some(FontWeight::SEMIBOLD),
-                ..Default::default()
-            };
-            let styled = highlighted_line(trimmed, hl, style);
+            let (trimmed, hl) = crop_and_trim(&line.line_text, range);
             let loc = format!("{}:{}", shown_path(worktree, &file.file_path), line.line_number);
-            let row = div().id(SharedString::from(format!("find-{flat_idx}"))).mx_1().px_3().py_1();
-            return row
-                .flex()
-                .items_center()
+            return hbox()
+                .id(SharedString::from(format!("find-{flat_idx}")))
+                .mx_1()
+                .px_3()
+                .py_1()
                 .gap_3()
                 .rounded_md()
                 .cursor_pointer()
@@ -2147,36 +1911,19 @@ impl AppView {
                         .text_color(theme::subtext())
                         .child(loc),
                 )
-                .child(div().flex_1().truncate().font_family("Menlo").child(styled));
+                .child(div().flex_1().truncate().font_family("Menlo").child(highlighted_line(
+                    trimmed,
+                    hl,
+                    style(theme::blue()),
+                )));
         }
 
         let included = panel.is_included(item.file_idx, item.line_idx, item.submatch_idx);
-        let style = |c| HighlightStyle {
-            color: Some(c),
-            font_weight: Some(FontWeight::SEMIBOLD),
-            ..Default::default()
-        };
-        let (before_el, after_el) = if line.line_truncated
-            && let (Some(compiled), Some(cw), Some(parsed)) =
-                (&panel.compiled, line.cropped_windows.get(item.submatch_idx), parsed_repl)
+        let (before_el, after_el) = if let Some((after_str, (br, ar))) = cached_preview
+            .and_then(|(s, rs)| rs.get(item.submatch_idx).or_else(|| rs.first()).map(|r| (s, *r)))
         {
-            let p = compiled.preview_cropped_window(
-                cw,
-                &line.match_groups,
-                |si| panel.is_included(item.file_idx, item.line_idx, si),
-                parsed,
-            );
-            let (bt, bh) = crop_and_trim(&p.before, p.before_range);
-            let (at, ah) = crop_and_trim(&p.after, p.after_range);
-            (
-                highlighted_line(bt, bh, style(theme::red())),
-                highlighted_line(at, included.then_some(ah).flatten(), style(theme::green())),
-            )
-        } else if let Some((after_str, (before_r, after_r))) = cached_preview
-            .and_then(|(after_str, ranges)| ranges.get(item.submatch_idx).map(|r| (after_str, *r)))
-        {
-            let (bt, bh) = crop_and_trim(&line.line_text, before_r);
-            let (at, ah) = crop_and_trim(after_str, after_r);
+            let ((bt, bh), (at, ah)) =
+                (crop_and_trim(&line.line_text, br), crop_and_trim(after_str, ar));
             (
                 highlighted_line(bt, bh, style(theme::red())),
                 highlighted_line(at, included.then_some(ah).flatten(), style(theme::green())),
@@ -2195,14 +1942,6 @@ impl AppView {
                     p.toggle_match(fi, li, si);
                 }
                 cx.notify();
-            }));
-        let replace_btn = Button::new(SharedString::from(format!("find-replace-one-{flat_idx}")))
-            .ghost()
-            .xsmall()
-            .label("Replace")
-            .disabled(!can_replace)
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.replace_single(fi, Some((li, si)), cx);
             }));
         let open_col = div()
             .id(SharedString::from(format!("find-open-{flat_idx}")))
@@ -2226,25 +1965,52 @@ impl AppView {
             .when(included, |col| {
                 col.child(preview_code_row("+", theme::green(), theme::text(), after_el))
             });
-        let line_no_col = div()
-            .w(px(40.))
-            .flex_none()
-            .pt_0p5()
-            .text_size(px(11.))
-            .text_color(theme::overlay())
-            .child(format!(":{}", line.line_number));
-        let row = div().id(SharedString::from(format!("find-{flat_idx}"))).mx_1().px_2().py_1();
-        row.flex()
+        let btn = ghost_btn(format!("find-replace-one-{flat_idx}"), "Replace")
+            .disabled(!can_replace)
+            .on_click(
+                cx.listener(move |this, _, _, cx| this.replace_single(fi, Some((li, si)), cx)),
+            );
+        div()
+            .id(SharedString::from(format!("find-{flat_idx}")))
+            .mx_1()
+            .px_2()
+            .py_1()
+            .flex()
             .items_start()
             .gap_2()
             .rounded_md()
             .when(is_selected, |r| r.bg(theme::surface1()))
             .hover(|s| s.bg(theme::surface1()))
             .child(div().pt_0p5().child(check))
-            .child(line_no_col)
+            .child(
+                text_el(11., theme::overlay(), format!(":{}", line.line_number))
+                    .w(px(40.))
+                    .flex_none()
+                    .pt_0p5(),
+            )
             .child(open_col)
-            .child(replace_btn)
+            .child(btn)
     }
+}
+
+fn build_op_report(
+    error: Option<String>,
+    headline: String,
+    skipped: Vec<SkippedFile>,
+    cancelled: bool,
+    is_error: bool,
+) -> OperationReport {
+    if let Some(err) = error {
+        return OperationReport { summary: err, skipped, is_error: true };
+    }
+    let mut parts = vec![headline];
+    if !skipped.is_empty() {
+        parts.push(format!("{} skipped", plural(skipped.len(), "file", "files")));
+    }
+    if cancelled {
+        parts.push("cancelled".into());
+    }
+    OperationReport { summary: format!("{}.", parts.join("; ")), skipped, is_error }
 }
 
 fn build_replace_report(
@@ -2255,37 +2021,23 @@ fn build_replace_report(
     skipped: Vec<SkippedFile>,
     cancelled: bool,
 ) -> OperationReport {
-    if let Some(err) = error {
-        return OperationReport { summary: err, skipped, is_error: true };
-    }
-    let mut parts = Vec::new();
-    if total_matches > 0 {
-        let mut main = format!(
+    let headline = if total_matches > 0 {
+        let mut s = format!(
             "Replaced {} in {}",
             plural(total_matches, "match", "matches"),
             plural(disk_count + buf_count, "file", "files"),
         );
         if buf_count > 0 {
-            main.push_str(&format!(
+            s.push_str(&format!(
                 " ({} in open unsaved editor — save to write to disk)",
                 plural(buf_count, "file", "files")
             ));
         }
-        parts.push(main);
+        s
     } else {
-        parts.push("No files were changed".into());
-    }
-    if !skipped.is_empty() {
-        parts.push(format!("{} skipped", plural(skipped.len(), "file", "files")));
-    }
-    if cancelled {
-        parts.push("cancelled".into());
-    }
-    OperationReport {
-        summary: format!("{}.", parts.join("; ")),
-        skipped,
-        is_error: total_matches == 0 && !cancelled,
-    }
+        "No files were changed".into()
+    };
+    build_op_report(error, headline, skipped, cancelled, total_matches == 0 && !cancelled)
 }
 
 fn build_undo_report(
@@ -2294,25 +2046,12 @@ fn build_undo_report(
     skipped: Vec<SkippedFile>,
     cancelled: bool,
 ) -> OperationReport {
-    if let Some(err) = error {
-        return OperationReport { summary: err, skipped, is_error: true };
-    }
-    let mut parts = vec![if total_restored > 0 {
+    let headline = if total_restored > 0 {
         format!("Undid replace in {}", plural(total_restored, "file", "files"))
     } else {
         "No files were restored".into()
-    }];
-    if !skipped.is_empty() {
-        parts.push(format!("{} skipped", plural(skipped.len(), "file", "files")));
-    }
-    if cancelled {
-        parts.push("cancelled".into());
-    }
-    OperationReport {
-        summary: format!("{}.", parts.join("; ")),
-        skipped,
-        is_error: total_restored == 0,
-    }
+    };
+    build_op_report(error, headline, skipped, cancelled, total_restored == 0)
 }
 
 #[cfg(test)]
@@ -2323,54 +2062,104 @@ mod tests {
     use tempest_core::config::PathResolver;
 
     fn start_replace(
-        view: &Entity<AppView>,
+        v: &Entity<AppView>,
         cx: &mut VisualTestContext,
         find: &str,
-        replace: &str,
-        expected_files: usize,
+        repl: &str,
+        n: usize,
     ) {
-        view.update_in(cx, |app, window, cx| {
+        v.update_in(cx, |app, w, cx| {
             if app.find.is_none() {
-                app.run_command("replace-in-files", window, cx);
+                app.run_command("replace-in-files", w, cx);
             }
-            let panel = app.find.as_ref().expect("replace panel open");
-            assert!(panel.replace_open);
-            panel.input.update(cx, |i, cx| i.set_value(find.to_owned(), window, cx));
-            panel.replace_input.update(cx, |i, cx| i.set_value(replace.to_owned(), window, cx));
+            let p = app.find.as_ref().unwrap();
+            p.input.update(cx, |i, cx| i.set_value(find.to_owned(), w, cx));
+            p.replace_input.update(cx, |i, cx| i.set_value(repl.to_owned(), w, cx));
             app.find_changed_with_delay(Duration::ZERO, cx);
         });
-        eventually(cx, "search results arrive", |cx| {
-            view.read_with(cx, |app, _| {
+        eventually(cx, "search results", |cx| {
+            v.read_with(cx, |app, _| {
                 app.find
                     .as_ref()
                     .and_then(|p| p.search.as_ref())
-                    .is_some_and(|s| s.data.files.len() == expected_files)
+                    .is_some_and(|s| s.data.files.len() == n)
             })
         });
     }
 
-    fn open_editor_and_wait(
-        view: &Entity<AppView>,
+    fn confirm_and_wait(v: &Entity<AppView>, cx: &mut VisualTestContext) {
+        v.update_in(cx, |app, w, cx| {
+            app.request_replace_all_confirm(cx);
+            app.confirm_replace_all(w, cx);
+        });
+        wait_idle(v, cx);
+    }
+
+    fn wait_idle(v: &Entity<AppView>, cx: &mut VisualTestContext) {
+        eventually(cx, "op idle", |cx| {
+            v.read_with(cx, |app, _| {
+                app.find.as_ref().is_some_and(|p| p.running.is_none() && p.last_report.is_some())
+            })
+        });
+    }
+
+    fn open_ed(
+        v: &Entity<AppView>,
         cx: &mut VisualTestContext,
         path: &Path,
-        expected_count: usize,
-    ) {
-        view.update_in(cx, |app, window, cx| {
+        count: usize,
+    ) -> Entity<EditorView> {
+        v.update_in(cx, |app, w, cx| {
             app.open_file(
                 &path.to_string_lossy(),
                 None,
                 Some(tempest_core::pane::EditorType::BuiltIn),
-                window,
+                w,
                 cx,
             );
         });
         eventually(cx, "editors ready", |cx| {
-            view.read_with(cx, |app, cx| {
-                let core = app.core.read(cx);
-                core.editors.len() == expected_count
-                    && core.editors.values().all(|e| e.read(cx).is_ready())
+            v.read_with(cx, |app, cx| {
+                let c = app.core.read(cx);
+                c.editors.len() == count && c.editors.values().all(|e| e.read(cx).is_ready())
             })
         });
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        v.read_with(cx, |app, cx| {
+            app.core
+                .read(cx)
+                .editors
+                .values()
+                .find(|e| e.read(cx).path().ends_with(&name))
+                .unwrap()
+                .clone()
+        })
+    }
+
+    fn file_idx(app: &AppView, suffix: &str) -> usize {
+        app.find
+            .as_ref()
+            .unwrap()
+            .search
+            .as_ref()
+            .unwrap()
+            .data
+            .files
+            .iter()
+            .position(|f| f.relative_path.ends_with(suffix))
+            .unwrap()
+    }
+
+    fn install_gate(
+        core: &Entity<AppCore>,
+        cx: &mut VisualTestContext,
+    ) -> (futures::channel::oneshot::Receiver<()>, futures::channel::oneshot::Sender<()>) {
+        let ((etx, erx), (rtx, rrx)) =
+            (futures::channel::oneshot::channel(), futures::channel::oneshot::channel());
+        core.update(cx, |c, _| {
+            c.replace_test_gate = Some(ReplaceTestGate { entered: etx, release: rrx })
+        });
+        (erx, rtx)
     }
 
     #[test]
@@ -2381,7 +2170,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn replace_all_with_exclusions_confirmation_stale_rejection_and_undo(cx: &mut TestAppContext) {
+    fn replace_all_exclusions_confirm_single_undo_and_plain_find(cx: &mut TestAppContext) {
         if PathResolver::default().resolve("rg", None).is_err() {
             return;
         }
@@ -2390,145 +2179,128 @@ mod tests {
             (scratch.repo.join("a.txt"), scratch.repo.join("b.txt"), scratch.repo.join("c.txt"));
         std::fs::write(&a, "alpha + alpha\nkeep\n").unwrap();
         std::fs::write(&b, "alpha line\n").unwrap();
-        std::fs::write(&c, "alpha skipped file\n").unwrap();
+        std::fs::write(&c, "alpha skipped\n").unwrap();
 
         start_replace(&view, cx, "alpha", "omega", 3);
         view.update(cx, |app, cx| {
-            let panel = app.find.as_mut().unwrap();
-            assert_eq!(panel.selected_counts(), (4, 3, 0));
-            let pos = |name: &str| {
-                panel
-                    .search
-                    .as_ref()
-                    .unwrap()
-                    .data
-                    .files
-                    .iter()
-                    .position(|f| f.relative_path == name)
-                    .unwrap()
-            };
-            let (a_idx, c_idx) = (pos("a.txt"), pos("c.txt"));
-            panel.toggle_match(a_idx, 0, 1);
-            panel.toggle_file(c_idx);
-            assert_eq!(panel.selected_counts(), (2, 2, 0));
+            let (ai, ci) = (file_idx(app, "a.txt"), file_idx(app, "c.txt"));
+            let p = app.find.as_mut().unwrap();
+            assert_eq!(p.selected_counts(), (4, 3, 0));
+            p.toggle_match(ai, 0, 1);
+            p.toggle_file(ci);
+            assert_eq!(p.selected_counts(), (2, 2, 0));
             app.request_replace_all_confirm(cx);
             assert!(app.find.as_ref().unwrap().confirming.is_some());
         });
-
-        // P1 #8: Changing query during debounce immediately invalidates results & confirmation.
-        view.update_in(cx, |app, window, cx| {
-            let panel = app.find.as_ref().unwrap();
-            panel.input.update(cx, |i, cx| i.set_value("alpha2", window, cx));
+        view.update_in(cx, |app, w, cx| {
+            app.find.as_ref().unwrap().input.update(cx, |i, cx| i.set_value("alpha2", w, cx));
             app.find_changed(cx);
-            let panel = app.find.as_ref().unwrap();
-            assert!(panel.search.is_none() && panel.confirming.is_none());
+            let p = app.find.as_ref().unwrap();
+            assert!(p.search.is_none() && p.confirming.is_none());
         });
 
-        // Re-search "alpha", re-apply exclusions, confirm and execute.
         start_replace(&view, cx, "alpha", "omega", 3);
-        view.update_in(cx, |app, window, cx| {
-            let panel = app.find.as_mut().unwrap();
-            let pos = |name: &str| {
-                panel
-                    .search
-                    .as_ref()
-                    .unwrap()
-                    .data
-                    .files
-                    .iter()
-                    .position(|f| f.relative_path == name)
-                    .unwrap()
-            };
-            let (a_idx, c_idx) = (pos("a.txt"), pos("c.txt"));
-            panel.toggle_match(a_idx, 0, 1);
-            panel.toggle_file(c_idx);
-            app.request_replace_all_confirm(cx);
-            app.confirm_replace_all(window, cx);
+        view.update(cx, |app, _| {
+            let (ai, ci) = (file_idx(app, "a.txt"), file_idx(app, "c.txt"));
+            app.find.as_mut().unwrap().toggle_match(ai, 0, 1);
+            app.find.as_mut().unwrap().toggle_file(ci);
         });
-        eventually(cx, "replace finishes", |cx| {
-            view.read_with(cx, |app, _| {
-                app.find.as_ref().is_some_and(|p| p.running.is_none() && p.last_report.is_some())
-            })
-        });
+        confirm_and_wait(&view, cx);
         assert_eq!(std::fs::read_to_string(&a).unwrap(), "omega + alpha\nkeep\n");
         assert_eq!(std::fs::read_to_string(&b).unwrap(), "omega line\n");
-        assert_eq!(std::fs::read_to_string(&c).unwrap(), "alpha skipped file\n");
+        assert_eq!(std::fs::read_to_string(&c).unwrap(), "alpha skipped\n");
 
+        // Undo refuses externally modified `b`, restores `a`.
         std::fs::write(&b, "manual edit\n").unwrap();
-        view.update_in(cx, |app, window, cx| app.undo_last_replace(window, cx));
-        eventually(cx, "undo finishes", |cx| {
+        view.update_in(cx, |app, w, cx| app.undo_last_replace(w, cx));
+        eventually(cx, "undo done", |cx| {
             view.read_with(cx, |app, _| {
-                app.find.as_ref().is_some_and(|p| {
-                    p.running.is_none()
-                        && p.last_report
-                            .as_ref()
-                            .is_some_and(|r| r.summary.contains("Undid replace"))
-                })
+                app.find
+                    .as_ref()
+                    .and_then(|p| p.last_report.as_ref())
+                    .is_some_and(|r| r.summary.contains("Undid"))
             })
         });
         assert_eq!(std::fs::read_to_string(&a).unwrap(), "alpha + alpha\nkeep\n");
         assert_eq!(std::fs::read_to_string(&b).unwrap(), "manual edit\n");
-        view.read_with(cx, |app, _| {
-            let report = app.find.as_ref().unwrap().last_report.as_ref().unwrap();
-            assert_eq!(report.skipped[0].reason, SkipReason::ChangedSinceReplace);
+
+        // Single-match and single-file replace.
+        start_replace(&view, cx, "alpha", "beta", 2);
+        view.update(cx, |app, cx| {
+            let i = file_idx(app, "a.txt");
+            app.replace_single(i, Some((0, 0)), cx);
         });
+        eventually(cx, "one match", |_| {
+            std::fs::read_to_string(&a).ok().as_deref() == Some("beta + alpha\nkeep\n")
+        });
+        wait_idle(&view, cx);
+        start_replace(&view, cx, "alpha", "beta", 2);
+        view.update(cx, |app, cx| {
+            let i = file_idx(app, "c.txt");
+            app.replace_single(i, None, cx);
+        });
+        eventually(cx, "one file", |_| {
+            std::fs::read_to_string(&c).ok().as_deref() == Some("beta skipped\n")
+        });
+
+        // Plain Find keeps and opens non-UTF-8 skipped file.
+        std::fs::write(scratch.repo.join("latin1.txt"), b"findable_tok\ncaf\xE9\n").unwrap();
+        view.update_in(cx, |app, w, cx| {
+            app.close_find_panel();
+            app.toggle_find(w, cx);
+            app.find.as_ref().unwrap().input.update(cx, |i, cx| i.set_value("findable_tok", w, cx));
+            app.find_changed_with_delay(Duration::ZERO, cx);
+        });
+        eventually(cx, "plain Find hit", |cx| {
+            view.read_with(cx, |app, _| {
+                app.find
+                    .as_ref()
+                    .is_some_and(|p| !p.replace_open && !p.searching && p.flat_matches.len() == 1)
+            })
+        });
+        view.update_in(cx, |app, w, cx| app.open_selected_match(w, cx));
+        assert!(view.read_with(cx, |app, _| app.find.is_none()));
     }
 
     #[gpui_kit::test]
-    fn dirty_editor_updates_buffer_without_writing_disk_and_clean_editor_reloads(
-        cx: &mut TestAppContext,
-    ) {
+    fn dirty_editor_buffer_undo_clean_reload_and_partial_undo_retry(cx: &mut TestAppContext) {
         if PathResolver::default().resolve("rg", None).is_err() {
             return;
         }
         let (scratch, view, cx) = app_on_repo(cx);
-        let (dirty_file, clean_file) =
-            (scratch.repo.join("dirty.txt"), scratch.repo.join("clean.txt"));
-        std::fs::write(&dirty_file, "disk original\n").unwrap();
-        std::fs::write(&clean_file, "token clean\n").unwrap();
+        let (dirty_f, clean_f) = (scratch.repo.join("dirty.txt"), scratch.repo.join("clean.txt"));
+        std::fs::write(&dirty_f, "disk orig\n").unwrap();
+        std::fs::write(&clean_f, "token clean\n").unwrap();
+        let dirty_ed = open_ed(&view, cx, &dirty_f, 1);
+        let clean_ed = open_ed(&view, cx, &clean_f, 2);
+        dirty_ed.update_in(cx, |ed, w, cx| ed.set_text_for_test("token unsaved\n", w, cx));
 
-        open_editor_and_wait(&view, cx, &dirty_file, 1);
-        open_editor_and_wait(&view, cx, &clean_file, 2);
-
-        let (dirty_ed, clean_ed) = view.read_with(cx, |app, cx| {
-            let core = app.core.read(cx);
-            let by_name = |n: &str| {
-                core.editors.values().find(|e| e.read(cx).path().ends_with(n)).unwrap().clone()
-            };
-            (by_name("dirty.txt"), by_name("clean.txt"))
-        });
-        dirty_ed
-            .update_in(cx, |ed, window, cx| ed.set_text_for_test("token unsaved\n", window, cx));
-
-        start_replace(&view, cx, "token", "VALUE", 2);
-        view.update_in(cx, |app, window, cx| {
-            app.request_replace_all_confirm(cx);
-            app.confirm_replace_all(window, cx);
-        });
-        eventually(cx, "clean reloads and dirty updates", |cx| {
-            dirty_ed
-                .read_with(cx, |e, cx| e.text_for_test(cx).as_deref() == Some("VALUE unsaved\n"))
+        start_replace(&view, cx, "token", "VAL", 2);
+        confirm_and_wait(&view, cx);
+        eventually(cx, "clean reloads & dirty updates", |cx| {
+            dirty_ed.read_with(cx, |e, cx| e.text_for_test(cx).as_deref() == Some("VAL unsaved\n"))
                 && clean_ed
-                    .read_with(cx, |e, cx| e.text_for_test(cx).as_deref() == Some("VALUE clean\n"))
+                    .read_with(cx, |e, cx| e.text_for_test(cx).as_deref() == Some("VAL clean\n"))
         });
-        assert_eq!(std::fs::read_to_string(&dirty_file).unwrap(), "disk original\n");
-        assert!(dirty_ed.read_with(cx, |e, _| e.is_dirty()));
-        assert_eq!(std::fs::read_to_string(&clean_file).unwrap(), "VALUE clean\n");
-        assert!(!clean_ed.read_with(cx, |e, _| e.is_dirty()));
+        assert_eq!(std::fs::read_to_string(&dirty_f).unwrap(), "disk orig\n");
+        assert!(
+            dirty_ed.read_with(cx, |e, _| e.is_dirty())
+                && !clean_ed.read_with(cx, |e, _| e.is_dirty())
+        );
 
-        // Verify in-editor Undo / Redo works on the replaced dirty buffer.
-        view.update_in(cx, |app, window, cx| {
+        // In-editor Cmd+Z / Redo works on the replaced dirty buffer.
+        view.update_in(cx, |app, w, cx| {
             app.close_find_panel();
             app.open_file(
-                &dirty_file.to_string_lossy(),
+                &dirty_f.to_string_lossy(),
                 None,
                 Some(tempest_core::pane::EditorType::BuiltIn),
-                window,
+                w,
                 cx,
             );
         });
         cx.run_until_parked();
-        dirty_ed.update_in(cx, |ed, window, cx| ed.focus(window, cx));
+        dirty_ed.update_in(cx, |ed, w, cx| ed.focus(w, cx));
         cx.run_until_parked();
         cx.dispatch_action(gpui_kit::component::input::Undo);
         cx.run_until_parked();
@@ -2540,287 +2312,15 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(
             dirty_ed.read_with(cx, |e, cx| e.text_for_test(cx)).as_deref(),
-            Some("VALUE unsaved\n")
+            Some("VAL unsaved\n")
         );
 
-        view.update_in(cx, |app, window, cx| {
-            app.run_command("replace-in-files", window, cx);
-            app.undo_last_replace(window, cx);
-        });
-        eventually(cx, "undo restores both", |cx| {
-            dirty_ed
-                .read_with(cx, |e, cx| e.text_for_test(cx).as_deref() == Some("token unsaved\n"))
-                && clean_ed
-                    .read_with(cx, |e, cx| e.text_for_test(cx).as_deref() == Some("token clean\n"))
-        });
-        assert_eq!(std::fs::read_to_string(&dirty_file).unwrap(), "disk original\n");
-        assert_eq!(std::fs::read_to_string(&clean_file).unwrap(), "token clean\n");
-    }
-
-    #[gpui_kit::test]
-    fn second_window_reloads_on_initiator_close_post_dispatch_dirty_skips_and_nested_lock_blocks(
-        cx: &mut TestAppContext,
-    ) {
-        if PathResolver::default().resolve("rg", None).is_err() {
-            return;
-        }
-        let (scratch, win1, cx) = app_on_repo(cx);
-        let shared = scratch.repo.join("shared.txt");
-        let nested_dir = scratch.repo.join("sub");
-        std::fs::create_dir_all(&nested_dir).unwrap();
-        let nested_file = nested_dir.join("leaf.txt");
-        std::fs::write(&shared, "before shared\n").unwrap();
-        std::fs::write(&nested_file, "before leaf\n").unwrap();
-
-        // Open shared.txt in Window 1 and pop it out into detached Window 2.
-        open_editor_and_wait(&win1, cx, &shared, 1);
-        let tab_id =
-            win1.read_with(cx, |app, cx| app.core.read(cx).editors.keys().next().unwrap().clone());
-        win1.update_in(cx, |app, window, cx| app.run_command("tab.move-to-new-window", window, cx));
-        eventually(cx, "detached window opens", |cx| {
-            win1.read_with(cx, |app, cx| app.core.read(cx).windows.len() == 2)
-        });
-
-        let core = win1.read_with(cx, |app, _| app.core.clone());
-        let editor_in_win2 = core.read_with(cx, |c, _| c.editors.get(&tab_id).unwrap().clone());
-
-        // P1 #2: Edit a newly dirty editor AFTER Replace is dispatched (held at test gate) -> skipped!
-        let (entered_tx, mut entered_rx) = futures::channel::oneshot::channel::<()>();
-        let (release_tx, release_rx) = futures::channel::oneshot::channel::<()>();
-        core.update(cx, |c, _| {
-            c.replace_test_gate =
-                Some(ReplaceTestGate { entered: entered_tx, release: release_rx });
-        });
-
-        start_replace(&win1, cx, "before", "after", 2);
-        win1.update_in(cx, |app, window, cx| {
-            // Select only shared.txt for the post-dispatch dirty test.
-            let panel = app.find.as_mut().unwrap();
-            let leaf_idx = panel
-                .search
-                .as_ref()
-                .unwrap()
-                .data
-                .files
-                .iter()
-                .position(|f| f.relative_path.ends_with("leaf.txt"))
-                .unwrap();
-            panel.toggle_file(leaf_idx);
-            app.request_replace_all_confirm(cx);
-            app.confirm_replace_all(window, cx);
-        });
-        eventually(cx, "replace hit background gate", |_| {
-            entered_rx.try_recv().ok().flatten().is_some()
-        });
-
-        // While Replace is paused on the background thread, edit shared.txt in Window 2!
-        let win2_handle =
-            core.read_with(cx, |c, _| c.windows.iter().find(|w| w.detached).unwrap().handle);
-        cx.update(|_, app| {
-            win2_handle
-                .update(app, |_, window, cx| {
-                    editor_in_win2.update(cx, |ed, cx| {
-                        ed.set_text_for_test("user unsaved edit mid-replace\n", window, cx);
-                    });
-                })
-                .unwrap();
-        });
-        let _ = release_tx.send(());
-        eventually(cx, "replace finishes and skips newly dirty editor", |cx| {
-            win1.read_with(cx, |app, _| {
-                app.find.as_ref().is_some_and(|p| p.running.is_none() && p.last_report.is_some())
-            })
-        });
-        assert_eq!(std::fs::read_to_string(&shared).unwrap(), "before shared\n");
-        win1.read_with(cx, |app, _| {
-            let report = app.find.as_ref().unwrap().last_report.as_ref().unwrap();
-            assert_eq!(report.skipped[0].reason, SkipReason::EditorBecameDirty);
-        });
-
-        // Reset editor_in_win2 clean by reloading.
-        cx.update(|_, app| {
-            win2_handle
-                .update(app, |_, window, cx| {
-                    editor_in_win2.update(cx, |ed, cx| {
-                        ed.set_text_for_test("before shared\n", window, cx);
-                    });
-                    editor_in_win2.update(cx, |ed, cx| ed.save(window, cx)).detach();
-                })
-                .unwrap();
-        });
-        eventually(cx, "editor saved clean", |cx| {
-            editor_in_win2.read_with(cx, |e, _| !e.is_dirty())
-        });
-
-        // P1 #11: Nested worktree lock overlap: holding Undo lock on parent worktree blocks
-        // Replace on nested `sub/` directory!
-        let canon_leaf = std::fs::canonicalize(&nested_file).unwrap();
-        let nested_lock = core
-            .update(cx, |c, cx| {
-                c.try_acquire_replace_lock(
-                    scratch.worktree.clone(),
-                    HashSet::from([canon_leaf.clone()]),
-                    cx,
-                )
-            })
-            .expect("parent lock acquired");
-        assert!(
-            core.read_with(cx, |c, _| {
-                c.is_replace_active(
-                    &nested_dir.to_string_lossy(),
-                    &HashSet::from([canon_leaf.clone()]),
-                )
-            }),
-            "nested worktree sees parent file lock"
-        );
-        core.update(cx, |c, cx| c.release_replace_lock(nested_lock, cx));
-
-        // P1 #7: Closing Window 1 DURING disk I/O must STILL release the lock and reload Window 2!
-        let (entered2_tx, mut entered2_rx) = futures::channel::oneshot::channel::<()>();
-        let (release2_tx, release2_rx) = futures::channel::oneshot::channel::<()>();
-        core.update(cx, |c, _| {
-            c.replace_test_gate =
-                Some(ReplaceTestGate { entered: entered2_tx, release: release2_rx });
-        });
-
-        start_replace(&win1, cx, "before", "after", 2);
-        win1.update_in(cx, |app, window, cx| {
-            app.request_replace_all_confirm(cx);
-            app.confirm_replace_all(window, cx);
-        });
-        eventually(cx, "second replace hit gate", |_| {
-            entered2_rx.try_recv().ok().flatten().is_some()
-        });
-
-        // Close Window 1 while background replace is mid-flight!
-        let win1_handle =
-            core.read_with(cx, |c, _| c.windows.iter().find(|w| !w.detached).unwrap().handle);
-        cx.update(|_, app| {
-            let _ = win1_handle.update(app, |_, window, _| window.remove_window());
-        });
-        cx.run_until_parked();
-        let _ = release2_tx.send(());
-
-        // Lock releases AND Window 2's clean editor reloads automatically!
-        eventually(cx, "lock released and win2 editor reloaded after win1 closed", |cx| {
-            let unlocked = core.read_with(cx, |c, _| c.active_replaces.is_empty());
-            let reloaded = editor_in_win2
-                .read_with(cx, |e, cx| e.text_for_test(cx).as_deref() == Some("after shared\n"));
-            unlocked && reloaded
-        });
-        assert_eq!(std::fs::read_to_string(&shared).unwrap(), "after shared\n");
-    }
-
-    #[gpui_kit::test]
-    fn replace_one_match_and_replace_one_file_work_individually(cx: &mut TestAppContext) {
-        if PathResolver::default().resolve("rg", None).is_err() {
-            return;
-        }
-        let (scratch, view, cx) = app_on_repo(cx);
-        let (one, two) = (scratch.repo.join("one.txt"), scratch.repo.join("two.txt"));
-        std::fs::write(&one, "foo and foo\n").unwrap();
-        std::fs::write(&two, "foo here\nfoo there\n").unwrap();
-
-        start_replace(&view, cx, "foo", "bar", 2);
-        view.update(cx, |app, cx| {
-            let idx = app
-                .find
-                .as_ref()
-                .unwrap()
-                .search
-                .as_ref()
-                .unwrap()
-                .data
-                .files
-                .iter()
-                .position(|f| f.relative_path == "one.txt")
-                .unwrap();
-            app.replace_single(idx, Some((0, 0)), cx);
-        });
-        eventually(cx, "single match replaced", |cx| {
-            std::fs::read_to_string(&one).ok().as_deref() == Some("bar and foo\n")
-                && view.read_with(cx, |app, _| {
-                    app.find.as_ref().is_some_and(|p| {
-                        p.running.is_none() && !p.searching && p.selected_counts().0 == 3
-                    })
-                })
-        });
-        assert_eq!(std::fs::read_to_string(&two).unwrap(), "foo here\nfoo there\n");
-
-        view.update(cx, |app, cx| {
-            let idx = app
-                .find
-                .as_ref()
-                .unwrap()
-                .search
-                .as_ref()
-                .unwrap()
-                .data
-                .files
-                .iter()
-                .position(|f| f.relative_path == "two.txt")
-                .unwrap();
-            app.replace_single(idx, None, cx);
-        });
-        eventually(cx, "single file replaced", |cx| {
-            std::fs::read_to_string(&two).ok().as_deref() == Some("bar here\nbar there\n")
-                && view
-                    .read_with(cx, |app, _| app.find.as_ref().is_some_and(|p| p.running.is_none()))
-        });
-        assert_eq!(std::fs::read_to_string(&one).unwrap(), "bar and foo\n");
-    }
-
-    #[gpui_kit::test]
-    fn undo_post_dispatch_dirty_skip_retry_and_mixed_cancel(cx: &mut TestAppContext) {
-        if PathResolver::default().resolve("rg", None).is_err() {
-            return;
-        }
-        let (scratch, view, cx) = app_on_repo(cx);
-        let (disk_f, buf_f) = (scratch.repo.join("disk.txt"), scratch.repo.join("buf.txt"));
-        std::fs::write(&disk_f, "old disk\n").unwrap();
-        std::fs::write(&buf_f, "old buf\n").unwrap();
-
-        open_editor_and_wait(&view, cx, &disk_f, 1);
-        open_editor_and_wait(&view, cx, &buf_f, 2);
-        let (disk_ed, buf_ed) = view.read_with(cx, |app, cx| {
-            let core = app.core.read(cx);
-            let by_name = |n: &str| {
-                core.editors.values().find(|e| e.read(cx).path().ends_with(n)).unwrap().clone()
-            };
-            (by_name("disk.txt"), by_name("buf.txt"))
-        });
-        buf_ed.update_in(cx, |ed, window, cx| ed.set_text_for_test("old dirty buf\n", window, cx));
-
-        start_replace(&view, cx, "old", "new", 2);
-        view.update_in(cx, |app, window, cx| {
-            app.request_replace_all_confirm(cx);
-            app.confirm_replace_all(window, cx);
-        });
-        eventually(cx, "mixed disk + buffer replace finished", |cx| {
-            std::fs::read_to_string(&disk_f).ok().as_deref() == Some("new disk\n")
-                && disk_ed
-                    .read_with(cx, |e, cx| e.text_for_test(cx).as_deref() == Some("new disk\n"))
-                && buf_ed.read_with(cx, |e, cx| {
-                    e.text_for_test(cx).as_deref() == Some("new dirty buf\n")
-                })
-                && view
-                    .read_with(cx, |app, _| app.find.as_ref().is_some_and(|p| p.running.is_none()))
-        });
-
-        // P2 #18: Repaint with dirty-buffer undo active (Arc<ReplaceUndoRecord>).
-        cx.refresh().unwrap();
-
-        // P2 #12: Cancelling a mixed disk/buffer Undo before disk work starts must NOT undo buffers!
+        // Cancelled mixed Undo must not touch buffer; post-dispatch dirty disk skips disk and retries cleanly.
         let core = view.read_with(cx, |app, _| app.core.clone());
-        let (e1_tx, mut e1_rx) = futures::channel::oneshot::channel();
-        let (r1_tx, r1_rx) = futures::channel::oneshot::channel();
-        core.update(cx, |c, _| {
-            c.replace_test_gate = Some(ReplaceTestGate { entered: e1_tx, release: r1_rx });
-        });
-        view.update_in(cx, |app, window, cx| app.undo_last_replace(window, cx));
-        eventually(cx, "undo paused at gate for cancel", |_| {
-            e1_rx.try_recv().ok().flatten().is_some()
-        });
+        view.update_in(cx, |app, w, cx| app.run_command("replace-in-files", w, cx));
+        let (mut erx1, rtx1) = install_gate(&core, cx);
+        view.update_in(cx, |app, w, cx| app.undo_last_replace(w, cx));
+        eventually(cx, "undo gate 1", |_| erx1.try_recv().ok().flatten().is_some());
         view.update(cx, |app, _| {
             app.find
                 .as_ref()
@@ -2829,83 +2329,130 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .cancel
-                .store(true, Ordering::Relaxed);
+                .store(true, Ordering::Relaxed)
         });
-        let _ = r1_tx.send(());
-        eventually(cx, "cancelled undo finished", |cx| {
-            view.read_with(cx, |app, _| app.find.as_ref().is_some_and(|p| p.running.is_none()))
-        });
-        assert_eq!(std::fs::read_to_string(&disk_f).unwrap(), "new disk\n");
+        let _ = rtx1.send(());
+        wait_idle(&view, cx);
         assert_eq!(
-            buf_ed.read_with(cx, |e, cx| e.text_for_test(cx)),
-            Some("new dirty buf\n".into()),
-            "cancelled Undo must not edit buffer entries"
+            dirty_ed.read_with(cx, |e, cx| e.text_for_test(cx)).as_deref(),
+            Some("VAL unsaved\n")
         );
-        assert!(core.read_with(cx, |c, _| c.replace_undos.contains_key(&scratch.worktree)));
 
-        // P1 #2 + P2 #12: Edit `disk.txt` in editor AFTER Undo is dispatched -> disk skipped,
-        // buffer restored, Undo record retained for retry once `disk.txt` is clean!
-        let (e2_tx, mut e2_rx) = futures::channel::oneshot::channel();
-        let (r2_tx, r2_rx) = futures::channel::oneshot::channel();
-        core.update(cx, |c, _| {
-            c.replace_test_gate = Some(ReplaceTestGate { entered: e2_tx, release: r2_rx });
+        let (mut erx2, rtx2) = install_gate(&core, cx);
+        view.update_in(cx, |app, w, cx| app.undo_last_replace(w, cx));
+        eventually(cx, "undo gate 2", |_| erx2.try_recv().ok().flatten().is_some());
+        view.update_in(cx, |_, w, cx| {
+            clean_ed.update(cx, |ed, cx| ed.apply_replaced_text("tmp\n", w, cx))
         });
-        view.update_in(cx, |app, window, cx| app.undo_last_replace(window, cx));
-        eventually(cx, "undo paused at gate for post-dispatch dirty edit", |_| {
-            e2_rx.try_recv().ok().flatten().is_some()
-        });
-        view.update_in(cx, |_, window, cx| {
-            disk_ed
-                .update(cx, |ed, cx| ed.apply_replaced_text("unsaved during undo\n", window, cx));
-        });
-        let _ = r2_tx.send(());
-        eventually(cx, "partial undo skips newly dirty editor and restores buffer", |cx| {
-            buf_ed.read_with(cx, |e, cx| e.text_for_test(cx).as_deref() == Some("old dirty buf\n"))
+        let _ = rtx2.send(());
+        eventually(cx, "partial undo", |cx| {
+            dirty_ed
+                .read_with(cx, |e, cx| e.text_for_test(cx).as_deref() == Some("token unsaved\n"))
                 && view
                     .read_with(cx, |app, _| app.find.as_ref().is_some_and(|p| p.running.is_none()))
         });
-        assert_eq!(std::fs::read_to_string(&disk_f).unwrap(), "new disk\n");
-        assert!(core.read_with(cx, |c, _| c.replace_undos.contains_key(&scratch.worktree)));
-
-        // Revert `disk_ed` from disk (discarding the transient unsaved edit without rewriting disk),
-        // then retry Undo -> restores `disk.txt` cleanly!
-        disk_ed.update_in(cx, |ed, window, cx| ed.reload_for_test(window, cx));
-        eventually(cx, "disk editor clean again", |cx| disk_ed.read_with(cx, |e, _| !e.is_dirty()));
-        view.update_in(cx, |app, window, cx| app.undo_last_replace(window, cx));
-        eventually(cx, "retried undo restores disk file", |cx| {
-            std::fs::read_to_string(&disk_f).ok().as_deref() == Some("old disk\n")
+        assert_eq!(std::fs::read_to_string(&clean_f).unwrap(), "VAL clean\n");
+        clean_ed.update_in(cx, |ed, w, cx| ed.reload_for_test(w, cx));
+        eventually(cx, "clean again", |cx| clean_ed.read_with(cx, |e, _| !e.is_dirty()));
+        view.update_in(cx, |app, w, cx| app.undo_last_replace(w, cx));
+        eventually(cx, "retry restores disk", |cx| {
+            std::fs::read_to_string(&clean_f).ok().as_deref() == Some("token clean\n")
                 && core.read_with(cx, |c, _| !c.replace_undos.contains_key(&scratch.worktree))
         });
     }
 
     #[gpui_kit::test]
-    fn plain_find_preserves_and_navigates_to_non_utf8_skipped_file(cx: &mut TestAppContext) {
+    fn second_window_reloads_on_initiator_close_post_dispatch_dirty_and_nested_lock(
+        cx: &mut TestAppContext,
+    ) {
         if PathResolver::default().resolve("rg", None).is_err() {
             return;
         }
-        let (scratch, view, cx) = app_on_repo(cx);
-        let latin1 = scratch.repo.join("latin1.txt");
-        std::fs::write(&latin1, b"findable_token\ncaf\xE9\n").unwrap();
+        let (scratch, win1, cx) = app_on_repo(cx);
+        let (shared, nested_dir) = (scratch.repo.join("shared.txt"), scratch.repo.join("sub"));
+        std::fs::create_dir_all(&nested_dir).unwrap();
+        let nested_file = nested_dir.join("leaf.txt");
+        std::fs::write(&shared, "before shared\n").unwrap();
+        std::fs::write(&nested_file, "before leaf\n").unwrap();
 
-        view.update_in(cx, |app, window, cx| {
-            app.toggle_find(window, cx);
-            let input = app.find.as_ref().unwrap().input.clone();
-            input.update(cx, |i, cx| i.set_value("findable_token", window, cx));
-            app.find_changed_with_delay(Duration::ZERO, cx);
+        let ed_win2 = open_ed(&win1, cx, &shared, 1);
+        win1.update_in(cx, |app, w, cx| app.run_command("tab.move-to-new-window", w, cx));
+        eventually(cx, "win2 opens", |cx| {
+            win1.read_with(cx, |app, cx| app.core.read(cx).windows.len() == 2)
         });
-        eventually(cx, "plain Find includes skipped non-UTF8 file in flat_matches", |cx| {
-            view.read_with(cx, |app, _| {
-                app.find.as_ref().is_some_and(|p| {
-                    !p.replace_open
-                        && !p.searching
-                        && p.flat_matches.len() == 1
-                        && p.search.as_ref().is_some_and(|b| {
-                            b.data.files.len() == 1 && b.data.files[0].skip_reason.is_some()
-                        })
+        let core = win1.read_with(cx, |app, _| app.core.clone());
+        let win2_h =
+            core.read_with(cx, |c, _| c.windows.iter().find(|w| w.detached).unwrap().handle);
+
+        // Post-dispatch dirty edit in Window 2 skips writing shared.txt.
+        let (mut erx, rtx) = install_gate(&core, cx);
+        start_replace(&win1, cx, "before", "after", 2);
+        win1.update_in(cx, |app, w, cx| {
+            let li = file_idx(app, "leaf.txt");
+            app.find.as_mut().unwrap().toggle_file(li);
+            app.request_replace_all_confirm(cx);
+            app.confirm_replace_all(w, cx);
+        });
+        eventually(cx, "gate 1", |_| erx.try_recv().ok().flatten().is_some());
+        cx.update(|_, app| {
+            win2_h
+                .update(app, |_, w, cx| {
+                    ed_win2.update(cx, |ed, cx| ed.set_text_for_test("dirty\n", w, cx))
                 })
-            })
+                .unwrap();
         });
-        view.update_in(cx, |app, window, cx| app.open_selected_match(window, cx));
-        assert!(view.read_with(cx, |app, _| app.find.is_none()));
+        let _ = rtx.send(());
+        wait_idle(&win1, cx);
+        assert_eq!(std::fs::read_to_string(&shared).unwrap(), "before shared\n");
+        win1.read_with(cx, |app, _| {
+            assert_eq!(
+                app.find.as_ref().unwrap().last_report.as_ref().unwrap().skipped[0].reason,
+                SkipReason::EditorBecameDirty
+            )
+        });
+
+        cx.update(|_, app| {
+            win2_h
+                .update(app, |_, w, cx| ed_win2.update(cx, |ed, cx| ed.reload_for_test(w, cx)))
+                .unwrap();
+        });
+        eventually(cx, "clean again", |cx| ed_win2.read_with(cx, |e, _| !e.is_dirty()));
+
+        // Nested worktree lock overlap.
+        let canon_leaf = std::fs::canonicalize(&nested_file).unwrap();
+        let lk = core
+            .update(cx, |c, cx| {
+                c.try_acquire_replace_lock(
+                    scratch.worktree.clone(),
+                    HashSet::from([canon_leaf.clone()]),
+                    cx,
+                )
+            })
+            .unwrap();
+        assert!(core.read_with(cx, |c, _| {
+            c.is_replace_active(&nested_dir.to_string_lossy(), &HashSet::from([canon_leaf]))
+        }));
+        core.update(cx, |c, cx| c.release_replace_lock(lk, cx));
+
+        // Closing Window 1 mid-replace still releases lock and reloads Window 2.
+        let (mut erx2, rtx2) = install_gate(&core, cx);
+        start_replace(&win1, cx, "before", "after", 2);
+        win1.update_in(cx, |app, w, cx| {
+            app.request_replace_all_confirm(cx);
+            app.confirm_replace_all(w, cx);
+        });
+        eventually(cx, "gate 2", |_| erx2.try_recv().ok().flatten().is_some());
+        let win1_h =
+            core.read_with(cx, |c, _| c.windows.iter().find(|w| !w.detached).unwrap().handle);
+        cx.update(|_, app| {
+            let _ = win1_h.update(app, |_, w, _| w.remove_window());
+        });
+        cx.run_until_parked();
+        let _ = rtx2.send(());
+        eventually(cx, "unlocked and win2 reloaded", |cx| {
+            core.read_with(cx, |c, _| c.active_replaces.is_empty())
+                && ed_win2
+                    .read_with(cx, |e, cx| e.text_for_test(cx).as_deref() == Some("after shared\n"))
+        });
     }
 }

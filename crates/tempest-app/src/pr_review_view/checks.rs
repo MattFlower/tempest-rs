@@ -80,18 +80,40 @@ impl CheckSendScope {
     }
 }
 
+/// An unconfirmed new-agent launch for a manual check-fix send on this PR,
+/// surfaced so hookless or local PTY launches can be explicitly confirmed or
+/// dismissed/retried without heuristic timers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnconfirmedCheckLaunch {
+    pub terminal_id: String,
+    pub label: String,
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct CheckSendComposer {
     pub scope: CheckSendScope,
     /// PR head commit snapshotted when the composer was opened or refreshed.
     pub head_oid: String,
+    /// Destination worktree snapshotted when composing.
+    pub worktree_path: Option<String>,
+    /// Worktree behind/up-to-date status snapshotted when composing.
+    pub up_to_date: Option<bool>,
+    /// Confirmed PR ownership snapshotted when composing (controls push wording).
+    pub confirmed_own_pr: bool,
     pub target: CheckAgentTarget,
-    /// Set when the selected running agent exits so we require an explicit
-    /// replacement instead of silently switching destinations.
+    /// Set when the selected running agent exits or is replaced by a new
+    /// incarnation so we require explicit re-selection.
     pub target_exited: bool,
-    /// Set when the PR head or targeted failing checks changed underneath an
-    /// open composer; keeps the user's edited draft intact until refreshed.
+    /// Set when the PR head, targeted checks, or instruction-relevant context
+    /// changed underneath an open composer; preserves the user's edited draft.
     pub stale_reason: Option<String>,
+    /// Whether the current scope can be unambiguously rebound to the latest
+    /// detail (false when no failures remain or a single check vanished/became
+    /// ambiguous).
+    pub can_rebind_scope: bool,
+    pub submission_id: u64,
+    pub draft_rev: u64,
+    pub submitting: bool,
     pub draft_edited: bool,
     pub setting_draft: bool,
 }
@@ -112,6 +134,9 @@ pub(super) struct ChecksPanelState {
     pub sending_keys: HashSet<String>,
     /// Workflow run IDs currently being re-run across any window (from `AppCore`).
     pub rerunning_runs: HashSet<u64>,
+    /// Started new-agent check-fix launches for this PR awaiting confirmation.
+    pub unconfirmed_launches: Vec<UnconfirmedCheckLaunch>,
+    pub next_submission_id: u64,
     pub composer: Option<CheckSendComposer>,
     pub composer_textarea: Entity<TextareaState>,
 }
@@ -128,6 +153,7 @@ impl ChecksPanelState {
                 && !c.setting_draft
             {
                 c.draft_edited = true;
+                c.draft_rev = c.draft_rev.wrapping_add(1);
             }
         })
         .detach();
@@ -145,6 +171,8 @@ impl ChecksPanelState {
             default_new_agent: PaneTabKind::Claude,
             sending_keys: HashSet::new(),
             rerunning_runs: HashSet::new(),
+            unconfirmed_launches: Vec::new(),
+            next_submission_id: 0,
             composer: None,
             composer_textarea,
         }
@@ -161,6 +189,7 @@ impl ChecksPanelState {
         self.default_agent_id = None;
         self.sending_keys.clear();
         self.rerunning_runs.clear();
+        self.unconfirmed_launches.clear();
     }
 
     pub fn cancel_log_load(&mut self) {
@@ -195,6 +224,69 @@ pub(super) fn is_confirmed_own_pr(detail: &Detail) -> bool {
     })
 }
 
+/// Exact process-incarnation comparison so a restarted terminal reusing the
+/// same logical ID is treated as exited/replaced rather than still live.
+fn same_agent_incarnation(a: &PickAgent, b: &PickAgent) -> bool {
+    a.id == b.id
+        && a.worktree == b.worktree
+        && a.kind == b.kind
+        && a.address == b.address
+        && a.instance == b.instance
+        && a.created_ms == b.created_ms
+        && a.machine_id == b.machine_id
+        && a.machine_target == b.machine_target
+}
+
+fn scope_matches_current(scope: &CheckSendScope, detail: &Detail) -> bool {
+    let current_failed: HashSet<String> = detail
+        .checks
+        .iter()
+        .filter(|c| c.state == CheckState::Failure)
+        .map(|c| checks::check_run_key(&detail.head_ref_oid, c))
+        .collect();
+    match scope {
+        CheckSendScope::Single { run_key, .. } => current_failed.contains(run_key),
+        CheckSendScope::AllFailed { run_keys, .. } => {
+            let snap: HashSet<&str> = run_keys.iter().map(String::as_str).collect();
+            !current_failed.is_empty()
+                && snap.len() == current_failed.len()
+                && current_failed.iter().all(|k| snap.contains(k.as_str()))
+        }
+    }
+}
+
+/// Resolve an updated scope against `detail` unambiguously:
+/// - `Single` requires an exact unique `(name, workflow)` failing match (never
+///   silently widens to `AllFailed` or picks across workflows).
+/// - `AllFailed` requires at least one failing check.
+fn resolve_updated_scope(scope: &CheckSendScope, detail: &Detail) -> Option<CheckSendScope> {
+    let failed: Vec<Check> =
+        detail.checks.iter().filter(|c| c.state == CheckState::Failure).cloned().collect();
+    if failed.is_empty() {
+        return None;
+    }
+    let head_oid = &detail.head_ref_oid;
+    match scope {
+        CheckSendScope::Single { check, .. } => {
+            let mut matches: Vec<Check> = failed
+                .into_iter()
+                .filter(|f| f.name == check.name && f.workflow == check.workflow)
+                .collect();
+            if matches.len() == 1 {
+                let updated = matches.remove(0);
+                let run_key = checks::check_run_key(head_oid, &updated);
+                Some(CheckSendScope::Single { check: updated, run_key })
+            } else {
+                None
+            }
+        }
+        CheckSendScope::AllFailed { .. } => {
+            let run_keys = failed.iter().map(|f| checks::check_run_key(head_oid, f)).collect();
+            Some(CheckSendScope::AllFailed { checks: failed, run_keys })
+        }
+    }
+}
+
 impl PrReviewView {
     pub fn selected_pr_url(&self) -> Option<String> {
         match &self.detail {
@@ -221,16 +313,48 @@ impl PrReviewView {
         }
     }
 
-    /// Close the check send composer once delivery/launch has been accepted.
-    /// Keeping the composer open until acceptance ensures the user's edited
-    /// draft is never lost if a send is refused or fails.
-    pub fn on_check_send_accepted(&mut self, cx: &mut Context<Self>) {
-        if self.checks.composer.take().is_some() {
+    /// Close the check send composer ONLY if it still matches the exact
+    /// `(submission_id, draft_rev)` that was submitted, so a delayed completion
+    /// never discards a newer/edited draft. Returns `true` when matched.
+    pub fn on_check_send_accepted(
+        &mut self,
+        submission_id: u64,
+        draft_rev: u64,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let matches = self
+            .checks
+            .composer
+            .as_ref()
+            .is_some_and(|c| c.submission_id == submission_id && c.draft_rev == draft_rev);
+        if matches {
+            self.checks.composer = None;
+            cx.notify();
+            true
+        } else {
+            if let Some(c) = &mut self.checks.composer
+                && c.submission_id == submission_id
+            {
+                c.submitting = false;
+                cx.notify();
+            }
+            false
+        }
+    }
+
+    /// Clear the in-flight flag on a rejected or failed submission while keeping
+    /// the user's edited composer open so they can retry.
+    pub fn on_check_send_failed(&mut self, submission_id: u64, cx: &mut Context<Self>) {
+        if let Some(c) = &mut self.checks.composer
+            && c.submission_id == submission_id
+        {
+            c.submitting = false;
             cx.notify();
         }
     }
 
-    /// Sync process-wide `AppCore` watch, sending/re-run locks, and live worktree agents.
+    /// Sync process-wide `AppCore` watch, sending/re-run locks, unconfirmed
+    /// launches, and live worktree agents.
     #[allow(clippy::too_many_arguments)]
     pub fn sync_checks_context(
         &mut self,
@@ -240,6 +364,7 @@ impl PrReviewView {
         default_new_agent: PaneTabKind,
         sending_keys: HashSet<String>,
         rerunning_runs: HashSet<u64>,
+        unconfirmed_launches: Vec<UnconfirmedCheckLaunch>,
         cx: &mut Context<Self>,
     ) {
         let mut changed = false;
@@ -257,7 +382,8 @@ impl PrReviewView {
             if let Some(c) = &mut self.checks.composer
                 && let CheckAgentTarget::Running(chosen) = &c.target
             {
-                let still_alive = self.checks.worktree_agents.iter().any(|a| a.id == chosen.id);
+                let still_alive =
+                    self.checks.worktree_agents.iter().any(|a| same_agent_incarnation(a, chosen));
                 if c.target_exited != !still_alive {
                     c.target_exited = !still_alive;
                 }
@@ -272,14 +398,18 @@ impl PrReviewView {
             self.checks.rerunning_runs = rerunning_runs;
             changed = true;
         }
+        if self.checks.unconfirmed_launches != unconfirmed_launches {
+            self.checks.unconfirmed_launches = unconfirmed_launches;
+            changed = true;
+        }
         if changed {
             cx.notify();
         }
     }
 
     /// Called after `load_detail` updates `self.detail`: clears stale log cache on
-    /// head change and marks an open composer stale (preserving user edits!) if the
-    /// PR head or targeted failing check runs changed underneath it.
+    /// head change, regenerates untouched drafts when head/checks/context change,
+    /// and marks edited drafts stale (preserving edits!) until reconfirmed.
     pub(super) fn reconcile_checks_after_detail_refresh(
         &mut self,
         head_moved: bool,
@@ -292,26 +422,69 @@ impl PrReviewView {
         let Some(Ok(detail)) = &self.detail else {
             return;
         };
+        let mut schedule_draft_regen = false;
         if let Some(composer) = &mut self.checks.composer {
-            let current_failed: HashSet<String> = detail
-                .checks
-                .iter()
-                .filter(|c| c.state == CheckState::Failure)
-                .map(|c| checks::check_run_key(&detail.head_ref_oid, c))
-                .collect();
-            if composer.head_oid != detail.head_ref_oid {
-                composer.stale_reason = Some(
-                    "This pull request moved to a new commit while you were editing. Refresh the draft to target the latest checks."
-                        .to_owned(),
-                );
-            } else if !composer.scope.run_keys().iter().all(|k| current_failed.contains(k)) {
-                composer.stale_reason = Some(
-                    "One or more targeted checks changed or were re-run. Refresh the draft before sending."
-                        .to_owned(),
-                );
-            } else {
+            let cur_worktree = detail.local.as_ref().and_then(|l| l.worktree_path.clone());
+            let cur_up_to_date = detail.local.as_ref().and_then(|l| l.up_to_date);
+            let cur_confirmed_own = is_confirmed_own_pr(detail);
+            let head_changed = composer.head_oid != detail.head_ref_oid;
+            let scope_changed = !scope_matches_current(&composer.scope, detail);
+            let context_changed = composer.worktree_path != cur_worktree
+                || composer.up_to_date != cur_up_to_date
+                || composer.confirmed_own_pr != cur_confirmed_own;
+
+            if !head_changed && !scope_changed && !context_changed {
                 composer.stale_reason = None;
+                composer.can_rebind_scope = true;
+            } else {
+                let updated_scope = resolve_updated_scope(&composer.scope, detail);
+                if !composer.draft_edited
+                    && let Some(new_scope) = updated_scope
+                {
+                    composer.scope = new_scope;
+                    composer.head_oid = detail.head_ref_oid.clone();
+                    composer.worktree_path = cur_worktree;
+                    composer.up_to_date = cur_up_to_date;
+                    composer.confirmed_own_pr = cur_confirmed_own;
+                    composer.stale_reason = None;
+                    composer.can_rebind_scope = true;
+                    schedule_draft_regen = true;
+                } else {
+                    composer.can_rebind_scope = updated_scope.is_some();
+                    composer.stale_reason = Some(if updated_scope.is_none() {
+                        if !detail.checks.iter().any(|c| c.state == CheckState::Failure) {
+                            "No failing checks remain on this pull request. Your draft is preserved here if you want to copy it."
+                                .to_owned()
+                        } else {
+                            "The targeted check is no longer uniquely failing (it passed, was renamed, or matched multiple workflows). Pick a failing check from the list or copy your draft."
+                                .to_owned()
+                        }
+                    } else if head_changed {
+                        "This pull request moved to a new commit while you were editing. Refresh or confirm to target the latest checks."
+                            .to_owned()
+                    } else if scope_changed {
+                        "Failing checks changed on this pull request. Refresh or confirm before sending."
+                            .to_owned()
+                    } else {
+                        "Worktree checkout, sync status, or PR author verification changed. Refresh the draft or confirm before sending."
+                            .to_owned()
+                    });
+                }
             }
+        }
+        if schedule_draft_regen {
+            let window = self.window;
+            let view = cx.entity().downgrade();
+            cx.defer(move |cx| {
+                let _ = window.update(cx, |_, window, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        if this.checks.composer.as_ref().is_some_and(|c| !c.draft_edited) {
+                            this.refresh_composer_draft(window, cx);
+                            cx.notify();
+                        }
+                    });
+                });
+            });
         }
         cx.notify();
     }
@@ -510,6 +683,14 @@ impl PrReviewView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let (worktree_path, up_to_date, confirmed_own_pr) = match &self.detail {
+            Some(Ok(detail)) => (
+                detail.local.as_ref().and_then(|l| l.worktree_path.clone()),
+                detail.local.as_ref().and_then(|l| l.up_to_date),
+                is_confirmed_own_pr(detail),
+            ),
+            _ => (None, None, false),
+        };
         self.checks_bar_open = true;
         cx.emit(PrReviewEvent::SyncCheckContext);
         let target = default_check_target(
@@ -517,12 +698,21 @@ impl PrReviewView {
             self.checks.default_agent_id.as_deref(),
             self.checks.default_new_agent,
         );
+        self.checks.next_submission_id = self.checks.next_submission_id.wrapping_add(1);
+        let submission_id = self.checks.next_submission_id;
         self.checks.composer = Some(CheckSendComposer {
             scope,
             head_oid,
+            worktree_path,
+            up_to_date,
+            confirmed_own_pr,
             target,
             target_exited: false,
             stale_reason: None,
+            can_rebind_scope: true,
+            submission_id,
+            draft_rev: 0,
+            submitting: false,
             draft_edited: false,
             setting_draft: false,
         });
@@ -532,6 +722,8 @@ impl PrReviewView {
 
     /// Re-snapshot the composer against the refreshed PR detail; keeps user's
     /// edited text if `keep_edits` is true, or regenerates the draft otherwise.
+    /// Never silently widens a vanished/ambiguous single check to all failures
+    /// and never discards the user's draft if no failures remain.
     fn refresh_stale_composer(
         &mut self,
         keep_edits: bool,
@@ -539,34 +731,42 @@ impl PrReviewView {
         cx: &mut Context<Self>,
     ) {
         let Some(Ok(detail)) = &self.detail else { return };
-        let failed: Vec<Check> =
-            detail.checks.iter().filter(|c| c.state == CheckState::Failure).cloned().collect();
-        if failed.is_empty() {
-            self.checks.composer = None;
-            self.show_toast("No failing checks remain on this pull request.", false, cx);
-            return cx.notify();
-        }
-        let head_oid = detail.head_ref_oid.clone();
-        if let Some(c) = &mut self.checks.composer {
-            c.scope = match &c.scope {
-                CheckSendScope::Single { check, .. } => {
-                    if let Some(updated) = failed.iter().find(|f| f.name == check.name).cloned() {
-                        let rk = checks::check_run_key(&head_oid, &updated);
-                        CheckSendScope::Single { check: updated, run_key: rk }
+        let Some(current_scope) = self.checks.composer.as_ref().map(|c| c.scope.clone()) else {
+            return;
+        };
+        let Some(new_scope) = resolve_updated_scope(&current_scope, detail) else {
+            if let Some(c) = &mut self.checks.composer {
+                c.can_rebind_scope = false;
+                c.stale_reason = Some(
+                    if !detail.checks.iter().any(|c| c.state == CheckState::Failure) {
+                        "No failing checks remain on this pull request. Your draft is preserved here if you want to copy it."
+                            .to_owned()
                     } else {
-                        let run_keys =
-                            failed.iter().map(|f| checks::check_run_key(&head_oid, f)).collect();
-                        CheckSendScope::AllFailed { checks: failed, run_keys }
-                    }
-                }
-                CheckSendScope::AllFailed { .. } => {
-                    let run_keys =
-                        failed.iter().map(|f| checks::check_run_key(&head_oid, f)).collect();
-                    CheckSendScope::AllFailed { checks: failed, run_keys }
-                }
-            };
+                        "The targeted check is no longer uniquely failing. Select a failing check from the list instead."
+                            .to_owned()
+                    },
+                );
+            }
+            self.show_toast(
+                "Cannot rebind draft — select a failing check from the list.",
+                true,
+                cx,
+            );
+            return cx.notify();
+        };
+        let head_oid = detail.head_ref_oid.clone();
+        let worktree_path = detail.local.as_ref().and_then(|l| l.worktree_path.clone());
+        let up_to_date = detail.local.as_ref().and_then(|l| l.up_to_date);
+        let confirmed_own_pr = is_confirmed_own_pr(detail);
+        if let Some(c) = &mut self.checks.composer {
+            c.scope = new_scope;
             c.head_oid = head_oid;
+            c.worktree_path = worktree_path;
+            c.up_to_date = up_to_date;
+            c.confirmed_own_pr = confirmed_own_pr;
             c.stale_reason = None;
+            c.can_rebind_scope = true;
+            c.draft_rev = c.draft_rev.wrapping_add(1);
             if !keep_edits {
                 c.draft_edited = false;
             }
@@ -604,10 +804,14 @@ impl PrReviewView {
 
     pub(super) fn submit_check_send(&mut self, cx: &mut Context<Self>) {
         let Some(Ok(detail)) = &self.detail else { return };
-        let Some(worktree) = detail.local.as_ref().and_then(|l| l.worktree_path.clone()) else {
+        let Some(composer) = self.checks.composer.clone() else { return };
+        if composer.submitting {
+            return;
+        }
+        let cur_worktree = detail.local.as_ref().and_then(|l| l.worktree_path.clone());
+        let Some(worktree) = cur_worktree.clone() else {
             return self.show_toast("Check out the pull request first.", true, cx);
         };
-        let Some(composer) = self.checks.composer.clone() else { return };
         if composer.target_exited {
             return self.show_toast(
                 "The selected agent exited. Pick another agent before sending.",
@@ -615,26 +819,31 @@ impl PrReviewView {
                 cx,
             );
         }
-        let check_run_keys = composer.scope.run_keys();
-        let current_failed: HashSet<String> = detail
-            .checks
-            .iter()
-            .filter(|c| c.state == CheckState::Failure)
-            .map(|c| checks::check_run_key(&detail.head_ref_oid, c))
-            .collect();
+        let cur_up_to_date = detail.local.as_ref().and_then(|l| l.up_to_date);
+        let cur_confirmed_own = is_confirmed_own_pr(detail);
+        let context_changed = composer.worktree_path != cur_worktree
+            || composer.up_to_date != cur_up_to_date
+            || composer.confirmed_own_pr != cur_confirmed_own;
         if composer.stale_reason.is_some()
             || detail.head_ref_oid != composer.head_oid
-            || !check_run_keys.iter().all(|k| current_failed.contains(k))
+            || !scope_matches_current(&composer.scope, detail)
+            || context_changed
         {
+            let can_rebind = resolve_updated_scope(&composer.scope, detail).is_some();
             if let Some(c) = &mut self.checks.composer {
-                c.stale_reason = Some(
-                    "Checks changed since this draft was composed. Refresh or keep edits to target the latest checks."
-                        .to_owned(),
-                );
+                c.can_rebind_scope = can_rebind;
+                c.stale_reason = Some(if !can_rebind {
+                    "The targeted check is no longer uniquely failing. Select a failing check from the list instead."
+                        .to_owned()
+                } else {
+                    "Checks or worktree context changed since this draft was composed. Refresh or confirm before sending."
+                        .to_owned()
+                });
             }
             cx.notify();
             return self.show_toast("Checks changed — refresh the draft before sending.", true, cx);
         }
+        let check_run_keys = composer.scope.run_keys();
         let message = self.checks.composer_textarea.read(cx).value().trim().to_owned();
         if message.is_empty() {
             return self.show_toast("Enter a message to send.", true, cx);
@@ -642,8 +851,12 @@ impl PrReviewView {
         if check_run_keys.iter().any(|k| self.checks.sending_keys.contains(k)) {
             return self.show_toast("Already sending this check to an agent…", false, cx);
         }
-        // Keep the composer open until `AppView` accepts the send (calling
-        // `on_check_send_accepted`) so edited text is never lost on error.
+        if let Some(c) = &mut self.checks.composer {
+            c.submitting = true;
+        }
+        // Keep the composer open until `AppView` confirms delivery for this exact
+        // `(submission_id, draft_rev)` so edits are never lost on failure and a
+        // delayed completion never clears a newer draft.
         cx.emit(PrReviewEvent::SendCheckFix {
             worktree,
             target: composer.target,
@@ -652,6 +865,8 @@ impl PrReviewView {
             head_oid: composer.head_oid,
             check_run_keys,
             message,
+            submission_id: composer.submission_id,
+            draft_rev: composer.draft_rev,
         });
         cx.notify();
     }
@@ -688,11 +903,31 @@ impl PrReviewView {
                 if this.selected != selected_pr {
                     return;
                 }
+                // Revalidate current PR head and failed-run set after the user
+                // confirms so a refresh while the prompt was open never submits stale IDs.
+                let Some(Ok(current)) = &this.detail else { return };
+                let current_runs =
+                    checks::failed_actions_run_ids(&current.checks, &current.owner, &current.repo);
+                if current.head_ref_oid != head_oid || current_runs != run_ids {
+                    this.show_toast(
+                        "Checks changed while confirming — review the updated checks and try again.",
+                        true,
+                        cx,
+                    );
+                    return;
+                }
+                let selected_checks: Vec<Check> = current
+                    .checks
+                    .iter()
+                    .filter(|c| c.state == CheckState::Failure)
+                    .cloned()
+                    .collect();
                 cx.emit(PrReviewEvent::RerunFailedChecks {
                     owner,
                     repo,
                     number,
                     head_oid,
+                    selected_checks,
                     run_ids,
                 });
             });
@@ -779,18 +1014,77 @@ impl PrReviewView {
         let height =
             if self.checks.composer.is_some() || failed_count > 0 { px(340.) } else { px(220.) };
 
+        let mut panel = div()
+            .id("review-checks-bar")
+            .debug_selector(|| "review-checks-bar".to_owned())
+            .flex_none()
+            .h(height)
+            .border_b_1()
+            .border_color(theme::surface0())
+            .bg(theme::mantle())
+            .flex()
+            .flex_col()
+            .child(header);
+        for (idx, launch) in self.checks.unconfirmed_launches.iter().enumerate() {
+            let confirm_id = launch.terminal_id.clone();
+            let dismiss_id = launch.terminal_id.clone();
+            panel = panel.child(
+                div()
+                    .id(SharedString::from(format!("checks-unconfirmed-launch-{idx}")))
+                    .debug_selector(move || format!("checks-unconfirmed-launch-{idx}"))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px_4()
+                    .py_1()
+                    .border_b_1()
+                    .border_color(theme::yellow().opacity(0.3))
+                    .bg(theme::yellow().opacity(0.1))
+                    .text_size(px(11.5))
+                    .text_color(theme::yellow())
+                    .child(format!(
+                        "Started {} — delivery not yet confirmed by hooks. Mark sent once it starts, or dismiss to retry.",
+                        launch.label
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                Button::new(SharedString::from(format!(
+                                    "checks-launch-confirm-{idx}"
+                                )))
+                                .debug_selector(move || format!("checks-launch-confirm-{idx}"))
+                                .xsmall()
+                                .ghost()
+                                .label("Mark Sent")
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    cx.emit(PrReviewEvent::ConfirmCheckFixLaunch {
+                                        terminal_id: confirm_id.clone(),
+                                    });
+                                })),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!(
+                                    "checks-launch-dismiss-{idx}"
+                                )))
+                                .debug_selector(move || format!("checks-launch-dismiss-{idx}"))
+                                .xsmall()
+                                .ghost()
+                                .label("Dismiss / Retry")
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    cx.emit(PrReviewEvent::DismissCheckFixLaunch {
+                                        terminal_id: dismiss_id.clone(),
+                                    });
+                                })),
+                            ),
+                    ),
+            );
+        }
         Some(
-            div()
-                .id("review-checks-bar")
-                .debug_selector(|| "review-checks-bar".to_owned())
-                .flex_none()
-                .h(height)
-                .border_b_1()
-                .border_color(theme::surface0())
-                .bg(theme::mantle())
-                .flex()
-                .flex_col()
-                .child(header)
+            panel
                 .child(div().flex_1().min_h_0().flex().child(list).child(right))
                 .into_any_element(),
         )
@@ -1190,29 +1484,31 @@ impl PrReviewView {
 
         if let Some(reason) = &composer.stale_reason {
             let mut banner = warning_banner("checks-warn-stale", reason.clone());
-            banner = banner
-                .child(
-                    Button::new("checks-refresh-draft")
-                        .debug_selector(|| "checks-refresh-draft".to_owned())
-                        .xsmall()
-                        .ghost()
-                        .label("Refresh draft")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.refresh_stale_composer(false, window, cx);
-                        })),
-                )
-                .when(composer.draft_edited, |el| {
-                    el.child(
-                        Button::new("checks-keep-edits")
-                            .debug_selector(|| "checks-keep-edits".to_owned())
+            if composer.can_rebind_scope {
+                banner = banner
+                    .child(
+                        Button::new("checks-refresh-draft")
+                            .debug_selector(|| "checks-refresh-draft".to_owned())
                             .xsmall()
                             .ghost()
-                            .label("Keep edits")
+                            .label("Refresh draft")
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.refresh_stale_composer(true, window, cx);
+                                this.refresh_stale_composer(false, window, cx);
                             })),
                     )
-                });
+                    .when(composer.draft_edited, |el| {
+                        el.child(
+                            Button::new("checks-keep-edits")
+                                .debug_selector(|| "checks-keep-edits".to_owned())
+                                .xsmall()
+                                .ghost()
+                                .label("Keep edits")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.refresh_stale_composer(true, window, cx);
+                                })),
+                        )
+                    });
+            }
             content = content.child(banner);
         }
         if composer.target_exited {
@@ -1333,7 +1629,7 @@ impl PrReviewView {
                 }
                 for (idx, agent) in self.checks.worktree_agents.iter().enumerate() {
                     let active = !composer.target_exited
-                        && matches!(&composer.target, CheckAgentTarget::Running(a) if a.id == agent.id);
+                        && matches!(&composer.target, CheckAgentTarget::Running(a) if same_agent_incarnation(a, agent));
                     let picked = agent.clone();
                     pills = pills.child(
                         chrome::seg_pill(
@@ -1411,7 +1707,7 @@ impl PrReviewView {
                 ),
         );
 
-        let submit_label = if any_sending {
+        let submit_label = if any_sending || composer.submitting {
             "Sending…"
         } else if !auto_fix_already.is_empty() {
             "Send Anyway"
@@ -1420,6 +1716,7 @@ impl PrReviewView {
         };
         let can_send = has_worktree
             && !any_sending
+            && !composer.submitting
             && !composer.target_exited
             && composer.stale_reason.is_none();
         let footer = div()
@@ -1544,6 +1841,7 @@ impl PrReviewView {
         self.checks.composer_textarea.update(cx, |ta, cx| ta.set_value(text, window, cx));
         if let Some(c) = &mut self.checks.composer {
             c.draft_edited = true;
+            c.draft_rev = c.draft_rev.wrapping_add(1);
         }
         cx.notify();
     }
@@ -1560,6 +1858,10 @@ impl PrReviewView {
         cx: &mut Context<Self>,
     ) {
         self.select_check_row(key, check, window, cx);
+    }
+
+    pub(crate) fn submit_check_send_for_test(&mut self, cx: &mut Context<Self>) {
+        self.submit_check_send(cx);
     }
 
     pub(crate) fn checks_log_is_loading_for_test(&self) -> bool {

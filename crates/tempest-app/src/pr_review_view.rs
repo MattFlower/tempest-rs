@@ -62,8 +62,8 @@ mod checks;
 mod chrome;
 mod workbench;
 
-pub use checks::CheckAgentTarget;
 use checks::ChecksPanelState;
+pub use checks::{CheckAgentTarget, UnconfirmedCheckLaunch};
 pub(crate) use workbench::write_mermaid_page;
 use workbench::{PlacedNote, Workbench};
 
@@ -96,7 +96,15 @@ pub enum PrReviewEvent {
         head_oid: String,
         check_run_keys: Vec<String>,
         message: String,
+        submission_id: u64,
+        draft_rev: u64,
     },
+    /// User explicitly confirmed delivery for an unconfirmed new-agent launch
+    /// (recording manual receipts and releasing the in-flight send lock).
+    ConfirmCheckFixLaunch { terminal_id: String },
+    /// User dismissed an unconfirmed new-agent launch without recording receipts
+    /// (releasing the in-flight send lock so they or Auto-fix can retry).
+    DismissCheckFixLaunch { terminal_id: String },
     /// Ask an agent in the pull request's worktree. When `link_session` is
     /// true, the session already started for this pull request (`pr`, as
     /// `review_sessions::pr_key` makes it) is sent `follow_up`, or resumed
@@ -121,6 +129,7 @@ pub enum PrReviewEvent {
         repo: String,
         number: u64,
         head_oid: String,
+        selected_checks: Vec<tempest_core::pr::review::Check>,
         run_ids: Vec<u64>,
     },
     /// Request `AppView` to push fresh `pr_watch`, sending locks, and running

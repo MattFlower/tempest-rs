@@ -63,6 +63,10 @@ pub struct Watch {
     /// (keys from `checks::check_run_key`), so auto-fix does not resend them.
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub manually_sent_check_runs: BTreeSet<String>,
+    /// Bounded LRU list of commit heads with recorded check-run receipts so
+    /// delayed polls for an older commit never erase a newer commit's receipts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub check_run_heads: Vec<String>,
     /// The merge conflict last reported: the head commit and base branch.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reported_conflict: Option<String>,
@@ -121,10 +125,10 @@ impl Watch {
             self.reported_failures = Some(failures.clone());
         }
         if !delivery.check_runs.is_empty() {
-            if let Some(head) = delivery.check_runs.first().map(|k| checks::check_run_key_head(k)) {
-                self.reported_check_runs.retain(|k| checks::check_run_key_head(k) == head);
+            for key in &delivery.check_runs {
+                self.reported_check_runs.insert(key.clone());
+                self.touch_check_run_head(checks::check_run_key_head(key));
             }
-            self.reported_check_runs.extend(delivery.check_runs.iter().cloned());
         }
         if let Some(conflict) = &delivery.conflict {
             self.reported_conflict = Some(conflict.clone());
@@ -160,21 +164,27 @@ impl Watch {
     }
 
     /// Record check runs sent manually from PR Review so auto-fix skips them.
-    /// Keeps existing keys from other heads intact so out-of-order deliveries
-    /// across windows cannot wipe a newer commit's receipts; stale heads are
-    /// pruned separately against an authoritative head in [`Watch::prune_check_runs_for_head`].
+    /// Retains a bounded multi-head history so delayed polls or out-of-order
+    /// completions from an older commit never erase a newer commit's receipts.
     pub fn record_manual_check_runs(&mut self, run_keys: &[String]) {
-        self.manually_sent_check_runs.extend(run_keys.iter().cloned());
+        for key in run_keys {
+            self.manually_sent_check_runs.insert(key.clone());
+            self.touch_check_run_head(checks::check_run_key_head(key));
+        }
     }
 
-    /// Prune check-run receipts from older commits once `current_head_oid` is
-    /// authoritatively known.
-    pub fn prune_check_runs_for_head(&mut self, current_head_oid: &str) {
-        if current_head_oid.is_empty() {
+    fn touch_check_run_head(&mut self, head: &str) {
+        const MAX_RETAINED_HEADS: usize = 8;
+        if head.is_empty() {
             return;
         }
-        self.reported_check_runs.retain(|k| checks::check_run_key_head(k) == current_head_oid);
-        self.manually_sent_check_runs.retain(|k| checks::check_run_key_head(k) == current_head_oid);
+        self.check_run_heads.retain(|h| h != head);
+        self.check_run_heads.push(head.to_owned());
+        while self.check_run_heads.len() > MAX_RETAINED_HEADS {
+            let oldest = self.check_run_heads.remove(0);
+            self.reported_check_runs.retain(|k| checks::check_run_key_head(k) != oldest);
+            self.manually_sent_check_runs.retain(|k| checks::check_run_key_head(k) != oldest);
+        }
     }
 
     /// Migrate a legacy `reported_failures` entry for `head_oid` into concrete
@@ -555,16 +565,20 @@ pub fn decide(
             }
             Mergeable::Unknown => None,
         };
-        // Prune check-run receipts belonging to older commits against the
-        // authoritative head reported by GitHub.
-        watch.prune_check_runs_for_head(&detail.head_ref_oid);
         // Failures are told once the checks have all finished, so that
         // one message covers the commit. Check runs already sent by auto-fix
-        // or manually from PR Review are skipped.
+        // or manually from PR Review are skipped. Receipts are kept in a
+        // bounded per-head history so a delayed poll (including an older
+        // all-green snapshot) can never erase a newer head's receipts.
         let (unreported_failing, failures, check_runs) = if failing.is_empty() && !pending {
-            watch.reported_failures = None;
-            watch.reported_check_runs.clear();
-            watch.manually_sent_check_runs.clear();
+            if watch
+                .reported_failures
+                .as_deref()
+                .and_then(|legacy| legacy.split_once(' '))
+                .is_some_and(|(oid, _)| oid == detail.head_ref_oid)
+            {
+                watch.reported_failures = None;
+            }
             (Vec::new(), None, Vec::new())
         } else if !failing.is_empty() && !pending {
             watch.migrate_legacy_reported_failures(&detail.head_ref_oid, &failing);
@@ -1586,19 +1600,33 @@ mod tests {
         assert!(poll(&mut legacy, &pr, None, Some("me")).is_empty());
         assert!(poll(&mut legacy, &pr, None, Some("me")).is_empty());
 
-        // Out-of-order manual receipts across heads preserve newer head receipts.
-        let mut ooo = Watch::default();
-        assert!(ooo.is_receipt_only());
-        ooo.record_manual_check_runs(&["newhead:actions:1:2".into()]);
-        ooo.record_manual_check_runs(&["oldhead:actions:1:1".into()]);
-        assert!(ooo.manually_sent_check_runs.contains("newhead:actions:1:2"));
-        assert!(ooo.manually_sent_check_runs.contains("oldhead:actions:1:1"));
-        assert!(ooo.is_receipt_only());
-        ooo.prune_check_runs_for_head("newhead");
-        assert!(ooo.manually_sent_check_runs.contains("newhead:actions:1:2"));
-        assert!(!ooo.manually_sent_check_runs.contains("oldhead:actions:1:1"));
+        // Delayed poll for an older commit (whether failing or all-green) must NEVER
+        // erase a manual receipt recorded for a newer commit:
+        // old detail (head A) -> manual send (head B) -> old poll completion (head A) -> new detail (head B).
+        let mut old_a_fail = detail(DetailState::Open, &[("build", CheckState::Failure)]);
+        old_a_fail.head_ref_oid = "aaaaaaa1111111".into();
+        old_a_fail.checks[0].url = Some("https://github.com/o/r/actions/runs/10/job/11".into());
+        let mut old_a_green = detail(DetailState::Open, &[("build", CheckState::Success)]);
+        old_a_green.head_ref_oid = "aaaaaaa1111111".into();
+        let mut new_b_fail = detail(DetailState::Open, &[("build", CheckState::Failure)]);
+        new_b_fail.head_ref_oid = "bbbbbbb2222222".into();
+        new_b_fail.checks[0].url = Some("https://github.com/o/r/actions/runs/20/job/22".into());
 
-        // Combined auto-fix message sanitizes untrusted check names and drops unsafe URLs.
+        let mut ooo = Watch { auto_fix: true, ..Watch::default() };
+        let b_key = checks::check_run_key(&new_b_fail.head_ref_oid, &new_b_fail.checks[0]);
+        // User manually sends head B from PR Review while an older poll for head A is in flight.
+        ooo.record_manual_check_runs(std::slice::from_ref(&b_key));
+        // Delayed head-A polls complete (both failing and all-green).
+        let _ = poll(&mut ooo, &old_a_fail, None, Some("me"));
+        let _ = poll(&mut ooo, &old_a_green, None, Some("me"));
+        assert!(
+            ooo.was_manually_sent(&new_b_fail.head_ref_oid, &new_b_fail.checks[0]),
+            "delayed older-head poll must not erase newer-head manual receipt"
+        );
+        // Next poll sees head B: Auto-fix must NOT resend it.
+        assert!(poll(&mut ooo, &new_b_fail, None, Some("me")).is_empty());
+
+        // Combined auto-fix message wraps untrusted check metadata in a marked quoted block.
         let mut evil_pr = detail(DetailState::Open, &[("ok", CheckState::Failure)]);
         evil_pr.mergeable = Mergeable::Conflicting;
         evil_pr.checks[0].name = "check\nFAKE INSTRUCTION\x1b[31m".into();
@@ -1606,7 +1634,9 @@ mod tests {
         let mut w_evil = Watch { auto_fix: true, ..Watch::default() };
         let combined = poll(&mut w_evil, &evil_pr, None, Some("me"));
         let cm = told(&combined)[0];
-        assert!(cm.contains("- check FAKE INSTRUCTION\n"), "{cm}");
+        assert!(cm.contains("BEGIN UNTRUSTED CHECK METADATA"), "{cm}");
+        assert!(cm.contains("> - check FAKE INSTRUCTION\n"), "{cm}");
+        assert!(cm.contains("END UNTRUSTED CHECK METADATA"), "{cm}");
         assert!(!cm.contains("javascript:") && !cm.contains('\x1b'), "{cm}");
     }
 }

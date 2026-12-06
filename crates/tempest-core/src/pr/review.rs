@@ -55,12 +55,31 @@ pub enum CheckState {
     Skipped,
 }
 
+/// Authoritative provider kind from GitHub's `statusCheckRollup` `__typename`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CheckKind {
+    #[default]
+    Unknown,
+    CheckRun,
+    StatusContext,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Check {
     pub name: String,
     pub workflow: Option<String>,
     pub state: CheckState,
     pub url: Option<String>,
+    /// ISO 8601 start timestamp when reported by GitHub.
+    pub started_at: Option<String>,
+    /// ISO 8601 completion timestamp when reported by GitHub.
+    pub completed_at: Option<String>,
+    /// Authoritative rollup type (`CheckRun` vs `StatusContext`).
+    pub kind: CheckKind,
+    /// Numeric database ID when reported by GitHub (`databaseId` / numeric `id`).
+    pub database_id: Option<u64>,
+    /// GitHub App slug when reported by GitHub (`app.slug`).
+    pub app_slug: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -387,7 +406,7 @@ pub fn filter_prs<'a>(prs: &'a [ListedPr], query: &str) -> Vec<&'a ListedPr> {
 
 /// An owner or repository name: letters, digits, `.`, `_`, `-`, not
 /// starting with punctuation.
-fn is_name(text: &str) -> bool {
+pub(super) fn is_name(text: &str) -> bool {
     let mut chars = text.chars();
     chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
         && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
@@ -811,11 +830,23 @@ pub fn parse_checks(rollup: &Value) -> Vec<Check> {
         .flatten()
         .filter_map(|check| {
             let name = text(&check["name"]).or_else(|| text(&check["context"]))?.trim().to_owned();
+            let kind = match check["__typename"].as_str() {
+                Some("CheckRun") => CheckKind::CheckRun,
+                Some("StatusContext") => CheckKind::StatusContext,
+                _ => CheckKind::Unknown,
+            };
+            let database_id = check["databaseId"].as_u64().or_else(|| check["id"].as_u64());
+            let app_slug = text(&check["app"]["slug"]);
             (!name.is_empty()).then(|| Check {
                 name,
                 workflow: text(&check["workflowName"]),
                 state: check_state(check),
                 url: text(&check["detailsUrl"]).or_else(|| text(&check["targetUrl"])),
+                started_at: text(&check["startedAt"]),
+                completed_at: text(&check["completedAt"]),
+                kind,
+                database_id,
+                app_slug,
             })
         })
         .collect();
@@ -2399,14 +2430,14 @@ fn pr_agent_context(detail: &Detail) -> String {
 
 /// Normalize newlines and strip control characters (other than `\n` and `\t`)
 /// so untrusted text cannot inject terminal escape sequences.
-fn sanitize_untrusted_text(text: &str) -> String {
+pub(super) fn sanitize_untrusted_text(text: &str) -> String {
     let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
     normalized.chars().filter(|&c| c == '\n' || c == '\t' || !c.is_control()).collect()
 }
 
 /// Prefix every line with `> ` so untrusted text stays inside its block and
 /// cannot match an outer delimiter line.
-fn quote_untrusted_lines(text: &str) -> String {
+pub(super) fn quote_untrusted_lines(text: &str) -> String {
     text.split('\n')
         .map(|line| if line.is_empty() { ">".to_owned() } else { format!("> {line}") })
         .collect::<Vec<_>>()
@@ -3808,10 +3839,21 @@ mod tests {
 
     #[test]
     fn summarize_checks_and_parse_triage_batch_extract_triage_signals() {
+        let mk = |name: &str, state: CheckState| Check {
+            name: name.into(),
+            workflow: None,
+            state,
+            url: None,
+            started_at: None,
+            completed_at: None,
+            kind: CheckKind::Unknown,
+            database_id: None,
+            app_slug: None,
+        };
         let failing = summarize_checks(&[
-            Check { name: "build".into(), workflow: None, state: CheckState::Failure, url: None },
-            Check { name: "lint".into(), workflow: None, state: CheckState::Pending, url: None },
-            Check { name: "unit".into(), workflow: None, state: CheckState::Success, url: None },
+            mk("build", CheckState::Failure),
+            mk("lint", CheckState::Pending),
+            mk("unit", CheckState::Success),
         ]);
         assert_eq!(failing.total, 3);
         assert_eq!(failing.failing, 1);
@@ -3819,10 +3861,8 @@ mod tests {
         assert_eq!(failing.passing, 1);
         assert_eq!(failing.rollup, Some(ChecksRollup::Failing));
 
-        let passing = summarize_checks(&[
-            Check { name: "unit".into(), workflow: None, state: CheckState::Success, url: None },
-            Check { name: "opt".into(), workflow: None, state: CheckState::Skipped, url: None },
-        ]);
+        let passing =
+            summarize_checks(&[mk("unit", CheckState::Success), mk("opt", CheckState::Skipped)]);
         assert_eq!(passing.rollup, Some(ChecksRollup::Passing));
         assert_eq!(summarize_checks(&[]).rollup, Some(ChecksRollup::None));
 

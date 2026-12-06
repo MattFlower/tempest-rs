@@ -12,7 +12,7 @@ use tempest_control::types::{
     LaunchAgentParams, SendMessageParams, WaitStatus, WaitTarget,
 };
 use tempest_core::config::Paths;
-use tempest_hc::{HcClient, find_hc};
+use tempest_hc::{HcClient, ScratchCore, find_hc};
 
 /// Reads lines as prompts. Each is a short turn; one containing "ask"
 /// stops at a permission prompt until it is answered.
@@ -39,6 +39,8 @@ done
 struct Scratch {
     socket: PathBuf,
     client: HcClient,
+    // Before `dir`, so the core is stopped before its directory goes.
+    _core: ScratchCore,
     dir: tempfile::TempDir,
 }
 
@@ -49,24 +51,9 @@ impl Scratch {
         static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let number = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let session = format!("tc-{}-{number}", std::process::id());
-        let socket = dir.path().join("herdr-core").join(&session).join(format!("{session}.sock"));
-        let started = std::process::Command::new(&hc)
-            .args(["server", "start"])
-            .env("HC_SESSION", &session)
-            .env("XDG_STATE_HOME", dir.path())
-            .env_remove("XDG_RUNTIME_DIR")
-            .env_remove("HC_SOCKET")
-            .output()
-            .unwrap();
-        assert!(started.status.success());
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let client = loop {
-            match HcClient::connect_socket(&socket) {
-                Ok(client) => break client,
-                Err(error) => assert!(Instant::now() < deadline, "{error}"),
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        };
+        let core = ScratchCore::start(&hc, &session, dir.path()).unwrap();
+        let socket = core.socket();
+        let client = core.connect().unwrap();
 
         // A data directory whose "claude" and "codex" are the stand-in, and
         // one repository to launch into.
@@ -99,7 +86,7 @@ impl Scratch {
             "first",
         ]);
 
-        let scratch = Scratch { socket, client, dir };
+        let scratch = Scratch { socket, client, _core: core, dir };
         scratch.control(None).manager().add_repo(&repo.to_string_lossy()).unwrap();
         Some(scratch)
     }
@@ -123,12 +110,6 @@ impl Scratch {
         control.wait_slice = Duration::from_secs(2);
         control.poll = Duration::from_millis(50);
         control
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = self.client.stop_server();
     }
 }
 
@@ -794,6 +775,8 @@ fn host_mode_agent_control_launches_messages_shows_pages_and_refuses_worktree_op
     let far_root = tempfile::Builder::new().prefix("tc3").tempdir_in("/tmp").unwrap();
     let far_name = format!("far-{}", std::process::id());
     let hc_bin = find_hc(&std::env::var("PATH").unwrap_or_default()).unwrap();
+    // Stops the core however the test ends.
+    let _far_core = ScratchCore::watch(&hc_bin, &far_name, far_root.path());
     let started_far = std::process::Command::new(&hc_bin)
         .args(["server", "start"])
         .env("HC_SESSION", &far_name)
@@ -1006,6 +989,8 @@ fn host_mode_agent_control_launches_messages_shows_pages_and_refuses_worktree_op
     // BOTH remote terminals.
     let fourth_root = tempfile::Builder::new().prefix("tc4").tempdir_in("/tmp").unwrap();
     let fourth_name = format!("fourth-{}", std::process::id());
+    // Stops the core however the test ends.
+    let _fourth_core = ScratchCore::watch(&hc_bin, &fourth_name, fourth_root.path());
     let started_fourth = std::process::Command::new(&hc_bin)
         .args(["server", "start"])
         .env("HC_SESSION", &fourth_name)
@@ -1560,6 +1545,8 @@ fn send_with_expected_identity_routes_to_exact_remote_and_refuses_colliding_loca
     let hc_bin = tempest_core::config::PathResolver::default().resolve("hc", None).unwrap();
     let far_root = tempfile::Builder::new().prefix("tcs").tempdir_in("/tmp").unwrap();
     let far_name = format!("far-send-{}", std::process::id());
+    // Stops the core however the test ends.
+    let _far_core = ScratchCore::watch(&hc_bin, &far_name, far_root.path());
     let started_far = std::process::Command::new(&hc_bin)
         .args(["server", "start"])
         .env("HC_SESSION", &far_name)
@@ -1760,6 +1747,8 @@ fn send_with_expected_identity_routes_to_exact_remote_and_refuses_colliding_loca
     //    Targeted send must fail closed and deliver ZERO bytes to `far2`.
     let far2_root = tempfile::Builder::new().prefix("tc2").tempdir_in("/tmp").unwrap();
     let far2_name = format!("far2-send-{}", std::process::id());
+    // Stops the core however the test ends.
+    let _far2_core = ScratchCore::watch(&hc_bin, &far2_name, far2_root.path());
     let started_far2 = std::process::Command::new(&hc_bin)
         .args(["server", "start"])
         .env("HC_SESSION", &far2_name)
@@ -1892,6 +1881,8 @@ fn remote_exact_send_preserves_draft_wait_refuses_unsafe_multiline_and_errors_on
     let far_home = far_root.path().join("home");
     std::fs::create_dir_all(&far_home).unwrap();
     let far_name = format!("far-draft-{}", std::process::id());
+    // Stops the core however the test ends.
+    let _far_core = ScratchCore::watch(&hc_bin, &far_name, far_root.path());
     let started_far = std::process::Command::new(&hc_bin)
         .args(["server", "start"])
         .env("HOME", &far_home)
@@ -2344,6 +2335,8 @@ fn remote_send_zero_disclosure_on_rebind_continuous_output_mode_drop_and_wait_un
         let home = root.path().join("home");
         std::fs::create_dir_all(&home).unwrap();
         let name = format!("{suffix}-{}", std::process::id());
+        // Stops the core however the test ends.
+        let core = ScratchCore::watch(&hc_bin, &name, root.path());
         let started = std::process::Command::new(&hc_bin)
             .args(["server", "start"])
             .env("HOME", &home)
@@ -2363,11 +2356,11 @@ fn remote_send_zero_disclosure_on_rebind_continuous_output_mode_drop_and_wait_un
             }
             std::thread::sleep(Duration::from_millis(50));
         };
-        (root, home, name, client)
+        (root, home, name, client, core)
     };
 
-    let (far1_root, far1_home, far1_name, far1_client) = start_far("rz1", "f1z");
-    let (far2_root, far2_home, far2_name, far2_client) = start_far("rz2", "f2z");
+    let (far1_root, far1_home, far1_name, far1_client, _far1_core) = start_far("rz1", "f1z");
+    let (far2_root, far2_home, far2_name, far2_client, _far2_core) = start_far("rz2", "f2z");
     let wire_log = far2_root.path().join("far2_wire.log");
 
     let link1 = far1_root.path().join("link.sh");
@@ -3228,6 +3221,8 @@ fn keep_local_agent_scope_ignores_remote_same_path_and_archive_lock_blocks_launc
     let hc_bin = tempest_core::config::PathResolver::default().resolve("hc", None).unwrap();
     let far_root = tempfile::Builder::new().prefix("tck").tempdir_in("/tmp").unwrap();
     let far_name = format!("far-keep-{}", std::process::id());
+    // Stops the core however the test ends.
+    let _far_core = ScratchCore::watch(&hc_bin, &far_name, far_root.path());
     let started_far = std::process::Command::new(&hc_bin)
         .args(["server", "start"])
         .env("HC_SESSION", &far_name)
@@ -3499,6 +3494,8 @@ for raw in sys.stdin.buffer:
     let orig_path = std::env::var("PATH").unwrap_or_default();
     let far_path_env = format!("{}:{orig_path}", far_bin.display());
     let far_name = format!("far-ambig-{}", std::process::id());
+    // Stops the core however the test ends.
+    let _far_core = ScratchCore::watch(&real_hc, &far_name, far_root.path());
     let started_far = std::process::Command::new(&real_hc)
         .args(["server", "start"])
         .env("HC_SESSION", &far_name)

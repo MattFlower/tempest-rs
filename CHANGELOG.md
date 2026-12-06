@@ -18,6 +18,9 @@ here. `PORTING.md` has the full account of what was carried over and how.
 
 ### Fixed
 
+- Git could hang (the Git view's changes never loading, a commit or refresh that never finished) when a language server, a language server install or an SSH host port forward started at the same moment: that program kept git's output open, and Tempest waited until it exited. Those programs now start without any of Tempest's open files but their own input and output.
+- Opening a terminal, launching an agent or saving a file in a worktree just after **Keep** in Compare Agent Runs had finished with it could be refused now and then with "this worktree is currently being deleted". Tempest now waits up to half a second for Keep to let go before saying so.
+
 ### Changed
 
 - **Clicking a link in a terminal now opens it in a Tempest browser tab.** Click any `http://` or `https://` address or hyperlink in a terminal tab or the Run pane to open it in a browser tab (in a pane beside the terminal when the window is split, or in front in the same pane otherwise), even inside full-screen programs and coding agents that track the mouse — previously those programs swallowed plain clicks and links opened in the default browser unless you held ⌘. Hold **⌥** while clicking to open the link in your default browser instead, or right-click a link for **Open Link in Browser Tab**, **Open Link in Default Browser** and **Copy Link**.

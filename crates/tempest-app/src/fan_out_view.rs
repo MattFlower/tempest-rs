@@ -122,6 +122,8 @@ pub struct FanOutView {
     /// VCS metrics keyed by `(run_id, worktree_path)`.
     metrics: HashMap<(String, String), ContestantMetrics>,
     manager: Arc<Mutex<WorktreeManager>>,
+    /// herdr-core, for the numbers of contestants on SSH hosts.
+    host_client: Option<tempest_hc::HcClient>,
     generation: u64,
     /// Optional side-by-side comparison of two contestants on a shared file.
     shared_diff: Option<SharedFileDiff>,
@@ -148,6 +150,7 @@ impl FanOutView {
             live,
             metrics: HashMap::new(),
             manager,
+            host_client: None,
             generation: 0,
             shared_diff: None,
             diff_request: 0,
@@ -252,6 +255,11 @@ impl FanOutView {
         cx.notify();
     }
 
+    /// Reach contestants on SSH hosts through herdr-core.
+    pub fn set_host_client(&mut self, client: Option<tempest_hc::HcClient>) {
+        self.host_client = client;
+    }
+
     fn selected_run(&self) -> Option<&FanOutRun> {
         let id = self.selected_run_id.as_deref()?;
         self.runs.iter().find(|r| r.id == id)
@@ -263,6 +271,7 @@ impl FanOutView {
         };
         let generation = self.generation;
         let manager = self.manager.clone();
+        let host_client = self.host_client.clone();
         let run_id = run.id.clone();
         let base_commit = run.base_commit.clone();
         let contestants_to_load: Vec<FanOutContestant> = run
@@ -285,6 +294,40 @@ impl FanOutView {
                     let mut out = Vec::new();
                     for contestant in contestants_to_load {
                         let wt_path = contestant.worktree_path.clone();
+                        if let Some((machine, there)) =
+                            tempest_core::hosts::parse_host_path(&wt_path)
+                        {
+                            // Counted by the host's own git.
+                            let counted = match &host_client {
+                                Some(client) => tempest_core::host_worktrees::changes_since(
+                                    &tempest_control::placement::HcRunner {
+                                        client: client.clone(),
+                                        machine: machine.to_owned(),
+                                    },
+                                    there,
+                                    &base_commit,
+                                ),
+                                None => {
+                                    Err(format!("{machine} cannot be reached without herdr-core"))
+                                }
+                            };
+                            let metrics = match counted {
+                                Ok(changes) => ContestantMetrics {
+                                    stats: Some(changes.stats),
+                                    changed_files: changes.changed_files,
+                                    has_uncommitted: Some(changes.uncommitted),
+                                    identity_matches: true,
+                                    error: None,
+                                },
+                                Err(error) => ContestantMetrics {
+                                    identity_matches: true,
+                                    error: Some(error),
+                                    ..Default::default()
+                                },
+                            };
+                            out.push((wt_path, metrics));
+                            continue;
+                        }
                         if !contestant.worktree_matches_on_disk() {
                             out.push((
                                 wt_path,
@@ -536,7 +579,10 @@ impl FanOutView {
         // target actions so clicking during load cannot hit a replaced path.
         let verified_exists =
             live.is_none_or(|l| l.worktree_exists) && metrics.is_some_and(|m| m.identity_matches);
-        let verified_for_keep = verified_exists && contestant.worktree_identity.is_some();
+        let on_host = tempest_core::hosts::is_host_path(&contestant.worktree_path);
+        // One on a host is checked against its host's git when kept.
+        let verified_for_keep =
+            verified_exists && (contestant.worktree_identity.is_some() || on_host);
         let status = live.map(|l| l.status.clone()).unwrap_or_default();
         let checks = live.and_then(|l| l.checks_summary.clone());
         let kept = run.kept_worktree_path.as_deref() == Some(contestant.worktree_path.as_str());
@@ -893,7 +939,7 @@ impl FanOutView {
                             .small()
                             .icon(IconName::GitPullRequest)
                             .label("Open PR")
-                            .disabled(!verified_exists)
+                            .disabled(!verified_exists || on_host)
                             .on_click(cx.listener(move |_, _, _, cx| {
                                 cx.emit(FanOutViewEvent::OpenPr {
                                     worktree_path: wt_path_pr.clone(),
@@ -929,7 +975,8 @@ impl FanOutView {
                 let metrics = self.metrics.get(&(run.id.clone(), c.worktree_path.clone()));
                 let exists = self.live.get(&c.worktree_path).is_none_or(|l| l.worktree_exists)
                     && metrics.is_none_or(|m| m.identity_matches);
-                if !exists {
+                // Side by side reads files here: not those on a host.
+                if !exists || tempest_core::hosts::is_host_path(&c.worktree_path) {
                     return Vec::new();
                 }
                 metrics.map(|m| m.changed_files.clone()).unwrap_or_default()

@@ -35,6 +35,8 @@ pub enum Command {
         use_existing_branch: bool,
         from_pr: Option<String>,
         from_issue: Option<String>,
+        /// `--place`: auto, here, or a host's name.
+        place: Option<String>,
         launch: Option<Launch>,
     },
     AgentLaunch {
@@ -596,6 +598,7 @@ pub fn parse(args: &[String]) -> Result<Parsed, ArgError> {
                 Flag("from-pr", None, true),
                 Flag("from-issue", None, true),
                 Flag("title", None, true),
+                Flag("place", None, true),
                 Flag("agent", Some('a'), true),
                 JSON,
             ];
@@ -639,6 +642,7 @@ pub fn parse(args: &[String]) -> Result<Parsed, ArgError> {
                     json,
                 });
             }
+            let place = flags.take("place").filter(|place| !place.trim().is_empty());
             let agent = flags.take("agent").map(|agent| agent_kind(&agent, json)).transpose()?;
             let options = launch_options(&mut flags, json)?;
             let wants_agent = options.prompt.is_some()
@@ -662,6 +666,7 @@ pub fn parse(args: &[String]) -> Result<Parsed, ArgError> {
                     use_existing_branch,
                     from_pr,
                     from_issue,
+                    place,
                     launch: agent.map(|agent| Launch { agent: Some(agent), ..options }),
                 },
                 json,
@@ -1883,6 +1888,7 @@ mod tests {
                 use_existing_branch: true,
                 from_pr: None,
                 from_issue: None,
+                place: None,
                 launch: None,
             }
         );
@@ -1896,6 +1902,7 @@ mod tests {
                 use_existing_branch: false,
                 from_pr: Some("42".into()),
                 from_issue: None,
+                place: None,
                 launch: None,
             }
         );
@@ -1909,6 +1916,7 @@ mod tests {
                 use_existing_branch: false,
                 from_pr: None,
                 from_issue: Some("owner/repo#9".into()),
+                place: None,
                 launch: Some(Launch { agent: Some(AgentKind::Claude), ..Default::default() }),
             }
         );
@@ -1926,6 +1934,10 @@ mod tests {
         assert_eq!(launch.agent, Some(AgentKind::Codex));
         assert_eq!(launch.prompt.as_deref(), Some("go"));
         assert!(launch.focus);
+        let Command::WorktreeCreate { place, .. } = command("worktree create x --place box") else {
+            panic!("expected a worktree");
+        };
+        assert_eq!(place.as_deref(), Some("box"));
         assert_eq!(error("worktree create"), "Usage: tempest worktree create <name> [options]");
         let Command::WorktreeCreate { title, .. } = command("worktree create x --title Login")
         else {

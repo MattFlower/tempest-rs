@@ -162,6 +162,7 @@ fn execute(
             use_existing_branch,
             from_pr,
             from_issue,
+            place,
             launch,
         } => {
             let agent = match &launch {
@@ -188,6 +189,7 @@ fn execute(
                 focus: agent.focus,
                 from_agent_id: agent.from_agent_id,
                 no_header: agent.no_header,
+                place,
             })?;
             io.show(json, &created, format::created_worktree(&created));
         }

@@ -13,6 +13,16 @@ here. `PORTING.md` has the full account of what was carried over and how.
 
 ### Added
 
+### Fixed
+
+### Changed
+
+### Removed
+
+## [0.35.0] - 2026-12-06
+
+### Added
+
 - **Let git on an SSH host use this Mac's SSH keys.** A new **Forward SSH agent** checkbox per host in Settings → SSH Hosts (off by default, and asked about before it is turned on) forwards your Mac's ssh-agent to that host while it is connected. Git there can then clone, fetch and push with your keys: when a new worktree's repository is cloned on the host, in the Git view, and in terminals and agents you start there afterwards. This fixes "Permission denied (publickey)" when the host's own key is protected by a passphrase or the host has none. The keys never leave this Mac, but anyone with root on the host can use them while it is connected, so turn it on only for machines you trust. If cloning on a host fails this way, the New Worktree dialog now says how to turn it on.
 - **The Session panel lists the artifacts Claude publishes to claude.ai.** Pages a Claude session publishes with the claude-artifacts tools now appear under **Artifacts** with their title (updated when Claude renames one) and how many versions it published. Click one to open it in a browser tab beside the agent, or ⌘-click to open it in your default browser; the same works for the pages, documents and diagrams an agent shows in Tempest. Hovering over a published artifact shows its address.
 
@@ -27,8 +37,6 @@ here. `PORTING.md` has the full account of what was carried over and how.
 - **Check for Updates…** now sits directly below **About Tempest** at the top of the **Tempest** menu.
 - The New Worktree dialog suggests only your local branches. Check **Show remote branches** under the branch field (or Tab to it and press Space) to include branches that are only on a remote, such as those left on GitHub by merged pull requests. A remote branch you type in is still recognized and marked "remote". In a Jujutsu repository, remote bookmarks are offered as `name@remote`, and a bookmark you deleted locally but have not pushed is no longer suggested as if it still existed.
 - **Manage Scripts and Repository Settings are now two separate dialogs.** **Manage Scripts…** in the Run menu shows only the scripts Run Script offers: the package.json, Maven and Gradle switches and your custom scripts. **Repository Settings…** in a repository's menu keeps the rest: the prepare and archive worktree scripts, copying `.worktreeinclude` files, and language servers.
-
-### Removed
 
 ## [0.34.0] - 2026-12-05
 

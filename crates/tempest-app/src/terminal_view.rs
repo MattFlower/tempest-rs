@@ -1225,14 +1225,19 @@ impl EntityInputHandler for TerminalView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app_view::test_support::ClosesWindows;
     use gpui_kit::{TestAppContext, VisualTestContext};
     use tempest_term::SpawnOptions;
 
+    /// What the terminal tests get: the terminal, its view, the window's
+    /// context, and what closes the window (and so ends the program) when
+    /// the test is over.
+    type Running<'a> =
+        (Terminal, gpui_kit::Entity<TerminalView>, &'a mut VisualTestContext, ClosesWindows);
+
     /// A terminal running `cat -v`, which echoes what it receives with
     /// control characters made visible, in a focused test window.
-    fn cat_terminal(
-        cx: &mut TestAppContext,
-    ) -> (Terminal, gpui_kit::Entity<TerminalView>, &mut VisualTestContext) {
+    fn cat_terminal(cx: &mut TestAppContext) -> Running<'_> {
         // `-v` shows control characters as text, for the tests to see.
         terminal_running("cat -v", cx)
     }
@@ -1240,11 +1245,9 @@ mod tests {
     /// A terminal view on a program that repeats what it is sent. It is
     /// returned once the program is ready: sent sooner, text would be
     /// echoed by the terminal itself, or reach the program in pieces.
-    fn terminal_running<'a>(
-        program: &str,
-        cx: &'a mut TestAppContext,
-    ) -> (Terminal, gpui_kit::Entity<TerminalView>, &'a mut VisualTestContext) {
+    fn terminal_running<'a>(program: &str, cx: &'a mut TestAppContext) -> Running<'a> {
         cx.executor().allow_parking();
+        let windows = ClosesWindows::new(cx);
         let script = format!("stty -echo; printf 'ready\\n'; {program}");
         let options = SpawnOptions {
             command: vec!["/bin/sh".into(), "-c".into(), script],
@@ -1259,7 +1262,7 @@ mod tests {
             view
         });
         wait_for(&terminal, cx, "ready");
-        (terminal, view, cx)
+        (terminal, view, cx, windows)
     }
 
     fn wait_for(terminal: &Terminal, cx: &mut VisualTestContext, needle: &str) {
@@ -1278,7 +1281,7 @@ mod tests {
 
     #[gpui_kit::test]
     fn typed_text_and_special_keys_reach_the_program(cx: &mut TestAppContext) {
-        let (terminal, _view, cx) = cat_terminal(cx);
+        let (terminal, _view, cx, _windows) = cat_terminal(cx);
         cx.simulate_input("hello");
         cx.simulate_keystrokes("enter");
         wait_for(&terminal, cx, "hello");
@@ -1302,6 +1305,7 @@ mod tests {
             command: vec!["/bin/sh".into(), "-c".into(), script.into()],
             ..Default::default()
         };
+        let _windows = ClosesWindows::new(cx);
         let (terminal, events) = Terminal::spawn(options, TermSize::new(80, 24)).unwrap();
         let handle = terminal.clone();
         let mut view = None;
@@ -1330,7 +1334,7 @@ mod tests {
     #[gpui_kit::test]
     fn the_search_bar_finds_text_and_keeps_its_keys_to_itself(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
-        let (terminal, view, cx) = cat_terminal(cx);
+        let (terminal, view, cx, _windows) = cat_terminal(cx);
         cx.simulate_input("alpha beta");
         cx.simulate_keystrokes("enter");
         wait_for(&terminal, cx, "beta");
@@ -1383,7 +1387,7 @@ mod tests {
     #[gpui_kit::test]
     fn a_right_click_opens_a_menu_that_pastes(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
-        let (terminal, view, cx) = cat_terminal(cx);
+        let (terminal, view, cx, _windows) = cat_terminal(cx);
         // With its line ending: the program is given whole lines.
         cx.write_to_clipboard(ClipboardItem::new_string("pasted-text\n".into()));
         let place = point(px(60.), px(60.));
@@ -1404,7 +1408,7 @@ mod tests {
     fn composed_text_is_sent_only_when_committed(cx: &mut TestAppContext) {
         // Plain `cat`: with `-v`, a character whose bytes arrive in two
         // reads is shown as its bytes.
-        let (terminal, view, cx) = terminal_running("cat", cx);
+        let (terminal, view, cx, _windows) = terminal_running("cat", cx);
         // An input method marks text while the user composes...
         view.update_in(cx, |view, window, cx| {
             view.replace_and_mark_text_in_range(None, "nihon", None, window, cx);
@@ -1440,7 +1444,7 @@ mod tests {
 
     #[gpui_kit::test]
     fn clicking_a_url_opens_in_pane_and_option_click_opens_externally(cx: &mut TestAppContext) {
-        let (terminal, view, cx) = cat_terminal(cx);
+        let (terminal, view, cx, _windows) = cat_terminal(cx);
         let opened: Rc<RefCell<Vec<(String, bool)>>> = Rc::default();
         let seen = opened.clone();
         cx.update(|_, cx| {
@@ -1512,7 +1516,7 @@ mod tests {
 
     #[gpui_kit::test]
     fn clicking_a_url_works_while_program_tracks_mouse(cx: &mut TestAppContext) {
-        let (terminal, view, cx) = cat_terminal(cx);
+        let (terminal, view, cx, _windows) = cat_terminal(cx);
         let opened: Rc<RefCell<Vec<(String, bool)>>> = Rc::default();
         let seen = opened.clone();
         cx.update(|_, cx| {
@@ -1580,7 +1584,7 @@ mod tests {
     #[gpui_kit::test]
     fn right_clicking_a_url_captures_link_in_menu(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
-        let (terminal, view, cx) = cat_terminal(cx);
+        let (terminal, view, cx, _windows) = cat_terminal(cx);
         terminal.print("open https://example.com/menu now\r\n");
         cx.run_until_parked();
 

@@ -2,18 +2,16 @@
 //! installed.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
-use tempest_hc::{AttachSink, HcClient, HcError, HcNotice, RunParams, find_hc};
+use tempest_hc::{AttachSink, HcClient, HcError, HcNotice, RunParams, ScratchCore, find_hc};
 
 /// A core of its own, with its state in a scratch directory, stopped at the end.
 struct Scratch {
     client: HcClient,
-    hc: PathBuf,
-    session: String,
+    core: ScratchCore,
     _state: tempfile::TempDir,
 }
 
@@ -26,43 +24,14 @@ impl Scratch {
         // Short, so the socket path fits; scratch, so no real state is touched.
         let state = tempfile::Builder::new().prefix("hc").tempdir_in("/tmp").unwrap();
         let session = format!("t3-{name}-{}", std::process::id());
-        let socket = state.path().join("herdr-core").join(&session).join(format!("{session}.sock"));
-        let started = std::process::Command::new(&hc)
-            .args(["server", "start"])
-            .env("HC_SESSION", &session)
-            .env("XDG_STATE_HOME", state.path())
-            .env_remove("XDG_RUNTIME_DIR")
-            .env_remove("HC_SOCKET")
-            .output()
-            .unwrap();
-        assert!(started.status.success(), "{}", String::from_utf8_lossy(&started.stderr));
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let client = loop {
-            match HcClient::connect_socket(&socket) {
-                Ok(client) => break client,
-                Err(error) => assert!(Instant::now() < deadline, "{error}"),
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        };
-        Some(Scratch { client, hc, session, _state: state })
+        let core = ScratchCore::start(&hc, &session, state.path()).unwrap();
+        let client = core.connect().unwrap();
+        Some(Scratch { client, core, _state: state })
     }
 
     /// Run `hc` against this core, as a process inside one of its terminals would.
     fn reconnect(&self) -> HcClient {
-        let socket = self
-            ._state
-            .path()
-            .join("herdr-core")
-            .join(&self.session)
-            .join(format!("{}.sock", self.session));
-        HcClient::connect_socket(&socket).unwrap()
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = self.client.stop_server();
-        let _ = &self.hc;
+        self.core.connect().unwrap()
     }
 }
 
@@ -293,6 +262,8 @@ fn a_dropped_connection_fails_calls_and_closes_streams() {
 /// A second core in a scratch directory of its own, reached through a
 /// command as another machine would be through ssh.
 struct Far {
+    // Before `state`, so the core is stopped before its directory goes.
+    core: ScratchCore,
     state: tempfile::TempDir,
     session: String,
 }
@@ -300,7 +271,10 @@ struct Far {
 impl Far {
     fn new(name: &str) -> Far {
         let state = tempfile::Builder::new().prefix("hf").tempdir_in("/tmp").unwrap();
-        Far { state, session: format!("t3-far-{name}-{}", std::process::id()) }
+        let session = format!("t3-far-{name}-{}", std::process::id());
+        let hc = find_hc(&std::env::var("PATH").unwrap_or_default()).unwrap();
+        let core = ScratchCore::watch(&hc, &session, state.path());
+        Far { core, state, session }
     }
 
     /// The command that stands in for ssh: a script that runs the line it
@@ -340,21 +314,7 @@ impl Far {
     }
 
     fn client(&self) -> Option<HcClient> {
-        let socket = self
-            .state
-            .path()
-            .join("herdr-core")
-            .join(&self.session)
-            .join(format!("{}.sock", self.session));
-        HcClient::connect_socket(&socket).ok()
-    }
-}
-
-impl Drop for Far {
-    fn drop(&mut self) {
-        if let Some(client) = self.client() {
-            let _ = client.stop_server();
-        }
+        self.core.connect().ok()
     }
 }
 
@@ -608,4 +568,20 @@ fn doc_get_set_and_subscribe_round_trip_on_remote_machine() {
     let (reply, rver) = far_client.doc_get(None, "tempest-brp-0123456789abcdef").unwrap();
     assert_eq!(reply["ok"], true);
     assert_eq!(rver, 1);
+}
+
+#[test]
+fn a_scratch_core_is_stopped_when_its_test_panics() {
+    let Some(hc) = find_hc(&std::env::var("PATH").unwrap_or_default()) else {
+        return;
+    };
+    let state = tempfile::Builder::new().prefix("hp").tempdir_in("/tmp").unwrap();
+    let session = format!("t3-panic-{}", std::process::id());
+    let panicked = std::panic::catch_unwind(|| {
+        let core = ScratchCore::start(&hc, &session, state.path()).unwrap();
+        core.connect().unwrap();
+        std::panic::panic_any(core.socket());
+    });
+    let socket = panicked.unwrap_err().downcast::<std::path::PathBuf>().unwrap();
+    assert!(HcClient::connect_socket(&socket).is_err(), "the core outlived its test");
 }

@@ -5,12 +5,14 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use serde_json::json;
-use tempest_hc::{HcClient, HcTerminal, RunParams, find_hc};
+use tempest_hc::{HcClient, HcTerminal, RunParams, ScratchCore, find_hc};
 
 const HOOK: &str = env!("CARGO_BIN_EXE_tempest-hook");
 
 struct Scratch {
     client: HcClient,
+    hc: std::path::PathBuf,
+    _core: ScratchCore,
     _state: tempfile::TempDir,
 }
 
@@ -19,31 +21,8 @@ impl Scratch {
         let hc = find_hc(&std::env::var("PATH").unwrap_or_default())?;
         let state = tempfile::Builder::new().prefix("hc").tempdir_in("/tmp").unwrap();
         let session = format!("th-{}", std::process::id());
-        let socket = state.path().join("herdr-core").join(&session).join(format!("{session}.sock"));
-        let started = std::process::Command::new(&hc)
-            .args(["server", "start"])
-            .env("HC_SESSION", &session)
-            .env("XDG_STATE_HOME", state.path())
-            .env_remove("XDG_RUNTIME_DIR")
-            .env_remove("HC_SOCKET")
-            .output()
-            .unwrap();
-        assert!(started.status.success());
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let client = loop {
-            match HcClient::connect_socket(&socket) {
-                Ok(client) => break client,
-                Err(error) => assert!(Instant::now() < deadline, "{error}"),
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        };
-        Some(Scratch { client, _state: state })
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = self.client.stop_server();
+        let core = ScratchCore::start(&hc, &session, state.path()).unwrap();
+        Some(Scratch { client: core.connect().unwrap(), hc, _core: core, _state: state })
     }
 }
 
@@ -186,6 +165,7 @@ fn hooks_on_a_remote_machine_forward_status_turns_and_session_labels() {
     // Stand up a second "far" herdr-core reached through a script, as SSH hosts are.
     let far_state = tempfile::Builder::new().prefix("thf").tempdir_in("/tmp").unwrap();
     let far_session = format!("th-far-{}", std::process::id());
+    let _far_core = ScratchCore::watch(&scratch.hc, &far_session, far_state.path());
     let link = far_state.path().join("link.sh");
     std::fs::write(
         &link,
@@ -293,11 +273,4 @@ fn hooks_on_a_remote_machine_forward_status_turns_and_session_labels() {
         .label(&address, &BTreeMap::from([("tempest.seen".to_owned(), now.turn.to_string())]))
         .unwrap();
     assert_eq!(client.get(&address).unwrap().labels["tempest.seen"], now.turn.to_string());
-
-    // Stop the far scratch core cleanly.
-    let far_socket =
-        far_state.path().join("herdr-core").join(&far_session).join(format!("{far_session}.sock"));
-    if let Ok(far) = HcClient::connect_socket(&far_socket) {
-        let _ = far.stop_server();
-    }
 }

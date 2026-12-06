@@ -22,7 +22,7 @@ use tempest_core::schedule::{
     HistoryStore, LaunchdScheduler, RunOutcome, RunTrigger, ScheduleCadence, ScheduleStore,
     ScheduledAgent, SlotReservation, channel_schedule_prefix,
 };
-use tempest_hc::{HcClient, find_hc, labels};
+use tempest_hc::{HcClient, ScratchCore, find_hc, labels};
 
 /// Stand-in agent that writes its argv to `$ARGV_DUMP` (if set), reports
 /// `working` via OSC 7501, and stays working until receiving `done\n` on stdin.
@@ -66,7 +66,8 @@ impl FailureNotifier for RecordingNotifier {
 
 struct Scratch {
     socket: PathBuf,
-    client: HcClient,
+    // Before `dir`, so the core is stopped before its directory goes.
+    _core: ScratchCore,
     dir: tempfile::TempDir,
     data: PathBuf,
     agents_dir: PathBuf,
@@ -81,24 +82,9 @@ impl Scratch {
         static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let number = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let session = format!("ts-{}-{number}", std::process::id());
-        let socket = dir.path().join("herdr-core").join(&session).join(format!("{session}.sock"));
-        let started = std::process::Command::new(&hc)
-            .args(["server", "start"])
-            .env("HC_SESSION", &session)
-            .env("XDG_STATE_HOME", dir.path())
-            .env_remove("XDG_RUNTIME_DIR")
-            .env_remove("HC_SOCKET")
-            .output()
-            .unwrap();
-        assert!(started.status.success(), "hc server start failed");
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let client = loop {
-            match HcClient::connect_socket(&socket) {
-                Ok(client) => break client,
-                Err(error) => assert!(Instant::now() < deadline, "{error}"),
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        };
+        let core = ScratchCore::start(&hc, &session, dir.path()).unwrap();
+        let socket = core.socket();
+        core.connect().unwrap();
 
         let data = dir.path().join("data");
         let agents_dir = dir.path().join("LaunchAgents");
@@ -147,7 +133,7 @@ impl Scratch {
         ]);
 
         let repo = repo.canonicalize().unwrap();
-        let scratch = Scratch { socket, client, dir, data, agents_dir, repo, worktrees_root };
+        let scratch = Scratch { socket, _core: core, dir, data, agents_dir, repo, worktrees_root };
         scratch.control().manager().add_repo(&scratch.repo.to_string_lossy()).unwrap();
         Some(scratch)
     }
@@ -179,12 +165,6 @@ impl Scratch {
 
     fn repo_str(&self) -> String {
         self.repo.to_string_lossy().into_owned()
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = self.client.stop_server();
     }
 }
 

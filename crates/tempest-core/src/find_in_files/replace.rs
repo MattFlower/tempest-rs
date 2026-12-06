@@ -28,6 +28,8 @@ pub const MAX_MATCHES_PER_LINE: usize = 100;
 pub const MAX_TOTAL_OCCURRENCES: usize = 2_000;
 pub const MAX_PREVIEW_LINE_BYTES: usize = 400;
 pub const MAX_STORED_LINE_BYTES: usize = 4_096;
+pub const MAX_TOTAL_CAPTURE_SLOTS: usize = 16_384;
+pub const MAX_TOTAL_CAPTURE_BYTES: usize = 1024 * 1024;
 pub const REPLACE_BACKUP_MAX_AGE_SECS: u64 = 7 * 24 * 60 * 60;
 pub const REPLACE_BACKUP_MAX_COUNT: usize = 20;
 
@@ -321,13 +323,14 @@ impl BoundedTextSink {
     }
 }
 
-fn push_str_capped_preview(out: &mut String, s: &str, max_bytes: usize) {
+fn push_str_capped_preview(out: &mut String, s: &str, max_bytes: usize) -> bool {
     let remaining = max_bytes.saturating_sub(out.len());
     if remaining == 0 {
-        return;
+        return false;
     }
     if s.len() <= remaining {
         out.push_str(s);
+        out.len() < max_bytes
     } else {
         let mut end = remaining.saturating_sub('…'.len_utf8());
         while end > 0 && !s.is_char_boundary(end) {
@@ -335,104 +338,140 @@ fn push_str_capped_preview(out: &mut String, s: &str, max_bytes: usize) {
         }
         out.push_str(&s[..end]);
         out.push('…');
+        false
     }
 }
 
-/// Parse a `regex` replacement template (`$$`, `$1`, `${name}`, `$name`) and invoke
-/// `emit(slice)` for each piece, supporting both strict budgeted apply and capped previews.
-fn expand_template<'a, E>(
-    regex: &Regex,
-    is_regex: bool,
-    replacement: &'a str,
-    mut get_group: impl FnMut(usize) -> Option<&'a str>,
-    mut emit: impl FnMut(&str) -> Result<(), E>,
-) -> Result<(), E> {
-    if !is_regex {
-        return emit(replacement);
-    }
-    let bytes = replacement.as_bytes();
-    let mut i = 0usize;
-    let mut literal_start = 0usize;
-    while i < bytes.len() {
-        if bytes[i] != b'$' {
-            i += 1;
-            continue;
+#[derive(Clone, Debug)]
+enum ReplacementToken {
+    Literal(std::ops::Range<usize>),
+    LiteralDollar,
+    Group(usize),
+}
+
+/// Pre-parsed replacement template parsed in guaranteed O(N) time (never scans
+/// suffixes quadratically on malformed `${` sequences) and reusable across rows (P1 #5).
+#[derive(Clone, Debug)]
+pub struct ParsedReplacement {
+    source: String,
+    tokens: Vec<ReplacementToken>,
+}
+
+impl ParsedReplacement {
+    pub fn parse(regex: &Regex, is_regex: bool, replacement: &str) -> Self {
+        let source = replacement.to_owned();
+        if !is_regex {
+            let tokens = if replacement.is_empty() {
+                Vec::new()
+            } else {
+                vec![ReplacementToken::Literal(0..replacement.len())]
+            };
+            return Self { source, tokens };
         }
-        if i > literal_start {
-            emit(&replacement[literal_start..i])?;
-        }
-        if i + 1 >= bytes.len() {
-            emit("$")?;
-            return Ok(());
-        }
-        match bytes[i + 1] {
-            b'$' => {
-                emit("$")?;
-                i += 2;
-                literal_start = i;
+        let mut named: HashMap<&str, usize> = HashMap::new();
+        for (idx, name) in regex.capture_names().enumerate() {
+            if let Some(n) = name {
+                named.insert(n, idx);
             }
-            b'{' => {
-                if let Some(rel_close) = bytes[i + 2..].iter().position(|&b| b == b'}') {
-                    let key = &replacement[i + 2..i + 2 + rel_close];
-                    let idx = key.parse::<usize>().ok().or_else(|| {
-                        regex
-                            .capture_names()
-                            .enumerate()
-                            .find_map(|(ci, n)| (n == Some(key)).then_some(ci))
-                    });
-                    if let Some(text) = idx.and_then(&mut get_group) {
-                        emit(text)?;
-                    }
-                    i = i + 2 + rel_close + 1;
+        }
+        let lookup = |key: &str| key.parse::<usize>().ok().or_else(|| named.get(key).copied());
+        let bytes = replacement.as_bytes();
+        let mut tokens = Vec::new();
+        let mut i = 0usize;
+        let mut literal_start = 0usize;
+        // Monotonically advancing `}` pointer guarantees strict O(N) even for `"${".repeat(100_000)`.
+        let mut next_close = bytes.iter().position(|&b| b == b'}');
+        while i < bytes.len() {
+            if bytes[i] != b'$' {
+                i += 1;
+                continue;
+            }
+            if i > literal_start {
+                tokens.push(ReplacementToken::Literal(literal_start..i));
+            }
+            if i + 1 >= bytes.len() {
+                tokens.push(ReplacementToken::LiteralDollar);
+                return Self { source, tokens };
+            }
+            match bytes[i + 1] {
+                b'$' => {
+                    tokens.push(ReplacementToken::LiteralDollar);
+                    i += 2;
                     literal_start = i;
-                } else {
-                    emit("$")?;
+                }
+                b'{' => {
+                    while let Some(pos) = next_close
+                        && pos < i + 2
+                    {
+                        next_close =
+                            bytes[pos + 1..].iter().position(|&b| b == b'}').map(|r| pos + 1 + r);
+                    }
+                    if let Some(close_pos) = next_close {
+                        let key = &replacement[i + 2..close_pos];
+                        if let Some(idx) = lookup(key) {
+                            tokens.push(ReplacementToken::Group(idx));
+                        }
+                        i = close_pos + 1;
+                        literal_start = i;
+                    } else {
+                        tokens.push(ReplacementToken::LiteralDollar);
+                        i += 1;
+                        literal_start = i;
+                    }
+                }
+                b if b.is_ascii_alphanumeric() || b == b'_' => {
+                    let start = i + 1;
+                    let mut end = start;
+                    while end < bytes.len()
+                        && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_')
+                    {
+                        end += 1;
+                    }
+                    if let Some(idx) = lookup(&replacement[start..end]) {
+                        tokens.push(ReplacementToken::Group(idx));
+                    }
+                    i = end;
+                    literal_start = i;
+                }
+                _ => {
+                    tokens.push(ReplacementToken::LiteralDollar);
                     i += 1;
                     literal_start = i;
                 }
             }
-            b if b.is_ascii_alphanumeric() || b == b'_' => {
-                let start = i + 1;
-                let mut end = start;
-                while end < bytes.len()
-                    && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_')
-                {
-                    end += 1;
+        }
+        if literal_start < replacement.len() {
+            tokens.push(ReplacementToken::Literal(literal_start..replacement.len()));
+        }
+        Self { source, tokens }
+    }
+
+    fn expand<'a, E>(
+        &'a self,
+        mut get_group: impl FnMut(usize) -> Option<&'a str>,
+        mut emit: impl FnMut(&str) -> Result<(), E>,
+    ) -> Result<(), E> {
+        for tok in &self.tokens {
+            match tok {
+                ReplacementToken::Literal(r) => emit(&self.source[r.clone()])?,
+                ReplacementToken::LiteralDollar => emit("$")?,
+                ReplacementToken::Group(idx) => {
+                    if let Some(text) = get_group(*idx) {
+                        emit(text)?;
+                    }
                 }
-                let key = &replacement[start..end];
-                let idx = key.parse::<usize>().ok().or_else(|| {
-                    regex
-                        .capture_names()
-                        .enumerate()
-                        .find_map(|(ci, n)| (n == Some(key)).then_some(ci))
-                });
-                if let Some(text) = idx.and_then(&mut get_group) {
-                    emit(text)?;
-                }
-                i = end;
-                literal_start = i;
-            }
-            _ => {
-                emit("$")?;
-                i += 1;
-                literal_start = i;
             }
         }
+        Ok(())
     }
-    if literal_start < replacement.len() {
-        emit(&replacement[literal_start..])?;
-    }
-    Ok(())
 }
 
-/// One match captured inside a cropped display window for a line exceeding `MAX_STORED_LINE_BYTES`.
+/// One match indexed inside a cropped display window for a line exceeding `MAX_STORED_LINE_BYTES`.
+/// Capture strings live once per original match on [`SearchLine::match_groups`] (P1 #4).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WindowMatch {
     pub submatch_idx: usize,
     pub local_range: (usize, usize),
-    /// Original-line regex capture groups (each bounded to `MAX_PREVIEW_LINE_BYTES`)
-    /// so cropped previews match the exact captures of the real full-line edit.
-    pub groups: Vec<Option<String>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -479,33 +518,42 @@ impl CompiledQuery {
         (out, false)
     }
 
-    fn expand_caps_capped_preview(
-        &self,
+    pub fn parse_replacement(&self, replacement: &str) -> ParsedReplacement {
+        ParsedReplacement::parse(&self.regex, self.is_regex, replacement)
+    }
+
+    fn expand_parsed_capped_preview(
+        parsed: &ParsedReplacement,
         caps: &regex::Captures<'_>,
-        replacement: &str,
         out: &mut String,
         max_out_bytes: usize,
     ) {
-        let _ = expand_template::<()>(
-            &self.regex,
-            self.is_regex,
-            replacement,
+        let _ = parsed.expand::<()>(
             |idx| caps.get(idx).map(|m| m.as_str()),
             |piece| {
-                push_str_capped_preview(out, piece, max_out_bytes);
-                Ok(())
+                if push_str_capped_preview(out, piece, max_out_bytes) { Ok(()) } else { Err(()) }
             },
         );
     }
 
     /// Compute a bounded after-line and every match's `(before_range, after_range)` in
     /// one linear pass over `line` using sorted `selected_sorted` indices.
-    /// Hard-caps preview output bytes so huge pasted replacements never OOM the GUI.
     pub fn preview_line_all(
         &self,
         line: &str,
         selected_sorted: &[usize],
         replacement: &str,
+        max_matches: usize,
+    ) -> (String, Vec<MatchRangePair>) {
+        let parsed = self.parse_replacement(replacement);
+        self.preview_line_all_parsed(line, selected_sorted, &parsed, max_matches)
+    }
+
+    pub fn preview_line_all_parsed(
+        &self,
+        line: &str,
+        selected_sorted: &[usize],
+        parsed: &ParsedReplacement,
         max_matches: usize,
     ) -> (String, Vec<MatchRangePair>) {
         let max_out = line.len().min(MAX_STORED_LINE_BYTES) + MAX_PREVIEW_LINE_BYTES * 4;
@@ -514,31 +562,33 @@ impl CompiledQuery {
         let (mut cursor, mut sel_pos) = (0usize, 0usize);
         for (idx, caps) in self.regex.captures_iter(line).take(max_matches).enumerate() {
             let Some(m) = caps.get(0) else { continue };
-            push_str_capped_preview(&mut after, &line[cursor..m.start()], max_out);
+            let _ = push_str_capped_preview(&mut after, &line[cursor..m.start()], max_out);
             let out_start = after.len();
             while sel_pos < selected_sorted.len() && selected_sorted[sel_pos] < idx {
                 sel_pos += 1;
             }
             if sel_pos < selected_sorted.len() && selected_sorted[sel_pos] == idx {
                 let cap_here = (out_start + MAX_PREVIEW_LINE_BYTES).min(max_out);
-                self.expand_caps_capped_preview(&caps, replacement, &mut after, cap_here);
+                Self::expand_parsed_capped_preview(parsed, &caps, &mut after, cap_here);
             } else {
-                push_str_capped_preview(&mut after, m.as_str(), max_out);
+                let _ = push_str_capped_preview(&mut after, m.as_str(), max_out);
             }
             ranges.push(((m.start(), m.end()), (out_start, after.len())));
             cursor = m.end();
         }
-        push_str_capped_preview(&mut after, &line[cursor..], max_out);
+        let _ = push_str_capped_preview(&mut after, &line[cursor..], max_out);
         (after, ranges)
     }
 
     /// Preview a pre-cropped long-line window using the original line's captured
-    /// groups and including all neighboring selected matches inside the window (P2 #11).
+    /// groups (stored once per match on `match_groups`) and including neighboring
+    /// selected matches inside the window (P1 #4, P1 #5, P2 #11).
     pub fn preview_cropped_window(
         &self,
         window: &CroppedMatchWindow,
+        match_groups: &[Vec<Option<String>>],
         is_selected: impl Fn(usize) -> bool,
-        replacement: &str,
+        parsed: &ParsedReplacement,
     ) -> LinePreview {
         let max_out = MAX_PREVIEW_LINE_BYTES * 3;
         let mut after = String::with_capacity(window.window_text.len().min(max_out));
@@ -548,22 +598,23 @@ impl CompiledQuery {
         for (pos, wm) in window.matches.iter().enumerate() {
             let s = wm.local_range.0.min(window.window_text.len()).max(cursor);
             let e = wm.local_range.1.min(window.window_text.len()).max(s);
-            push_str_capped_preview(&mut after, &window.window_text[cursor..s], max_out);
+            let _ = push_str_capped_preview(&mut after, &window.window_text[cursor..s], max_out);
             let out_start = after.len();
             if is_selected(wm.submatch_idx) {
                 let cap_here = (out_start + MAX_PREVIEW_LINE_BYTES).min(max_out);
-                let _ = expand_template::<()>(
-                    &self.regex,
-                    self.is_regex,
-                    replacement,
-                    |idx| wm.groups.get(idx).and_then(|g| g.as_deref()),
+                let groups = match_groups.get(wm.submatch_idx).map(Vec::as_slice).unwrap_or(&[]);
+                let _ = parsed.expand::<()>(
+                    |idx| groups.get(idx).and_then(|g| g.as_deref()),
                     |piece| {
-                        push_str_capped_preview(&mut after, piece, cap_here);
-                        Ok(())
+                        if push_str_capped_preview(&mut after, piece, cap_here) {
+                            Ok(())
+                        } else {
+                            Err(())
+                        }
                     },
                 );
             } else {
-                push_str_capped_preview(&mut after, &window.window_text[s..e], max_out);
+                let _ = push_str_capped_preview(&mut after, &window.window_text[s..e], max_out);
             }
             let out_end = after.len();
             if pos == window.focus_pos {
@@ -572,7 +623,7 @@ impl CompiledQuery {
             }
             cursor = e;
         }
-        push_str_capped_preview(&mut after, &window.window_text[cursor..], max_out);
+        let _ = push_str_capped_preview(&mut after, &window.window_text[cursor..], max_out);
         LinePreview {
             before: window.window_text.clone(),
             after,
@@ -646,18 +697,14 @@ impl CompiledQuery {
                 return Err(SkipReason::MatchNoLongerPresent);
             }
         }
+        let parsed = self.parse_replacement(replacement);
         let (mut cursor, mut replaced) = (0usize, 0usize);
         for (idx, caps) in captures.iter().enumerate() {
             let Some(m) = caps.get(0) else { continue };
             sink.push_str(&line[cursor..m.start()])?;
             if target_map.contains_key(&idx) {
-                expand_template(
-                    &self.regex,
-                    self.is_regex,
-                    replacement,
-                    |gi| caps.get(gi).map(|g| g.as_str()),
-                    |piece| sink.push_str(piece),
-                )?;
+                parsed
+                    .expand(|gi| caps.get(gi).map(|g| g.as_str()), |piece| sink.push_str(piece))?;
                 replaced += 1;
             } else {
                 sink.push_str(m.as_str())?;
@@ -680,12 +727,26 @@ fn cap_group_str(s: &str) -> String {
     s[..end].to_owned()
 }
 
+struct CaptureBudget {
+    remaining_slots: usize,
+    remaining_bytes: usize,
+}
+
+impl Default for CaptureBudget {
+    fn default() -> Self {
+        Self { remaining_slots: MAX_TOTAL_CAPTURE_SLOTS, remaining_bytes: MAX_TOTAL_CAPTURE_BYTES }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SearchLine {
     pub line_number: u32,
     pub line_text: String,
     pub line_truncated: bool,
     pub cropped_windows: Vec<CroppedMatchWindow>,
+    /// Original-line capture groups stored ONCE per match (indexed by `submatch_idx`),
+    /// bounded by `MAX_TOTAL_CAPTURE_SLOTS` and `MAX_TOTAL_CAPTURE_BYTES` (P1 #4).
+    pub match_groups: Vec<Vec<Option<String>>>,
     pub submatches: Vec<(usize, usize)>,
 }
 
@@ -706,6 +767,7 @@ impl SearchLine {
             line_text: cropped_text,
             line_truncated: line_text.len() > MAX_STORED_LINE_BYTES,
             cropped_windows: Vec::new(),
+            match_groups: Vec::new(),
             submatches,
         }
     }
@@ -715,6 +777,7 @@ impl SearchLine {
         full_line: &str,
         compiled: &CompiledQuery,
         limit: usize,
+        budget: &mut CaptureBudget,
     ) -> (Self, bool) {
         if full_line.len() <= MAX_STORED_LINE_BYTES {
             let (subs, trunc) = compiled.find_line_matches_bounded(full_line, limit);
@@ -724,15 +787,16 @@ impl SearchLine {
                     line_text: full_line.to_owned(),
                     line_truncated: false,
                     cropped_windows: Vec::new(),
+                    match_groups: Vec::new(),
                     submatches: subs,
                 },
                 trunc,
             );
         }
-        // Long line (> 4 KiB): capture original-line regex groups once off-thread
-        // and build bounded display windows containing neighboring matches (P1 #6, P2 #11).
+        // Long line (> 4 KiB): store capture groups ONCE per match under a global slot/byte
+        // budget and reference them by `submatch_idx` from cropped windows (P1 #4, P2 #11).
         let mut submatches = Vec::new();
-        let mut all_groups: Vec<Vec<Option<String>>> = Vec::new();
+        let mut match_groups: Vec<Vec<Option<String>>> = Vec::new();
         let mut trunc = false;
         for caps in compiled.regex.captures_iter(full_line) {
             if submatches.len() >= limit {
@@ -741,9 +805,30 @@ impl SearchLine {
             }
             let Some(m) = caps.get(0) else { continue };
             submatches.push((m.start(), m.end()));
-            let groups =
-                (0..caps.len()).map(|gi| caps.get(gi).map(|g| cap_group_str(g.as_str()))).collect();
-            all_groups.push(groups);
+            let slots = caps.len();
+            if slots <= budget.remaining_slots && budget.remaining_bytes > 0 {
+                budget.remaining_slots -= slots;
+                let mut groups = Vec::with_capacity(slots);
+                for gi in 0..slots {
+                    if let Some(g) = caps.get(gi)
+                        && budget.remaining_bytes > 0
+                    {
+                        let capped = cap_group_str(g.as_str());
+                        if capped.len() <= budget.remaining_bytes {
+                            budget.remaining_bytes -= capped.len();
+                            groups.push(Some(capped));
+                        } else {
+                            budget.remaining_bytes = 0;
+                            groups.push(None);
+                        }
+                    } else {
+                        groups.push(None);
+                    }
+                }
+                match_groups.push(groups);
+            } else {
+                match_groups.push(Vec::new());
+            }
         }
         if submatches.is_empty() {
             return (
@@ -752,6 +837,7 @@ impl SearchLine {
                     line_text: String::new(),
                     line_truncated: true,
                     cropped_windows: Vec::new(),
+                    match_groups: Vec::new(),
                     submatches,
                 },
                 false,
@@ -786,11 +872,7 @@ impl SearchLine {
                 if other_idx == idx {
                     focus_pos = win_matches.len();
                 }
-                win_matches.push(WindowMatch {
-                    submatch_idx: other_idx,
-                    local_range: (ls, le),
-                    groups: all_groups[other_idx].clone(),
-                });
+                win_matches.push(WindowMatch { submatch_idx: other_idx, local_range: (ls, le) });
             }
             cropped_windows.push(CroppedMatchWindow {
                 window_text,
@@ -804,6 +886,7 @@ impl SearchLine {
                 line_text: first_crop,
                 line_truncated: true,
                 cropped_windows,
+                match_groups,
                 submatches,
             },
             trunc,
@@ -929,6 +1012,7 @@ pub fn search_with_snapshots(
 
     let (mut groups, mut seen_canon) = (Vec::new(), HashSet::new());
     let (mut total_lines, mut total_occurrences) = (0usize, 0usize);
+    let mut capture_budget = CaptureBudget::default();
 
     // 1. Scan open unsaved buffers directly.
     let mut dirty_sorted: Vec<(&PathBuf, &String)> = dirty_buffers.iter().collect();
@@ -957,6 +1041,7 @@ pub fn search_with_snapshots(
                 split.text,
                 &compiled,
                 MAX_MATCHES_PER_LINE.min(remaining_occ),
+                &mut capture_budget,
             );
             if line.submatches.is_empty() {
                 continue;
@@ -1071,6 +1156,7 @@ pub fn search_with_snapshots(
                 split.text,
                 &compiled,
                 MAX_MATCHES_PER_LINE.min(remaining_occ),
+                &mut capture_budget,
             );
             if line.submatches.is_empty() {
                 continue;
@@ -1140,6 +1226,12 @@ pub struct ReplaceOptions<'a> {
     /// Optional test hook invoked at internal swap/rollback stages inside commit.
     #[cfg(test)]
     pub commit_stage_hook: Option<CommitStageHook<'a>>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static SIMULATE_CRASH_AFTER_SWAP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static SIMULATE_CRASH_AFTER_SWAP_HIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
@@ -1340,6 +1432,11 @@ pub struct ReplaceBackupFile {
     pub after_dev: u64,
     #[serde(default)]
     pub after_ino: u64,
+    /// Staging subdirectory name inside the target's parent directory recorded in
+    /// `Prepared` so crash recovery between `RENAME_SWAP` and verification can
+    /// inspect and restore the actual displaced inode (P1 #3).
+    #[serde(default)]
+    pub stage_dir: String,
     pub mode: u32,
     pub matches_replaced: usize,
 }
@@ -1425,16 +1522,19 @@ fn replace_one_disk_file(
     }
 
     // Phase 1: Stage replacement inside a private 0700 staging dir FIRST so we know the
-    // real `(staged_dev, staged_ino)` before writing the durable Prepared journal entry (P1 #3).
+    // real `(staged_dev, staged_ino)` and `stage_dir_name` before writing `Prepared` (P1 #3).
     let staged =
         unix_io::stage_in_parent(&parent_fd, &file_c, &new_bytes, &after_sha256, &stat, stat.mode)?;
     let staged_id = staged.staged_id;
+    let stage_dir_for_journal = staged.stage_dir_name.clone();
 
     // Write backup blob and durable write-ahead journal entry with real staged identity BEFORE swap.
     let mut prepared_backup: Option<ReplaceBackupFile> = None;
+    let mut displaced_name: Option<String> = None;
     if let Some(bk) = backup.as_mut() {
-        let blob_name = format!("{}.orig", bk.next_blob_idx);
+        let blob_idx = bk.next_blob_idx;
         bk.next_blob_idx += 1;
+        let blob_name = format!("{blob_idx}.orig");
         let dir_fd = bk.ensure_started()?;
         unix_io::write_private_in_dir(dir_fd, &blob_name, &orig_bytes)?;
         let record = ReplaceBackupFile {
@@ -1446,6 +1546,7 @@ fn replace_one_disk_file(
             before_ino: stat.ino,
             after_dev: staged_id.dev,
             after_ino: staged_id.ino,
+            stage_dir: stage_dir_for_journal,
             mode: stat.mode,
             matches_replaced: replaced_count,
         };
@@ -1454,6 +1555,7 @@ fn replace_one_disk_file(
         line.push(b'\n');
         unix_io::append_private_in_dir(dir_fd, "journal.jsonl", &line)?;
         prepared_backup = Some(record);
+        displaced_name = Some(format!("{blob_idx}.displaced"));
     }
 
     #[cfg(test)]
@@ -1464,6 +1566,8 @@ fn replace_one_disk_file(
     let abort_check = || options.should_abort_for_editor.is_some_and(|f| f(&canon));
     #[cfg(test)]
     let stage_hook = options.commit_stage_hook;
+    let retention_target =
+        backup.as_ref().and_then(|bk| bk.batch_fd.as_ref()).zip(displaced_name.as_deref());
     let committed_id = staged.publish(
         root_fd,
         canon_worktree,
@@ -1474,6 +1578,7 @@ fn replace_one_disk_file(
         &before_sha256,
         options.max_file_bytes,
         &abort_check,
+        retention_target,
         #[cfg(test)]
         stage_hook.map(|h| (h, canon.as_path())),
     )?;
@@ -1481,6 +1586,7 @@ fn replace_one_disk_file(
     if let (Some(bk), Some(mut rec)) = (backup.as_mut(), prepared_backup) {
         rec.after_dev = committed_id.dev;
         rec.after_ino = committed_id.ino;
+        rec.stage_dir.clear();
         if let Some(dir_fd) = bk.batch_fd.as_ref() {
             let mut line = serde_json::to_vec(&JournalEntry::Committed {
                 relative_path: rec.relative_path.clone(),
@@ -1636,6 +1742,12 @@ pub fn apply_replace_with_progress(
     if let (Some(backup_root), Some(bk)) = (options.backup_dir, active_backup)
         && let Some(dir_fd) = bk.batch_fd
     {
+        #[cfg(test)]
+        if SIMULATE_CRASH_AFTER_SWAP_HIT.with(|f| f.replace(false)) {
+            // Keep journal-only batch dir on disk without manifest, mirroring an abrupt crash.
+            summary.backup_id = Some(batch_id);
+            return summary;
+        }
         let files = bk.files;
         if files.is_empty() {
             if let Some(root_fd) = &backup_root_fd
@@ -1723,6 +1835,7 @@ fn load_or_recover_manifest(
                 if let Some(f) = by_rel.get_mut(&relative_path) {
                     f.after_dev = after_dev;
                     f.after_ino = after_ino;
+                    f.stage_dir.clear();
                 }
             }
         }
@@ -1794,7 +1907,7 @@ fn load_undo_journal(batch_fd: &unix_io::OwnedDirFd) -> HashMap<String, Vec<(u64
 }
 
 /// Propagate a verified Tempest-created identity transition (`old_id -> new_id`)
-/// to any earlier un-restored batch for the same worktree so chained Undo succeeds cleanly (P2 #9).
+/// to any earlier un-restored batch for the same worktree so chained Undo succeeds cleanly (P2 #6).
 fn propagate_chained_undo_identity(
     backup_root_fd: &unix_io::OwnedDirFd,
     current_batch_id: &str,
@@ -1803,10 +1916,10 @@ fn propagate_chained_undo_identity(
     expected_sha: &str,
     old_id: (u64, u64),
     new_id: (u64, u64),
-) {
+) -> Result<(), SkipReason> {
     let ((old_dev, old_ino), (new_dev, new_ino)) = (old_id, new_id);
     if old_dev == 0 || new_dev == 0 {
-        return;
+        return Ok(());
     }
     for name in unix_io::list_dir_names(backup_root_fd) {
         if name == current_batch_id || !is_tempest_batch_id(&name) {
@@ -1839,14 +1952,28 @@ fn propagate_chained_undo_identity(
                 updated = true;
             }
         }
-        if updated && let Ok(json) = serde_json::to_vec_pretty(&m) {
-            let _ = unix_io::write_private_in_dir_atomic(&other_fd, "manifest.json", &json);
+        if updated {
+            let json =
+                serde_json::to_vec_pretty(&m).map_err(|e| SkipReason::IoError(e.to_string()))?;
+            unix_io::write_private_in_dir_atomic(&other_fd, "manifest.json", &json)?;
         }
     }
+    Ok(())
 }
 
 enum UndoFileOutcome {
-    Restored { canon: PathBuf, new_dev: u64, new_ino: u64 },
+    Restored {
+        canon: PathBuf,
+        new_dev: u64,
+        new_ino: u64,
+    },
+    /// Prior interrupted Undo already swapped in the journaled restored inode; replay
+    /// chained-undo identity propagation cleanly on restart (P2 #6).
+    AlreadyRestored {
+        new_dev: u64,
+        new_ino: u64,
+    },
+    /// Interrupted Replace never published to disk (original inode still on disk).
     AlreadyOriginal,
 }
 
@@ -1861,6 +1988,8 @@ fn undo_one_disk_file(
     dirty_paths: &HashSet<PathBuf>,
     should_abort_for_editor: Option<&(dyn Fn(&Path) -> bool + Send + Sync)>,
     max_file_bytes: u64,
+    displaced_name: &str,
+    #[cfg(test)] undo_stage_hook: Option<CommitStageHook<'_>>,
 ) -> Result<UndoFileOutcome, SkipReason> {
     let rel_path = PathBuf::from(&file.relative_path);
     if !is_safe_relative_path(&rel_path) || is_protected_vcs_relative(&rel_path) {
@@ -1874,6 +2003,33 @@ fn undo_one_disk_file(
     }
     // Walk strictly with O_NOFOLLOW from pinned root_fd so a replaced symlink is refused.
     let (parent_fd, file_c) = unix_io::open_parent_dir_from_root(root_fd, &rel_path)?;
+
+    // P1 #3: If recovering an interrupted Replace whose staging directory still exists
+    // in `parent_fd`, reconcile BOTH sides of the interrupted exchange before falling
+    // back to the older `0.orig` blob so a concurrent pre-swap save is never overwritten!
+    if is_recovered_journal
+        && !file.stage_dir.is_empty()
+        && let Some(reconciled) = unix_io::reconcile_interrupted_stage(
+            root_fd,
+            canon_worktree,
+            &rel_path,
+            &parent_fd,
+            &file_c,
+            &file.stage_dir,
+            file,
+            max_file_bytes,
+        )?
+    {
+        return Ok(match reconciled {
+            unix_io::ReconciledStage::RestoredFromStage { new_dev, new_ino } => {
+                UndoFileOutcome::Restored { canon: canon_target, new_dev, new_ino }
+            }
+            unix_io::ReconciledStage::SwapNeverOccurredOriginalOnDisk => {
+                UndoFileOutcome::AlreadyOriginal
+            }
+        });
+    }
+
     let (current_bytes, current_stat) =
         unix_io::read_in_parent(&parent_fd, &file_c, max_file_bytes)?;
     let current_sha = sha256_hex(&current_bytes);
@@ -1884,7 +2040,10 @@ fn undo_one_disk_file(
             && prior_undo_inodes
                 .is_some_and(|ids| ids.contains(&(current_stat.dev, current_stat.ino)))
         {
-            return Ok(UndoFileOutcome::AlreadyOriginal);
+            return Ok(UndoFileOutcome::AlreadyRestored {
+                new_dev: current_stat.dev,
+                new_ino: current_stat.ino,
+            });
         }
         // 2. Interrupted Replace journal whose swap never occurred: disk still has original
         //    bytes AND (when recorded) the original pre-replace inode.
@@ -1946,8 +2105,9 @@ fn undo_one_disk_file(
         &current_sha,
         max_file_bytes,
         &abort_check,
+        Some((batch_fd, displaced_name)),
         #[cfg(test)]
-        None,
+        undo_stage_hook.map(|h| (h, canon_target.as_path())),
     )?;
 
     let mut cline = serde_json::to_vec(&UndoJournalEntry::Committed {
@@ -1973,6 +2133,30 @@ pub fn undo_replace_batch(
     should_abort_for_editor: Option<&(dyn Fn(&Path) -> bool + Send + Sync)>,
     cancel: Option<&AtomicBool>,
     on_progress: &mut dyn FnMut(ReplaceProgress),
+) -> UndoSummary {
+    undo_replace_batch_inner(
+        backup_dir,
+        batch_id,
+        worktree,
+        dirty_paths,
+        should_abort_for_editor,
+        cancel,
+        on_progress,
+        #[cfg(test)]
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn undo_replace_batch_inner(
+    backup_dir: &Path,
+    batch_id: &str,
+    worktree: &Path,
+    dirty_paths: &HashSet<PathBuf>,
+    should_abort_for_editor: Option<&(dyn Fn(&Path) -> bool + Send + Sync)>,
+    cancel: Option<&AtomicBool>,
+    on_progress: &mut dyn FnMut(ReplaceProgress),
+    #[cfg(test)] undo_stage_hook: Option<CommitStageHook<'_>>,
 ) -> UndoSummary {
     let mut summary = UndoSummary::default();
     let fail = |msg: String| UndoSummary { error: Some(msg), ..Default::default() };
@@ -2031,6 +2215,7 @@ pub fn undo_replace_batch(
             total_files,
             current_file: file.relative_path.clone(),
         });
+        let displaced_name = format!("undo-{idx}-{}.displaced", now_unix_ms());
         match undo_one_disk_file(
             file,
             &canon_worktree,
@@ -2041,11 +2226,14 @@ pub fn undo_replace_batch(
             dirty_paths,
             should_abort_for_editor,
             MAX_REPLACE_FILE_BYTES,
+            &displaced_name,
+            #[cfg(test)]
+            undo_stage_hook,
         ) {
             Ok(UndoFileOutcome::Restored { canon, new_dev, new_ino }) => {
                 manifest.restored_paths.insert(file.relative_path.clone());
                 summary.restored_files.push(canon);
-                propagate_chained_undo_identity(
+                if let Err(reason) = propagate_chained_undo_identity(
                     &backup_root_fd,
                     batch_id,
                     &manifest.worktree,
@@ -2053,7 +2241,25 @@ pub fn undo_replace_batch(
                     &file.original_sha256,
                     (file.before_dev, file.before_ino),
                     (new_dev, new_ino),
-                );
+                ) {
+                    summary.error =
+                        Some(format!("Failed to update earlier undo history: {reason}"));
+                }
+            }
+            Ok(UndoFileOutcome::AlreadyRestored { new_dev, new_ino }) => {
+                manifest.restored_paths.insert(file.relative_path.clone());
+                if let Err(reason) = propagate_chained_undo_identity(
+                    &backup_root_fd,
+                    batch_id,
+                    &manifest.worktree,
+                    &file.relative_path,
+                    &file.original_sha256,
+                    (file.before_dev, file.before_ino),
+                    (new_dev, new_ino),
+                ) {
+                    summary.error =
+                        Some(format!("Failed to update earlier undo history: {reason}"));
+                }
             }
             Ok(UndoFileOutcome::AlreadyOriginal) => {
                 manifest.restored_paths.insert(file.relative_path.clone());
@@ -2327,24 +2533,25 @@ mod unix_io {
         }
     }
 
-    /// Preserve all extended attributes (including macOS resource forks, Finder tags,
-    /// quarantine, and user xattrs) from `src_fd` onto `dst_fd`. Fails closed if
-    /// attributes cannot be read/copied or exceed `MAX_XATTR_TOTAL_BYTES` (P1 #4).
-    fn copy_xattrs(src_fd: RawFd, dst_fd: RawFd) -> Result<(), SkipReason> {
+    type XattrList = Vec<(Vec<u8>, Vec<u8>)>;
+
+    /// Read all extended attributes from `fd` into a deterministically sorted list
+    /// of `(name, value)` pairs. Fails closed on error or if total bytes exceed limit (P1 #1, #4).
+    fn read_xattrs_sorted(fd: RawFd) -> Result<XattrList, SkipReason> {
         #[cfg(target_os = "macos")]
         unsafe {
-            let list_len = libc::flistxattr(src_fd, std::ptr::null_mut(), 0, 0);
+            let list_len = libc::flistxattr(fd, std::ptr::null_mut(), 0, 0);
             if list_len < 0 {
                 let err = io::Error::last_os_error();
                 return match err.raw_os_error() {
-                    Some(libc::ENOTSUP | libc::EOPNOTSUPP) => Ok(()),
+                    Some(libc::ENOTSUP | libc::EOPNOTSUPP) => Ok(Vec::new()),
                     _ => Err(SkipReason::UnsupportedPermissions(format!(
                         "cannot inspect extended attributes: {err}"
                     ))),
                 };
             }
             if list_len == 0 {
-                return Ok(());
+                return Ok(Vec::new());
             }
             if list_len as usize > MAX_XATTR_TOTAL_BYTES {
                 return Err(SkipReason::UnsupportedPermissions(
@@ -2353,7 +2560,7 @@ mod unix_io {
             }
             let mut name_buf = vec![0u8; list_len as usize];
             let got = libc::flistxattr(
-                src_fd,
+                fd,
                 name_buf.as_mut_ptr().cast::<libc::c_char>(),
                 name_buf.len(),
                 0,
@@ -2365,13 +2572,13 @@ mod unix_io {
                 )));
             }
             name_buf.truncate(got as usize);
+            let mut out = Vec::new();
             let mut total_bytes = 0usize;
             for raw_name in name_buf.split(|&b| b == 0).filter(|s| !s.is_empty()) {
                 let name_c = CString::new(raw_name).map_err(|_| {
                     SkipReason::UnsupportedPermissions("invalid extended attribute name".into())
                 })?;
-                let val_len =
-                    libc::fgetxattr(src_fd, name_c.as_ptr(), std::ptr::null_mut(), 0, 0, 0);
+                let val_len = libc::fgetxattr(fd, name_c.as_ptr(), std::ptr::null_mut(), 0, 0, 0);
                 if val_len < 0 {
                     return Err(SkipReason::UnsupportedPermissions(format!(
                         "cannot read extended attribute: {}",
@@ -2388,7 +2595,7 @@ mod unix_io {
                 let mut val = vec![0u8; vlen];
                 if vlen > 0 {
                     let read_len = libc::fgetxattr(
-                        src_fd,
+                        fd,
                         name_c.as_ptr(),
                         val.as_mut_ptr().cast::<libc::c_void>(),
                         vlen,
@@ -2403,6 +2610,25 @@ mod unix_io {
                     }
                     val.truncate(read_len as usize);
                 }
+                out.push((raw_name.to_vec(), val));
+            }
+            out.sort_by(|a, b| a.0.cmp(&b.0));
+            Ok(out)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = fd;
+            Ok(Vec::new())
+        }
+    }
+
+    fn write_xattrs(dst_fd: RawFd, xattrs: &[(Vec<u8>, Vec<u8>)]) -> Result<(), SkipReason> {
+        #[cfg(target_os = "macos")]
+        unsafe {
+            for (raw_name, val) in xattrs {
+                let name_c = CString::new(raw_name.as_slice()).map_err(|_| {
+                    SkipReason::UnsupportedPermissions("invalid extended attribute name".into())
+                })?;
                 if libc::fsetxattr(
                     dst_fd,
                     name_c.as_ptr(),
@@ -2422,7 +2648,7 @@ mod unix_io {
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = (src_fd, dst_fd);
+            let _ = (dst_fd, xattrs);
             Ok(())
         }
     }
@@ -2537,15 +2763,24 @@ mod unix_io {
         unsafe { libc::flock(dir_fd.raw(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
     }
 
+    /// Enumerate directory entry names using a fresh independent open file description
+    /// (`openat(dir_fd, ".")`) so repeated scans never share or exhaust a directory offset (P2 #6).
     pub(super) fn list_dir_names(dir_fd: &OwnedDirFd) -> Vec<String> {
-        let dup = unsafe { libc::fcntl(dir_fd.raw(), libc::F_DUPFD_CLOEXEC, 0) };
-        if dup < 0 {
+        let Ok(dot) = cstr_str(".") else { return Vec::new() };
+        let fd = unsafe {
+            libc::openat(
+                dir_fd.raw(),
+                dot.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
             return Vec::new();
         }
-        let dirp = unsafe { libc::fdopendir(dup) };
+        let dirp = unsafe { libc::fdopendir(fd) };
         if dirp.is_null() {
             unsafe {
-                libc::close(dup);
+                libc::close(fd);
             }
             return Vec::new();
         }
@@ -2676,15 +2911,165 @@ mod unix_io {
         }
     }
 
+    /// Authenticate a displaced entry on ONE opened FD: verifies identity, data-fork
+    /// SHA-256, absence of extended ACLs, AND exact equality of xattrs/resource forks (P1 #1).
+    fn entry_matches_displaced_full(
+        dir_fd: &OwnedDirFd,
+        name_c: &CString,
+        expected: &FileIdentity,
+        expected_sha256: &str,
+        expected_xattrs: &[(Vec<u8>, Vec<u8>)],
+        max_bytes: u64,
+    ) -> bool {
+        let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+        let Ok(owned) = openat_fd(dir_fd.raw(), name_c, flags) else { return false };
+        let raw = owned.as_raw_fd();
+        let Ok(id) = fstat_identity(raw) else { return false };
+        if !id.same_post_swap_identity(expected) || id.size > max_bytes {
+            return false;
+        }
+        if verify_no_extended_acl(raw, "displaced file").is_err() {
+            return false;
+        }
+        match read_xattrs_sorted(raw) {
+            Ok(actual_xattrs) if actual_xattrs == expected_xattrs => {}
+            _ => return false,
+        }
+        let mut bytes = Vec::with_capacity((id.size as usize).min(1024 * 1024));
+        if fs::File::from(owned).take(max_bytes + 1).read_to_end(&mut bytes).is_err() {
+            return false;
+        }
+        if bytes.len() as u64 > max_bytes {
+            return false;
+        }
+        sha256_hex(&bytes) == expected_sha256
+    }
+
+    pub(super) enum ReconciledStage {
+        RestoredFromStage { new_dev: u64, new_ino: u64 },
+        SwapNeverOccurredOriginalOnDisk,
+    }
+
+    /// Reconcile an interrupted Replace whose staging directory still exists in `parent_fd`
+    /// (e.g., crash immediately after `RENAME_SWAP` before verification/rollback) (P1 #3).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn reconcile_interrupted_stage(
+        root_fd: &OwnedDirFd,
+        canon_worktree: &Path,
+        rel_path: &Path,
+        parent_fd: &OwnedDirFd,
+        file_c: &CString,
+        stage_dir_name: &str,
+        file: &ReplaceBackupFile,
+        max_bytes: u64,
+    ) -> Result<Option<ReconciledStage>, SkipReason> {
+        if !stage_dir_name.starts_with(".tempest-replace-stage.")
+            || stage_dir_name.contains('/')
+            || stage_dir_name.contains('\0')
+        {
+            return Ok(None);
+        }
+        let Ok(stage_dir_fd) = open_private_subdir(parent_fd, stage_dir_name, false) else {
+            return Ok(None);
+        };
+        let stage_dir_c = cstr_str(stage_dir_name)?;
+        let staged_name_c = cstr_str("staged")?;
+        let Ok((staged_bytes, staged_stat)) =
+            read_in_parent(&stage_dir_fd, &staged_name_c, max_bytes)
+        else {
+            return Ok(None);
+        };
+        let staged_sha = sha256_hex(&staged_bytes);
+        let (cur_bytes, cur_stat) = read_in_parent(parent_fd, file_c, max_bytes)?;
+        let cur_sha = sha256_hex(&cur_bytes);
+
+        // Case A: Swap never occurred (`stage_dir/staged` still holds Tempest's staged inode).
+        if file.after_dev != 0
+            && (staged_stat.dev, staged_stat.ino) == (file.after_dev, file.after_ino)
+        {
+            if staged_sha == file.after_sha256 {
+                unsafe {
+                    let _ = libc::unlinkat(stage_dir_fd.raw(), staged_name_c.as_ptr(), 0);
+                    let _ =
+                        libc::unlinkat(parent_fd.raw(), stage_dir_c.as_ptr(), libc::AT_REMOVEDIR);
+                }
+            }
+            if cur_sha == file.original_sha256
+                && (file.before_dev == 0
+                    || (cur_stat.dev, cur_stat.ino) == (file.before_dev, file.before_ino))
+            {
+                return Ok(Some(ReconciledStage::SwapNeverOccurredOriginalOnDisk));
+            }
+            return Err(SkipReason::ChangedSinceReplace);
+        }
+
+        // Case B: Crash happened AFTER `RENAME_SWAP` before verification/rollback!
+        // `file_c` holds Tempest's staged inode, while `stage_dir/staged` holds the ACTUAL
+        // displaced pre-swap file (either the original OR a concurrent pre-swap atomic save!).
+        if file.after_dev != 0
+            && (cur_stat.dev, cur_stat.ino) == (file.after_dev, file.after_ino)
+            && cur_sha == file.after_sha256
+        {
+            verify_parent_bound(root_fd, canon_worktree, rel_path, parent_fd)?;
+            #[cfg(target_os = "macos")]
+            {
+                if unsafe {
+                    renameatx_np(
+                        stage_dir_fd.raw(),
+                        staged_name_c.as_ptr(),
+                        parent_fd.raw(),
+                        file_c.as_ptr(),
+                        RENAME_SWAP,
+                    )
+                } != 0
+                {
+                    return Err(map_open_error(io::Error::last_os_error()));
+                }
+                // Authenticate that our staged replacement landed back at `stage_dir/staged`
+                // before retiring it; preserve if anything else landed there!
+                let retired_is_ours = entry_matches_identity_and_hash(
+                    &stage_dir_fd,
+                    &staged_name_c,
+                    &cur_stat,
+                    &file.after_sha256,
+                    max_bytes,
+                );
+                if !retired_is_ours {
+                    return Err(SkipReason::ConflictPreserved(format!("{stage_dir_name}/staged")));
+                }
+                unsafe {
+                    let _ = libc::unlinkat(stage_dir_fd.raw(), staged_name_c.as_ptr(), 0);
+                    let _ =
+                        libc::unlinkat(parent_fd.raw(), stage_dir_c.as_ptr(), libc::AT_REMOVEDIR);
+                    let _ = libc::fsync(parent_fd.raw());
+                }
+                return Ok(Some(ReconciledStage::RestoredFromStage {
+                    new_dev: staged_stat.dev,
+                    new_ino: staged_stat.ino,
+                }));
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = (stage_dir_c, staged_stat);
+                return Err(SkipReason::ConflictPreserved(format!("{stage_dir_name}/staged")));
+            }
+        }
+
+        // Destination was modified independently while a displaced version sits in `stage_dir`:
+        // preserve `stage_dir/staged` untouched and report conflict!
+        Err(SkipReason::ConflictPreserved(format!("{stage_dir_name}/staged")))
+    }
+
     /// Prepared replacement staged inside a private `0700` staging directory with
-    /// known `(staged_dev, staged_ino)` before journaling or swapping (P1 #1, #3, #4, #5).
+    /// known `(staged_dev, staged_ino)` and captured xattrs before journaling or swapping.
     pub(super) struct StagedCommit<'a> {
         parent_fd: &'a OwnedDirFd,
-        stage_dir_name: String,
+        pub(super) stage_dir_name: String,
         stage_dir_c: CString,
         stage_dir_fd: OwnedDirFd,
         staged_name_c: CString,
         pub(super) staged_id: FileIdentity,
+        staged_xattrs: Vec<(Vec<u8>, Vec<u8>)>,
         after_sha256: String,
         cleaned: bool,
     }
@@ -2783,12 +3168,13 @@ mod unix_io {
         }
         let tmp_owned = unsafe { OwnedFd::from_raw_fd(tmp_raw_fd) };
 
-        let setup = (|| -> Result<FileIdentity, SkipReason> {
+        let setup = (|| -> Result<(FileIdentity, XattrList), SkipReason> {
             let mut tmp_file = fs::File::from(tmp_owned);
             tmp_file.write_all(bytes).map_err(|e| SkipReason::IoError(e.to_string()))?;
             let tmp_raw = tmp_file.as_raw_fd();
-            // Copy all extended attributes (resource forks, Finder tags, user xattrs) from target FD.
-            copy_xattrs(target_fd.as_raw_fd(), tmp_raw)?;
+            // Capture and copy all extended attributes (resource forks, Finder tags, user xattrs).
+            let xattrs = read_xattrs_sorted(target_fd.as_raw_fd())?;
+            write_xattrs(tmp_raw, &xattrs)?;
             let tmp_stat_pre = fstat_identity(tmp_raw)?;
             if tmp_stat_pre.gid != expected.gid
                 && unsafe { libc::fchown(tmp_raw, u32::MAX, expected.gid) } != 0
@@ -2808,18 +3194,19 @@ mod unix_io {
             if !name_id.same_pre_swap_identity(&tmp_id) {
                 return Err(SkipReason::FileChangedSinceSearch);
             }
-            Ok(tmp_id)
+            Ok((tmp_id, xattrs))
         })();
         drop(target_fd);
 
         match setup {
-            Ok(staged_id) => Ok(StagedCommit {
+            Ok((staged_id, staged_xattrs)) => Ok(StagedCommit {
                 parent_fd,
                 stage_dir_name,
                 stage_dir_c,
                 stage_dir_fd,
                 staged_name_c,
                 staged_id,
+                staged_xattrs,
                 after_sha256: after_sha256.to_owned(),
                 cleaned: false,
             }),
@@ -2836,8 +3223,10 @@ mod unix_io {
 
     impl StagedCommit<'_> {
         /// Phase 2 of commit: re-verify parent binding, swap from private staging dir,
-        /// authenticate both displaced and published entries, and roll back safely
-        /// without ever unlinking an unauthenticated concurrent save (P1 #1, #2).
+        /// authenticate both displaced (including xattrs/resource fork/ACL) and published
+        /// entries, retain the live displaced inode in private batch storage when available
+        /// so open-FD writers never flush to an unlinked file, and never return silent Ok on
+        /// final conflict (P1 #1, #2, #3).
         #[allow(clippy::too_many_arguments)]
         pub(super) fn publish(
             mut self,
@@ -2850,6 +3239,7 @@ mod unix_io {
             expected_sha256: &str,
             max_bytes: u64,
             should_abort_for_editor: &dyn Fn() -> bool,
+            displaced_retention: Option<(&OwnedDirFd, &str)>,
             #[cfg(test)] stage_hook: Option<(CommitStageHook<'_>, &Path)>,
         ) -> Result<FileIdentity, SkipReason> {
             verify_parent_bound(root_fd, canon_worktree, rel_path, parent_fd)?;
@@ -2884,15 +3274,24 @@ mod unix_io {
                 }
 
                 #[cfg(test)]
+                if SIMULATE_CRASH_AFTER_SWAP.with(|f| f.replace(false)) {
+                    // Simulate abrupt process stop right after `RENAME_SWAP` before verification/rollback.
+                    SIMULATE_CRASH_AFTER_SWAP_HIT.with(|f| f.set(true));
+                    self.cleaned = true;
+                    return Err(SkipReason::IoError("simulated crash after swap".into()));
+                }
+
+                #[cfg(test)]
                 if let Some((hook, path)) = stage_hook {
                     hook(CommitHookStage::AfterSwapBeforeVerify, path);
                 }
 
-                let displaced_ok = entry_matches_identity_and_hash(
+                let displaced_ok = entry_matches_displaced_full(
                     &self.stage_dir_fd,
                     &self.staged_name_c,
                     expected,
                     expected_sha256,
+                    &self.staged_xattrs,
                     max_bytes,
                 );
                 let target_is_ours = entry_matches_identity_and_hash(
@@ -2907,10 +3306,46 @@ mod unix_io {
                 let editor_aborted = should_abort_for_editor();
 
                 if displaced_ok && target_is_ours && parent_bound_ok && !editor_aborted {
-                    // Authenticate displaced entry inside private 0700 staging dir before retirement.
-                    if fstatat_identity(self.stage_dir_fd.raw(), &self.staged_name_c)
-                        .is_ok_and(|id| id.same_post_swap_identity(expected))
+                    // Preserve the live displaced inode inside private 0700 batch storage so
+                    // any writer holding an open FD to the original inode flushes to a linked
+                    // file through retention rather than an unlinked ghost inode (P1 #2).
+                    let moved_to_batch = if let Some((batch_fd, disp_name)) = displaced_retention
+                        && let Ok(disp_c) = cstr_str(disp_name)
                     {
+                        unsafe {
+                            libc::renameat(
+                                self.stage_dir_fd.raw(),
+                                self.staged_name_c.as_ptr(),
+                                batch_fd.raw(),
+                                disp_c.as_ptr(),
+                            ) == 0
+                        }
+                    } else {
+                        false
+                    };
+                    if moved_to_batch {
+                        unsafe {
+                            let _ = libc::unlinkat(
+                                parent_fd.raw(),
+                                self.stage_dir_c.as_ptr(),
+                                libc::AT_REMOVEDIR,
+                            );
+                            let _ = libc::fsync(parent_fd.raw());
+                        }
+                        self.cleaned = true;
+                        return Ok(self.staged_id);
+                    }
+                    // Fallback (cross-device EXDEV or no backup dir): re-authenticate on a
+                    // fresh FD before unlinking; if a concurrent write landed in the gap,
+                    // NEVER return silent Ok — fall through into conflict/rollback!
+                    if entry_matches_displaced_full(
+                        &self.stage_dir_fd,
+                        &self.staged_name_c,
+                        expected,
+                        expected_sha256,
+                        &self.staged_xattrs,
+                        max_bytes,
+                    ) {
                         unsafe {
                             let _ = libc::unlinkat(
                                 self.stage_dir_fd.raw(),
@@ -2922,13 +3357,11 @@ mod unix_io {
                                 self.stage_dir_c.as_ptr(),
                                 libc::AT_REMOVEDIR,
                             );
+                            let _ = libc::fsync(parent_fd.raw());
                         }
+                        self.cleaned = true;
+                        return Ok(self.staged_id);
                     }
-                    unsafe {
-                        let _ = libc::fsync(parent_fd.raw());
-                    }
-                    self.cleaned = true;
-                    return Ok(self.staged_id);
                 }
 
                 // Conflict / rollback path: NEVER unlink unauthenticated data!
@@ -2994,25 +3427,46 @@ mod unix_io {
                     }
                 } else if displaced_ok {
                     // Target was overwritten by a newer concurrent save while displaced is only
-                    // the obsolete original: keep the newer save and retire the obsolete original.
-                    if fstatat_identity(self.stage_dir_fd.raw(), &self.staged_name_c)
-                        .is_ok_and(|id| id.same_post_swap_identity(expected))
-                    {
+                    // the obsolete original: keep the newer save and retire/preserve the original.
+                    if entry_matches_displaced_full(
+                        &self.stage_dir_fd,
+                        &self.staged_name_c,
+                        expected,
+                        expected_sha256,
+                        &self.staged_xattrs,
+                        max_bytes,
+                    ) {
+                        let moved = if let Some((batch_fd, disp_name)) = displaced_retention
+                            && let Ok(disp_c) = cstr_str(disp_name)
+                        {
+                            unsafe {
+                                libc::renameat(
+                                    self.stage_dir_fd.raw(),
+                                    self.staged_name_c.as_ptr(),
+                                    batch_fd.raw(),
+                                    disp_c.as_ptr(),
+                                ) == 0
+                            }
+                        } else {
+                            false
+                        };
                         unsafe {
-                            let _ = libc::unlinkat(
-                                self.stage_dir_fd.raw(),
-                                self.staged_name_c.as_ptr(),
-                                0,
-                            );
+                            if !moved {
+                                let _ = libc::unlinkat(
+                                    self.stage_dir_fd.raw(),
+                                    self.staged_name_c.as_ptr(),
+                                    0,
+                                );
+                            }
                             let _ = libc::unlinkat(
                                 parent_fd.raw(),
                                 self.stage_dir_c.as_ptr(),
                                 libc::AT_REMOVEDIR,
                             );
                         }
+                        self.cleaned = true;
+                        return Err(SkipReason::FileChangedSinceSearch);
                     }
-                    self.cleaned = true;
-                    return Err(SkipReason::FileChangedSinceSearch);
                 }
 
                 // Both target and staged entry are ambiguous/concurrent saves: preserve staged copy!
@@ -3022,7 +3476,7 @@ mod unix_io {
 
             #[cfg(not(target_os = "macos"))]
             {
-                let _ = (expected_sha256, max_bytes);
+                let _ = (expected_sha256, max_bytes, displaced_retention);
                 if should_abort_for_editor() {
                     return Err(SkipReason::EditorBecameDirty);
                 }
@@ -4433,24 +4887,92 @@ mod tests {
         let regex_q = q("(^a)|(a)", true, true);
         let regex_c = CompiledQuery::compile(&regex_q).unwrap();
         let long_line = format!("{}a a{}", "x".repeat(5_000), "y".repeat(500));
-        let (sline, _) =
-            SearchLine::from_source_line(1, &long_line, &regex_c, MAX_MATCHES_PER_LINE);
+        let mut budget = CaptureBudget::default();
+        let (sline, _) = SearchLine::from_source_line(
+            1,
+            &long_line,
+            &regex_c,
+            MAX_MATCHES_PER_LINE,
+            &mut budget,
+        );
         assert!(sline.line_truncated);
         assert_eq!(sline.submatches.len(), 2);
-        let preview =
-            regex_c.preview_cropped_window(&sline.cropped_windows[0], |_| true, "[$1|$2]");
+        let parsed = regex_c.parse_replacement("[$1|$2]");
+        let preview = regex_c.preview_cropped_window(
+            &sline.cropped_windows[0],
+            &sline.match_groups,
+            |_| true,
+            &parsed,
+        );
         // Group 1 (`^a`) did NOT match at offset 5000, so BOTH interior `a`s expand to `[|a]`!
         assert!(
             preview.after.contains("[|a] [|a]"),
             "expected accurate original-line captures & neighbor expansion, got: {}",
             preview.after
         );
+
+        // P1 #4: 20 long lines x 100 clustered matches x 250 capture groups stays strictly
+        // within global slot and byte budgets (captures stored once per match, never cloned into windows).
+        let many_groups_pattern = format!("{}a", "()".repeat(250));
+        let many_q = q(&many_groups_pattern, true, true);
+        let many_c = CompiledQuery::compile(&many_q).unwrap();
+        let clustered = format!("{}{}", "x".repeat(5_000), "a".repeat(120));
+        let mut big_budget = CaptureBudget::default();
+        let mut total_slots = 0usize;
+        let mut total_bytes = 0usize;
+        for ln in 1..=20u32 {
+            let (sl, _) = SearchLine::from_source_line(
+                ln,
+                &clustered,
+                &many_c,
+                MAX_MATCHES_PER_LINE,
+                &mut big_budget,
+            );
+            assert_eq!(sl.submatches.len(), MAX_MATCHES_PER_LINE);
+            assert_eq!(sl.match_groups.len(), MAX_MATCHES_PER_LINE);
+            for gvec in &sl.match_groups {
+                total_slots += gvec.len();
+                for s in gvec.iter().flatten() {
+                    total_bytes += s.len();
+                }
+            }
+        }
+        assert!(total_slots <= MAX_TOTAL_CAPTURE_SLOTS, "slots exceeded budget: {total_slots}");
+        assert!(total_bytes <= MAX_TOTAL_CAPTURE_BYTES, "bytes exceeded budget: {total_bytes}");
+
+        // P1 #5: Malformed regex replacement with 50,000 unmatched `${` sequences parses and
+        // previews in linear time and stays strictly bounded.
+        let malformed_no_close = "${".repeat(50_000);
+        let malformed_one_close = format!("{malformed_no_close}}}");
+        let t0 = std::time::Instant::now();
+        let p1 = regex_c.parse_replacement(&malformed_no_close);
+        let (out1, _) = regex_c.preview_line_all_parsed(
+            &"a ".repeat(100),
+            &(0..100).collect::<Vec<_>>(),
+            &p1,
+            100,
+        );
+        let p2 = regex_c.parse_replacement(&malformed_one_close);
+        let (out2, _) = regex_c.preview_line_all_parsed(
+            &"a ".repeat(100),
+            &(0..100).collect::<Vec<_>>(),
+            &p2,
+            100,
+        );
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(2),
+            "malformed template parsing/preview must be linear, took {:?}",
+            t0.elapsed()
+        );
+        assert!(out1.len() <= MAX_STORED_LINE_BYTES + MAX_PREVIEW_LINE_BYTES * 4 + 16);
+        assert!(out2.len() <= MAX_STORED_LINE_BYTES + MAX_PREVIEW_LINE_BYTES * 4 + 16);
     }
 
     #[test]
     fn restart_idempotent_undo_chained_undo_and_expired_journal_pruning() {
-        // P2 #8 (restart-idempotent Undo), P2 #9 (chained Undo across two replaces),
-        // and P2 #10 (expired journal-only batch pruning).
+        // P2 #6/#8/#9/#10: Two batches BOTH touching TWO files (a.txt & b.txt),
+        // exercising repeated `list_dir_names` scans, restart-idempotent Undo with
+        // chained-undo propagation on `AlreadyRestored`, and expired journal-only pruning.
         let root = tempfile::tempdir().unwrap();
         let (wt, backups) = (root.path().join("wt"), root.path().join("backups"));
         fs::create_dir_all(&wt).unwrap();
@@ -4458,7 +4980,6 @@ mod tests {
         fs::write(&a, "v1 a\n").unwrap();
         fs::write(&b, "v1 b\n").unwrap();
 
-        // Chained Undo (P2 #9): Replace 1 (v1 -> v2), Replace 2 (v2 -> v3), Undo 2, Undo 1!
         let r1 = run_replace(
             &wt,
             Some(&backups),
@@ -4475,45 +4996,53 @@ mod tests {
             Some(&backups),
             &q("v2", false, true),
             "v3",
-            &[file_t(&a, None, vec![line_t(1, Some("v2 a"), &[(0, (0, 2))])])],
+            &[
+                file_t(&a, None, vec![line_t(1, Some("v2 a"), &[(0, (0, 2))])]),
+                file_t(&b, None, vec![line_t(1, Some("v2 b"), &[(0, (0, 2))])]),
+            ],
         );
         let b2 = r2.backup_id.unwrap();
         assert_eq!(fs::read_to_string(&a).unwrap(), "v3 a\n");
+        assert_eq!(fs::read_to_string(&b).unwrap(), "v3 b\n");
 
-        let u2 = undo_replace_batch(&backups, &b2, &wt, &HashSet::new(), None, None, &mut |_| {});
-        assert_eq!(u2.restored_files.len(), 1);
-        assert_eq!(fs::read_to_string(&a).unwrap(), "v2 a\n");
-
-        // Now interrupt Undo 1 after restoring `a.txt`: save pre-undo manifest of b1, run Undo 1
-        // with `b.txt` dirty (restores `a.txt` + writes undo_journal.jsonl), then restore pre-undo
-        // manifest.json to simulate a crash before manifest status was persisted (P2 #8)!
+        // Interrupt Undo 2 after restoring `a.txt` (before manifest persistence), then revert
+        // BOTH b2's manifest AND b1's manifest to prove restart reconciles `a.txt` via
+        // `AlreadyRestored` AND propagates identity for BOTH `a.txt` and `b.txt` to b1!
         let b1_manifest_path = backups.join(&b1).join("manifest.json");
-        let b1_manifest_before = fs::read(&b1_manifest_path).unwrap();
+        let b2_manifest_path = backups.join(&b2).join("manifest.json");
+        let b1_before_u2 = fs::read(&b1_manifest_path).unwrap();
+        let b2_before_u2 = fs::read(&b2_manifest_path).unwrap();
         let canon_b = fs::canonicalize(&b).unwrap();
-        let u1_part = undo_replace_batch(
+        let u2_part = undo_replace_batch(
             &backups,
-            &b1,
+            &b2,
             &wt,
-            &HashSet::from([canon_b]),
+            &HashSet::from([canon_b.clone()]),
             None,
             None,
             &mut |_| {},
         );
-        assert_eq!((u1_part.restored_files.len(), u1_part.skipped_files.len()), (1, 1));
-        assert_eq!(fs::read_to_string(&a).unwrap(), "v1 a\n");
+        assert_eq!((u2_part.restored_files.len(), u2_part.skipped_files.len()), (1, 1));
+        assert_eq!(fs::read_to_string(&a).unwrap(), "v2 a\n");
 
-        // Simulate crash before manifest update by reverting manifest.json while keeping undo_journal.jsonl.
-        fs::write(&b1_manifest_path, &b1_manifest_before).unwrap();
+        // Revert b2 AND b1 manifests (keeping b2's undo_journal.jsonl) -> simulate crash right
+        // after restoring `a.txt` before chained identity propagation!
+        fs::write(&b1_manifest_path, &b1_before_u2).unwrap();
         fs::set_permissions(&b1_manifest_path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&b2_manifest_path, &b2_before_u2).unwrap();
+        fs::set_permissions(&b2_manifest_path, fs::Permissions::from_mode(0o600)).unwrap();
 
-        // Retry Undo 1: `a.txt` is reconciled idempotently via undo_journal.jsonl (0 skips!) and `b.txt` restores!
-        let u1_retry =
-            undo_replace_batch(&backups, &b1, &wt, &HashSet::new(), None, None, &mut |_| {});
-        assert!(
-            u1_retry.skipped_files.is_empty(),
-            "restart-idempotent undo must not report ChangedSinceReplace"
-        );
-        assert_eq!(u1_retry.remaining_disk_files, 0);
+        let u2_retry =
+            undo_replace_batch(&backups, &b2, &wt, &HashSet::new(), None, None, &mut |_| {});
+        assert!(u2_retry.skipped_files.is_empty(), "u2 retry must reconcile a.txt idempotently");
+        assert_eq!(u2_retry.remaining_disk_files, 0);
+        assert_eq!(fs::read_to_string(&a).unwrap(), "v2 a\n");
+        assert_eq!(fs::read_to_string(&b).unwrap(), "v2 b\n");
+
+        // Now Undo 1 must restore BOTH `a.txt` AND `b.txt` cleanly (chained Undo on 2 files)!
+        let u1 = undo_replace_batch(&backups, &b1, &wt, &HashSet::new(), None, None, &mut |_| {});
+        assert!(u1.skipped_files.is_empty(), "chained Undo 1 must restore both a.txt and b.txt");
+        assert_eq!((u1.restored_files.len(), u1.remaining_disk_files), (2, 0));
         assert_eq!(fs::read_to_string(&a).unwrap(), "v1 a\n");
         assert_eq!(fs::read_to_string(&b).unwrap(), "v1 b\n");
 
@@ -4537,5 +5066,223 @@ mod tests {
 
         prune_replace_backups(&backups, None);
         assert!(!old_dir.exists(), "expired journal-only batch should be pruned");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn concurrent_xattr_update_during_swap_is_detected_and_preserved_for_replace_and_undo() {
+        // Round 3 P1 #1: Adding an xattr (leaving data/mode/size/mtime unchanged) at BeforeSwap
+        // must be detected on the displaced FD and rolled back for BOTH Replace and Undo!
+        let root = tempfile::tempdir().unwrap();
+        let (wt, backups) = (root.path().join("wt"), root.path().join("backups"));
+        fs::create_dir_all(&wt).unwrap();
+        let f = wt.join("tagged.txt");
+        fs::write(&f, "old tag\n").unwrap();
+
+        let attach_xattr = |path: &Path, name: &str, val: &[u8]| {
+            let p_c = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+            let n_c = std::ffi::CString::new(name).unwrap();
+            let rc = unsafe {
+                libc::setxattr(p_c.as_ptr(), n_c.as_ptr(), val.as_ptr().cast(), val.len(), 0, 0)
+            };
+            assert_eq!(rc, 0);
+        };
+        let get_xattr = |path: &Path, name: &str| -> Option<Vec<u8>> {
+            let p_c = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+            let n_c = std::ffi::CString::new(name).unwrap();
+            let mut buf = vec![0u8; 64];
+            let n = unsafe {
+                libc::getxattr(p_c.as_ptr(), n_c.as_ptr(), buf.as_mut_ptr().cast(), buf.len(), 0, 0)
+            };
+            if n < 0 {
+                None
+            } else {
+                buf.truncate(n as usize);
+                Some(buf)
+            }
+        };
+
+        // 1. Replace with concurrent Finder-tag xattr added at BeforeSwap -> rolled back & tag kept!
+        let hook_r = |stage: CommitHookStage, path: &Path| {
+            if stage == CommitHookStage::BeforeSwap {
+                attach_xattr(path, "com.tempest.concurrent.replace", b"keep-me");
+            }
+        };
+        let query = q("old", false, true);
+        let opts = ReplaceOptions {
+            worktree: &wt,
+            query: &query,
+            replacement: "new",
+            backup_dir: Some(&backups),
+            cancel: None,
+            should_abort_for_editor: None,
+            max_file_bytes: MAX_REPLACE_FILE_BYTES,
+            before_commit_hook: None,
+            commit_stage_hook: Some(&hook_r),
+        };
+        let s = apply_replace_with_progress(
+            &[file_t(&f, None, vec![line_t(1, Some("old tag"), &[(0, (0, 3))])])],
+            &opts,
+            &mut |_| {},
+        );
+        assert!(s.replaced_files.is_empty());
+        assert_eq!(s.skipped_files[0].reason, SkipReason::FileChangedSinceSearch);
+        assert_eq!(fs::read_to_string(&f).unwrap(), "old tag\n");
+        assert_eq!(
+            get_xattr(&f, "com.tempest.concurrent.replace").as_deref(),
+            Some(b"keep-me".as_slice())
+        );
+
+        // 2. Normal Replace succeeds (preserving tag), then Undo with concurrent xattr added at
+        //    BeforeSwap -> Undo detects it, rolls back, and preserves the concurrent xattr!
+        let s2 = run_replace(
+            &wt,
+            Some(&backups),
+            &query,
+            "new",
+            &[file_t(&f, None, vec![line_t(1, Some("old tag"), &[(0, (0, 3))])])],
+        );
+        assert_eq!(s2.replaced_files.len(), 1);
+        let batch_id = s2.backup_id.unwrap();
+        let hook_u = |stage: CommitHookStage, path: &Path| {
+            if stage == CommitHookStage::BeforeSwap {
+                attach_xattr(path, "com.tempest.concurrent.undo", b"keep-undo-tag");
+            }
+        };
+        let u = undo_replace_batch_inner(
+            &backups,
+            &batch_id,
+            &wt,
+            &HashSet::new(),
+            None,
+            None,
+            &mut |_| {},
+            Some(&hook_u),
+        );
+        assert!(u.restored_files.is_empty());
+        assert_eq!(u.skipped_files[0].reason, SkipReason::FileChangedSinceSearch);
+        assert_eq!(fs::read_to_string(&f).unwrap(), "new tag\n");
+        assert_eq!(
+            get_xattr(&f, "com.tempest.concurrent.undo").as_deref(),
+            Some(b"keep-undo-tag".as_slice())
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn open_fd_writer_to_original_inode_and_crash_after_swap_never_lose_saves() {
+        use std::io::Seek as _;
+        use std::os::unix::fs::MetadataExt as _;
+
+        // Round 3 P1 #2 (writer holding original FD) and P1 #3 (crash between swap and verify).
+        let root = tempfile::tempdir().unwrap();
+        let (wt, backups) = (root.path().join("wt"), root.path().join("backups"));
+        fs::create_dir_all(&wt).unwrap();
+        let query = q("old", false, true);
+
+        // (a) Writer opens original FD BEFORE Replace, writes+fsyncs at AfterSwapBeforeVerify:
+        //     must detect change on displaced inode, roll back (NOT silent Ok!), and keep writer's data!
+        let f1 = wt.join("openfd1.txt");
+        fs::write(&f1, "old 1\n").unwrap();
+        let held_fd =
+            std::sync::Mutex::new(fs::OpenOptions::new().read(true).write(true).open(&f1).unwrap());
+        let hook_fd = |stage: CommitHookStage, _: &Path| {
+            if stage == CommitHookStage::AfterSwapBeforeVerify {
+                let mut f = held_fd.lock().unwrap();
+                f.seek(std::io::SeekFrom::Start(0)).unwrap();
+                f.write_all(b"HELD1\n").unwrap();
+                f.sync_all().unwrap();
+            }
+        };
+        let opts1 = ReplaceOptions {
+            worktree: &wt,
+            query: &query,
+            replacement: "new",
+            backup_dir: Some(&backups),
+            cancel: None,
+            should_abort_for_editor: None,
+            max_file_bytes: MAX_REPLACE_FILE_BYTES,
+            before_commit_hook: None,
+            commit_stage_hook: Some(&hook_fd),
+        };
+        let s1 = apply_replace_with_progress(
+            &[file_t(&f1, None, vec![line_t(1, Some("old 1"), &[(0, (0, 3))])])],
+            &opts1,
+            &mut |_| {},
+        );
+        assert!(s1.replaced_files.is_empty(), "must not return silent Ok on open-FD write");
+        assert_eq!(s1.skipped_files[0].reason, SkipReason::FileChangedSinceSearch);
+        assert_eq!(fs::read_to_string(&f1).unwrap(), "HELD1\n");
+
+        // (b) Writer opens original FD BEFORE Replace; Replace completes; THEN writer flushes
+        //     to its held FD: displaced inode is STILL linked in `backups/<id>/0.displaced` (nlink >= 1)!
+        let f2 = wt.join("openfd2.txt");
+        fs::write(&f2, "old 2\n").unwrap();
+        let mut held_fd2 = fs::OpenOptions::new().read(true).write(true).open(&f2).unwrap();
+        let s2 = run_replace(
+            &wt,
+            Some(&backups),
+            &query,
+            "new",
+            &[file_t(&f2, None, vec![line_t(1, Some("old 2"), &[(0, (0, 3))])])],
+        );
+        assert_eq!(s2.replaced_files.len(), 1);
+        let b2 = s2.backup_id.unwrap();
+        held_fd2.seek(std::io::SeekFrom::Start(0)).unwrap();
+        held_fd2.write_all(b"LATE2\n").unwrap();
+        held_fd2.sync_all().unwrap();
+        assert!(held_fd2.metadata().unwrap().nlink() >= 1, "displaced inode must remain linked");
+        let retained = backups.join(&b2).join("0.displaced");
+        assert_eq!(
+            fs::read_to_string(&retained).unwrap(),
+            "LATE2\n",
+            "late flush on held original FD is preserved in private batch storage"
+        );
+
+        // (c) P1 #3: Concurrent atomic save at BeforeSwap + simulated crash immediately AFTER
+        //     `RENAME_SWAP` (before verification/rollback)!
+        //     Recovered Undo must reconcile BOTH sides and restore the concurrent atomic save
+        //     from `stage_dir/staged` — NEVER overwrite it with stale `0.orig`!
+        let f3 = wt.join("crash.txt");
+        fs::write(&f3, "old 3\n").unwrap();
+        let hook_crash = |stage: CommitHookStage, path: &Path| {
+            if stage == CommitHookStage::BeforeSwap {
+                let tmp = path.with_extension("atomic");
+                fs::write(&tmp, "CONCURRENT_SAVE_3\n").unwrap();
+                fs::rename(&tmp, path).unwrap();
+                SIMULATE_CRASH_AFTER_SWAP.with(|flag| flag.set(true));
+            }
+        };
+        let opts3 = ReplaceOptions {
+            worktree: &wt,
+            query: &query,
+            replacement: "new",
+            backup_dir: Some(&backups),
+            cancel: None,
+            should_abort_for_editor: None,
+            max_file_bytes: MAX_REPLACE_FILE_BYTES,
+            before_commit_hook: None,
+            commit_stage_hook: Some(&hook_crash),
+        };
+        let s3 = apply_replace_with_progress(
+            &[file_t(&f3, None, vec![line_t(1, Some("old 3"), &[(0, (0, 3))])])],
+            &opts3,
+            &mut |_| {},
+        );
+        let b3 = s3.backup_id.expect("interrupted batch id kept");
+        // Right after the simulated crash, disk holds Tempest's staged replacement ("new 3\n"),
+        // while the user's concurrent atomic save sits inside `.tempest-replace-stage.*/staged`.
+        assert_eq!(fs::read_to_string(&f3).unwrap(), "new 3\n");
+        assert!(!backups.join(&b3).join("manifest.json").exists());
+
+        // Recovered Undo reconciles both sides and restores "CONCURRENT_SAVE_3\n" (NOT "old 3\n")!
+        let u3 = undo_replace_batch(&backups, &b3, &wt, &HashSet::new(), None, None, &mut |_| {});
+        assert_eq!(u3.restored_files.len(), 1);
+        assert!(u3.skipped_files.is_empty());
+        assert_eq!(
+            fs::read_to_string(&f3).unwrap(),
+            "CONCURRENT_SAVE_3\n",
+            "crash recovery must restore actual pre-swap concurrent save, never stale 0.orig"
+        );
     }
 }

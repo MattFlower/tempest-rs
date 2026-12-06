@@ -1945,11 +1945,14 @@ impl AppView {
             visible.entry(item.file_idx).or_default().push((idx, item));
         }
 
-        // Compute each distinct visible line's preview ONCE in linear time (P1 #9).
+        // Parse replacement template ONCE per render in linear time and compute each
+        // distinct visible line's preview ONCE (P1 #5, P1 #9).
+        let parsed_repl = panel
+            .replace_open
+            .then(|| panel.compiled.as_ref().map(|c| c.parse_replacement(replacement)))
+            .flatten();
         let mut line_previews = HashMap::new();
-        if panel.replace_open
-            && let Some(compiled) = &panel.compiled
-        {
+        if let (Some(compiled), Some(parsed)) = (&panel.compiled, &parsed_repl) {
             for (&file_idx, items) in &visible {
                 let file = &found.files[file_idx];
                 if file.skip_reason.is_some() {
@@ -1964,10 +1967,10 @@ impl AppView {
                         let selected: Vec<usize> = (0..line.submatches.len())
                             .filter(|&s| panel.is_included(file_idx, item.line_idx, s))
                             .collect();
-                        compiled.preview_line_all(
+                        compiled.preview_line_all_parsed(
                             &line.line_text,
                             &selected,
-                            replacement,
+                            parsed,
                             MAX_MATCHES_PER_LINE,
                         )
                     });
@@ -2006,7 +2009,7 @@ impl AppView {
                     flat_idx,
                     item,
                     worktree,
-                    replacement,
+                    parsed_repl.as_ref(),
                     cached,
                     worktree_busy,
                     cx,
@@ -2092,7 +2095,7 @@ impl AppView {
         flat_idx: usize,
         item: FlatMatch,
         worktree: &str,
-        replacement: &str,
+        parsed_repl: Option<&tempest_core::find_in_files::ParsedReplacement>,
         cached_preview: Option<&(String, Vec<tempest_core::find_in_files::MatchRangePair>)>,
         worktree_busy: bool,
         cx: &mut Context<Self>,
@@ -2154,13 +2157,14 @@ impl AppView {
             ..Default::default()
         };
         let (before_el, after_el) = if line.line_truncated
-            && let (Some(compiled), Some(cw)) =
-                (&panel.compiled, line.cropped_windows.get(item.submatch_idx))
+            && let (Some(compiled), Some(cw), Some(parsed)) =
+                (&panel.compiled, line.cropped_windows.get(item.submatch_idx), parsed_repl)
         {
             let p = compiled.preview_cropped_window(
                 cw,
+                &line.match_groups,
                 |si| panel.is_included(item.file_idx, item.line_idx, si),
-                replacement,
+                parsed,
             );
             let (bt, bh) = crop_and_trim(&p.before, p.before_range);
             let (at, ah) = crop_and_trim(&p.after, p.after_range);

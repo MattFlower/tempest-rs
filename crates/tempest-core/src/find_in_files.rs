@@ -17,7 +17,8 @@ mod replace;
 pub use replace::{
     CompiledQuery, CroppedMatchWindow, FileReplaceTarget, FileSearchGroup, LinePreview,
     LineReplaceTarget, MAX_LINES_PER_FILE, MAX_MATCHES_PER_LINE, MAX_PREVIEW_LINE_BYTES,
-    MAX_REPLACE_FILE_BYTES, MAX_STORED_LINE_BYTES, MAX_TOTAL_OCCURRENCES, MatchRangePair,
+    MAX_REPLACE_FILE_BYTES, MAX_STORED_LINE_BYTES, MAX_TOTAL_CAPTURE_BYTES,
+    MAX_TOTAL_CAPTURE_SLOTS, MAX_TOTAL_OCCURRENCES, MatchRangePair, ParsedReplacement,
     REPLACE_BACKUP_MAX_AGE_SECS, REPLACE_BACKUP_MAX_COUNT, ReplaceBackupFile,
     ReplaceBackupManifest, ReplaceOptions, ReplaceProgress, ReplaceSummary, ReplacedFile,
     SearchLine, SearchWithSnapshots, SkipReason, SkippedFile, SplitLine, TextEncoding, UndoSummary,

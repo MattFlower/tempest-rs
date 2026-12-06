@@ -248,6 +248,26 @@ impl AppView {
                 );
             }
         }
+        if let Some((fallback_key, fallback_move_id, fallback_tip)) =
+            self.core.read(cx).failed_exact_resume_fallback_for(&worktree_path)
+        {
+            left = left.child(
+                Button::new("toolbar-continue-move-handoff")
+                    .debug_selector(|| "toolbar-continue-move-handoff".to_owned())
+                    .outline()
+                    .xsmall()
+                    .label("Continue with Hand-off Prompt")
+                    .tooltip(fallback_tip)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.continue_failed_exact_resume_with_handoff(
+                            &fallback_key,
+                            &fallback_move_id,
+                            window,
+                            cx,
+                        );
+                    })),
+            );
+        }
 
         // New and Split offer the same things, in a tab or in a pane.
         let menu_of = |split: bool| {

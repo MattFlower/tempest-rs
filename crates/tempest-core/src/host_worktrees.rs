@@ -62,6 +62,18 @@ impl RunOutput {
 /// (the machine is out of reach); a program that fails is an `Ok`.
 pub trait HostRunner {
     fn run(&self, argv: &[&str], cwd: Option<&str>, within: Duration) -> Result<RunOutput, String>;
+
+    /// Like [`Self::run`], streaming raw bytes on stdin (so sensitive data never enters `argv`).
+    fn run_with_stdin(
+        &self,
+        argv: &[&str],
+        cwd: Option<&str>,
+        stdin: &[u8],
+        within: Duration,
+    ) -> Result<RunOutput, String> {
+        let _ = (argv, cwd, stdin, within);
+        Err("Host runner does not support stdin streaming.".to_owned())
+    }
 }
 
 /// For what answers at once.

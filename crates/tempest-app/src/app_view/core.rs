@@ -431,6 +431,10 @@ pub(crate) struct AppCore {
     /// binding the toolbar "Stop Local Agent" action to that exact handover so a superseded
     /// earlier confirmation can never surface under a newer moved badge.
     pub(super) latest_move_handover: HashMap<String, (String, Option<String>)>,
+    /// Explicit opt-in hand-off fallback offered after an exact-resume pre-launch probe or
+    /// launch failure (keyed by local worktree path; never auto-triggered).
+    pub(super) failed_exact_resume_fallbacks:
+        HashMap<String, super::move_to_host::FailedExactResumeFallback>,
     pub(super) remembered_directories: BTreeMap<String, Vec<String>>,
     pub(super) checking_out: HashSet<(String, u64)>,
     pub(super) perf_trace: tempest_core::perf_trace::PerfTrace,
@@ -725,6 +729,7 @@ impl AppCore {
             move_recovery: HashMap::new(),
             pending_move_handovers: HashMap::new(),
             latest_move_handover: HashMap::new(),
+            failed_exact_resume_fallbacks: HashMap::new(),
             remembered_directories: BTreeMap::new(),
             checking_out: Default::default(),
             perf_trace: tempest_core::perf_trace::PerfTrace::new(perf_log_file),

@@ -88,6 +88,13 @@ pub struct HostAgentLaunchRequest<'a> {
     pub kind: &'a str,
     pub resume: bool,
     pub session_id: Option<&'a str>,
+    /// When true (e.g. opt-in exact resume during Move Worktree to Host), `session_id` MUST be
+    /// valid and present at its exact expected path on the host along a symlink-free ancestor
+    /// chain (and match `expected_session_sha256` if supplied); otherwise refuse launch instead
+    /// of silently starting a fresh session without a hand-off prompt.
+    pub require_exact_session: bool,
+    /// Optional expected SHA-256 of the uploaded exact-resume transcript verified on the opened FD.
+    pub expected_session_sha256: Option<&'a str>,
     pub prompt: Option<&'a str>,
     pub config: &'a tempest_core::config::AppConfig,
     /// Explicit per-host opt-in from `HostFolders::forward_keys(machine)`.
@@ -139,7 +146,111 @@ fn remote_session_exists(
     kind: &str,
     session_id: &str,
     remote_cwd: &str,
+    strict_exact: bool,
+    expected_sha256: Option<&str>,
 ) -> Result<bool, String> {
+    if strict_exact && matches!(kind, "claude" | "pi") {
+        // FD-bound ancestor-symlink-safe probe (plus optional SHA-256 content identity check)
+        // so swapping a project directory or symlink after upload can never launch another session.
+        const STRICT_EXACT_PROBE_PY: &str = r#"import hashlib, os, stat, sys
+home = os.path.realpath(os.environ.get("HOME", ""))
+rel, filename, want_full, want_sha = sys.argv[1:5]
+if not home.startswith("/") or home == "/":
+    sys.exit(1)
+parts = rel.split("/")
+if not parts or any(not p or p in (".", "..") or "/" in p or "\\" in p or "\x00" in p for p in parts):
+    sys.exit(1)
+if not filename or filename in (".", "..") or "/" in filename or "\\" in filename or "\x00" in filename:
+    sys.exit(1)
+if want_full and f"{home}/{rel}/{filename}" != want_full:
+    sys.exit(1)
+try:
+    cur = os.open(home, os.O_RDONLY | os.O_DIRECTORY)
+except OSError:
+    sys.exit(1)
+for part in parts:
+    try:
+        nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur)
+    except OSError:
+        os.close(cur)
+        sys.exit(1)
+    os.close(cur)
+    cur = nxt
+try:
+    fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=cur)
+except OSError:
+    os.close(cur)
+    sys.exit(1)
+os.close(cur)
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+        sys.exit(1)
+    if want_sha:
+        h = hashlib.sha256()
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            h.update(chunk)
+        if h.hexdigest() != want_sha:
+            sys.exit(1)
+finally:
+    os.close(fd)
+sys.exit(0)
+"#;
+        let (rel, filename, want_full) = if kind == "claude" {
+            (
+                format!(
+                    ".claude/projects/{}",
+                    tempest_core::agents::claude_project_dir_name(remote_cwd)
+                ),
+                format!("{session_id}.jsonl"),
+                String::new(),
+            )
+        } else {
+            let Some(name) = std::path::Path::new(session_id).file_name().and_then(|s| s.to_str())
+            else {
+                return Ok(false);
+            };
+            (
+                format!(
+                    ".pi/agent/sessions/{}",
+                    tempest_core::move_to_host::pi_project_dir_name(remote_cwd)
+                ),
+                name.to_owned(),
+                session_id.to_owned(),
+            )
+        };
+        let want_sha = expected_sha256.unwrap_or("");
+        let argv = [
+            "python3",
+            "-c",
+            STRICT_EXACT_PROBE_PY,
+            rel.as_str(),
+            filename.as_str(),
+            want_full.as_str(),
+            want_sha,
+        ];
+        let out = client
+            .exec_argv(Some(machine), &argv, None, &BTreeMap::new(), None, FS_TIMEOUT)
+            .map_err(|error| hc_error(machine, error))?;
+        return if out.succeeded() {
+            Ok(true)
+        } else if !out.timed_out && out.code == Some(1) {
+            Ok(false)
+        } else {
+            let detail = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+            Err(if out.timed_out {
+                format!("Session check timed out on {machine}")
+            } else if detail.is_empty() {
+                format!("Session check failed on {machine} (exit {:?})", out.code)
+            } else {
+                detail
+            })
+        };
+    }
+
     let (script, args): (&str, Vec<String>) = match kind {
         "claude" => (
             hosts::REMOTE_CLAUDE_SESSION_EXISTS_SCRIPT,
@@ -318,14 +429,39 @@ pub fn prepare_host_agent_launch_with(
     let (effective_resume, valid_session) = match req.session_id {
         Some(raw) => match validate_remote_session_id(req.kind, raw) {
             Some(id) => {
-                if remote_session_exists(client, req.machine, req.kind, &id, req.remote_cwd)? {
+                if remote_session_exists(
+                    client,
+                    req.machine,
+                    req.kind,
+                    &id,
+                    req.remote_cwd,
+                    req.require_exact_session,
+                    req.expected_session_sha256,
+                )? {
                     (true, Some(id))
+                } else if req.require_exact_session {
+                    return Err(format!(
+                        "Uploaded exact {} session was not found on {} at its expected path; refused to start a fresh session without a hand-off prompt.",
+                        req.kind, req.machine
+                    ));
                 } else {
                     (false, None)
                 }
             }
+            None if req.require_exact_session => {
+                return Err(format!(
+                    "Invalid exact {} session identifier for {}; refused to start a fresh session.",
+                    req.kind, req.machine
+                ));
+            }
             None => (false, None),
         },
+        None if req.require_exact_session => {
+            return Err(format!(
+                "Missing exact {} session identifier for {}; refused to start a fresh session.",
+                req.kind, req.machine
+            ));
+        }
         None => (req.resume, None),
     };
 

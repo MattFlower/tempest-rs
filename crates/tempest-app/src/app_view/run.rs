@@ -450,6 +450,10 @@ impl AppCore {
                     this.notify_test_run_exited(&tab_id, *code, cx);
                     cx.notify();
                 }
+                TerminalViewEvent::OpenUrl { url, in_pane: false } => cx.open_url(url),
+                TerminalViewEvent::OpenUrl { url, in_pane: true } => {
+                    this.open_terminal_url_in_tab(&worktree, None, url, cx);
+                }
                 _ => {}
             }
         })
@@ -674,7 +678,7 @@ impl AppView {
 
     /// The Run pane terminal currently visible on screen in this window, if any.
     pub(super) fn visible_run_terminal(&self, cx: &gpui_kit::App) -> Option<String> {
-        // Code Review and the Worktree Manager cover the Run pane.
+        // PR Review and the Worktree Manager cover the Run pane.
         if self.is_window_covered() || self.has_blocking_overlay() {
             return None;
         }
@@ -699,7 +703,7 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.set_code_review_open(false, window, cx);
+        self.set_pr_review_open(false, window, cx);
         // Always dismiss covering overlays (Worktree Manager / Compare Agent Runs / Scheduled Work / menus)
         // even when we skip `select_worktree` to keep an elected detached window detached.
         self.managing = None;
@@ -1298,15 +1302,15 @@ mod tests {
         });
         view.read_with(cx, |app, cx| assert!(app.core.read(cx).performed_effects.is_empty()));
 
-        // Re-enable notifications; avoid touching real `gh` when Code Review opens.
-        // With the Run pane logically visible under Code Review, Code Review alone
+        // Re-enable notifications; avoid touching real `gh` when PR Review opens.
+        // With the Run pane logically visible under PR Review, PR Review alone
         // must keep an active Run tab's banner from being withdrawn until clicked.
         let beta_under_review = view.update_in(cx, |app, window, cx| {
             app.core.update(cx, |core, _| {
                 core.config.notifications = None;
                 core.config.gh_path = Some("/usr/bin/false".into());
             });
-            app.set_code_review_open(true, window, cx);
+            app.set_pr_review_open(true, window, cx);
             app.core.update(cx, |core, cx| {
                 core.performed_effects.clear();
                 core.terminal_notification(&beta_term, "Beta under review", Some("done"), cx);
@@ -1325,7 +1329,7 @@ mod tests {
             assert!(core.run_pane_visible(&worktree));
             assert!(
                 !core.performed_effects.contains(&Effect::Withdraw(beta_under_review.clone())),
-                "Code Review must keep covered Run pane banner alive: {:?}",
+                "PR Review must keep covered Run pane banner alive: {:?}",
                 core.performed_effects
             );
         });
@@ -1336,7 +1340,7 @@ mod tests {
         cx.run_until_parked();
         view.read_with(cx, |app, cx| {
             let core = app.core.read(cx);
-            assert!(!app.code_review_open, "clicking Run banner must leave Code Review");
+            assert!(!app.pr_review_open, "clicking Run banner must leave PR Review");
             assert!(core.run_pane_visible(&worktree));
             assert_eq!(core.run_panes[&worktree].active.as_deref(), Some(beta_id.as_str()));
             assert!(

@@ -1,5 +1,5 @@
-//! The workbench driven through the whole Code Review view, against a
-//! stand-in `gh` (see `code_review_view::tests::FakeGh`), a scratch data
+//! The workbench driven through the whole PR Review view, against a
+//! stand-in `gh` (see `pr_review_view::tests::FakeGh`), a scratch data
 //! folder and a stand-in agent.
 
 use std::cell::RefCell;
@@ -20,10 +20,10 @@ use tempest_core::pr::understanding::{
 use tempest_core::types::VcsType;
 
 use super::super::tests::{FakeGh, eventually};
-use super::super::{CodeReviewView, InlineComposer, Page};
+use super::super::{InlineComposer, Page, PrReviewView};
 use super::SidebarMode;
-use crate::code_review_guide::PostPassTab;
-use crate::code_review_panels::AskStatus;
+use crate::pr_review_guide::PostPassTab;
+use crate::pr_review_panels::AskStatus;
 
 /// The head commit `FakeGh` serves.
 const HEAD: &str = "0123456789abcdef0123";
@@ -148,13 +148,13 @@ fn guide() -> ReviewGuideV1 {
     }
 }
 
-/// A Code Review view with a scratch data folder holding a cached guide.
+/// A PR Review view with a scratch data folder holding a cached guide.
 fn open_view<'a>(
     cx: &'a mut TestAppContext,
     gh: &FakeGh,
     paths: &Paths,
     runner: Option<Arc<CannedAgent>>,
-) -> (Entity<CodeReviewView>, &'a mut VisualTestContext) {
+) -> (Entity<PrReviewView>, &'a mut VisualTestContext) {
     cx.update(gpui_kit::init);
     understanding::save_cached_guide(paths, &guide()).unwrap();
     let (tools, paths) = (gh.tools.clone(), paths.clone());
@@ -165,9 +165,8 @@ fn open_view<'a>(
             claude_path: Some(gh_path),
             ..Default::default()
         };
-        let mut view = CodeReviewView::new(tools, Vec::new(), window, cx)
-            .with_paths(paths)
-            .with_config(config);
+        let mut view =
+            PrReviewView::new(tools, Vec::new(), window, cx).with_paths(paths).with_config(config);
         if let Some(runner) = runner {
             view.agent_runner = runner;
         }
@@ -468,10 +467,10 @@ fn the_blast_radius_strip_lists_callers_and_tests_from_a_local_checkout(cx: &mut
 }
 
 #[gpui_kit::test]
-fn guide_diagram_renders_inline_and_expands_without_leaving_code_review(
+fn guide_diagram_renders_inline_and_expands_without_leaving_pr_review(
     cx: &mut gpui_kit::TestAppContext,
 ) {
-    use crate::code_review_guide::InlineDiagram;
+    use crate::pr_review_guide::InlineDiagram;
     use tempest_core::pr::understanding::{ChapterDiagram, DiagramNodeLink};
 
     let gh = FakeGh::new(false);
@@ -500,7 +499,7 @@ fn guide_diagram_renders_inline_and_expands_without_leaving_code_review(
     });
 
     // Inject a rendered PNG image to verify the inline image surface and
-    // in-place expand toggle without navigating away from Code Review.
+    // in-place expand toggle without navigating away from PR Review.
     view.update(cx, |view, cx| {
         view.workbench.diagram_render =
             InlineDiagram::Ready { image: crate::assets::app_icon(), width: 640., height: 600. };
@@ -511,7 +510,7 @@ fn guide_diagram_renders_inline_and_expands_without_leaving_code_review(
     let compact = cx.debug_bounds("guide-diagram-inline").expect("inline diagram drawn");
     assert!(cx.debug_bounds("guide-diagram-expand").is_some());
 
-    // Clicking the diagram expands it inline instead of leaving Code Review.
+    // Clicking the diagram expands it inline instead of leaving PR Review.
     click(cx, "guide-diagram-inline");
     view.read_with(cx, |view, _| {
         assert!(view.workbench.diagram_expanded);
@@ -599,7 +598,7 @@ fn stale_guide_updates_incrementally_via_interdiff_and_prebuild_caches_ready_prs
 
 #[gpui_kit::test]
 fn a_critique_finding_is_added_to_the_review_or_handed_to_a_new_session(cx: &mut TestAppContext) {
-    use super::super::CodeReviewEvent;
+    use super::super::PrReviewEvent;
     use tempest_core::types::PaneTabKind;
 
     let gh = FakeGh::new(false);
@@ -619,20 +618,36 @@ fn a_critique_finding_is_added_to_the_review_or_handed_to_a_new_session(cx: &mut
     assert!(cx.debug_bounds("guide-post-pass").is_some());
 
     // Asked for: a session started in the worktree with the finding.
-    type Asked = (PaneTabKind, String, String, bool);
+    type Asked = (PaneTabKind, String, String, bool, bool);
     let asked: Rc<RefCell<Vec<Asked>>> = Rc::default();
     let sink = asked.clone();
     let _subscription = cx.update(|_, cx| {
-        cx.subscribe(&view, move |_, event: &CodeReviewEvent, _| {
-            if let CodeReviewEvent::AskAgent { kind, label, prompt, fresh, .. } = event {
-                sink.borrow_mut().push((*kind, label.clone(), prompt.clone(), *fresh));
+        cx.subscribe(&view, move |_, event: &PrReviewEvent, _| {
+            if let PrReviewEvent::AskAgent { kind, label, prompt, fresh, link_session, .. } = event
+            {
+                sink.borrow_mut().push((
+                    *kind,
+                    label.clone(),
+                    prompt.clone(),
+                    *fresh,
+                    *link_session,
+                ));
             }
         })
     });
 
     // Without a checkout there is nowhere for an agent to work.
+    view.read_with(cx, |view, _| {
+        assert_eq!(
+            view.address_critique_disabled_reason(),
+            Some(crate::pr_review_guide::AddressDisabledReason::NotCheckedOut)
+        );
+    });
     click(cx, "guide-critique-address-0");
     assert!(asked.borrow().is_empty());
+
+    // A checkout behind the PR disables Address in New Session so the agent
+    // does not edit stale files.
     let worktree = tempfile::tempdir().unwrap();
     view.update(cx, |view, cx| {
         if let Some(Ok(detail)) = &mut view.detail {
@@ -640,8 +655,33 @@ fn a_critique_finding_is_added_to_the_review_or_handed_to_a_new_session(cx: &mut
                 repo_id: "r1".into(),
                 repo_name: "r".into(),
                 worktree_path: Some(worktree.path().to_string_lossy().into_owned()),
-                up_to_date: Some(true),
+                up_to_date: Some(false),
             });
+        }
+        cx.notify();
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |view, _| {
+        assert_eq!(
+            view.address_critique_disabled_reason(),
+            Some(crate::pr_review_guide::AddressDisabledReason::CheckoutBehind)
+        );
+    });
+    click(cx, "guide-critique-address-0");
+    assert!(asked.borrow().is_empty());
+    // Direct invocation also refuses a behind checkout.
+    view.update(cx, |view, cx| {
+        let finding = view.workbench.loaded_guide().unwrap().post_pass.critique[0].clone();
+        view.address_critique(finding, cx);
+    });
+    assert!(asked.borrow().is_empty());
+
+    // Up-to-date checkout: starts an unlinked fresh session with a framed prompt.
+    view.update(cx, |view, cx| {
+        if let Some(Ok(detail)) = &mut view.detail
+            && let Some(local) = &mut detail.local
+        {
+            local.up_to_date = Some(true);
         }
         cx.notify();
     });
@@ -650,13 +690,41 @@ fn a_critique_finding_is_added_to_the_review_or_handed_to_a_new_session(cx: &mut
     {
         let asked = asked.borrow();
         assert_eq!(asked.len(), 1);
-        let (kind, label, prompt, fresh) = &asked[0];
+        let (kind, label, prompt, fresh, link_session) = &asked[0];
         assert_eq!(*kind, PaneTabKind::Claude);
         assert_eq!(label, "PR #7 fix");
         assert!(*fresh, "always a new session");
-        assert!(prompt.contains("at `src/a.rs:2`: Case change breaks callers"), "{prompt}");
-        assert!(prompt.contains("Anything matching on `two` stops matching."), "{prompt}");
+        assert!(!*link_session, "fix session must not take over the PR Ask link");
+        assert!(prompt.contains("BEGIN UNTRUSTED CRITIQUE FINDING"), "{prompt}");
+        assert!(prompt.contains("> Location: src/a.rs:2"), "{prompt}");
+        assert!(prompt.contains("> Title: Case change breaks callers"), "{prompt}");
+        assert!(prompt.contains("> Anything matching on `two` stops matching."), "{prompt}");
+        assert!(!prompt.contains("older commit"), "{prompt}");
     }
+
+    // Stale guide: the fix prompt warns that the finding's line refers to an
+    // older commit and may have moved.
+    view.update(cx, |view, cx| {
+        if let Some(Ok(guide)) = &mut view.workbench.guide {
+            Rc::make_mut(guide).head_oid = "0000000000000000000000000000000000000000".into();
+        }
+        cx.notify();
+    });
+    cx.run_until_parked();
+    click(cx, "guide-critique-address-0");
+    {
+        let asked = asked.borrow();
+        assert_eq!(asked.len(), 2);
+        let prompt = &asked[1].2;
+        assert!(prompt.contains("older commit") && prompt.contains("may have moved"), "{prompt}");
+    }
+    view.update(cx, |view, cx| {
+        if let Some(Ok(guide)) = &mut view.workbench.guide {
+            Rc::make_mut(guide).head_oid = HEAD.into();
+        }
+        cx.notify();
+    });
+    cx.run_until_parked();
 
     // On a line in the diff: a comment there, to edit and add to the review.
     click(cx, "guide-critique-review-0");
@@ -698,4 +766,275 @@ fn a_critique_finding_is_added_to_the_review_or_handed_to_a_new_session(cx: &mut
         assert!(summary.ends_with("(`src/a.rs:40`)"), "{summary}");
     });
     assert!(gh.post_log().is_empty(), "nothing is posted until the reviewer submits");
+}
+
+/// A PR Review view on PR #7 showing `diff`, its critique open.
+fn open_critique<'a>(
+    cx: &'a mut TestAppContext,
+    gh: &FakeGh,
+    paths: &Paths,
+    diff: &str,
+) -> (Entity<PrReviewView>, &'a mut VisualTestContext) {
+    std::fs::write(gh.dir.path().join("pr.diff"), diff).unwrap();
+    let (view, cx) = open_view(cx, gh, paths, None);
+    view.update(cx, |view, cx| view.open_changes(("o".into(), "r".into(), 7), cx));
+    eventually(cx, "detail, diff and the cached guide load", |cx| {
+        view.read_with(cx, |view, _| {
+            matches!(view.detail, Some(Ok(_)))
+                && matches!(view.diff, Some(Ok(_)))
+                && view.workbench.loaded_guide().is_some()
+        })
+    });
+    view.update(cx, |view, cx| view.toggle_post_pass(cx));
+    cx.run_until_parked();
+    (view, cx)
+}
+
+/// Change the guide's first critique finding.
+fn edit_finding(
+    view: &Entity<PrReviewView>,
+    cx: &mut VisualTestContext,
+    edit: impl FnOnce(&mut CritiqueFinding),
+) {
+    view.update(cx, |view, cx| {
+        if let Some(Ok(guide)) = &mut view.workbench.guide {
+            edit(&mut Rc::make_mut(guide).post_pass.critique[0]);
+        }
+        cx.notify();
+    });
+    cx.run_until_parked();
+}
+
+fn toast(view: &Entity<PrReviewView>, cx: &mut VisualTestContext) -> String {
+    view.read_with(cx, |view, _| view.toast.clone().map(|(text, _)| text).unwrap_or_default())
+}
+
+const FINDING: &str =
+    "**Case change breaks callers**\n\nAnything matching on `two` stops matching.";
+
+#[gpui_kit::test]
+fn adding_a_critique_finding_keeps_what_the_reviewer_typed(cx: &mut TestAppContext) {
+    let gh = FakeGh::new(false);
+    let data = tempfile::tempdir().unwrap();
+    let paths = Paths::new(data.path());
+    // The second file is long, its change at the end, so the box opened on
+    // it has to be scrolled to.
+    let mut diff = TWO_FILE_DIFF.split("diff --git a/src/b.rs").next().unwrap().to_owned();
+    diff.push_str(
+        "diff --git a/src/b.rs b/src/b.rs\n--- a/src/b.rs\n+++ b/src/b.rs\n@@ -1,201 +1,201 @@\n",
+    );
+    for n in 1..=200 {
+        diff.push_str(&format!(" line {n}\n"));
+    }
+    diff.push_str("-last\n+LAST\n");
+    let (view, cx) = open_critique(cx, &gh, &paths, &diff);
+    let set_typed = |view: &Entity<PrReviewView>, cx: &mut VisualTestContext, text: &str| {
+        let text = text.to_owned();
+        view.update_in(cx, |view, window, cx| {
+            view.inline_comment.update(cx, |input, cx| input.set_value(text, window, cx));
+        });
+    };
+    let typed = |view: &Entity<PrReviewView>, cx: &mut VisualTestContext| {
+        view.read_with(cx, |view, cx| view.inline_comment.read(cx).value().to_string())
+    };
+
+    click(cx, "guide-critique-review-0");
+    assert_eq!(typed(&view, cx), FINDING);
+
+    // On the same line: the finding goes after what was typed, once.
+    set_typed(&view, cx, "My own note");
+    click(cx, "guide-critique-review-0");
+    assert_eq!(typed(&view, cx), format!("My own note\n\n{FINDING}"));
+    click(cx, "guide-critique-review-0");
+    assert_eq!(typed(&view, cx), format!("My own note\n\n{FINDING}"));
+
+    // On another line: nothing is opened, nothing thrown away.
+    edit_finding(&view, cx, |finding| {
+        finding.path = "src/b.rs".into();
+        finding.line = 201;
+    });
+    click(cx, "guide-critique-review-0");
+    assert_eq!(typed(&view, cx), format!("My own note\n\n{FINDING}"));
+    view.read_with(cx, |view, _| {
+        assert!(matches!(&view.composer, Some(InlineComposer::NewLine { line: 2, .. })));
+        let (text, is_error) = view.toast.clone().unwrap();
+        assert!(is_error && text.contains("comment you are writing"), "{text}");
+    });
+
+    // With the box emptied, it moves to the other file's line, which is
+    // prepared in the background, and is scrolled into view once it is.
+    set_typed(&view, cx, "");
+    click(cx, "guide-critique-review-0");
+    assert_eq!(typed(&view, cx), FINDING);
+    eventually(cx, "the second file is prepared and the box placed", |cx| {
+        view.read_with(cx, |view, _| {
+            view.active_prepared(1).is_some()
+                && view.pending_scroll_line.is_none()
+                && view.composer_item.is_some()
+                && view.composer_item == view.item_for_line_anchor(DiffSide::Right, 201)
+        })
+    });
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.diff.as_ref().unwrap().as_ref().unwrap().selected, 1);
+        assert_eq!(
+            view.composer,
+            Some(InlineComposer::NewLine {
+                path: "src/b.rs".into(),
+                side: DiffSide::Right,
+                line: 201,
+                commit_id: HEAD.into(),
+            })
+        );
+        assert!(view.composer_item > Some(100));
+    });
+    cx.run_until_parked();
+    let shown = view.read_with(cx, |view, _| {
+        let top = view.diff_list.logical_scroll_top().item_ix;
+        let item = view.composer_item.unwrap();
+        (top..top + 60).contains(&item)
+    });
+    assert!(shown, "scrolled to the box");
+}
+
+#[gpui_kit::test]
+fn a_critique_finding_on_a_removed_line_is_commented_on_the_old_side(cx: &mut TestAppContext) {
+    let gh = FakeGh::new(false);
+    let data = tempfile::tempdir().unwrap();
+    let paths = Paths::new(data.path());
+    // Old line 2 is removed; new line 2 is `four`, which was old line 4.
+    let diff = "diff --git a/src/a.rs b/src/a.rs\n\
+--- a/src/a.rs\n\
++++ b/src/a.rs\n\
+@@ -1,4 +1,2 @@\n\
+\x20one\n\
+-two\n\
+-three\n\
+\x20four\n";
+    let (view, cx) = open_critique(cx, &gh, &paths, diff);
+    click(cx, "guide-critique-review-0");
+    view.read_with(cx, |view, cx| {
+        assert_eq!(
+            view.composer,
+            Some(InlineComposer::NewLine {
+                path: "src/a.rs".into(),
+                side: DiffSide::Left,
+                line: 2,
+                commit_id: HEAD.into(),
+            })
+        );
+        assert_eq!(view.inline_comment.read(cx).value(), FINDING);
+        assert_eq!(view.composer_item, view.item_for_line_anchor(DiffSide::Left, 2));
+    });
+}
+
+#[gpui_kit::test]
+fn a_critique_finding_off_the_diff_goes_to_the_summary_once(cx: &mut TestAppContext) {
+    let gh = FakeGh::new(false);
+    let data = tempfile::tempdir().unwrap();
+    let paths = Paths::new(data.path());
+    let (view, cx) = open_critique(cx, &gh, &paths, TWO_FILE_DIFF);
+    let summary = |view: &Entity<PrReviewView>, cx: &mut VisualTestContext| {
+        view.read_with(cx, |view, cx| view.comment.read(cx).value().to_string())
+    };
+    let clear_summary = |view: &Entity<PrReviewView>, cx: &mut VisualTestContext| {
+        view.update_in(cx, |view, window, cx| {
+            view.comment.update(cx, |input, cx| input.set_value("", window, cx));
+        });
+    };
+
+    // Each reason is named, and a second click adds nothing.
+    edit_finding(&view, cx, |finding| finding.line = 40);
+    click(cx, "guide-critique-review-0");
+    assert_eq!(summary(&view, cx), format!("{FINDING}\n\n(`src/a.rs:40`)"));
+    assert!(toast(&view, cx).starts_with("That line is not in the diff"), "{}", toast(&view, cx));
+    click(cx, "guide-critique-review-0");
+    assert_eq!(summary(&view, cx), format!("{FINDING}\n\n(`src/a.rs:40`)"));
+    assert_eq!(toast(&view, cx), "That finding is already in the review's summary.");
+
+    clear_summary(&view, cx);
+    edit_finding(&view, cx, |finding| finding.path = "src/gone.rs".into());
+    click(cx, "guide-critique-review-0");
+    assert!(toast(&view, cx).starts_with("src/gone.rs is not in the diff"), "{}", toast(&view, cx));
+
+    clear_summary(&view, cx);
+    edit_finding(&view, cx, |finding| {
+        finding.path = "src/a.rs".into();
+        finding.line = 0;
+    });
+    click(cx, "guide-critique-review-0");
+    assert!(toast(&view, cx).starts_with("The finding names no line"), "{}", toast(&view, cx));
+    assert_eq!(summary(&view, cx), format!("{FINDING}\n\n(`src/a.rs`)"));
+
+    clear_summary(&view, cx);
+    edit_finding(&view, cx, |finding| finding.path = String::new());
+    click(cx, "guide-critique-review-0");
+    assert!(toast(&view, cx).starts_with("The finding names no file"), "{}", toast(&view, cx));
+    assert_eq!(summary(&view, cx), FINDING);
+
+    // Written for an older commit: its line number is that commit's, so it
+    // goes to the summary, saying so, rather than onto whatever is there now.
+    clear_summary(&view, cx);
+    edit_finding(&view, cx, |finding| {
+        finding.path = "src/a.rs".into();
+        finding.line = 2;
+    });
+    view.update(cx, |view, cx| {
+        if let Some(Ok(guide)) = &mut view.workbench.guide {
+            Rc::make_mut(guide).head_oid = "fedcba9876543210fedc".into();
+        }
+        cx.notify();
+    });
+    cx.run_until_parked();
+    click(cx, "guide-critique-review-0");
+    view.read_with(cx, |view, _| assert_eq!(view.composer, None));
+    assert_eq!(summary(&view, cx), format!("{FINDING}\n\n(`src/a.rs:2`, in older commit fedcba9)"));
+    assert!(toast(&view, cx).starts_with("The critique was written for an older commit"));
+    assert!(gh.post_log().is_empty(), "nothing is posted until the reviewer submits");
+}
+
+#[gpui_kit::test]
+fn a_critique_finding_added_before_the_diff_is_there_waits_for_it(cx: &mut TestAppContext) {
+    let gh = FakeGh::new(false);
+    let data = tempfile::tempdir().unwrap();
+    let paths = Paths::new(data.path());
+    let (view, cx) = open_critique(cx, &gh, &paths, TWO_FILE_DIFF);
+
+    // As after the head moved while on the Summary: no diff, yet the button
+    // is there to press.
+    view.update(cx, |view, cx| {
+        view.show_page(Page::Summary, cx);
+        view.diff = None;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    click(cx, "guide-critique-review-0");
+    eventually(cx, "the diff loads and the comment opens", |cx| {
+        view.read_with(cx, |view, _| view.composer.is_some())
+    });
+    view.read_with(cx, |view, cx| {
+        assert!(view.page == Page::Changes);
+        assert!(view.pending_critique.is_none());
+        assert_eq!(
+            view.composer,
+            Some(InlineComposer::NewLine {
+                path: "src/a.rs".into(),
+                side: DiffSide::Right,
+                line: 2,
+                commit_id: HEAD.into(),
+            })
+        );
+        assert_eq!(view.inline_comment.read(cx).value(), FINDING);
+    });
+
+    // A closed pull request takes no comments: the button is disabled.
+    view.update(cx, |view, cx| {
+        view.close_composer(cx);
+        if let Some(Ok(detail)) = &mut view.detail {
+            detail.state = tempest_core::pr::review::DetailState::Closed;
+        }
+        cx.notify();
+    });
+    cx.run_until_parked();
+    click(cx, "guide-critique-review-0");
+    view.read_with(cx, |view, _| assert_eq!(view.composer, None));
 }

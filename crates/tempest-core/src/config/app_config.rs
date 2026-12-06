@@ -473,6 +473,8 @@ pub struct AppConfig {
     /// Names of environment variables passed to each agent at launch. The
     /// values live in the Keychain.
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub claude_env_var_names: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub pi_env_var_names: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub codex_env_var_names: Option<Vec<String>>,
@@ -519,10 +521,18 @@ pub struct AppConfig {
     /// place when Tempest quits, without asking. Off unless `true`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub install_updates_on_quit: Option<bool>,
-    /// Whether Code Review automatically pre-builds PR comprehension guides
+    /// Whether PR Review automatically pre-builds PR comprehension guides
     /// in the background for triage-ready PRs waiting on your review.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pr_guide_prebuild: Option<bool>,
+    /// Repositories (`owner/repo`) PR Review leaves out of its lists and
+    /// fetches nothing about.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pr_review_ignored_repos: Option<Vec<String>>,
+    /// Whether PR Review lists only pull requests updated in the last
+    /// week. Off unless `true`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pr_review_recent_only: Option<bool>,
     /// Global cap on concurrently running agents when starting a multi-agent
     /// fan-out run. Defaults to [`crate::fan_out::DEFAULT_MAX_CONCURRENT_AGENTS`].
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -538,6 +548,10 @@ pub struct AppConfig {
     /// when asked.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub change_review: Option<ChangeReviewMode>,
+    /// When this Mac counts as too busy for a new worktree, which then
+    /// goes to an SSH host that takes work.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub placement: Option<crate::placement::PlacementConfig>,
     /// Top-level keys this version does not interpret, written back as read.
     #[serde(flatten)]
     pub unknown: Map<String, Value>,
@@ -558,6 +572,7 @@ impl Default for AppConfig {
             pi_args: None,
             codex_args: None,
             antigravity_args: None,
+            claude_env_var_names: None,
             pi_env_var_names: None,
             codex_env_var_names: None,
             antigravity_env_var_names: None,
@@ -578,10 +593,13 @@ impl Default for AppConfig {
             check_for_updates: None,
             install_updates_on_quit: None,
             pr_guide_prebuild: None,
+            pr_review_ignored_repos: None,
+            pr_review_recent_only: None,
             max_concurrent_agents: None,
             worktree_include_disabled: None,
             pr_defaults: None,
             change_review: None,
+            placement: None,
             unknown: Map::new(),
         }
     }
@@ -612,6 +630,7 @@ const KNOWN_KEYS: &[&str] = &[
     "piArgs",
     "codexArgs",
     "antigravityArgs",
+    "claudeEnvVarNames",
     "piEnvVarNames",
     "codexEnvVarNames",
     "antigravityEnvVarNames",
@@ -632,10 +651,13 @@ const KNOWN_KEYS: &[&str] = &[
     "checkForUpdates",
     "installUpdatesOnQuit",
     "prGuidePrebuild",
+    "prReviewIgnoredRepos",
+    "prReviewRecentOnly",
     "maxConcurrentAgents",
     "worktreeIncludeDisabled",
     "prDefaults",
     "changeReview",
+    "placement",
 ];
 
 fn string(object: &Map<String, Value>, key: &str) -> Option<String> {
@@ -837,6 +859,7 @@ pub fn normalize_config(raw: &Value) -> AppConfig {
     config.pi_args = string_array(raw, "piArgs");
     config.codex_args = string_array(raw, "codexArgs");
     config.antigravity_args = string_array(raw, "antigravityArgs");
+    config.claude_env_var_names = string_array(raw, "claudeEnvVarNames");
     config.pi_env_var_names = string_array(raw, "piEnvVarNames");
     config.codex_env_var_names = string_array(raw, "codexEnvVarNames");
     config.antigravity_env_var_names = string_array(raw, "antigravityEnvVarNames");
@@ -876,6 +899,19 @@ pub fn normalize_config(raw: &Value) -> AppConfig {
     config.check_for_updates = boolean(raw, "checkForUpdates");
     config.install_updates_on_quit = boolean(raw, "installUpdatesOnQuit");
     config.pr_guide_prebuild = boolean(raw, "prGuidePrebuild");
+    config.pr_review_ignored_repos =
+        raw.get("prReviewIgnoredRepos").and_then(Value::as_array).map(|items| {
+            let mut unique: Vec<String> = Vec::new();
+            for slug in items.iter().filter_map(Value::as_str).map(str::trim) {
+                if crate::pr::review::repo_key(slug).is_some()
+                    && !unique.iter().any(|seen| seen.eq_ignore_ascii_case(slug))
+                {
+                    unique.push(slug.to_owned());
+                }
+            }
+            unique
+        });
+    config.pr_review_recent_only = boolean(raw, "prReviewRecentOnly");
     config.max_concurrent_agents = raw
         .get("maxConcurrentAgents")
         .and_then(Value::as_u64)
@@ -885,6 +921,8 @@ pub fn normalize_config(raw: &Value) -> AppConfig {
     config.pr_defaults = section(raw, "prDefaults").and_then(normalize_pr_defaults);
     config.change_review =
         raw.get("changeReview").and_then(Value::as_str).and_then(ChangeReviewMode::from_key);
+    config.placement =
+        raw.get("placement").and_then(|value| serde_json::from_value(value.clone()).ok());
 
     config.unknown = raw
         .iter()
@@ -1047,6 +1085,23 @@ mod tests {
         assert_eq!(normalized.pi_path, None);
         assert_eq!(normalized.codex_args, None);
         assert_eq!(normalized.sessions_on_quit, None);
+    }
+
+    #[test]
+    fn pr_review_scope_round_trips() {
+        let normalized = normalize_config(&json!({
+            "prReviewIgnoredRepos": ["acme/web", " ACME/Web ", "nope", 5, "o/api", "https://github.com/a/b"],
+            "prReviewRecentOnly": true,
+        }));
+        assert_eq!(
+            normalized.pr_review_ignored_repos,
+            Some(vec!["acme/web".to_owned(), "o/api".to_owned()])
+        );
+        assert_eq!(normalized.pr_review_recent_only, Some(true));
+        let saved = normalized.on_disk();
+        assert_eq!(saved["prReviewIgnoredRepos"], json!(["acme/web", "o/api"]));
+        assert_eq!(saved["prReviewRecentOnly"], json!(true));
+        assert!(normalize_config(&saved).unknown.is_empty());
     }
 
     #[test]

@@ -99,9 +99,9 @@ pub const COMMANDS: &[Command] = &[
     command("new-shell", "New Shell Tab", Tabs, Some("cmd+enter"), true),
     command("new-browser", "Browser", Tabs, Some("cmd+shift+b"), true),
     command("history", "Chat History", Tabs, Some("cmd+shift+h"), true),
-    // tempest2's Code Review tab. Code Review is not a tab here: the app
+    // tempest2's Code Review tab. PR Review is not a tab here: the app
     // takes this id to show the view, and leaves it out of the palette.
-    command("pr-dashboard", "Show Code Review", View, None, false),
+    command("pr-dashboard", "Show PR Review", View, None, false),
     command("close-tab", "Close Tab", Tabs, Some("cmd+w"), false),
     command("tab.move-to-new-window", "Move Tab to New Window", Tabs, None, false),
     command("window.new", "New Window", App, Some("cmd+shift+n"), false),
@@ -136,7 +136,7 @@ pub const COMMANDS: &[Command] = &[
     ),
     command("notifications.toggle-silence", "Toggle Silence All Notifications", App, None, false),
     // The id predates the rename from "Dashboard"; kept so custom keybindings survive.
-    command("dashboard-view", "Toggle Code Review View", View, Some("cmd+4"), false),
+    command("dashboard-view", "Toggle PR Review View", View, Some("cmd+4"), false),
     command("vcs-view", "Toggle VCS View", View, Some("cmd+5"), false),
     command("vcs.refresh", "Refresh VCS View", View, Some("cmd+r"), false),
     command("vcs.add-comment", "Add Diff Comment", View, Some("cmd+alt+c"), false),
@@ -145,6 +145,7 @@ pub const COMMANDS: &[Command] = &[
     command("vcs.stage-hunk", "Stage Hunk", View, Some("cmd+alt+s"), false),
     command("vcs.unstage-hunk", "Unstage Hunk", View, Some("cmd+alt+u"), false),
     command("vcs.discard-hunk", "Discard Hunk", View, Some("cmd+alt+backspace"), false),
+    command("vcs.restore-discarded", "Restore Discarded Changes…", View, None, false),
     command("vcs.stage-lines", "Stage Selected Lines", View, Some("cmd+alt+shift+s"), false),
     command("vcs.unstage-lines", "Unstage Selected Lines", View, Some("cmd+alt+shift+u"), false),
     command(
@@ -178,6 +179,7 @@ pub const COMMANDS: &[Command] = &[
     command("clone-repo", "Add Remote Repository", Repo, None, false),
     // Not in tempest2: another machine to run terminals and agents on.
     command("add-host", "Add SSH Host…", Repo, None, false),
+    command("host.forward-port", "Forward Port from Host…", Worktree, None, false),
     command("install-herdr-core", "Install herdr-core…", App, None, false),
     // Not in tempest2, which had no updater.
     command("check-for-updates", "Check for Updates…", App, None, false),

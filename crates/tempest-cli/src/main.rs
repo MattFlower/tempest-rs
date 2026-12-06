@@ -253,8 +253,12 @@ fn main() {
     // must not see them. An agent launched from here is given its own,
     // from the Keychain.
     let config = tempest_core::config::AppConfig::load(&paths);
-    let given =
-        [&config.pi_env_var_names, &config.codex_env_var_names, &config.antigravity_env_var_names];
+    let given = [
+        &config.claude_env_var_names,
+        &config.pi_env_var_names,
+        &config.codex_env_var_names,
+        &config.antigravity_env_var_names,
+    ];
     // Those the settings name now, and those the agent was started with,
     // which the settings may since have stopped naming.
     let started_with = std::env::var(tempest_core::agents::GIVEN_ENV_NAMES).unwrap_or_default();

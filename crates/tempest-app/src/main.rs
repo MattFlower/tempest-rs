@@ -13,9 +13,6 @@ mod assets;
 mod bench;
 mod browser_server;
 mod browser_view;
-mod code_review_guide;
-mod code_review_panels;
-mod code_review_view;
 mod diff_comments_ui;
 mod editor_view;
 mod fan_out_view;
@@ -23,9 +20,13 @@ mod history_view;
 mod host_fs;
 mod jj_view;
 mod lsp;
+mod markdown_diff_view;
 mod mermaid_render;
 mod native;
 mod palette;
+mod pr_review_guide;
+mod pr_review_panels;
+mod pr_review_view;
 mod scheduled_work_view;
 mod session_manager_view;
 mod session_panel;
@@ -56,20 +57,26 @@ fn menus() -> Vec<Menu> {
         items: COMMANDS
             .iter()
             .filter(|command| categories.contains(&command.category))
-            .filter(|command| !matches!(command.id, "about" | "window.new" | "window.close"))
+            .filter(|command| {
+                !matches!(command.id, "about" | "check-for-updates" | "window.new" | "window.close")
+            })
             .filter(|command| app_view::AVAILABLE_COMMANDS.contains(&command.id))
             .map(|command| MenuItem::action(command.label, RunCommand(command.id)))
             .collect(),
         disabled: false,
     };
     let mut app = group("Tempest", &[CommandCategory::App, CommandCategory::Palette]);
-    if let Some(about) = tempest_core::commands::get_command("about")
-        .filter(|command| app_view::AVAILABLE_COMMANDS.contains(&command.id))
-    {
-        app.items.splice(
-            0..0,
-            [MenuItem::action(about.label, RunCommand(about.id)), MenuItem::separator()],
-        );
+    let mut top: Vec<MenuItem> = ["about", "check-for-updates"]
+        .into_iter()
+        .filter_map(|id| {
+            tempest_core::commands::get_command(id)
+                .filter(|command| app_view::AVAILABLE_COMMANDS.contains(&command.id))
+        })
+        .map(|command| MenuItem::action(command.label, RunCommand(command.id)))
+        .collect();
+    if !top.is_empty() {
+        top.push(MenuItem::separator());
+        app.items.splice(0..0, top);
     }
     app.items.extend([MenuItem::separator(), MenuItem::action("Quit Tempest", Quit)]);
     let file = Menu {
@@ -273,7 +280,7 @@ mod tests {
     }
 
     #[test]
-    fn about_tempest_is_first_in_the_application_menu() {
+    fn about_and_check_for_updates_are_at_the_top_of_the_application_menu() {
         let bar = menus();
         let app = &bar[0];
         assert_eq!(app.name.as_ref(), "Tempest");
@@ -282,13 +289,25 @@ mod tests {
             MenuItem::Action { name, action, .. }
                 if name.as_ref() == "About Tempest" && action.partial_eq(&RunCommand("about"))
         ));
-        assert!(matches!(app.items[1], MenuItem::Separator));
+        assert!(matches!(
+            &app.items[1],
+            MenuItem::Action { name, action, .. }
+                if name.as_ref() == "Check for Updates…"
+                    && action.partial_eq(&RunCommand("check-for-updates"))
+        ));
+        assert!(matches!(app.items[2], MenuItem::Separator));
         let about_count = app
             .items
             .iter()
             .filter(|item| matches!(item, MenuItem::Action { name, .. } if name.as_ref() == "About Tempest"))
             .count();
         assert_eq!(about_count, 1, "About Tempest is not duplicated");
+        let updates_count = app
+            .items
+            .iter()
+            .filter(|item| matches!(item, MenuItem::Action { name, .. } if name.as_ref() == "Check for Updates…"))
+            .count();
+        assert_eq!(updates_count, 1, "Check for Updates… is not duplicated");
         assert!(matches!(
             app.items.last(),
             Some(MenuItem::Action { name, action, .. })
@@ -321,6 +340,22 @@ mod tests {
         cx.run_until_parked();
         view.read_with(cx, |app, _| {
             assert!(app.is_about_open(), "RunCommand(\"about\") opens the About modal");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn check_for_updates_menu_action_runs_update_check(cx: &mut gpui_kit::TestAppContext) {
+        let (_scratch, view, cx) = app_view::test_support::app_on_repo_in_root(cx);
+        let core = view.read_with(cx, |app, _| app.core_entity());
+        cx.update(|_, cx| register_command_action(core, cx));
+        cx.dispatch_action(RunCommand("check-for-updates"));
+        cx.run_until_parked();
+        view.read_with(cx, |app, cx| {
+            assert_eq!(
+                app.core_notice(cx).as_deref(),
+                Some(tempest_core::update::InstallSource::Development.explanation()),
+                "RunCommand(\"check-for-updates\") runs the update check"
+            );
         });
     }
 }

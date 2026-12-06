@@ -289,7 +289,7 @@ fn execute(
                 from_agent_id: from,
                 no_header,
             })?;
-            io.show(json, &json!({ "ok": true, "run": run }), format::fan_out_run(&run));
+            io.show(json, &format::fan_out_run_json(&run), format::fan_out_run(&run));
         }
         Command::RunList { repo } => {
             let runs = connect()?.fan_out_runs(repo.as_deref())?;
@@ -297,7 +297,7 @@ fn execute(
         }
         Command::RunShow { id } => {
             let run = connect()?.fan_out_run(&id)?;
-            io.show(json, &json!({ "ok": true, "run": run }), format::fan_out_run(&run));
+            io.show(json, &format::fan_out_run_json(&run), format::fan_out_run(&run));
         }
         Command::SessionsList => {
             let control = connect()?;
@@ -516,7 +516,7 @@ fn execute(
         Command::BrowserOpen { url, focus, ephemeral } => {
             let resp = browser.open(url, focus, ephemeral)?;
             if json {
-                io.json(&json!({
+                let mut payload = json!({
                     "tabId": resp.tab_id,
                     "worktreePath": resp.worktree_path,
                     "url": resp.url,
@@ -524,23 +524,37 @@ fn execute(
                     "controlState": resp.control_state,
                     "untrustedPageContent": true,
                     "untrustedContentNotice": UNTRUSTED_CONTENT_NOTICE,
-                }));
+                });
+                if let Some(fwd) = &resp.forwarded {
+                    payload["forwarded"] = serde_json::to_value(fwd).unwrap_or(Value::Null);
+                }
+                io.json(&payload);
             } else {
                 io.line(&format!("Opened browser tab {} ({})", resp.tab_id, resp.url));
+                if let Some(fwd) = &resp.forwarded {
+                    io.line(&fwd.note);
+                }
             }
         }
         Command::BrowserNavigate { tab_id, target } => {
             let resp = browser.navigate(tab_id, target)?;
             if json {
-                io.json(&json!({
+                let mut payload = json!({
                     "tabId": resp.tab_id,
                     "url": resp.url,
                     "title": quote_page_title(&resp.title),
                     "untrustedPageContent": true,
                     "untrustedContentNotice": UNTRUSTED_CONTENT_NOTICE,
-                }));
+                });
+                if let Some(fwd) = &resp.forwarded {
+                    payload["forwarded"] = serde_json::to_value(fwd).unwrap_or(Value::Null);
+                }
+                io.json(&payload);
             } else {
                 io.line(&format!("Navigated {} -> {}", resp.tab_id, resp.url));
+                if let Some(fwd) = &resp.forwarded {
+                    io.line(&fwd.note);
+                }
             }
         }
         Command::BrowserSnapshot { tab_id, selector, max_depth, interactive_only } => {
@@ -554,7 +568,11 @@ fn execute(
         Command::BrowserScreenshot { tab_id, element_ref, selector, rect, save_path } => {
             let mut resp = browser.screenshot(tab_id, element_ref, selector, rect)?;
             if let Some(dest) = save_path {
-                resp.path = crate::browser::export_screenshot_to_path(&resp.path, &dest)?;
+                resp.path = if browser.on_host {
+                    crate::browser::export_screenshot_base64_to_path(&resp.data_base64, &dest)?
+                } else {
+                    crate::browser::export_screenshot_to_path(&resp.path, &dest)?
+                };
             }
             if json {
                 io.json(&screenshot_metadata_json(&resp, false));
@@ -672,6 +690,33 @@ fn execute(
                 io.json(&resp);
             } else {
                 io.line(&format!("Closed browser tab {}.", resp.tab_id));
+            }
+        }
+        Command::BrowserForward { port } => {
+            let resp = browser.forward(port)?;
+            if json {
+                io.json(&resp);
+            } else {
+                io.line(&resp.note);
+            }
+        }
+        Command::BrowserForwards => {
+            let resp = browser.forwards()?;
+            if json {
+                io.json(&resp);
+            } else {
+                io.line(&format::browser_forwards(&resp));
+            }
+        }
+        Command::BrowserUnforward { port } => {
+            let resp = browser.unforward(port)?;
+            if json {
+                io.json(&resp);
+            } else {
+                io.line(&format!(
+                    "Stopped forward {}:{} (local port {}).",
+                    resp.host, resp.remote_port, resp.local_port
+                ));
             }
         }
     }

@@ -567,6 +567,13 @@ impl WorktreeManager {
             .unwrap_or_default()
     }
 
+    /// Like [`Self::branches`], each saying whether it is local or only on a remote.
+    pub fn branch_options(&self, repo_id: &str) -> Vec<crate::vcs::BranchOption> {
+        self.entry(repo_id)
+            .and_then(|entry| entry.provider.list_branch_options().ok())
+            .unwrap_or_default()
+    }
+
     /// Resolve a base specification for `repo_id` to an exact immutable commit.
     pub fn resolve_base(
         &self,
@@ -1502,6 +1509,37 @@ impl WorktreeManager {
         let slugs = parse_remote_slugs(&output.stdout);
         self.remote_repos_cache.insert(repo_path.to_owned(), slugs.clone());
         slugs
+    }
+
+    /// The address of a Git repository's `origin` (or of its only
+    /// remote), which is what another machine would clone it from.
+    pub fn origin_url(&self, repo_path: &str) -> Option<String> {
+        let git = Tool::new("git", self.config.git_path.clone(), self.resolver.clone());
+        let names = git.output(&["remote"], Path::new(repo_path)).ok()?;
+        let names: Vec<&str> =
+            names.stdout.lines().map(str::trim).filter(|name| !name.is_empty()).collect();
+        let remote = if names.contains(&"origin") {
+            "origin"
+        } else if names.len() == 1 {
+            names[0]
+        } else {
+            return None;
+        };
+        // As configured, not as `insteadOf` rewrites it.
+        let key = format!("remote.{remote}.url");
+        let url = git.output(&["config", "--get", &key], Path::new(repo_path)).ok()?;
+        (url.code == 0)
+            .then(|| url.stdout.lines().next().unwrap_or_default().trim().to_owned())
+            .filter(|url| !url.is_empty())
+    }
+
+    /// [`Self::origin_url`] for every Git repository, by its path.
+    pub fn origin_urls(&self) -> Vec<(String, String)> {
+        self.repos
+            .iter()
+            .filter(|entry| entry.repo.vcs_type == VcsType::Git)
+            .filter_map(|entry| Some((entry.repo.path.clone(), self.origin_url(&entry.repo.path)?)))
+            .collect()
     }
 
     fn provider_for_worktree(&self, worktree_path: &str) -> Option<(&Worktree, &RepoEntry)> {

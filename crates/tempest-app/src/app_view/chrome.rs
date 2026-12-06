@@ -336,7 +336,7 @@ impl AppView {
                                 window.defer(cx, move |window, cx| {
                                     let _ = view.update(cx, |this, cx| {
                                         if let Some(repo) = repo {
-                                            this.open_repo_settings(repo, window, cx);
+                                            this.open_manage_scripts(repo, window, cx);
                                         }
                                     });
                                 });
@@ -391,9 +391,9 @@ impl AppView {
     /// The strip of icons down the left edge that chooses what the
     /// sidebar and the main area show.
     pub(super) fn render_activity_bar(&self, cx: &mut Context<Self>) -> AnyElement {
-        // Code Review, the managers and Scheduled Work cover the sidebar,
+        // PR Review, the managers and Scheduled Work cover the sidebar,
         // the Git view and the Run pane: while one shows, theirs are not lit.
-        let review = self.code_review_open;
+        let review = self.pr_review_open;
         let managing = self.worktree_manager_view().is_some();
         let sessions = self.session_manager_view().is_some();
         let comparing = self.fan_out_view.is_some();
@@ -494,7 +494,7 @@ impl AppView {
             .child(divider())
             .child(activity_button(
                 IconName::GitPullRequest,
-                "Code Review  ⌘4",
+                "PR Review  ⌘4",
                 "dashboard-view",
                 review,
                 true,

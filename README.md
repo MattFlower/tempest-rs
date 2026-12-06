@@ -75,7 +75,9 @@ one's branch, its changes and how its agents are doing.
 
 **Other machines, too.** Add an ssh host, then a folder on it. Its shells and
 agents sit in the sidebar beside your local work. They keep running when the
-connection drops and pick up where they were when it comes back.
+connection drops and pick up where they were when it comes back. A repository
+there has its worktrees listed with your local ones, and when this Mac is
+busy a new worktree can start on a host instead.
 
 ## What's inside
 
@@ -86,7 +88,7 @@ connection drops and pick up where they were when it comes back.
 - **Git and Jujutsu**: stage, commit, push, merge and rebase from one view,
   with syntax-coloured diffs. AI Context shows which agent session touched
   each file.
-- **Code Review**: pull requests waiting on you or your team, and your own, in
+- **PR Review**: pull requests waiting on you or your team, and your own, in
   one list. You can read them, check them out into a worktree, or open them
   on GitHub.
 - **Browser and viewers**: WebKit tabs with bookmarks, a markdown viewer that

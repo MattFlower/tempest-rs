@@ -237,6 +237,13 @@ pub enum Command {
     BrowserClose {
         tab_id: String,
     },
+    BrowserForward {
+        port: u16,
+    },
+    BrowserForwards,
+    BrowserUnforward {
+        port: u16,
+    },
 }
 
 /// The options shared by `agent launch` and `worktree create --agent`.
@@ -1713,14 +1720,57 @@ pub fn parse(args: &[String]) -> Result<Parsed, ArgError> {
             no_extra(&flags.positionals[1..], json)?;
             done(Command::BrowserClose { tab_id }, json)
         }
+        ("browser", Some("forward")) => {
+            let mut flags = parse_flags(rest, &[JSON])?;
+            let json = flags.has("json");
+            let Some(raw_port) = flags.positionals.first() else {
+                return Err(ArgError {
+                    message: "Usage: tempest browser forward <port> [--json]".into(),
+                    json,
+                });
+            };
+            no_extra(&flags.positionals[1..], json)?;
+            let port = parse_port_arg(raw_port, json)?;
+            done(Command::BrowserForward { port }, json)
+        }
+        ("browser", Some("forwards")) => {
+            let mut flags = parse_flags(rest, &[JSON])?;
+            let json = flags.has("json");
+            no_extra(&flags.positionals, json)?;
+            done(Command::BrowserForwards, json)
+        }
+        ("browser", Some("unforward")) => {
+            let mut flags = parse_flags(rest, &[JSON])?;
+            let json = flags.has("json");
+            let Some(raw_port) = flags.positionals.first() else {
+                return Err(ArgError {
+                    message: "Usage: tempest browser unforward <port> [--json]".into(),
+                    json,
+                });
+            };
+            no_extra(&flags.positionals[1..], json)?;
+            let port = parse_port_arg(raw_port, json)?;
+            done(Command::BrowserUnforward { port }, json)
+        }
         ("browser", verb) => fail(format!(
-            "Unknown browser command '{}'. Expected: list, open, navigate, snapshot, screenshot, console, click, type, fill, press, wait, ask-user, eval, close",
+            "Unknown browser command '{}'. Expected: list, open, navigate, snapshot, screenshot, console, click, type, fill, press, wait, ask-user, eval, close, forward, forwards, unforward",
             verb.unwrap_or_default()
         )),
 
         (other, _) => fail(format!(
             "Unknown command '{other}'. Run `tempest --help` for usage or `tempest --skill` for the agent manual."
         )),
+    }
+}
+
+fn parse_port_arg(raw: &str, json: bool) -> Result<u16, ArgError> {
+    let trimmed = raw.trim();
+    match trimmed.parse::<u16>() {
+        Ok(port) if port > 0 => Ok(port),
+        _ => Err(ArgError {
+            message: format!("Invalid port '{raw}': expected integer 1..=65535"),
+            json,
+        }),
     }
 }
 
@@ -2305,6 +2355,11 @@ mod tests {
             Command::BrowserEval { tab_id: "t1".into(), expression: "document.title".into() }
         );
         assert_eq!(command("browser close t1"), Command::BrowserClose { tab_id: "t1".into() });
+        assert_eq!(command("browser forward 3000"), Command::BrowserForward { port: 3000 });
+        assert_eq!(command("browser forwards"), Command::BrowserForwards);
+        assert_eq!(command("browser unforward 3000"), Command::BrowserUnforward { port: 3000 });
+        assert!(parse(&["browser".into(), "forward".into(), "0".into()]).is_err());
+        assert!(parse(&["browser".into(), "forward".into(), "99999".into()]).is_err());
 
         // Validation errors.
         assert!(error("browser click t1 --ref bad").contains("Invalid --ref"));

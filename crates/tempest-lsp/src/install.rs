@@ -57,6 +57,7 @@ fn run_within(command: &mut Command, what: &str, limit: std::time::Duration) -> 
     use std::io::Read as _;
     use std::os::unix::process::CommandExt as _;
     use std::process::Stdio;
+    crate::keep_only_standard_descriptors(command);
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

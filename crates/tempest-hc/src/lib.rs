@@ -521,6 +521,97 @@ pub fn socket_path(session: &str) -> PathBuf {
     state_dir(session).join(name)
 }
 
+/// A herdr-core of a test's own, in a scratch state directory, that is
+/// stopped when this is dropped: when the test ends, and also when it
+/// panics. A core is a daemon, so one that is not stopped outlives the
+/// test, and once the scratch directory is deleted nothing can reach its
+/// socket to stop it. Make this after the directory, so that it is dropped
+/// first.
+pub struct ScratchCore {
+    hc: PathBuf,
+    session: String,
+    state_home: PathBuf,
+}
+
+impl ScratchCore {
+    /// Start a core named `session` with `state_home` as its
+    /// `XDG_STATE_HOME`, and wait until it takes connections.
+    pub fn start(hc: &Path, session: &str, state_home: &Path) -> Result<ScratchCore, String> {
+        let core = ScratchCore::watch(hc, session, state_home);
+        let started = core
+            .command()
+            .args(["server", "start"])
+            .output()
+            .map_err(|error| format!("cannot run {}: {error}", hc.display()))?;
+        if !started.status.success() {
+            return Err(format!(
+                "hc server start failed: {}",
+                String::from_utf8_lossy(&started.stderr).trim()
+            ));
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            match HcClient::connect_socket(&core.socket()) {
+                Ok(_) => return Ok(core),
+                Err(error) if std::time::Instant::now() >= deadline => {
+                    return Err(error.to_string());
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(50)),
+            }
+        }
+    }
+
+    /// Stop on drop a core that something else starts, or may start, there:
+    /// a far core started through a stand-in for ssh, say.
+    pub fn watch(hc: &Path, session: &str, state_home: &Path) -> ScratchCore {
+        ScratchCore {
+            hc: hc.to_owned(),
+            session: session.to_owned(),
+            state_home: state_home.to_owned(),
+        }
+    }
+
+    /// Where the core listens.
+    pub fn socket(&self) -> PathBuf {
+        self.state_home
+            .join("herdr-core")
+            .join(&self.session)
+            .join(format!("{}.sock", self.session))
+    }
+
+    /// A new connection to the core.
+    pub fn connect(&self) -> Result<HcClient, HcError> {
+        HcClient::connect_socket(&self.socket())
+    }
+
+    pub fn session(&self) -> &str {
+        &self.session
+    }
+
+    /// Stop the core and every terminal in it now; nothing if it is not
+    /// running. Dropping this does it again.
+    pub fn stop(&self) {
+        let _ = self.command().args(["server", "stop"]).output();
+    }
+
+    fn command(&self) -> Command {
+        let mut command = Command::new(&self.hc);
+        command
+            .env("HC_SESSION", &self.session)
+            .env("XDG_STATE_HOME", &self.state_home)
+            .env_remove("XDG_RUNTIME_DIR")
+            .env_remove("HC_SOCKET")
+            .stdin(Stdio::null());
+        command
+    }
+}
+
+impl Drop for ScratchCore {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 /// The sessions whose socket is on disk, by name, with that socket, by the
 /// same rules as [`socket_path`]. A socket left by a core that has since
 /// died is listed too: only connecting tells. With `HC_SOCKET` set there is
@@ -892,6 +983,23 @@ impl HcClient {
         Ok(terminals.into_iter().filter_map(|terminal| Self::terminal(terminal).ok()).collect())
     }
 
+    /// Hear about changes to named documents (each entry may end with `*` as a
+    /// prefix). One subscription per client.
+    pub fn subscribe_docs(
+        &self,
+        docs: &[&str],
+        handler: impl FnMut(HcNotice) + Send + 'static,
+    ) -> Result<(), HcError> {
+        *self.inner.events.lock() = Some(Box::new(handler));
+        self.start_call(
+            "events.subscribe",
+            json!({ "docs": docs }),
+            Pending::Subscribe,
+            CALL_TIMEOUT,
+        )?;
+        Ok(())
+    }
+
     /// Every terminal carrying all of `labels`, finished ones too, and
     /// the machines as they were in that same answer. A machine the
     /// answer does not show as connected had its terminals left out, so
@@ -1104,6 +1212,42 @@ impl HcClient {
         }
         let result = self.call("file.write", request)?;
         Ok(result["bytes"].as_u64().unwrap_or(0) as usize)
+    }
+
+    /// Read an opaque JSON document and its version (0 when never written),
+    /// here or on a remote machine (`on`).
+    pub fn doc_get(&self, on: Option<&str>, name: &str) -> Result<(Value, u64), HcError> {
+        let mut request = json!({ "name": name });
+        if let Some(machine) = on {
+            request["on"] = Value::from(machine);
+        }
+        let result = self.call("doc.get", request)?;
+        Ok((
+            result.get("value").cloned().unwrap_or(Value::Null),
+            result["version"].as_u64().unwrap_or(0),
+        ))
+    }
+
+    /// Atomically write an opaque JSON document (up to 1 MiB) if `version`
+    /// matches (`Value::Null` deletes the value while retaining its version).
+    /// Returns the new version.
+    pub fn doc_set(
+        &self,
+        on: Option<&str>,
+        name: &str,
+        value: Value,
+        version: u64,
+    ) -> Result<u64, HcError> {
+        let mut request = json!({
+            "name": name,
+            "value": value,
+            "version": version,
+        });
+        if let Some(machine) = on {
+            request["on"] = Value::from(machine);
+        }
+        let result = self.call("doc.set", request)?;
+        Ok(result["version"].as_u64().unwrap_or(version + 1))
     }
 
     /// Stop the core and everything it hosts. For tests and scratch sessions.

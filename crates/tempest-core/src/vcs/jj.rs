@@ -1,10 +1,11 @@
 //! Jujutsu: workspaces are jj workspaces.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use super::{
-    BaseSpec, BranchHealth, DiffStats, ResolvedBase, Tool, VcsError, VcsProvider, WorktreeEntry,
-    is_commit_id, parse_diff_stat_summary,
+    BaseSpec, BranchHealth, BranchOption, DiffStats, ResolvedBase, Tool, VcsError, VcsProvider,
+    WorktreeEntry, is_commit_id, parse_diff_stat_summary,
 };
 use crate::types::VcsType;
 
@@ -470,17 +471,18 @@ impl VcsProvider for JjProvider {
         Some(BranchHealth::Ok)
     }
 
-    fn list_branches(&self) -> Result<Vec<String>, VcsError> {
-        let output =
-            self.jj.run(&["bookmark", "list", "--template", r#"name ++ "\n""#], &self.repo_path)?;
-        let mut names: Vec<String> = output
-            .lines()
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-            .map(str::to_owned)
-            .collect();
-        names.sort_by_key(|name| name.to_lowercase());
-        Ok(names)
+    fn list_branch_options(&self) -> Result<Vec<BranchOption>, VcsError> {
+        let output = self.jj.run(
+            &[
+                "bookmark",
+                "list",
+                "--all-remotes",
+                "--template",
+                r#"name ++ "\t" ++ remote ++ "\t" ++ present ++ "\n""#,
+            ],
+            &self.repo_path,
+        )?;
+        Ok(parse_bookmark_options(&output))
     }
 
     fn is_branch_pushed(&self, branch: &str) -> bool {
@@ -488,6 +490,41 @@ impl VcsProvider for JjProvider {
             .run(&["bookmark", "list", "--tracked", "-T", r#"name ++ "\n""#], &self.repo_path)
             .is_ok_and(|output| output.lines().any(|line| line.trim() == branch))
     }
+}
+
+/// Bookmarks to start a workspace from, out of `jj bookmark list
+/// --all-remotes` printing `name\tremote\tpresent` per line. A local
+/// bookmark counts only while present (one deleted but not yet pushed is
+/// still listed); a remote one is offered as `name@remote`, which `jj new`
+/// resolves, unless a local bookmark of that name is there. The `git`
+/// pseudo-remote of a colocated repository mirrors the local bookmarks and
+/// is left out.
+fn parse_bookmark_options(output: &str) -> Vec<BranchOption> {
+    let rows: Vec<(&str, &str, bool)> = output
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split('\t');
+            let (name, remote, present) = (fields.next()?, fields.next()?, fields.next()?);
+            (!name.is_empty()).then_some((name, remote, present == "true"))
+        })
+        .collect();
+    let local: HashSet<&str> = rows
+        .iter()
+        .filter(|(_, remote, present)| remote.is_empty() && *present)
+        .map(|(name, ..)| *name)
+        .collect();
+    let mut options: Vec<BranchOption> = rows
+        .iter()
+        .filter(|(_, _, present)| *present)
+        .filter_map(|(name, remote, _)| match *remote {
+            "" => Some(BranchOption { name: (*name).to_owned(), local: true }),
+            "git" => None,
+            _ if local.contains(name) => None,
+            remote => Some(BranchOption { name: format!("{name}@{remote}"), local: false }),
+        })
+        .collect();
+    options.sort_by_key(|option| option.name.to_lowercase());
+    options
 }
 
 /// The workspace name from one line of `jj workspace list`
@@ -518,6 +555,22 @@ pub fn parse_workspace_name(line: &str) -> String {
 mod tests {
     use super::super::test_support::*;
     use super::*;
+
+    #[test]
+    fn bookmark_options_keep_deleted_and_remote_bookmarks_apart() {
+        let output = "gone\t\tfalse\ngone\torigin\ttrue\nkeep\t\ttrue\nkeep\tgit\ttrue\n\
+                      keep\torigin\ttrue\nonly-here\t\ttrue\nonly-there\torigin\ttrue\n";
+        let option = |name: &str, local| BranchOption { name: name.to_owned(), local };
+        assert_eq!(
+            parse_bookmark_options(output),
+            [
+                option("gone@origin", false),
+                option("keep", true),
+                option("only-here", true),
+                option("only-there@origin", false),
+            ]
+        );
+    }
 
     #[test]
     fn workspace_names() {

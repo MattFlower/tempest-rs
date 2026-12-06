@@ -13,7 +13,7 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::InputState;
 use gpui_kit::component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
-use gpui_kit::component::setting::{SettingGroup, SettingItem, SettingPage};
+use gpui_kit::component::setting::{NumberFieldOptions, SettingGroup, SettingItem, SettingPage};
 use gpui_kit::component::{Disableable, Icon, Sizable};
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, App, Context, Entity, Hsla, SharedString, WeakEntity, Window, div, px};
@@ -28,6 +28,7 @@ use tempest_core::host_helpers::{
 };
 use tempest_core::hosts::{self, HostFolder};
 use tempest_core::pane::PaneTab;
+use tempest_core::placement::{DEFAULT_MAX_LOAD_PER_CORE, DEFAULT_MAX_WORKING_AGENTS};
 use tempest_core::secrets::MacKeychain;
 use tempest_core::types::PaneTabKind;
 use tempest_hc::Machine;
@@ -86,10 +87,14 @@ impl HostHelperUiState {
 /// all agents (names only, never values).
 fn configured_key_names(config: &tempest_core::config::AppConfig) -> Vec<String> {
     let mut names = Vec::new();
-    for list in
-        [&config.codex_env_var_names, &config.pi_env_var_names, &config.antigravity_env_var_names]
-            .into_iter()
-            .flatten()
+    for list in [
+        &config.claude_env_var_names,
+        &config.codex_env_var_names,
+        &config.pi_env_var_names,
+        &config.antigravity_env_var_names,
+    ]
+    .into_iter()
+    .flatten()
     {
         for name in list {
             if !names.contains(name) {
@@ -215,6 +220,7 @@ impl AppCore {
     /// connected machine.
     pub(super) fn apply_machines_update(&mut self, machines: Vec<Machine>, cx: &mut Context<Self>) {
         let mut revoked = Vec::new();
+        let mut agent_revoked = Vec::new();
         for machine in &machines {
             if self
                 .host_folders
@@ -223,13 +229,31 @@ impl AppCore {
                 self.bump_host_launch_epoch(&machine.name);
                 revoked.push(machine.name.clone());
             }
+            if self
+                .host_folders
+                .revoke_forward_agent_if_target_changed(&machine.name, &machine.target)
+            {
+                host_fs::set_agent_socket(&machine.name, None);
+                agent_revoked.push(machine.name.clone());
+            }
+        }
+        if !revoked.is_empty() || !agent_revoked.is_empty() {
+            self.save_host_folders(cx);
         }
         if !revoked.is_empty() {
-            self.save_host_folders(cx);
             self.show_notice(
                 format!(
                     "Disabled Keychain key forwarding for {} because its SSH target changed. Re-enable in Settings → SSH Hosts if you trust the new target.",
                     revoked.join(", ")
+                ),
+                cx,
+            );
+        }
+        if !agent_revoked.is_empty() {
+            self.show_notice(
+                format!(
+                    "Stopped forwarding your SSH agent to {} because its SSH target changed. Turn it on again in Settings → SSH Hosts if you trust the new target.",
+                    agent_revoked.join(", ")
                 ),
                 cx,
             );
@@ -251,7 +275,24 @@ impl AppCore {
             host_fs::clear_codex_host_trust_cache(machine);
             self.bump_host_probe_gen(machine);
             self.bump_host_launch_epoch(machine);
+            self.on_machine_removed_forwards(machine, cx);
         }
+        let newly_removed: Vec<String> = self
+            .machines
+            .iter()
+            .filter(|prev| !machines.iter().any(|now| now.name == prev.name))
+            .map(|m| m.name.clone())
+            .collect();
+        let newly_disconnected: Vec<String> = self
+            .machines
+            .iter()
+            .filter(|prev| {
+                prev.is_connected()
+                    && !target_changed.contains(&prev.name)
+                    && machines.iter().any(|now| now.name == prev.name && !now.is_connected())
+            })
+            .map(|m| m.name.clone())
+            .collect();
         let newly_connected: Vec<String> = machines
             .iter()
             .filter(|now| {
@@ -265,6 +306,12 @@ impl AppCore {
             .map(|m| m.name.clone())
             .collect();
         self.machines = machines;
+        for machine in newly_removed {
+            self.on_machine_removed_forwards(&machine, cx);
+        }
+        for machine in newly_disconnected {
+            self.on_host_disconnected_forwards(&machine, cx);
+        }
         for machine in newly_connected {
             self.on_machine_connected(&machine, cx);
         }
@@ -275,20 +322,44 @@ impl AppCore {
     /// a line to each. Runs once per process on `AppCore`.
     pub(super) fn watch_machines(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
+            let mut ticks = 0u32;
             loop {
                 // The connection of the moment: after herdr-core has been
                 // reconnected to, the one from before answers nothing.
                 let Ok(host) = this.update(cx, |this, _| this.host.clone()) else {
                     return;
                 };
+                if host.is_none() {
+                    // No herdr-core: no host can be said to be connected.
+                    let alive = this.update(cx, |this, cx| {
+                        this.machines_verified = false;
+                        this.supervise_agent_forwards(cx);
+                    });
+                    if alive.is_err() {
+                        return;
+                    }
+                }
                 if let Some(host) = host {
                     let machines = cx
                         .background_executor()
                         .spawn(async move { host.client().machines() })
                         .await;
+                    ticks = ticks.wrapping_add(1);
                     let alive = this.update(cx, |this, cx| {
+                        this.machines_verified = machines.is_ok();
                         if let Ok(machines) = machines {
                             this.apply_machines_update(machines, cx);
+                        }
+                        this.supervise_agent_forwards(cx);
+                        // Worktrees made or removed on a host outside
+                        // Tempest: a window asks its git for them.
+                        if ticks.is_multiple_of(super::host_repos::SYNC_EVERY_TICKS) {
+                            for machine in this.machines.iter().filter(|m| m.is_connected()) {
+                                this.pending_host_syncs
+                                    .entry(machine.name.clone())
+                                    .or_insert(false);
+                            }
+                            cx.notify();
                         }
                     });
                     if alive.is_err() {
@@ -336,6 +407,9 @@ impl AppCore {
             self.tab_errors.remove(&tab_id);
         }
         self.retry_failed_remote_shows(Some(machine), cx);
+        if let Some(target) = self.machine_target(machine).map(str::to_owned) {
+            self.on_host_reconnected_forwards(machine, &target, cx);
+        }
         self.probe_host_helpers(machine, cx);
         let host_trees: Vec<String> = self
             .file_trees
@@ -368,6 +442,8 @@ impl AppCore {
             }
         });
         self.pending_editor_retries.insert(machine.to_owned());
+        // If it has repositories, their worktrees are asked for by a window.
+        self.pending_host_syncs.insert(machine.to_owned(), true);
     }
 
     /// Retry failed remote editors for any host whose reconnect was observed
@@ -607,7 +683,7 @@ impl AppCore {
         let mut expected_machine_target: Option<String> = None;
         let mut launch_guard: Option<(std::sync::Arc<AtomicU64>, u64)> = None;
         let launch_key = (worktree_path.to_owned(), id.to_owned());
-        let (kind, command, env, labels) = match tab.kind {
+        let (kind, command, mut env, labels) = match tab.kind {
             PaneTabKind::Shell => {
                 let mut env = BTreeMap::from([
                     ("TERM".to_owned(), "xterm-256color".to_owned()),
@@ -911,6 +987,40 @@ impl AppCore {
             }
             _ => return None,
         };
+        if !attach_only && kind != "editor" {
+            let target = expected_machine_target
+                .clone()
+                .or_else(|| self.machine_target(machine).map(str::to_owned));
+            if expected_machine_target.is_none() {
+                expected_machine_target = target.clone();
+            }
+            if let Some(target_str) = target
+                && let Some(machine_id) = self
+                    .machines
+                    .iter()
+                    .find(|m| m.name == machine && !m.id.is_empty())
+                    .map(|m| m.id.clone())
+            {
+                let token = self.mint_remote_browser_grant(
+                    machine,
+                    &target_str,
+                    &machine_id,
+                    worktree_path,
+                    id,
+                    kind,
+                    tab.label.clone(),
+                );
+                env.insert(tempest_core::browser::protocol::BROWSER_TOKEN_ENV.to_owned(), token);
+            }
+        }
+        // This Mac's ssh-agent, when the user forwards it there: the path
+        // stays the same while the forward is started again, so a terminal
+        // keeps it.
+        if kind != "editor"
+            && let Some(socket) = host_fs::agent_socket(machine)
+        {
+            env.insert(tempest_core::port_forward::agent::SSH_AUTH_SOCK.to_owned(), socket);
+        }
         let size = TermSize::new(120, 40);
         let spec = OpenSpec {
             terminal_id: id.to_owned(),
@@ -988,6 +1098,11 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         self.core.update(cx, |core, cx| core.drain_pending_editor_retries(window, cx));
+        // And the hosts whose repositories are to be asked for their worktrees.
+        let syncs = self.core.update(cx, |core, _| std::mem::take(&mut core.pending_host_syncs));
+        for (machine, probe) in syncs {
+            self.sync_host_repos(&machine, probe, window, cx);
+        }
     }
 
     pub(super) fn probe_host_helpers(&mut self, machine: &str, cx: &mut Context<Self>) {
@@ -1186,6 +1301,102 @@ impl AppView {
         .detach();
     }
 
+    /// Turn forwarding this Mac's ssh-agent to `machine` on or off. Off takes
+    /// effect at once; on asks first, and binds the grant to `machine`'s
+    /// exact current SSH target.
+    pub(super) fn toggle_host_forward_agent(
+        &mut self,
+        machine: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (enabled, target) = {
+            let core = self.core.read(cx);
+            (
+                core.host_folders.host_settings.get(machine).is_some_and(|s| s.forward_agent),
+                core.machine_target(machine).map(str::to_owned),
+            )
+        };
+        if enabled {
+            self.core.update(cx, |core, cx| core.disallow_agent_forward(machine, cx));
+            return;
+        }
+        let Some(target) = target else {
+            self.notice = Some(format!(
+                "Cannot forward your SSH agent to {machine}: its SSH target is unknown."
+            ));
+            cx.notify();
+            return;
+        };
+        let detail = format!(
+            "While {machine} ({target}) is connected, programs there can use the SSH keys in this Mac's ssh-agent: git can clone, fetch and push with them, in new worktrees, the Git view, and terminals and agents started from now on. The keys themselves never leave this Mac.\n\nAnyone with root access to {machine} could use them too while it is connected. Only enable this for a machine you trust."
+        );
+        let answer = window.prompt(
+            gpui_kit::PromptLevel::Warning,
+            &format!("Forward your SSH agent to {machine}?"),
+            Some(&detail),
+            &["Allow", "Cancel"],
+            cx,
+        );
+        let machine = machine.to_owned();
+        cx.spawn_in(window, async move |this, cx| {
+            if answer.await != Ok(0) {
+                return;
+            }
+            // The id the socket is named after (made now for hosts added
+            // with `hc machine add` rather than here), and the host to ask
+            // for its home folder.
+            let Ok((host, client_id)) = this.update(cx, |this, cx| {
+                this.core.update(cx, |core, cx| {
+                    let had_id = core.host_folders.client_id.is_some();
+                    let _ = core.host_folders.remote_session();
+                    if !had_id {
+                        core.save_host_folders(cx);
+                    }
+                    (core.host.clone(), core.host_folders.client_id.clone().unwrap_or_default())
+                })
+            }) else {
+                return;
+            };
+            let resolved = match host {
+                Some(host) => {
+                    let asked = machine.clone();
+                    cx.background_executor()
+                        .spawn(async move {
+                            super::agent_forwards::resolve_agent_socket(&host, &asked, &client_id)
+                        })
+                        .await
+                }
+                None => Err("herdr-core is not running".to_owned()),
+            };
+            let _ = this.update(cx, |this, cx| {
+                let socket = match resolved {
+                    Ok(socket) => socket,
+                    Err(error) => {
+                        this.notice =
+                            Some(format!("Could not forward your SSH agent to {machine}: {error}"));
+                        cx.notify();
+                        return;
+                    }
+                };
+                let ok = this.core.update(cx, |core, cx| {
+                    if core.machine_target(&machine) != Some(target.as_str()) {
+                        return false;
+                    }
+                    core.allow_agent_forward(&machine, &target, &socket, cx);
+                    true
+                });
+                if !ok {
+                    this.notice = Some(format!(
+                        "Did not forward your SSH agent to {machine}: its SSH target changed."
+                    ));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// Toggle whether Keychain agent environment variables may be sent to
     /// `machine`. Turning off takes effect immediately; turning on always
     /// asks for explicit confirmation naming the variables and binds the grant
@@ -1268,9 +1479,13 @@ impl AppView {
         let mut rows: Vec<AnyElement> = Vec::new();
         // A folder whose machine herdr-core no longer has is still shown,
         // so that it can be taken out.
-        let (machines, folders) = {
+        let (machines, folders, host_repos) = {
             let core = self.core.read(cx);
-            (core.machines.clone(), core.host_folders.folders.clone())
+            (
+                core.machines.clone(),
+                core.host_folders.folders.clone(),
+                core.host_folders.repos.clone(),
+            )
         };
         let mut names: Vec<String> = machines.iter().map(|machine| machine.name.clone()).collect();
         for folder in &folders {
@@ -1361,15 +1576,47 @@ impl AppView {
                     })
                     .into_any_element(),
             );
-            for folder in folders.iter().filter(|f| f.machine == name) {
-                rows.push(self.render_host_folder(folder, cx));
+            for folder in folders.iter().filter(|f| f.machine == name && f.repo.is_none()) {
+                rows.push(self.render_host_folder(folder, false, px(26.), cx));
+            }
+            // A repository that is also one of this Mac's is listed there.
+            for repo in host_repos.iter().filter(|repo| repo.machine == name) {
+                if !self.is_linked_host_repo(repo, cx) {
+                    rows.extend(self.render_host_repo(repo, cx));
+                }
             }
         }
         rows
     }
 
-    fn render_host_folder(&self, folder: &HostFolder, cx: &mut Context<Self>) -> AnyElement {
+    /// Whether a repository on a host is listed with one of this Mac's.
+    pub(super) fn is_linked_host_repo(&self, repo: &hosts::HostRepo, cx: &App) -> bool {
+        repo.local_repo
+            .as_ref()
+            .is_some_and(|local| self.core.read(cx).repos.iter().any(|ours| ours.path == *local))
+    }
+
+    /// A folder on a host. `tagged` says which machine it is on, for one
+    /// listed among a local repository's worktrees.
+    pub(super) fn render_host_folder(
+        &self,
+        folder: &HostFolder,
+        tagged: bool,
+        indent: gpui_kit::Pixels,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let path = folder.worktree_path();
+        // A worktree says which branch it has out; a plain folder, where it is.
+        let under = match (&folder.repo, &folder.branch) {
+            (Some(_), Some(branch)) => (IconName::GitBranch, branch.clone()),
+            _ => (IconName::Folder, folder.path.clone()),
+        };
+        let remove_tip = match &folder.repo {
+            Some(_) if folder.is_main_checkout() => "Remove this repository from the sidebar",
+            Some(_) => "Delete this worktree",
+            None => "Remove from the sidebar",
+        };
+        let machine_tag = tagged.then(|| folder.machine.clone());
         let selected = self.selected.as_deref() == Some(path.as_str());
         let activity = self
             .core
@@ -1380,9 +1627,13 @@ impl AppView {
         let (select, remove) = (path.clone(), path.clone());
         div()
             .id(SharedString::from(format!("host-folder-{path}")))
+            .debug_selector({
+                let path = path.clone();
+                move || format!("host-folder-{path}")
+            })
             .group(group.clone())
             .relative()
-            .pl(px(26.))
+            .pl(indent)
             .pr_2()
             .py_1()
             .flex()
@@ -1438,17 +1689,36 @@ impl AppView {
                             .flex()
                             .items_center()
                             .text_size(px(13.))
+                            .gap_2()
                             .text_color(if selected { theme::text() } else { theme::subtext1() })
-                            .child(div().flex_1().truncate().child(folder.name.clone())),
+                            .child(div().flex_1().truncate().child(folder.name.clone()))
+                            .children(machine_tag.map(|machine| {
+                                // Which machine it is on, among the local ones.
+                                div()
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .px_1p5()
+                                    .rounded_sm()
+                                    .border_1()
+                                    .border_color(theme::surface1())
+                                    .text_size(px(10.))
+                                    .text_color(theme::subtext())
+                                    .child(Icon::new(IconName::Globe).with_size(px(9.)))
+                                    .child(machine)
+                            })),
                     )
                     .child(
                         div()
                             .h(px(16.))
                             .flex()
                             .items_center()
+                            .gap_1()
                             .text_size(px(11.))
                             .text_color(theme::overlay())
-                            .child(div().truncate().child(folder.path.clone())),
+                            .child(Icon::new(under.0).with_size(px(10.)))
+                            .child(div().truncate().child(under.1)),
                     ),
             )
             .child(
@@ -1464,6 +1734,9 @@ impl AppView {
                     .invisible()
                     .group_hover(group, |style| style.visible())
                     .hover(|style| style.bg(theme::surface1()).text_color(theme::text()))
+                    .tooltip(move |window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(remove_tip).build(window, cx)
+                    })
                     .on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
                         this.remove_host_folder(&remove, window, cx);
@@ -1478,11 +1751,12 @@ impl AppView {
     pub(super) fn render_host_toolbar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let path = self.selected.clone()?;
         let (machine_name, there) = self.selected_host()?;
-        let (folder_name, machine) = {
+        let (folder_name, machine, worktree_forwards) = {
             let core = self.core.read(cx);
             (
                 core.host_folders.find(&path).map(|f| f.name.clone()),
                 core.machines.iter().find(|machine| machine.name == machine_name).cloned(),
+                core.port_forwards.for_worktree(&path).cloned().collect::<Vec<_>>(),
             )
         };
         let view = cx.entity().downgrade();
@@ -1549,10 +1823,84 @@ impl AppView {
                     .child(div().size(px(7.)).rounded_full().bg(state_color(machine.as_ref())))
                     .child(div().truncate().child(words)),
             );
+        let ports_label = if worktree_forwards.is_empty() {
+            "Ports".to_owned()
+        } else {
+            format!("Ports ({})", worktree_forwards.len())
+        };
+        let ports_view = view.clone();
+        let ports_menu = move |mut menu: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>| {
+            let open_dialog = ports_view.clone();
+            menu = menu.item(
+                PopupMenuItem::new("Forward Port from Host…")
+                    .icon(Icon::new(IconName::Globe))
+                    .on_click(move |_, window, cx| {
+                        let open_dialog = open_dialog.clone();
+                        window.defer(cx, move |window, cx| {
+                            let _ = open_dialog.update(cx, |this, cx| {
+                                this.open_forward_host_port_dialog(window, cx)
+                            });
+                        });
+                    }),
+            );
+            if !worktree_forwards.is_empty() {
+                menu = menu.separator();
+                for fwd in &worktree_forwards {
+                    let is_active =
+                        matches!(fwd.state, tempest_core::port_forward::ForwardState::Active);
+                    let label = format!(
+                        "{} → {} ({})",
+                        fwd.remote_port,
+                        fwd.local_url(),
+                        fwd.state.display_label()
+                    );
+                    if is_active {
+                        let open_v = ports_view.clone();
+                        let open_id = fwd.id.clone();
+                        menu =
+                            menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                                let open_v = open_v.clone();
+                                let open_id = open_id.clone();
+                                window.defer(cx, move |window, cx| {
+                                    let _ = open_v.update(cx, |this, cx| {
+                                        this.open_forwarded_in_browser(&open_id, window, cx)
+                                    });
+                                });
+                            }));
+                    } else {
+                        menu = menu.item(PopupMenuItem::new(label).disabled(true));
+                    }
+                    let stop_v = ports_view.clone();
+                    let stop_id = fwd.id.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(format!("Stop :{}", fwd.remote_port))
+                            .icon(Icon::new(IconName::X))
+                            .on_click(move |_, _, cx| {
+                                let _ = stop_v.update(cx, |this, cx| {
+                                    this.core.update(cx, |core, cx| {
+                                        core.stop_port_forward(&stop_id, cx);
+                                    });
+                                    cx.notify();
+                                });
+                            }),
+                    );
+                }
+            }
+            menu
+        };
         let right = div()
             .flex()
             .items_center()
             .gap_1()
+            .child(
+                Button::new("host-toolbar-ports")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Globe)
+                    .label(ports_label)
+                    .dropdown_caret(true)
+                    .dropdown_menu(ports_menu),
+            )
             .child(tool("host-toolbar-new", IconName::Plus, "New").dropdown_menu(menu_of(false)))
             .child(
                 tool("host-toolbar-split", IconName::Columns2, "Split")
@@ -1879,6 +2227,8 @@ impl AppView {
                     };
                     this.close_dialog(window, cx);
                     this.select_worktree(&worktree, window, cx);
+                    // If it is a repository, its worktrees are listed too.
+                    this.sync_host_repos(&machine, true, window, cx);
                 }
                 Ok(_) => this.fail_dialog(format!("{machine} has no folder {path}"), cx),
                 Err(error) => this.fail_dialog(error.to_string(), cx),
@@ -1895,6 +2245,17 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A repository's working copy: the main checkout takes the
+        // repository out of the sidebar, a worktree is deleted there.
+        if let Some(folder) = self.core.read(cx).host_folders.find(path).cloned()
+            && let Some(repo) = folder.repo.clone()
+        {
+            return if folder.is_main_checkout() {
+                self.remove_host_repo(&folder.machine, &repo, window, cx)
+            } else {
+                self.remove_host_worktree(path, window, cx)
+            };
+        }
         let (running, dirty_editors, machine, reachable, known_machine) = {
             let core = self.core.read(cx);
             let mut running = core
@@ -1998,7 +2359,12 @@ impl AppView {
         .detach();
     }
 
-    fn forget_host_folder(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn forget_host_folder(
+        &mut self,
+        path: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let own_id = self.window_id.clone();
         let (other_affected, next) = self.core.update(cx, |core, cx| {
             core.host_folders.remove(path);
@@ -2029,6 +2395,7 @@ impl AppView {
             }
             core.file_trees.remove(path);
             core.file_lists.remove(path);
+            core.on_worktree_forgotten_forwards(path, cx);
             core.drop_closed_terminals(cx);
             if let Some(session) = &mut core.session {
                 session.forget_worktree(path);
@@ -2193,6 +2560,7 @@ impl AppView {
                 // for local recovery instead of discarding unapproved edits.
                 let own_id = this.window_id.clone();
                 let (paths, retained_dirty, other_affected, next) = this.core.update(cx, |core, cx| {
+                    core.on_machine_removed_forwards(&machine, cx);
                     let all_paths: Vec<String> =
                         core.host_folders.of(&machine).map(HostFolder::worktree_path).collect();
                     let mut close_detached_ids = Vec::new();
@@ -2326,6 +2694,8 @@ impl AppView {
 /// and adding, dialling and removing them.
 pub(super) fn hosts_page(view: &WeakEntity<AppView>) -> SettingPage {
     let view = view.clone();
+    let forwards_view = view.clone();
+    let limits = view.clone();
     SettingPage::new("SSH Hosts")
         .icon(Icon::new(IconName::Globe))
         .description(
@@ -2335,6 +2705,70 @@ pub(super) fn hosts_page(view: &WeakEntity<AppView>) -> SettingPage {
             SettingGroup::new()
                 .title("Hosts")
                 .item(SettingItem::render(move |_, _, cx| hosts_field(&view, cx))),
+        )
+        .group(
+            SettingGroup::new()
+                .title("Port Forwards")
+                .description(
+                    "Active TCP port forwards from SSH hosts to this Mac's loopback (127.0.0.1 / ::1). Forwards end when their tabs close, when the worktree is removed, or when Tempest quits.",
+                )
+                .item(SettingItem::render(move |_, _, cx| {
+                    super::port_forwards::port_forwards_field(&forwards_view, cx)
+                })),
+        )
+        .group(
+            SettingGroup::new()
+                .title("When this Mac is busy")
+                .description(
+                    "A new worktree is made on a host that takes new worktrees instead of here, when this Mac is over either limit and the host is not. New Worktree says where it will go, and lets you choose.",
+                )
+                .item(
+                    SettingItem::new(
+                        "Load for each core",
+                        super::settings::number(
+                            &limits,
+                            NumberFieldOptions { min: 0.1, max: 64.0, step: 0.1 },
+                            |config| config.placement.clone().unwrap_or_default().limits().max_load_per_core,
+                            |config, value| {
+                                let mut placement = config.placement.clone().unwrap_or_default();
+                                // Kept to one decimal: the field steps in tenths.
+                                placement.max_load_per_core = Some((value * 10.0).round() / 10.0);
+                                config.placement = Some(placement);
+                            },
+                        ),
+                    )
+                    .description(format!(
+                        "Busy when the one-minute load average divided by the number of cores is above this (default {DEFAULT_MAX_LOAD_PER_CORE:.1})."
+                    ))
+                    .keywords(["placement", "load", "busy", "overloaded", "maxLoadPerCore"]),
+                )
+                .item(
+                    SettingItem::new(
+                        "Working agents",
+                        super::settings::number(
+                            &limits,
+                            NumberFieldOptions { min: 0.0, max: 100.0, step: 1.0 },
+                            |config| {
+                                config
+                                    .placement
+                                    .clone()
+                                    .unwrap_or_default()
+                                    .limits()
+                                    .max_working_agents
+                                    .map_or(0.0, f64::from)
+                            },
+                            |config, value| {
+                                let mut placement = config.placement.clone().unwrap_or_default();
+                                placement.max_working_agents = Some(value.clamp(0.0, 100.0) as u32);
+                                config.placement = Some(placement);
+                            },
+                        ),
+                    )
+                    .description(format!(
+                        "Busy when this many agents are working on the machine (default {DEFAULT_MAX_WORKING_AGENTS}; 0 for no limit)."
+                    ))
+                    .keywords(["placement", "agents", "busy", "overloaded", "maxWorkingAgents"]),
+                ),
         )
 }
 
@@ -2545,7 +2979,125 @@ fn hosts_field(view: &WeakEntity<AppView>, cx: &App) -> AnyElement {
                     .text_color(theme::overlay())
                     .child(keys_hint),
             );
-        body = body.child(div().flex().flex_col().gap_1().child(row).child(keys_row));
+        let forward_agent =
+            !machine.via && core.host_folders.forward_agent_for(&name, &machine.target);
+        let (agent_view, agent_machine) = (view.clone(), name.clone());
+        let agent_hint = match (forward_agent, core.agent_forward_status(&name)) {
+            (false, _) if machine.via => {
+                "Only for hosts reached with ssh, not through a command".to_owned()
+            }
+            (false, _) => {
+                "Off by default · lets git there use this Mac's SSH keys (clone, fetch, push)"
+                    .to_owned()
+            }
+            (true, Some(super::agent_forwards::AgentForwardStatus::Active)) => {
+                "Forwarding · git there can use this Mac's SSH keys".to_owned()
+            }
+            (true, Some(super::agent_forwards::AgentForwardStatus::Failed(why))) => {
+                format!("Not forwarding: {why}")
+            }
+            (true, _) if machine.is_connected() => "Starting…".to_owned(),
+            (true, _) => "Forwarded again when the host connects".to_owned(),
+        };
+        let agent_row = div()
+            .pl(px(15.))
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                Checkbox::new(SharedString::from(format!("host-forward-agent-{name}")))
+                    .small()
+                    .checked(forward_agent)
+                    .disabled(machine.via)
+                    .label("Forward SSH agent")
+                    .on_click(move |_, window, cx| {
+                        let _ = agent_view.update(cx, |this, cx| {
+                            this.toggle_host_forward_agent(&agent_machine, window, cx)
+                        });
+                    }),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .truncate()
+                    .text_size(px(11.))
+                    .text_color(theme::overlay())
+                    .child(agent_hint),
+            );
+        let takes_work = core.host_folders.takes_work(&name);
+        let (work_view, work_machine) = (view.clone(), name.clone());
+        let work_row = div()
+            .pl(px(15.))
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                Checkbox::new(SharedString::from(format!("host-takes-work-{name}")))
+                    .small()
+                    .checked(takes_work)
+                    .label("Take new worktrees when this Mac is busy")
+                    .on_click(move |_, _, cx| {
+                        let _ = work_view.update(cx, |this, cx| {
+                            this.core.update(cx, |core, cx| {
+                                core.host_folders.set_takes_work(&work_machine, !takes_work);
+                                core.save_host_folders(cx);
+                                cx.notify();
+                            });
+                            cx.notify();
+                        });
+                    }),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .truncate()
+                    .text_size(px(11.))
+                    .text_color(theme::overlay())
+                    .child("Off by default · the repository is cloned there with that machine's own access"),
+            );
+        let allow_agent_forwards = core.host_folders.allows_agent_port_forwards(&name);
+        let (pf_view, pf_machine) = (view.clone(), name.clone());
+        let pf_row = div()
+            .pl(px(15.))
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                Checkbox::new(SharedString::from(format!("host-agent-port-forwards-{name}")))
+                    .small()
+                    .checked(allow_agent_forwards)
+                    .label("Allow agents to forward ports")
+                    .on_click(move |_, _, cx| {
+                        let _ = pf_view.update(cx, |this, cx| {
+                            this.core.update(cx, |core, cx| {
+                                let next = !allow_agent_forwards;
+                                core.host_folders.set_allow_agent_port_forwards(&pf_machine, next);
+                                if !next {
+                                    core.on_agent_port_forwards_disabled(&pf_machine, cx);
+                                }
+                                core.save_host_folders(cx);
+                                cx.notify();
+                            });
+                            cx.notify();
+                        });
+                    }),
+            )
+            .child(
+                div().flex_1().truncate().text_size(px(11.)).text_color(theme::overlay()).child(
+                    "On by default · loopback targets and unprivileged ports (1024–65535) only",
+                ),
+            );
+        body = body.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(row)
+                .child(keys_row)
+                .child(agent_row)
+                .child(work_row)
+                .child(pf_row),
+        );
     }
     let add = view.clone();
     body.child(div().mt_1().flex().child(

@@ -10,6 +10,7 @@ use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 use super::VcsError;
@@ -23,10 +24,21 @@ pub const MAX_PATCH_BYTES: u64 = 2 * 1024 * 1024;
 pub const MAX_PATCH_ROWS: usize = 25_000;
 
 /// Maximum number of discard backup patches kept in `discard-backups/`.
-const MAX_DISCARD_BACKUPS: usize = 50;
+pub const MAX_DISCARD_BACKUPS: usize = 50;
 
 /// Maximum age of discard backup patches before pruning (7 days).
-const MAX_DISCARD_BACKUP_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+pub const MAX_DISCARD_BACKUP_AGE_DAYS: u64 = 7;
+
+/// Maximum age of discard backup patches before pruning (7 days).
+pub const MAX_DISCARD_BACKUP_AGE: Duration =
+    Duration::from_secs(MAX_DISCARD_BACKUP_AGE_DAYS * 24 * 60 * 60);
+
+/// Human-readable summary of the discard backup retention policy shown in the UI.
+pub fn discard_backup_retention_rule() -> String {
+    format!(
+        "Backups are kept for {MAX_DISCARD_BACKUP_AGE_DAYS} days (up to {MAX_DISCARD_BACKUPS} most recent). Restored backups stay listed until pruned."
+    )
+}
 
 /// What to do with a hunk or line selection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,11 +82,24 @@ pub enum RestoreTarget {
     /// Local worktree directory path.
     Local(String),
     /// Remote SSH host with a verified SSH target (`user@host` or `user@host:port`)
-    /// from herdr-core (never the local herdr-core alias), plus the remote worktree path.
-    Ssh { target: String, remote_root: String },
+    /// from herdr-core (never the local herdr-core alias), optional originating
+    /// `herdr-core` machine `id`, plus the remote worktree path.
+    Ssh { target: String, remote_root: String, machine_id: Option<String> },
     /// Remote herdr-core machine reached through a non-SSH transport (`via`
     /// command) or whose SSH target could not be verified.
-    HerdrMachine { machine: String, remote_root: String },
+    HerdrMachine { machine: String, remote_root: String, machine_id: Option<String> },
+}
+
+impl RestoreTarget {
+    /// The originating herdr-core `core.id` when this target is a remote machine.
+    pub fn machine_id(&self) -> Option<&str> {
+        match self {
+            Self::Local(_) => None,
+            Self::Ssh { machine_id, .. } | Self::HerdrMachine { machine_id, .. } => {
+                machine_id.as_deref().filter(|id| !id.is_empty())
+            }
+        }
+    }
 }
 
 /// Git attribute flags evaluated for an untracked working-tree file.
@@ -221,6 +246,16 @@ pub struct ParsedFilePatch {
     /// clean filter or `working-tree-encoding` on an untracked file).
     pub whole_file_only_reason: Option<String>,
     pub file_mode: Option<String>,
+    /// Raw POSIX permission bits (`st_mode & 0o777`) of an untracked file on Unix
+    /// so wholly discarding it can restore private permissions (e.g. `0600`).
+    pub untracked_unix_mode: Option<u32>,
+    /// Owning POSIX group ID (`st_gid`) of an untracked file on Unix so
+    /// group-scoped private files (e.g. `0640`) restore to their original group.
+    pub untracked_unix_gid: Option<u32>,
+    /// Verified permanent herdr-core machine ID when this patch was loaded from
+    /// an SSH host, threaded immutably into discard requests so an alias rebind
+    /// cannot discard another host's matching diff.
+    pub source_machine_id: Option<String>,
     pub old_mode: Option<String>,
     pub new_mode: Option<String>,
     pub hunks: Vec<PatchHunk>,
@@ -283,6 +318,9 @@ pub struct BuiltPatch {
     pub added: usize,
     /// Number of removed lines affected by this patch.
     pub removed: usize,
+    /// True when applying this patch in reverse removes a whole untracked file
+    /// (i.e. `new file mode` patch covering the entire file).
+    pub removes_whole_untracked_file: bool,
 }
 
 /// Validate that a repository-relative path contains only normal relative
@@ -309,6 +347,40 @@ pub fn validate_relative_path(path: &str) -> Result<(), VcsError> {
 }
 
 /// SHA-256 hex digest of raw bytes, used for stale-diff fingerprints.
+/// Compute a canonical SHA-256 digest binding the security-relevant discard
+/// backup fields — worktree, originating remote `Machine-Id`, `Original-Mode`,
+/// and exact patch body — while excluding only mutable bookkeeping such as
+/// `Restored-At`. Any tamper of host identity, permissions, worktree, or patch
+/// bytes invalidates this digest immediately.
+pub fn compute_discard_backup_digest(
+    worktree: &str,
+    machine_id: Option<&str>,
+    original_mode: Option<u32>,
+    original_gid: Option<u32>,
+    patch_body: &[u8],
+) -> String {
+    let mut hasher = Sha256::new();
+    let feed = |hasher: &mut Sha256, tag: &[u8], data: &[u8]| {
+        hasher.update(tag);
+        hasher.update((data.len() as u64).to_be_bytes());
+        hasher.update(data);
+    };
+    feed(&mut hasher, b"wt:", worktree.as_bytes());
+    feed(&mut hasher, b"mid:", machine_id.unwrap_or("").as_bytes());
+    let mode_str = original_mode.map(|m| format!("{:04o}", m & 0o777)).unwrap_or_default();
+    feed(&mut hasher, b"mode:", mode_str.as_bytes());
+    let gid_str = original_gid.map(|g| g.to_string()).unwrap_or_default();
+    feed(&mut hasher, b"gid:", gid_str.as_bytes());
+    feed(&mut hasher, b"body:", patch_body);
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
 pub fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     let mut out = String::with_capacity(digest.len() * 2);
@@ -433,9 +505,27 @@ pub fn build_untracked_file_patch(
     mode: &str,
     opts: &UntrackedPatchOptions,
 ) -> Result<ParsedFilePatch, VcsError> {
+    build_untracked_file_patch_with_unix_mode(path, bytes, mode, None, opts)
+}
+
+/// Variant of [`build_untracked_file_patch`] that also records the file's raw
+/// POSIX mode (`st_mode & 0o777`) so wholly discarding an untracked file can
+/// restore non-Git permissions such as `0600`.
+pub fn build_untracked_file_patch_with_unix_mode(
+    path: &str,
+    bytes: &[u8],
+    mode: &str,
+    unix_mode: Option<u32>,
+    opts: &UntrackedPatchOptions,
+) -> Result<ParsedFilePatch, VcsError> {
+    let unix_mode = unix_mode.map(|m| m & 0o777);
     let mut fp_hasher = Sha256::new();
     fp_hasher.update(b"untracked\0");
     fp_hasher.update(mode.as_bytes());
+    fp_hasher.update(b"\0");
+    if let Some(m) = unix_mode {
+        fp_hasher.update(format!("{m:04o}").as_bytes());
+    }
     fp_hasher.update(b"\0");
     fp_hasher.update(if opts.force_binary { b"1" } else { b"0" });
     fp_hasher.update(if opts.clean_eol_lf { b"1" } else { b"0" });
@@ -468,6 +558,9 @@ pub fn build_untracked_file_patch(
             clean_eol_lf: false,
             whole_file_only_reason: None,
             file_mode: Some(mode.to_owned()),
+            untracked_unix_mode: unix_mode,
+            untracked_unix_gid: None,
+            source_machine_id: None,
             old_mode: None,
             new_mode: None,
             hunks: Vec::new(),
@@ -489,6 +582,9 @@ pub fn build_untracked_file_patch(
             clean_eol_lf: opts.clean_eol_lf,
             whole_file_only_reason: Some(reason.clone()),
             file_mode: Some(mode.to_owned()),
+            untracked_unix_mode: unix_mode,
+            untracked_unix_gid: None,
+            source_machine_id: None,
             old_mode: None,
             new_mode: None,
             hunks: Vec::new(),
@@ -510,6 +606,9 @@ pub fn build_untracked_file_patch(
             clean_eol_lf: false,
             whole_file_only_reason: None,
             file_mode: Some(mode.to_owned()),
+            untracked_unix_mode: unix_mode,
+            untracked_unix_gid: None,
+            source_machine_id: None,
             old_mode: None,
             new_mode: None,
             hunks: Vec::new(),
@@ -531,6 +630,9 @@ pub fn build_untracked_file_patch(
             clean_eol_lf: opts.clean_eol_lf,
             whole_file_only_reason: None,
             file_mode: Some(mode.to_owned()),
+            untracked_unix_mode: unix_mode,
+            untracked_unix_gid: None,
+            source_machine_id: None,
             old_mode: None,
             new_mode: None,
             hunks: vec![PatchHunk {
@@ -575,6 +677,9 @@ pub fn build_untracked_file_patch(
         clean_eol_lf: opts.clean_eol_lf,
         whole_file_only_reason: None,
         file_mode: Some(mode.to_owned()),
+        untracked_unix_mode: unix_mode,
+        untracked_unix_gid: None,
+        source_machine_id: None,
         old_mode: None,
         new_mode: None,
         hunks: vec![PatchHunk {
@@ -612,6 +717,9 @@ pub fn parse_file_patch_bytes(
             clean_eol_lf: false,
             whole_file_only_reason: None,
             file_mode: None,
+            untracked_unix_mode: None,
+            untracked_unix_gid: None,
+            source_machine_id: None,
             old_mode: None,
             new_mode: None,
             hunks: Vec::new(),
@@ -645,6 +753,9 @@ pub fn parse_file_patch_checked(
             clean_eol_lf: false,
             whole_file_only_reason: None,
             file_mode: None,
+            untracked_unix_mode: None,
+            untracked_unix_gid: None,
+            source_machine_id: None,
             old_mode: None,
             new_mode: None,
             hunks: Vec::new(),
@@ -679,6 +790,9 @@ pub fn parse_file_patch_checked(
             clean_eol_lf: false,
             whole_file_only_reason: None,
             file_mode: None,
+            untracked_unix_mode: None,
+            untracked_unix_gid: None,
+            source_machine_id: None,
             old_mode: None,
             new_mode: None,
             hunks: Vec::new(),
@@ -878,6 +992,9 @@ pub fn parse_file_patch_checked(
         clean_eol_lf: false,
         whole_file_only_reason: None,
         file_mode,
+        untracked_unix_mode: None,
+        untracked_unix_gid: None,
+        source_machine_id: None,
         old_mode,
         new_mode,
         hunks,
@@ -900,6 +1017,9 @@ pub fn parse_file_patch(raw_diff: &str, target_path: &str) -> ParsedFilePatch {
         clean_eol_lf: false,
         whole_file_only_reason: None,
         file_mode: None,
+        untracked_unix_mode: None,
+        untracked_unix_gid: None,
+        source_machine_id: None,
         old_mode: None,
         new_mode: None,
         hunks: Vec::new(),
@@ -1096,7 +1216,12 @@ pub fn build_patch(
             }
             let text =
                 format!("diff --git {a_path} {b_path}\nold mode {old_mode}\nnew mode {new_mode}\n");
-            Ok(BuiltPatch { bytes: text.into_bytes(), added: 0, removed: 0 })
+            Ok(BuiltPatch {
+                bytes: text.into_bytes(),
+                added: 0,
+                removed: 0,
+                removes_whole_untracked_file: false,
+            })
         }
         PatchHunkKind::Rename { old_path, new_path } => {
             if selected_lines.is_some_and(|s| !s.is_empty()) {
@@ -1109,7 +1234,12 @@ pub fn build_patch(
                 format_rename_path(old_path),
                 format_rename_path(new_path),
             );
-            Ok(BuiltPatch { bytes: text.into_bytes(), added: 0, removed: 0 })
+            Ok(BuiltPatch {
+                bytes: text.into_bytes(),
+                added: 0,
+                removed: 0,
+                removes_whole_untracked_file: false,
+            })
         }
         PatchHunkKind::EmptyFile { deleted, mode } => {
             if selected_lines.is_some_and(|s| !s.is_empty()) {
@@ -1123,7 +1253,14 @@ pub fn build_patch(
                 format!("new file mode {mode}")
             };
             let text = format!("diff --git {a_path} {b_path}\n{mode_line}\n");
-            Ok(BuiltPatch { bytes: text.into_bytes(), added: 0, removed: 0 })
+            Ok(BuiltPatch {
+                bytes: text.into_bytes(),
+                added: 0,
+                removed: 0,
+                removes_whole_untracked_file: patch.is_untracked
+                    && !*deleted
+                    && action == HunkAction::Discard,
+            })
         }
         PatchHunkKind::Content { old_start, new_start, lines, .. } => {
             let total_changed = lines.iter().filter(|l| l.kind != PatchLineKind::Context).count();
@@ -1392,6 +1529,10 @@ pub fn build_patch(
                 bytes: out.into_bytes(),
                 added: selected_added,
                 removed: selected_removed,
+                removes_whole_untracked_file: patch.is_untracked
+                    && action == HunkAction::Discard
+                    && all_selected
+                    && single_content_hunk,
             })
         }
     }
@@ -1636,7 +1777,7 @@ pub fn format_restore_command(
         Some(RestoreTarget::Local(root)) if !root.is_empty() => {
             format!("git -C {} apply {}", posix_shell_quote(root), quoted_backup)
         }
-        Some(RestoreTarget::Ssh { target, remote_root }) => {
+        Some(RestoreTarget::Ssh { target, remote_root, .. }) => {
             if let Some((dest, port)) = parse_ssh_destination(target) {
                 let remote_cmd = format!("git -C {} apply", posix_shell_quote(remote_root));
                 if let Some(port) = port {
@@ -1664,7 +1805,7 @@ pub fn format_restore_command(
                 )
             }
         }
-        Some(RestoreTarget::HerdrMachine { machine, remote_root }) => {
+        Some(RestoreTarget::HerdrMachine { machine, remote_root, .. }) => {
             format!(
                 "stream {} into `git -C {} apply` on herdr-core host {} (custom transport)",
                 quoted_backup,
@@ -1683,23 +1824,44 @@ pub fn format_restore_command(
     }
 }
 
-/// Read a saved discard backup file without following symlinks, up to
-/// [`MAX_PATCH_BYTES`] + 64 KiB (to allow for the comment header).
-pub fn read_discard_backup_bytes(backup_path: &Path) -> Result<Vec<u8>, VcsError> {
+/// Read a saved discard backup file relative to a verified, owner-private,
+/// non-symlink `backup_dir`, refusing symlinks on both the directory and the
+/// filename, up to [`MAX_PATCH_BYTES`] + 64 KiB.
+pub fn read_discard_backup_bytes_in_dir(
+    backup_dir: &Path,
+    filename: &str,
+) -> Result<Vec<u8>, VcsError> {
     use std::io::Read as _;
+    if filename.is_empty()
+        || filename.contains('/')
+        || filename.contains('\\')
+        || filename.contains('\0')
+        || filename == "."
+        || filename == ".."
+    {
+        return Err(VcsError::new("Invalid discard backup filename."));
+    }
     let max_bytes = MAX_PATCH_BYTES + 64 * 1024;
+    let display_path = backup_dir.join(filename);
     #[cfg(unix)]
     let file = {
         use std::ffi::CString;
-        use std::os::fd::FromRawFd as _;
-        use std::os::unix::ffi::OsStrExt as _;
-        let path_c = CString::new(backup_path.as_os_str().as_bytes())
-            .map_err(|_| VcsError::new("Backup path contains a NUL byte."))?;
-        // SAFETY: `path_c` is a valid NUL-terminated path; `O_NOFOLLOW | O_NONBLOCK`
-        // refuses symlinks and FIFOs.
+        use std::os::fd::{AsRawFd as _, FromRawFd as _};
+
+        let Some(dir_fd) = open_private_backup_dir_existing(backup_dir)? else {
+            return Err(VcsError::new(format!(
+                "Discard backup directory {} does not exist.",
+                backup_dir.display()
+            )));
+        };
+        let file_c = CString::new(filename)
+            .map_err(|_| VcsError::new("Backup filename contains a NUL byte."))?;
+        // SAFETY: `dir_fd` is a verified non-symlink directory fd owned by the
+        // current user and `file_c` is a single NUL-terminated leaf name.
         let raw_fd = unsafe {
-            libc::open(
-                path_c.as_ptr(),
+            libc::openat(
+                dir_fd.as_raw_fd(),
+                file_c.as_ptr(),
                 libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
             )
         };
@@ -1707,34 +1869,181 @@ pub fn read_discard_backup_bytes(backup_path: &Path) -> Result<Vec<u8>, VcsError
             let err = std::io::Error::last_os_error();
             return Err(VcsError::new(format!(
                 "Could not open discard backup {}: {err}",
-                backup_path.display()
+                display_path.display()
             )));
         }
         // SAFETY: `raw_fd` is a newly opened valid file descriptor.
         unsafe { std::fs::File::from_raw_fd(raw_fd) }
     };
     #[cfg(not(unix))]
-    let file = std::fs::File::open(backup_path).map_err(|err| {
-        VcsError::new(format!("Could not open discard backup {}: {err}", backup_path.display()))
+    let file = std::fs::File::open(&display_path).map_err(|err| {
+        VcsError::new(format!("Could not open discard backup {}: {err}", display_path.display()))
     })?;
 
     let meta = file.metadata().map_err(|err| {
-        VcsError::new(format!("Could not inspect discard backup {}: {err}", backup_path.display()))
+        VcsError::new(format!("Could not inspect discard backup {}: {err}", display_path.display()))
     })?;
     if !meta.is_file() {
         return Err(VcsError::new(format!(
             "Discard backup {} is not a regular file.",
-            backup_path.display()
+            display_path.display()
         )));
     }
     let mut buf = Vec::new();
     file.take(max_bytes + 1).read_to_end(&mut buf).map_err(|err| {
-        VcsError::new(format!("Could not read discard backup {}: {err}", backup_path.display()))
+        VcsError::new(format!("Could not read discard backup {}: {err}", display_path.display()))
     })?;
     if buf.len() as u64 > max_bytes {
         return Err(VcsError::new("Discard backup exceeds maximum supported patch size."));
     }
     Ok(buf)
+}
+
+/// Read a saved discard backup file without following symlinks on either its
+/// parent directory or the file itself, up to [`MAX_PATCH_BYTES`] + 64 KiB.
+pub fn read_discard_backup_bytes(backup_path: &Path) -> Result<Vec<u8>, VcsError> {
+    let Some(parent) = backup_path.parent() else {
+        return Err(VcsError::new("Discard backup path has no parent directory."));
+    };
+    let Some(filename) = backup_path.file_name().and_then(|n| n.to_str()) else {
+        return Err(VcsError::new("Discard backup path has an invalid filename."));
+    };
+    read_discard_backup_bytes_in_dir(parent, filename)
+}
+
+/// Errors returned when restoring a saved discard backup patch.
+#[derive(Clone, Debug, thiserror::Error, PartialEq, Eq)]
+pub enum RestoreDiscardError {
+    /// The patch no longer applies cleanly to the current working tree (zero
+    /// changes were written).
+    #[error(
+        "Could not restore discarded changes to “{file_path}”: the backup patch no longer applies cleanly ({detail}). No changes were made."
+    )]
+    DoesNotApply { file_path: String, detail: String },
+    /// The backup belongs to a different worktree than the one being restored into.
+    #[error("This backup belongs to {actual}, not {expected}.")]
+    WorktreeMismatch { expected: String, actual: String },
+    /// The backup file was edited or replaced on disk after it was previewed.
+    #[error(
+        "This backup changed on disk since it was previewed. Refresh the list to inspect the updated patch before restoring."
+    )]
+    BackupChanged,
+    /// The SSH host alias now resolves to a different herdr-core machine than
+    /// the one that originally produced this backup (zero patch bytes were sent).
+    #[error(
+        "SSH host target changed since this backup was saved; restore refused without sending patch data."
+    )]
+    MachineMismatch,
+    /// A legacy remote backup has no recorded machine identity, so Tempest
+    /// refuses to send it automatically over a mutable SSH alias.
+    #[error(
+        "This older remote backup does not record which SSH host it came from, so Tempest will not send it automatically. Open the patch file to inspect or apply it manually."
+    )]
+    UnverifiedRemoteBackup,
+    /// The backup file is malformed, empty, or unsafe to apply.
+    #[error("{0}")]
+    InvalidBackup(String),
+    /// Any other Git or I/O failure.
+    #[error("{0}")]
+    Vcs(#[from] VcsError),
+}
+
+/// Outcome of restoring a saved discard backup patch to the working tree.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RestoreDiscardResult {
+    pub file_path: String,
+    pub added: usize,
+    pub removed: usize,
+    pub backup_path: PathBuf,
+    pub restored_at_ms: u64,
+    pub mode_restored: Option<u32>,
+    /// Non-fatal post-apply warning (e.g. if marking the backup restored or
+    /// restoring private permissions failed after the patch itself applied).
+    pub warning: Option<String>,
+}
+
+/// Metadata + bounded patch preview for one saved discard backup shown in the
+/// Restore Discarded Changes list.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscardBackupSummary {
+    /// Filename inside `discard-backups/`.
+    pub id: String,
+    pub path: PathBuf,
+    pub worktree: String,
+    pub file_path: String,
+    pub created_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restored_at_ms: Option<u64>,
+    pub added: usize,
+    pub removed: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_mode: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_id: Option<String>,
+    /// SHA-256 hex digest of the patch body bytes (`diff --git ...`), binding
+    /// a previewed backup to its exact contents.
+    pub patch_sha256: String,
+    pub is_new_file: bool,
+    pub preview: String,
+    pub preview_truncated: bool,
+}
+
+/// Options for saving a discard backup with full recovery metadata.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DiscardBackupOptions<'a> {
+    pub restore_target: Option<&'a RestoreTarget>,
+    pub added: usize,
+    pub removed: usize,
+    /// Original POSIX mode (`st_mode & 0o777`) when wholly discarding an
+    /// untracked file, so restoring it can preserve non-Git modes like `0600`.
+    pub original_mode: Option<u32>,
+    /// Original POSIX group ID (`st_gid`) when group permissions affect access
+    /// (e.g. `0640`), so external staging restores the exact group or fails closed.
+    pub original_gid: Option<u32>,
+}
+
+/// Parsed contents of a saved discard backup file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedDiscardBackup {
+    pub worktree: String,
+    pub file_path: String,
+    pub created_at_ms: u64,
+    pub restored_at_ms: Option<u64>,
+    pub added: usize,
+    pub removed: usize,
+    pub original_mode: Option<u32>,
+    pub original_gid: Option<u32>,
+    pub machine_id: Option<String>,
+    /// Exact patch body bytes starting at `diff --git `.
+    pub patch_body: Vec<u8>,
+    /// SHA-256 hex digest of `patch_body`.
+    pub patch_sha256: String,
+    pub is_new_file_patch: bool,
+    pub preview: String,
+    pub preview_truncated: bool,
+}
+
+/// Maximum number of lines included in a backup preview inside the UI list.
+const MAX_BACKUP_PREVIEW_LINES: usize = 200;
+
+/// Maximum UTF-8 bytes included in a backup preview inside the UI list.
+const MAX_BACKUP_PREVIEW_BYTES: usize = 16 * 1024;
+
+/// Format a relative timestamp like "just now", "4m ago", "2h ago", "3d ago".
+pub fn format_backup_age(created_at_ms: u64, now_ms: u64) -> String {
+    let diff_secs = now_ms.saturating_sub(created_at_ms) / 1000;
+    if diff_secs < 45 {
+        "just now".to_owned()
+    } else if diff_secs < 90 {
+        "1m ago".to_owned()
+    } else if diff_secs < 60 * 60 {
+        format!("{}m ago", diff_secs / 60)
+    } else if diff_secs < 24 * 60 * 60 {
+        format!("{}h ago", diff_secs / 3600)
+    } else {
+        format!("{}d ago", diff_secs / 86_400)
+    }
 }
 
 /// Save a recoverable discard backup patch under `backup_dir` (e.g.
@@ -1751,7 +2060,13 @@ pub fn save_discard_backup(
     file_path: &str,
     patch_bytes: &[u8],
 ) -> Result<PathBuf, VcsError> {
-    save_discard_backup_with_target(backup_dir, worktree_label, None, file_path, patch_bytes)
+    save_discard_backup_with_options(
+        backup_dir,
+        worktree_label,
+        file_path,
+        patch_bytes,
+        DiscardBackupOptions::default(),
+    )
 }
 
 /// Variant of [`save_discard_backup`] accepting a verified [`RestoreTarget`]
@@ -1764,22 +2079,53 @@ pub fn save_discard_backup_with_target(
     file_path: &str,
     patch_bytes: &[u8],
 ) -> Result<PathBuf, VcsError> {
-    let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
+    save_discard_backup_with_options(
+        backup_dir,
+        worktree_label,
+        file_path,
+        patch_bytes,
+        DiscardBackupOptions { restore_target, ..DiscardBackupOptions::default() },
+    )
+}
+
+/// Variant of [`save_discard_backup`] recording line counts, creation timestamp,
+/// verified [`RestoreTarget`], and optional untracked POSIX mode in the header.
+pub fn save_discard_backup_with_options(
+    backup_dir: &Path,
+    worktree_label: &str,
+    file_path: &str,
+    patch_bytes: &[u8],
+    options: DiscardBackupOptions<'_>,
+) -> Result<PathBuf, VcsError> {
+    let now_ms =
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
     let slug = sanitize_backup_slug(file_path);
     let short_id = &uuid::Uuid::new_v4().simple().to_string()[..8];
     let filename = format!("{now_ms}-{slug}-{short_id}.patch");
     let backup_path = backup_dir.join(&filename);
 
-    let restore_cmd = format_restore_command(restore_target, worktree_label, &backup_path);
-    let header = format!(
+    let restore_cmd = format_restore_command(options.restore_target, worktree_label, &backup_path);
+    let mut header = format!(
         "# Saved by Tempest before discarding changes\n\
          # Worktree: {}\n\
          # File: {}\n\
-         # Restore with: {}\n\n",
+         # Created-At-Ms: {now_ms}\n\
+         # Lines: +{} -{}\n",
         sanitize_comment_line(worktree_label),
         sanitize_comment_line(file_path),
-        sanitize_comment_line(&restore_cmd),
+        options.added,
+        options.removed,
     );
+    if let Some(mode) = options.original_mode {
+        header.push_str(&format!("# Original-Mode: {:04o}\n", mode & 0o777));
+    }
+    if let Some(gid) = options.original_gid {
+        header.push_str(&format!("# Original-Gid: {gid}\n"));
+    }
+    if let Some(machine_id) = options.restore_target.and_then(RestoreTarget::machine_id) {
+        header.push_str(&format!("# Machine-Id: {}\n", sanitize_comment_line(machine_id)));
+    }
+    header.push_str(&format!("# Restore with: {}\n\n", sanitize_comment_line(&restore_cmd)));
 
     #[cfg(unix)]
     {
@@ -1870,6 +2216,761 @@ pub fn save_discard_backup_with_target(
     Ok(backup_path)
 }
 
+/// Parse creation timestamp from a Tempest backup filename `<now_ms>-...`,
+/// returning `None` if it cannot be decoded.
+fn parse_backup_filename_ms(name: &str) -> Option<u64> {
+    let (prefix, _) = name.split_once('-')?;
+    if prefix.is_empty() || !prefix.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    prefix.parse::<u64>().ok()
+}
+
+fn backup_created_time(name: &str, fallback_mtime: SystemTime) -> SystemTime {
+    parse_backup_filename_ms(name)
+        .and_then(|ms| UNIX_EPOCH.checked_add(Duration::from_millis(ms)))
+        .unwrap_or(fallback_mtime)
+}
+
+/// Validate that a relative patch target path does not escape the repository
+/// or touch `.git` metadata.
+fn validate_restore_target_path(path: &str) -> Result<(), VcsError> {
+    validate_relative_path(path)?;
+    for component in Path::new(path).components() {
+        if let Component::Normal(name) = component
+            && name == ".git"
+        {
+            return Err(VcsError::new(format!("Refusing patch touching .git metadata: {path}")));
+        }
+    }
+    Ok(())
+}
+
+/// Compare two worktree labels (either `ssh://<machine>/<path>` or local paths).
+pub fn worktrees_match(expected: &str, actual: &str) -> bool {
+    if expected == actual {
+        return true;
+    }
+    if let (Some((em, er)), Some((am, ar))) =
+        (crate::hosts::parse_host_path(expected), crate::hosts::parse_host_path(actual))
+    {
+        return em == am && er.trim_end_matches('/') == ar.trim_end_matches('/');
+    }
+    if crate::hosts::parse_host_path(expected).is_some()
+        || crate::hosts::parse_host_path(actual).is_some()
+    {
+        return false;
+    }
+    if expected.trim_end_matches('/') == actual.trim_end_matches('/') {
+        return true;
+    }
+    match (std::fs::canonicalize(expected), std::fs::canonicalize(actual)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// Parse a saved discard backup's header comments and patch body, validating
+/// that it contains a single safe `diff --git` section.
+pub fn parse_discard_backup_bytes(
+    bytes: &[u8],
+    filename_hint: Option<&str>,
+    fallback_mtime_ms: Option<u64>,
+) -> Result<ParsedDiscardBackup, RestoreDiscardError> {
+    let text = std::str::from_utf8(bytes).map_err(|_| {
+        RestoreDiscardError::InvalidBackup("Discard backup is not valid UTF-8.".into())
+    })?;
+
+    let mut worktree: Option<String> = None;
+    let mut header_file: Option<String> = None;
+    let mut created_at_ms: Option<u64> = None;
+    let mut restored_at_ms: Option<u64> = None;
+    let mut header_lines: Option<(usize, usize)> = None;
+    let mut original_mode: Option<u32> = None;
+    let mut original_gid: Option<u32> = None;
+    let mut machine_id: Option<String> = None;
+
+    let mut patch_offset = text.len();
+    let mut offset = 0usize;
+    for chunk in text.split_inclusive('\n') {
+        let trimmed = chunk.trim_end_matches(['\r', '\n']);
+        if trimmed.starts_with("diff --git ") {
+            patch_offset = offset;
+            break;
+        }
+        if let Some(rest) = trimmed.strip_prefix("# ") {
+            if let Some(val) = rest.strip_prefix("Worktree: ") {
+                worktree = Some(val.to_owned());
+            } else if let Some(val) = rest.strip_prefix("File: ") {
+                header_file = Some(val.to_owned());
+            } else if let Some(val) = rest.strip_prefix("Created-At-Ms: ") {
+                created_at_ms = val.trim().parse::<u64>().ok();
+            } else if let Some(val) = rest.strip_prefix("Restored-At-Ms: ") {
+                restored_at_ms = val.trim().parse::<u64>().ok();
+            } else if let Some(val) = rest.strip_prefix("Machine-Id: ") {
+                let id = val.trim();
+                if !id.is_empty() {
+                    machine_id = Some(id.to_owned());
+                }
+            } else if let Some(val) = rest.strip_prefix("Lines: ") {
+                let mut parts = val.split_whitespace();
+                if let (Some(a), Some(r)) = (parts.next(), parts.next())
+                    && let (Some(a), Some(r)) = (a.strip_prefix('+'), r.strip_prefix('-'))
+                    && let (Ok(added), Ok(removed)) = (a.parse::<usize>(), r.parse::<usize>())
+                {
+                    header_lines = Some((added, removed));
+                }
+            } else if let Some(val) = rest.strip_prefix("Original-Mode: ") {
+                let trimmed_mode = val.trim();
+                if !trimmed_mode.is_empty()
+                    && trimmed_mode.len() <= 4
+                    && trimmed_mode.bytes().all(|b| (b'0'..=b'7').contains(&b))
+                    && let Ok(parsed_mode) = u32::from_str_radix(trimmed_mode, 8)
+                    && parsed_mode <= 0o777
+                {
+                    original_mode = Some(parsed_mode);
+                }
+            } else if let Some(val) = rest.strip_prefix("Original-Gid: ") {
+                let trimmed_gid = val.trim();
+                if !trimmed_gid.is_empty()
+                    && trimmed_gid.bytes().all(|b| b.is_ascii_digit())
+                    && let Ok(parsed_gid) = trimmed_gid.parse::<u32>()
+                {
+                    original_gid = Some(parsed_gid);
+                }
+            }
+        }
+        offset += chunk.len();
+    }
+
+    let patch_body = &text[patch_offset..];
+    if patch_body.is_empty() || !patch_body.starts_with("diff --git ") {
+        return Err(RestoreDiscardError::InvalidBackup(
+            "Discard backup does not contain a valid git patch.".into(),
+        ));
+    }
+    let sections = split_diff_sections(patch_body);
+    if sections.len() != 1 {
+        return Err(RestoreDiscardError::InvalidBackup(
+            "Discard backup must contain exactly one file patch.".into(),
+        ));
+    }
+    let section = sections[0];
+    let (old_path, new_path, deleted) = section_paths(section);
+    let patch_file_path = if deleted {
+        old_path.clone().or(new_path.clone())
+    } else {
+        new_path.clone().or(old_path.clone())
+    }
+    .ok_or_else(|| {
+        RestoreDiscardError::InvalidBackup("Discard backup patch has no valid file path.".into())
+    })?;
+    if let Some(old) = &old_path {
+        validate_restore_target_path(old).map_err(|e| RestoreDiscardError::InvalidBackup(e.0))?;
+    }
+    if let Some(new) = &new_path {
+        validate_restore_target_path(new).map_err(|e| RestoreDiscardError::InvalidBackup(e.0))?;
+    }
+    validate_restore_target_path(&patch_file_path)
+        .map_err(|e| RestoreDiscardError::InvalidBackup(e.0))?;
+
+    let is_new_file_patch = section
+        .lines()
+        .take_while(|l| !l.starts_with("@@ "))
+        .any(|l| l.starts_with("new file mode "));
+
+    // Compute exact line counts from hunks (works for both new and legacy backups).
+    let (added, removed) = match header_lines {
+        Some(counts) => counts,
+        None => count_patch_lines(section),
+    };
+
+    let created_at_ms = created_at_ms
+        .or_else(|| filename_hint.and_then(parse_backup_filename_ms))
+        .or(fallback_mtime_ms)
+        .unwrap_or(0);
+
+    // Build bounded preview of the patch body (skipping Tempest's comment header).
+    let mut preview = String::new();
+    let mut preview_truncated = false;
+    for (line_count, line) in patch_body.lines().enumerate() {
+        if line_count >= MAX_BACKUP_PREVIEW_LINES
+            || preview.len().saturating_add(line.len() + 1) > MAX_BACKUP_PREVIEW_BYTES
+        {
+            preview_truncated = true;
+            break;
+        }
+        if !preview.is_empty() {
+            preview.push('\n');
+        }
+        preview.push_str(line);
+    }
+
+    // Prefer the path verified inside the `diff --git` section so header comments
+    // can never redirect mode restoration to an unrelated file.
+    let _ = header_file;
+
+    let patch_body_bytes = patch_body.as_bytes().to_vec();
+    let worktree_str = worktree.unwrap_or_default();
+    let patch_sha256 = compute_discard_backup_digest(
+        &worktree_str,
+        machine_id.as_deref(),
+        original_mode,
+        original_gid,
+        &patch_body_bytes,
+    );
+
+    Ok(ParsedDiscardBackup {
+        worktree: worktree_str,
+        file_path: patch_file_path,
+        created_at_ms,
+        restored_at_ms,
+        added,
+        removed,
+        original_mode,
+        original_gid,
+        machine_id,
+        patch_body: patch_body_bytes,
+        patch_sha256,
+        is_new_file_patch,
+        preview,
+        preview_truncated,
+    })
+}
+
+/// Reconstruct exact original file bytes from a single-file `new file mode`
+/// unified patch so wholly discarded untracked files can be staged with their
+/// private POSIX mode BEFORE being exclusively linked into the working tree.
+pub fn extract_new_file_bytes_from_patch(
+    patch_bytes: &[u8],
+) -> Result<Vec<u8>, RestoreDiscardError> {
+    let text = std::str::from_utf8(patch_bytes).map_err(|_| {
+        RestoreDiscardError::InvalidBackup("Discard backup patch is not valid UTF-8.".into())
+    })?;
+    let mut in_hunk = false;
+    let mut expected_new_count: Option<usize> = None;
+    let mut actual_lines = 0usize;
+    let mut out = Vec::new();
+    let mut saw_new_file_mode = false;
+
+    for raw_chunk in text.split_inclusive('\n') {
+        let line = raw_chunk.strip_suffix('\n').unwrap_or(raw_chunk);
+        if !in_hunk {
+            if line.starts_with("new file mode ") {
+                saw_new_file_mode = true;
+            } else if line.starts_with("@@ ") {
+                if !saw_new_file_mode {
+                    return Err(RestoreDiscardError::InvalidBackup(
+                        "Patch is not a new-file patch.".into(),
+                    ));
+                }
+                // Parse `@@ -0,0 +1,N @@` (or `@@ -0,0 +1 @@`).
+                let header_inner = line
+                    .strip_prefix("@@ ")
+                    .and_then(|rest| rest.split(" @@").next())
+                    .ok_or_else(|| {
+                        RestoreDiscardError::InvalidBackup(
+                            "Malformed hunk header in backup.".into(),
+                        )
+                    })?;
+                let mut parts = header_inner.split_whitespace();
+                let old_part = parts.next().unwrap_or_default();
+                let new_part = parts.next().unwrap_or_default();
+                if old_part != "-0,0" && old_part != "-0" {
+                    return Err(RestoreDiscardError::InvalidBackup(
+                        "Expected empty old range in new-file backup patch.".into(),
+                    ));
+                }
+                let new_spec = new_part.strip_prefix('+').ok_or_else(|| {
+                    RestoreDiscardError::InvalidBackup("Malformed new range in backup.".into())
+                })?;
+                let count = match new_spec.split_once(',') {
+                    Some((_, c)) => c.parse::<usize>().map_err(|_| {
+                        RestoreDiscardError::InvalidBackup("Malformed line count in backup.".into())
+                    })?,
+                    None => 1,
+                };
+                expected_new_count = Some(count);
+                in_hunk = true;
+            }
+            continue;
+        }
+        if let Some(added) = line.strip_prefix('+') {
+            out.extend_from_slice(added.as_bytes());
+            out.push(b'\n');
+            actual_lines += 1;
+        } else if line == "\\ No newline at end of file" {
+            if out.last() == Some(&b'\n') {
+                out.pop();
+            }
+        } else if line.is_empty() && expected_new_count == Some(actual_lines) {
+            break;
+        } else {
+            return Err(RestoreDiscardError::InvalidBackup(
+                "Unexpected line inside new-file backup patch.".into(),
+            ));
+        }
+    }
+
+    if !saw_new_file_mode {
+        return Err(RestoreDiscardError::InvalidBackup("Patch is not a new-file patch.".into()));
+    }
+    if let Some(expected) = expected_new_count
+        && actual_lines != expected
+    {
+        return Err(RestoreDiscardError::InvalidBackup(format!(
+            "Backup line count mismatch: expected {expected}, found {actual_lines}."
+        )));
+    }
+    Ok(out)
+}
+
+fn count_patch_lines(section: &str) -> (usize, usize) {
+    let mut in_hunk = false;
+    let mut added = 0usize;
+    let mut removed = 0usize;
+    for line in section.lines() {
+        if line.starts_with("@@ ") {
+            in_hunk = true;
+            continue;
+        }
+        if !in_hunk {
+            continue;
+        }
+        if line.starts_with('+') {
+            added += 1;
+        } else if line.starts_with('-') {
+            removed += 1;
+        }
+    }
+    (added, removed)
+}
+
+#[cfg(unix)]
+fn open_private_backup_dir_existing(
+    backup_dir: &Path,
+) -> Result<Option<std::os::fd::OwnedFd>, VcsError> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let dir_c = CString::new(backup_dir.as_os_str().as_bytes())
+        .map_err(|_| VcsError::new("Backup directory path contains a NUL byte."))?;
+    // SAFETY: `dir_c` is a valid NUL-terminated path; `O_DIRECTORY | O_NOFOLLOW`
+    // refuses symlinks and non-directories without creating anything.
+    let raw_fd = unsafe {
+        libc::open(
+            dir_c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw_fd < 0 {
+        let err = std::io::Error::last_os_error();
+        return match err.raw_os_error() {
+            Some(libc::ENOENT) => Ok(None),
+            Some(libc::ELOOP | libc::ENOTDIR) => Err(VcsError::new(format!(
+                "Refusing to read discard backup directory {}: path is a symbolic link or not a directory.",
+                backup_dir.display()
+            ))),
+            _ => Err(VcsError::new(format!(
+                "Could not open discard backup directory {}: {err}",
+                backup_dir.display()
+            ))),
+        };
+    }
+    // SAFETY: `raw_fd` is a newly opened valid directory fd.
+    let dir_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    let mut stat_buf: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `dir_fd` is valid.
+    if unsafe { libc::fstat(dir_fd.as_raw_fd(), &mut stat_buf) } != 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(VcsError::new(format!(
+            "Could not inspect discard backup directory {}: {err}",
+            backup_dir.display()
+        )));
+    }
+    if (stat_buf.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+        return Err(VcsError::new(format!(
+            "Discard backup path {} is not a directory.",
+            backup_dir.display()
+        )));
+    }
+    // SAFETY: `geteuid` has no preconditions.
+    if stat_buf.st_uid != unsafe { libc::geteuid() } {
+        return Err(VcsError::new(format!(
+            "Refusing to read discard backup directory {}: owned by another user.",
+            backup_dir.display()
+        )));
+    }
+    Ok(Some(dir_fd))
+}
+
+/// List saved Tempest discard backups in `backup_dir`, optionally filtered to
+/// `worktree_filter`, sorted newest first. Never follows symlinks and never
+/// creates `backup_dir` if it does not exist yet.
+pub fn list_discard_backups(
+    backup_dir: &Path,
+    worktree_filter: Option<&str>,
+) -> Result<Vec<DiscardBackupSummary>, VcsError> {
+    use std::io::Read as _;
+    let max_bytes = MAX_PATCH_BYTES + 64 * 1024;
+    let mut summaries = Vec::new();
+
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::fd::{AsRawFd as _, FromRawFd as _};
+
+        let Some(dir_fd) = open_private_backup_dir_existing(backup_dir)? else {
+            return Ok(Vec::new());
+        };
+        let entries = std::fs::read_dir(backup_dir).map_err(|err| {
+            VcsError::new(format!(
+                "Could not list discard backups in {}: {err}",
+                backup_dir.display()
+            ))
+        })?;
+        for entry in entries.flatten() {
+            let name_os = entry.file_name();
+            let Some(name) = name_os.to_str() else {
+                continue;
+            };
+            if !is_tempest_backup_filename(name) {
+                continue;
+            }
+            let Ok(name_c) = CString::new(name) else {
+                continue;
+            };
+            // SAFETY: `dir_fd` and `name_c` are valid; `O_NOFOLLOW | O_NONBLOCK`
+            // refuses symlinks and FIFOs.
+            let raw_fd = unsafe {
+                libc::openat(
+                    dir_fd.as_raw_fd(),
+                    name_c.as_ptr(),
+                    libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+                )
+            };
+            if raw_fd < 0 {
+                continue;
+            }
+            // SAFETY: `raw_fd` is a newly opened valid file descriptor.
+            let file = unsafe { std::fs::File::from_raw_fd(raw_fd) };
+            let Ok(meta) = file.metadata() else {
+                continue;
+            };
+            if !meta.is_file() || meta.len() > max_bytes {
+                continue;
+            }
+            let fallback_mtime_ms = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as u64);
+            let mut buf = Vec::new();
+            if file.take(max_bytes + 1).read_to_end(&mut buf).is_err()
+                || buf.len() as u64 > max_bytes
+            {
+                continue;
+            }
+            let Ok(parsed) = parse_discard_backup_bytes(&buf, Some(name), fallback_mtime_ms) else {
+                continue;
+            };
+            if let Some(expected_wt) = worktree_filter
+                && (parsed.worktree.is_empty() || !worktrees_match(expected_wt, &parsed.worktree))
+            {
+                continue;
+            }
+            summaries.push(DiscardBackupSummary {
+                id: name.to_owned(),
+                path: backup_dir.join(name),
+                worktree: parsed.worktree,
+                file_path: parsed.file_path,
+                created_at_ms: parsed.created_at_ms,
+                restored_at_ms: parsed.restored_at_ms,
+                added: parsed.added,
+                removed: parsed.removed,
+                original_mode: parsed.original_mode,
+                machine_id: parsed.machine_id,
+                patch_sha256: parsed.patch_sha256,
+                is_new_file: parsed.is_new_file_patch,
+                preview: parsed.preview,
+                preview_truncated: parsed.preview_truncated,
+            });
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        if !backup_dir.exists() {
+            return Ok(Vec::new());
+        }
+        let entries = std::fs::read_dir(backup_dir).map_err(|err| {
+            VcsError::new(format!(
+                "Could not list discard backups in {}: {err}",
+                backup_dir.display()
+            ))
+        })?;
+        for entry in entries.flatten() {
+            let name_os = entry.file_name();
+            let Some(name) = name_os.to_str() else {
+                continue;
+            };
+            if !is_tempest_backup_filename(name) {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(file) = std::fs::File::open(&path) else {
+                continue;
+            };
+            let Ok(meta) = file.metadata() else {
+                continue;
+            };
+            if !meta.is_file() || meta.len() > max_bytes {
+                continue;
+            }
+            let fallback_mtime_ms = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as u64);
+            let mut buf = Vec::new();
+            if file.take(max_bytes + 1).read_to_end(&mut buf).is_err()
+                || buf.len() as u64 > max_bytes
+            {
+                continue;
+            }
+            let Ok(parsed) = parse_discard_backup_bytes(&buf, Some(name), fallback_mtime_ms) else {
+                continue;
+            };
+            if let Some(expected_wt) = worktree_filter
+                && (parsed.worktree.is_empty() || !worktrees_match(expected_wt, &parsed.worktree))
+            {
+                continue;
+            }
+            summaries.push(DiscardBackupSummary {
+                id: name.to_owned(),
+                path,
+                worktree: parsed.worktree,
+                file_path: parsed.file_path,
+                created_at_ms: parsed.created_at_ms,
+                restored_at_ms: parsed.restored_at_ms,
+                added: parsed.added,
+                removed: parsed.removed,
+                original_mode: parsed.original_mode,
+                machine_id: parsed.machine_id,
+                patch_sha256: parsed.patch_sha256,
+                is_new_file: parsed.is_new_file_patch,
+                preview: parsed.preview,
+                preview_truncated: parsed.preview_truncated,
+            });
+        }
+    }
+
+    summaries.sort_by(|a, b| b.created_at_ms.cmp(&a.created_at_ms).then_with(|| b.id.cmp(&a.id)));
+    Ok(summaries)
+}
+
+/// Insert or update `# Restored-At-Ms: <ms>` inside a backup file's leading
+/// comment block without modifying a single byte of the patch body.
+fn rewrite_header_with_restored_at(bytes: &[u8], restored_at_ms: u64) -> Result<Vec<u8>, VcsError> {
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| VcsError::new("Discard backup is not valid UTF-8."))?;
+    let mut patch_offset = text.len();
+    let mut offset = 0usize;
+    for chunk in text.split_inclusive('\n') {
+        let trimmed = chunk.trim_end_matches(['\r', '\n']);
+        if trimmed.starts_with("diff --git ") {
+            patch_offset = offset;
+            break;
+        }
+        offset += chunk.len();
+    }
+    let header_part = &text[..patch_offset];
+    let body_part = &bytes[patch_offset..];
+
+    let restored_line = format!("# Restored-At-Ms: {restored_at_ms}");
+    let mut new_header = String::with_capacity(header_part.len() + restored_line.len() + 2);
+    let mut replaced = false;
+    let mut header_lines: Vec<&str> = header_part.lines().collect();
+    // Strip trailing blank lines so we insert right at the end of `# ...` comments.
+    let mut trailing_blanks = 0usize;
+    while header_lines.last().is_some_and(|l| l.is_empty()) {
+        header_lines.pop();
+        trailing_blanks += 1;
+    }
+    for line in header_lines {
+        if line.starts_with("# Restored-At-Ms:") {
+            if !replaced {
+                new_header.push_str(&restored_line);
+                new_header.push('\n');
+                replaced = true;
+            }
+        } else {
+            new_header.push_str(line);
+            new_header.push('\n');
+        }
+    }
+    if !replaced {
+        new_header.push_str(&restored_line);
+        new_header.push('\n');
+    }
+    for _ in 0..trailing_blanks.max(1) {
+        new_header.push('\n');
+    }
+
+    let mut out = Vec::with_capacity(new_header.len() + body_part.len());
+    out.extend_from_slice(new_header.as_bytes());
+    out.extend_from_slice(body_part);
+    Ok(out)
+}
+
+/// Mark a Tempest discard backup file as restored (`# Restored-At-Ms: <ms>`)
+/// atomically without following symlinks and without changing the patch body.
+pub fn mark_discard_backup_restored(
+    backup_path: &Path,
+    restored_at_ms: u64,
+) -> Result<(), VcsError> {
+    let Some(parent_dir) = backup_path.parent() else {
+        return Err(VcsError::new("Discard backup path has no parent directory."));
+    };
+    let Some(file_name) = backup_path.file_name().and_then(|n| n.to_str()) else {
+        return Err(VcsError::new("Discard backup path has an invalid filename."));
+    };
+    if !is_tempest_backup_filename(file_name) {
+        return Err(VcsError::new("Refusing to modify non-Tempest backup file."));
+    }
+
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::io::Read as _;
+        use std::os::fd::{AsRawFd as _, FromRawFd as _};
+
+        let Some(dir_fd) = open_private_backup_dir_existing(parent_dir)? else {
+            return Err(VcsError::new("Discard backup directory does not exist."));
+        };
+        let file_c = CString::new(file_name)
+            .map_err(|_| VcsError::new("Backup filename contains a NUL byte."))?;
+        let max_bytes = MAX_PATCH_BYTES + 64 * 1024;
+        // SAFETY: `dir_fd` and `file_c` are valid; `O_NOFOLLOW | O_NONBLOCK`
+        // refuses symlinks and FIFOs.
+        let raw_read = unsafe {
+            libc::openat(
+                dir_fd.as_raw_fd(),
+                file_c.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        if raw_read < 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(VcsError::new(format!(
+                "Could not open discard backup {}: {err}",
+                backup_path.display()
+            )));
+        }
+        // SAFETY: `raw_read` is a newly opened valid file descriptor.
+        let read_file = unsafe { std::fs::File::from_raw_fd(raw_read) };
+        let meta = read_file.metadata().map_err(|err| {
+            VcsError::new(format!(
+                "Could not inspect discard backup {}: {err}",
+                backup_path.display()
+            ))
+        })?;
+        if !meta.is_file() {
+            return Err(VcsError::new("Discard backup is not a regular file."));
+        }
+        let mut orig = Vec::new();
+        read_file.take(max_bytes + 1).read_to_end(&mut orig).map_err(|err| {
+            VcsError::new(format!("Could not read discard backup {}: {err}", backup_path.display()))
+        })?;
+        if orig.len() as u64 > max_bytes {
+            return Err(VcsError::new("Discard backup exceeds maximum supported patch size."));
+        }
+
+        let updated = rewrite_header_with_restored_at(&orig, restored_at_ms)?;
+        let tmp_name =
+            format!(".{file_name}.{}.tmp", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+        let tmp_c = CString::new(tmp_name.as_str())
+            .map_err(|_| VcsError::new("Temp filename contains a NUL byte."))?;
+        // SAFETY: `dir_fd` and `tmp_c` are valid.
+        let raw_tmp = unsafe {
+            libc::openat(
+                dir_fd.as_raw_fd(),
+                tmp_c.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o600 as libc::c_uint,
+            )
+        };
+        if raw_tmp < 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(VcsError::new(format!("Could not create temp backup file: {err}")));
+        }
+        // SAFETY: `raw_tmp` is a newly opened valid file descriptor.
+        let mut tmp_file = unsafe { std::fs::File::from_raw_fd(raw_tmp) };
+        let write_res = (|| -> std::io::Result<()> {
+            tmp_file.write_all(&updated)?;
+            tmp_file.sync_all()?;
+            drop(tmp_file);
+            // SAFETY: `dir_fd`, `tmp_c`, and `file_c` are valid.
+            if unsafe {
+                libc::renameat(
+                    dir_fd.as_raw_fd(),
+                    tmp_c.as_ptr(),
+                    dir_fd.as_raw_fd(),
+                    file_c.as_ptr(),
+                )
+            } != 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            // SAFETY: `dir_fd` is a valid open directory fd.
+            if unsafe { libc::fsync(dir_fd.as_raw_fd()) } != 0 {
+                let err = std::io::Error::last_os_error();
+                if !matches!(err.raw_os_error(), Some(libc::EINVAL | libc::ENOTSUP)) {
+                    return Err(err);
+                }
+            }
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            // SAFETY: `dir_fd` and `tmp_c` are valid.
+            unsafe {
+                libc::unlinkat(dir_fd.as_raw_fd(), tmp_c.as_ptr(), 0);
+            }
+            return Err(VcsError::new(format!(
+                "Could not mark discard backup {} as restored: {err}",
+                backup_path.display()
+            )));
+        }
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    {
+        let orig = read_discard_backup_bytes(backup_path)?;
+        let updated = rewrite_header_with_restored_at(&orig, restored_at_ms)?;
+        let tmp_path = parent_dir
+            .join(format!(".{file_name}.{}.tmp", &uuid::Uuid::new_v4().simple().to_string()[..8]));
+        let mut tmp_file =
+            std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp_path).map_err(
+                |err| VcsError::new(format!("Could not create temp backup file: {err}")),
+            )?;
+        if let Err(err) = tmp_file.write_all(&updated).and_then(|()| tmp_file.sync_all()) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(VcsError::new(format!("Could not write temp backup file: {err}")));
+        }
+        drop(tmp_file);
+        if let Err(err) = std::fs::rename(&tmp_path, backup_path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(VcsError::new(format!(
+                "Could not mark discard backup {} as restored: {err}",
+                backup_path.display()
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// Prune old Tempest-created discard backups in `backup_dir` (relative to the
 /// verified non-symlink directory handle on Unix), keeping `keep_path` plus at
 /// most `MAX_DISCARD_BACKUPS - 1` newer Tempest backups within
@@ -1920,18 +3021,19 @@ pub fn prune_discard_backups(backup_dir: &Path, keep_path: &Path) {
             let modified = UNIX_EPOCH
                 .checked_add(Duration::from_secs(st.st_mtime.max(0) as u64))
                 .unwrap_or(UNIX_EPOCH);
-            if now.duration_since(modified).is_ok_and(|age| age > MAX_DISCARD_BACKUP_AGE) {
+            let created = backup_created_time(name, modified);
+            if now.duration_since(created).is_ok_and(|age| age > MAX_DISCARD_BACKUP_AGE) {
                 // SAFETY: `dir_fd` and `name_c` are valid.
                 unsafe {
                     libc::unlinkat(dir_fd.as_raw_fd(), name_c.as_ptr(), 0);
                 }
                 continue;
             }
-            patches.push((modified, name.to_owned()));
+            patches.push((created, name.to_owned()));
         }
         let limit = MAX_DISCARD_BACKUPS.saturating_sub(1);
         if patches.len() > limit {
-            patches.sort_by_key(|a| std::cmp::Reverse(a.0));
+            patches.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
             for (_, old_name) in patches.into_iter().skip(limit) {
                 if let Ok(name_c) = CString::new(old_name) {
                     // SAFETY: `dir_fd` and `name_c` are valid.
@@ -1960,15 +3062,16 @@ pub fn prune_discard_backups(backup_dir: &Path, keep_path: &Path) {
             let path = entry.path();
             let modified =
                 entry.metadata().and_then(|meta| meta.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
-            if now.duration_since(modified).is_ok_and(|age| age > MAX_DISCARD_BACKUP_AGE) {
+            let created = backup_created_time(name, modified);
+            if now.duration_since(created).is_ok_and(|age| age > MAX_DISCARD_BACKUP_AGE) {
                 let _ = std::fs::remove_file(&path);
                 continue;
             }
-            patches.push((modified, path));
+            patches.push((created, path));
         }
         let limit = MAX_DISCARD_BACKUPS.saturating_sub(1);
         if patches.len() > limit {
-            patches.sort_by_key(|a| std::cmp::Reverse(a.0));
+            patches.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
             for (_, old) in patches.into_iter().skip(limit) {
                 let _ = std::fs::remove_file(old);
             }
@@ -3515,6 +4618,7 @@ mod tests {
             Some(&RestoreTarget::Ssh {
                 target: "deploy@build.example.com:2222".to_owned(),
                 remote_root: "/srv/my app".to_owned(),
+                machine_id: Some("core-123".to_owned()),
             }),
             "ssh://build-box/srv/my app",
             backup,
@@ -3529,6 +4633,7 @@ mod tests {
             Some(&RestoreTarget::HerdrMachine {
                 machine: "box".to_owned(),
                 remote_root: "/tmp/repo".to_owned(),
+                machine_id: Some("core-456".to_owned()),
             }),
             "ssh://box/tmp/repo",
             backup,
@@ -3539,6 +4644,7 @@ mod tests {
             Some(&RestoreTarget::Ssh {
                 target: "-oProxyCommand=evil".to_owned(),
                 remote_root: "/srv/app".to_owned(),
+                machine_id: None,
             }),
             "ssh://box/srv/app",
             backup,
@@ -3847,5 +4953,529 @@ mod tests {
             "after tail={:?}",
             &after[after.len().saturating_sub(80)..]
         );
+    }
+
+    #[test]
+    fn list_restore_mark_and_refuse_stale_discard_backups() {
+        let repo = ScratchRepo::new();
+        repo.write_bytes("alpha.txt", b"one\ntwo\nthree\nfour\n");
+        repo.write_bytes("beta.txt", b"a\nb\n");
+        repo.commit_all("init");
+
+        let wt_label = repo.dir.path().to_string_lossy().into_owned();
+        let changes = repo.changes();
+
+        // Discard a change in alpha.txt
+        repo.write_bytes("alpha.txt", b"one\nTWO_MOD\nthree\nfour\n");
+        let patch1 = changes.file_patch("alpha.txt", None, false, false).unwrap();
+        let res1 = changes
+            .apply_hunk_action(&HunkActionRequest {
+                path: "alpha.txt",
+                old_path: None,
+                staged: false,
+                untracked: false,
+                hunk_index: 0,
+                selected_lines: None,
+                action: HunkAction::Discard,
+                expected_fingerprint: &patch1.fingerprint,
+                backup_dir: Some(repo.backups.path()),
+                worktree_label: &wt_label,
+            })
+            .unwrap();
+        let backup1 = res1.backup_path.unwrap();
+        assert_eq!(repo.read_bytes("alpha.txt"), b"one\ntwo\nthree\nfour\n");
+
+        // Ensure a distinct timestamp for the second backup.
+        std::thread::sleep(Duration::from_millis(5));
+        repo.write_bytes("beta.txt", b"a\nB_MOD\n");
+        let patch2 = changes.file_patch("beta.txt", None, false, false).unwrap();
+        let res2 = changes
+            .apply_hunk_action(&HunkActionRequest {
+                path: "beta.txt",
+                old_path: None,
+                staged: false,
+                untracked: false,
+                hunk_index: 0,
+                selected_lines: None,
+                action: HunkAction::Discard,
+                expected_fingerprint: &patch2.fingerprint,
+                backup_dir: Some(repo.backups.path()),
+                worktree_label: &wt_label,
+            })
+            .unwrap();
+        let backup2 = res2.backup_path.unwrap();
+
+        // Save a backup for another worktree; it must not appear when filtered.
+        let other_patch = b"diff --git a/other.txt b/other.txt\n--- a/other.txt\n+++ b/other.txt\n@@ -1 +1 @@\n-x\n+y\n";
+        let _other = save_discard_backup(
+            repo.backups.path(),
+            "/some/other/worktree",
+            "other.txt",
+            other_patch,
+        )
+        .unwrap();
+
+        // List backups for this worktree: newest first (`beta.txt`, then `alpha.txt`).
+        let listed = list_discard_backups(repo.backups.path(), Some(&wt_label)).unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].file_path, "beta.txt");
+        assert_eq!(listed[0].added, 1);
+        assert_eq!(listed[0].removed, 1);
+        assert!(listed[0].restored_at_ms.is_none());
+        assert!(listed[0].preview.contains("+B_MOD"));
+        assert_eq!(listed[1].file_path, "alpha.txt");
+
+        // Restore beta.txt -> working tree updated, backup kept and marked restored.
+        let restored =
+            changes.restore_discard_backup_for_worktree(&backup2, Some(&wt_label)).unwrap();
+        assert_eq!(restored.file_path, "beta.txt");
+        assert_eq!(repo.read_bytes("beta.txt"), b"a\nB_MOD\n");
+        assert!(backup2.exists(), "restored backup must be kept until pruned");
+
+        let listed_after = list_discard_backups(repo.backups.path(), Some(&wt_label)).unwrap();
+        assert_eq!(listed_after[0].id, listed[0].id, "restoring must keep newest-first order");
+        assert!(
+            listed_after[0].restored_at_ms.is_some(),
+            "restored backup must be marked restored"
+        );
+
+        // Worktree mismatch is refused before touching the working tree.
+        let mismatch = changes
+            .restore_discard_backup_for_worktree(&backup1, Some("/wrong/worktree"))
+            .unwrap_err();
+        assert!(matches!(mismatch, RestoreDiscardError::WorktreeMismatch { .. }));
+
+        // Edit alpha.txt with newer work -> restoring backup1 must refuse cleanly
+        // without modifying or partially applying over newer edits.
+        repo.write_bytes("alpha.txt", b"one\nNEWER_EDIT\nthree\nfour\n");
+        let stale_err =
+            changes.restore_discard_backup_for_worktree(&backup1, Some(&wt_label)).unwrap_err();
+        assert!(
+            matches!(stale_err, RestoreDiscardError::DoesNotApply { .. }),
+            "expected DoesNotApply, got {stale_err:?}"
+        );
+        assert_eq!(
+            repo.read_bytes("alpha.txt"),
+            b"one\nNEWER_EDIT\nthree\nfour\n",
+            "newer edits must not be overwritten or partially patched"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wholly_discarded_untracked_file_restores_private_unix_permissions() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let repo = ScratchRepo::new();
+        repo.write_bytes("base.txt", b"init\n");
+        repo.commit_all("init");
+
+        let wt_label = repo.dir.path().to_string_lossy().into_owned();
+        repo.write_bytes("secret.env", b"API_KEY=supersecret\n");
+        std::fs::set_permissions(
+            repo.dir.path().join("secret.env"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+
+        let changes = repo.changes();
+        let patch = changes.file_patch("secret.env", None, false, true).unwrap();
+        assert_eq!(patch.untracked_unix_mode, Some(0o600));
+
+        let res = changes
+            .apply_hunk_action(&HunkActionRequest {
+                path: "secret.env",
+                old_path: None,
+                staged: false,
+                untracked: true,
+                hunk_index: 0,
+                selected_lines: None,
+                action: HunkAction::Discard,
+                expected_fingerprint: &patch.fingerprint,
+                backup_dir: Some(repo.backups.path()),
+                worktree_label: &wt_label,
+            })
+            .unwrap();
+        assert!(!repo.dir.path().join("secret.env").exists());
+        let backup = res.backup_path.unwrap();
+
+        let listed = list_discard_backups(repo.backups.path(), Some(&wt_label)).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].original_mode, Some(0o600));
+        assert!(listed[0].is_new_file);
+
+        // Restore must bring the file back WITH mode 0600, not 0644!
+        let restored =
+            changes.restore_discard_backup_for_worktree(&backup, Some(&wt_label)).unwrap();
+        assert_eq!(restored.mode_restored, Some(0o600));
+        assert_eq!(repo.read_bytes("secret.env"), b"API_KEY=supersecret\n");
+        let mode =
+            std::fs::metadata(repo.dir.path().join("secret.env")).unwrap().permissions().mode()
+                & 0o777;
+        assert_eq!(mode, 0o600, "restored untracked file must keep its original 0600 mode");
+
+        // Trying to restore again when the file now exists must refuse cleanly without overwriting.
+        repo.write_bytes("secret.env", b"API_KEY=newer\n");
+        let err =
+            changes.restore_discard_backup_for_worktree(&backup, Some(&wt_label)).unwrap_err();
+        assert!(matches!(err, RestoreDiscardError::DoesNotApply { .. }));
+        assert_eq!(repo.read_bytes("secret.env"), b"API_KEY=newer\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_refuses_symlinked_backup_dir_missing_worktree_and_modified_backup() {
+        let repo = ScratchRepo::new();
+        repo.write_bytes("file.txt", b"one\ntwo\n");
+        repo.commit_all("init");
+        repo.write_bytes("file.txt", b"one\nTWO\n");
+
+        let wt_label = repo.dir.path().to_string_lossy().into_owned();
+        let changes = repo.changes();
+        let patch = changes.file_patch("file.txt", None, false, false).unwrap();
+        let discard = changes
+            .apply_hunk_action(&HunkActionRequest {
+                path: "file.txt",
+                old_path: None,
+                staged: false,
+                untracked: false,
+                hunk_index: 0,
+                selected_lines: None,
+                action: HunkAction::Discard,
+                expected_fingerprint: &patch.fingerprint,
+                backup_dir: Some(repo.backups.path()),
+                worktree_label: &wt_label,
+            })
+            .unwrap();
+        let backup_path = discard.backup_path.unwrap();
+        let filename = backup_path.file_name().unwrap().to_str().unwrap().to_owned();
+        let original_sha = discard.patch_sha256.unwrap();
+
+        // 1. Replacing the backup directory with a symlink must be refused on restore.
+        let sym_parent = tempfile::tempdir().unwrap();
+        let sym_dir = sym_parent.path().join("linked-backups");
+        std::os::unix::fs::symlink(repo.backups.path(), &sym_dir).unwrap();
+        let sym_err = changes
+            .restore_discard_backup_checked(
+                &sym_dir,
+                &filename,
+                Some(&wt_label),
+                Some(&original_sha),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(&sym_err, RestoreDiscardError::Vcs(err) if err.0.contains("symbolic link")),
+            "expected symlink refusal for symlinked backup dir, got {sym_err:?}"
+        );
+        assert_eq!(repo.read_bytes("file.txt"), b"one\ntwo\n");
+
+        // 2. A backup missing its `# Worktree:` header must NOT match a worktree filter
+        //    in `list_discard_backups` AND must be refused by `restore_discard_backup_checked`.
+        //    First verify a production-shaped filename WITH `# Worktree:` DOES appear.
+        let raw = std::fs::read_to_string(&backup_path).unwrap();
+        let no_wt_name = "1700000000001-nowt-deadbeef.patch";
+        let no_wt_path = repo.backups.path().join(no_wt_name);
+        std::fs::write(&no_wt_path, &raw).unwrap();
+        let listed_with_wt = list_discard_backups(repo.backups.path(), Some(&wt_label)).unwrap();
+        assert!(
+            listed_with_wt.iter().any(|b| b.id == no_wt_name),
+            "production-shaped backup WITH # Worktree: header must appear in worktree listing"
+        );
+        let stripped: String =
+            raw.lines().filter(|l| !l.starts_with("# Worktree:")).collect::<Vec<_>>().join("\n")
+                + "\n";
+        std::fs::write(&no_wt_path, &stripped).unwrap();
+        let listed = list_discard_backups(repo.backups.path(), Some(&wt_label)).unwrap();
+        assert!(
+            !listed.iter().any(|b| b.id == no_wt_name),
+            "backup without # Worktree: header must be excluded from worktree listing"
+        );
+        let no_wt_err = changes
+            .restore_discard_backup_checked(repo.backups.path(), no_wt_name, Some(&wt_label), None)
+            .unwrap_err();
+        assert!(
+            matches!(no_wt_err, RestoreDiscardError::InvalidBackup(_)),
+            "backup without # Worktree: must be refused when worktree is checked: {no_wt_err:?}"
+        );
+        std::fs::remove_file(&no_wt_path).unwrap();
+
+        // 3. Header-only tampering (changing `# Original-Mode:` or `# Machine-Id:`
+        //    without touching the patch body) MUST invalidate the digest (`BackupChanged`),
+        //    while marking `# Restored-At:` leaves the digest valid.
+        let header_tampered = format!("# Machine-Id: forged-core-id\n{raw}");
+        std::fs::write(&backup_path, &header_tampered).unwrap();
+        let mid_err = changes
+            .restore_discard_backup_checked(
+                repo.backups.path(),
+                &filename,
+                Some(&wt_label),
+                Some(&original_sha),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(mid_err, RestoreDiscardError::BackupChanged),
+            "header-only Machine-Id tamper must return BackupChanged, got {mid_err:?}"
+        );
+        let mode_tampered = format!("# Original-Mode: 0777\n{raw}");
+        std::fs::write(&backup_path, &mode_tampered).unwrap();
+        let mode_err = changes
+            .restore_discard_backup_checked(
+                repo.backups.path(),
+                &filename,
+                Some(&wt_label),
+                Some(&original_sha),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(mode_err, RestoreDiscardError::BackupChanged),
+            "header-only Original-Mode tamper must return BackupChanged, got {mode_err:?}"
+        );
+        assert_eq!(repo.read_bytes("file.txt"), b"one\ntwo\n");
+
+        // 4. Tampering with the backup patch body after listing/preview must be refused
+        //    with `BackupChanged` without modifying the working tree.
+        let tampered = raw.replace("+TWO", "+TAMPERED");
+        std::fs::write(&backup_path, tampered).unwrap();
+        let changed_err = changes
+            .restore_discard_backup_checked(
+                repo.backups.path(),
+                &filename,
+                Some(&wt_label),
+                Some(&original_sha),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(changed_err, RestoreDiscardError::BackupChanged),
+            "expected BackupChanged after backup modification, got {changed_err:?}"
+        );
+        assert_eq!(
+            repo.read_bytes("file.txt"),
+            b"one\ntwo\n",
+            "tampered backup must not modify working tree"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exclusive_restore_refuses_vcs_metadata_aliases_and_git_fatal_errors() {
+        let repo = ScratchRepo::new();
+        repo.write_bytes("base.txt", b"init\n");
+        repo.commit_all("init");
+        let wt_label = repo.dir.path().to_string_lossy().into_owned();
+        let changes = repo.changes();
+
+        // 1. Direct new-file exclusive restore must refuse case/HFS+/NTFS aliases of .git and .jj.
+        for bad_path in [
+            ".GIT/hooks/pwn",
+            ".Git./config",
+            ".git /config",
+            "git~1/config",
+            ".g\u{200c}it/config",
+            ".JJ/repo",
+        ] {
+            let patch = format!(
+                "# Worktree: {wt_label}\n# Original-Mode: 0600\n\
+                 diff --git a/{bad_path} b/{bad_path}\n\
+                 new file mode 100644\n\
+                 --- /dev/null\n\
+                 +++ b/{bad_path}\n\
+                 @@ -0,0 +1 @@\n\
+                 +evil\n"
+            );
+            let name = "1700000000005-bad-cafebabe.patch";
+            std::fs::write(repo.backups.path().join(name), patch).unwrap();
+            let err = changes
+                .restore_discard_backup_checked(repo.backups.path(), name, Some(&wt_label), None)
+                .unwrap_err();
+            assert!(
+                matches!(err, RestoreDiscardError::InvalidBackup(_)),
+                "expected InvalidBackup for protected path {bad_path:?}, got {err:?}"
+            );
+            assert!(
+                !repo.dir.path().join(".git/hooks/pwn").exists(),
+                "must never write into .git metadata for {bad_path:?}"
+            );
+        }
+
+        // 2. Local exclusive restore must NOT treat fatal git exit (128, non-repo)
+        //    as untracked: it must surface the VcsError without writing the file.
+        let non_repo = tempfile::tempdir().unwrap();
+        let non_repo_label = non_repo.path().to_string_lossy().into_owned();
+        let non_repo_changes = GitChanges::new(&repo.tool, non_repo.path());
+        let valid_patch = format!(
+            "# Worktree: {non_repo_label}\n# Original-Mode: 0600\n\
+             diff --git a/secret.env b/secret.env\n\
+             new file mode 100644\n\
+             --- /dev/null\n\
+             +++ b/secret.env\n\
+             @@ -0,0 +1 @@\n\
+             +SECRET=1\n"
+        );
+        let fatal_name = "1700000000006-fatal-12345678.patch";
+        std::fs::write(repo.backups.path().join(fatal_name), valid_patch).unwrap();
+        let fatal_err = non_repo_changes
+            .restore_discard_backup_checked(
+                repo.backups.path(),
+                fatal_name,
+                Some(&non_repo_label),
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(fatal_err, RestoreDiscardError::Vcs(_)),
+            "fatal git ls-files exit 128 must surface Vcs error, got {fatal_err:?}"
+        );
+        assert!(
+            !non_repo.path().join("secret.env").exists(),
+            "fatal ls-files error must not create the file"
+        );
+
+        // 3. External staging MUST verify/preserve GID when group permissions
+        //    affect access (e.g. 0640), failing closed when the required GID
+        //    cannot be reproduced, and binding `# Original-Gid:` into the digest.
+        if unsafe { libc::geteuid() } != 0 {
+            let unchownable_gid = if unsafe { libc::getegid() } == 0 { 1u32 } else { 0u32 };
+            let gid_patch = format!(
+                "# Worktree: {wt_label}\n# Original-Mode: 0640\n# Original-Gid: {unchownable_gid}\n\
+                 diff --git a/group_only.env b/group_only.env\n\
+                 new file mode 100644\n\
+                 --- /dev/null\n\
+                 +++ b/group_only.env\n\
+                 @@ -0,0 +1 @@\n\
+                 +GROUP=1\n"
+            );
+            let gid_name = "1700000000007-gidfail-abcdef01.patch";
+            std::fs::write(repo.backups.path().join(gid_name), &gid_patch).unwrap();
+            let listed = list_discard_backups(repo.backups.path(), Some(&wt_label)).unwrap();
+            let entry = listed.iter().find(|b| b.id == gid_name).unwrap();
+            // Tampering only `# Original-Gid:` must invalidate the preview digest.
+            let gid_tampered = gid_patch
+                .replace(&format!("Original-Gid: {unchownable_gid}"), "Original-Gid: 99999");
+            std::fs::write(repo.backups.path().join(gid_name), gid_tampered).unwrap();
+            let tamper_err = changes
+                .restore_discard_backup_checked(
+                    repo.backups.path(),
+                    gid_name,
+                    Some(&wt_label),
+                    Some(&entry.patch_sha256),
+                )
+                .unwrap_err();
+            assert!(matches!(tamper_err, RestoreDiscardError::BackupChanged));
+
+            // Unmodified un-chownable GID for 0640 must fail closed without creating the file.
+            std::fs::write(repo.backups.path().join(gid_name), &gid_patch).unwrap();
+            let gid_err = changes
+                .restore_discard_backup_checked(
+                    repo.backups.path(),
+                    gid_name,
+                    Some(&wt_label),
+                    Some(&entry.patch_sha256),
+                )
+                .unwrap_err();
+            assert!(
+                matches!(gid_err, RestoreDiscardError::Vcs(_)),
+                "mismatched un-chownable GID for 0640 must fail closed, got {gid_err:?}"
+            );
+            assert!(
+                !repo.dir.path().join("group_only.env").exists(),
+                "failed group verification must not publish the file"
+            );
+
+            // Modes where group is MORE restricted than other (`0604`, `0646`)
+            // also have `group != other` and MUST preserve/verify original GID
+            // (and capture `# Original-Gid:` at discard), failing closed when
+            // the original GID cannot be reproduced or is missing in a legacy backup!
+            for (label, mode_octal, fname, with_gid) in [
+                ("0604 mismatched gid", "0604", "deny_group.env", Some(unchownable_gid)),
+                ("0646 mismatched gid", "0646", "deny_group_write.env", Some(unchownable_gid)),
+                ("legacy 0604 missing gid", "0604", "legacy_0604.env", None),
+                ("legacy 0640 missing gid", "0640", "legacy_0640.env", None),
+            ] {
+                let gid_hdr =
+                    with_gid.map(|g| format!("# Original-Gid: {g}\n")).unwrap_or_default();
+                let patch = format!(
+                    "# Worktree: {wt_label}\n# Original-Mode: {mode_octal}\n{gid_hdr}\
+                     diff --git a/{fname} b/{fname}\n\
+                     new file mode 100644\n\
+                     --- /dev/null\n\
+                     +++ b/{fname}\n\
+                     @@ -0,0 +1 @@\n\
+                     +SENSITIVE=1\n"
+                );
+                let name = format!("1700000000010-{mode_octal}-abcdef03.patch");
+                std::fs::write(repo.backups.path().join(&name), &patch).unwrap();
+                let err = changes
+                    .restore_discard_backup_checked(
+                        repo.backups.path(),
+                        &name,
+                        Some(&wt_label),
+                        None,
+                    )
+                    .unwrap_err();
+                assert!(
+                    matches!(err, RestoreDiscardError::Vcs(_)),
+                    "{label} must fail closed, got {err:?}"
+                );
+                assert!(!repo.dir.path().join(fname).exists(), "{label} must not publish the file");
+            }
+
+            // Discarding an untracked `0604` file MUST capture `# Original-Gid:`!
+            std::fs::write(repo.dir.path().join("deny_group_discard.env"), "DENY_GROUP=1\n")
+                .unwrap();
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(
+                    repo.dir.path().join("deny_group_discard.env"),
+                    std::fs::Permissions::from_mode(0o604),
+                )
+                .unwrap();
+            }
+            let d0604_preview =
+                changes.file_patch("deny_group_discard.env", None, false, true).unwrap();
+            let d0604_res = changes
+                .apply_hunk_action(&HunkActionRequest {
+                    path: "deny_group_discard.env",
+                    old_path: None,
+                    staged: false,
+                    untracked: true,
+                    hunk_index: 0,
+                    selected_lines: None,
+                    action: HunkAction::Discard,
+                    expected_fingerprint: &d0604_preview.fingerprint,
+                    backup_dir: Some(repo.backups.path()),
+                    worktree_label: &wt_label,
+                })
+                .unwrap();
+            let d0604_backup = d0604_res.backup_path.expect("discard backup expected");
+            let d0604_raw = std::fs::read_to_string(&d0604_backup).unwrap();
+            assert!(
+                d0604_raw.contains("# Original-Mode: 0604\n")
+                    && d0604_raw.contains("# Original-Gid: "),
+                "discarding a 0604 untracked file must record both Original-Mode and Original-Gid: {d0604_raw}"
+            );
+
+            // In contrast, mode 0600 has equal group and other bits (`g == o == 0`),
+            // so a differing staging GID does NOT block restore.
+            let priv_patch = format!(
+                "# Worktree: {wt_label}\n# Original-Mode: 0600\n# Original-Gid: {unchownable_gid}\n\
+                 diff --git a/owner_only.env b/owner_only.env\n\
+                 new file mode 100644\n\
+                 --- /dev/null\n\
+                 +++ b/owner_only.env\n\
+                 @@ -0,0 +1 @@\n\
+                 +OWNER=1\n"
+            );
+            let priv_name = "1700000000008-owneronly-abcdef02.patch";
+            std::fs::write(repo.backups.path().join(priv_name), &priv_patch).unwrap();
+            changes
+                .restore_discard_backup_checked(
+                    repo.backups.path(),
+                    priv_name,
+                    Some(&wt_label),
+                    None,
+                )
+                .unwrap();
+            assert_eq!(repo.read_bytes("owner_only.env"), b"OWNER=1\n");
+        }
     }
 }

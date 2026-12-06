@@ -335,7 +335,7 @@ fn choice(
 }
 
 /// A bounded number input.
-fn number(
+pub(super) fn number(
     view: &WeakEntity<AppView>,
     options: NumberFieldOptions,
     get: Get<f64>,
@@ -1618,19 +1618,21 @@ fn diagnostics_page(view: &WeakEntity<AppView>, app: &AppCore) -> SettingPage {
 }
 
 /// The agents that can be given environment variables of their own.
-/// (Claude takes its own from its settings.)
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum EnvAgent {
+    Claude,
     Pi,
     Codex,
     Antigravity,
 }
 
 impl EnvAgent {
-    const ALL: [EnvAgent; 3] = [EnvAgent::Pi, EnvAgent::Codex, EnvAgent::Antigravity];
+    const ALL: [EnvAgent; 4] =
+        [EnvAgent::Claude, EnvAgent::Pi, EnvAgent::Codex, EnvAgent::Antigravity];
 
     fn title(self) -> &'static str {
         match self {
+            EnvAgent::Claude => "Claude",
             EnvAgent::Pi => "Pi",
             EnvAgent::Codex => "Codex",
             EnvAgent::Antigravity => "Antigravity",
@@ -1639,6 +1641,7 @@ impl EnvAgent {
 
     fn names(self, config: &AppConfig) -> &Option<Vec<String>> {
         match self {
+            EnvAgent::Claude => &config.claude_env_var_names,
             EnvAgent::Pi => &config.pi_env_var_names,
             EnvAgent::Codex => &config.codex_env_var_names,
             EnvAgent::Antigravity => &config.antigravity_env_var_names,
@@ -1647,6 +1650,7 @@ impl EnvAgent {
 
     fn names_mut(self, config: &mut AppConfig) -> &mut Option<Vec<String>> {
         match self {
+            EnvAgent::Claude => &mut config.claude_env_var_names,
             EnvAgent::Pi => &mut config.pi_env_var_names,
             EnvAgent::Codex => &mut config.codex_env_var_names,
             EnvAgent::Antigravity => &mut config.antigravity_env_var_names,

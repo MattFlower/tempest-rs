@@ -32,7 +32,9 @@ use crate::diff_comments_ui::{
     load_session_files, parse_session_scope_key, precompute_diff_comments, session_scope_key,
 };
 use crate::theme;
-use crate::vcs_view::{ShownDiff, button, file_row_marked, lay_out, render_diff, section};
+use crate::vcs_view::{
+    RenderedMarkdown, ShownDiff, button, file_row_marked, lay_out, render_diff, section,
+};
 
 const LEFT_WIDTH: f32 = 430.;
 const TOAST_TIME: Duration = Duration::from_secs(4);
@@ -157,6 +159,8 @@ pub struct JjView {
     diff_error: Option<String>,
     baseline_note: Option<String>,
     side_by_side: bool,
+    /// Markdown files are shown rendered, their changes marked.
+    rendered_markdown: RenderedMarkdown,
     description: Entity<TextareaState>,
     /// The revision change_id whose description is currently loaded in `description`.
     description_revision: Option<String>,
@@ -240,6 +244,9 @@ impl JjView {
             diff_error: None,
             baseline_note: None,
             side_by_side: std::env::var_os("TEMPEST_VCS_SPLIT").is_some(),
+            rendered_markdown: RenderedMarkdown::starting(
+                std::env::var_os("TEMPEST_VCS_MARKDOWN").is_some(),
+            ),
             description,
             description_revision: None,
             loaded_description: String::new(),
@@ -1450,6 +1457,12 @@ impl JjView {
             .child(self.comments.render_tray_button("jj-comments-tray", cx, |this, cx| {
                 this.toggle_comments_tray(cx);
             }))
+            .children(self.rendered_markdown.toggle(
+                "jj-diff-markdown",
+                self.diff.as_ref(),
+                cx,
+                |view| &mut view.rendered_markdown,
+            ))
             .child(
                 button("jj-layout", if self.side_by_side { "Unified" } else { "Split" }).on_click(
                     cx.listener(|this, _, _, cx| {
@@ -2606,18 +2619,22 @@ impl Render for JjView {
         let scope_key = shown.as_ref().map_or_else(|| self.scope_key(), |d| d.scope.clone());
         let diff_error = self.diff_error.clone();
         let baseline_note = self.baseline_note.clone();
-        let diff_el = self.comments.render_commented_diff(
-            shown.as_ref(),
-            diff_error.as_deref(),
-            baseline_note.as_deref(),
-            scope_key,
-            self.side_by_side,
-            cx,
-            |view| &mut view.comments,
-            |view| view.diff.as_ref(),
-            |view| view.side_by_side,
-            |_, action, cx| cx.emit(JjViewEvent::Comment(action)),
-        );
+        let rendered = self.rendered_markdown.render("jj-markdown", shown.as_ref());
+        let diff_el = match rendered {
+            Some(rendered) => rendered,
+            None => self.comments.render_commented_diff(
+                shown.as_ref(),
+                diff_error.as_deref(),
+                baseline_note.as_deref(),
+                scope_key,
+                self.side_by_side,
+                cx,
+                |view| &mut view.comments,
+                |view| view.diff.as_ref(),
+                |view| view.side_by_side,
+                |_, action, cx| cx.emit(JjViewEvent::Comment(action)),
+            ),
+        };
         let tray = self.comments.render_tray(
             cx,
             |view| &mut view.comments,

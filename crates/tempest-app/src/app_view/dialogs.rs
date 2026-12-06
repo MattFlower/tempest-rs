@@ -20,7 +20,7 @@ use tempest_core::scripts::{
     CustomScriptDraft, draft_has_script, draft_is_empty, kept_script_path, upsert_custom_script,
 };
 use tempest_core::types::{AgentKind, VcsType};
-use tempest_core::vcs::{DIRTY_WORKTREE_ERROR, VcsError};
+use tempest_core::vcs::{BranchOption, DIRTY_WORKTREE_ERROR, VcsError};
 use tempest_core::worktree::{SourceRepo, Worktree, holds};
 use tempest_core::worktree_titles::TitleSource;
 
@@ -105,7 +105,7 @@ pub(super) enum TestRunState {
     Failed(String),
 }
 
-/// In-place editor for adding or editing a custom script inside Repository Settings.
+/// In-place editor for adding or editing a custom script inside Manage Scripts.
 pub(super) struct ScriptEditorState {
     /// `None` when adding a new script, `Some(id)` when editing an existing one in place.
     pub editing_id: Option<String>,
@@ -153,6 +153,8 @@ pub(super) struct NewWorktreeFrom {
     pub issues: IssuePickerState,
     pub start_agent: bool,
     pub agent_kind: tempest_core::types::PaneTabKind,
+    /// Where a blank worktree is made, when there is a host it could go to.
+    pub place: Option<super::host_repos::PlaceState>,
 }
 
 pub(super) enum Dialog {
@@ -161,7 +163,9 @@ pub(super) enum Dialog {
         name: Entity<InputState>,
         branch: Entity<InputState>,
         /// Branches that already exist, to tell "existing" from "new".
-        branches: Vec<String>,
+        branches: Vec<BranchOption>,
+        /// Whether branches only on a remote are suggested too.
+        show_remote: bool,
         from: NewWorktreeFrom,
     },
     /// What the worktree is called in the sidebar.
@@ -196,9 +200,13 @@ pub(super) enum Dialog {
         /// Remaining sibling worktrees queued by "Keep this one" after this dialog.
         keep_queue: Vec<KeepDeleteCandidate>,
     },
-    /// A repository's settings, edited in a copy until saved.
+    /// A repository's settings, edited in a copy until saved. Two dialogs
+    /// share it: Run → Manage Scripts… (`scripts`) shows only the scripts
+    /// Run Script offers; Repository Settings… shows everything else.
     RepoSettings {
         repo: SourceRepo,
+        /// Opened as Manage Scripts rather than Repository Settings.
+        scripts: bool,
         draft: Box<RepoSettings>,
         prepare: Entity<TextareaState>,
         archive: Entity<TextareaState>,
@@ -230,6 +238,20 @@ pub(super) enum Dialog {
     },
     /// A folder on a host to work in.
     AddHostFolder { machine: String, path: Entity<InputState> },
+    /// Forward a loopback TCP port from a host worktree's SSH host to this Mac.
+    ForwardHostPort {
+        machine: String,
+        worktree: String,
+        port_input: Entity<InputState>,
+        open_in_browser: bool,
+    },
+    /// A new worktree of a repository on a host (its main checkout there).
+    NewHostWorktree {
+        machine: String,
+        repo: String,
+        name: Entity<InputState>,
+        branch: Entity<InputState>,
+    },
     /// The address of an existing pull request, to make it the worktree's.
     LinkPr { worktree: String, url: Entity<InputState> },
     /// The number of a pull request of this repository (or one named in
@@ -317,6 +339,11 @@ impl AppView {
             Dialog::LinkPr { url, .. } => Some(url.clone()),
             Dialog::AddHost { target, .. } => Some(target.clone()),
             Dialog::AddHostFolder { path, .. } => Some(path.clone()),
+            Dialog::ForwardHostPort { port_input, .. } => Some(port_input.clone()),
+            Dialog::NewHostWorktree { name, branch, .. } => {
+                self.submit_on_enter(branch, window, cx);
+                Some(name.clone())
+            }
             Dialog::ReviewPr { number, .. } => Some(number.clone()),
             Dialog::Clone { url, path, .. } => {
                 self.submit_on_enter(path, window, cx);
@@ -604,9 +631,12 @@ impl AppView {
             issues: IssuePickerState::Idle,
             start_agent,
             agent_kind,
+            place: self.initial_place(&repo, cx),
         };
-        let dialog = Dialog::New { repo, name, branch, branches: Vec::new(), from };
+        let dialog =
+            Dialog::New { repo, name, branch, branches: Vec::new(), show_remote: false, from };
         self.open_dialog(dialog, window, cx);
+        self.measure_place(cx);
 
         // Fill in the branch list when the VCS answers.
         let Some(manager) = manager else {
@@ -617,7 +647,7 @@ impl AppView {
             let listed = {
                 let repo_id = repo_id.clone();
                 cx.background_executor()
-                    .spawn(async move { manager.lock().branches(&repo_id) })
+                    .spawn(async move { manager.lock().branch_options(&repo_id) })
                     .await
             };
             let _ = this.update(cx, |this, cx| {
@@ -885,6 +915,15 @@ impl AppView {
     }
 
     pub(super) fn submit_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A worktree that is to be made on another machine.
+        if self.dialog.as_ref().is_some_and(|state| !state.busy)
+            && let Some(request) = self.host_worktree_request(cx)
+        {
+            return match request {
+                Ok(request) => self.start_host_worktree(request, window, cx),
+                Err(error) => self.fail_dialog(error, cx),
+            };
+        }
         let Some(manager) = self.core.read(cx).manager.clone() else {
             return;
         };
@@ -895,14 +934,14 @@ impl AppView {
             return;
         }
         match &state.dialog {
-            Dialog::New { repo, name, branch, branches, from } => match from.mode {
+            Dialog::New { repo, name, branch, branches, from, .. } => match from.mode {
                 NewWorktreeMode::Blank => {
                     let name = name.read(cx).value().trim().to_owned();
                     let branch = branch.read(cx).value().trim().to_owned();
                     if invalid_name(&name) {
                         return self.fail_dialog("Name contains invalid characters", cx);
                     }
-                    let use_existing = branches.contains(&branch);
+                    let use_existing = branches.iter().any(|option| option.name == branch);
                     let repo_id = repo.id.clone();
                     state.busy = true;
                     state.error = None;
@@ -1154,7 +1193,9 @@ impl AppView {
                 })
                 .detach();
             }
-            Dialog::RepoSettings { repo, draft, prepare, archive, script_editor, .. } => {
+            Dialog::RepoSettings {
+                repo, scripts, draft, prepare, archive, script_editor, ..
+            } => {
                 // Asked for by a script's Open File; resolved from the committed
                 // settings snapshot after any open in-place edit is applied.
                 let then_edit_script_id = state.then_edit_script_id.take();
@@ -1196,18 +1237,30 @@ impl AppView {
                         .clone()
                 });
                 let repo_path = repo.path.clone();
+                let scripts = *scripts;
                 state.busy = true;
                 state.error = None;
                 cx.spawn_in(window, async move |this, cx| {
-                    let (path, kept) = (repo_path.clone(), settings.clone());
+                    let path = repo_path.clone();
+                    // Manage Scripts and Repository Settings may be open in
+                    // two windows at once: each writes only what it shows
+                    // over the settings as they are now, so neither undoes
+                    // the other's save.
                     let saved = cx
                         .background_executor()
-                        .spawn(
-                            async move { manager.lock().save_repo_settings(&repo_path, &settings) },
-                        )
+                        .spawn(async move {
+                            let mut manager = manager.lock();
+                            let mut latest = manager.repo_settings(&repo_path);
+                            if scripts {
+                                latest.take_scripts_from(&settings);
+                            } else {
+                                latest.take_general_from(&settings);
+                            }
+                            manager.save_repo_settings(&repo_path, &latest).map(|()| latest)
+                        })
                         .await;
                     let _ = this.update_in(cx, |this, window, cx| match saved {
-                        Ok(()) => {
+                        Ok(kept) => {
                             this.core.update(cx, |core, cx| {
                                 core.repo_settings.insert(path.clone(), kept);
                                 cx.notify();
@@ -1300,6 +1353,64 @@ impl AppView {
                 let (machine, path) = (machine.clone(), path.read(cx).value().trim().to_owned());
                 self.submit_add_host_folder(machine, path, window, cx);
             }
+            Dialog::ForwardHostPort { machine, worktree, port_input, open_in_browser } => {
+                let raw = port_input.read(cx).value().trim().to_owned();
+                let Some(remote_port) = tempest_core::port_forward::parse_port_input(&raw) else {
+                    return self.fail_dialog(
+                        "Enter a port number (1–65535) or a loopback address such as localhost:3000.",
+                        cx,
+                    );
+                };
+                let (machine, worktree, open_in_browser) =
+                    (machine.clone(), worktree.clone(), *open_in_browser);
+                if let Some(state) = &mut self.dialog {
+                    state.busy = true;
+                    state.error = None;
+                }
+                cx.notify();
+                let rx = self.core.update(cx, |core, cx| {
+                    core.ensure_port_forward(
+                        &worktree,
+                        remote_port,
+                        tempest_core::port_forward::ForwardInitiator::User,
+                        !open_in_browser,
+                        None,
+                        cx,
+                    )
+                });
+                cx.spawn_in(window, async move |this, cx| {
+                    let outcome = rx.await;
+                    let _ = this.update_in(cx, |app, window, cx| match outcome {
+                        Ok(Ok((fwd, reused))) => {
+                            app.close_dialog(window, cx);
+                            let local_url = fwd.local_url();
+                            let note = tempest_core::port_forward::describe_forward_action(
+                                &machine,
+                                fwd.remote_port,
+                                fwd.local_port,
+                                &local_url,
+                                reused,
+                            );
+                            app.core.update(cx, |core, cx| {
+                                core.notice = Some(note);
+                                cx.notify();
+                            });
+                            if open_in_browser {
+                                app.open_forwarded_in_browser(&fwd.id, window, cx);
+                            }
+                        }
+                        Ok(Err(err)) => {
+                            app.fail_dialog(err.to_string(), cx);
+                        }
+                        Err(_) => {
+                            app.fail_dialog("Port forward was cancelled.", cx);
+                        }
+                    });
+                })
+                .detach();
+            }
+            // Taken above: it is always made on its host.
+            Dialog::NewHostWorktree { .. } => {}
             Dialog::LinkPr { worktree, url } => {
                 let url = url.read(cx).value().trim().to_owned();
                 // An address, or `owner/repo#12`; kept as the address.
@@ -1742,7 +1853,7 @@ impl AppView {
         };
 
         let (title, body, confirm): (SharedString, AnyElement, &'static str) = match &state.dialog {
-            Dialog::New { repo, name, branch, branches, from } => {
+            Dialog::New { repo, name, branch, branches, show_remote, from } => {
                 let busy = state.busy;
                 let mode_tab = |id: &'static str,
                                 text: &'static str,
@@ -1775,13 +1886,33 @@ impl AppView {
                     NewWorktreeMode::Blank => {
                         let typed = branch.read(cx).value();
                         let typed = typed.trim();
-                        let badge = if typed.is_empty() {
-                            None
-                        } else if branches.iter().any(|existing| existing == typed) {
-                            Some(("existing", theme::green()))
-                        } else {
-                            Some(("new", theme::blue()))
+                        let badge = match branches.iter().find(|option| option.name == typed) {
+                            _ if typed.is_empty() => None,
+                            Some(option) if option.local => Some(("existing", theme::green())),
+                            Some(_) => Some(("remote", theme::green())),
+                            None => Some(("new", theme::blue())),
                         };
+                        let suggested = branches
+                            .iter()
+                            .filter(|option| *show_remote || option.local)
+                            .map(|option| option.name.as_str());
+                        let suggestions = branch_suggestions(suggested, typed, branch, cx);
+                        let remote_toggle = branches.iter().any(|option| !option.local).then(|| {
+                            Checkbox::new("new-worktree-show-remote")
+                                .small()
+                                .checked(*show_remote)
+                                .label("Show remote branches")
+                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                    if let Some(DialogState {
+                                        dialog: Dialog::New { show_remote, .. },
+                                        ..
+                                    }) = &mut this.dialog
+                                    {
+                                        *show_remote = *checked;
+                                        cx.notify();
+                                    }
+                                }))
+                        });
                         let branch_label = match repo.vcs_type {
                             VcsType::Git => "Branch",
                             VcsType::Jj => "Start from bookmark",
@@ -1800,7 +1931,13 @@ impl AppView {
                                         })),
                                 )
                                 .child(field(branch))
-                                .children(branch_suggestions(branches, typed, branch, cx))
+                                .children(suggestions)
+                                .children(remote_toggle)
+                                .children(
+                                    from.place
+                                        .as_ref()
+                                        .map(|place| self.render_place(place, busy, cx)),
+                                )
                                 .into_any_element(),
                             "Create",
                         )
@@ -2142,6 +2279,7 @@ impl AppView {
             }
             Dialog::RepoSettings {
                 repo,
+                scripts,
                 draft,
                 prepare,
                 archive,
@@ -2180,81 +2318,84 @@ impl AppView {
                 };
                 let shown = |hidden: Option<bool>| hidden != Some(true);
                 let editing_id = script_editor.as_ref().and_then(|e| e.editing_id.clone());
-                let mut body = div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(label("Prepare worktree script"))
-                    .child(area(prepare, 48.))
-                    .child(label("Archive worktree script"))
-                    .child(area(archive, 48.))
-                    .child(label("Scripts offered by Run Script (click one to hide it)"))
-                    .child(toggle(
-                        "repo-package-scripts",
-                        "package.json scripts",
-                        shown(draft.disable_package_scripts),
-                        cx,
-                        |settings, on| settings.disable_package_scripts = Some(!on),
-                    ))
-                    .children(declared_scripts("package.json", declared, draft, cx))
-                    .child(toggle(
-                        "repo-maven-scripts",
-                        "Maven goals",
-                        shown(draft.disable_maven_scripts),
-                        cx,
-                        |settings, on| settings.disable_maven_scripts = Some(!on),
-                    ))
-                    .children(declared_scripts("Maven", declared, draft, cx))
-                    .child(toggle(
-                        "repo-gradle-scripts",
-                        "Gradle tasks",
-                        shown(draft.disable_gradle_scripts),
-                        cx,
-                        |settings, on| settings.disable_gradle_scripts = Some(!on),
-                    ))
-                    .children(declared_scripts("Gradle", declared, draft, cx))
-                    .child(label("Custom scripts"));
-
-                let custom_scripts: Vec<_> = draft.custom_scripts.iter().flatten().collect();
-                if custom_scripts.is_empty() && script_editor.is_none() {
-                    body = body.child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(theme::overlay())
-                            .child("No custom scripts yet."),
-                    );
+                let mut body = div().flex().flex_col().gap_2();
+                if !*scripts {
+                    body = body
+                        .child(label("Prepare worktree script"))
+                        .child(area(prepare, 48.))
+                        .child(label("Archive worktree script"))
+                        .child(area(archive, 48.));
                 }
-                for (index, script) in custom_scripts.into_iter().enumerate() {
-                    let is_editing = editing_id.as_deref() == Some(script.id.as_str());
-                    let preview = match &script.script_path {
-                        Some(path) => path.clone(),
-                        None => {
-                            let mut lines = script.script.lines();
-                            let first = lines.next().unwrap_or("");
-                            if lines.next().is_some() {
-                                format!("{first} …")
-                            } else {
-                                first.to_owned()
+                if *scripts {
+                    body = body
+                        .child(label("Scripts offered by Run Script (click one to hide it)"))
+                        .child(toggle(
+                            "repo-package-scripts",
+                            "package.json scripts",
+                            shown(draft.disable_package_scripts),
+                            cx,
+                            |settings, on| settings.disable_package_scripts = Some(!on),
+                        ))
+                        .children(declared_scripts("package.json", declared, draft, cx))
+                        .child(toggle(
+                            "repo-maven-scripts",
+                            "Maven goals",
+                            shown(draft.disable_maven_scripts),
+                            cx,
+                            |settings, on| settings.disable_maven_scripts = Some(!on),
+                        ))
+                        .children(declared_scripts("Maven", declared, draft, cx))
+                        .child(toggle(
+                            "repo-gradle-scripts",
+                            "Gradle tasks",
+                            shown(draft.disable_gradle_scripts),
+                            cx,
+                            |settings, on| settings.disable_gradle_scripts = Some(!on),
+                        ))
+                        .children(declared_scripts("Gradle", declared, draft, cx))
+                        .child(label("Custom scripts"));
+
+                    let custom_scripts: Vec<_> = draft.custom_scripts.iter().flatten().collect();
+                    if custom_scripts.is_empty() && script_editor.is_none() {
+                        body = body.child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(theme::overlay())
+                                .child("No custom scripts yet."),
+                        );
+                    }
+                    for (index, script) in custom_scripts.into_iter().enumerate() {
+                        let is_editing = editing_id.as_deref() == Some(script.id.as_str());
+                        let preview = match &script.script_path {
+                            Some(path) => path.clone(),
+                            None => {
+                                let mut lines = script.script.lines();
+                                let first = lines.next().unwrap_or("");
+                                if lines.next().is_some() {
+                                    format!("{first} …")
+                                } else {
+                                    first.to_owned()
+                                }
                             }
-                        }
-                    };
-                    let param_summary =
-                        script.parameters.as_ref().filter(|p| !p.is_empty()).map(|parameters| {
-                            let names: Vec<&str> = parameters
-                                .iter()
-                                .map(|p| {
-                                    if p.display_name.is_empty() {
-                                        p.name.as_str()
-                                    } else {
-                                        p.display_name.as_str()
-                                    }
-                                })
-                                .collect();
-                            format!("({})", names.join(", "))
-                        });
-                    let delete_tip = format!("Delete \"{}\"", script.name);
-                    body =
-                        body.child(
+                        };
+                        let param_summary =
+                            script.parameters.as_ref().filter(|p| !p.is_empty()).map(
+                                |parameters| {
+                                    let names: Vec<&str> = parameters
+                                        .iter()
+                                        .map(|p| {
+                                            if p.display_name.is_empty() {
+                                                p.name.as_str()
+                                            } else {
+                                                p.display_name.as_str()
+                                            }
+                                        })
+                                        .collect();
+                                    format!("({})", names.join(", "))
+                                },
+                            );
+                        let delete_tip = format!("Delete \"{}\"", script.name);
+                        body = body.child(
                             div()
                                 .flex()
                                 .items_center()
@@ -2370,338 +2511,363 @@ impl AppView {
                                         ),
                                 ),
                         );
-                }
+                    }
 
-                // In-place script editor (add or edit) or "+ Add Script" button.
-                if let Some(editor) = script_editor {
-                    let (cur_name, from_file, cur_cmd, cur_file, cur_params) =
-                        read_script_editor(editor, cx);
-                    let cur_draft = CustomScriptDraft {
-                        name: &cur_name,
-                        from_file,
-                        command: &cur_cmd,
-                        file_path: &cur_file,
-                        parameters: &cur_params,
-                    };
-                    let has_script = draft_has_script(&cur_draft);
-                    let is_running = matches!(
-                        editor.test_run,
-                        Some(TestRunState::Starting { .. } | TestRunState::Running { .. })
-                    );
-                    let can_test = has_script && !is_running && !busy;
-                    let mode_button =
-                        |id: &'static str,
-                         text: &'static str,
-                         file: bool,
-                         cx: &mut Context<Self>| {
-                            let button = Button::new(id)
-                                .debug_selector(move || id.to_owned())
-                                .xsmall()
-                                .disabled(busy)
-                                .label(text)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.set_custom_script_mode(file, cx);
-                                }));
-                            if file == from_file { button.primary() } else { button.outline() }
+                    // In-place script editor (add or edit) or "+ Add Script" button.
+                    if let Some(editor) = script_editor {
+                        let (cur_name, from_file, cur_cmd, cur_file, cur_params) =
+                            read_script_editor(editor, cx);
+                        let cur_draft = CustomScriptDraft {
+                            name: &cur_name,
+                            from_file,
+                            command: &cur_cmd,
+                            file_path: &cur_file,
+                            parameters: &cur_params,
                         };
-                    let script_input: AnyElement = if from_file {
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(div().flex_1().font_family("Menlo").child(field(&editor.file)))
-                            .child(
-                                Button::new("repo-script-browse")
-                                    .debug_selector(|| "repo-script-browse".to_owned())
-                                    .outline()
-                                    .small()
-                                    .disabled(busy)
-                                    .label("Browse…")
-                                    .on_click(cx.listener({
-                                        let script_file = editor.file.clone();
-                                        move |this, _, window, cx| {
-                                            this.browse_for_file(script_file.clone(), window, cx)
-                                        }
-                                    })),
-                            )
-                            .into_any_element()
-                    } else {
-                        div()
-                            .h(px(88.))
-                            .rounded_md()
-                            .border_1()
-                            .border_color(theme::surface1())
-                            .overflow_hidden()
-                            .font_family("Menlo")
-                            .child(Textarea::new(&editor.command).appearance(false).h(px(88.)))
-                            .into_any_element()
-                    };
-
-                    let mut params_section = div().flex().flex_col().gap_1p5().child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(label("Parameters"))
-                            .child(
-                                Button::new("repo-script-param-add")
-                                    .debug_selector(|| "repo-script-param-add".to_owned())
-                                    .ghost()
-                                    .xsmall()
-                                    .disabled(busy)
-                                    .icon(IconName::Plus)
-                                    .label("Add")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.add_custom_script_parameter(window, cx);
-                                    })),
-                            ),
-                    );
-                    if editor.parameters.is_empty() {
-                        params_section =
-                            params_section
-                                .child(div().text_size(px(11.)).text_color(theme::overlay()).child(
-                                "No parameters. Values will be available as environment variables.",
-                            ));
-                    }
-                    for (param_index, row) in editor.parameters.iter().enumerate() {
-                        params_section = params_section.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1p5()
-                                .child(div().flex_1().child(field(&row.display_name)))
-                                .child(div().flex_1().font_family("Menlo").child(field(&row.name)))
-                                .child(
-                                    Button::new(SharedString::from(format!(
-                                        "repo-script-param-remove-{param_index}"
-                                    )))
-                                    .debug_selector(move || {
-                                        format!("repo-script-param-remove-{param_index}")
-                                    })
-                                    .ghost()
-                                    .xsmall()
-                                    .disabled(busy)
-                                    .icon(IconName::X)
-                                    .tooltip("Remove parameter")
-                                    .on_click(cx.listener(
-                                        move |this, _, _, cx| {
-                                            this.remove_custom_script_parameter(param_index, cx);
-                                        },
-                                    )),
-                                ),
+                        let has_script = draft_has_script(&cur_draft);
+                        let is_running = matches!(
+                            editor.test_run,
+                            Some(TestRunState::Starting { .. } | TestRunState::Running { .. })
                         );
-                    }
-
-                    let test_status: Option<AnyElement> = match &editor.test_run {
-                        Some(TestRunState::Starting { .. } | TestRunState::Running { .. }) => Some(
-                            Button::new("repo-script-test-stop")
-                                .debug_selector(|| "repo-script-test-stop".to_owned())
-                                .outline()
-                                .small()
-                                .icon(Icon::new(IconName::Square).text_color(theme::red()))
-                                .label("Stop")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.stop_test_run(cx);
-                                }))
-                                .into_any_element(),
-                        ),
-                        Some(TestRunState::Stopped) => Some(
-                            div()
-                                .debug_selector(|| "repo-script-test-status".to_owned())
-                                .text_size(px(11.))
-                                .text_color(theme::overlay())
-                                .child("Stopped")
-                                .into_any_element(),
-                        ),
-                        Some(TestRunState::Finished { exit_code: 0 }) => Some(
-                            div()
-                                .debug_selector(|| "repo-script-test-status".to_owned())
-                                .text_size(px(11.))
-                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                .text_color(theme::green())
-                                .child("Success")
-                                .into_any_element(),
-                        ),
-                        Some(TestRunState::Finished { exit_code }) => Some(
-                            div()
-                                .debug_selector(|| "repo-script-test-status".to_owned())
-                                .text_size(px(11.))
-                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                .text_color(theme::red())
-                                .child(format!("Failed (exit {exit_code})"))
-                                .into_any_element(),
-                        ),
-                        Some(TestRunState::Failed(message)) => Some(
-                            div()
-                                .debug_selector(|| "repo-script-test-status".to_owned())
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(11.))
-                                .text_color(theme::red())
-                                .child(message.clone())
-                                .into_any_element(),
-                        ),
-                        None => None,
-                    };
-
-                    let save_label =
-                        if editor.editing_id.is_some() { "Update Script" } else { "Add Script" };
-                    let editor_card = div()
-                        .debug_selector(|| "repo-script-editor".to_owned())
-                        .p_3()
-                        .rounded_lg()
-                        .bg(theme::mantle())
-                        .border_1()
-                        .border_color(theme::surface1())
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                .child(if editor.editing_id.is_some() {
-                                    "Edit Script"
-                                } else {
-                                    "New Script"
-                                }),
-                        )
-                        .child(label("Script name"))
-                        .child(field(&editor.name))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1p5()
-                                .child(mode_button(
-                                    "repo-script-command",
-                                    "Write Script",
-                                    false,
-                                    cx,
-                                ))
-                                .child(mode_button(
-                                    "repo-script-file",
-                                    "Link Script File",
-                                    true,
-                                    cx,
-                                )),
-                        )
-                        .child(script_input)
-                        .child(params_section)
-                        .children(editor.error.clone().map(|error| {
-                            div().text_size(px(11.)).text_color(theme::red()).child(error)
-                        }))
-                        .child(
+                        let can_test = has_script && !is_running && !busy;
+                        let mode_button =
+                            |id: &'static str,
+                             text: &'static str,
+                             file: bool,
+                             cx: &mut Context<Self>| {
+                                let button = Button::new(id)
+                                    .debug_selector(move || id.to_owned())
+                                    .xsmall()
+                                    .disabled(busy)
+                                    .label(text)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.set_custom_script_mode(file, cx);
+                                    }));
+                                if file == from_file { button.primary() } else { button.outline() }
+                            };
+                        let script_input: AnyElement = if from_file {
                             div()
                                 .flex()
                                 .items_center()
                                 .gap_2()
-                                .pt_1()
                                 .child(
-                                    Button::new("repo-script-test-run")
-                                        .debug_selector(|| "repo-script-test-run".to_owned())
+                                    div().flex_1().font_family("Menlo").child(field(&editor.file)),
+                                )
+                                .child(
+                                    Button::new("repo-script-browse")
+                                        .debug_selector(|| "repo-script-browse".to_owned())
                                         .outline()
                                         .small()
-                                        .icon(Icon::new(IconName::Play).text_color(theme::green()))
-                                        .label(if is_running { "Running…" } else { "Test Run" })
-                                        .disabled(!can_test)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.test_run_custom_script(cx);
-                                        })),
-                                )
-                                .children(test_status)
-                                .child(div().flex_1())
-                                .child(
-                                    Button::new("repo-script-cancel")
-                                        .debug_selector(|| "repo-script-cancel".to_owned())
-                                        .ghost()
-                                        .small()
                                         .disabled(busy)
-                                        .label("Cancel")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            if let Some(DialogState {
-                                                focus,
-                                                busy: false,
-                                                dialog: Dialog::RepoSettings { script_editor, .. },
-                                                ..
-                                            }) = &mut this.dialog
-                                            {
-                                                let focus = focus.clone();
-                                                *script_editor = None;
-                                                focus.focus(window, cx);
-                                                cx.notify();
+                                        .label("Browse…")
+                                        .on_click(cx.listener({
+                                            let script_file = editor.file.clone();
+                                            move |this, _, window, cx| {
+                                                this.browse_for_file(
+                                                    script_file.clone(),
+                                                    window,
+                                                    cx,
+                                                )
                                             }
                                         })),
                                 )
+                                .into_any_element()
+                        } else {
+                            div()
+                                .h(px(88.))
+                                .rounded_md()
+                                .border_1()
+                                .border_color(theme::surface1())
+                                .overflow_hidden()
+                                .font_family("Menlo")
+                                .child(Textarea::new(&editor.command).appearance(false).h(px(88.)))
+                                .into_any_element()
+                        };
+
+                        let mut params_section = div().flex().flex_col().gap_1p5().child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(label("Parameters"))
                                 .child(
-                                    Button::new("repo-script-save")
-                                        .debug_selector(|| "repo-script-save".to_owned())
-                                        .primary()
-                                        .small()
+                                    Button::new("repo-script-param-add")
+                                        .debug_selector(|| "repo-script-param-add".to_owned())
+                                        .ghost()
+                                        .xsmall()
                                         .disabled(busy)
-                                        .label(save_label)
+                                        .icon(IconName::Plus)
+                                        .label("Add")
                                         .on_click(cx.listener(|this, _, window, cx| {
-                                            this.commit_custom_script(window, cx);
+                                            this.add_custom_script_parameter(window, cx);
                                         })),
                                 ),
                         );
-                    body = body.child(editor_card);
-                } else {
-                    body = body.child(
-                        div().child(
-                            Button::new("repo-script-add-new")
-                                .debug_selector(|| "repo-script-add-new".to_owned())
-                                .outline()
-                                .small()
-                                .disabled(busy)
-                                .icon(IconName::Plus)
-                                .label("Add Script")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.open_new_custom_script(window, cx);
-                                })),
-                        ),
-                    );
-                }
+                        if editor.parameters.is_empty() {
+                            params_section =
+                            params_section
+                                .child(div().text_size(px(11.)).text_color(theme::overlay()).child(
+                                "No parameters. Values will be available as environment variables.",
+                            ));
+                        }
+                        for (param_index, row) in editor.parameters.iter().enumerate() {
+                            params_section = params_section.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(div().flex_1().child(field(&row.display_name)))
+                                    .child(
+                                        div().flex_1().font_family("Menlo").child(field(&row.name)),
+                                    )
+                                    .child(
+                                        Button::new(SharedString::from(format!(
+                                            "repo-script-param-remove-{param_index}"
+                                        )))
+                                        .debug_selector(move || {
+                                            format!("repo-script-param-remove-{param_index}")
+                                        })
+                                        .ghost()
+                                        .xsmall()
+                                        .disabled(busy)
+                                        .icon(IconName::X)
+                                        .tooltip("Remove parameter")
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.remove_custom_script_parameter(
+                                                    param_index,
+                                                    cx,
+                                                );
+                                            }),
+                                        ),
+                                    ),
+                            );
+                        }
 
+                        let test_status: Option<AnyElement> = match &editor.test_run {
+                            Some(TestRunState::Starting { .. } | TestRunState::Running { .. }) => {
+                                Some(
+                                    Button::new("repo-script-test-stop")
+                                        .debug_selector(|| "repo-script-test-stop".to_owned())
+                                        .outline()
+                                        .small()
+                                        .icon(Icon::new(IconName::Square).text_color(theme::red()))
+                                        .label("Stop")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.stop_test_run(cx);
+                                        }))
+                                        .into_any_element(),
+                                )
+                            }
+                            Some(TestRunState::Stopped) => Some(
+                                div()
+                                    .debug_selector(|| "repo-script-test-status".to_owned())
+                                    .text_size(px(11.))
+                                    .text_color(theme::overlay())
+                                    .child("Stopped")
+                                    .into_any_element(),
+                            ),
+                            Some(TestRunState::Finished { exit_code: 0 }) => Some(
+                                div()
+                                    .debug_selector(|| "repo-script-test-status".to_owned())
+                                    .text_size(px(11.))
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(theme::green())
+                                    .child("Success")
+                                    .into_any_element(),
+                            ),
+                            Some(TestRunState::Finished { exit_code }) => Some(
+                                div()
+                                    .debug_selector(|| "repo-script-test-status".to_owned())
+                                    .text_size(px(11.))
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(theme::red())
+                                    .child(format!("Failed (exit {exit_code})"))
+                                    .into_any_element(),
+                            ),
+                            Some(TestRunState::Failed(message)) => Some(
+                                div()
+                                    .debug_selector(|| "repo-script-test-status".to_owned())
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(11.))
+                                    .text_color(theme::red())
+                                    .child(message.clone())
+                                    .into_any_element(),
+                            ),
+                            None => None,
+                        };
+
+                        let save_label = if editor.editing_id.is_some() {
+                            "Update Script"
+                        } else {
+                            "Add Script"
+                        };
+                        let editor_card = div()
+                            .debug_selector(|| "repo-script-editor".to_owned())
+                            .p_3()
+                            .rounded_lg()
+                            .bg(theme::mantle())
+                            .border_1()
+                            .border_color(theme::surface1())
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .child(if editor.editing_id.is_some() {
+                                        "Edit Script"
+                                    } else {
+                                        "New Script"
+                                    }),
+                            )
+                            .child(label("Script name"))
+                            .child(field(&editor.name))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(mode_button(
+                                        "repo-script-command",
+                                        "Write Script",
+                                        false,
+                                        cx,
+                                    ))
+                                    .child(mode_button(
+                                        "repo-script-file",
+                                        "Link Script File",
+                                        true,
+                                        cx,
+                                    )),
+                            )
+                            .child(script_input)
+                            .child(params_section)
+                            .children(editor.error.clone().map(|error| {
+                                div().text_size(px(11.)).text_color(theme::red()).child(error)
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .pt_1()
+                                    .child(
+                                        Button::new("repo-script-test-run")
+                                            .debug_selector(|| "repo-script-test-run".to_owned())
+                                            .outline()
+                                            .small()
+                                            .icon(
+                                                Icon::new(IconName::Play)
+                                                    .text_color(theme::green()),
+                                            )
+                                            .label(if is_running {
+                                                "Running…"
+                                            } else {
+                                                "Test Run"
+                                            })
+                                            .disabled(!can_test)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.test_run_custom_script(cx);
+                                            })),
+                                    )
+                                    .children(test_status)
+                                    .child(div().flex_1())
+                                    .child(
+                                        Button::new("repo-script-cancel")
+                                            .debug_selector(|| "repo-script-cancel".to_owned())
+                                            .ghost()
+                                            .small()
+                                            .disabled(busy)
+                                            .label("Cancel")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                if let Some(DialogState {
+                                                    focus,
+                                                    busy: false,
+                                                    dialog:
+                                                        Dialog::RepoSettings { script_editor, .. },
+                                                    ..
+                                                }) = &mut this.dialog
+                                                {
+                                                    let focus = focus.clone();
+                                                    *script_editor = None;
+                                                    focus.focus(window, cx);
+                                                    cx.notify();
+                                                }
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("repo-script-save")
+                                            .debug_selector(|| "repo-script-save".to_owned())
+                                            .primary()
+                                            .small()
+                                            .disabled(busy)
+                                            .label(save_label)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.commit_custom_script(window, cx);
+                                            })),
+                                    ),
+                            );
+                        body = body.child(editor_card);
+                    } else {
+                        body = body.child(
+                            div().child(
+                                Button::new("repo-script-add-new")
+                                    .debug_selector(|| "repo-script-add-new".to_owned())
+                                    .outline()
+                                    .small()
+                                    .disabled(busy)
+                                    .icon(IconName::Plus)
+                                    .label("Add Script")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_new_custom_script(window, cx);
+                                    })),
+                            ),
+                        );
+                    }
+                }
                 let global_include_off =
                     self.core.read(cx).config.worktree_include_disabled == Some(true);
                 let body = body
-                    .child(label("Worktree setup"))
-                    .child(
-                        Checkbox::new("repo-worktree-include")
-                            .debug_selector(|| "repo-worktree-include".to_owned())
-                            .small()
-                            .checked(draft.disable_worktree_include != Some(true))
-                            .disabled(busy)
-                            .label("Copy .worktreeinclude files into new worktrees")
-                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                if let Some(DialogState {
-                                    busy: false,
-                                    dialog: Dialog::RepoSettings { draft, .. },
-                                    ..
-                                }) = &mut this.dialog
-                                {
-                                    draft.disable_worktree_include = Some(!*checked);
-                                    cx.notify();
-                                }
-                            })),
-                    )
-                    .when(global_include_off, |body| {
-                        body.child(
-                            div()
-                                .text_size(px(11.))
-                                .text_color(theme::overlay())
-                                .child("Currently turned off globally in Settings → General."),
-                        )
+                    .when(!*scripts, |body| {
+                        body.child(label("Worktree setup"))
+                            .child(
+                                Checkbox::new("repo-worktree-include")
+                                    .debug_selector(|| "repo-worktree-include".to_owned())
+                                    .small()
+                                    .checked(draft.disable_worktree_include != Some(true))
+                                    .disabled(busy)
+                                    .label("Copy .worktreeinclude files into new worktrees")
+                                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                        if let Some(DialogState {
+                                            busy: false,
+                                            dialog: Dialog::RepoSettings { draft, .. },
+                                            ..
+                                        }) = &mut this.dialog
+                                        {
+                                            draft.disable_worktree_include = Some(!*checked);
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                            .when(global_include_off, |body| {
+                                body.child(
+                                    div().text_size(px(11.)).text_color(theme::overlay()).child(
+                                        "Currently turned off globally in Settings → General.",
+                                    ),
+                                )
+                            })
+                            .child(label("Language servers"))
+                            .child(toggle(
+                                "repo-lsp",
+                                "Start language servers in this repository",
+                                draft.disable_lsp != Some(true),
+                                cx,
+                                |settings, on| settings.disable_lsp = Some(!on),
+                            ))
                     })
-                    .child(label("Language servers"))
-                    .child(toggle(
-                        "repo-lsp",
-                        "Start language servers in this repository",
-                        draft.disable_lsp != Some(true),
-                        cx,
-                        |settings, on| settings.disable_lsp = Some(!on),
-                    ))
                     .into_any_element();
                 let scrollable = div()
                     .id("repo-settings-body")
@@ -2713,7 +2879,12 @@ impl AppView {
                     .pr_1()
                     .child(body)
                     .into_any_element();
-                (format!("Settings for {}", repo.name).into(), scrollable, "Save")
+                let title = if *scripts {
+                    format!("Scripts for {}", repo.name)
+                } else {
+                    format!("Settings for {}", repo.name)
+                };
+                (title.into(), scrollable, "Save")
             }
             Dialog::Clone { url, path, with_jj, colocate } => {
                 let toggle = |id: &'static str,
@@ -2831,6 +3002,53 @@ impl AppView {
                     .child(field(path))
                     .into_any_element();
                 (format!("Add a Folder on {machine}").into(), body, "Add")
+            }
+            Dialog::ForwardHostPort { machine, port_input, open_in_browser, .. } => {
+                let checked = *open_in_browser;
+                let body = div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(label("Host loopback port (127.0.0.1 on the host)"))
+                    .child(field(port_input))
+                    .child(
+                        gpui_kit::component::checkbox::Checkbox::new("forward-host-port-open-tab")
+                            .small()
+                            .checked(checked)
+                            .label("Open in a browser tab")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(state) = &mut this.dialog
+                                    && let Dialog::ForwardHostPort { open_in_browser, .. } =
+                                        &mut state.dialog
+                                {
+                                    *open_in_browser = !*open_in_browser;
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(theme::overlay())
+                            .child("Binds on this Mac's loopback only (prefers the same port number; picks a free one if taken)."),
+                    )
+                    .into_any_element();
+                (format!("Forward Port from {machine}").into(), body, "Forward")
+            }
+            Dialog::NewHostWorktree { machine, repo, name, branch } => {
+                let body = div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(label("Name"))
+                    .child(field(name))
+                    .child(label("Branch"))
+                    .child(field(branch))
+                    .child(div().text_size(px(11.)).text_color(theme::overlay()).child(format!(
+                        "A worktree of {repo}, made by git on {machine}. A new branch takes the worktree's name and starts from the remote's default branch."
+                    )))
+                    .into_any_element();
+                (format!("New Worktree on {machine}").into(), body, "Create")
             }
             Dialog::LinkPr { url, .. } => {
                 let body = div()
@@ -3105,12 +3323,14 @@ impl AppView {
                 let typed_branch = branch.read(cx).value();
                 let typed_branch = typed_branch.trim();
                 let branch_picker = (*base_choice == FanOutBaseChoice::Branch).then(|| {
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1p5()
-                        .child(field(branch))
-                        .children(branch_suggestions(branches, typed_branch, branch, cx))
+                    div().flex().flex_col().gap_1p5().child(field(branch)).children(
+                        branch_suggestions(
+                            branches.iter().map(String::as_str),
+                            typed_branch,
+                            branch,
+                            cx,
+                        ),
+                    )
                 });
 
                 let mut rows_col = div().flex().flex_col().gap_2();
@@ -3420,10 +3640,32 @@ impl AppView {
         )
     }
 
-    /// Edit a repository's settings.
+    /// Edit a repository's settings: worktree scripts, worktree setup and
+    /// language servers.
     pub(super) fn open_repo_settings(
         &mut self,
         repo: SourceRepo,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_repo_dialog(repo, false, window, cx);
+    }
+
+    /// Run → Manage Scripts…: which scripts Run Script offers, and the
+    /// repository's custom scripts.
+    pub(super) fn open_manage_scripts(
+        &mut self,
+        repo: SourceRepo,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_repo_dialog(repo, true, window, cx);
+    }
+
+    fn open_repo_dialog(
+        &mut self,
+        repo: SourceRepo,
+        scripts: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -3443,6 +3685,7 @@ impl AppView {
         self.open_dialog(
             Dialog::RepoSettings {
                 repo,
+                scripts,
                 draft,
                 prepare,
                 archive,
@@ -3453,6 +3696,9 @@ impl AppView {
             window,
             cx,
         );
+        if !scripts {
+            return;
+        }
         // What the build files declare, so that single scripts can be
         // hidden. Reading them is not for the main thread.
         cx.spawn(async move |this, cx| {
@@ -4315,6 +4561,10 @@ impl AppView {
                                 core.forget_run_pane(path, cx);
                             }
                             core.repos = repos;
+                            // Its counterparts on hosts are listed under their hosts again.
+                            if core.host_folders.unlink_local_repo(&repo.path) {
+                                core.save_host_folders(cx);
+                            }
                             let other_views: Vec<_> = core
                                 .windows
                                 .iter()
@@ -4601,8 +4851,8 @@ fn read_script_editor(
 
 /// The existing branches that match what has been typed, to pick from.
 /// Nothing is listed once the text is a branch's whole name.
-fn branch_suggestions(
-    branches: &[String],
+fn branch_suggestions<'a>(
+    branches: impl IntoIterator<Item = &'a str>,
     typed: &str,
     input: &Entity<InputState>,
     cx: &mut Context<AppView>,
@@ -4624,6 +4874,7 @@ fn branch_suggestions(
         list = list.child(
             div()
                 .id(SharedString::from(format!("branch-suggestion-{index}")))
+                .debug_selector(move || format!("branch-suggestion-{index}"))
                 .px_2()
                 .py_1()
                 .text_size(px(12.))
@@ -4654,15 +4905,15 @@ fn branch_suggestions(
 
 /// Branches whose names contain what was typed, whatever the case: those
 /// that start with it first, then the rest, each in the order given.
-fn matching_branches<'a>(branches: &'a [String], typed: &str) -> Vec<&'a str> {
+fn matching_branches<'a>(branches: impl IntoIterator<Item = &'a str>, typed: &str) -> Vec<&'a str> {
     let wanted = typed.trim().to_lowercase();
     let (mut starting, mut containing) = (Vec::new(), Vec::new());
     for name in branches {
         let lower = name.to_lowercase();
         if lower.starts_with(&wanted) {
-            starting.push(name.as_str());
+            starting.push(name);
         } else if lower.contains(&wanted) {
-            containing.push(name.as_str());
+            containing.push(name);
         }
     }
     starting.extend(containing);
@@ -5535,6 +5786,7 @@ impl AppCore {
             self.open_new_window(init, None, cx);
         }
         self.forget_run_pane(path, cx);
+        self.on_worktree_forgotten_forwards(path, cx);
         self.sidebar_info.remove(path);
         self.issue_links.remove(path);
         self.browser_tokens.retain(|_, grant| grant.worktree != path);
@@ -5582,6 +5834,7 @@ impl AppCore {
             }
         }
         self.forget_run_pane(path, cx);
+        self.on_worktree_forgotten_forwards(path, cx);
         self.sidebar_info.remove(path);
         self.issue_links.remove(path);
         self.browser_tokens.retain(|_, grant| grant.worktree != path);
@@ -5660,10 +5913,16 @@ mod tests {
     fn branches_are_suggested_by_what_was_typed() {
         let branches: Vec<String> =
             ["main", "feature/login", "Fix/main-menu", "release"].map(str::to_owned).into();
-        assert_eq!(matching_branches(&branches, "MAIN"), ["main", "Fix/main-menu"]);
-        assert_eq!(matching_branches(&branches, " f"), ["feature/login", "Fix/main-menu"]);
-        assert_eq!(matching_branches(&branches, "").len(), 4);
-        assert!(matching_branches(&branches, "nothing").is_empty());
+        assert_eq!(
+            matching_branches(branches.iter().map(String::as_str), "MAIN"),
+            ["main", "Fix/main-menu"]
+        );
+        assert_eq!(
+            matching_branches(branches.iter().map(String::as_str), " f"),
+            ["feature/login", "Fix/main-menu"]
+        );
+        assert_eq!(matching_branches(branches.iter().map(String::as_str), "").len(), 4);
+        assert!(matching_branches(branches.iter().map(String::as_str), "nothing").is_empty());
     }
 
     #[gpui_kit::test]
@@ -5979,6 +6238,23 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn manage_scripts_and_repository_settings_show_separate_things(cx: &mut TestAppContext) {
+        let (_scratch, view, cx) = app_on_repo(cx);
+        let repo = view.read_with(cx, |app, cx| app.core.read(cx).repos[0].clone());
+
+        view.update_in(cx, |app, window, cx| app.open_manage_scripts(repo.clone(), window, cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("repo-script-add-new").is_some());
+        assert!(cx.debug_bounds("repo-worktree-include").is_none());
+        view.update_in(cx, |app, window, cx| app.close_dialog(window, cx));
+
+        view.update_in(cx, |app, window, cx| app.open_repo_settings(repo.clone(), window, cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("repo-worktree-include").is_some());
+        assert!(cx.debug_bounds("repo-script-add-new").is_none());
+    }
+
+    #[gpui_kit::test]
     fn a_repositorys_settings_decide_which_scripts_are_offered(cx: &mut TestAppContext) {
         let (scratch, view, cx) = app_on_repo(cx);
         std::fs::write(scratch.repo.join("package.json"), r#"{"scripts":{"dev":"echo dev"}}"#)
@@ -6002,21 +6278,36 @@ mod tests {
         };
         assert_eq!(offered(cx), ["package.json/dev"]);
 
-        // Add a script, set the prepare script, and turn package.json's off.
+        // Repository Settings sets the prepare script...
         view.update_in(cx, |app, window, cx| {
             app.open_repo_settings(repo.clone(), window, cx);
+            let Some(DialogState { dialog: Dialog::RepoSettings { prepare, .. }, .. }) =
+                &mut app.dialog
+            else {
+                panic!("the dialog is not open");
+            };
+            prepare.update(cx, |input, cx| input.set_value("make deps", window, cx));
+            app.submit_dialog(window, cx);
+        });
+        eventually(cx, "the prepare script is saved", |cx| {
+            view.read_with(cx, |app, _| app.dialog.is_none())
+        });
+
+        // ...and Manage Scripts adds a script and turns package.json's off,
+        // keeping the prepare script.
+        view.update_in(cx, |app, window, cx| {
+            app.open_manage_scripts(repo.clone(), window, cx);
             app.open_new_custom_script(window, cx);
         });
         view.update_in(cx, |app, window, cx| {
             let Some(DialogState {
-                dialog: Dialog::RepoSettings { draft, prepare, script_editor: Some(editor), .. },
+                dialog: Dialog::RepoSettings { draft, script_editor: Some(editor), .. },
                 ..
             }) = &mut app.dialog
             else {
                 panic!("the dialog is not open");
             };
             draft.disable_package_scripts = Some(true);
-            prepare.update(cx, |input, cx| input.set_value("make deps", window, cx));
             editor.name.update(cx, |input, cx| input.set_value("greet", window, cx));
             editor.command.clone().update(cx, |input, cx| input.set_value("", window, cx));
         });
@@ -6044,7 +6335,7 @@ mod tests {
         assert_eq!(offered(cx), ["Custom/greet"]);
 
         // The script can be taken away again.
-        view.update_in(cx, |app, window, cx| app.open_repo_settings(repo.clone(), window, cx));
+        view.update_in(cx, |app, window, cx| app.open_manage_scripts(repo.clone(), window, cx));
         view.update_in(cx, |app, window, cx| {
             if let Some(DialogState { dialog: Dialog::RepoSettings { draft, .. }, .. }) =
                 &mut app.dialog
@@ -6080,7 +6371,7 @@ mod tests {
 
         // Add another, kept in a file that is not there yet.
         let lint = scratch.config.join("lint.sh");
-        view.update_in(cx, |app, window, cx| app.open_repo_settings(repo.clone(), window, cx));
+        view.update_in(cx, |app, window, cx| app.open_manage_scripts(repo.clone(), window, cx));
         cx.run_until_parked();
         let add =
             cx.debug_bounds("repo-script-add-new").expect("add script button is drawn").center();
@@ -6139,7 +6430,7 @@ mod tests {
             })
         };
         for (index, file) in [(1, lint.clone()), (0, scratch.repo.join("scripts/deploy.sh"))] {
-            view.update_in(cx, |app, window, cx| app.open_repo_settings(repo.clone(), window, cx));
+            view.update_in(cx, |app, window, cx| app.open_manage_scripts(repo.clone(), window, cx));
             cx.run_until_parked();
             let open = cx
                 .debug_bounds(Box::leak(format!("repo-script-open-file-{index}").into_boxed_str()))
@@ -6189,7 +6480,7 @@ mod tests {
         });
 
         // Open Repository Settings and click Edit on the first script.
-        view.update_in(cx, |app, window, cx| app.open_repo_settings(repo.clone(), window, cx));
+        view.update_in(cx, |app, window, cx| app.open_manage_scripts(repo.clone(), window, cx));
         cx.run_until_parked();
         let edit = cx.debug_bounds("repo-script-edit-0").expect("Edit button is drawn").center();
         cx.simulate_click(edit, gpui_kit::Modifiers::default());
@@ -6369,7 +6660,7 @@ mod tests {
 
         // Open Repository Settings and start adding a new script (unsaved, even unnamed).
         view.update_in(cx, |app, window, cx| {
-            app.open_repo_settings(repo.clone(), window, cx);
+            app.open_manage_scripts(repo.clone(), window, cx);
             app.open_new_custom_script(window, cx);
             if let Some(DialogState {
                 dialog: Dialog::RepoSettings { script_editor: Some(editor), .. },
@@ -6533,7 +6824,7 @@ mod tests {
 
         // Open Edit on the file script, change path from a.sh to b.sh, then click the row's Open File.
         view.update_in(cx, |app, window, cx| {
-            app.open_repo_settings(repo.clone(), window, cx);
+            app.open_manage_scripts(repo.clone(), window, cx);
             app.open_edit_custom_script(0, window, cx);
             if let Some(DialogState {
                 dialog: Dialog::RepoSettings { script_editor: Some(editor), .. },
@@ -7106,6 +7397,50 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn new_worktree_suggests_remote_branches_only_when_asked(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo_in_root(cx);
+        let repo_id = view.read_with(cx, |app, cx| app.core.read(cx).repos[0].id.clone());
+        git(&scratch.repo, &["branch", "rebase-local"]);
+        git(&scratch.repo, &["update-ref", "refs/remotes/origin/rebase-remote", "HEAD"]);
+
+        view.update_in(cx, |app, window, cx| app.open_new_worktree(&repo_id, window, cx));
+        eventually(cx, "the branches are listed", |cx| {
+            view.read_with(cx, |app, _| {
+                matches!(&app.dialog, Some(DialogState { dialog: Dialog::New { branches, .. }, .. })
+                    if branches.iter().any(|option| option.name == "rebase-remote" && !option.local))
+            })
+        });
+        view.update_in(cx, |app, window, cx| {
+            let Some(DialogState { dialog: Dialog::New { branch, .. }, .. }) = &app.dialog else {
+                panic!("the New Worktree dialog is open");
+            };
+            branch.update(cx, |input, cx| input.set_value("rebase", window, cx));
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("branch-suggestion-0").is_some(), "the local branch is offered");
+        assert!(cx.debug_bounds("branch-suggestion-1").is_none(), "the remote one is not");
+
+        // From the Name field, Tab reaches Branch and then the toggle; Space checks it.
+        cx.simulate_keystrokes("tab tab");
+        cx.run_until_parked();
+        let space = gpui_kit::Keystroke::parse("space").unwrap();
+        cx.simulate_event(gpui_kit::KeyDownEvent {
+            keystroke: space.clone(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        cx.simulate_event(gpui_kit::KeyUpEvent { keystroke: space });
+        cx.run_until_parked();
+        view.read_with(cx, |app, _| {
+            assert!(matches!(
+                &app.dialog,
+                Some(DialogState { dialog: Dialog::New { show_remote: true, .. }, .. })
+            ));
+        });
+        assert!(cx.debug_bounds("branch-suggestion-1").is_some(), "now the remote one is too");
+    }
+
+    #[gpui_kit::test]
     fn about_dialog_preserves_active_form_traps_tab_and_restores_focus(cx: &mut TestAppContext) {
         let (_scratch, view, cx) = app_on_repo_in_root(cx);
         let repo_id = view.read_with(cx, |app, cx| app.core.read(cx).repos[0].id.clone());
@@ -7573,7 +7908,11 @@ exit 1
         let standin = root.join("standin-claude.sh");
         std::fs::write(
             &standin,
-            format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n", captured.display()),
+            // Written whole, then moved in place: the test reads it once it exists.
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{0}.part' && mv '{0}.part' '{0}'\n",
+                captured.display()
+            ),
         )
         .unwrap();
         std::fs::set_permissions(&standin, std::fs::Permissions::from_mode(0o755)).unwrap();

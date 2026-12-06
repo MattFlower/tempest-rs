@@ -1,0 +1,955 @@
+//! Repositories and worktrees on another machine.
+//!
+//! A repository on a host is a clone there, with that machine's own git
+//! and its own access to the remote: nothing of a repository is sent from
+//! this Mac. Its worktrees are made and removed by the machine's git, in
+//! the same layout Tempest uses here (`~/tempest/worktrees/<repo>/<name>`),
+//! so that work started there is like work started here.
+//!
+//! Everything goes through [`HostRunner`], which runs one program on the
+//! machine. The app's runner speaks to herdr-core; the tests' runs the
+//! program on this machine, against real repositories in a scratch home.
+
+use std::time::Duration;
+
+use crate::hosts::{ListedHostWorktree, join_remote_path};
+use crate::worktree::{is_valid_worktree_name, repo_slug};
+
+/// What a program run on a machine left.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RunOutput {
+    /// Its exit code; none when a signal ended it or it ran out of time.
+    pub code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+impl RunOutput {
+    pub fn succeeded(&self) -> bool {
+        self.code == Some(0)
+    }
+
+    /// What it said went wrong, or failing that what it printed.
+    pub fn reason(&self) -> String {
+        let said = if self.stderr.trim().is_empty() { &self.stdout } else { &self.stderr };
+        said.trim().to_owned()
+    }
+}
+
+/// Runs a program on a machine, with no shell between: arguments arrive
+/// as they are given. `Err` is for not having been able to run it at all
+/// (the machine is out of reach); a program that fails is an `Ok`.
+pub trait HostRunner {
+    fn run(&self, argv: &[&str], cwd: Option<&str>, within: Duration) -> Result<RunOutput, String>;
+}
+
+/// For what answers at once.
+pub const QUICK: Duration = Duration::from_secs(20);
+/// For git on a working copy: a checkout of a large repository.
+pub const SLOW: Duration = Duration::from_secs(180);
+/// For what talks to the remote: a fetch, a clone. The longest
+/// herdr-core lets a program without a terminal run.
+pub const NETWORK: Duration = Duration::from_secs(600);
+
+fn git(
+    runner: &dyn HostRunner,
+    cwd: &str,
+    args: &[&str],
+    within: Duration,
+) -> Result<RunOutput, String> {
+    let mut argv = vec!["git"];
+    argv.extend_from_slice(args);
+    runner.run(&argv, Some(cwd), within)
+}
+
+/// Run git and hold it to succeeding.
+fn git_ok(
+    runner: &dyn HostRunner,
+    cwd: &str,
+    args: &[&str],
+    within: Duration,
+) -> Result<String, String> {
+    let out = git(runner, cwd, args, within)?;
+    if out.succeeded() {
+        return Ok(out.stdout);
+    }
+    let reason = out.reason();
+    Err(match (out.code, reason.is_empty()) {
+        (None, _) => format!("git {} took too long", args.first().copied().unwrap_or_default()),
+        (_, true) => format!("git {} failed", args.first().copied().unwrap_or_default()),
+        (_, false) => reason,
+    })
+}
+
+/// A remote's address in a form two machines agree on: `host/owner/repo`,
+/// whichever of `git@host:owner/repo.git`, `ssh://git@host/owner/repo` and
+/// `https://host/owner/repo` each was given. None for a path on the
+/// machine itself, which names nothing another machine can reach.
+pub fn normalize_remote_url(url: &str) -> Option<String> {
+    let url = url.trim();
+    let (host, path) = match url.split_once("://") {
+        Some((scheme, rest)) => {
+            if scheme.eq_ignore_ascii_case("file") {
+                return None;
+            }
+            let (authority, path) = rest.split_once('/')?;
+            let host = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+            // A port is how it is reached, not what it is.
+            let host = host.split_once(':').map_or(host, |(host, _)| host);
+            (host, path)
+        }
+        None => {
+            // scp form: `user@host:path`. A drive letter or a plain path is not one.
+            let (authority, path) = url.split_once(':')?;
+            if authority.contains('/') || authority.len() < 2 {
+                return None;
+            }
+            (authority.rsplit_once('@').map_or(authority, |(_, host)| host), path)
+        }
+    };
+    let path = path.trim_matches('/');
+    let path = path.strip_suffix(".git").unwrap_or(path).trim_end_matches('/');
+    if host.is_empty() || path.is_empty() {
+        return None;
+    }
+    Some(format!("{}/{}", host.to_ascii_lowercase(), path))
+}
+
+/// Whether two remotes' addresses name the same repository.
+pub fn same_remote(a: &str, b: &str) -> bool {
+    match (normalize_remote_url(a), normalize_remote_url(b)) {
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(&b),
+        _ => false,
+    }
+}
+
+/// What a folder on a machine turned out to be.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RepoProbe {
+    /// The main checkout of the repository the folder is in.
+    pub main: String,
+    /// The top of the working copy the folder is in: `main`, or one of
+    /// its worktrees.
+    pub toplevel: String,
+    /// The address of `origin`, or of the only remote.
+    pub origin: Option<String>,
+}
+
+/// The directory's own name for itself, links resolved, as git reports
+/// paths.
+const PHYSICAL_SCRIPT: &str = "cd -- \"$1\" && pwd -P";
+
+/// Ask whether a folder is in a git repository, and which. `Ok(None)`
+/// when it is not one (or is bare, or a submodule's): a plain folder.
+pub fn probe_repo(runner: &dyn HostRunner, dir: &str) -> Result<Option<RepoProbe>, String> {
+    let out = git(
+        runner,
+        dir,
+        &["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"],
+        QUICK,
+    )?;
+    if !out.succeeded() {
+        return Ok(None);
+    }
+    let mut lines = out.stdout.lines();
+    let (Some(toplevel), Some(common)) = (lines.next(), lines.next()) else {
+        return Ok(None);
+    };
+    // The main checkout holds the repository's `.git` directory.
+    let Some(main) = common.strip_suffix("/.git").filter(|main| main.starts_with('/')) else {
+        return Ok(None);
+    };
+    let remotes = git(runner, dir, &["remote"], QUICK)?;
+    let names: Vec<&str> =
+        remotes.stdout.lines().map(str::trim).filter(|n| !n.is_empty()).collect();
+    let remote = if names.contains(&"origin") {
+        Some("origin")
+    } else if names.len() == 1 {
+        Some(names[0])
+    } else {
+        None
+    };
+    let origin = match remote {
+        // As configured, not as `insteadOf` rewrites it: the address the
+        // repository is known by, which another machine's will match.
+        Some(remote) => {
+            git(runner, dir, &["config", "--get", &format!("remote.{remote}.url")], QUICK)?
+                .stdout
+                .lines()
+                .next()
+                .map(str::to_owned)
+                .filter(|url| !url.is_empty())
+        }
+        None => None,
+    };
+    Ok(Some(RepoProbe { main: main.to_owned(), toplevel: toplevel.to_owned(), origin }))
+}
+
+/// Read `git worktree list --porcelain`: each working copy and the branch
+/// it has out. Bare entries and ones git calls prunable (their directory
+/// is gone) are left out.
+pub fn parse_worktree_list(text: &str) -> Vec<ListedHostWorktree> {
+    let mut found = Vec::new();
+    for block in text.split("\n\n") {
+        let mut path = None;
+        let mut branch = None;
+        let mut usable = true;
+        for line in block.lines() {
+            if let Some(rest) = line.strip_prefix("worktree ") {
+                path = Some(rest.to_owned());
+            } else if let Some(rest) = line.strip_prefix("branch ") {
+                branch = Some(rest.strip_prefix("refs/heads/").unwrap_or(rest).to_owned());
+            } else if line == "bare" || line.starts_with("prunable") {
+                usable = false;
+            }
+        }
+        if let Some(path) = path.filter(|path| usable && path.starts_with('/')) {
+            found.push(ListedHostWorktree { path, branch });
+        }
+    }
+    found
+}
+
+/// The working copies of the repository whose main checkout is `repo`.
+pub fn list_worktrees(
+    runner: &dyn HostRunner,
+    repo: &str,
+) -> Result<Vec<ListedHostWorktree>, String> {
+    git_ok(runner, repo, &["worktree", "list", "--porcelain"], QUICK)
+        .map(|text| parse_worktree_list(&text))
+}
+
+/// The account's home directory on the machine.
+pub fn home_dir(runner: &dyn HostRunner) -> Result<String, String> {
+    let out = runner.run(&["/bin/sh", "-c", "printf %s \"$HOME\""], None, QUICK)?;
+    let home = out.stdout.trim_end_matches('/').to_owned();
+    if out.succeeded() && home.starts_with('/') {
+        Ok(home)
+    } else {
+        Err("The machine did not say where its home directory is".to_owned())
+    }
+}
+
+/// Where a worktree called `name` goes on a machine: beside the others of
+/// its repository under `~/tempest/worktrees`, as on this Mac.
+pub fn worktree_dest(home: &str, repo_path: &str, name: &str) -> String {
+    join_remote_path(
+        &join_remote_path(&join_remote_path(home, "tempest/worktrees"), &repo_slug(repo_path)),
+        name,
+    )
+}
+
+/// Where Tempest clones a repository it was not shown a checkout of.
+pub fn clone_dest(home: &str, name: &str) -> String {
+    join_remote_path(&join_remote_path(home, "tempest/repos"), name)
+}
+
+/// The directory name for a clone of `url`: the last part of its path.
+pub fn clone_name(url: &str) -> Option<String> {
+    let normalized = normalize_remote_url(url)?;
+    let name = normalized.rsplit('/').next()?.to_owned();
+    is_valid_worktree_name(&name.replace('.', "-")).then_some(name)
+}
+
+/// How a clone on the machine came to be there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cloned {
+    /// Made now.
+    New,
+    /// One was already at the place, of the same remote.
+    Found,
+}
+
+/// `0` there and a directory, `1` not there, `2` there and something else.
+const DEST_STATE_SCRIPT: &str = "\
+if [ -d \"$1\" ]; then exit 0; fi
+if [ -e \"$1\" ] || [ -L \"$1\" ]; then exit 2; fi
+exit 1";
+
+/// Have a clone of `url` at `dest` on the machine, cloning with the
+/// machine's own git and access if there is none. A directory already
+/// there is used only if it is the main checkout of a clone of the same
+/// remote; anything else is left alone and reported.
+pub fn ensure_clone(runner: &dyn HostRunner, url: &str, dest: &str) -> Result<Cloned, String> {
+    if url.starts_with('-') || !dest.starts_with('/') {
+        return Err("That is not a remote's address".to_owned());
+    }
+    let state = runner.run(&["/bin/sh", "-c", DEST_STATE_SCRIPT, "_", dest], None, QUICK)?;
+    match state.code {
+        Some(0) => {
+            let same = probe_repo(runner, dest)?.is_some_and(|probe| {
+                probe.origin.as_deref().is_some_and(|origin| same_remote(origin, url))
+                    && physical(runner, dest).is_ok_and(|real| real == probe.main)
+            });
+            if same {
+                Ok(Cloned::Found)
+            } else {
+                Err(format!("{dest} is already there, and is not a clone of {url}"))
+            }
+        }
+        Some(1) => {
+            let parent = dest.rsplit_once('/').map_or("/", |(parent, _)| parent);
+            let parent = if parent.is_empty() { "/" } else { parent };
+            let made = runner.run(&["mkdir", "-p", "--", parent], None, QUICK)?;
+            if !made.succeeded() {
+                return Err(made.reason());
+            }
+            let out = runner.run(&["git", "clone", "--", url, dest], Some(parent), NETWORK)?;
+            if out.succeeded() {
+                Ok(Cloned::New)
+            } else {
+                let reason = out.reason();
+                Err(if out.code.is_none() {
+                    format!(
+                        "Cloning {url} took more than ten minutes and was stopped. Clone it on that machine by hand, then add its folder."
+                    )
+                } else if reason.is_empty() {
+                    format!("Cloning {url} did not finish")
+                } else {
+                    format!("Cloning {url} failed:\n{reason}")
+                })
+            }
+        }
+        _ => Err(format!("{dest} is already there, and is not a directory")),
+    }
+}
+
+fn physical(runner: &dyn HostRunner, dir: &str) -> Result<String, String> {
+    let out = runner.run(&["/bin/sh", "-c", PHYSICAL_SCRIPT, "_", dir], None, QUICK)?;
+    if out.succeeded() { Ok(out.stdout.trim_end().to_owned()) } else { Err(out.reason()) }
+}
+
+fn ref_exists(runner: &dyn HostRunner, repo: &str, name: &str) -> Result<bool, String> {
+    Ok(git(runner, repo, &["show-ref", "--verify", "--quiet", name], QUICK)?.succeeded())
+}
+
+/// What a new branch starts from: the remote's default branch as last
+/// fetched, so that work begins from what everyone has, or failing a
+/// remote whatever the main checkout has out.
+pub fn default_base(runner: &dyn HostRunner, repo: &str) -> Result<String, String> {
+    let head = git(runner, repo, &["symbolic-ref", "-q", "refs/remotes/origin/HEAD"], QUICK)?;
+    if head.succeeded() {
+        let target = head.stdout.trim();
+        if let Some(short) = target.strip_prefix("refs/remotes/")
+            && ref_exists(runner, repo, target)?
+        {
+            return Ok(short.to_owned());
+        }
+    }
+    for branch in ["main", "master"] {
+        if ref_exists(runner, repo, &format!("refs/remotes/origin/{branch}"))? {
+            return Ok(format!("origin/{branch}"));
+        }
+    }
+    Ok("HEAD".to_owned())
+}
+
+fn is_branch_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('-')
+        && !name.contains("..")
+        && !name.chars().any(|c| c.is_control() || " ~^:?*[\\".contains(c))
+}
+
+/// What to make.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewHostWorktree<'a> {
+    /// The main checkout of the repository, on the machine.
+    pub repo: &'a str,
+    /// The worktree's name: its directory, and its branch unless one is
+    /// given.
+    pub name: &'a str,
+    /// The branch to have out, when not `name`.
+    pub branch: Option<&'a str>,
+    /// Whether the branch is one that exists, there or on the remote,
+    /// rather than a new one.
+    pub use_existing_branch: bool,
+}
+
+/// A worktree made on a machine.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CreatedHostWorktree {
+    /// Absolute path there.
+    pub path: String,
+    pub branch: String,
+    /// What a new branch was started from.
+    pub base: Option<String>,
+    /// What did not go as hoped, the worktree existing all the same.
+    pub warnings: Vec<String>,
+}
+
+/// Make a worktree of a repository on a machine, under that account's
+/// `~/tempest/worktrees`. The remote is fetched first, so a new branch
+/// starts from its default branch as it is now and an existing one can be
+/// one only the remote has; a fetch that fails is a warning, not a stop.
+pub fn create_worktree(
+    runner: &dyn HostRunner,
+    new: &NewHostWorktree<'_>,
+) -> Result<CreatedHostWorktree, String> {
+    if !is_valid_worktree_name(new.name) {
+        return Err("Name contains invalid characters".to_owned());
+    }
+    let branch = new.branch.filter(|branch| !branch.is_empty()).unwrap_or(new.name);
+    if !is_branch_name(branch) {
+        return Err("That is not a branch's name".to_owned());
+    }
+    let home = home_dir(runner)?;
+    let dest = worktree_dest(&home, new.repo, new.name);
+    let state = runner.run(&["/bin/sh", "-c", DEST_STATE_SCRIPT, "_", &dest], None, QUICK)?;
+    if state.code != Some(1) {
+        return Err(format!("There is already something at {dest}"));
+    }
+    let parent = dest.rsplit_once('/').map_or("/", |(parent, _)| parent);
+    let made = runner.run(&["mkdir", "-p", "--", parent], None, QUICK)?;
+    if !made.succeeded() {
+        return Err(made.reason());
+    }
+
+    let mut warnings = Vec::new();
+    let has_remote = !git(runner, new.repo, &["remote"], QUICK)?.stdout.trim().is_empty();
+    if has_remote {
+        let fetched = git(runner, new.repo, &["fetch", "--prune", "origin"], NETWORK)?;
+        if !fetched.succeeded() {
+            warnings.push(format!(
+                "The remote could not be fetched there, so the worktree starts from what that machine already had:\n{}",
+                fetched.reason()
+            ));
+        }
+    }
+
+    let base = if new.use_existing_branch {
+        // git makes a local branch that follows the remote's when only
+        // the remote has it.
+        git_ok(runner, new.repo, &["worktree", "add", "--", &dest, branch], SLOW)?;
+        None
+    } else {
+        let base = default_base(runner, new.repo)?;
+        git_ok(
+            runner,
+            new.repo,
+            &["worktree", "add", "--no-track", "-b", branch, "--", &dest, &base],
+            SLOW,
+        )?;
+        Some(base)
+    };
+    // As git names it from now on, links resolved (a home behind a link).
+    let path = physical(runner, &dest).unwrap_or(dest);
+    Ok(CreatedHostWorktree { path, branch: branch.to_owned(), base, warnings })
+}
+
+/// How many files in a working copy have changes that are not committed.
+pub fn uncommitted_count(runner: &dyn HostRunner, worktree: &str) -> Result<usize, String> {
+    git_ok(runner, worktree, &["status", "--porcelain"], SLOW)
+        .map(|text| text.lines().filter(|line| !line.trim().is_empty()).count())
+}
+
+/// Remove a worktree from a machine: its directory, and its branch when
+/// asked. The main checkout is never removed. With uncommitted changes it
+/// is removed only with `force`. A branch that could not be deleted is
+/// reported, the worktree being gone all the same.
+pub fn remove_worktree(
+    runner: &dyn HostRunner,
+    repo: &str,
+    worktree: &str,
+    force: bool,
+    delete_branch: Option<&str>,
+) -> Result<Option<String>, String> {
+    if worktree == repo {
+        return Err("The repository's main checkout is not removed".to_owned());
+    }
+    let listed = list_worktrees(runner, repo)?;
+    if !listed.iter().any(|listed| listed.path == worktree) {
+        return Err(format!("{worktree} is not a worktree of {repo}"));
+    }
+    let mut args = vec!["worktree", "remove"];
+    if force {
+        args.push("--force");
+    }
+    args.extend(["--", worktree]);
+    git_ok(runner, repo, &args, SLOW)?;
+    let Some(branch) = delete_branch.filter(|branch| is_branch_name(branch)) else {
+        return Ok(None);
+    };
+    Ok(git_ok(runner, repo, &["branch", "-D", "--", branch], QUICK).err())
+}
+
+/// Run a repository's prepare script in a new worktree, through the
+/// account's login shell so that its start-up files have set `PATH`.
+/// `Some` is what went wrong.
+pub fn run_prepare_script(
+    runner: &dyn HostRunner,
+    script: &str,
+    worktree: &str,
+) -> Result<Option<String>, String> {
+    let line = crate::hosts::login_line("/bin/sh", &["-c".to_owned(), script.to_owned()]);
+    let out = runner.run(&["/bin/sh", "-c", &line], Some(worktree), NETWORK)?;
+    if out.succeeded() {
+        return Ok(None);
+    }
+    let said = format!("{}{}", out.stdout, out.stderr);
+    Ok(Some(match out.code {
+        Some(code) => format!("Prepare script failed (exit {code}):\n{}", said.trim()),
+        None => "Prepare script did not finish in time".to_owned(),
+    }))
+}
+
+/// A worktree to start on a machine, for a repository that may not be
+/// there yet.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StartHostWorktree {
+    /// The repository's main checkout there, when one is known.
+    pub repo: Option<String>,
+    /// Otherwise, where the machine clones it from.
+    pub origin: Option<String>,
+    pub name: String,
+    pub branch: Option<String>,
+    pub use_existing_branch: bool,
+    /// Run in the new worktree, through the login shell.
+    pub prepare_script: Option<String>,
+}
+
+/// What [`start_worktree`] did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StartedHostWorktree {
+    /// The repository's main checkout there.
+    pub repo: String,
+    pub origin: Option<String>,
+    /// How the repository came to be there, when it was not known.
+    pub cloned: Option<Cloned>,
+    pub created: CreatedHostWorktree,
+    /// The repository's working copies, the new one among them.
+    pub listed: Vec<ListedHostWorktree>,
+    /// The prepare script failed. The worktree exists all the same.
+    pub prepare_error: Option<String>,
+}
+
+/// Make a worktree on a machine, first cloning the repository there
+/// (under `~/tempest/repos`) if no checkout of it is known, then running
+/// the prepare script in it.
+pub fn start_worktree(
+    runner: &dyn HostRunner,
+    start: &StartHostWorktree,
+) -> Result<StartedHostWorktree, String> {
+    let (repo, cloned) = match &start.repo {
+        Some(repo) => (repo.clone(), None),
+        None => {
+            let origin = start
+                .origin
+                .as_deref()
+                .ok_or("This repository has no remote for the other machine to clone from")?;
+            let name = clone_name(origin).ok_or_else(|| {
+                format!("{origin} is not an address the other machine could clone from")
+            })?;
+            let dest = clone_dest(&home_dir(runner)?, &name);
+            let cloned = ensure_clone(runner, origin, &dest)?;
+            // As git names it, links resolved.
+            (physical(runner, &dest)?, Some(cloned))
+        }
+    };
+    let probe = probe_repo(runner, &repo)?
+        .filter(|probe| probe.main == repo)
+        .ok_or_else(|| format!("{repo} is not a Git repository's main checkout"))?;
+    let created = create_worktree(
+        runner,
+        &NewHostWorktree {
+            repo: &repo,
+            name: &start.name,
+            branch: start.branch.as_deref(),
+            use_existing_branch: start.use_existing_branch,
+        },
+    )?;
+    let prepare_error = match start.prepare_script.as_deref().filter(|s| !s.trim().is_empty()) {
+        Some(script) => match run_prepare_script(runner, script, &created.path) {
+            Ok(failed) => failed,
+            Err(error) => Some(format!("The prepare script could not be run: {error}")),
+        },
+        None => None,
+    };
+    let listed = list_worktrees(runner, &repo)?;
+    Ok(StartedHostWorktree { repo, origin: probe.origin, cloned, created, listed, prepare_error })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    /// The machine's home is a scratch directory.
+    struct Scratch {
+        home: String,
+    }
+
+    impl HostRunner for Scratch {
+        fn run(
+            &self,
+            argv: &[&str],
+            cwd: Option<&str>,
+            _within: Duration,
+        ) -> Result<RunOutput, String> {
+            let (program, arguments) = argv.split_first().ok_or("Nothing to run")?;
+            let mut command = std::process::Command::new(program);
+            command
+                .args(arguments)
+                .env("HOME", &self.home)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .stdin(std::process::Stdio::null());
+            if let Some(cwd) = cwd {
+                command.current_dir(cwd);
+            }
+            let out = command.output().map_err(|error| error.to_string())?;
+            Ok(RunOutput {
+                code: out.status.code(),
+                stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+                stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            })
+        }
+    }
+
+    fn sh(runner: &Scratch, cwd: &str, line: &str) {
+        let out = runner.run(&["/bin/sh", "-c", line], Some(cwd), QUICK).unwrap();
+        assert!(out.succeeded(), "{line}: {}", out.reason());
+    }
+
+    /// A scratch home with a bare "remote" holding one commit on `main`
+    /// and a branch `topic` that only the remote has.
+    fn fixture() -> (tempfile::TempDir, Scratch, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let home = std::fs::canonicalize(dir.path()).unwrap().to_string_lossy().into_owned();
+        let runner = Scratch { home: home.clone() };
+        sh(
+            &runner,
+            &home,
+            "git init -q -b main seed && cd seed && echo one > a.txt && git add a.txt \
+             && git commit -q -m one && git branch topic \
+             && git clone -q --bare . ../remote.git",
+        );
+        let remote = format!("{home}/remote.git");
+        (dir, runner, remote)
+    }
+
+    #[test]
+    fn remotes_addresses_are_compared_whatever_their_form() {
+        for url in [
+            "git@github.com:Owner/app.git",
+            "ssh://git@github.com/Owner/app",
+            "https://github.com/Owner/app.git",
+            "https://user@GitHub.com:443/Owner/app/",
+        ] {
+            assert_eq!(normalize_remote_url(url).as_deref(), Some("github.com/Owner/app"), "{url}");
+        }
+        assert!(same_remote("git@github.com:owner/app.git", "https://github.com/Owner/App"));
+        assert!(!same_remote("git@github.com:owner/app.git", "git@github.com:owner/other.git"));
+        // A path on the machine names nothing another machine can reach.
+        assert_eq!(normalize_remote_url("/srv/git/app.git"), None);
+        assert_eq!(normalize_remote_url("file:///srv/git/app.git"), None);
+        assert!(!same_remote("/srv/git/app.git", "/srv/git/app.git"));
+        assert_eq!(clone_name("git@github.com:owner/my.app.git").as_deref(), Some("my.app"));
+        assert_eq!(clone_name("/srv/app"), None);
+    }
+
+    #[test]
+    fn a_worktree_list_is_read_without_bare_or_missing_entries() {
+        let text = "worktree /srv/app\nHEAD abc\nbranch refs/heads/main\n\n\
+                    worktree /srv/wt/fix\nHEAD def\nbranch refs/heads/fix/login\n\n\
+                    worktree /srv/wt/loose\nHEAD 123\ndetached\n\n\
+                    worktree /srv/wt/gone\nHEAD 456\nbranch refs/heads/gone\nprunable gitdir file points to non-existent location\n\n\
+                    worktree /srv/bare.git\nbare\n";
+        assert_eq!(
+            parse_worktree_list(text),
+            vec![
+                ListedHostWorktree { path: "/srv/app".into(), branch: Some("main".into()) },
+                ListedHostWorktree { path: "/srv/wt/fix".into(), branch: Some("fix/login".into()) },
+                ListedHostWorktree { path: "/srv/wt/loose".into(), branch: None },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_repository_is_cloned_once_and_found_again() {
+        let (_dir, runner, remote) = fixture();
+        let home = home_dir(&runner).unwrap();
+        // The scratch remote is a path, so give it a name both sides agree on.
+        let dest = clone_dest(&home, "app");
+        assert_eq!(dest, format!("{home}/tempest/repos/app"));
+        sh(&runner, &home, &format!("mkdir -p tempest/repos && git clone -q {remote} {dest}"));
+        sh(&runner, &dest, "git remote set-url origin git@example.com:team/app.git");
+
+        assert_eq!(ensure_clone(&runner, "https://example.com/team/app", &dest), Ok(Cloned::Found));
+        let other = ensure_clone(&runner, "https://example.com/team/other", &dest).unwrap_err();
+        assert!(other.contains("not a clone of"), "{other}");
+
+        // Nothing there: the machine clones it.
+        let fresh = clone_dest(&home, "fresh");
+        assert_eq!(ensure_clone(&runner, &remote, &fresh), Ok(Cloned::New));
+        let probe = probe_repo(&runner, &fresh).unwrap().unwrap();
+        assert_eq!(probe.main, fresh);
+        assert_eq!(probe.origin.as_deref(), Some(remote.as_str()));
+
+        // A file in the way is not replaced, and a failed clone says why.
+        sh(&runner, &home, "touch tempest/repos/blocked");
+        assert!(ensure_clone(&runner, &remote, &clone_dest(&home, "blocked")).is_err());
+        let missing =
+            ensure_clone(&runner, &format!("{home}/nowhere.git"), &clone_dest(&home, "x"));
+        assert!(missing.unwrap_err().starts_with("Cloning"));
+    }
+
+    #[test]
+    fn worktrees_are_made_listed_and_removed_as_on_this_machine() {
+        let (_dir, runner, remote) = fixture();
+        let home = home_dir(&runner).unwrap();
+        let repo = clone_dest(&home, "app");
+        assert_eq!(ensure_clone(&runner, &remote, &repo), Ok(Cloned::New));
+
+        // The remote moves on after the clone: a new branch starts from
+        // where the remote is now, not from what the clone had.
+        sh(
+            &runner,
+            &format!("{home}/seed"),
+            "echo two > b.txt && git add b.txt && git commit -q -m two && git push -q ../remote.git main",
+        );
+
+        let made = create_worktree(
+            &runner,
+            &NewHostWorktree {
+                repo: &repo,
+                name: "feature",
+                branch: None,
+                use_existing_branch: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(made.path, format!("{home}/tempest/worktrees/repos-app/feature"));
+        assert_eq!(made.branch, "feature");
+        assert_eq!(made.base.as_deref(), Some("origin/main"));
+        assert!(made.warnings.is_empty(), "{:?}", made.warnings);
+        assert!(Path::new(&made.path).join("b.txt").exists());
+
+        // A branch only the remote has is checked out by its name.
+        let topic = create_worktree(
+            &runner,
+            &NewHostWorktree {
+                repo: &repo,
+                name: "review",
+                branch: Some("topic"),
+                use_existing_branch: true,
+            },
+        )
+        .unwrap();
+        assert_eq!((topic.branch.as_str(), topic.base), ("topic", None));
+
+        // The same name twice, or a bad one, is refused before git runs.
+        let again = create_worktree(
+            &runner,
+            &NewHostWorktree {
+                repo: &repo,
+                name: "feature",
+                branch: None,
+                use_existing_branch: false,
+            },
+        );
+        assert!(again.unwrap_err().contains("already something"));
+        for name in ["", "a/b", "-x", "a b"] {
+            let bad =
+                NewHostWorktree { repo: &repo, name, branch: None, use_existing_branch: false };
+            assert!(create_worktree(&runner, &bad).is_err(), "{name:?}");
+        }
+
+        let listed = list_worktrees(&runner, &repo).unwrap();
+        let names: Vec<(&str, Option<&str>)> =
+            listed.iter().map(|w| (w.path.as_str(), w.branch.as_deref())).collect();
+        assert_eq!(
+            names,
+            vec![
+                (repo.as_str(), Some("main")),
+                (made.path.as_str(), Some("feature")),
+                (topic.path.as_str(), Some("topic")),
+            ]
+        );
+
+        // From inside a worktree, the repository is still the main checkout.
+        let probe = probe_repo(&runner, &made.path).unwrap().unwrap();
+        assert_eq!(
+            (probe.main.as_str(), probe.toplevel.as_str()),
+            (repo.as_str(), made.path.as_str())
+        );
+        assert_eq!(probe_repo(&runner, &home).unwrap(), None);
+
+        // Uncommitted work stops a removal unless it is forced.
+        sh(&runner, &made.path, "echo draft > c.txt");
+        assert_eq!(uncommitted_count(&runner, &made.path), Ok(1));
+        assert!(remove_worktree(&runner, &repo, &made.path, false, Some("feature")).is_err());
+        assert!(Path::new(&made.path).exists());
+        assert_eq!(remove_worktree(&runner, &repo, &made.path, true, Some("feature")), Ok(None));
+        assert!(!Path::new(&made.path).exists());
+        let branches = git_ok(&runner, &repo, &["branch", "--list", "feature"], QUICK).unwrap();
+        assert!(branches.trim().is_empty());
+
+        // Never the main checkout, and never a folder that is not a worktree.
+        assert!(remove_worktree(&runner, &repo, &repo, true, None).is_err());
+        assert!(remove_worktree(&runner, &repo, &home, true, None).is_err());
+    }
+
+    #[test]
+    fn a_remote_that_cannot_be_fetched_is_a_warning() {
+        let (_dir, runner, remote) = fixture();
+        let home = home_dir(&runner).unwrap();
+        let repo = clone_dest(&home, "app");
+        ensure_clone(&runner, &remote, &repo).unwrap();
+        sh(&runner, &home, "mv remote.git elsewhere.git");
+        let made = create_worktree(
+            &runner,
+            &NewHostWorktree {
+                repo: &repo,
+                name: "offline",
+                branch: None,
+                use_existing_branch: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(made.warnings.len(), 1);
+        assert!(Path::new(&made.path).join("a.txt").exists());
+    }
+
+    #[test]
+    fn a_prepare_script_runs_in_the_worktree_and_its_failure_is_told() {
+        let (_dir, runner, remote) = fixture();
+        let home = home_dir(&runner).unwrap();
+        let repo = clone_dest(&home, "app");
+        ensure_clone(&runner, &remote, &repo).unwrap();
+        assert_eq!(run_prepare_script(&runner, "pwd > prepared.txt", &repo), Ok(None));
+        let wrote = std::fs::read_to_string(Path::new(&repo).join("prepared.txt")).unwrap();
+        assert_eq!(wrote.trim(), repo);
+        let failed = run_prepare_script(&runner, "echo no; exit 3", &repo).unwrap().unwrap();
+        assert!(failed.contains("exit 3") && failed.contains("no"), "{failed}");
+    }
+
+    #[test]
+    fn a_worktree_is_started_where_the_repository_is_not_yet() {
+        let (_dir, runner, _remote) = fixture();
+        let home = home_dir(&runner).unwrap();
+        // A remote with an address both machines would know it by.
+        sh(&runner, &home, "mkdir -p srv && mv remote.git srv/app.git");
+        let origin = format!("file://{home}/srv/app.git");
+        // (file:// names nothing another machine can reach, so it is refused.)
+        let refused = start_worktree(
+            &runner,
+            &StartHostWorktree { origin: Some(origin), name: "one".into(), ..Default::default() },
+        );
+        assert!(refused.unwrap_err().contains("could clone from"));
+        let none = start_worktree(
+            &runner,
+            &StartHostWorktree { name: "one".into(), ..Default::default() },
+        );
+        assert!(none.unwrap_err().contains("no remote"));
+
+        // Known repository: no clone, the prepare script runs in the worktree.
+        let repo = clone_dest(&home, "app");
+        ensure_clone(&runner, &format!("{home}/srv/app.git"), &repo).unwrap();
+        let started = start_worktree(
+            &runner,
+            &StartHostWorktree {
+                repo: Some(repo.clone()),
+                name: "one".into(),
+                prepare_script: Some("echo ready > ready.txt".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(started.cloned, None);
+        assert_eq!(started.repo, repo);
+        assert_eq!(started.prepare_error, None);
+        assert!(Path::new(&started.created.path).join("ready.txt").exists());
+        assert_eq!(started.listed.len(), 2);
+
+        // A failing script leaves the worktree and says what happened.
+        let failed = start_worktree(
+            &runner,
+            &StartHostWorktree {
+                repo: Some(repo.clone()),
+                name: "two".into(),
+                prepare_script: Some("exit 9".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(failed.prepare_error.unwrap().contains("exit 9"));
+        assert!(Path::new(&failed.created.path).exists());
+
+        // A worktree is not a repository to make worktrees of.
+        let inside = start_worktree(
+            &runner,
+            &StartHostWorktree {
+                repo: Some(started.created.path.clone()),
+                name: "three".into(),
+                ..Default::default()
+            },
+        );
+        assert!(inside.unwrap_err().contains("main checkout"));
+    }
+
+    #[test]
+    fn a_home_behind_a_link_gives_the_paths_git_reports() {
+        let (dir, runner, _remote) = fixture();
+        let real = home_dir(&runner).unwrap();
+        sh(&runner, &real, "mkdir -p srv && mv remote.git srv/app.git && ln -s . linked");
+        // The account's home is a link to where it really is.
+        let linked = Scratch { home: format!("{real}/linked") };
+        sh(
+            &linked,
+            &real,
+            &format!(
+                "git config --file {real}/gitconfig url.{real}/srv/app.git.insteadOf https://example.com/team/app.git"
+            ),
+        );
+        struct WithConfig(Scratch, String);
+        impl HostRunner for WithConfig {
+            fn run(
+                &self,
+                argv: &[&str],
+                cwd: Option<&str>,
+                within: Duration,
+            ) -> Result<RunOutput, String> {
+                // The scratch runner turns the global configuration off; this
+                // one needs the rewrite of the remote's address.
+                let mut wrapped =
+                    vec!["env", "GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=include.path"];
+                let value = format!("GIT_CONFIG_VALUE_0={}", self.1);
+                wrapped.push(&value);
+                wrapped.extend_from_slice(argv);
+                self.0.run(&wrapped, cwd, within)
+            }
+        }
+        let runner = WithConfig(linked, format!("{real}/gitconfig"));
+        let started = start_worktree(
+            &runner,
+            &StartHostWorktree {
+                origin: Some("https://example.com/team/app.git".into()),
+                name: "one".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(started.cloned, Some(Cloned::New));
+        assert_eq!(started.repo, format!("{real}/tempest/repos/app"));
+        assert_eq!(started.created.path, format!("{real}/tempest/worktrees/repos-app/one"));
+        assert_eq!(started.origin.as_deref(), Some("https://example.com/team/app.git"));
+        assert!(started.listed.iter().any(|listed| listed.path == started.created.path));
+        // Asked again, the clone is found rather than made.
+        let again = start_worktree(
+            &runner,
+            &StartHostWorktree {
+                origin: Some("git@example.com:team/app.git".into()),
+                name: "two".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(again.cloned, Some(Cloned::Found));
+        drop(dir);
+    }
+}

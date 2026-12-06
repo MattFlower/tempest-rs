@@ -231,7 +231,7 @@ impl AppCore {
                 BrowserViewEvent::Changed if is_browser => {
                     let (url, label) = {
                         let view = view.read(cx);
-                        (view.url().to_owned(), view.label())
+                        (view.persisted_url(), view.label())
                     };
                     core.browser_moved(&tab_id, url, label, cx);
                 }
@@ -289,6 +289,132 @@ impl AppCore {
                     route_browser_event_to_owner(core, &tab_id, cx, move |app, window, cx| {
                         app.forget_agent_logins_for_worktree(&wt, window, cx);
                     });
+                }
+                BrowserViewEvent::HostLoopbackRequested { url, remote_port } => {
+                    let Some((worktree, _)) = core.trees_for_tab(&tab_id) else {
+                        return;
+                    };
+                    let Some((machine, _)) = tempest_core::hosts::parse_host_path(&worktree) else {
+                        return;
+                    };
+                    let machine = machine.to_owned();
+                    let parsed = tempest_core::port_forward::parse_loopback_url(url);
+                    let existing = core
+                        .port_forwards
+                        .find(&worktree, *remote_port)
+                        .or_else(|| core.port_forwards.find_by_local_port(&worktree, *remote_port))
+                        .filter(|f| {
+                            matches!(f.state, tempest_core::port_forward::ForwardState::Active)
+                        })
+                        .cloned();
+                    if let Some(fwd) = existing {
+                        let rewritten = parsed
+                            .map(|p| p.rewrite_for_forward(fwd.local_port, fwd.ipv6_bound))
+                            .unwrap_or_else(|| fwd.local_url());
+                        core.port_forwards.attach_tab(&fwd.id, &tab_id, std::time::Instant::now());
+                        let badge = super::port_forwards::forward_badge_of(&fwd);
+                        let target_view = view.clone();
+                        let tab_owned = tab_id.clone();
+                        let worktree_owned = worktree.clone();
+                        core.sync_worktree_browser_forwards(&worktree_owned, cx);
+                        route_browser_event_to_owner(core, &tab_owned, cx, move |_, window, cx| {
+                            target_view.update(cx, |v, cx| {
+                                v.clear_forward_offer(cx);
+                                v.set_forward_badge(Some(badge), cx);
+                                v.navigate_direct(&rewritten, window, cx);
+                            });
+                        });
+                    } else {
+                        let url_owned = url.clone();
+                        let port = *remote_port;
+                        let target_view = view.clone();
+                        cx.defer(move |cx| {
+                            target_view.update(cx, |v, cx| {
+                                v.show_forward_offer(machine, port, url_owned, cx);
+                            });
+                        });
+                    }
+                }
+                BrowserViewEvent::AcceptForwardOffer { url, remote_port } => {
+                    let Some((worktree, _)) = core.trees_for_tab(&tab_id) else {
+                        return;
+                    };
+                    let url_owned = url.clone();
+                    let port = *remote_port;
+                    let target_view = view.clone();
+                    let tab_owned = tab_id.clone();
+                    let rx = core.ensure_port_forward(
+                        &worktree,
+                        port,
+                        tempest_core::port_forward::ForwardInitiator::User,
+                        false,
+                        Some(&tab_id),
+                        cx,
+                    );
+                    cx.spawn(async move |this, cx| {
+                        let outcome = rx.await;
+                        let _ = this.update(cx, |core, cx| match outcome {
+                            Ok(Ok((fwd, reused))) => {
+                                let rewritten =
+                                    tempest_core::port_forward::parse_loopback_url(&url_owned)
+                                        .map(|p| {
+                                            p.rewrite_for_forward(fwd.local_port, fwd.ipv6_bound)
+                                        })
+                                        .unwrap_or_else(|| fwd.local_url());
+                                if fwd.is_remapped() {
+                                    core.notice =
+                                        Some(tempest_core::port_forward::describe_forward_action(
+                                            &fwd.machine,
+                                            fwd.remote_port,
+                                            fwd.local_port,
+                                            &fwd.local_url(),
+                                            reused,
+                                        ));
+                                }
+                                let badge = super::port_forwards::forward_badge_of(&fwd);
+                                let view_for_nav = target_view.clone();
+                                route_browser_event_to_owner(
+                                    core,
+                                    &tab_owned,
+                                    cx,
+                                    move |_, window, cx| {
+                                        view_for_nav.update(cx, |v, cx| {
+                                            v.clear_forward_offer(cx);
+                                            v.set_forward_badge(Some(badge), cx);
+                                            v.navigate_direct(&rewritten, window, cx);
+                                        });
+                                    },
+                                );
+                                cx.notify();
+                            }
+                            Ok(Err(err)) => {
+                                let msg = err.to_string();
+                                let view_for_err = target_view.clone();
+                                cx.defer(move |cx| {
+                                    view_for_err
+                                        .update(cx, |v, cx| v.set_forward_offer_failed(msg, cx));
+                                });
+                            }
+                            Err(_) => {
+                                let view_for_err = target_view.clone();
+                                cx.defer(move |cx| {
+                                    view_for_err.update(cx, |v, cx| {
+                                        v.set_forward_offer_failed(
+                                            "Port forward was cancelled.".to_owned(),
+                                            cx,
+                                        );
+                                    });
+                                });
+                            }
+                        });
+                    })
+                    .detach();
+                }
+                BrowserViewEvent::StopForward(forward_id) => {
+                    core.stop_port_forward(forward_id, cx);
+                }
+                BrowserViewEvent::NavigatedAwayFromForward => {
+                    core.port_forwards.detach_tab(&tab_id, std::time::Instant::now());
                 }
             }
         })
@@ -693,6 +819,7 @@ impl AppCore {
     /// or finished terminal so surviving child processes lose browser access.
     pub(super) fn revoke_terminal_browser_grant(&mut self, terminal_id: &str) {
         self.browser_tokens.retain(|_, grant| grant.terminal_id != terminal_id);
+        self.remote_browser_grants.retain(|_, grant| grant.terminal_id != terminal_id);
         self.trusted_terminal_worktrees.remove(terminal_id);
     }
 
@@ -746,8 +873,53 @@ impl AppCore {
         caller: &tempest_core::browser::protocol::BrowserCaller,
         caller_canon_path: Option<&Path>,
         peer_ancestry: &[u32],
+        remote_identity: Option<&crate::browser_server::RemoteBrowserCaller>,
     ) -> Result<ResolvedBrowserCaller, tempest_core::browser::protocol::BrowserError> {
         use tempest_core::browser::protocol::BrowserError;
+
+        if let Some(remote) = remote_identity {
+            let Some(hosted) = self.hosted.get(&remote.terminal_id) else {
+                return Err(BrowserError::forbidden(
+                    "unauthorized",
+                    "Remote terminal is no longer live.",
+                ));
+            };
+            if !tempest_term::hosted::is_remote(&hosted.address)
+                || hosted.address.split('/').next() != Some(remote.machine.as_str())
+                || hosted.worktree != remote.worktree
+                || self.host_folders.find(&remote.worktree).is_none()
+            {
+                return Err(BrowserError::forbidden(
+                    "cross_worktree_forbidden",
+                    "Remote terminal is not bound to this host worktree.",
+                ));
+            }
+            if let Some(claimed_id) = caller.agent_id.as_deref().or(caller.terminal_id.as_deref())
+                && claimed_id != remote.terminal_id
+            {
+                return Err(BrowserError::forbidden(
+                    "cross_worktree_forbidden",
+                    "Caller agent ID does not match the remote terminal.",
+                ));
+            }
+            if let Some(claimed_wt) = caller.worktree_path.as_deref()
+                && claimed_wt != remote.worktree
+                && tempest_core::hosts::parse_host_path(&remote.worktree).map(|(_, path)| path)
+                    != Some(claimed_wt)
+            {
+                return Err(BrowserError::forbidden(
+                    "cross_worktree_forbidden",
+                    "Agents may only access browser tabs in their own worktree.",
+                ));
+            }
+            return Ok(ResolvedBrowserCaller {
+                worktree: remote.worktree.clone(),
+                machine: Some(remote.machine.clone()),
+                agent_id: remote.agent_id.clone(),
+                terminal_id: Some(remote.terminal_id.clone()),
+                agent_label: remote.agent_label.clone(),
+            });
+        }
 
         if !peer_ancestry.is_empty()
             && let Some((tid, hosted)) = self.hosted.iter().find(|(_, h)| {
@@ -807,6 +979,7 @@ impl AppCore {
                 matches!(hosted.kind.as_str(), "claude" | "codex" | "pi" | "antigravity");
             return Ok(ResolvedBrowserCaller {
                 worktree: pinned_wt.clone(),
+                machine: None,
                 agent_id: is_agent.then(|| tid.clone()),
                 terminal_id: Some(tid.clone()),
                 agent_label,
@@ -849,6 +1022,7 @@ impl AppCore {
                 }
                 return Ok(ResolvedBrowserCaller {
                     worktree: grant.worktree.clone(),
+                    machine: None,
                     agent_id: grant.agent_id.clone(),
                     terminal_id: Some(grant.terminal_id.clone()),
                     agent_label: grant.agent_label.clone(),
@@ -871,6 +1045,7 @@ impl AppCore {
                     if let Some(worktree) = self.match_local_worktree(raw, caller_canon_path) {
                         return Ok(ResolvedBrowserCaller {
                             worktree,
+                            machine: None,
                             agent_id: None,
                             terminal_id: None,
                             agent_label: default_agent_label(caller.agent_kind.as_deref()),
@@ -1016,6 +1191,57 @@ impl AppView {
         self.add_tab(&pane_id, tab, window, cx);
     }
 
+    /// Open an address clicked in a terminal in a new browser tab. When
+    /// the window has another visible pane beside the terminal's own, open
+    /// the tab there so the terminal stays visible; otherwise open it in
+    /// front in the terminal's pane.
+    pub(super) fn open_url_from_terminal(
+        &mut self,
+        terminal_tab_id: Option<&str>,
+        url: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(path) = self.selected.clone() {
+            // Clicking a link in the Run pane while the Git/jj view covers
+            // the panes brings the panes back so the new tab is visible.
+            self.vcs_mode.remove(&path);
+        }
+        let pane_id = self
+            .current_tree(cx)
+            .and_then(|(path, tree)| {
+                if let Some(maximized) =
+                    self.maximized_panes.get(path).filter(|id| tree.find_pane(id).is_some())
+                {
+                    return Some(maximized.clone());
+                }
+                let panes = tree.all_panes();
+                if let Some(tab_id) = terminal_tab_id {
+                    let beside = panes
+                        .iter()
+                        .find(|pane| !pane.tabs.iter().any(|tab| tab.id == tab_id))
+                        .map(|pane| pane.id.clone());
+                    let same = panes
+                        .iter()
+                        .find(|pane| pane.tabs.iter().any(|tab| tab.id == tab_id))
+                        .map(|pane| pane.id.clone());
+                    beside.or(same)
+                } else {
+                    None
+                }
+            })
+            .or_else(|| self.current_pane(cx).map(|pane| pane.id.clone()));
+        let Some(pane_id) = pane_id else {
+            if !url.is_empty() {
+                cx.open_url(url);
+            }
+            return;
+        };
+        let mut tab = PaneTab::new(PaneTabKind::Browser, "Browser");
+        tab.browser_url = Some(url.to_owned());
+        self.add_tab(&pane_id, tab, window, cx);
+    }
+
     /// Open an address in a new browser tab beside `tab_id` (in its pane,
     /// falling back to the pane in front).
     fn open_url_in_pane_of(
@@ -1103,6 +1329,7 @@ impl AppView {
                 .map(|(_, view)| view.clone())
                 .collect();
             core.browsers.retain(|tab_id, _| open.contains(tab_id));
+            core.on_browser_tabs_synced(&open, std::time::Instant::now());
             closed
         });
         for view in closed {
@@ -1149,6 +1376,14 @@ impl AppView {
                     core.paths.browser_captures_dir(),
                 )
             };
+            let host_machine = self
+                .selected
+                .as_deref()
+                .and_then(tempest_core::hosts::parse_host_path)
+                .map(|(m, _)| m.to_owned());
+            let mut deferred_host_offer: Option<(String, u16, String)> = None;
+            let mut deferred_active_url: Option<String> = None;
+            let mut initial_badge: Option<crate::browser_view::ForwardBadge> = None;
             let view = match (tab.kind, &tab.markdown_file_path, &tab.image_file_path) {
                 (PaneTabKind::MarkdownViewer, Some(file), _) => {
                     let file = PathBuf::from(file);
@@ -1176,11 +1411,74 @@ impl AppView {
                             let control = tempest_core::browser::control::ControlState::Revoked {
                                 worktree: wt.clone(),
                             };
-                            cx.new(|cx| {
-                                BrowserView::new_agent(&url, control, automation, wt, window, cx)
-                            })
+                            if let (Some(machine), Some(parsed)) = (
+                                host_machine.as_ref(),
+                                tempest_core::port_forward::parse_loopback_url(&url),
+                            ) {
+                                // Never load a persisted loopback URL immediately on a
+                                // restored host agent tab (the old local port may now belong
+                                // to an unrelated Mac service); open blank and offer Forward & Open.
+                                deferred_host_offer =
+                                    Some((machine.clone(), parsed.port, url.clone()));
+                                cx.new(|cx| {
+                                    BrowserView::new_agent("", control, automation, wt, window, cx)
+                                })
+                            } else {
+                                cx.new(|cx| {
+                                    BrowserView::new_agent(
+                                        &url, control, automation, wt, window, cx,
+                                    )
+                                })
+                            }
                         }
-                        None => cx.new(|cx| BrowserView::new(&url, window, cx)),
+                        None => {
+                            if let (Some(machine), Some(wt), Some(parsed)) = (
+                                host_machine.as_ref(),
+                                self.selected.as_deref(),
+                                tempest_core::port_forward::parse_loopback_url(&url),
+                            ) {
+                                // Persisted URLs store the logical remote port, never a
+                                // remapped Mac local port: look up ONLY by attached tab id
+                                // or remote port (never by local port).
+                                let existing = self.core.update(cx, |core, _| {
+                                    let fwd = core
+                                        .port_forwards
+                                        .find_for_tab(&tab.id)
+                                        .or_else(|| core.port_forwards.find(wt, parsed.port))
+                                        .filter(|f| {
+                                            matches!(
+                                                f.state,
+                                                tempest_core::port_forward::ForwardState::Active
+                                            )
+                                        })
+                                        .cloned()?;
+                                    core.port_forwards.attach_tab(
+                                        &fwd.id,
+                                        &tab.id,
+                                        std::time::Instant::now(),
+                                    );
+                                    Some(fwd)
+                                });
+                                if let Some(fwd) = existing {
+                                    initial_badge =
+                                        Some(super::port_forwards::forward_badge_of(&fwd));
+                                    deferred_active_url = Some(
+                                        parsed.rewrite_for_forward(fwd.local_port, fwd.ipv6_bound),
+                                    );
+                                    // Construct blank first so loopback confinement rules
+                                    // are installed BEFORE navigating to the forwarded URL.
+                                    cx.new(|cx| BrowserView::new("", window, cx))
+                                } else {
+                                    // Do not hit this Mac's localhost on a restored or opened
+                                    // host-worktree tab; offer to forward from the host instead.
+                                    deferred_host_offer =
+                                        Some((machine.clone(), parsed.port, url.clone()));
+                                    cx.new(|cx| BrowserView::new("", window, cx))
+                                }
+                            } else {
+                                cx.new(|cx| BrowserView::new(&url, window, cx))
+                            }
+                        }
                     }
                 }
             };
@@ -1190,7 +1488,35 @@ impl AppView {
             }
             view.update(cx, |view, cx| view.set_downloads(downloads, cx));
             if is_browser {
-                view.update(cx, |view, _| view.set_captures_dir(captures_dir));
+                view.update(cx, |view, cx| {
+                    view.set_captures_dir(captures_dir);
+                    if host_machine.is_some() {
+                        view.set_host_machine(host_machine.clone(), cx);
+                    }
+                    if let Some(badge) = initial_badge.take() {
+                        view.set_forward_badge(Some(badge), cx);
+                    }
+                    if let Some((machine, port, req_url)) = deferred_host_offer.take() {
+                        view.show_forward_offer(machine, port, req_url, cx);
+                    }
+                });
+                if let Some(wt) = self.selected.clone()
+                    && host_machine.is_some()
+                {
+                    let endpoints = self
+                        .core
+                        .read(cx)
+                        .port_forwards
+                        .allowed_loopback_endpoints_for_worktree(&wt);
+                    view.update(cx, |v, cx| {
+                        if v.is_confined_to_worktree() {
+                            v.set_allowed_loopback_endpoints(Some(endpoints));
+                        }
+                        if let Some(target_url) = deferred_active_url.take() {
+                            v.navigate_direct(&target_url, window, cx);
+                        }
+                    });
+                }
             }
             let tab_id = tab.id.clone();
             self.core.update(cx, |core, cx| {
@@ -1804,7 +2130,6 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         use tempest_core::browser::control::ControlStateKind;
-        use tempest_core::browser::policy::check_agent_origin;
         use tempest_core::browser::protocol::{
             BrowserError, BrowserRequest, CloseResponse, OpenResponse, TabSummary, TabsResponse,
         };
@@ -1813,6 +2138,7 @@ impl AppView {
             caller,
             caller_canon_path,
             peer_ancestry,
+            remote_identity,
             request,
             reply,
             cancelled,
@@ -1834,6 +2160,7 @@ impl AppView {
             &caller,
             caller_canon_path.as_deref(),
             &peer_ancestry,
+            remote_identity.as_ref(),
         ) {
             Ok(r) => r,
             Err(err) => {
@@ -1895,19 +2222,194 @@ impl AppView {
             }
 
             BrowserRequest::Open { url, focus, ephemeral } => {
+                // In an SSH host worktree, loopback addresses refer to the host's
+                // loopback: forward (or reuse) the port from the worktree's host
+                // and open the forwarded local address.
+                if let (Some(machine), Some(parsed)) =
+                    (resolved.machine.clone(), tempest_core::port_forward::parse_loopback_url(&url))
+                {
+                    let allows =
+                        self.core.read(cx).host_folders.allows_agent_port_forwards(&machine);
+                    if let Err(err) = tempest_core::port_forward::check_agent_forward_policy(
+                        &resolved.worktree,
+                        parsed.port,
+                        allows,
+                    ) {
+                        let _ = reply.send(Err(BrowserError::new(
+                            err.status(),
+                            err.code(),
+                            err.to_string(),
+                        )));
+                        return;
+                    }
+                    let rx = self.core.update(cx, |core, cx| {
+                        core.ensure_port_forward(
+                            &resolved.worktree,
+                            parsed.port,
+                            tempest_core::port_forward::ForwardInitiator::Agent {
+                                label: resolved.agent_label.clone(),
+                            },
+                            false,
+                            None,
+                            cx,
+                        )
+                    });
+                    let requested_url = url.clone();
+                    cx.spawn_in(window, async move |this, cx| {
+                        let fwd_res = match rx.await {
+                            Ok(Ok(pair)) => pair,
+                            Ok(Err(err)) => {
+                                let _ = reply.send(Err(BrowserError::new(
+                                    err.status(),
+                                    err.code(),
+                                    err.to_string(),
+                                )));
+                                return;
+                            }
+                            Err(_) => {
+                                let _ = reply.send(Err(BrowserError::new(
+                                    503,
+                                    "forward_cancelled",
+                                    "Port forward was cancelled.",
+                                )));
+                                return;
+                            }
+                        };
+                        let (fwd, reused) = fwd_res;
+                        let rewritten = parsed.rewrite_for_forward(fwd.local_port, fwd.ipv6_bound);
+                        let badge = super::port_forwards::forward_badge_of(&fwd);
+                        let opened = this.update_in(cx, |app, window, cx| {
+                            // Revalidate per-host opt-out after the async start finishes so
+                            // toggling agent forwards off mid-flight never opens a tab.
+                            let still_allowed = app
+                                .core
+                                .read(cx)
+                                .host_folders
+                                .allows_agent_port_forwards(&machine);
+                            if !still_allowed {
+                                return Err(BrowserError::forbidden(
+                                    "agent_port_forwards_disabled",
+                                    format!(
+                                        "Agent port forwarding is disabled for {machine} in Settings → SSH Hosts."
+                                    ),
+                                ));
+                            }
+                            let is_active = app.core.read(cx).port_forwards.get(&fwd.id).is_some_and(
+                                |f| matches!(f.state, tempest_core::port_forward::ForwardState::Active),
+                            );
+                            if !is_active {
+                                return Err(BrowserError::new(
+                                    503,
+                                    "forward_cancelled",
+                                    "Port forward stopped before the tab could open.",
+                                ));
+                            }
+                            let opened = app.open_agent_browser_tab(
+                                &resolved,
+                                &rewritten,
+                                Some(&requested_url),
+                                focus,
+                                ephemeral,
+                                window,
+                                cx,
+                            )?;
+                            app.core.update(cx, |core, cx| {
+                                core.port_forwards.attach_tab(
+                                    &fwd.id,
+                                    &opened.tab_id,
+                                    std::time::Instant::now(),
+                                );
+                                let allowed_endpoints = core
+                                    .port_forwards
+                                    .allowed_loopback_endpoints_for_worktree(&resolved.worktree);
+                                opened.view.update(cx, |v, cx| {
+                                    v.set_allowed_loopback_endpoints(Some(allowed_endpoints));
+                                    v.set_forward_badge(Some(badge), cx);
+                                });
+                                core.sync_worktree_browser_forwards(&resolved.worktree, cx);
+                            });
+                            Ok::<_, BrowserError>(opened)
+                        });
+                        let opened = match opened {
+                            Ok(Ok(o)) => o,
+                            Ok(Err(err)) => {
+                                let _ = reply.send(Err(err));
+                                return;
+                            }
+                            Err(_) => {
+                                let _ = reply.send(Err(BrowserError::new(
+                                    503,
+                                    "app_shutting_down",
+                                    "Tempest window closed while opening tab.",
+                                )));
+                                return;
+                            }
+                        };
+                        let OpenedAgentTab { tab_id, view, load_rx } = opened;
+                        if let Some(rx) = load_rx
+                            && let Err(err) = crate::browser_view::await_load_or_cancel(
+                                cx,
+                                std::time::Duration::from_secs(30),
+                                rx,
+                                &cancelled,
+                            )
+                            .await
+                        {
+                            let _ = reply.send(Err(err));
+                            return;
+                        }
+                        let note = tempest_core::port_forward::describe_forward_action(
+                            &fwd.machine,
+                            fwd.remote_port,
+                            fwd.local_port,
+                            &rewritten,
+                            reused,
+                        );
+                        let remapped = fwd.is_remapped();
+                        let forwarded = Some(tempest_core::browser::protocol::ForwardedInfo {
+                            host: fwd.machine,
+                            remote_port: fwd.remote_port,
+                            local_port: fwd.local_port,
+                            remapped,
+                            reused,
+                            requested_url,
+                            note,
+                        });
+                        let worktree_path = resolved.worktree;
+                        let resp = view.read_with(cx, |b, _| OpenResponse {
+                            tab_id: tab_id.clone(),
+                            worktree_path: worktree_path.clone(),
+                            url: b.current_url().to_owned(),
+                            title: b.current_title().to_owned(),
+                            control_state: b.control_state().kind(),
+                            forwarded,
+                        });
+                        let _ = reply.send(Ok(serde_json::to_value(resp).unwrap_or_default()));
+                    })
+                    .detach();
+                    return;
+                }
+
                 let empty_grants = std::collections::BTreeSet::new();
+                let loopback_scope = resolved.machine.as_ref().map(|_| {
+                    self.core
+                        .read(cx)
+                        .port_forwards
+                        .allowed_loopback_endpoints_for_worktree(&resolved.worktree)
+                });
                 if let tempest_core::browser::policy::OriginDecision::Denied { reason } =
-                    check_agent_origin(
+                    tempest_core::browser::policy::check_agent_origin_with_loopback_scope(
                         &url,
                         &empty_grants,
                         self.core.read(cx).config.browser_automation.as_ref(),
+                        loopback_scope.as_deref(),
                     )
                 {
                     let _ = reply.send(Err(BrowserError::forbidden("origin_not_allowed", reason)));
                     return;
                 }
                 let opened = match self
-                    .open_agent_browser_tab(&resolved, &url, focus, ephemeral, window, cx)
+                    .open_agent_browser_tab(&resolved, &url, None, focus, ephemeral, window, cx)
                 {
                     Ok(v) => v,
                     Err(err) => {
@@ -1936,6 +2438,7 @@ impl AppView {
                         url: b.current_url().to_owned(),
                         title: b.current_title().to_owned(),
                         control_state: b.control_state().kind(),
+                        forwarded: None,
                     });
                     let _ = reply.send(Ok(serde_json::to_value(resp).unwrap_or_default()));
                 })
@@ -1952,6 +2455,147 @@ impl AppView {
                         }
                     };
                 let dispatch_epoch = view.read(cx).control_epoch();
+                if let (Some(machine), tempest_core::browser::protocol::NavigateTarget::Url { url }) =
+                    (resolved.machine.clone(), &target)
+                    && let Some(parsed) = tempest_core::port_forward::parse_loopback_url(url)
+                {
+                    let allows =
+                        self.core.read(cx).host_folders.allows_agent_port_forwards(&machine);
+                    if let Err(err) = tempest_core::port_forward::check_agent_forward_policy(
+                        &resolved.worktree,
+                        parsed.port,
+                        allows,
+                    ) {
+                        let _ = reply.send(Err(BrowserError::new(
+                            err.status(),
+                            err.code(),
+                            err.to_string(),
+                        )));
+                        return;
+                    }
+                    let requested_url = url.clone();
+                    let rx = self.core.update(cx, |core, cx| {
+                        core.ensure_port_forward(
+                            &resolved.worktree,
+                            parsed.port,
+                            tempest_core::port_forward::ForwardInitiator::Agent {
+                                label: resolved.agent_label.clone(),
+                            },
+                            false,
+                            Some(&tab_id),
+                            cx,
+                        )
+                    });
+                    cx.spawn_in(window, async move |this, cx| {
+                        let (fwd, reused) = match rx.await {
+                            Ok(Ok(pair)) => pair,
+                            Ok(Err(err)) => {
+                                let _ = reply.send(Err(BrowserError::new(
+                                    err.status(),
+                                    err.code(),
+                                    err.to_string(),
+                                )));
+                                return;
+                            }
+                            Err(_) => {
+                                let _ = reply.send(Err(BrowserError::new(
+                                    503,
+                                    "forward_cancelled",
+                                    "Port forward was cancelled.",
+                                )));
+                                return;
+                            }
+                        };
+                        let rewritten = parsed.rewrite_for_forward(fwd.local_port, fwd.ipv6_bound);
+                        let badge = super::port_forwards::forward_badge_of(&fwd);
+                        let gate_check = this.update(cx, |app, cx| {
+                            if !app.core.read(cx).host_folders.allows_agent_port_forwards(&machine)
+                            {
+                                return Err(BrowserError::forbidden(
+                                    "agent_port_forwards_disabled",
+                                    format!(
+                                        "Agent port forwarding is disabled for {machine} in Settings → SSH Hosts."
+                                    ),
+                                ));
+                            }
+                            let is_active = app.core.read(cx).port_forwards.get(&fwd.id).is_some_and(
+                                |f| matches!(f.state, tempest_core::port_forward::ForwardState::Active),
+                            );
+                            if !is_active {
+                                return Err(BrowserError::new(
+                                    503,
+                                    "forward_cancelled",
+                                    "Port forward stopped before navigation could start.",
+                                ));
+                            }
+                            app.core.update(cx, |core, cx| {
+                                core.port_forwards.attach_tab(
+                                    &fwd.id,
+                                    &tab_id,
+                                    std::time::Instant::now(),
+                                );
+                                let allowed_endpoints = core
+                                    .port_forwards
+                                    .allowed_loopback_endpoints_for_worktree(&resolved.worktree);
+                                view.update(cx, |v, cx| {
+                                    v.set_allowed_loopback_endpoints(Some(allowed_endpoints));
+                                    v.set_forward_badge(Some(badge), cx);
+                                });
+                                core.sync_worktree_browser_forwards(&resolved.worktree, cx);
+                            });
+                            Ok(())
+                        });
+                        match gate_check {
+                            Ok(Ok(())) => {}
+                            Ok(Err(err)) => {
+                                let _ = reply.send(Err(err));
+                                return;
+                            }
+                            Err(_) => {
+                                let _ = reply.send(Err(BrowserError::new(
+                                    503,
+                                    "window_closed",
+                                    "Window closed before navigation could start.",
+                                )));
+                                return;
+                            }
+                        }
+                        let res = crate::browser_view::run_agent_navigate(
+                            view,
+                            tab_id,
+                            tempest_core::browser::protocol::NavigateTarget::Url {
+                                url: rewritten.clone(),
+                            },
+                            dispatch_epoch,
+                            cancelled,
+                            cx,
+                        )
+                        .await
+                        .map(|mut resp| {
+                            let note = tempest_core::port_forward::describe_forward_action(
+                                &fwd.machine,
+                                fwd.remote_port,
+                                fwd.local_port,
+                                &rewritten,
+                                reused,
+                            );
+                            let remapped = fwd.is_remapped();
+                            resp.forwarded = Some(tempest_core::browser::protocol::ForwardedInfo {
+                                host: fwd.machine,
+                                remote_port: fwd.remote_port,
+                                local_port: fwd.local_port,
+                                remapped,
+                                reused,
+                                requested_url,
+                                note,
+                            });
+                            serde_json::to_value(resp).unwrap_or_default()
+                        });
+                        let _ = reply.send(res);
+                    })
+                    .detach();
+                    return;
+                }
                 cx.spawn_in(window, async move |_, cx| {
                     let res = crate::browser_view::run_agent_navigate(
                         view,
@@ -2313,13 +2957,134 @@ impl AppView {
                 let resp = CloseResponse { tab_id, closed: true };
                 let _ = reply.send(Ok(serde_json::to_value(resp).unwrap_or_default()));
             }
+
+            BrowserRequest::Forward { port } => {
+                let allows = resolved
+                    .machine
+                    .as_deref()
+                    .is_some_and(|m| self.core.read(cx).host_folders.allows_agent_port_forwards(m));
+                if let Err(err) = tempest_core::port_forward::check_agent_forward_policy(
+                    &resolved.worktree,
+                    port,
+                    allows,
+                ) {
+                    let _ = reply.send(Err(BrowserError::new(
+                        err.status(),
+                        err.code(),
+                        err.to_string(),
+                    )));
+                    return;
+                }
+                let rx = self.core.update(cx, |core, cx| {
+                    core.ensure_port_forward(
+                        &resolved.worktree,
+                        port,
+                        tempest_core::port_forward::ForwardInitiator::Agent {
+                            label: resolved.agent_label.clone(),
+                        },
+                        true,
+                        None,
+                        cx,
+                    )
+                });
+                cx.spawn_in(window, async move |_, _| {
+                    let out = match rx.await {
+                        Ok(Ok((fwd, reused))) => {
+                            let summary = super::port_forwards::port_forward_summary(&fwd);
+                            let note = tempest_core::port_forward::describe_forward_action(
+                                &fwd.machine,
+                                fwd.remote_port,
+                                fwd.local_port,
+                                &summary.local_url,
+                                reused,
+                            );
+                            Ok(serde_json::to_value(
+                                tempest_core::browser::protocol::ForwardResponse {
+                                    forward: summary,
+                                    reused,
+                                    note,
+                                },
+                            )
+                            .unwrap_or_default())
+                        }
+                        Ok(Err(err)) => {
+                            Err(BrowserError::new(err.status(), err.code(), err.to_string()))
+                        }
+                        Err(_) => Err(BrowserError::new(
+                            503,
+                            "forward_cancelled",
+                            "Port forward was cancelled.",
+                        )),
+                    };
+                    let _ = reply.send(out);
+                })
+                .detach();
+            }
+
+            BrowserRequest::Forwards {} => {
+                let forwards: Vec<_> = self
+                    .core
+                    .read(cx)
+                    .port_forwards
+                    .for_worktree(&resolved.worktree)
+                    .map(super::port_forwards::port_forward_summary)
+                    .collect();
+                let resp = tempest_core::browser::protocol::ForwardsResponse {
+                    worktree_path: resolved.worktree,
+                    host: resolved.machine,
+                    forwards,
+                };
+                let _ = reply.send(Ok(serde_json::to_value(resp).unwrap_or_default()));
+            }
+
+            BrowserRequest::Unforward { port } => {
+                let Some(_machine) = resolved.machine else {
+                    let err = tempest_core::port_forward::AgentForwardError::NotHostWorktree;
+                    let _ = reply.send(Err(BrowserError::new(
+                        err.status(),
+                        err.code(),
+                        err.to_string(),
+                    )));
+                    return;
+                };
+                let found_id = self
+                    .core
+                    .read(cx)
+                    .port_forwards
+                    .find(&resolved.worktree, port)
+                    .map(|f| f.id.clone());
+                let Some(id) = found_id else {
+                    let _ = reply.send(Err(BrowserError::not_found(
+                        "forward_not_found",
+                        format!("No active port forward for host port {port} in this worktree."),
+                    )));
+                    return;
+                };
+                let stopped = self.core.update(cx, |core, cx| core.stop_port_forward(&id, cx));
+                let Some(fwd) = stopped else {
+                    let _ = reply.send(Err(BrowserError::not_found(
+                        "forward_not_found",
+                        format!("No active port forward for host port {port} in this worktree."),
+                    )));
+                    return;
+                };
+                let resp = tempest_core::browser::protocol::UnforwardResponse {
+                    host: fwd.machine,
+                    remote_port: fwd.remote_port,
+                    local_port: fwd.local_port,
+                    stopped: true,
+                };
+                let _ = reply.send(Ok(serde_json::to_value(resp).unwrap_or_default()));
+            }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn open_agent_browser_tab(
         &mut self,
         caller: &ResolvedBrowserCaller,
         url: &str,
+        persisted_url_override: Option<&str>,
         focus: bool,
         ephemeral: bool,
         window: &mut Window,
@@ -2328,59 +3093,69 @@ impl AppView {
         use tempest_core::browser::control::ControlState;
         use tempest_core::browser::protocol::BrowserError;
 
-        let (tab_id, automation, repo_path, bookmarks_dir, downloads, captures_dir) =
-            self.core.update(cx, |core, cx| {
-                let Some(tree) = core.trees.get(&caller.worktree).cloned() else {
-                    return Err(BrowserError::forbidden(
-                        "worktree_not_found",
-                        format!("Worktree '{}' is not open in Tempest.", caller.worktree),
-                    ));
-                };
+        let persisted_url = persisted_url_override.unwrap_or(url);
+        let (
+            tab_id,
+            automation,
+            repo_path,
+            bookmarks_dir,
+            downloads,
+            captures_dir,
+            allowed_endpoints,
+        ) = self.core.update(cx, |core, cx| {
+            let Some(tree) = core.trees.get(&caller.worktree).cloned() else {
+                return Err(BrowserError::forbidden(
+                    "worktree_not_found",
+                    format!("Worktree '{}' is not open in Tempest.", caller.worktree),
+                ));
+            };
 
-                let panes = tree.all_panes();
-                let beside = caller.terminal_id.as_deref().and_then(|tid| {
-                    panes
-                        .iter()
-                        .find(|p| !p.tabs.iter().any(|t| t.terminal_id.as_deref() == Some(tid)))
-                });
-                let Some(target_pane) = beside.or_else(|| panes.first()) else {
-                    return Err(BrowserError::new(500, "no_pane", "Worktree has no panes."));
-                };
-                let pane_id = target_pane.id.clone();
-                let show_in_front = beside.is_some() || focus;
+            let panes = tree.all_panes();
+            let beside = caller.terminal_id.as_deref().and_then(|tid| {
+                panes.iter().find(|p| !p.tabs.iter().any(|t| t.terminal_id.as_deref() == Some(tid)))
+            });
+            let Some(target_pane) = beside.or_else(|| panes.first()) else {
+                return Err(BrowserError::new(500, "no_pane", "Worktree has no panes."));
+            };
+            let pane_id = target_pane.id.clone();
+            let show_in_front = beside.is_some() || focus;
 
-                let mut tab = PaneTab::new(PaneTabKind::Browser, "Agent Browser");
-                tab.browser_url = Some(url.to_owned());
-                tab.browser_isolated = Some(true);
-                tab.browser_ephemeral = ephemeral;
-                let tab_id = tab.id.clone();
+            let mut tab = PaneTab::new(PaneTabKind::Browser, "Agent Browser");
+            tab.browser_url = Some(persisted_url.to_owned());
+            tab.browser_isolated = Some(true);
+            tab.browser_ephemeral = ephemeral;
+            let tab_id = tab.id.clone();
 
-                let updated = tree.updating_pane(&pane_id, &|pane| {
-                    let mut pane = pane.clone();
-                    pane.tabs.push(tab.clone());
-                    if show_in_front {
-                        pane.selected_tab_id = Some(tab.id.clone());
-                    }
-                    pane
-                });
-                core.trees.insert(caller.worktree.clone(), updated);
-                core.save_tree(&caller.worktree, cx);
+            let updated = tree.updating_pane(&pane_id, &|pane| {
+                let mut pane = pane.clone();
+                pane.tabs.push(tab.clone());
+                if show_in_front {
+                    pane.selected_tab_id = Some(tab.id.clone());
+                }
+                pane
+            });
+            core.trees.insert(caller.worktree.clone(), updated);
+            core.save_tree(&caller.worktree, cx);
 
-                let repo_path = core
-                    .worktrees
-                    .values()
-                    .flatten()
-                    .find(|w| w.path == caller.worktree)
-                    .map(|w| w.repo_path.clone());
-                Ok((
-                    tab_id,
-                    core.config.browser_automation.clone(),
-                    repo_path,
-                    core.paths.bookmarks_dir(),
-                    core.browser_downloads.clone(),
-                    core.paths.browser_captures_dir(),
-                ))
-            })?;
+            let repo_path = core
+                .worktrees
+                .values()
+                .flatten()
+                .find(|w| w.path == caller.worktree)
+                .map(|w| w.repo_path.clone());
+            let allowed_endpoints = caller.machine.as_ref().map(|_| {
+                core.port_forwards.allowed_loopback_endpoints_for_worktree(&caller.worktree)
+            });
+            Ok((
+                tab_id,
+                core.config.browser_automation.clone(),
+                repo_path,
+                core.paths.bookmarks_dir(),
+                core.browser_downloads.clone(),
+                core.paths.browser_captures_dir(),
+                allowed_endpoints,
+            ))
+        })?;
 
         let control = ControlState::agent_driving(
             caller.agent_id.clone(),
@@ -2389,8 +3164,22 @@ impl AppView {
             ephemeral,
         );
         let wt_path = caller.worktree.clone();
-        let view =
-            cx.new(|cx| BrowserView::new_agent(url, control, automation, wt_path, window, cx));
+        // On SSH host worktrees, install the confirmed active loopback scope
+        // BEFORE initiating navigation so WebKit's `NavigationGate` and
+        // `WKContentRuleList` allow the forwarded endpoint while confining all others.
+        let view = if let Some(endpoints) = allowed_endpoints {
+            let v =
+                cx.new(|cx| BrowserView::new_agent("", control, automation, wt_path, window, cx));
+            v.update(cx, |b, cx| {
+                b.set_allowed_loopback_endpoints(Some(endpoints));
+                if !url.is_empty() {
+                    b.navigate_direct(url, window, cx);
+                }
+            });
+            v
+        } else {
+            cx.new(|cx| BrowserView::new_agent(url, control, automation, wt_path, window, cx))
+        };
 
         if let Some(repo_path) = repo_path {
             view.update(cx, |v, cx| v.set_bookmark_store(bookmarks_dir, repo_path, cx));
@@ -2432,9 +3221,14 @@ struct OpenedAgentTab {
 
 struct ResolvedBrowserCaller {
     worktree: String,
+    machine: Option<String>,
     agent_id: Option<String>,
     terminal_id: Option<String>,
     agent_label: String,
+}
+
+pub(super) fn default_agent_label_for(kind: &str) -> String {
+    default_agent_label(Some(kind))
 }
 
 fn default_agent_label(kind: Option<&str>) -> String {
@@ -3983,6 +4777,7 @@ mod tests {
                     caller,
                     caller_canon_path: None,
                     peer_ancestry,
+                    remote_identity: None,
                     request,
                     reply: tx,
                     cancelled,
@@ -4429,6 +5224,7 @@ mod tests {
                     caller: caller.clone(),
                     caller_canon_path: None,
                     peer_ancestry: Vec::new(),
+                    remote_identity: None,
                     request: BrowserRequest::RequestUser {
                         tab_id: tab_id.clone(),
                         reason: "Log in to staging".into(),
@@ -4734,6 +5530,7 @@ mod tests {
                     caller: caller.clone(),
                     caller_canon_path: None,
                     peer_ancestry: vec![55105, 55100],
+                    remote_identity: None,
                     request: BrowserRequest::RequestUser {
                         tab_id: tab_id.clone(),
                         reason: "Sign in".into(),
@@ -4983,5 +5780,151 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(post_restart_stranger.code, "unauthorized");
+    }
+
+    #[gpui_kit::test]
+    fn clicking_terminal_url_opens_browser_tab_in_single_split_maximized_and_run_panes(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::app_view::test_support::app_on_repo;
+        use crate::terminal_view::TerminalViewEvent;
+        use tempest_core::pane::PaneNode;
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let worktree = scratch.worktree.clone();
+
+        // 1. Single pane: clicking a URL in the terminal opens a Browser tab in
+        // front in that pane (not hidden in the background with an agent notice).
+        let (pane1_id, term_id) = view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            let tree = core.trees.get(&worktree).expect("worktree tree");
+            let pane = tree.all_panes()[0];
+            let tab = pane.selected_tab().expect("initial shell tab");
+            (pane.id.clone(), tab.terminal_id.clone().expect("terminal id"))
+        });
+
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| {
+                core.on_terminal_event(
+                    &worktree,
+                    &term_id,
+                    &TerminalViewEvent::OpenUrl {
+                        url: "https://example.com/single".into(),
+                        in_pane: true,
+                    },
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            assert!(core.notice.is_none(), "should not show agent-page background notice");
+            let tree = core.trees.get(&worktree).unwrap();
+            let pane = tree.find_pane(&pane1_id).unwrap();
+            let selected = pane.selected_tab().expect("selected tab");
+            assert_eq!(selected.kind, PaneTabKind::Browser);
+            assert_eq!(selected.label, "Browser");
+            assert_eq!(selected.browser_url.as_deref(), Some("https://example.com/single"));
+        });
+
+        // 2. Split panes: clicking a URL in pane1 opens the Browser tab in front
+        // in the sibling pane so the terminal stays visible beside it.
+        let pane2 =
+            tempest_core::pane::Pane::new(Some(PaneTab::new(PaneTabKind::Shell, "Shell 2")));
+        let pane2_id = pane2.id.clone();
+        view.update_in(cx, |app, window, cx| {
+            let tree = app.core.read(cx).trees.get(&worktree).unwrap().clone();
+            let split = PaneNode::Split {
+                id: "split-url-test".into(),
+                children: vec![tree, PaneNode::Leaf(pane2)],
+                ratios: vec![0.5, 0.5],
+            };
+            app.set_tree(split, window, cx);
+        });
+        cx.run_until_parked();
+
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| {
+                core.on_terminal_event(
+                    &worktree,
+                    &term_id,
+                    &TerminalViewEvent::OpenUrl {
+                        url: "https://example.com/split".into(),
+                        in_pane: true,
+                    },
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            let tree = core.trees.get(&worktree).unwrap();
+            let second = tree.find_pane(&pane2_id).unwrap();
+            let selected = second.selected_tab().expect("selected tab in sibling pane");
+            assert_eq!(selected.kind, PaneTabKind::Browser);
+            assert_eq!(selected.browser_url.as_deref(), Some("https://example.com/split"));
+        });
+
+        // 3. Maximized terminal pane: clicking a URL opens the Browser tab in
+        // front in the maximized pane rather than in the hidden sibling pane.
+        view.update(cx, |app, _| {
+            app.maximized_panes.insert(worktree.clone(), pane1_id.clone());
+        });
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| {
+                core.on_terminal_event(
+                    &worktree,
+                    &term_id,
+                    &TerminalViewEvent::OpenUrl {
+                        url: "https://example.com/maximized".into(),
+                        in_pane: true,
+                    },
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            let tree = core.trees.get(&worktree).unwrap();
+            let first = tree.find_pane(&pane1_id).unwrap();
+            let selected = first.selected_tab().expect("selected tab in maximized pane");
+            assert_eq!(selected.kind, PaneTabKind::Browser);
+            assert_eq!(selected.browser_url.as_deref(), Some("https://example.com/maximized"));
+        });
+
+        // 4. Run pane (even while VCS view covers panes): opens a Browser tab
+        // in front and brings the panes back.
+        view.update(cx, |app, _| {
+            app.maximized_panes.remove(&worktree);
+            app.vcs_mode.insert(worktree.clone());
+        });
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| {
+                core.open_terminal_url_in_tab(&worktree, None, "https://example.com/run", cx);
+            });
+        });
+        cx.run_until_parked();
+
+        view.read_with(cx, |app, cx| {
+            assert!(
+                !app.vcs_mode.contains(&worktree),
+                "VCS overlay dismissed so browser tab is visible"
+            );
+            let core = app.core.read(cx);
+            let tree = core.trees.get(&worktree).unwrap();
+            let has_run_tab = tree.all_panes().into_iter().any(|pane| {
+                pane.selected_tab().is_some_and(|tab| {
+                    tab.kind == PaneTabKind::Browser
+                        && tab.browser_url.as_deref() == Some("https://example.com/run")
+                })
+            });
+            assert!(has_run_tab, "Run pane URL opened in a visible browser tab");
+        });
     }
 }

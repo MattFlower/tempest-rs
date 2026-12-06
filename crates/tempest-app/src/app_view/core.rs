@@ -35,7 +35,7 @@ use super::{
     AppView, Loaded, PendingScrollback, SAVE_DELAY, SCROLLBACK_LINES, SCROLLBACK_SAVE_INTERVAL,
     SIDEBAR_REFRESH, SessionWrite, agents, browser, connect_session_host, diff_comments, files,
     hosts, layout, new_worktree_tree, pr_watch, run, running_matches_worktree, tree_without_tab,
-    updates, without_code_review_tabs,
+    updates, without_pr_review_tabs,
 };
 use crate::editor_view::EditorView;
 use crate::lsp::LspNotice;
@@ -307,6 +307,9 @@ pub(crate) struct AppCore {
     pub(super) host_launch_epoch_atoms: HashMap<String, Arc<std::sync::atomic::AtomicU64>>,
     pub(super) host_probe_gen: HashMap<String, u64>,
     pub(super) pending_editor_retries: HashSet<String>,
+    /// Hosts whose repositories a window is to ask for their worktrees;
+    /// `true` to ask their plain folders whether they are repositories too.
+    pub(super) pending_host_syncs: HashMap<String, bool>,
     pub(super) prepared_epochs: HashMap<(String, String), (String, u64)>,
     pub(super) host_reattach_ready: HashSet<(String, String)>,
     pub(super) browsers: HashMap<String, Entity<crate::browser_view::BrowserView>>,
@@ -364,6 +367,51 @@ pub(crate) struct AppCore {
     pub(super) ai_panel_ratio: Option<f32>,
     pub(super) machines: Vec<tempest_hc::Machine>,
     pub(super) host_helpers: HashMap<String, hosts::HostHelperUiState>,
+    pub(super) port_forwards: tempest_core::port_forward::PortForwardTable,
+    #[allow(clippy::type_complexity)]
+    pub(super) port_forward_handles:
+        Arc<Mutex<HashMap<String, (u64, Box<dyn super::port_forwards::PortForwardHandle>)>>>,
+    pub(super) port_forward_backend: Arc<dyn super::port_forwards::PortForwardBackend>,
+    pub(super) port_forward_tracker: Arc<tempest_core::port_forward::ssh::TunnelProcessTracker>,
+    /// This Mac's ssh-agent forwarded to hosts (`agent_forwards.rs`); the
+    /// `ssh` processes are in `port_forward_tracker` too, so quitting ends them.
+    pub(super) agent_forwards: HashMap<String, super::agent_forwards::AgentForwardEntry>,
+    pub(super) agent_tunnels: super::agent_forwards::AgentTunnels,
+    pub(super) agent_forward_generation: u64,
+    pub(super) agent_forward_ssh: std::path::PathBuf,
+    /// This Mac's agent socket, in place of `SSH_AUTH_SOCK` (tests).
+    pub(super) agent_forward_local: Option<String>,
+    /// Whether the last look at herdr-core's machines answered: agent
+    /// forwards run only on what it has just said is connected.
+    pub(super) machines_verified: bool,
+    pub(super) port_forward_start_cancels:
+        HashMap<String, (u64, Arc<std::sync::atomic::AtomicBool>)>,
+    pub(super) port_forward_stopping: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>,
+    #[allow(clippy::type_complexity)]
+    pub(super) port_forward_waiters: HashMap<
+        String,
+        Vec<(
+            u64,
+            futures::channel::oneshot::Sender<
+                Result<
+                    (tempest_core::port_forward::PortForward, bool),
+                    tempest_core::port_forward::ForwardError,
+                >,
+            >,
+            bool,
+        )>,
+    >,
+    pub(super) port_forward_reconnect_attempts: HashMap<String, u32>,
+    pub(super) port_forward_grace: Duration,
+    /// Mac-minted per-terminal capabilities for remote SSH host browser RPCs,
+    /// keyed by public `grant_id`.
+    pub(super) remote_browser_grants: HashMap<String, super::port_forwards::RemoteBrowserGrant>,
+    pub(super) remote_browser_rpc_cancel:
+        HashMap<String, HashMap<String, Arc<std::sync::atomic::AtomicBool>>>,
+    /// Pending remote response/chunk doc cleanup records, retained across
+    /// transient disconnects until deleted from the exact original machine
+    /// registration (or dropped when that registration is removed/rebound).
+    pub(super) remote_browser_rpc_responses: Vec<super::port_forwards::PendingRemoteRpcCleanup>,
     pub(super) phone: super::phone::Phone,
     pub(super) core_install_declined: bool,
     pub(super) updates: updates::Updates,
@@ -574,6 +622,7 @@ impl AppCore {
             host_launch_epoch_atoms: HashMap::new(),
             host_probe_gen: HashMap::new(),
             pending_editor_retries: HashSet::new(),
+            pending_host_syncs: HashMap::new(),
             prepared_epochs: HashMap::new(),
             host_reattach_ready: HashSet::new(),
             browsers: HashMap::new(),
@@ -619,6 +668,26 @@ impl AppCore {
             ai_panel_ratio: None,
             machines: Vec::new(),
             host_helpers: HashMap::new(),
+            port_forwards: tempest_core::port_forward::PortForwardTable::new(),
+            port_forward_handles: Arc::new(Mutex::new(HashMap::new())),
+            port_forward_backend: Arc::new(super::port_forwards::SshPortForwardBackend),
+            port_forward_tracker: Arc::new(
+                tempest_core::port_forward::ssh::TunnelProcessTracker::new(),
+            ),
+            agent_forwards: HashMap::new(),
+            agent_tunnels: Default::default(),
+            agent_forward_generation: 0,
+            agent_forward_ssh: super::agent_forwards::default_ssh(),
+            agent_forward_local: None,
+            machines_verified: false,
+            port_forward_start_cancels: HashMap::new(),
+            port_forward_stopping: Arc::new(Mutex::new(Vec::new())),
+            port_forward_waiters: HashMap::new(),
+            port_forward_reconnect_attempts: HashMap::new(),
+            port_forward_grace: tempest_core::port_forward::DEFAULT_GRACE_PERIOD,
+            remote_browser_grants: HashMap::new(),
+            remote_browser_rpc_cancel: HashMap::new(),
+            remote_browser_rpc_responses: Vec::new(),
             phone: Default::default(),
             core_install_declined: false,
             updates: updates::Updates::default(),
@@ -972,17 +1041,22 @@ impl AppCore {
             .or_else(|| self.windows.first())
     }
 
-    /// Pick which window should handle an incoming `browser.sock` RPC: the
+    /// Pick which window should handle an incoming browser RPC: the
     /// window showing the caller's worktree if open, else the key window.
-    fn window_for_browser_rpc(
+    pub(super) fn window_for_browser_rpc(
         &self,
         rpc: &crate::browser_server::IncomingBrowserRpc,
     ) -> Option<&WindowRecord> {
         let candidate = rpc
-            .caller
-            .terminal_id
-            .as_deref()
-            .and_then(|id| self.trusted_terminal_worktrees.get(id).map(String::as_str))
+            .remote_identity
+            .as_ref()
+            .map(|r| r.worktree.as_str())
+            .or_else(|| {
+                rpc.caller
+                    .terminal_id
+                    .as_deref()
+                    .and_then(|id| self.trusted_terminal_worktrees.get(id).map(String::as_str))
+            })
             .or(rpc.caller.worktree_path.as_deref());
         candidate.and_then(|wt| self.window_for_worktree(wt))
     }
@@ -2030,16 +2104,42 @@ impl AppCore {
             }
             TerminalViewEvent::OpenUrl { url, in_pane: false } => cx.open_url(url),
             TerminalViewEvent::OpenUrl { url, in_pane: true } => {
-                if self.locate_terminal_in_any(worktree_path, terminal_id).is_some() {
-                    self.pages_to_show.push((
-                        worktree_path.to_owned(),
-                        terminal_id.to_owned(),
-                        url.clone(),
-                    ));
-                    cx.notify();
-                }
+                self.open_terminal_url_in_tab(worktree_path, Some(terminal_id), url, cx);
             }
         }
+    }
+
+    /// Route a URL clicked in a terminal (main pane or Run pane) to a new
+    /// browser tab in the window that owns it, falling back to the system
+    /// browser if no window can host a tab.
+    pub(super) fn open_terminal_url_in_tab(
+        &self,
+        worktree_path: &str,
+        terminal_id: Option<&str>,
+        url: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let tab_id = terminal_id.and_then(|id| {
+            self.locate_terminal_in_any(worktree_path, id).map(|(_, _, tab_id)| tab_id)
+        });
+        let target = tab_id
+            .as_deref()
+            .and_then(|id| self.window_owning_tab(id))
+            .or_else(|| self.window_for_worktree(worktree_path))
+            .or_else(|| self.active_or_first_window())
+            .map(|w| (w.handle, w.view.clone()));
+        let Some((handle, owner_view)) = target else {
+            cx.open_url(url);
+            return;
+        };
+        let url = url.to_owned();
+        cx.defer(move |cx| {
+            let _ = handle.update(cx, |_, window, cx| {
+                let _ = owner_view.update(cx, |app, cx| {
+                    app.open_url_from_terminal(tab_id.as_deref(), &url, window, cx);
+                });
+            });
+        });
     }
 
     // --- Finish loading (runs ONCE per process) ---
@@ -2124,6 +2224,7 @@ impl AppCore {
             self.watch_usage(cx);
             self.watch_subscriptions(cx);
             self.watch_machines(cx);
+            self.watch_port_forwards(cx);
             self.watch_for_updates(cx);
             self.watch_phone(cx);
         }
@@ -2367,7 +2468,9 @@ impl AppCore {
             let comments_save = this.diff_comments_for_quit();
             let stop = (this.sessions_on_quit == SessionsOnQuit::Stop).then(|| this.host.clone());
             let swap = this.update_swap_on_quit();
+            let stop_forwards = this.take_port_forwards_for_quit();
             cx.background_executor().spawn(async move {
+                let forwards_thread = std::thread::spawn(stop_forwards);
                 if let Some(swap) = swap {
                     let log = tempest_core::update::swap_log();
                     let started = log
@@ -2397,6 +2500,7 @@ impl AppCore {
                 if let Some(servers) = servers {
                     let _ = servers.join();
                 }
+                let _ = forwards_thread.join();
             })
         })
         .detach();
@@ -2505,7 +2609,7 @@ impl AppCore {
                 consumed.push(old_id.clone());
             }
         });
-        let tree = without_code_review_tabs(PaneNode::from_state(&state));
+        let tree = without_pr_review_tabs(PaneNode::from_state(&state));
         if !consumed.is_empty()
             && let Some(store) = self.scrollback_store.clone()
         {
@@ -3074,5 +3178,11 @@ impl AppCore {
         }
         self.schedule_save(cx);
         cx.notify();
+    }
+}
+
+impl Drop for AppCore {
+    fn drop(&mut self) {
+        self.kill_port_forwards_on_drop();
     }
 }

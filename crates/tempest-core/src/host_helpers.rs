@@ -35,6 +35,7 @@ pub const REMOTE_DATA_REL: &str = ".local/share/tempest";
 pub const REMOTE_BIN_REL: &str = ".local/share/tempest/bin";
 pub const REMOTE_RUNTIME_REL: &str = ".local/share/tempest/runtime";
 pub const REMOTE_MCP_PAGES_REL: &str = ".local/share/tempest/mcp-pages";
+pub const REMOTE_MESSAGES_REL: &str = ".local/share/tempest/messages";
 
 /// Override directory holding `<target>/{tempest,tempest-hook}` or
 /// `tempest-helpers-<target>.tar.gz` for local development and tests.

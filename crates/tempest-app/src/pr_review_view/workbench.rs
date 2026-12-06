@@ -1,9 +1,9 @@
-//! The PR Comprehension Workbench inside Code Review: the agent-built
+//! The PR Comprehension Workbench inside PR Review: the agent-built
 //! guide (orientation brief, guided chapters, line-anchored notes), Ask
 //! about a line or chapter, pinned answers, the one-hop "wired into" blast
 //! radius, and the post-pass critique and quiz.
 //!
-//! The pieces are drawn by `code_review_guide` and `code_review_panels`;
+//! The pieces are drawn by `pr_review_guide` and `pr_review_panels`;
 //! this module keeps their state on the view and carries out what their
 //! callbacks ask. Everything that runs an agent, `git grep` or a language
 //! server runs on a background executor.
@@ -32,15 +32,13 @@ use tempest_core::secrets::{MacKeychain, SecretStore};
 use tempest_core::time::now_ms;
 use tempest_core::types::PaneTabKind;
 
-use super::{CodeReviewEvent, CodeReviewView, InlineComposer, Page, PreparedDiff};
-use crate::code_review_guide::{
+use super::{InlineComposer, Page, PrReviewEvent, PrReviewView, PreparedDiff};
+use crate::mermaid_render;
+use crate::pr_review_guide::{
     self as guide_ui, BriefCallbacks, BriefDepth, InlineDiagram, NoteCallbacks, PostPassCallbacks,
     PostPassTab, QuizProgress,
 };
-use crate::code_review_panels::{
-    self as panels, AskCallbacks, AskStatus, AskTarget, BlastCallbacks,
-};
-use crate::mermaid_render;
+use crate::pr_review_panels::{self as panels, AskCallbacks, AskStatus, AskTarget, BlastCallbacks};
 use crate::theme;
 use crate::vcs_view::button;
 
@@ -274,7 +272,7 @@ fn agent_secrets() -> Option<MacKeychain> {
     MacKeychain::from_env().ok()
 }
 
-impl CodeReviewView {
+impl PrReviewView {
     // --- Agents ---
 
     /// Look, off the main thread, for the agents a guide can be built with.
@@ -320,6 +318,13 @@ impl CodeReviewView {
         matches!(detail.state, DetailState::Open | DetailState::Draft)
             && review::is_commit_oid(&shown.head_oid)
             && (detail.head_ref_oid.is_empty() || detail.head_ref_oid == shown.head_oid)
+    }
+
+    /// Whether the pull request is open (or a draft), so a review can be
+    /// left on it once its diff is there.
+    pub(super) fn pr_is_open(&self) -> bool {
+        matches!(&self.detail, Some(Ok(detail))
+            if matches!(detail.state, DetailState::Open | DetailState::Draft))
     }
 
     /// The head commit the shown diff (or else the details) is at.
@@ -380,7 +385,7 @@ impl CodeReviewView {
             return self.show_toast("The pull request has not loaded yet.", true, cx);
         };
         let Some(paths) = self.paths.clone() else {
-            return self.show_toast("Code Review has no data folder to keep a guide in.", true, cx);
+            return self.show_toast("PR Review has no data folder to keep a guide in.", true, cx);
         };
         let mut detail = detail.clone();
         let shown = match &self.diff {
@@ -519,20 +524,25 @@ impl CodeReviewView {
         let fallback_cwd = self.agent_cwd();
         cx.spawn(async move |this, cx| {
             for (idx, (owner, repo, number)) in candidates.into_iter().enumerate() {
-                let keep_going = this
+                // `None` stops; `Some(true)` skips one whose repository was
+                // ignored since the candidates were chosen.
+                let step = this
                     .update(cx, |this, cx| {
                         if this.workbench.prebuild_gen != gen_id
                             || this.config.pr_guide_prebuild != Some(true)
                         {
-                            return false;
+                            return None;
                         }
                         this.workbench.prebuild_progress = Some((idx + 1, total));
                         cx.notify();
-                        true
+                        Some(this.list_scope().is_ignored(&owner, &repo))
                     })
-                    .unwrap_or(false);
-                if !keep_going {
-                    break;
+                    .ok()
+                    .flatten();
+                match step {
+                    None => break,
+                    Some(true) => continue,
+                    Some(false) => {}
                 }
                 let (tools, repos, config, runner, paths, fallback_cwd) = (
                     tools.clone(),
@@ -700,7 +710,7 @@ impl CodeReviewView {
             return self.show_toast("The pull request has not loaded yet.", true, cx);
         };
         let Some(paths) = self.paths.clone() else {
-            return self.show_toast("Code Review has no data folder to keep a guide in.", true, cx);
+            return self.show_toast("PR Review has no data folder to keep a guide in.", true, cx);
         };
         let mut detail = detail.clone();
         // What is already here is used; what is not is fetched.
@@ -896,7 +906,7 @@ impl CodeReviewView {
         (groups, others)
     }
 
-    /// Show a file of the diff at a line, from anywhere in Code Review.
+    /// Show a file of the diff at a line, from anywhere in PR Review.
     /// A file the diff does not have is opened in the editor when the pull
     /// request is checked out here.
     pub(super) fn jump_to_path_line(
@@ -926,7 +936,7 @@ impl CodeReviewView {
     fn open_outside_diff(&mut self, path: &str, line: Option<usize>, cx: &mut Context<Self>) {
         match self.local_worktree_path() {
             Some(worktree) => {
-                cx.emit(CodeReviewEvent::OpenFile { worktree, path: path.to_owned(), line })
+                cx.emit(PrReviewEvent::OpenFile { worktree, path: path.to_owned(), line })
             }
             None => self.show_toast(format!("{path} is not in this pull request's diff"), true, cx),
         }
@@ -1314,6 +1324,10 @@ impl CodeReviewView {
     }
 
     /// Open the inline comment box on a line of the diff with `body` in it.
+    ///
+    /// What the reviewer has typed in the box is never thrown away: on the
+    /// same line, `body` is added after it; on another line (or a reply),
+    /// nothing is opened and the reviewer is asked to finish that first.
     fn open_comment_draft(
         &mut self,
         path: &str,
@@ -1330,9 +1344,30 @@ impl CodeReviewView {
             Some(Ok(shown)) => shown.head_oid.clone(),
             _ => return,
         };
+        let composer =
+            InlineComposer::NewLine { path: path.to_owned(), side, line: line as u64, commit_id };
+        let typed = match &self.composer {
+            Some(_) => self.inline_comment.read(cx).value().trim().to_owned(),
+            None => String::new(),
+        };
+        let text = if typed.is_empty() || typed == body.trim() {
+            Some(body)
+        } else if self.composer.as_ref() != Some(&composer) {
+            return self.show_toast(
+                "Add or cancel the comment you are writing before starting another.",
+                true,
+                cx,
+            );
+        } else if typed.contains(body.trim()) {
+            None
+        } else {
+            Some(format!("{typed}\n\n{}", body.trim()))
+        };
         if self.page != Page::Changes {
             self.show_page(Page::Changes, cx);
         }
+        // Scrolled to once the file is ready, if it is still being prepared.
+        self.pending_scroll_line = Some((index, line, Some(side)));
         if !matches!(&self.diff, Some(Ok(shown)) if shown.selected == index)
             || self.showing_orphaned
         {
@@ -1340,16 +1375,18 @@ impl CodeReviewView {
         }
         self.ensure_thread_cache();
         let item = self.item_for_line_anchor(side, line).unwrap_or(0);
-        let composer =
-            InlineComposer::NewLine { path: path.to_owned(), side, line: line as u64, commit_id };
         if self.composer.as_ref() != Some(&composer) {
             self.open_composer(composer, item, window, cx);
         }
         self.inline_comment.update(cx, |input, cx| {
-            input.set_value(body, window, cx);
+            if let Some(text) = text {
+                input.set_value(text, window, cx);
+            }
             input.focus(window, cx);
         });
         if let Some(item) = self.resolve_composer_item() {
+            self.composer_item = Some(item);
+            self.pending_scroll_line = None;
             self.diff_list
                 .scroll_to(gpui_kit::ListOffset { item_ix: item, offset_in_item: px(0.) });
         }
@@ -1360,49 +1397,151 @@ impl CodeReviewView {
 
     /// Leave a critique finding on the pull request: in a comment on its
     /// line, opened for the reviewer to edit and add to the review, or,
-    /// when the diff does not show that line, in the review's summary.
+    /// when that line cannot be commented on, in the review's summary.
+    ///
+    /// Before the diff is there, the Changes page is shown and the finding
+    /// is added once the diff has loaded.
     pub(super) fn add_critique_to_review(
         &mut self,
         finding: CritiqueFinding,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let line = match &self.diff {
-            Some(Ok(shown)) => shown
-                .files
-                .iter()
-                .find(|file| file.path == finding.path)
-                .and_then(|file| review::critique_comment_line(file, finding.line)),
-            _ => None,
-        };
-        if let Some(line) = line {
-            let path = finding.path.clone();
-            return self.open_comment_draft(
-                &path,
-                DiffSide::Right,
-                line as usize,
-                finding.comment_body(),
+        if !self.pr_is_open() {
+            return self.show_toast(
+                "Comments can be left only while the pull request is open.",
+                true,
+                cx,
+            );
+        }
+        // Built at an older head, the finding's line number is that
+        // commit's: on the diff shown it could be any other line.
+        let current_head = self.current_head_oid();
+        if let Some(guide) = self.workbench.loaded_guide()
+            && guide_ui::is_stale(guide, &current_head)
+        {
+            let old = guide.head_oid.clone();
+            return self.add_critique_to_summary(
+                &finding,
+                SummaryReason::OlderCommit(old),
                 window,
                 cx,
             );
         }
-        let mut body = finding.comment_body();
-        if let Some(place) = finding.place() {
-            body = format!("{body}\n\n(`{place}`)");
+        if !matches!(self.diff, Some(Ok(_))) {
+            self.pending_critique = Some(finding);
+            // Shown, the Changes page loads the diff (unless already loading).
+            if self.page != Page::Changes || matches!(self.diff, Some(Err(_))) {
+                self.show_page(Page::Changes, cx);
+            }
+            return cx.notify();
         }
+        if !self.can_comment_on_pr() {
+            return self.show_toast(
+                "The diff shown is not of the pull request's latest commit. Reload it and try again.",
+                true,
+                cx,
+            );
+        }
+        let target = if finding.path.trim().is_empty() {
+            Err(SummaryReason::NoFile)
+        } else if finding.line == 0 {
+            Err(SummaryReason::NoLine)
+        } else {
+            match &self.diff {
+                Some(Ok(shown)) => shown
+                    .files
+                    .iter()
+                    .find(|file| file.path == finding.path)
+                    .ok_or(SummaryReason::FileNotInDiff)
+                    .and_then(|file| {
+                        review::critique_comment_line(file, finding.line)
+                            .ok_or(SummaryReason::LineNotInDiff)
+                    }),
+                _ => Err(SummaryReason::LineNotInDiff),
+            }
+        };
+        match target {
+            Ok((side, line)) => {
+                let path = finding.path.clone();
+                self.open_comment_draft(
+                    &path,
+                    side,
+                    line as usize,
+                    finding.comment_body(),
+                    window,
+                    cx,
+                )
+            }
+            Err(why) => self.add_critique_to_summary(&finding, why, window, cx),
+        }
+    }
+
+    /// Add a critique finding to the end of the review's summary, with
+    /// where it points, unless the summary has it already.
+    fn add_critique_to_summary(
+        &mut self,
+        finding: &CritiqueFinding,
+        why: SummaryReason,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let finding_body = finding.comment_body();
         let summary = self.comment.read(cx).value().trim_end().to_string();
-        let text = if summary.is_empty() { body } else { format!("{summary}\n\n{body}") };
-        self.comment.update(cx, |input, cx| {
-            input.set_value(text, window, cx);
-            input.focus(window, cx);
-        });
+        let already = !finding_body.trim().is_empty() && summary.contains(finding_body.trim());
+        if !already {
+            let place = finding.place();
+            let note = match (&why, place) {
+                (SummaryReason::OlderCommit(head), Some(place)) => {
+                    format!("(`{place}`, in older commit {})", short_oid(head))
+                }
+                (SummaryReason::OlderCommit(head), None) => {
+                    format!("(in older commit {})", short_oid(head))
+                }
+                (_, Some(place)) => format!("(`{place}`)"),
+                (_, None) => String::new(),
+            };
+            let body =
+                if note.is_empty() { finding_body } else { format!("{finding_body}\n\n{note}") };
+            let text = if summary.is_empty() { body } else { format!("{summary}\n\n{body}") };
+            self.comment.update(cx, |input, cx| input.set_value(text, window, cx));
+        }
+        self.comment.update(cx, |input, cx| input.focus(window, cx));
         self.review_bar_open = true;
         self.feedback_open = false;
-        self.show_toast(
-            "That line is not in the diff, so the finding was added to the review's summary.",
-            false,
-            cx,
-        );
+        let toast = if already {
+            "That finding is already in the review's summary.".to_owned()
+        } else {
+            let reason = match why {
+                SummaryReason::OlderCommit(_) => {
+                    "The critique was written for an older commit".to_owned()
+                }
+                SummaryReason::NoFile => "The finding names no file".to_owned(),
+                SummaryReason::NoLine => "The finding names no line".to_owned(),
+                SummaryReason::FileNotInDiff => {
+                    format!("{} is not in the diff", finding.path.trim())
+                }
+                SummaryReason::LineNotInDiff => "That line is not in the diff".to_owned(),
+            };
+            format!("{reason}, so the finding was added to the review's summary.")
+        };
+        self.show_toast(toast, false, cx);
+    }
+
+    /// Why "Address in New Session" is disabled, or `None` when the pull
+    /// request is checked out locally and not known to be behind its head.
+    pub(super) fn address_critique_disabled_reason(
+        &self,
+    ) -> Option<guide_ui::AddressDisabledReason> {
+        let local = match &self.detail {
+            Some(Ok(detail)) => detail.local.as_ref(),
+            _ => None,
+        };
+        match local.and_then(|local| local.worktree_path.as_ref().map(|_| local.up_to_date)) {
+            None => Some(guide_ui::AddressDisabledReason::NotCheckedOut),
+            Some(Some(false)) => Some(guide_ui::AddressDisabledReason::CheckoutBehind),
+            Some(Some(true) | None) => None,
+        }
     }
 
     /// Start a new agent session in the pull request's worktree, with the
@@ -1411,20 +1550,32 @@ impl CodeReviewView {
         let (Some(worktree), Some(Ok(detail))) = (self.local_worktree_path(), &self.detail) else {
             return self.show_toast("Check out the pull request first.", true, cx);
         };
-        let prompt = review::critique_fix_prompt(detail, &finding);
+        if detail.local.as_ref().and_then(|local| local.up_to_date) == Some(false) {
+            return self.show_toast(
+                "Update this checkout to the pull request's latest commit first.",
+                true,
+                cx,
+            );
+        }
+        let stale_guide = self
+            .workbench
+            .loaded_guide()
+            .is_some_and(|guide| guide_ui::is_stale(guide, &self.current_head_oid()));
+        let prompt = review::critique_fix_prompt(detail, &finding, stale_guide);
         let kind = match self.workbench.agent() {
             ReviewAgentKind::Claude => PaneTabKind::Claude,
             ReviewAgentKind::Codex => PaneTabKind::Codex,
             ReviewAgentKind::Antigravity => PaneTabKind::Antigravity,
         };
-        cx.emit(CodeReviewEvent::AskAgent {
+        cx.emit(PrReviewEvent::AskAgent {
             worktree,
             kind,
             label: format!("PR #{} fix", detail.number),
             pr: review_sessions::pr_key(&detail.owner, &detail.repo, detail.number),
-            follow_up: review::agent_follow_up(&prompt),
+            follow_up: String::new(),
             prompt,
             fresh: true,
+            link_session: false,
         });
     }
 
@@ -1662,7 +1813,7 @@ impl CodeReviewView {
                     }),
                     on_open_diagram: Rc::new(move |title, diagram, _, cx: &mut App| {
                         let _ = view.update(cx, |_, cx| {
-                            cx.emit(CodeReviewEvent::OpenMermaid { title, diagram })
+                            cx.emit(PrReviewEvent::OpenMermaid { title, diagram })
                         });
                     }),
                 };
@@ -1987,6 +2138,7 @@ impl CodeReviewView {
         let view = self.weak_self.clone();
         let (tab_view, answer_view, interdiff_view, close_view) =
             (view.clone(), view.clone(), view.clone(), view);
+        let address_disabled = self.address_critique_disabled_reason();
         let callbacks = PostPassCallbacks {
             on_select_tab: Rc::new(move |tab, _, cx: &mut App| {
                 let _ = tab_view.update(cx, |this, cx| this.reveal_post_pass(tab, cx));
@@ -2008,19 +2160,20 @@ impl CodeReviewView {
                     cx.notify();
                 });
             }),
-            on_add_to_review: self.can_comment_on_pr().then(|| {
+            on_add_to_review: self.pr_is_open().then(|| {
                 let view = self.weak_self.clone();
                 Rc::new(move |finding, window: &mut Window, cx: &mut App| {
                     let _ = view
                         .update(cx, |this, cx| this.add_critique_to_review(finding, window, cx));
                 }) as guide_ui::CritiqueAction
             }),
-            on_address: self.local_worktree_path().is_some().then(|| {
+            on_address: address_disabled.is_none().then(|| {
                 let view = self.weak_self.clone();
                 Rc::new(move |finding, _: &mut Window, cx: &mut App| {
                     let _ = view.update(cx, |this, cx| this.address_critique(finding, cx));
                 }) as guide_ui::CritiqueAction
             }),
+            address_disabled,
             address_agent: self.workbench.agent().display_name().into(),
         };
         Some(
@@ -2043,6 +2196,22 @@ impl CodeReviewView {
                 .into_any_element(),
         )
     }
+}
+
+/// Why a critique finding goes to the review's summary rather than onto a
+/// line of the diff.
+enum SummaryReason {
+    /// The critique was written for this older head commit.
+    OlderCommit(String),
+    NoFile,
+    NoLine,
+    FileNotInDiff,
+    LineNotInDiff,
+}
+
+/// A commit's id as it is usually shown: its first seven characters.
+fn short_oid(oid: &str) -> &str {
+    oid.get(..7).unwrap_or(oid)
 }
 
 /// Write a diagram's page to the data folder and return its address.

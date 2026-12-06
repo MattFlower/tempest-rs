@@ -16,11 +16,12 @@ and a terminal there is an ordinary hosted terminal whose address is
 | `tempest-core::host_helpers` | `HostTarget`, `HostHelperPaths`, `HostHelpersStatus`, `PROBE_HOST_HELPERS_SCRIPT`, `resolve_helper_binaries` (local copy / verified release download + SHA-256), chunked staging scripts, remote session-id and `SHOW` label validators | Finding, verifying, and staging `tempest` and `tempest-hook` for remote hosts. |
 | `tempest-core::vcs::git_changes` | `GitHost`, `LocalGit`, `GitChanges::on_host` | Backend-neutral Git operations shared between local worktrees and hosts. |
 | `tempest-app/src/host_fs.rs` | `HostFs`, `RemoteGit`, `probe_host_helpers`, `install_host_helpers`, `fetch_remote_mcp_page`, `prepare_host_agent_launch` | Remote directory listing, symlink-safe create/delete, paged `file.read`/`file.write` with pre-save checksum checks, stat polling, Git execution, helper installation, and host agent preparation over `HcClient` (rebindable across core reconnects). |
-| `tempest-app/src/app_view/hosts.rs` | sidebar section, toolbar, helper banner, dialogs, Settings page (helpers + opt-in Keychain toggle), `host_terminal_for` | The app's side. |
+| `tempest-app/src/app_view/hosts.rs` | sidebar section, toolbar, helper banner, dialogs, Settings page (helpers, opt-in Keychain toggle, which hosts take new worktrees and the busy limits), `host_terminal_for` | The app's side. |
 
 Tempest keeps no list of machines: herdr-core's is the list (`machine.list`,
 asked every three seconds). Tempest keeps only the folders the user added on
-them, in `hosts.json` beside the settings.
+them and the repositories those turned out to be, in `hosts.json` beside
+the settings.
 
 ## A folder on a host is a worktree
 
@@ -37,7 +38,8 @@ On the host Tempest uses an hc session of its own, `tempest-<client id>`
 `hosts.json`). Another Tempest logging in to the same account has another,
 so neither sees nor ends the other's terminals.
 
-Host worktrees are not in `AppView::worktrees` and have no repository.
+Host worktrees are not in `AppView::worktrees` and have no local repository
+(one may have a repository on its host: see the next section).
 Code that looks a worktree up there finds nothing, which is what keeps
 local-only features away from them; `refused_on_host` turns the commands
 that are still local-only (`LOCAL_ONLY`: scripts, pull requests, Find in
@@ -50,6 +52,67 @@ they start: `refresh_scripts`, `find_changed`, the Session panel
 `SessionStateStore::load` drops saved worktrees whose directory is gone; a
 host path is exempt, and goes when the folder is removed
 (`forget_worktree`).
+
+## Repositories and worktrees on a host
+
+A folder on a host that is the top of a Git working copy is kept as a
+repository: `HostRepo` in `hosts.json` (`repos`), named by its main
+checkout, and its working copies are ordinary host folders whose `repo`
+field names it. Everything above still holds for them: they are worktrees
+with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
+
+| Part | Where | Does |
+| --- | --- | --- |
+| `tempest-core::hosts` | `HostRepo`, `HostFolder::{repo, branch}`, `HostFolders::{add_repo, sync_worktrees, worktrees_of, repos_linked_to, remove_repo, takes_work}` | The model. `sync_worktrees` makes the kept folders those git lists. |
+| `tempest-core::host_worktrees` | `HostRunner`, `probe_repo`, `list_worktrees`, `ensure_clone`, `create_worktree`, `remove_worktree`, `run_prepare_script`, `start_worktree`, `normalize_remote_url` | What git is asked on the machine. No UI and no herdr-core: the tests' runner runs the same calls here, against real repositories in a scratch home. |
+| `tempest-core::placement` | `PlacementConfig` (`config.json`, `placement`), `MachineLoad`, `local_load`, `LOAD_SCRIPT` / `parse_load`, `choose` | When a machine is busy, and which host gets the work. |
+| `tempest-app/src/app_view/host_repos.rs` | `HcRunner`, `PlaceState`, `host_worktree_request`, `start_host_worktree`, `sync_host_repos`, `remove_host_worktree`, `remove_host_repo`, `render_host_repo`, `render_place` | The app's side. |
+
+- **Finding them.** `sync_host_repos(machine, probe)` asks each kept
+  repository for `git worktree list --porcelain`. With `probe` (when the
+  line comes up, and when a folder is added) it also asks each plain
+  folder whether it is the top of a working copy (`probe_repo`); one that
+  is becomes a repository, with all of its worktrees. Without `probe` it
+  runs every 30 s for connected machines (`SYNC_EVERY_TICKS`), which is
+  how worktrees made or removed outside Tempest are followed. A listing
+  that fails changes nothing: out of reach is not gone.
+- **Paths are git's.** `probe_repo` reports the main checkout as git names
+  it (`--git-common-dir` without `/.git`), and `create_worktree` and
+  `start_worktree` return paths with links resolved (`pwd -P`), because
+  `git worktree list` does: a home behind a link would otherwise give one
+  folder two names. Bare repositories and submodules are plain folders.
+- **Linking to a repository here.** A host repository whose remote is a
+  local repository's (`normalize_remote_url`: `host/owner/repo`, whichever
+  of the scp, `ssh://` and `https://` forms each side has, read from
+  `remote.<name>.url` as configured rather than as `insteadOf` rewrites
+  it) gets `local_repo`, and is drawn under that repository in the sidebar
+  (`is_linked_host_repo`, `render_host_folder(.., tagged)`), not under
+  Hosts. A path on the machine itself is not a remote two machines share.
+  Removing the local repository clears the link.
+- **Making one.** `start_worktree`: if no checkout is known, clone the
+  local repository's remote to `~/tempest/repos/<name>` with the host's
+  own git and access (or this Mac's keys, when the ssh-agent is forwarded
+  there: see "SSH agent" below) (a directory already there is used only if it is a
+  main checkout of the same remote); fetch `origin` (a failure is a
+  warning); `git worktree add` under `~/tempest/worktrees/<repo
+  slug>/<name>`, a new branch from the remote's default branch, or an
+  existing branch by name; then the linked local repository's prepare
+  script through the login shell. Nothing of a repository is sent from
+  this Mac, so unpushed commits are not there. herdr-core stops a program
+  without a terminal after 600 s (`NETWORK`), which bounds a clone.
+- **Removing.** A worktree's × deletes it on the host
+  (`git worktree remove`, forced when there are uncommitted changes, which
+  the question says; the branch too if asked), after its tabs are closed.
+  The main checkout's × takes the repository and its worktrees out of the
+  sidebar and touches nothing on the host. A plain folder's × is as before.
+- **Placement.** The New Worktree dialog (Blank mode, Git repositories, a
+  connected host) carries a `PlaceState`: Automatic, This Mac, or a host.
+  `measure_place` reads this Mac's load (`getloadavg`) and each host's
+  (`LOAD_SCRIPT` over `machine.exec`), with the count of agents whose
+  status is `working` on each. Automatic is `placement::choose`: here
+  unless this Mac is over a limit and a host with `takesWork` is under
+  both, then the one with the least load for each core.
+  `host_worktree_request` is what `submit_dialog` consults first.
 
 ## Files, editor and Git over herdr-core
 
@@ -156,7 +219,12 @@ native Windows SSH hosts are not supported yet.
 - **Install location on the host**: `~/.local/share/tempest/bin/tempest` and
   `~/.local/share/tempest/bin/tempest-hook` (`0755`). Runtime hook/MCP files go
   in `~/.local/share/tempest/runtime/` (`0700`/`0600`), shown pages in
-  `~/.local/share/tempest/mcp-pages/`, and agent inboxes in
+  `~/.local/share/tempest/mcp-pages/`, staged multi-line agent messages in
+  `~/.local/share/tempest/messages/` (`0700`/`0600`, written inside the
+  zero-disclosure bound-channel send helper after verifying non-writable
+  ancestors, pruned on subsequent successful multi-line sends after 24 h / 50
+  files, unlinked on pre-dispatch errors or definite refusals, and preserved
+  on ambiguous post-dispatch disconnects), and agent inboxes in
   `~/.local/share/tempest/inbox/`.
 - **Supported targets**: `linux-x86_64` (`x86_64-unknown-linux-musl`),
   `linux-aarch64` (`aarch64-unknown-linux-musl`), `darwin-aarch64`
@@ -205,16 +273,92 @@ the host's herdr-core via `HC_TERMINAL_SOCKET`, stores its data under
   - `list_agents`, `agent_whoami`, `send_agent_message`, `reply_to_agent`,
     `read_agent_output`, `wait_for_agent`, `get_agent_messages`: operate on
     agents running on that host in this Tempest session.
+  - `browser_*` MCP tools (`browser_tabs`, `browser_open`, `browser_navigate`,
+    `browser_snapshot`, `browser_screenshot`, `browser_console`, `browser_click`,
+    `browser_type`, `browser_press`, `browser_wait`, `browser_request_user`,
+    `browser_eval`, `browser_close`, `browser_forward`, `browser_forwards`,
+    `browser_unforward`) and matching `tempest browser …` CLI commands: relayed
+    over the existing `herdr-core` link via short-lived docs
+    (`tempest-brq-<id>` / `tempest-brp-<id>`, with AEAD-encrypted chunks
+    bounded below `herdr-core`'s 1 MiB doc cap) and the calling terminal's
+    `tempest.browser-rpc` label without opening any extra socket or reverse
+    tunnel. Every host terminal or agent launched by Tempest on the Mac receives
+    a Mac-minted per-terminal capability in `TEMPEST_BROWSER_TOKEN`
+    (`<grant_id>.<secret>`, held only in process `env`, never in `hc` labels or
+    docs, and never inherited by host-launched child agents); requests, ACKs,
+    responses, chunks, and manifests are `CHACHA20_POLY1305` AEAD-encrypted and
+    bound to `(grant_id, req_id, dir, index)` with non-evicting replay tracking,
+    strict ACK CAS version `0`, and `(target, machine_id)`-pinned publication so
+    neither a sibling worktree on the same host core nor a machine alias rebind
+    can read, forge, or cross boundaries. Loopback URLs automatically set up or
+    reuse a port forward from the worktree's host.
 - **Refused with a clear error (`unsupported_on_host`)**:
   - `list_repos`, `list_worktrees` (`list_workspaces`), `create_worktree`
     (`create_workspace`): host folders are opened individually and have no
     managed Tempest repository or worktree creation on the host.
-  - `browser_*` MCP tools and `tempest browser …` CLI commands: agent-driven
-    browser panes live in `Tempest.app` on the Mac over local `browser.sock`
-    and are not exposed to remote SSH hosts.
   - Cross-host targets (`ssh://<other_machine>/…` or replying to an agent on
     another machine) are refused with `cross_host_unsupported` / clear
     `agent_not_found` messages.
+
+## Port forwarding into browser panes
+
+`herdr-core` (`hc 0.1.22`) does not carry TCP port forwarding, so Tempest
+supervises the user's own `ssh -N -L` to `Machine.target` off the main thread
+(`tempest-core::port_forward`, `tempest-app/src/app_view/port_forwards.rs`):
+
+- **No listening socket in `Tempest.app`**: `ssh` itself owns the local
+  listener, invoked in its own process group with `-N -T -o BatchMode=yes
+  -o ForkAfterAuthentication=no -o ExitOnForwardFailure=yes -o GatewayPorts=no
+  -o ControlMaster=no -o ControlPath=none -o ControlPersist=no
+  -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o ConnectTimeout=10
+  -o LogLevel=DEBUG2` and explicit loopback forwards
+  `-L 127.0.0.1:<local>:127.0.0.1:<remote>` (plus
+  `-L [::1]:<local>:127.0.0.1:<remote>` when IPv6 loopback is available).
+  Local port probing uses short non-listening `connect()` checks before letting
+  `ssh` bind authoritatively; readiness confirms our child bound `127.0.0.1`
+  (and records whether `::1` actually bound) and requires an affirmative
+  `open confirm` (refusing unconfirmed resets/timeouts as `HostUnreachable`)
+  on a probe connection. The remote target is always `127.0.0.1:<port>` on the
+  host — never another host on the remote network.
+- **WebKit default-deny confinement**: host-worktree isolated agent tabs (and
+  forwarded host tabs) enforce a strict default-deny destination allowlist
+  (blocking all unforwarded loopback spellings AND arbitrary DNS hostnames that
+  could resolve to Mac loopback, admitting only confirmed active forwarded
+  `(family, port)` listeners plus explicitly approved non-loopback origins)
+  across main frames, subframes, redirects, and subresources (`fetch`, XHR,
+  images, scripts, WebSockets) via both `WKNavigationDelegate` and
+  WebKit-parser-safe `WKContentRuleList` rules (no `|` or `{m,n}`). Revocation
+  synchronously installs a pre-compiled deny-all rule list, calls `stopLoading`,
+  and blanks affected tabs BEFORE tearing down `ssh`, and both ordinary and
+  persistent isolated host tabs persist logical remote URLs and restore blank
+  with the **Forward & Open** banner.
+- **Local port choice**: prefers `remote_port` so `localhost:3000` stays
+  consistent in links and redirects; if taken on this Mac or claimed by another
+  forward, picks a free unprivileged port (`>= 1024`) and surfaces the remapping
+  plainly in the toolbar badge (`host:3000 → :3001`), notice, and agent replies.
+- **Ownership, lifetime, and session restore**: forwards are process-wide state
+  on `AppCore` (`PortForwardTable` + supervised handles), keyed per
+  `(worktree, machine, remote_port)`. Non-manual tab forwards end after a 15 s
+  grace period once their last browser tab closes or navigates away; all
+  forwards for a worktree end immediately when it is archived/forgotten; host
+  disconnect stops the `ssh` process (keeping tab-backed forwards as
+  `HostDisconnected` to auto-reconnect when the host comes back, and removing
+  tabless forwards); removing a host or changing its SSH target drops its
+  forwards; quitting Tempest (`request_quit` / `Drop for AppCore`) stops and
+  reaps every `ssh` child. **Session restore**: forwards are intentionally
+  *not* auto-restored on app launch (avoiding surprise background SSH tunnels
+  or stale remapped ports); restored host-worktree browser tabs on `localhost`
+  never hit this Mac's loopback and instead show the one-click **Forward & Open**
+  offer bar.
+- **Agent security policy**: default-on for a host worktree's own host,
+  loopback targets only, and unprivileged ports (`1024–65535`), capped at 16
+  per worktree / 64 total, with a per-host **Allow agents to forward ports**
+  switch in Settings → SSH Hosts (`hostSettings.<machine>.disableAgentPortForwards`
+  in `hosts.json`, default `false`). Privileged ports (`< 1024`) require manual
+  forwarding by the user. `NavigationGate` confines a host-worktree agent tab's
+  loopback origins strictly to its own worktree's active forwarded local ports,
+  so a remote page or agent can never pivot to unforwarded Mac loopback
+  services or another host's forwards.
 
 ## Keys (Keychain environment variables)
 
@@ -232,6 +376,14 @@ the host's herdr-core via `HC_TERMINAL_SOCKET`, stores its data under
   passed only in `RunParams.env` (never on the command line or in any file on
   disk), together with `TEMPEST_AGENT_ENV_NAMES` so `tempest` on the host
   strips them before running child tools.
+- **Claude on a macOS host.** Over ssh the host's login Keychain is locked
+  (`security` says "User interaction is not allowed"), so Claude Code falls
+  back to `~/.claude/.credentials.json` there. That file goes stale once the
+  Keychain copy's refresh token rotates, and Claude then reports "Remote
+  managed settings failed to load (authentication rejected (401))". The
+  cure is a `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`) in
+  Settings → Environment → Claude (`claudeEnvVarNames`), forwarded with
+  this checkbox.
 - **Current `herdr-core` (`hc 0.1.22`) transport limit**: Tempest verifies the
   live `Machine.target` and atomic launch-epoch guard immediately before
   dispatching `terminal.run` and before every `machine.exec` stage during helper
@@ -241,6 +393,70 @@ the host's herdr-core via `HC_TERMINAL_SOCKET`, stores its data under
   TOCTOU window if an alias is externally removed and re-added between
   `machine.list` and `terminal.run`/`machine.exec` requires `herdr-core` to
   accept an `expected_target` or opaque `machine_id` on those RPCs.
+
+## SSH agent (git on the host with this Mac's keys)
+
+A host's own key is often passphrase-protected, and the programs herdr-core
+runs there have no ssh-agent to unlock it, so `git clone`/`fetch`/`push`
+over ssh fail there with `Permission denied (publickey)` (as cloning for a
+new worktree did). The per-host checkbox **Forward SSH agent** in Settings →
+SSH Hosts lets git there use this Mac's agent instead.
+
+| Part | Where | Does |
+| --- | --- | --- |
+| `tempest-core::hosts` | `HostSettings::{forward_agent, forward_agent_target, forward_agent_socket}`, `forward_agent_socket_for`, `set_forward_agent_for`, `revoke_forward_agent_if_target_changed` | The grant: off by default, bound to the exact SSH target like `forwardKeys`, revoked when the target changes, gone with the host; with the path programs there are given. |
+| `tempest-core::port_forward::agent` | `AGENT_LINK_SCRIPT`, `socket_name`, `socket_path`, `build_agent_forward_args`, `AgentTunnel` | The forwarding session and the link it keeps there. |
+| `tempest-app/src/app_view/agent_forwards.rs` | `AppCore::supervise_agent_forwards`, `resolve_agent_socket`, `allow_agent_forward`, `disallow_agent_forward` | One session per allowed, connected, ssh-reached (not `via`) host, checked on every machine-list tick (3 s), started again when it ends (at once, then backing off to 5 min), stopped when turned off, when the host goes, and whenever herdr-core cannot be asked for its machines (`machines_verified`). The `ssh` processes are in `port_forward_tracker`, so quitting ends them. |
+| `tempest-app/src/host_fs.rs` | `set_agent_socket`, `agent_socket`, `agent_env` | Process-wide map of machine → path there, kept in step with the settings by the supervisor, read where git or a terminal starts on a host. |
+
+- **OpenSSH's own forwarding, not a socket tunnel.** The session is
+  `ssh -T -o ForwardAgent=<SSH_AUTH_SOCK here> -o ClearAllForwardings=yes
+  -o RemoteCommand=none … -- <target> "/bin/sh -c '<AGENT_LINK_SCRIPT>'
+  tempest-agent <path>"`. A raw `-R` of the agent socket would hide from
+  the agent that requests come from a forwarded session, losing the
+  restrictions OpenSSH's agent applies to those (`session-bind`, refusing
+  remote PKCS#11/FIDO provider loads). `ClearAllForwardings` keeps the
+  user's `LocalForward`/`RemoteForward`/`DynamicForward` from ssh_config
+  out of this session.
+- **The link.** sshd makes the session's agent socket at a path of its
+  own; the script points the fixed path at it (`ln -s` to a temporary name,
+  then `mv -f`), prints `TEMPEST-AGENT-READY` (`TEMPEST-AGENT-NONE` if sshd
+  gave the session no agent: `AllowAgentForwarding`), and waits on its
+  input. Tempest holds the session's stdin open; closing it (stop, quit,
+  crash) ends `cat`, and the script removes the link if it still points at
+  its own socket, so a newer session's link is left alone. Anything at the
+  path that is not a link or socket is refused, never removed.
+- **The path** is `~/.local/share/tempest/ssh-agent/<client id>-<hash of
+  machine name>.sock`, in a directory made `0700`: one per installation
+  and machine name, so two names for the same account never take each
+  other's link. It is worked out when the setting is turned on (the host
+  is asked for `$HOME`; the client id is made then if hosts were only ever
+  added with `hc machine add`) and kept in `hosts.json`, so terminals
+  started before the session is up, including at startup, are given it.
+  Only plain characters are allowed in it (it goes into a remote command).
+- **Who is given it**: `HcRunner` (clone, fetch, worktree add for new
+  worktrees, and the repository sync), `RemoteGit` (the Git view's fetch,
+  pull and push), and terminals and agents started by `host_terminal_for`
+  (not editor tabs). Terminals already running when it is turned on do not
+  get it. The variable is a path only; no key leaves this Mac.
+- **Starts and stops.** Each start has a cancel flag, set when its entry is
+  dropped (turned off, host gone, unverified, replaced); the start checks it
+  while waiting and puts its tunnel in `agent_tunnels` only under the lock
+  and only if not cancelled, and stops find tunnels by generation, so a
+  turned-off forward never comes up late and an old start never replaces a
+  new one.
+- **Trust**: while the session runs, anyone with root on the host can use
+  the agent. The confirmation says so.
+- **Testing**: `agent_forwards::tests` runs it against a scratch host with a
+  fake `ssh` (`AppCore::agent_forward_ssh`) that runs the session's command
+  locally with the scratch home and a stand-in agent socket, and a fake
+  agent path (`agent_forward_local`), so it never touches `SSH_AUTH_SOCK` or
+  the real home. A scratch host reached through `--via` has no ssh target,
+  so the test gives the machine one.
+- A clone refused with `Permission denied (publickey)` gets a hint in the
+  New Worktree dialog (`host_repos::agent_hint`): turn the setting on, why
+  the forward is not running, or, for a `via` host, set up credentials
+  there.
 
 ## What comes back from a host is not trusted with this machine
 
@@ -319,8 +535,14 @@ loop --session tempest3-smoke-far`, write a `hosts.json` naming a folder on
 ## Not built
 
 From the design agreed for tempest2's `ssh-remotes` workspace (its
-`AI_DOCS/ssh-hosts.md`): managed clones and real worktrees on hosts, Find in
-Files, jj view, external formatters and LSP over the line, scripts and pull
-requests for host folders, a machine pool with automatic placement, moving
-a session between machines, port forwarding into browser panes, history and
-AI Context for host sessions.
+`AI_DOCS/ssh-hosts.md`): Find in Files, jj view, external formatters and LSP
+over the line, scripts and pull requests for host folders, moving a session
+between machines, detecting a dev server's port automatically from terminal
+output, history and AI Context for host sessions.
+
+Of worktrees on hosts and placement, which are built: the command line and
+the MCP tools still make worktrees on this Mac only (`create_worktree`,
+`list_worktrees`, `launch_agent` from the Mac do not know host worktrees),
+as do From Issue, From PR, fan-out runs and Scheduled Work; `.worktreeinclude`
+and archive scripts are not run on a host; titles, hiding and the Worktree
+Manager do not cover host worktrees; Jujutsu repositories are not placed.

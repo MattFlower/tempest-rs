@@ -533,6 +533,10 @@ impl AppCore {
                     .then(|| event.data["labels"][labels::SHOW].as_str())
                     .flatten()
                     .and_then(tempest_core::host_helpers::parse_remote_show_label);
+                let remote_browser_rpc = remote
+                    .then(|| event.data["labels"][labels::BROWSER_RPC].as_str())
+                    .flatten()
+                    .and_then(tempest_core::browser::protocol::parse_remote_rpc_label);
                 // An agent here has given a worktree a title: read them now
                 // rather than at the next look round.
                 let titled = (!remote)
@@ -562,12 +566,17 @@ impl AppCore {
                 {
                     self.enqueue_remote_show(
                         machine.to_owned(),
-                        worktree,
+                        worktree.clone(),
                         id.clone(),
                         counter,
                         uuid,
                         cx,
                     );
+                }
+                if let Some((_counter, req_id)) = remote_browser_rpc
+                    && let Some(machine) = address.split('/').next()
+                {
+                    self.handle_remote_browser_rpc(machine.to_owned(), req_id, cx);
                 }
             }
             _ => return,
@@ -1315,7 +1324,7 @@ impl AppCore {
         session: &str,
         cx: &mut Context<Self>,
     ) {
-        // A session Code Review started for a pull request: asking about
+        // A session PR Review started for a pull request: asking about
         // that pull request again goes to it, even once its tab is closed.
         if self.review_sessions.record_session(terminal_id, expected_worktree, session) {
             self.save_review_sessions(cx);
@@ -1605,7 +1614,7 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.set_code_review_open(false, window, cx);
+        self.set_pr_review_open(false, window, cx);
         self.managing = None;
         self.fan_out_view = None;
         self.scheduled_work = None;
@@ -1729,7 +1738,7 @@ impl AppView {
             }
             // The worktree is there, but no tab shows this terminal.
             (None, Some(path)) if self.core.read(cx).trees.contains_key(&path) => {
-                self.set_code_review_open(false, window, cx);
+                self.set_pr_review_open(false, window, cx);
                 self.managing = None;
                 self.fan_out_view = None;
                 self.scheduled_work = None;
@@ -1937,6 +1946,7 @@ impl AppView {
         };
         if host.is_none() && dirty_snapshots.is_empty() {
             // Without herdr-core and with no unsaved editors, quit immediately.
+            // `cx.on_app_quit` reaps port forwards asynchronously off the main thread.
             cx.quit();
             return;
         }
@@ -2180,7 +2190,9 @@ impl AppView {
                 if edited_during_notify {
                     continue;
                 }
-                core_entity.update(cx, |_, cx| cx.quit());
+                core_entity.update(cx, |_, cx| {
+                    cx.quit();
+                });
                 return;
             }
         })

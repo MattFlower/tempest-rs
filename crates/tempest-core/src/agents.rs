@@ -1092,6 +1092,7 @@ impl<'a> AgentLauncher<'a> {
         }
         Ok(AgentCommand {
             command: self.wrap_command(&parts),
+            env: self.secret_env(&self.config.claude_env_var_names),
             hooks_active: settings.is_some(),
             mcp_active: mcp_config.is_some(),
             ..Default::default()
@@ -1784,6 +1785,7 @@ mod tests {
         let mut fixture = Fixture::new();
         let names =
             Some(vec!["OPENAI_API_KEY".to_owned(), "MISSING".to_owned(), "BROKEN".to_owned()]);
+        fixture.config.claude_env_var_names = names.clone();
         fixture.config.codex_env_var_names = names.clone();
         fixture.config.pi_env_var_names = names.clone();
         fixture.config.antigravity_env_var_names = names;
@@ -1794,6 +1796,7 @@ mod tests {
             (GIVEN_ENV_NAMES.to_owned(), "OPENAI_API_KEY".to_owned()),
         ]);
         for command in [
+            launcher.claude(&LaunchParams::default()).unwrap(),
             launcher.codex(&LaunchParams::default()).unwrap(),
             launcher.pi(&LaunchParams::default()).unwrap(),
             launcher.antigravity(&LaunchParams::default()).unwrap(),
@@ -1801,8 +1804,6 @@ mod tests {
             assert_eq!(command.env, expected);
             assert!(!shell_line(&command).contains("secret"));
         }
-        // Claude has no configured variables.
-        assert!(launcher.claude(&LaunchParams::default()).unwrap().env.is_empty());
     }
 
     // --- Antigravity ---

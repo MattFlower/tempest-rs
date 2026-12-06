@@ -13,7 +13,11 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Textarea, TextareaState};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, Context, Entity, EventEmitter, Hsla, MouseButton, PromptLevel, SharedString,
@@ -23,6 +27,7 @@ use tempest_core::config::Paths;
 use tempest_core::diff::{self, Row, RowKind};
 use tempest_core::diff_comments::DiffComment;
 use tempest_core::hosts;
+use tempest_core::markdown_diff::{self, DiffBlock};
 use tempest_core::pane::DiffScope;
 use tempest_core::pr::review::DiffSide;
 use tempest_core::types::PaneTabKind;
@@ -32,8 +37,9 @@ use tempest_core::vcs::git_changes::{
     LocalGit, ScopedFile, Status,
 };
 use tempest_core::vcs::git_patch::{
-    HunkAction, HunkActionError, ParsedFilePatch, PatchHunk, PatchHunkKind, PatchRowMeta,
-    SplitRowMeta, split_row_meta, to_diff_rows,
+    DiscardBackupSummary, HunkAction, HunkActionError, ParsedFilePatch, PatchHunk, PatchHunkKind,
+    PatchRowMeta, RestoreDiscardError, SplitRowMeta, discard_backup_retention_rule,
+    format_backup_age, list_discard_backups, split_row_meta, to_diff_rows,
 };
 use tempest_history::insights::service::Request as InsightsRequest;
 
@@ -60,6 +66,9 @@ const BACKUP_TOAST_TIME: Duration = Duration::from_secs(10);
 pub enum GitViewEvent {
     /// Open this file (an absolute path) in the editor.
     OpenFile(String),
+    /// Open a local discard backup `.patch` file in the built-in editor
+    /// (always local even when viewing an SSH host folder).
+    OpenPatchFile(PathBuf),
     /// The lists were dragged to this width, to be remembered.
     ListWidth(f32),
     /// The AI Context panel was dragged to this share of the height.
@@ -69,6 +78,29 @@ pub enum GitViewEvent {
     /// One or more files (or the whole worktree when `paths` is empty) changed
     /// in the index or working tree, so file badges and open editors should follow.
     FilesChanged { paths: Vec<String>, working_tree_modified: bool },
+}
+
+/// Toast notification shown in the bottom-right corner of the Git view,
+/// optionally offering a one-click Undo (after a discard) or Open Patch button
+/// (when a restore could not be applied cleanly).
+#[derive(Clone, Debug)]
+struct GitToast {
+    text: String,
+    is_error: bool,
+    /// `(backup_filename, expected_patch_sha256)` for one-click Undo.
+    undo_backup: Option<(String, String)>,
+    open_patch: Option<PathBuf>,
+}
+
+/// State of the "Restore Discarded Changes…" overlay modal inside [`GitView`].
+#[derive(Clone, Debug)]
+struct RestoreBackupsModal {
+    loading: bool,
+    load_error: Option<String>,
+    backups: Vec<DiscardBackupSummary>,
+    selected_id: Option<String>,
+    restore_error: Option<(String, PathBuf)>,
+    restoring: bool,
 }
 
 /// Anchor for Shift-click line range selection inside the active hunk.
@@ -90,6 +122,7 @@ pub(crate) struct ShownPatch {
     pub is_conflict: bool,
     pub whole_file_only_reason: Option<String>,
     pub fingerprint: String,
+    pub source_machine_id: Option<String>,
     pub hunks: Arc<Vec<PatchHunk>>,
     pub row_meta: Arc<Vec<PatchRowMeta>>,
     pub split_meta: Arc<Vec<SplitRowMeta>>,
@@ -159,6 +192,8 @@ pub(crate) struct ShownDiff {
     pub(crate) patch: Option<ShownPatch>,
     /// Horizontal scroll state, shared with the diff viewer across paints.
     pub(crate) scroll: DiffScroll,
+    /// For a Markdown file, its changes block by block, to read rendered.
+    pub(crate) markdown: Option<Arc<Vec<DiffBlock>>>,
 }
 
 #[cfg(test)]
@@ -178,6 +213,8 @@ pub(crate) struct DiffParts {
     pair_lines: Vec<(Option<usize>, Option<usize>)>,
     prepared: PreparedParts,
     patch: Option<ShownPatch>,
+    /// A Markdown file's changes block by block, to read rendered.
+    markdown: Option<Vec<DiffBlock>>,
 }
 
 /// The syntax colours of one line: stretches of its shown text.
@@ -278,7 +315,7 @@ fn colour_lines_for_theme(path: &str, text: &str, is_light: bool) -> Vec<LineCol
     lines
 }
 
-/// Colour a diff patch when only its hunks are available (Code Review).
+/// Colour a diff patch when only its hunks are available (PR Review).
 /// Each hunk's old and new sides are reconstructed with their context lines
 /// and run independently through the editor's highlighter within byte and hunk
 /// caps so an unclosed delimiter in one hunk cannot leak into another.
@@ -433,7 +470,7 @@ fn prepare_rows_and_pairs(
     PreparedParts { rows: prepared_rows, pairs: prepared_pairs, max_cols, is_light }
 }
 
-/// Prepare a single Code Review patch file off the main thread: word marks,
+/// Prepare a single PR Review patch file off the main thread: word marks,
 /// aligned split pairs, patch syntax colours, visual tab expansion, and
 /// pre-merged text highlight runs.
 pub(crate) fn prepare_patch_diff(
@@ -558,6 +595,8 @@ pub(crate) fn lay_out(sides: FileDiff) -> DiffParts {
             )
         })
         .collect();
+    let markdown = (!empty && markdown_diff::is_markdown_path(&sides.file_path))
+        .then(|| markdown_diff::diff_blocks(&sides.original_content, &sides.modified_content));
     DiffParts {
         path: sides.file_path,
         added,
@@ -567,6 +606,7 @@ pub(crate) fn lay_out(sides: FileDiff) -> DiffParts {
         pair_lines,
         prepared,
         patch: None,
+        markdown,
     }
 }
 
@@ -610,6 +650,7 @@ pub(crate) fn lay_out_patch(patch: ParsedFilePatch, staged: bool, untracked: boo
         is_conflict: patch.is_conflict,
         whole_file_only_reason: patch.whole_file_only_reason,
         fingerprint: patch.fingerprint,
+        source_machine_id: patch.source_machine_id,
         hunks: Arc::new(patch.hunks),
         row_meta: Arc::new(row_meta),
         split_meta: Arc::new(split_meta),
@@ -623,6 +664,7 @@ pub(crate) fn lay_out_patch(patch: ParsedFilePatch, staged: bool, untracked: boo
         pair_lines,
         prepared,
         patch: Some(shown_patch),
+        markdown: None,
     }
 }
 
@@ -661,6 +703,7 @@ impl ShownDiff {
             prepared: parts.prepared.into(),
             patch: parts.patch,
             scroll: DiffScroll::default(),
+            markdown: parts.markdown.map(Arc::new),
         }
     }
 }
@@ -691,13 +734,19 @@ pub struct GitView {
     diff_error: Option<String>,
     baseline_note: Option<String>,
     side_by_side: bool,
+    /// Markdown files are shown rendered, their changes marked.
+    rendered_markdown: RenderedMarkdown,
     message: Entity<TextareaState>,
     amend: bool,
     /// What is running, for the toolbar to say so.
     busy: Option<&'static str>,
-    toast: Option<(String, bool)>,
+    toast: Option<GitToast>,
     toast_count: u64,
     picker: Option<(BranchOp, BranchList)>,
+    /// "Restore Discarded Changes…" modal listing this worktree's saved discard backups.
+    restore_modal: Option<RestoreBackupsModal>,
+    /// Request counter for background backup listing so stale scans are ignored.
+    backups_request: u64,
     /// Counts diff requests, so an answer to an older one is ignored.
     diff_request: u64,
     /// Counts scoped file-list requests (including "This Session"), so an older
@@ -800,6 +849,14 @@ impl GitView {
     pub fn rebind_host(&mut self, client: tempest_hc::HcClient, cx: &mut Context<Self>) {
         if let Some(remote) = &self.remote_git {
             remote.rebind_client(client);
+            // Invalidate any displayed or in-flight diff preview from before
+            // reconnect so hunk actions cannot run against a stale preview.
+            self.diff_request += 1;
+            self.diff = None;
+            self.diff_error = None;
+            self.active_hunk = 0;
+            self.selected_lines.clear();
+            self.line_anchor = None;
             self.refresh(cx);
         }
     }
@@ -833,12 +890,17 @@ impl GitView {
             diff_error: None,
             baseline_note: None,
             side_by_side: false,
+            rendered_markdown: RenderedMarkdown::starting(
+                std::env::var_os("TEMPEST_VCS_MARKDOWN").is_some(),
+            ),
             message,
             amend: false,
             busy: None,
             toast: None,
             toast_count: 0,
             picker: None,
+            restore_modal: None,
+            backups_request: 0,
             diff_request: 0,
             scoped_request: 0,
             left_width: LEFT_WIDTH,
@@ -1646,6 +1708,22 @@ impl GitView {
             let loaded = cx
                 .background_executor()
                 .spawn(async move {
+                    let load_whole = |scope_key: &str| -> Result<FileDiff, String> {
+                        if let Some(remote) = &remote_git {
+                            crate::app_view::diff_comments::load_checked_git_file_diff_remote(
+                                remote, scope_key, &path,
+                            )
+                        } else if let Some(tool) = &local_tool {
+                            crate::app_view::diff_comments::load_checked_git_file_diff_local(
+                                tool,
+                                Path::new(&worktree),
+                                scope_key,
+                                &path,
+                            )
+                        } else {
+                            Err("Git backend is unavailable.".to_owned())
+                        }
+                    };
                     let parts = if scope == DiffScope::CurrentChange {
                         let git = GitChanges::on_host(git_host.as_ref());
                         let (old_path, untracked) = match status_entry {
@@ -1664,23 +1742,21 @@ impl GitView {
                         let patch = git
                             .file_patch(&path, old_path.as_deref(), staged, untracked)
                             .map_err(|e| e.0)?;
-                        lay_out_patch(patch, staged, untracked)
+                        let mut parts = lay_out_patch(patch, staged, untracked);
+                        // The patch holds only the changed lines; reading a
+                        // Markdown file rendered needs both whole versions.
+                        // Without them the file stays text only.
+                        if !parts.empty && markdown_diff::is_markdown_path(&parts.path) {
+                            parts.markdown = load_whole(&scope_key).ok().map(|whole| {
+                                markdown_diff::diff_blocks(
+                                    &whole.original_content,
+                                    &whole.modified_content,
+                                )
+                            });
+                        }
+                        parts
                     } else {
-                        let file_diff = if let Some(remote) = remote_git {
-                            crate::app_view::diff_comments::load_checked_git_file_diff_remote(
-                                &remote, &scope_key, &path,
-                            )?
-                        } else if let Some(tool) = local_tool {
-                            crate::app_view::diff_comments::load_checked_git_file_diff_local(
-                                &tool,
-                                Path::new(&worktree),
-                                &scope_key,
-                                &path,
-                            )?
-                        } else {
-                            return Err("Git backend is unavailable.".to_owned());
-                        };
-                        lay_out(file_diff)
+                        lay_out(load_whole(&scope_key)?)
                     };
                     let pre = parts.precompute_comments(
                         &comments_snap,
@@ -1795,7 +1871,21 @@ impl GitView {
         duration: Duration,
         cx: &mut Context<Self>,
     ) {
-        self.toast = Some((text.into(), is_error));
+        self.show_toast_with_actions(
+            GitToast { text: text.into(), is_error, undo_backup: None, open_patch: None },
+            duration,
+            cx,
+        );
+    }
+
+    fn show_toast_with_actions(
+        &mut self,
+        toast: GitToast,
+        duration: Duration,
+        cx: &mut Context<Self>,
+    ) {
+        let is_error = toast.is_error;
+        self.toast = Some(toast);
         self.toast_count += 1;
         let count = self.toast_count;
         // A failure stays until it is dismissed.
@@ -1976,7 +2066,7 @@ impl GitView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.hunk_busy {
+        if self.hunk_busy || self.restore_modal.is_some() {
             return;
         }
         if self.scope != DiffScope::CurrentChange {
@@ -2107,6 +2197,7 @@ impl GitView {
         let staged = patch.staged;
         let untracked = patch.untracked;
         let expected_fingerprint = patch.fingerprint.clone();
+        let expected_machine_id = patch.source_machine_id.clone();
         let backup_dir = self.discard_backups_dir.clone();
         let worktree_label = self.worktree.clone();
         let selected_only = chosen_lines.is_some();
@@ -2127,7 +2218,7 @@ impl GitView {
                     backup_dir: (action == HunkAction::Discard).then_some(backup_dir.as_path()),
                     worktree_label: &worktree_label,
                 };
-                git.apply_hunk_action(&req)
+                git.apply_hunk_action_with_machine(&req, expected_machine_id.as_deref())
             },
             move |this, result, cx| {
                 this.hunk_busy = false;
@@ -2174,9 +2265,18 @@ impl GitView {
                                 } else {
                                     "Discarded hunk.".to_owned()
                                 };
-                                this.show_toast_for(
-                                    format!("{prefix}{backup_note}"),
-                                    false,
+                                let undo_backup = res
+                                    .backup_path
+                                    .as_ref()
+                                    .and_then(|p| p.file_name()?.to_str().map(str::to_owned))
+                                    .zip(res.patch_sha256.clone());
+                                this.show_toast_with_actions(
+                                    GitToast {
+                                        text: format!("{prefix}{backup_note}"),
+                                        is_error: false,
+                                        undo_backup,
+                                        open_patch: None,
+                                    },
                                     BACKUP_TOAST_TIME,
                                     cx,
                                 );
@@ -2259,7 +2359,199 @@ impl GitView {
 
     #[cfg(test)]
     pub(crate) fn toast_for_test(&self) -> Option<(&str, bool)> {
-        self.toast.as_ref().map(|(text, is_error)| (text.as_str(), *is_error))
+        self.toast.as_ref().map(|t| (t.text.as_str(), t.is_error))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn toast_has_undo_for_test(&self) -> bool {
+        self.toast.as_ref().is_some_and(|t| t.undo_backup.is_some())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn restore_modal_open_for_test(&self) -> bool {
+        self.restore_modal.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn restore_modal_backups_for_test(&self) -> Vec<DiscardBackupSummary> {
+        self.restore_modal.as_ref().map(|m| m.backups.clone()).unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn restore_modal_error_for_test(&self) -> Option<&str> {
+        self.restore_modal
+            .as_ref()
+            .and_then(|m| m.restore_error.as_ref().map(|(msg, _)| msg.as_str()))
+    }
+
+    /// Open the "Restore Discarded Changes…" overlay modal and load this
+    /// worktree's saved backups on a background executor.
+    pub(crate) fn open_restore_backups(&mut self, cx: &mut Context<Self>) {
+        self.picker = None;
+        self.file_menu = None;
+        let selected_id = self.restore_modal.as_ref().and_then(|m| m.selected_id.clone());
+        self.restore_modal = Some(RestoreBackupsModal {
+            loading: true,
+            load_error: None,
+            backups: Vec::new(),
+            selected_id,
+            restore_error: None,
+            restoring: false,
+        });
+        self.reload_restore_backups(cx);
+        cx.notify();
+    }
+
+    fn reload_restore_backups(&mut self, cx: &mut Context<Self>) {
+        self.backups_request += 1;
+        let request = self.backups_request;
+        let backup_dir = self.discard_backups_dir.clone();
+        let worktree = self.worktree.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { list_discard_backups(&backup_dir, Some(&worktree)) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.backups_request != request {
+                    return;
+                }
+                let Some(modal) = this.restore_modal.as_mut() else {
+                    return;
+                };
+                modal.loading = false;
+                match result {
+                    Ok(backups) => {
+                        modal.load_error = None;
+                        let keep = modal
+                            .selected_id
+                            .as_ref()
+                            .filter(|id| backups.iter().any(|b| &b.id == *id))
+                            .cloned();
+                        modal.selected_id = keep.or_else(|| backups.first().map(|b| b.id.clone()));
+                        modal.backups = backups;
+                    }
+                    Err(err) => {
+                        modal.load_error = Some(err.0);
+                        modal.backups.clear();
+                        modal.selected_id = None;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn is_restore_modal_open(&self) -> bool {
+        self.restore_modal.is_some()
+    }
+
+    pub(crate) fn dismiss_restore_modal(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.restore_modal.take().is_some() {
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Restore a saved discard backup patch into the current worktree via the
+    /// active [`GitChanges`] backend (local or SSH host), opening it strictly
+    /// relative to `self.discard_backups_dir` and verifying its patch SHA-256
+    /// digest against the previewed/discarded bytes. When `from_modal` is true,
+    /// errors are displayed inline inside the modal with an "Open Patch File"
+    /// action; otherwise errors appear in the toast with "Open Patch".
+    pub(crate) fn restore_discard_backup_entry(
+        &mut self,
+        filename: String,
+        expected_patch_sha256: Option<String>,
+        from_modal: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.hunk_busy {
+            return;
+        }
+        self.hunk_busy = true;
+        if let Some(modal) = self.restore_modal.as_mut() {
+            modal.restoring = true;
+            modal.restore_error = None;
+        }
+        if !from_modal {
+            self.toast = None;
+        }
+        let backup_dir = self.discard_backups_dir.clone();
+        let worktree_label = self.worktree.clone();
+        let patch_for_err = backup_dir.join(&filename);
+        self.run(
+            cx,
+            move |git| {
+                git.restore_discard_backup_checked(
+                    &backup_dir,
+                    &filename,
+                    Some(&worktree_label),
+                    expected_patch_sha256.as_deref(),
+                )
+            },
+            move |this, result, cx| {
+                this.hunk_busy = false;
+                if let Some(modal) = this.restore_modal.as_mut() {
+                    modal.restoring = false;
+                }
+                match result {
+                    Ok(res) => {
+                        let mut msg = format!("Restored discarded changes to {}.", res.file_path);
+                        if let Some(mode) = res.mode_restored
+                            && !matches!(mode, 0o644 | 0o755)
+                        {
+                            msg.push_str(&format!(" (mode {:04o})", mode));
+                        }
+                        if let Some(warn) = res.warning {
+                            msg.push_str(&format!(" Note: {warn}"));
+                        }
+                        if from_modal {
+                            this.restore_modal = None;
+                        }
+                        this.scope = DiffScope::CurrentChange;
+                        this.selected = Some((res.file_path.clone(), false));
+                        this.show_toast(msg, false, cx);
+                        cx.emit(GitViewEvent::FilesChanged {
+                            paths: vec![res.file_path],
+                            working_tree_modified: true,
+                        });
+                        this.refresh(cx);
+                    }
+                    Err(err) => {
+                        let message = err.to_string();
+                        let offer_patch = matches!(
+                            err,
+                            RestoreDiscardError::DoesNotApply { .. }
+                                | RestoreDiscardError::WorktreeMismatch { .. }
+                                | RestoreDiscardError::InvalidBackup(_)
+                                | RestoreDiscardError::BackupChanged
+                                | RestoreDiscardError::MachineMismatch
+                                | RestoreDiscardError::UnverifiedRemoteBackup
+                        );
+                        if from_modal && let Some(modal) = this.restore_modal.as_mut() {
+                            modal.restore_error = Some((message, patch_for_err));
+                        } else {
+                            this.show_toast_with_actions(
+                                GitToast {
+                                    text: message,
+                                    is_error: true,
+                                    undo_backup: None,
+                                    open_patch: offer_patch.then_some(patch_for_err),
+                                },
+                                BACKUP_TOAST_TIME,
+                                cx,
+                            );
+                        }
+                    }
+                }
+                cx.notify();
+            },
+        );
+        cx.notify();
     }
 
     #[cfg(test)]
@@ -2558,6 +2850,12 @@ impl GitView {
             .child(self.comments.render_tray_button("git-comments-tray", cx, |this, cx| {
                 this.toggle_comments_tray(cx);
             }))
+            .children(self.rendered_markdown.toggle(
+                "git-diff-markdown",
+                self.diff.as_ref(),
+                cx,
+                |view| &mut view.rendered_markdown,
+            ))
             .child(
                 button("diff-layout", if self.side_by_side { "Unified" } else { "Split" })
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -2573,6 +2871,35 @@ impl GitView {
                 button("git-refresh", "Refresh")
                     .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
             )
+            .child({
+                let view = cx.entity().downgrade();
+                Button::new("git-more-menu")
+                    .debug_selector(|| "git-more-menu".to_owned())
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Ellipsis)
+                    .dropdown_menu(move |menu, _, _| {
+                        let restore_view = view.clone();
+                        let refresh_view = view.clone();
+                        menu.item(PopupMenuItem::new("Restore Discarded Changes…").on_click(
+                            move |_, window, cx| {
+                                let restore_view = restore_view.clone();
+                                window.defer(cx, move |_, cx| {
+                                    let _ = restore_view
+                                        .update(cx, |this, cx| this.open_restore_backups(cx));
+                                });
+                            },
+                        ))
+                        .item(PopupMenuItem::new("Refresh").on_click(
+                            move |_, window, cx| {
+                                let refresh_view = refresh_view.clone();
+                                window.defer(cx, move |_, cx| {
+                                    let _ = refresh_view.update(cx, |this, cx| this.refresh(cx));
+                                });
+                            },
+                        ))
+                    })
+            })
             .into_any_element()
     }
 
@@ -2895,6 +3222,408 @@ impl GitView {
         }
         Some(list.into_any_element())
     }
+
+    fn render_restore_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let modal = self.restore_modal.as_ref()?;
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        let selected = modal
+            .selected_id
+            .as_ref()
+            .and_then(|id| modal.backups.iter().find(|b| &b.id == id))
+            .or_else(|| modal.backups.first());
+
+        let mut list = div()
+            .id("restore-backups-list")
+            .w(px(280.))
+            .flex_none()
+            .h_full()
+            .overflow_y_scroll()
+            .border_r_1()
+            .border_color(theme::surface0())
+            .py_1();
+
+        if modal.loading {
+            list = list.child(
+                div()
+                    .p_3()
+                    .text_size(px(12.))
+                    .text_color(theme::overlay())
+                    .child("Loading backups…"),
+            );
+        } else if let Some(err) = &modal.load_error {
+            list = list
+                .child(div().p_3().text_size(px(12.)).text_color(theme::red()).child(err.clone()));
+        } else if modal.backups.is_empty() {
+            list = list.child(
+                div()
+                    .p_3()
+                    .text_size(px(12.))
+                    .text_color(theme::overlay())
+                    .child("No discarded-change backups found for this worktree."),
+            );
+        } else {
+            for (idx, backup) in modal.backups.iter().enumerate() {
+                let is_sel = selected.is_some_and(|s| s.id == backup.id);
+                let id_for_click = backup.id.clone();
+                let age = format_backup_age(backup.created_at_ms, now_ms);
+                let restored_badge = backup.restored_at_ms.map(|_| "Restored");
+                let mode_badge = backup
+                    .original_mode
+                    .filter(|m| !matches!(m, 0o644 | 0o755))
+                    .map(|m| format!("{m:04o}"));
+                let counts = if backup.added > 0 || backup.removed > 0 {
+                    format!("+{} −{}", backup.added, backup.removed)
+                } else if backup.is_new_file {
+                    "new file".to_owned()
+                } else {
+                    "change".to_owned()
+                };
+                list = list.child(
+                    div()
+                        .id(SharedString::from(format!("backup-row-{idx}")))
+                        .debug_selector(move || format!("backup-row-{idx}"))
+                        .mx_1()
+                        .px_2()
+                        .py_1p5()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .when(is_sel, |row| row.bg(theme::surface1()))
+                        .hover(|style| style.bg(theme::surface0()))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(m) = this.restore_modal.as_mut() {
+                                m.selected_id = Some(id_for_click.clone());
+                                m.restore_error = None;
+                            }
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .truncate()
+                                        .text_size(px(12.))
+                                        .text_color(theme::text())
+                                        .child(backup.file_path.clone()),
+                                )
+                                .children(restored_badge.map(|label| {
+                                    div()
+                                        .flex_none()
+                                        .px_1()
+                                        .rounded_sm()
+                                        .bg(theme::surface0())
+                                        .text_size(px(10.))
+                                        .text_color(theme::green())
+                                        .child(label)
+                                })),
+                        )
+                        .child(
+                            div()
+                                .mt_0p5()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .text_size(px(11.))
+                                .text_color(theme::overlay())
+                                .child(counts)
+                                .child(age)
+                                .children(mode_badge.map(|m| {
+                                    div().text_color(theme::subtext()).child(format!("mode {m}"))
+                                })),
+                        ),
+                );
+            }
+        }
+
+        let right: AnyElement = if let Some(backup) = selected {
+            let restore_id = backup.id.clone();
+            let restore_sha = backup.patch_sha256.clone();
+            let open_path = backup.path.clone();
+            let age = format_backup_age(backup.created_at_ms, now_ms);
+            let restored_note = backup
+                .restored_at_ms
+                .map(|ms| format!("Restored {}", format_backup_age(ms, now_ms)));
+            let mut preview_box = div()
+                .id("restore-backup-preview")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .p_2()
+                .bg(theme::crust())
+                .font_family("Menlo")
+                .text_size(px(11.));
+            for line in backup.preview.lines() {
+                let (color, bg) = if line.starts_with('+') && !line.starts_with("+++") {
+                    (theme::green(), Some(theme::green().opacity(0.08)))
+                } else if line.starts_with('-') && !line.starts_with("---") {
+                    (theme::red(), Some(theme::red().opacity(0.08)))
+                } else if line.starts_with("@@ ") {
+                    (theme::blue(), Some(theme::surface0().opacity(0.6)))
+                } else if line.starts_with("diff --git")
+                    || line.starts_with("---")
+                    || line.starts_with("+++")
+                    || line.starts_with("new file mode")
+                    || line.starts_with("deleted file mode")
+                {
+                    (theme::overlay(), None)
+                } else {
+                    (theme::text(), None)
+                };
+                preview_box = preview_box.child(
+                    div()
+                        .px_1()
+                        .text_color(color)
+                        .when_some(bg, |d, c| d.bg(c))
+                        .child(if line.is_empty() { " ".to_owned() } else { line.to_owned() }),
+                );
+            }
+            if backup.preview_truncated {
+                preview_box =
+                    preview_box.child(div().mt_2().px_1().text_color(theme::overlay()).child(
+                        "… Preview truncated. Use Open Patch File to inspect the full patch.",
+                    ));
+            }
+            let error_banner = modal.restore_error.as_ref().map(|(msg, err_path)| {
+                let err_open = err_path.clone();
+                div()
+                    .mx_3()
+                    .mt_2()
+                    .p_2()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(theme::red())
+                    .bg(theme::red().opacity(0.10))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(11.))
+                            .text_color(theme::text())
+                            .child(msg.clone()),
+                    )
+                    .child(
+                        div().flex_none().child(
+                            Button::new("restore-open-patch-error")
+                                .debug_selector(|| "restore-open-patch-error".to_owned())
+                                .label("Open Patch File")
+                                .xsmall()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.restore_modal = None;
+                                    cx.emit(GitViewEvent::OpenPatchFile(err_open.clone()));
+                                    cx.notify();
+                                })),
+                        ),
+                    )
+            });
+            let restore_label = if modal.restoring {
+                "Restoring…"
+            } else if backup.restored_at_ms.is_some() {
+                "Restore Again"
+            } else {
+                "Restore"
+            };
+            div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .border_b_1()
+                        .border_color(theme::surface0())
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .truncate()
+                                .text_size(px(12.))
+                                .text_color(theme::text())
+                                .child(backup.file_path.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .text_size(px(11.))
+                                .child(
+                                    div()
+                                        .text_color(theme::green())
+                                        .child(format!("+{}", backup.added)),
+                                )
+                                .child(
+                                    div()
+                                        .text_color(theme::red())
+                                        .child(format!("−{}", backup.removed)),
+                                )
+                                .child(div().text_color(theme::overlay()).child(age))
+                                .children(
+                                    restored_note
+                                        .map(|note| div().text_color(theme::green()).child(note)),
+                                ),
+                        ),
+                )
+                .children(error_banner)
+                .child(preview_box)
+                .child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .border_t_1()
+                        .border_color(theme::surface0())
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(11.))
+                                .text_color(theme::overlay())
+                                .child(backup.path.display().to_string()),
+                        )
+                        .child(
+                            div().flex_none().child(
+                                Button::new("restore-open-patch")
+                                    .debug_selector(|| "restore-open-patch".to_owned())
+                                    .label("Open Patch File")
+                                    .xsmall()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.restore_modal = None;
+                                        cx.emit(GitViewEvent::OpenPatchFile(open_path.clone()));
+                                        cx.notify();
+                                    })),
+                            ),
+                        )
+                        .child(
+                            div().flex_none().child(
+                                Button::new("restore-apply-btn")
+                                    .debug_selector(|| "restore-apply-btn".to_owned())
+                                    .label(restore_label)
+                                    .xsmall()
+                                    .primary()
+                                    .disabled(modal.restoring || self.hunk_busy)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.restore_discard_backup_entry(
+                                            restore_id.clone(),
+                                            Some(restore_sha.clone()),
+                                            true,
+                                            cx,
+                                        );
+                                    })),
+                            ),
+                        ),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .flex_1()
+                .h_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(12.))
+                .text_color(theme::overlay())
+                .child("Select a backup to preview its patch.")
+                .into_any_element()
+        };
+
+        let dialog = div()
+            .id("restore-backups-modal")
+            .debug_selector(|| "restore-backups-modal".to_owned())
+            .w(px(820.))
+            .max_w(px(960.))
+            .h(px(520.))
+            .flex()
+            .flex_col()
+            .rounded_lg()
+            .border_1()
+            .border_color(theme::surface1())
+            .bg(theme::base())
+            .shadow_xl()
+            .overflow_hidden()
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(theme::surface0())
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .text_color(theme::text())
+                                    .child("Restore Discarded Changes"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(theme::overlay())
+                                    .child(discard_backup_retention_rule()),
+                            ),
+                    )
+                    .child(
+                        Button::new("git-restore-close")
+                            .debug_selector(|| "git-restore-close".to_owned())
+                            .label("Close")
+                            .ghost()
+                            .xsmall()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.dismiss_restore_modal(cx);
+                            })),
+                    ),
+            )
+            .child(div().flex_1().min_h_0().flex().overflow_hidden().child(list).child(right));
+
+        Some(
+            div()
+                .id("restore-backups-backdrop")
+                .absolute()
+                .inset_0()
+                .bg(theme::crust().opacity(0.6))
+                .flex()
+                .items_center()
+                .justify_center()
+                .occlude()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.dismiss_restore_modal(cx);
+                    }),
+                )
+                .child(dialog)
+                .into_any_element(),
+        )
+    }
 }
 
 pub(crate) fn button(
@@ -3002,6 +3731,76 @@ pub(crate) fn file_row_marked(
         )
 }
 
+/// Whether a diff view shows Markdown files rendered, and where the
+/// rendered file shown is scrolled to.
+#[derive(Default)]
+pub(crate) struct RenderedMarkdown {
+    pub(crate) on: bool,
+    /// The file the scroll position belongs to.
+    path: String,
+    scroll: gpui_kit::ScrollHandle,
+}
+
+impl RenderedMarkdown {
+    pub(crate) fn starting(on: bool) -> Self {
+        Self { on, ..Self::default() }
+    }
+
+    /// The toolbar's Rendered / Text switch, when the file shown is Markdown.
+    pub(crate) fn toggle<V: 'static>(
+        &self,
+        id: &'static str,
+        shown: Option<&ShownDiff>,
+        cx: &mut Context<V>,
+        access: fn(&mut V) -> &mut RenderedMarkdown,
+    ) -> Option<gpui_kit::Stateful<gpui_kit::Div>> {
+        shown.and_then(|shown| shown.markdown.as_ref())?;
+        let label = if self.on { "Text" } else { "Rendered" };
+        Some(button(id, label).on_click(cx.listener(move |view, _, _, cx| {
+            let state = access(view);
+            state.on = !state.on;
+            cx.notify();
+        })))
+    }
+
+    /// The rendered file, when it is to be shown rendered.
+    pub(crate) fn render(&mut self, id: &str, shown: Option<&ShownDiff>) -> Option<AnyElement> {
+        let shown = shown.filter(|_| self.on)?;
+        let blocks = shown.markdown.as_ref()?;
+        if self.path != shown.path {
+            self.path = shown.path.clone();
+            self.scroll = gpui_kit::ScrollHandle::new();
+        }
+        let header = div()
+            .h(px(28.))
+            .flex_none()
+            .px_3()
+            .flex()
+            .items_center()
+            .gap_3()
+            .border_b_1()
+            .border_color(theme::surface0())
+            .text_size(px(12.))
+            .child(div().truncate().child(shown.path.clone()))
+            .child(div().text_color(theme::green()).child(format!("+{}", shown.added)))
+            .child(div().text_color(theme::red()).child(format!("−{}", shown.removed)));
+        Some(
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(header)
+                .child(div().flex_1().min_h_0().child(crate::markdown_diff_view::render(
+                    &format!("{id}-{}", shown.path),
+                    blocks,
+                    &self.scroll,
+                    crate::pr_review_view::open_safe_markdown_link,
+                )))
+                .into_any_element(),
+        )
+    }
+}
+
 /// The diff viewer: a header, then the rows in one column or two.
 pub(crate) fn render_diff(shown: Option<&ShownDiff>, side_by_side: bool) -> AnyElement {
     let message = |text: &'static str| {
@@ -3079,7 +3878,7 @@ pub(crate) fn render_diff_rows(
 
 /// Wrap a diff list with horizontal wheel scrolling and a bottom scrollbar
 /// when lines overflow the viewport. `extra_gutter` is any width taken beside
-/// the diff rows (such as Code Review's line-comment buttons).
+/// the diff rows (such as PR Review's line-comment buttons).
 pub(crate) fn wrap_diff_h_scroll(
     body: AnyElement,
     scroll: DiffScroll,
@@ -3530,19 +4329,23 @@ impl Render for GitView {
                 })
             })
             .flatten();
-        let diff_el = self.comments.render_commented_diff_with_hunks(
-            shown.as_ref(),
-            diff_error.as_deref(),
-            baseline_note.as_deref(),
-            scope_key,
-            self.side_by_side,
-            hunk_bridge,
-            cx,
-            |view| &mut view.comments,
-            |view| view.diff.as_ref(),
-            |view| view.side_by_side,
-            |_, action, cx| cx.emit(GitViewEvent::Comment(action)),
-        );
+        let rendered = self.rendered_markdown.render("git-markdown", shown.as_ref());
+        let diff_el = match rendered {
+            Some(rendered) => rendered,
+            None => self.comments.render_commented_diff_with_hunks(
+                shown.as_ref(),
+                diff_error.as_deref(),
+                baseline_note.as_deref(),
+                scope_key,
+                self.side_by_side,
+                hunk_bridge,
+                cx,
+                |view| &mut view.comments,
+                |view| view.diff.as_ref(),
+                |view| view.side_by_side,
+                |_, action, cx| cx.emit(GitViewEvent::Comment(action)),
+            ),
+        };
         let tray = self.comments.render_tray(
             cx,
             |view| &mut view.comments,
@@ -3599,25 +4402,69 @@ impl Render for GitView {
             )
             .children(self.render_picker(cx))
             .children(self.render_file_menu(cx))
-            .children(self.toast.clone().map(|(text, is_error)| {
+            .children(self.render_restore_modal(cx))
+            .children(self.toast.clone().map(|toast| {
+                let undo_entry = toast.undo_backup.clone();
+                let open_patch_path = toast.open_patch.clone();
                 div()
                     .id("git-toast")
                     .absolute()
                     .bottom_4()
                     .right_4()
-                    .max_w(px(480.))
+                    .max_w(px(540.))
                     .p_3()
                     .rounded_lg()
                     .border_1()
-                    .border_color(if is_error { theme::red() } else { theme::surface1() })
+                    .border_color(if toast.is_error { theme::red() } else { theme::surface1() })
                     .bg(theme::surface0())
                     .text_size(px(12.))
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.toast = None;
-                        cx.notify();
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .occlude()
+                    .child(
+                        div()
+                            .id("git-toast-text")
+                            .flex_1()
+                            .min_w_0()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toast = None;
+                                cx.notify();
+                            }))
+                            .child(toast.text),
+                    )
+                    .children(undo_entry.map(|(filename, sha)| {
+                        div().flex_none().child(
+                            Button::new("git-toast-undo")
+                                .debug_selector(|| "git-toast-undo".to_owned())
+                                .label("Undo")
+                                .xsmall()
+                                .primary()
+                                .disabled(self.hunk_busy)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.restore_discard_backup_entry(
+                                        filename.clone(),
+                                        Some(sha.clone()),
+                                        false,
+                                        cx,
+                                    );
+                                })),
+                        )
                     }))
-                    .child(text)
+                    .children(open_patch_path.map(|path| {
+                        div().flex_none().child(
+                            Button::new("git-toast-open-patch")
+                                .debug_selector(|| "git-toast-open-patch".to_owned())
+                                .label("Open Patch")
+                                .xsmall()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toast = None;
+                                    cx.emit(GitViewEvent::OpenPatchFile(path.clone()));
+                                    cx.notify();
+                                })),
+                        )
+                    }))
             }))
     }
 }
@@ -3697,8 +4544,8 @@ mod tests {
         view.read_with(cx, |view, cx| {
             assert!(view.message.read(cx).value().is_empty());
             assert!(
-                view.toast.as_ref().is_some_and(|(text, is_error)| {
-                    text.starts_with("Committed ") && !is_error
+                view.toast.as_ref().is_some_and(|toast| {
+                    toast.text.starts_with("Committed ") && !toast.is_error
                 })
             );
             assert_eq!(view.selected, None);
@@ -3925,6 +4772,71 @@ mod tests {
         // Plaintext patches produce no syntax colours.
         let plain = colour_patch_for_theme("LICENSE", None, &file.rows, false);
         assert!(plain.of(added_1).is_none());
+    }
+
+    #[gpui_kit::test]
+    fn a_markdown_diff_switches_between_text_and_rendered(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::Modifiers;
+
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        git(&root, &["init", "-q", "-b", "main"]);
+        for (key, value) in
+            [("user.name", "Tester"), ("user.email", "t@example.com"), ("commit.gpgsign", "false")]
+        {
+            git(&root, &["config", key, value]);
+        }
+        std::fs::write(
+            root.join("README.md"),
+            "# Title\n\nThe quick brown fox.\n\nGoing away soon, all of it.\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("main.rs"), "fn a() {}\n").unwrap();
+        git(&root, &["add", "-A"]);
+        git(&root, &["commit", "-q", "-m", "first"]);
+        std::fs::write(root.join("README.md"), "# Title\n\nThe quick red fox.\n\n- new item\n")
+            .unwrap();
+        std::fs::write(root.join("main.rs"), "fn b() {}\n").unwrap();
+
+        let tool = Tool::new("git", None, tempest_core::config::PathResolver::default());
+        let (view, cx) =
+            cx.add_window_view(|window, cx| GitView::new(root.clone(), tool, None, window, cx));
+        cx.run_until_parked();
+
+        // A source file offers no rendered view.
+        view.update(cx, |view, cx| {
+            view.selected = Some(("main.rs".into(), false));
+            view.load_diff(cx);
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("git-diff-markdown").is_none(), "no switch for main.rs");
+
+        view.update(cx, |view, cx| {
+            view.selected = Some(("README.md".into(), false));
+            view.load_diff(cx);
+        });
+        cx.run_until_parked();
+        let switch = cx.debug_bounds("git-diff-markdown").expect("switch for a Markdown file");
+        assert!(cx.debug_bounds("markdown-diff-changed").is_none(), "starts as text");
+
+        cx.simulate_click(switch.center(), Modifiers::default());
+        cx.run_until_parked();
+        for selector in [
+            "markdown-diff-unchanged",
+            "markdown-diff-changed",
+            "markdown-diff-removed",
+            "markdown-diff-added",
+        ] {
+            assert!(cx.debug_bounds(selector).is_some(), "{selector} is drawn");
+        }
+        assert!(cx.debug_bounds("diff-body").is_none(), "the text rows give way");
+
+        let switch = cx.debug_bounds("git-diff-markdown").expect("switch stays");
+        cx.simulate_click(switch.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("markdown-diff-changed").is_none(), "back to text");
+        assert!(cx.debug_bounds("diff-body").is_some(), "the text rows are back");
     }
 
     #[gpui_kit::test]

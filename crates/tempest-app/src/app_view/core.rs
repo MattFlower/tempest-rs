@@ -431,6 +431,10 @@ pub(crate) struct AppCore {
     /// binding the toolbar "Stop Local Agent" action to that exact handover so a superseded
     /// earlier confirmation can never surface under a newer moved badge.
     pub(super) latest_move_handover: HashMap<String, (String, Option<String>)>,
+    /// Explicit opt-in hand-off fallback offered after an exact-resume pre-launch probe or
+    /// launch failure (keyed by local worktree path; never auto-triggered).
+    pub(super) failed_exact_resume_fallbacks:
+        HashMap<String, super::move_to_host::FailedExactResumeFallback>,
     pub(super) remembered_directories: BTreeMap<String, Vec<String>>,
     pub(super) checking_out: HashSet<(String, u64)>,
     pub(super) perf_trace: tempest_core::perf_trace::PerfTrace,
@@ -463,6 +467,15 @@ pub(crate) struct AppCore {
     pub(super) pr_details: HashMap<String, (Instant, Option<tempest_core::pr::detail::PrDetail>)>,
     pub(super) pr_watch: tempest_core::pr::watch::WatchStore,
     pub(super) pr_work: pr_watch::PrWork,
+    /// In-flight check-fix sends (shared by BOTH manual sends and PR Auto-fix)
+    /// keyed by `"{pr_key}\0{run_key}"` so neither two windows nor Auto-fix
+    /// can double-send the same check run.
+    pub(super) pr_checks_sending: HashSet<String>,
+    /// Newly launched agent tabs for manual check-fix sends awaiting launch
+    /// confirmation before recording receipts in `pr-watch.json`.
+    pub(super) pending_check_fix_launches: HashMap<String, super::pr::PendingCheckFixLaunch>,
+    /// Workflow run IDs currently being re-run across any window.
+    pub(super) pr_checks_rerunning: HashSet<u64>,
     pub(super) pr_statuses: HashMap<String, (Instant, Option<tempest_core::pr::review::Detail>)>,
     pub(super) panel_prs: HashMap<String, Vec<String>>,
     pub(super) pr_viewer: Option<String>,
@@ -725,6 +738,7 @@ impl AppCore {
             move_recovery: HashMap::new(),
             pending_move_handovers: HashMap::new(),
             latest_move_handover: HashMap::new(),
+            failed_exact_resume_fallbacks: HashMap::new(),
             remembered_directories: BTreeMap::new(),
             checking_out: Default::default(),
             perf_trace: tempest_core::perf_trace::PerfTrace::new(perf_log_file),
@@ -756,6 +770,9 @@ impl AppCore {
             pr_details: HashMap::new(),
             pr_watch: Default::default(),
             pr_work: Default::default(),
+            pr_checks_sending: HashSet::new(),
+            pending_check_fix_launches: HashMap::new(),
+            pr_checks_rerunning: HashSet::new(),
             pr_statuses: HashMap::new(),
             panel_prs: HashMap::new(),
             pr_viewer: None,
@@ -2067,6 +2084,13 @@ impl AppCore {
                 {
                     self.fail_pending_launch_comments(terminal_id, message.clone(), cx);
                 }
+                if self
+                    .pending_check_fix_launches
+                    .get(terminal_id)
+                    .is_some_and(|p| p.worktree == worktree_path)
+                {
+                    self.fail_pending_check_fix_launch(terminal_id, message.clone(), cx);
+                }
                 self.fail_pending_move_handover(worktree_path, terminal_id, message.clone(), cx);
             }
             TerminalViewEvent::Exited(code) => {
@@ -2076,6 +2100,13 @@ impl AppCore {
                     .is_some_and(|p| p.worktree == worktree_path)
                 {
                     self.on_launch_terminal_exited(terminal_id, *code, cx);
+                }
+                if self
+                    .pending_check_fix_launches
+                    .get(terminal_id)
+                    .is_some_and(|p| p.worktree == worktree_path)
+                {
+                    self.on_check_fix_terminal_exited(terminal_id, *code, cx);
                 }
                 self.on_pending_move_handover_exited(worktree_path, terminal_id, *code, cx);
             }
@@ -2806,6 +2837,13 @@ impl AppCore {
             self.launch_overrides.remove(entry);
             if self.pending_launch_comments.get(id).is_some_and(|p| p.worktree == *worktree) {
                 self.fail_pending_launch_comments(
+                    id,
+                    "Agent tab was closed before starting.".to_owned(),
+                    cx,
+                );
+            }
+            if self.pending_check_fix_launches.get(id).is_some_and(|p| p.worktree == *worktree) {
+                self.fail_pending_check_fix_launch(
                     id,
                     "Agent tab was closed before starting.".to_owned(),
                     cx,

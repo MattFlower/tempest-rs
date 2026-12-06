@@ -33,6 +33,58 @@ const WATCHED_EVERY: Duration = Duration::from_secs(120);
 /// Merges tried at one head before giving up on it.
 const MERGE_TRIES: u32 = 3;
 
+/// Per-option watch mutations queued while `pr-watch.json` is still loading so
+/// toggling one option or recording a manual receipt never clobbers other saved
+/// flags from disk.
+#[derive(Clone, Debug)]
+pub(super) enum PreloadWatchOp {
+    SetOption {
+        option: WatchOption,
+        on: bool,
+        agent: Option<String>,
+        worktree: Option<String>,
+        now_iso: String,
+    },
+    Dismiss,
+    RecordManualCheckRuns(Vec<String>),
+}
+
+fn apply_preload_watch_op(watch: &mut Watch, op: &PreloadWatchOp) {
+    match op {
+        PreloadWatchOp::SetOption { option, on, agent, worktree, now_iso } => {
+            match option {
+                WatchOption::AutoFix => {
+                    if *on {
+                        watch.enable_auto_fix(agent.clone(), now_iso.clone());
+                    } else {
+                        watch.auto_fix = false;
+                    }
+                }
+                WatchOption::MergeWhenReady => {
+                    watch.merge_when_ready = *on;
+                    watch.merge_tried = None;
+                }
+                WatchOption::AutoArchive => watch.auto_archive = *on,
+            }
+            if watch.worktree_path.is_none() {
+                watch.worktree_path = worktree.clone();
+            }
+            if *on {
+                watch.finished = false;
+            }
+        }
+        PreloadWatchOp::Dismiss => {
+            watch.dismissed = true;
+            watch.auto_fix = false;
+            watch.merge_when_ready = false;
+            watch.auto_archive = false;
+        }
+        PreloadWatchOp::RecordManualCheckRuns(runs) => {
+            watch.record_manual_check_runs(runs);
+        }
+    }
+}
+
 /// What is under way for pull requests, by address, so that a poll that
 /// comes round again meanwhile does not start it twice.
 #[derive(Default)]
@@ -61,9 +113,17 @@ pub(super) struct PrWork {
     polling: HashMap<String, u64>,
     next_poll_seq: u64,
     /// `pr-watch.json` has been read: until then nothing is written.
-    loaded: bool,
+    pub(super) loaded: bool,
     saving: bool,
     save_again: bool,
+    /// Per-option mutations and manual check-send receipts queued before
+    /// `pr-watch.json` finishes its initial load; replayed in order onto the
+    /// loaded store so untouched saved flags are preserved.
+    pub(super) pending_ops: Vec<(String, PreloadWatchOp)>,
+    /// Active PR URLs whose watch option was turned on before `pr-watch.json`
+    /// finished loading; polled only after disk receipts have been loaded and
+    /// queued options replayed.
+    pub(super) poll_after_load: HashSet<String>,
 }
 
 impl PrWork {
@@ -129,44 +189,20 @@ pub(super) fn pr_key(url: &str) -> String {
     review::canonical_pr_url(url).unwrap_or_else(|| url.to_owned())
 }
 
+/// Shared process-wide claim key in `AppCore::pr_checks_sending` for both
+/// manual check sends and PR Auto-fix check tells.
+pub(super) fn check_send_lock_key(pr_key: &str, run_key: &str) -> String {
+    format!("{pr_key}\0{run_key}")
+}
+
 impl AppCore {
     pub(super) fn start_pr_watch(&mut self, cx: &mut Context<Self>) {
         let path = WatchStore::file(&self.paths);
         self.pr_watch = WatchStore::empty(path.clone());
         let task = cx.spawn(async move |this, cx| {
-            let mut store =
-                cx.background_executor().spawn(async move { WatchStore::load(path) }).await;
+            let store = cx.background_executor().spawn(async move { WatchStore::load(path) }).await;
             let loaded = this.update(cx, |this, cx| {
-                // What was chosen while it was being read wins; what was
-                // read is kept besides (what was told, who to tell).
-                for (url, chosen) in std::mem::take(&mut this.pr_watch.prs) {
-                    let watch = store.entry(&url);
-                    let turned_fix_on = chosen.auto_fix && !watch.auto_fix;
-                    watch.auto_fix = chosen.auto_fix;
-                    watch.merge_when_ready = chosen.merge_when_ready;
-                    watch.auto_archive = chosen.auto_archive;
-                    watch.dismissed = chosen.dismissed;
-                    watch.finished = chosen.finished;
-                    if turned_fix_on || chosen.fix_since.is_some() {
-                        watch.reported_failures = chosen.reported_failures;
-                        watch.reported_conflict = chosen.reported_conflict;
-                        watch.handled = chosen.handled;
-                    }
-                    for (to, from) in [
-                        (&mut watch.agent_id, chosen.agent_id),
-                        (&mut watch.worktree_path, chosen.worktree_path),
-                        (&mut watch.fix_since, chosen.fix_since),
-                    ] {
-                        if from.is_some() {
-                            *to = from;
-                        }
-                    }
-                }
-                this.pr_watch = store;
-                this.pr_work.loaded = true;
-                if std::mem::take(&mut this.pr_work.save_again) {
-                    this.save_pr_watch(cx);
-                }
+                this.merge_loaded_pr_watch(store, cx);
                 cx.notify();
             });
             if loaded.is_err() {
@@ -180,6 +216,64 @@ impl AppCore {
             }
         });
         self._tasks.push(task);
+    }
+
+    /// Merge `pr-watch.json` loaded from disk by replaying any per-option
+    /// mutations and manual check-send receipts queued before disk load
+    /// finished, so untouched saved flags are never overwritten.
+    pub(super) fn merge_loaded_pr_watch(&mut self, mut store: WatchStore, cx: &mut Context<Self>) {
+        let pending = std::mem::take(&mut self.pr_work.pending_ops);
+        let had_pending = !pending.is_empty();
+        for (url, op) in pending {
+            apply_preload_watch_op(store.entry(&url), &op);
+        }
+        self.pr_watch = store;
+        self.pr_work.loaded = true;
+        if had_pending || std::mem::take(&mut self.pr_work.save_again) {
+            self.save_pr_watch(cx);
+        }
+        let pending_polls: Vec<String> = self.pr_work.poll_after_load.drain().collect();
+        for url in pending_polls {
+            if self.pr_watch.prs.get(&url).is_some_and(Watch::is_active) {
+                self.poll_pr(url, cx);
+            }
+        }
+    }
+
+    /// Record manual check-send receipts safely even before `pr-watch.json`
+    /// finishes loading on startup.
+    pub(super) fn record_manual_check_runs(
+        &mut self,
+        pr_key: &str,
+        run_keys: &[String],
+        cx: &mut Context<Self>,
+    ) {
+        if run_keys.is_empty() {
+            return;
+        }
+        if !self.pr_work.loaded {
+            self.pr_work.pending_ops.push((
+                pr_key.to_owned(),
+                PreloadWatchOp::RecordManualCheckRuns(run_keys.to_vec()),
+            ));
+            self.pr_work.save_again = true;
+            return;
+        }
+        self.pr_watch.entry(pr_key).record_manual_check_runs(run_keys);
+        self.save_pr_watch(cx);
+    }
+
+    /// Effective [`Watch`] for `pr_key`, including any pre-load queued ops.
+    pub(super) fn effective_pr_watch(&self, pr_key: &str) -> Watch {
+        let mut watch = self.pr_watch.get(pr_key);
+        if !self.pr_work.loaded {
+            for (url, op) in &self.pr_work.pending_ops {
+                if url == pr_key {
+                    apply_preload_watch_op(&mut watch, op);
+                }
+            }
+        }
+        watch
     }
 
     /// The pull requests the Session panel lists for every visible window
@@ -320,9 +414,16 @@ impl AppCore {
 
     /// Watch a pull request seen for the first time as Settings → Agents
     /// → Pull requests says, if it is a new one of the user's own.
-    fn apply_pr_defaults(&mut self, url: &str, detail: &Detail, cx: &mut Context<Self>) {
-        // Once chosen for, or dismissed, it is left as it is.
-        if self.pr_watch.prs.contains_key(url) || !self.pr_work.loaded {
+    pub(super) fn apply_pr_defaults(&mut self, url: &str, detail: &Detail, cx: &mut Context<Self>) {
+        // Once chosen for, or dismissed, it is left as it is. A receipt-only
+        // entry from a manual check send is NOT an explicit watch choice, so
+        // defaults still apply while keeping the manual receipts.
+        let existing_receipts = match self.pr_watch.prs.get(url) {
+            Some(existing) if !existing.is_receipt_only() => return,
+            Some(existing) => Some(existing.manually_sent_check_runs.clone()),
+            None => None,
+        };
+        if !self.pr_work.loaded {
             return;
         }
         let Some(defaults) = self.config.pr_defaults.as_ref() else {
@@ -333,7 +434,10 @@ impl AppCore {
         }
         let worktree = self.pr_worktree_path(url);
         let agent = worktree.as_deref().and_then(|path| self.pr_agent_terminal(path));
-        let watch = Watch::from_defaults(defaults, agent, worktree, iso8601(now_ms()));
+        let mut watch = Watch::from_defaults(defaults, agent, worktree, iso8601(now_ms()));
+        if let Some(receipts) = existing_receipts {
+            watch.manually_sent_check_runs = receipts;
+        }
         if watch.auto_fix {
             self.pr_work.bump_fix_generation(url);
         }
@@ -377,13 +481,22 @@ impl AppCore {
             .and_then(|tab| tab.terminal_id.clone())
     }
 
-    fn act_on_pr(
+    pub(super) fn act_on_pr(
         &mut self,
         url: &str,
         detail: &Detail,
         feedback: Option<&Feedback>,
         cx: &mut Context<Self>,
     ) {
+        if !self.pr_work.loaded {
+            // Gate automated actions until `pr-watch.json` finishes loading and
+            // replaying queued options so saved receipts are never missed and
+            // automatic deliveries cannot be overwritten by the initial load.
+            if self.pr_watch.prs.get(url).is_some_and(Watch::is_active) {
+                self.pr_work.poll_after_load.insert(url.to_owned());
+            }
+            return;
+        }
         if !self.pr_watch.prs.get(url).is_some_and(Watch::is_active) {
             return;
         }
@@ -407,12 +520,31 @@ impl AppCore {
                 }
             }
         }
+        // Defer any check-failure tell whose check runs are currently claimed by
+        // an in-flight manual send (or another send) in `AppCore::pr_checks_sending`.
+        let tells: Vec<(String, Delivery)> = tells
+            .into_iter()
+            .filter(|(_, delivery)| {
+                !delivery
+                    .check_runs
+                    .iter()
+                    .any(|rk| self.pr_checks_sending.contains(&check_send_lock_key(url, rk)))
+            })
+            .collect();
         // While a message for this auto-fix activation is on its way, the same
         // news is not sent again.
         if !tells.is_empty()
             && let Some(generation) = self.pr_work.start_tell(url)
         {
-            self.tell_agent(url, &watch, generation, tells, cx);
+            let lock_keys: Vec<String> = tells
+                .iter()
+                .flat_map(|(_, d)| d.check_runs.iter())
+                .map(|rk| check_send_lock_key(url, rk))
+                .collect();
+            for k in &lock_keys {
+                self.pr_checks_sending.insert(k.clone());
+            }
+            self.tell_agent(url, &watch, generation, tells, lock_keys, cx);
         }
     }
 
@@ -449,34 +581,58 @@ impl AppCore {
         watch: &Watch,
         generation: u64,
         tells: Vec<(String, Delivery)>,
+        lock_keys: Vec<String>,
         cx: &mut Context<Self>,
     ) {
         let url = url.to_owned();
-        let trouble = match (&watch.agent_id, &self.host) {
-            (_, None) => {
+        let test_post = self.pick_post.clone();
+        let trouble = match (&watch.agent_id, &self.host, &test_post) {
+            (_, None, None) => {
                 Some("Auto-fix cannot reach agents: Tempest is running without herdr-core.")
             }
-            (None, _) => Some(
+            (None, _, _) => Some(
                 "Auto-fix has news, but no agent tab was in front when it was turned on: turn it off and on with the agent's tab in front.",
             ),
             _ => None,
         };
         if let Some(trouble) = trouble {
+            for k in &lock_keys {
+                self.pr_checks_sending.remove(k);
+            }
             self.pr_work.finish_tell(&url, generation);
             self.fix_trouble(&url, trouble.to_owned());
             return;
         }
-        let (Some(agent), Some(host)) = (watch.agent_id.clone(), self.host.as_ref()) else {
+        let Some(agent) = watch.agent_id.clone() else {
+            for k in &lock_keys {
+                self.pr_checks_sending.remove(k);
+            }
             self.pr_work.finish_tell(&url, generation);
             return;
         };
-        let (client, paths) = (host.client().clone(), self.paths.clone());
+        let host_client = self.host.as_ref().map(|h| h.client().clone());
+        let paths = self.paths.clone();
         cx.spawn(async move |this, cx| {
             let (delivered, error) = cx
                 .background_executor()
                 .spawn(async move {
-                    let mut control = Control::new(client, paths, Caller::default());
                     let mut delivered = Vec::new();
+                    if let Some(post) = test_post {
+                        for (message, delivery) in tells {
+                            match post.post(&agent, &agent, &message, true) {
+                                Ok(()) => delivered.push(delivery),
+                                Err(error) => return (delivered, Some(error)),
+                            }
+                        }
+                        return (delivered, None);
+                    }
+                    let Some(client) = host_client else {
+                        return (
+                            delivered,
+                            Some("Tempest is running without herdr-core.".to_owned()),
+                        );
+                    };
+                    let mut control = Control::new(client, paths, Caller::default());
                     for (message, delivery) in tells {
                         let sent = control.send(SendMessageParams {
                             target_id: agent.clone(),
@@ -497,19 +653,24 @@ impl AppCore {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                // Ignore completions from a superseded or disabled auto-fix
-                // activation so a previous agent's send cannot record delivery
-                // on the current watch or surface stale trouble.
-                if !this.pr_work.finish_tell(&url, generation) || !this.pr_watch.get(&url).auto_fix
-                {
-                    return;
-                }
-                if !delivered.is_empty() {
+                // Record delivered receipts BEFORE releasing `pr_checks_sending`
+                // so a concurrent manual send cannot slip in between release and
+                // persistence.
+                let active =
+                    this.pr_work.finish_tell(&url, generation) && this.pr_watch.get(&url).auto_fix;
+                if active && !delivered.is_empty() {
                     let watch = this.pr_watch.entry(&url);
                     for delivery in &delivered {
                         watch.delivered(delivery);
                     }
                     this.save_pr_watch(cx);
+                }
+                for k in &lock_keys {
+                    this.pr_checks_sending.remove(k);
+                }
+                if !active {
+                    cx.notify();
+                    return;
                 }
                 match error {
                     Some(error) => this.fix_trouble(
@@ -735,34 +896,34 @@ impl AppView {
         let agent = self.session_panel_agent_terminal(cx);
         let worktree = self.selected.clone();
         self.core.update(cx, |core, cx| {
-            let watch = core.pr_watch.entry(&url);
-            match option {
-                WatchOption::AutoFix => {
-                    core.pr_work.bump_fix_generation(&url);
-                    if on {
-                        watch.enable_auto_fix(agent, iso8601(now_ms()));
-                        core.pr_work.fix_trouble.remove(&url);
-                    } else {
-                        watch.auto_fix = false;
-                    }
+            let op = PreloadWatchOp::SetOption {
+                option,
+                on,
+                agent,
+                worktree,
+                now_iso: iso8601(now_ms()),
+            };
+            if option == WatchOption::AutoFix {
+                core.pr_work.bump_fix_generation(&url);
+                if on {
+                    core.pr_work.fix_trouble.remove(&url);
                 }
-                WatchOption::MergeWhenReady => {
-                    watch.merge_when_ready = on;
-                    watch.merge_tried = None;
-                }
-                WatchOption::AutoArchive => watch.auto_archive = on,
-            }
-            if watch.worktree_path.is_none() {
-                watch.worktree_path = worktree;
             }
             if on {
-                watch.finished = false;
                 core.pr_work.archive_put_off.remove(&url);
                 core.pr_work.merge_failures.remove(&url);
             }
+            if !core.pr_work.loaded {
+                core.pr_work.pending_ops.push((url.clone(), op.clone()));
+            }
+            apply_preload_watch_op(core.pr_watch.entry(&url), &op);
             core.save_pr_watch(cx);
             if on {
-                core.poll_pr(url, cx);
+                if core.pr_work.loaded {
+                    core.poll_pr(url, cx);
+                } else {
+                    core.pr_work.poll_after_load.insert(url);
+                }
             }
             cx.notify();
         });
@@ -772,12 +933,11 @@ impl AppView {
         let url = pr_key(url);
         self.core.update(cx, |core, cx| {
             core.pr_work.bump_fix_generation(&url);
-            let watch = core.pr_watch.entry(&url);
-            watch.dismissed = true;
-            // A dismissed pull request is no longer acted on either.
-            watch.auto_fix = false;
-            watch.merge_when_ready = false;
-            watch.auto_archive = false;
+            let op = PreloadWatchOp::Dismiss;
+            if !core.pr_work.loaded {
+                core.pr_work.pending_ops.push((url.clone(), op.clone()));
+            }
+            apply_preload_watch_op(core.pr_watch.entry(&url), &op);
             core.save_pr_watch(cx);
             cx.notify();
         });

@@ -146,6 +146,23 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   (`adopt_created`). `Control::launch` sends an `ssh://` worktree to
   `launch_on_machine`, which prepares the command as the app does and
   runs it with `RunParams::on`.
+- **Fan-out.** `ContestantPlacer` (control) places each contestant in turn
+  with a reservation, so a run spreads over this Mac and the hosts. A host
+  qualifies only if it keeps a clone (`repo_for`) that has, or can fetch,
+  the run's base commit (`ensure_commit`, memoized per host); the
+  contestant is then made by `create_worktree_at_commit` (a new branch at
+  that exact commit, `--no-track`), and its prepare script runs there.
+  Otherwise it stays here. Both the dialog and `fan_out_agents` use it. A
+  host contestant has no `WorktreeIdentity`: its path is its `ssh://`
+  path. In the Agent Runs view its numbers come from `changes_since`
+  (numstat, untracked files and their lines, status, by the host's git);
+  Agent and Diff work, Open PR and the side-by-side file compare do not.
+  Keep checks a host contestant by finding it in its host's
+  `git worktree list` at its path on its branch (`WinnerIdentity::Host`),
+  counts its agents there as busy (`is_worktree_agent_busy` with host
+  addresses), asks once for all losers on hosts (`delete_host_losers`),
+  removes them with `remove_worktree`, and then goes on to the local
+  losers' Archive dialogs as before.
 
 ## Files, editor and Git over herdr-core
 
@@ -515,3 +532,6 @@ a host, and From Issue, From PR and Scheduled Work make worktrees on this
 Mac only; `.worktreeinclude`
 and archive scripts are not run on a host; titles, hiding and the Worktree
 Manager do not cover host worktrees; Jujutsu repositories are not placed.
+Fan-out contestants on hosts cannot open a pull request from Agent Runs,
+are left out of the side-by-side file compare, and are not archived (no
+archive script, no archive lock) but deleted.

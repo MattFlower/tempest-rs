@@ -22,8 +22,7 @@ use tempest_core::agents::{
 use tempest_core::companion::store::base64_encode;
 use tempest_core::config::{AppConfig, McpToolConfig, PathResolver, Paths};
 use tempest_core::fan_out::{
-    FanOutContestant, FanOutError, FanOutRun, FanOutStore, WorktreeIdentity, plan_run,
-    reserve_agent_slots,
+    FanOutContestant, FanOutError, FanOutRun, FanOutStore, plan_run, reserve_agent_slots,
 };
 use tempest_core::host_helpers::format_remote_show_label;
 use tempest_core::hosts;
@@ -1933,13 +1932,38 @@ impl Control {
             contestants: Vec::with_capacity(plan.contestants.len()),
         };
 
+        // Each contestant goes where there is room: this Mac until it is
+        // busy, then a host that has the base commit.
+        let hc = self.hc.clone();
+        let paths = self.paths.clone();
+        let placement_config = self.manager().config().placement.clone().unwrap_or_default();
+        let origin = self.manager().origin_url(&repo.path);
+        let prepare_script = self.manager().repo_settings(&repo.path).prepare_script;
+        let placer = crate::placement::ContestantPlacer::new(
+            &hc,
+            &paths,
+            placement_config,
+            &repo.path,
+            origin,
+            &resolved_base.commit,
+        );
+
         for planned in plan.contestants {
             reservation.touch();
-            let created = match self.manager().create_worktree_at(
-                &repo.id,
+            let created = match placer.create(
                 &planned.worktree_name,
                 &planned.branch_name,
-                &resolved_base.commit,
+                &prepare_script,
+                || {
+                    self.manager()
+                        .create_worktree_at(
+                            &repo.id,
+                            &planned.worktree_name,
+                            &planned.branch_name,
+                            &resolved_base.commit,
+                        )
+                        .map_err(|error| error.0)
+                },
             ) {
                 Ok(created) => created,
                 Err(error) => {
@@ -1962,16 +1986,15 @@ impl Control {
                     return Err(ControlError::new(
                         400,
                         "workspace_create_failed",
-                        format!("{}{note}", error.0),
+                        format!("{error}{note}"),
                     ));
                 }
             };
-            let identity = WorktreeIdentity::capture(Path::new(&created.worktree.path));
 
             let launched = self.launch(LaunchAgentParams {
                 agent: Some(planned.spec.agent),
                 prompt: Some(plan.prompt.clone()),
-                worktree: Some(created.worktree.path.clone()),
+                worktree: Some(created.worktree_path.clone()),
                 cwd_fallback: None,
                 model: planned.spec.model.clone(),
                 effort: planned.spec.effort.clone(),
@@ -1995,15 +2018,15 @@ impl Control {
                 agent: planned.spec.agent,
                 model: planned.spec.model,
                 effort: planned.spec.effort,
-                worktree_id: created.worktree.id,
-                worktree_name: created.worktree.name,
-                worktree_path: created.worktree.path,
+                worktree_id: created.worktree_id,
+                worktree_name: created.worktree_name,
+                worktree_path: created.worktree_path,
                 branch_name: planned.branch_name,
-                worktree_identity: identity,
+                worktree_identity: created.identity,
                 agent_id,
                 prepare_error: created.prepare_error,
                 launch_error,
-                worktree_include: created.include_report.filter(|r| !r.is_empty()),
+                worktree_include: created.include_report,
             });
             if let Err(save_err) = FanOutStore::checkpoint_run(&self.paths, run.clone(), is_initial)
             {

@@ -168,6 +168,151 @@ pub fn place_new_worktree(
     placement::place(paths, &measured, want)
 }
 
+/// A fan-out contestant's worktree, wherever it was made.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ContestantWorktree {
+    /// The manager's id here; the `ssh://` path on a host.
+    pub worktree_id: String,
+    pub worktree_name: String,
+    /// The local path, or `ssh://<machine>/<path>`.
+    pub worktree_path: String,
+    pub identity: Option<tempest_core::fan_out::WorktreeIdentity>,
+    pub prepare_error: Option<String>,
+    pub include_report: Option<tempest_core::worktree_include::WorktreeIncludeReport>,
+    /// The host it is on; none for this Mac.
+    pub machine: Option<String>,
+}
+
+impl ContestantWorktree {
+    /// One made on this Mac.
+    pub fn here(created: tempest_core::worktree::CreatedWorktree) -> ContestantWorktree {
+        ContestantWorktree {
+            identity: tempest_core::fan_out::WorktreeIdentity::capture(std::path::Path::new(
+                &created.worktree.path,
+            )),
+            worktree_id: created.worktree.id,
+            worktree_name: created.worktree.name,
+            worktree_path: created.worktree.path,
+            prepare_error: created.prepare_error,
+            include_report: created.include_report.filter(|report| !report.is_empty()),
+            machine: None,
+        }
+    }
+}
+
+/// Places the contestants of one fan-out run one by one, each counting
+/// the ones before it: on this Mac until it is busy, then on the host
+/// with the most room that keeps a clone of the repository and has the
+/// run's base commit (fetched once per host if need be).
+pub struct ContestantPlacer<'a> {
+    client: &'a HcClient,
+    paths: &'a Paths,
+    config: PlacementConfig,
+    host_folders: HostFolders,
+    repo_path: String,
+    origin: Option<String>,
+    base_commit: String,
+    /// Each host asked, and its clone if it has the base commit.
+    asked: std::cell::RefCell<BTreeMap<String, Option<hosts::HostRepo>>>,
+}
+
+impl<'a> ContestantPlacer<'a> {
+    pub fn new(
+        client: &'a HcClient,
+        paths: &'a Paths,
+        config: PlacementConfig,
+        repo_path: &str,
+        origin: Option<String>,
+        base_commit: &str,
+    ) -> ContestantPlacer<'a> {
+        ContestantPlacer {
+            client,
+            paths,
+            config,
+            host_folders: HostFolders::load(paths),
+            repo_path: repo_path.to_owned(),
+            origin,
+            base_commit: base_commit.to_owned(),
+            asked: Default::default(),
+        }
+    }
+
+    /// The clone on `machine` that can take a contestant, if any.
+    fn clone_on(&self, machine: &str) -> Option<hosts::HostRepo> {
+        if let Some(known) = self.asked.borrow().get(machine) {
+            return known.clone();
+        }
+        let found = self
+            .host_folders
+            .repo_for(machine, &self.repo_path, self.origin.as_deref())
+            .cloned()
+            .filter(|repo| {
+                let runner = HcRunner { client: self.client.clone(), machine: machine.to_owned() };
+                tempest_core::host_worktrees::ensure_commit(&runner, &repo.path, &self.base_commit)
+                    .unwrap_or(false)
+            });
+        self.asked.borrow_mut().insert(machine.to_owned(), found.clone());
+        found
+    }
+
+    /// Make one contestant's worktree: `make_here` makes it on this Mac,
+    /// when that is where it goes.
+    pub fn create(
+        &self,
+        worktree_name: &str,
+        branch_name: &str,
+        prepare_script: &str,
+        make_here: impl FnOnce() -> Result<tempest_core::worktree::CreatedWorktree, String>,
+    ) -> Result<ContestantWorktree, String> {
+        let placed = place_new_worktree(
+            self.client,
+            self.paths,
+            &self.config,
+            &self.host_folders,
+            &Want::Auto,
+            &|machine| self.clone_on(machine).is_some(),
+        );
+        let reservation = ReservationGuard::new(self.paths, placed.reservation);
+        let Some((machine, repo)) = placed
+            .placement
+            .machine()
+            .and_then(|machine| Some((machine.to_owned(), self.clone_on(machine)?)))
+        else {
+            let created = make_here()?;
+            reservation.attach(&created.worktree.path);
+            return Ok(ContestantWorktree::here(created));
+        };
+        let runner = HcRunner { client: self.client.clone(), machine: machine.clone() };
+        let made = tempest_core::host_worktrees::create_worktree_at_commit(
+            &runner,
+            &repo.path,
+            worktree_name,
+            branch_name,
+            &self.base_commit,
+        )
+        .map_err(|error| format!("{machine}: {error}"))?;
+        let path = hosts::host_path(&machine, &made.path).ok_or_else(|| {
+            format!("{machine} made the worktree at {}, which Tempest cannot use", made.path)
+        })?;
+        reservation.attach(&path);
+        let prepare_error = if prepare_script.trim().is_empty() {
+            None
+        } else {
+            tempest_core::host_worktrees::run_prepare_script(&runner, prepare_script, &made.path)
+                .unwrap_or_else(Some)
+        };
+        Ok(ContestantWorktree {
+            worktree_id: path.clone(),
+            worktree_name: worktree_name.to_owned(),
+            worktree_path: path,
+            identity: None,
+            prepare_error,
+            include_report: None,
+            machine: Some(machine),
+        })
+    }
+}
+
 /// Read a `place` argument: `auto` (or nothing), `here`, or a host's name.
 pub fn parse_want(place: Option<&str>) -> Want {
     match place.map(str::trim).filter(|place| !place.is_empty()) {

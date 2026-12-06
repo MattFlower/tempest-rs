@@ -437,6 +437,130 @@ pub fn create_worktree(
     Ok(CreatedHostWorktree { path, branch: branch.to_owned(), base, warnings })
 }
 
+/// Whether the clone at `repo` has `commit`, fetching from its remote
+/// first when it does not. A commit only this Mac has (not pushed) is
+/// not there either way: `Ok(false)`.
+pub fn ensure_commit(runner: &dyn HostRunner, repo: &str, commit: &str) -> Result<bool, String> {
+    if !crate::vcs::is_commit_id(commit) {
+        return Err(format!("{commit} is not a commit"));
+    }
+    let object = format!("{commit}^{{commit}}");
+    let has = |runner: &dyn HostRunner| -> Result<bool, String> {
+        Ok(git(runner, repo, &["cat-file", "-e", "--end-of-options", &object], QUICK)?.succeeded())
+    };
+    if has(runner)? {
+        return Ok(true);
+    }
+    let has_remote = !git(runner, repo, &["remote"], QUICK)?.stdout.trim().is_empty();
+    if !has_remote {
+        return Ok(false);
+    }
+    // A fetch that fails leaves the answer at what is there already.
+    let _ = git(runner, repo, &["fetch", "--quiet", "origin"], NETWORK)?;
+    has(runner)
+}
+
+/// Make a worktree of `repo` on a machine at exactly `commit`, on a new
+/// branch: what a fan-out contestant there starts from. The commit must
+/// be there already ([`ensure_commit`]).
+pub fn create_worktree_at_commit(
+    runner: &dyn HostRunner,
+    repo: &str,
+    name: &str,
+    branch: &str,
+    commit: &str,
+) -> Result<CreatedHostWorktree, String> {
+    if !is_valid_worktree_name(name) {
+        return Err("Name contains invalid characters".to_owned());
+    }
+    if !is_branch_name(branch) {
+        return Err("That is not a branch's name".to_owned());
+    }
+    if !crate::vcs::is_commit_id(commit) {
+        return Err(format!("{commit} is not a commit"));
+    }
+    let home = home_dir(runner)?;
+    let dest = worktree_dest(&home, repo, name);
+    let state = runner.run(&["/bin/sh", "-c", DEST_STATE_SCRIPT, "_", &dest], None, QUICK)?;
+    if state.code != Some(1) {
+        return Err(format!("There is already something at {dest}"));
+    }
+    let parent = dest.rsplit_once('/').map_or("/", |(parent, _)| parent);
+    let made = runner.run(&["mkdir", "-p", "--", parent], None, QUICK)?;
+    if !made.succeeded() {
+        return Err(made.reason());
+    }
+    git_ok(
+        runner,
+        repo,
+        &["worktree", "add", "--no-track", "-b", branch, "--", &dest, commit],
+        SLOW,
+    )?;
+    let path = physical(runner, &dest).unwrap_or(dest);
+    Ok(CreatedHostWorktree {
+        path,
+        branch: branch.to_owned(),
+        base: Some(commit.to_owned()),
+        warnings: Vec::new(),
+    })
+}
+
+/// What a working copy on a machine changed since a commit: a fan-out
+/// contestant's numbers.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChangesSince {
+    pub stats: crate::vcs::DiffStats,
+    pub changed_files: Vec<String>,
+    pub uncommitted: bool,
+}
+
+/// Counts every line of the untracked, not-ignored files in a working copy.
+const UNTRACKED_LINES_SCRIPT: &str =
+    "git ls-files --others --exclude-standard -z | xargs -0 cat -- 2>/dev/null | wc -l";
+
+/// What the working copy at `worktree` changed since `base`, committed or
+/// not, new files included, as the same counts are made for one here.
+pub fn changes_since(
+    runner: &dyn HostRunner,
+    worktree: &str,
+    base: &str,
+) -> Result<ChangesSince, String> {
+    if !crate::vcs::is_commit_id(base) {
+        return Err(format!("Invalid base commit: {base}"));
+    }
+    let mut stats = crate::vcs::DiffStats::default();
+    let mut files = std::collections::BTreeSet::new();
+    for line in git_ok(runner, worktree, &["diff", "--numstat", base, "--"], SLOW)?.lines() {
+        let mut parts = line.splitn(3, '\t');
+        let (Some(added), Some(removed), Some(path)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        stats.additions = stats.additions.saturating_add(added.parse().unwrap_or(0));
+        stats.deletions = stats.deletions.saturating_add(removed.parse().unwrap_or(0));
+        files.insert(path.to_owned());
+    }
+    let untracked =
+        git_ok(runner, worktree, &["ls-files", "--others", "--exclude-standard", "-z"], SLOW)?;
+    for path in untracked.split('\0').filter(|path| !path.is_empty()) {
+        files.insert(path.to_owned());
+    }
+    if !untracked.is_empty() {
+        let counted =
+            runner.run(&["/bin/sh", "-c", UNTRACKED_LINES_SCRIPT], Some(worktree), SLOW)?;
+        if counted.succeeded() {
+            stats.additions =
+                stats.additions.saturating_add(counted.stdout.trim().parse().unwrap_or(0));
+        }
+    }
+    stats.files_changed = files.len() as u32;
+    let uncommitted =
+        !git_ok(runner, worktree, &["status", "--porcelain", "--untracked-files=all"], SLOW)?
+            .trim()
+            .is_empty();
+    Ok(ChangesSince { stats, changed_files: files.into_iter().collect(), uncommitted })
+}
+
 /// How many files in a working copy have changes that are not committed.
 pub fn uncommitted_count(runner: &dyn HostRunner, worktree: &str) -> Result<usize, String> {
     git_ok(runner, worktree, &["status", "--porcelain"], SLOW)
@@ -617,6 +741,65 @@ mod tests {
 
     /// A scratch home with a bare "remote" holding one commit on `main`
     /// and a branch `topic` that only the remote has.
+    #[test]
+    fn a_worktree_is_made_at_an_exact_commit_once_the_clone_has_it() {
+        let (dir, runner, remote) = fixture();
+        let home = runner.home.clone();
+        sh(&runner, &home, &format!("git clone -q {remote} clone"));
+        let clone = format!("{home}/clone");
+        // A commit pushed after the clone was made: fetched when asked for.
+        sh(
+            &runner,
+            &format!("{home}/seed"),
+            &format!(
+                "echo two > b.txt && git add b.txt && git commit -q -m two && git push -q {remote} main"
+            ),
+        );
+        let pushed = runner
+            .run(&["git", "rev-parse", "HEAD"], Some(&format!("{home}/seed")), QUICK)
+            .unwrap()
+            .stdout
+            .trim()
+            .to_owned();
+        assert_eq!(ensure_commit(&runner, &clone, &pushed), Ok(true));
+        let made = create_worktree_at_commit(&runner, &clone, "c1", "run-c1", &pushed).unwrap();
+        assert!(Path::new(&made.path).join("b.txt").exists());
+        assert_eq!(made.base.as_deref(), Some(pushed.as_str()));
+        let head = runner.run(&["git", "rev-parse", "HEAD"], Some(&made.path), QUICK).unwrap();
+        assert_eq!(head.stdout.trim(), pushed);
+
+        // A commit that was never pushed is not there, fetch or not.
+        sh(
+            &runner,
+            &format!("{home}/seed"),
+            "echo three > c.txt && git add c.txt && git commit -q -m three",
+        );
+        let local_only = runner
+            .run(&["git", "rev-parse", "HEAD"], Some(&format!("{home}/seed")), QUICK)
+            .unwrap()
+            .stdout
+            .trim()
+            .to_owned();
+        assert_eq!(ensure_commit(&runner, &clone, &local_only), Ok(false));
+        assert!(ensure_commit(&runner, &clone, "--upload-pack=evil").is_err());
+
+        // What the worktree changed since its base: an edit, and a new file.
+        assert_eq!(changes_since(&runner, &made.path, &pushed).unwrap(), ChangesSince::default());
+        sh(
+            &runner,
+            &made.path,
+            "printf 'one\\nmore\\n' > a.txt && printf 'x\\ny\\nz\\n' > new.txt",
+        );
+        let changed = changes_since(&runner, &made.path, &pushed).unwrap();
+        assert_eq!(
+            changed.stats,
+            crate::vcs::DiffStats { additions: 4, deletions: 0, files_changed: 2 }
+        );
+        assert_eq!(changed.changed_files, vec!["a.txt".to_owned(), "new.txt".to_owned()]);
+        assert!(changed.uncommitted);
+        drop(dir);
+    }
+
     fn fixture() -> (tempfile::TempDir, Scratch, String) {
         let dir = tempfile::tempdir().unwrap();
         let home = std::fs::canonicalize(dir.path()).unwrap().to_string_lossy().into_owned();

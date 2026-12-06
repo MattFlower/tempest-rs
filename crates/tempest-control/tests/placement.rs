@@ -279,3 +279,68 @@ fn back_to_back_worktrees_see_each_other_before_any_agent_reports() {
     let second = scratch.control().create_worktree(params("b")).unwrap();
     assert_eq!(second.machine, None, "{:?}", second.placement);
 }
+
+#[test]
+fn a_fan_out_run_on_a_busy_mac_puts_its_contestants_on_a_host_at_the_base_commit() {
+    let Some(scratch) = Scratch::start() else {
+        eprintln!("skipped: hc is not installed");
+        return;
+    };
+    // The host has room for two; this Mac for none.
+    let hosts_file = scratch.dir.path().join("data").join("hosts.json");
+    let mut hosts: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&hosts_file).unwrap()).unwrap();
+    hosts["hostSettings"]["box"]["placement"]["maxWorkingAgents"] = 2.into();
+    std::fs::write(&hosts_file, hosts.to_string()).unwrap();
+    scratch.busy_here();
+
+    let run = scratch
+        .control()
+        .fan_out(tempest_control::types::FanOutParams {
+            prompt: "Fix it".into(),
+            contestants: vec![
+                tempest_core::fan_out::ContestantSpec::new(AgentKind::Claude, None, None),
+                tempest_core::fan_out::ContestantSpec::new(
+                    AgentKind::Claude,
+                    Some("opus".into()),
+                    None,
+                ),
+            ],
+            base: tempest_core::vcs::BaseSpec::Trunk,
+            name: Some("race".into()),
+            repo: None,
+            from_agent_id: None,
+            no_header: true,
+        })
+        .unwrap();
+    assert_eq!(run.contestants.len(), 2);
+    let base = run.base_commit.clone();
+    for contestant in &run.contestants {
+        let (machine, there) =
+            tempest_core::hosts::parse_host_path(&contestant.worktree_path).expect("on a host");
+        assert_eq!(machine, "box");
+        assert_eq!(contestant.worktree_id, contestant.worktree_path);
+        assert!(contestant.worktree_identity.is_none());
+        assert!(contestant.launch_error.is_none(), "{:?}", contestant.launch_error);
+        let head = std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(there)
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&head.stdout).trim(), base);
+        let branch = std::process::Command::new("git")
+            .args(["branch", "--show-current"])
+            .current_dir(there)
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&branch.stdout).trim(), contestant.branch_name);
+        let args = Path::new(there).join(".claude-args");
+        eventually("the contestant's agent runs there", || args.exists());
+    }
+    // A third worktree finds the host full: two agents working there.
+    let after = scratch
+        .control()
+        .create_worktree(CreateWorktreeParams { name: "after".into(), ..Default::default() })
+        .unwrap();
+    assert_eq!(after.machine, None, "{:?}", after.placement);
+}

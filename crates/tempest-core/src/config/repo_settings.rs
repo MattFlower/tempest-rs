@@ -88,6 +88,31 @@ pub struct RepoSettings {
 }
 
 impl RepoSettings {
+    /// Take what Manage Scripts edits from `from`: the scripts Run Script
+    /// offers and how they run. Everything else stays as it is here.
+    pub fn take_scripts_from(&mut self, from: &RepoSettings) {
+        self.custom_scripts = from.custom_scripts.clone();
+        self.disable_package_scripts = from.disable_package_scripts;
+        self.hidden_package_scripts = from.hidden_package_scripts.clone();
+        self.package_script_run_mode = from.package_script_run_mode.clone();
+        self.disable_maven_scripts = from.disable_maven_scripts;
+        self.hidden_maven_scripts = from.hidden_maven_scripts.clone();
+        self.maven_script_run_mode = from.maven_script_run_mode.clone();
+        self.disable_gradle_scripts = from.disable_gradle_scripts;
+        self.hidden_gradle_scripts = from.hidden_gradle_scripts.clone();
+        self.gradle_script_run_mode = from.gradle_script_run_mode.clone();
+    }
+
+    /// Take what Repository Settings edits from `from`: the worktree
+    /// scripts, worktree setup and language servers. Everything else stays
+    /// as it is here.
+    pub fn take_general_from(&mut self, from: &RepoSettings) {
+        self.prepare_script = from.prepare_script.clone();
+        self.archive_script = from.archive_script.clone();
+        self.disable_worktree_include = from.disable_worktree_include;
+        self.disable_lsp = from.disable_lsp;
+    }
+
     /// Read one repository's entry. An entry that cannot be read as a whole
     /// yields `None`; the caller's copy on disk is left alone until it saves.
     fn from_value(raw: &Value) -> Option<RepoSettings> {
@@ -144,6 +169,37 @@ impl RepoSettingsStore {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn each_dialog_takes_only_its_own_settings() {
+        let latest = RepoSettings {
+            prepare_script: "make deps".into(),
+            custom_scripts: Some(vec![]),
+            disable_lsp: Some(true),
+            ..Default::default()
+        };
+        let edited = RepoSettings {
+            prepare_script: "stale".into(),
+            disable_package_scripts: Some(true),
+            hidden_maven_scripts: Some(vec!["clean".into()]),
+            ..Default::default()
+        };
+
+        let mut scripts = latest.clone();
+        scripts.take_scripts_from(&edited);
+        assert_eq!(scripts.prepare_script, "make deps");
+        assert_eq!(scripts.disable_lsp, Some(true));
+        assert_eq!(scripts.disable_package_scripts, Some(true));
+        assert_eq!(scripts.hidden_maven_scripts, Some(vec!["clean".to_owned()]));
+        assert_eq!(scripts.custom_scripts, None);
+
+        let mut general = latest.clone();
+        general.take_general_from(&edited);
+        assert_eq!(general.prepare_script, "stale");
+        assert_eq!(general.disable_lsp, None);
+        assert_eq!(general.custom_scripts, Some(vec![]));
+        assert_eq!(general.disable_package_scripts, None);
+    }
 
     #[test]
     fn reads_a_tempest2_entry() {

@@ -2490,7 +2490,7 @@ mod tests {
             return;
         };
         let host = &scratch.host;
-        let far = Far::new("fast-exit");
+        let far = Far::new("fast-exit", &scratch);
         let target = far.via();
         host.client().add_machine_via(&target, "box", Some(&far.session)).unwrap();
         let deadline = Instant::now() + Duration::from_secs(20);

@@ -28,6 +28,11 @@ fn template_repo() -> &'static Path {
                 ("user.name", "Tester"),
                 ("user.email", "t@example.com"),
                 ("commit.gpgsign", "false"),
+                // Nothing may write into the template in the background while
+                // tests copy it.
+                ("gc.auto", "0"),
+                ("maintenance.auto", "false"),
+                ("core.fsmonitor", "false"),
             ] {
                 git(repo, &["config", key, value]);
             }
@@ -47,8 +52,16 @@ fn copy_dir_all(src: &Path, dst: &Path) {
         let target = dst.join(entry.file_name());
         if kind.is_dir() {
             copy_dir_all(&entry.path(), &target);
-        } else {
-            std::fs::copy(entry.path(), target).unwrap();
+        } else if kind.is_file() {
+            // A file git made for a moment (a lock, a cookie) may be gone by
+            // now; the repository is whole without it.
+            match std::fs::copy(entry.path(), &target) {
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::NotFound && !entry.path().exists() => {}
+                result => {
+                    result.unwrap();
+                }
+            }
         }
     }
 }

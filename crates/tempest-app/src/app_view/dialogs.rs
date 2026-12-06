@@ -20,7 +20,7 @@ use tempest_core::scripts::{
     CustomScriptDraft, draft_has_script, draft_is_empty, kept_script_path, upsert_custom_script,
 };
 use tempest_core::types::{AgentKind, VcsType};
-use tempest_core::vcs::{DIRTY_WORKTREE_ERROR, VcsError};
+use tempest_core::vcs::{BranchOption, DIRTY_WORKTREE_ERROR, VcsError};
 use tempest_core::worktree::{SourceRepo, Worktree, holds};
 use tempest_core::worktree_titles::TitleSource;
 
@@ -163,7 +163,9 @@ pub(super) enum Dialog {
         name: Entity<InputState>,
         branch: Entity<InputState>,
         /// Branches that already exist, to tell "existing" from "new".
-        branches: Vec<String>,
+        branches: Vec<BranchOption>,
+        /// Whether branches only on a remote are suggested too.
+        show_remote: bool,
         from: NewWorktreeFrom,
     },
     /// What the worktree is called in the sidebar.
@@ -627,7 +629,8 @@ impl AppView {
             agent_kind,
             place: self.initial_place(&repo, cx),
         };
-        let dialog = Dialog::New { repo, name, branch, branches: Vec::new(), from };
+        let dialog =
+            Dialog::New { repo, name, branch, branches: Vec::new(), show_remote: false, from };
         self.open_dialog(dialog, window, cx);
         self.measure_place(cx);
 
@@ -640,7 +643,7 @@ impl AppView {
             let listed = {
                 let repo_id = repo_id.clone();
                 cx.background_executor()
-                    .spawn(async move { manager.lock().branches(&repo_id) })
+                    .spawn(async move { manager.lock().branch_options(&repo_id) })
                     .await
             };
             let _ = this.update(cx, |this, cx| {
@@ -927,14 +930,14 @@ impl AppView {
             return;
         }
         match &state.dialog {
-            Dialog::New { repo, name, branch, branches, from } => match from.mode {
+            Dialog::New { repo, name, branch, branches, from, .. } => match from.mode {
                 NewWorktreeMode::Blank => {
                     let name = name.read(cx).value().trim().to_owned();
                     let branch = branch.read(cx).value().trim().to_owned();
                     if invalid_name(&name) {
                         return self.fail_dialog("Name contains invalid characters", cx);
                     }
-                    let use_existing = branches.contains(&branch);
+                    let use_existing = branches.iter().any(|option| option.name == branch);
                     let repo_id = repo.id.clone();
                     state.busy = true;
                     state.error = None;
@@ -1832,7 +1835,7 @@ impl AppView {
         };
 
         let (title, body, confirm): (SharedString, AnyElement, &'static str) = match &state.dialog {
-            Dialog::New { repo, name, branch, branches, from } => {
+            Dialog::New { repo, name, branch, branches, show_remote, from } => {
                 let busy = state.busy;
                 let mode_tab = |id: &'static str,
                                 text: &'static str,
@@ -1865,13 +1868,33 @@ impl AppView {
                     NewWorktreeMode::Blank => {
                         let typed = branch.read(cx).value();
                         let typed = typed.trim();
-                        let badge = if typed.is_empty() {
-                            None
-                        } else if branches.iter().any(|existing| existing == typed) {
-                            Some(("existing", theme::green()))
-                        } else {
-                            Some(("new", theme::blue()))
+                        let badge = match branches.iter().find(|option| option.name == typed) {
+                            _ if typed.is_empty() => None,
+                            Some(option) if option.local => Some(("existing", theme::green())),
+                            Some(_) => Some(("remote", theme::green())),
+                            None => Some(("new", theme::blue())),
                         };
+                        let suggested = branches
+                            .iter()
+                            .filter(|option| *show_remote || option.local)
+                            .map(|option| option.name.as_str());
+                        let suggestions = branch_suggestions(suggested, typed, branch, cx);
+                        let remote_toggle = branches.iter().any(|option| !option.local).then(|| {
+                            Checkbox::new("new-worktree-show-remote")
+                                .small()
+                                .checked(*show_remote)
+                                .label("Show remote branches")
+                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                    if let Some(DialogState {
+                                        dialog: Dialog::New { show_remote, .. },
+                                        ..
+                                    }) = &mut this.dialog
+                                    {
+                                        *show_remote = *checked;
+                                        cx.notify();
+                                    }
+                                }))
+                        });
                         let branch_label = match repo.vcs_type {
                             VcsType::Git => "Branch",
                             VcsType::Jj => "Start from bookmark",
@@ -1890,7 +1913,8 @@ impl AppView {
                                         })),
                                 )
                                 .child(field(branch))
-                                .children(branch_suggestions(branches, typed, branch, cx))
+                                .children(suggestions)
+                                .children(remote_toggle)
                                 .children(
                                     from.place
                                         .as_ref()
@@ -3247,12 +3271,14 @@ impl AppView {
                 let typed_branch = branch.read(cx).value();
                 let typed_branch = typed_branch.trim();
                 let branch_picker = (*base_choice == FanOutBaseChoice::Branch).then(|| {
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1p5()
-                        .child(field(branch))
-                        .children(branch_suggestions(branches, typed_branch, branch, cx))
+                    div().flex().flex_col().gap_1p5().child(field(branch)).children(
+                        branch_suggestions(
+                            branches.iter().map(String::as_str),
+                            typed_branch,
+                            branch,
+                            cx,
+                        ),
+                    )
                 });
 
                 let mut rows_col = div().flex().flex_col().gap_2();
@@ -4747,8 +4773,8 @@ fn read_script_editor(
 
 /// The existing branches that match what has been typed, to pick from.
 /// Nothing is listed once the text is a branch's whole name.
-fn branch_suggestions(
-    branches: &[String],
+fn branch_suggestions<'a>(
+    branches: impl IntoIterator<Item = &'a str>,
     typed: &str,
     input: &Entity<InputState>,
     cx: &mut Context<AppView>,
@@ -4770,6 +4796,7 @@ fn branch_suggestions(
         list = list.child(
             div()
                 .id(SharedString::from(format!("branch-suggestion-{index}")))
+                .debug_selector(move || format!("branch-suggestion-{index}"))
                 .px_2()
                 .py_1()
                 .text_size(px(12.))
@@ -4800,15 +4827,15 @@ fn branch_suggestions(
 
 /// Branches whose names contain what was typed, whatever the case: those
 /// that start with it first, then the rest, each in the order given.
-fn matching_branches<'a>(branches: &'a [String], typed: &str) -> Vec<&'a str> {
+fn matching_branches<'a>(branches: impl IntoIterator<Item = &'a str>, typed: &str) -> Vec<&'a str> {
     let wanted = typed.trim().to_lowercase();
     let (mut starting, mut containing) = (Vec::new(), Vec::new());
     for name in branches {
         let lower = name.to_lowercase();
         if lower.starts_with(&wanted) {
-            starting.push(name.as_str());
+            starting.push(name);
         } else if lower.contains(&wanted) {
-            containing.push(name.as_str());
+            containing.push(name);
         }
     }
     starting.extend(containing);
@@ -5808,10 +5835,16 @@ mod tests {
     fn branches_are_suggested_by_what_was_typed() {
         let branches: Vec<String> =
             ["main", "feature/login", "Fix/main-menu", "release"].map(str::to_owned).into();
-        assert_eq!(matching_branches(&branches, "MAIN"), ["main", "Fix/main-menu"]);
-        assert_eq!(matching_branches(&branches, " f"), ["feature/login", "Fix/main-menu"]);
-        assert_eq!(matching_branches(&branches, "").len(), 4);
-        assert!(matching_branches(&branches, "nothing").is_empty());
+        assert_eq!(
+            matching_branches(branches.iter().map(String::as_str), "MAIN"),
+            ["main", "Fix/main-menu"]
+        );
+        assert_eq!(
+            matching_branches(branches.iter().map(String::as_str), " f"),
+            ["feature/login", "Fix/main-menu"]
+        );
+        assert_eq!(matching_branches(branches.iter().map(String::as_str), "").len(), 4);
+        assert!(matching_branches(branches.iter().map(String::as_str), "nothing").is_empty());
     }
 
     #[gpui_kit::test]
@@ -7251,6 +7284,50 @@ mod tests {
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();
         view.read_with(cx, |app, _| assert!(app.about.is_none()));
+    }
+
+    #[gpui_kit::test]
+    fn new_worktree_suggests_remote_branches_only_when_asked(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo_in_root(cx);
+        let repo_id = view.read_with(cx, |app, cx| app.core.read(cx).repos[0].id.clone());
+        git(&scratch.repo, &["branch", "rebase-local"]);
+        git(&scratch.repo, &["update-ref", "refs/remotes/origin/rebase-remote", "HEAD"]);
+
+        view.update_in(cx, |app, window, cx| app.open_new_worktree(&repo_id, window, cx));
+        eventually(cx, "the branches are listed", |cx| {
+            view.read_with(cx, |app, _| {
+                matches!(&app.dialog, Some(DialogState { dialog: Dialog::New { branches, .. }, .. })
+                    if branches.iter().any(|option| option.name == "rebase-remote" && !option.local))
+            })
+        });
+        view.update_in(cx, |app, window, cx| {
+            let Some(DialogState { dialog: Dialog::New { branch, .. }, .. }) = &app.dialog else {
+                panic!("the New Worktree dialog is open");
+            };
+            branch.update(cx, |input, cx| input.set_value("rebase", window, cx));
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("branch-suggestion-0").is_some(), "the local branch is offered");
+        assert!(cx.debug_bounds("branch-suggestion-1").is_none(), "the remote one is not");
+
+        // From the Name field, Tab reaches Branch and then the toggle; Space checks it.
+        cx.simulate_keystrokes("tab tab");
+        cx.run_until_parked();
+        let space = gpui_kit::Keystroke::parse("space").unwrap();
+        cx.simulate_event(gpui_kit::KeyDownEvent {
+            keystroke: space.clone(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        cx.simulate_event(gpui_kit::KeyUpEvent { keystroke: space });
+        cx.run_until_parked();
+        view.read_with(cx, |app, _| {
+            assert!(matches!(
+                &app.dialog,
+                Some(DialogState { dialog: Dialog::New { show_remote: true, .. }, .. })
+            ));
+        });
+        assert!(cx.debug_bounds("branch-suggestion-1").is_some(), "now the remote one is too");
     }
 
     #[gpui_kit::test]

@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use serde::Serialize;
 use serde_json::{Value, json};
+use tempest_core::change_review::{self, ReviewReport};
 use tempest_core::config::Paths;
 use tempest_core::schedule::default_scheduler;
 use tempest_hc::labels;
@@ -19,6 +20,7 @@ use crate::browser::{
 use crate::format;
 use crate::manual::{HELP_TEXT, SKILL_MANUAL};
 use crate::old_names;
+use crate::review;
 use crate::schedule::{
     self, AddScheduleParams, EditScheduleParams, RunScheduleOptions, ScheduleEnv,
     SystemFailureNotifier, TargetSpec,
@@ -114,6 +116,17 @@ fn launch_params(
         schedule_id: None,
         schedule_run_id: None,
     })
+}
+
+/// Print a change review. What it withheld is counted, and listed only
+/// when asked for: an agent shown a minor finding tends to act on it.
+fn show_review(io: &mut Io, json: bool, report: &ReviewReport, all: bool) {
+    let value = review::report_json(report, all);
+    // Reviewers' words reach a terminal here: no escape sequences.
+    let text = tempest_core::browser::snapshot::strip_terminal_escapes(&format::change_review(
+        report, all,
+    ));
+    io.show(json, &value, text);
 }
 
 fn execute(
@@ -240,6 +253,29 @@ fn execute(
             let result = connect()?.wait(&target, wait_for, timeout)?;
             io.show(json, &result, format::waited(&result));
             return Ok(result.exit_code);
+        }
+        Command::Review { base, worktree, request, request_file, agents, all } => {
+            if schedule_env.on_host {
+                return Err(ControlError::bad_request(
+                    "Change review is not available on SSH hosts yet.",
+                ));
+            }
+            let request = read_prompt_source(&request, request_file.as_deref(), io)?;
+            let ask = review::Ask {
+                worktree: std::path::PathBuf::from(worktree.as_deref().unwrap_or(schedule_env.cwd)),
+                base,
+                request,
+                agents,
+                id: None,
+            };
+            let report = review::run(schedule_env.paths, &ask)
+                .map_err(|message| ControlError::new(422, "review_failed", message))?;
+            show_review(io, json, &report, all);
+        }
+        Command::ReviewShow { id, all } => {
+            let report = change_review::load_report(schedule_env.paths, &id)
+                .map_err(|message| ControlError::not_found("review_not_found", message))?;
+            show_review(io, json, &report, all);
         }
         Command::RunFanOut { prompt, prompt_file, agents, base, name, repo, from, no_header } => {
             let prompt_text = prompt_of(&Launch { prompt, prompt_file, ..Default::default() }, io)?
@@ -786,6 +822,154 @@ mod tests {
         let mut connect = || Err(ControlError::not_running());
         let code = run(&args, &mut io, &mut connect);
         (code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
+    }
+
+    /// A repository whose branch changes one line, a scratch data folder
+    /// whose settings name a stand-in `claude` that reports `findings`,
+    /// and what `tempest <line>` printed there.
+    fn review_in_scratch(findings: Value, line: &str) -> (i32, String, String) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join("a.txt"), "one\nlet count = two;\nthree\n").unwrap();
+        let git = |script: &str| {
+            let ok = std::process::Command::new("sh")
+                .args(["-c", script])
+                .current_dir(&repo)
+                .envs([
+                    ("GIT_AUTHOR_NAME", "t"),
+                    ("GIT_AUTHOR_EMAIL", "t@example.com"),
+                    ("GIT_COMMITTER_NAME", "t"),
+                    ("GIT_COMMITTER_EMAIL", "t@example.com"),
+                ])
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "{script}");
+        };
+        git(
+            "git init -q -b main && git add -A && git commit -q -m base && git checkout -q -b work",
+        );
+        std::fs::write(repo.join("a.txt"), "one\nlet count = 2;\nthree\n").unwrap();
+
+        let reply = dir.path().join("reply.json");
+        let review = json!({ "summary": "Read it.", "findings": findings });
+        std::fs::write(&reply, review.to_string()).unwrap();
+        let pairs = dir.path().join("pairs.json");
+        std::fs::write(&pairs, r#"{"pairs":[{"a":"A1","b":"B1"}]}"#).unwrap();
+        let claude = dir.path().join("claude");
+        let script = format!(
+            "#!/bin/sh\ncase \"$(cat)\" in 'Two reviewers reviewed'*) cat '{}' ;; *) cat '{}' ;; esac\n",
+            pairs.display(),
+            reply.display()
+        );
+        std::fs::write(&claude, script).unwrap();
+        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let paths = Paths::new(dir.path().join("data"));
+        std::fs::create_dir_all(paths.root()).unwrap();
+        std::fs::write(paths.config_file(), json!({ "claudePath": claude }).to_string()).unwrap();
+        let backend = default_scheduler();
+        let cwd = repo.to_string_lossy().into_owned();
+        let env = ScheduleEnv {
+            paths: &paths,
+            backend: backend.as_ref(),
+            tempest_binary: None,
+            hc_session_override: None,
+            connect_session: None,
+            notifier: &SystemFailureNotifier,
+            on_host: line.starts_with("host "),
+            cwd: &cwd,
+        };
+        let line = line.trim_start_matches("host ");
+        let args: Vec<String> = line.split_whitespace().map(str::to_owned).collect();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let mut input = "Use digits.".as_bytes();
+        let mut io = Io { out: &mut out, err: &mut err, stdin: &mut input };
+        let mut connect = || Err(ControlError::not_running());
+        let code = run_with_schedule(&args, &mut io, &env, &mut connect);
+        (code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
+    }
+
+    fn review_finding(title: &str, consequence: &str) -> Value {
+        json!({
+            "title": title, "file": "a.txt", "line": 2, "failure_scenario": "A reader \u{1b}[31mexpects a word.",
+            "consequence": consequence, "trigger": "normal_use", "origin": "introduced", "evidence": "let count = 2;"
+        })
+    }
+
+    #[test]
+    fn review_runs_without_tempest_and_shows_only_what_needs_doing() {
+        let findings = json!([
+            review_finding("Digit where a word was", "wrong_result"),
+            review_finding("Odd choice of digit", "style"),
+        ]);
+        // Both reviewers are the one stand-in, so they agree on everything.
+        let (code, out, err) =
+            review_in_scratch(findings.clone(), "review --agent claude --request-file -");
+        assert_eq!((code, err.as_str()), (0, ""));
+        assert!(out.contains("1 file, +1 -1 against main"), "{out}");
+        assert!(out.contains("Reviewers: Claude 1, Claude 2"), "{out}");
+        assert!(
+            out.contains("nothing written says the behaviour is meant. Fix what each describes and no more.\n  F1 [major] a.txt:2 — Digit where a word was")
+                && out.contains("Fix (1): "),
+            "{out}"
+        );
+        // What a reviewer wrote cannot colour or move the terminal.
+        assert!(out.contains("A reader expects a word.") && !out.contains('\u{1b}'), "{out}");
+        assert!(out.contains("Not shown: 2 style."), "{out}");
+        assert!(!out.contains("Odd choice of digit"), "{out}");
+
+        let (_, out, _) = review_in_scratch(findings.clone(), "review --agent claude --all");
+        assert!(out.contains("Odd choice of digit"), "{out}");
+
+        let (_, out, _) = review_in_scratch(findings, "review --agent claude --json");
+        let value: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(
+            (&value["ok"], &value["fix"], &value["ask"]),
+            (&json!(true), &json!(1), &json!(0))
+        );
+        assert_eq!(value["withheld"], json!({ "style": 2 }));
+        assert_eq!(value["review"]["findings"].as_array().unwrap().len(), 1);
+        assert_eq!(value["review"]["findings"][0]["tier"], "fix");
+    }
+
+    #[test]
+    fn findings_cut_for_length_are_counted_and_listed_on_request() {
+        // The stand-in checks nothing. Of the seven findings left unchecked,
+        // six are one reviewer's word, and five of those are listed.
+        let many: Vec<Value> =
+            (0..4).map(|n| review_finding(&format!("Defect {n}"), "wrong_result")).collect();
+        let (_, out, _) = review_in_scratch(json!(many), "review --agent claude");
+        // One pair (the stand-in pairs the first of each), then 3 + 3 alone.
+        assert!(
+            out.contains("Fix (6): ") && out.contains("Not checked: one reviewer only."),
+            "{out}"
+        );
+        assert!(out.contains("Note: 6 findings under Fix were not checked"), "{out}");
+        assert!(out.contains("Not shown: 1 not confirmed. `tempest review show"), "{out}");
+        let (_, out, _) = review_in_scratch(json!(many), "review --agent claude --all");
+        assert!(out.contains("past the first 5 such"), "{out}");
+    }
+
+    #[test]
+    fn review_says_when_there_is_nothing_to_fix_or_nothing_to_review() {
+        let (code, out, _) = review_in_scratch(json!([]), "review --agent claude");
+        assert_eq!(code, 0);
+        assert!(out.contains("No findings. Nothing here needs fixing"), "{out}");
+
+        let (code, _, err) = review_in_scratch(json!([]), "review --agent claude --base nope");
+        assert_eq!(code, 1);
+        assert!(err.contains("no branch or commit named nope"), "{err}");
+
+        let (code, _, err) = review_in_scratch(json!([]), "host review");
+        assert_eq!(code, 1);
+        assert!(err.contains("SSH hosts"), "{err}");
+
+        let (code, _, err) = review_in_scratch(json!([]), "review show cr-none");
+        assert_eq!(code, 1);
+        assert!(err.contains("There is no review cr-none"), "{err}");
     }
 
     #[test]

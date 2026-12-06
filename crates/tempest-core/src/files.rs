@@ -28,6 +28,10 @@ pub const MAX_FILES: usize = 5000;
 /// files in name order, then its subdirectories. Ignored directories are skipped, symbolic links are
 /// not followed, and the list stops at [`MAX_FILES`].
 pub fn list_files(root: &Path) -> Vec<String> {
+    list_files_with_limit(root, MAX_FILES)
+}
+
+fn list_files_with_limit(root: &Path, limit: usize) -> Vec<String> {
     let mut files = Vec::new();
     let mut pending = vec![root.to_owned()];
     while let Some(dir) = pending.pop() {
@@ -51,7 +55,7 @@ pub fn list_files(root: &Path) -> Vec<String> {
                 && let Ok(relative) = path.strip_prefix(root)
             {
                 files.push(relative.to_string_lossy().into_owned());
-                if files.len() >= MAX_FILES {
+                if files.len() >= limit {
                     return files;
                 }
             }
@@ -224,11 +228,13 @@ mod tests {
 
     #[test]
     fn the_list_is_capped() {
+        assert_eq!(MAX_FILES, 5000);
         let dir = tempfile::tempdir().unwrap();
-        for n in 0..MAX_FILES + 20 {
+        let cap = 50;
+        for n in 0..cap + 20 {
             std::fs::write(dir.path().join(format!("f{n:05}")), "").unwrap();
         }
-        assert_eq!(list_files(dir.path()).len(), MAX_FILES);
+        assert_eq!(list_files_with_limit(dir.path(), cap).len(), cap);
     }
 
     #[test]

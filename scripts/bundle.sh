@@ -42,10 +42,11 @@ app="target/bundle/$name.app"
 # target/release, it would be what `./target/release/tempest-app` runs, on
 # the real data directory.
 export TEMPEST_CHANNEL="$channel"
-built="target/release"
 if [ "$channel" = stable ]; then
-    export CARGO_TARGET_DIR="target/stable"
-    built="target/stable/release"
+    export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target/stable}"
+    built="$CARGO_TARGET_DIR/release"
+else
+    built="${CARGO_TARGET_DIR:-target}/release"
 fi
 cargo build --release --workspace
 

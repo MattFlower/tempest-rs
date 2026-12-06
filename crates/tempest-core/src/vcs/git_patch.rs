@@ -3098,13 +3098,8 @@ mod tests {
         fn new() -> Self {
             let dir = tempfile::tempdir().unwrap();
             let backups = tempfile::tempdir().unwrap();
-            let repo = Self { dir, backups, tool: Tool::new("git", None, PathResolver::default()) };
-            repo.git(&["init", "-q", "-b", "main"]);
-            repo.git(&["config", "user.name", "Tester"]);
-            repo.git(&["config", "user.email", "t@example.com"]);
-            repo.git(&["config", "commit.gpgsign", "false"]);
-            repo.git(&["config", "core.autocrlf", "false"]);
-            repo
+            crate::vcs::test_support::init_empty_git_repo(dir.path());
+            Self { dir, backups, tool: Tool::new("git", None, PathResolver::default()) }
         }
 
         fn git(&self, args: &[&str]) -> String {

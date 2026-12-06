@@ -29,6 +29,45 @@ pub enum SessionsOnQuit {
     Stop,
 }
 
+/// When agents review a change before a pull request (`tempest review`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ChangeReviewMode {
+    /// Agents are neither offered the review nor told about it.
+    Off,
+    /// Agents can run it, and are told to only when the user asks.
+    #[default]
+    WhenAsked,
+    /// Agents are told to run it before every pull request they open.
+    Always,
+}
+
+impl ChangeReviewMode {
+    pub const ALL: [ChangeReviewMode; 3] = [Self::Off, Self::WhenAsked, Self::Always];
+
+    /// As written in `config.json`.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::WhenAsked => "whenAsked",
+            Self::Always => "always",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|mode| mode.key() == key)
+    }
+
+    /// As Settings names it.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::WhenAsked => "When asked",
+            Self::Always => "Before every pull request",
+        }
+    }
+}
+
 /// Which Tempest MCP tools agents are offered. Unset means enabled.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -505,6 +544,10 @@ pub struct AppConfig {
     /// What new pull requests are watched for.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pr_defaults: Option<PrDefaultsConfig>,
+    /// When agents review a change before a pull request. Unset means
+    /// when asked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub change_review: Option<ChangeReviewMode>,
     /// When this Mac counts as too busy for a new worktree, which then
     /// goes to an SSH host that takes work.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -555,6 +598,7 @@ impl Default for AppConfig {
             max_concurrent_agents: None,
             worktree_include_disabled: None,
             pr_defaults: None,
+            change_review: None,
             placement: None,
             unknown: Map::new(),
         }
@@ -612,6 +656,7 @@ const KNOWN_KEYS: &[&str] = &[
     "maxConcurrentAgents",
     "worktreeIncludeDisabled",
     "prDefaults",
+    "changeReview",
     "placement",
 ];
 
@@ -874,6 +919,8 @@ pub fn normalize_config(raw: &Value) -> AppConfig {
         .filter(|&n| n >= 1);
     config.worktree_include_disabled = boolean(raw, "worktreeIncludeDisabled");
     config.pr_defaults = section(raw, "prDefaults").and_then(normalize_pr_defaults);
+    config.change_review =
+        raw.get("changeReview").and_then(Value::as_str).and_then(ChangeReviewMode::from_key);
     config.placement =
         raw.get("placement").and_then(|value| serde_json::from_value(value.clone()).ok());
 
@@ -1217,6 +1264,22 @@ mod tests {
         assert_eq!(flag(json!(true)), Some(true));
         assert_eq!(flag(json!(false)), Some(false));
         assert_eq!(flag(json!("yes")), None);
+    }
+
+    #[test]
+    fn change_review_is_when_asked_unless_the_file_says_otherwise() {
+        let read = |raw: Value| normalize_config(&raw).change_review;
+        assert_eq!(read(json!({})), None);
+        assert_eq!(read(json!({ "changeReview": "sometimes" })), None);
+        assert_eq!(read(json!({ "changeReview": true })), None);
+        assert_eq!(ChangeReviewMode::default(), ChangeReviewMode::WhenAsked);
+        for mode in ChangeReviewMode::ALL {
+            let config = normalize_config(&json!({ "changeReview": mode.key() }));
+            assert_eq!(config.change_review, Some(mode));
+            // Written back as it was read.
+            let written = serde_json::to_value(&config).unwrap();
+            assert_eq!(written["changeReview"], mode.key());
+        }
     }
 
     #[test]

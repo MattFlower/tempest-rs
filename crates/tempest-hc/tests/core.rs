@@ -321,9 +321,11 @@ impl Far {
 
 fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(20);
+    let mut wait = Duration::from_millis(5);
     while !done() {
         assert!(Instant::now() < deadline, "never: {what}");
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(wait);
+        wait = (wait * 2).min(Duration::from_millis(25));
     }
 }
 
@@ -609,6 +611,6 @@ fn a_far_core_stays_stopped_once_its_guard_is_dropped() {
     drop(core);
     // Stopped while the local core still ran, the far core would be started
     // again by the local core reconnecting to it.
-    std::thread::sleep(Duration::from_secs(3));
+    std::thread::sleep(Duration::from_millis(1500));
     assert!(HcClient::connect_socket(&socket).is_err(), "the far core was started again");
 }

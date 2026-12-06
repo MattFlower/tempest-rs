@@ -310,11 +310,20 @@ fn main() {
         let mcp_config = if host_machine.is_some() { mcp_tools_override } else { config.mcp_tools };
         let pages = paths.root().join("mcp-pages");
         let browser = tempest_control::browser::BrowserClient::from_env(&paths, on_host, true);
+        // Change Review needs the agents and the repository on this machine.
+        let reviews = (!on_host).then(|| {
+            tempest_control::review::Reviews::with_installed_agents(
+                config.change_review.unwrap_or_default(),
+                paths.clone(),
+                std::path::PathBuf::from(&cwd),
+            )
+        });
         let mut server = tempest_control::mcp::Server {
             config: mcp_config,
             pages: &pages,
             host_machine,
             browser: Some(browser),
+            reviews,
             connect: &mut connect,
         };
         let served = server.serve(std::io::stdin().lock(), std::io::stdout().lock());

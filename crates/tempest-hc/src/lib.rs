@@ -552,13 +552,17 @@ impl ScratchCore {
             ));
         }
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut wait = Duration::from_millis(5);
         loop {
             match HcClient::connect_socket(&core.socket()) {
                 Ok(_) => return Ok(core),
                 Err(error) if std::time::Instant::now() >= deadline => {
                     return Err(error.to_string());
                 }
-                Err(_) => std::thread::sleep(Duration::from_millis(50)),
+                Err(_) => {
+                    std::thread::sleep(wait);
+                    wait = (wait * 2).min(Duration::from_millis(25));
+                }
             }
         }
     }
@@ -621,11 +625,12 @@ impl ScratchCore {
         let started = self.pid().map(descendants).unwrap_or_default();
         self.stop();
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        // SAFETY: signal 0 only asks whether the process is there.
-        while started.iter().any(|&pid| unsafe { libc::kill(pid, 0) } == 0)
+        let mut wait = Duration::from_millis(5);
+        while started.iter().any(|&pid| is_process_alive(pid))
             && std::time::Instant::now() < deadline
         {
-            std::thread::sleep(Duration::from_millis(20));
+            std::thread::sleep(wait);
+            wait = (wait * 2).min(Duration::from_millis(25));
         }
     }
 
@@ -655,6 +660,28 @@ impl Drop for ScratchCore {
         }
         self.stop();
     }
+}
+
+/// Whether `pid` is still running (excluding zombie processes, which
+/// `kill(pid, 0)` still reports as present until reaped).
+fn is_process_alive(pid: libc::pid_t) -> bool {
+    // SAFETY: signal 0 only asks whether the process is there.
+    if unsafe { libc::kill(pid, 0) } != 0 {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        && let Some((_, rest)) = stat.rsplit_once(')')
+    {
+        return !matches!(rest.trim_start().as_bytes().first(), Some(b'Z' | b'X'));
+    }
+    #[cfg(not(target_os = "linux"))]
+    if let Ok(out) = Command::new("ps").args(["-o", "stat=", "-p", &pid.to_string()]).output() {
+        let state = String::from_utf8_lossy(&out.stdout);
+        let state = state.trim();
+        return !state.is_empty() && !state.starts_with('Z');
+    }
+    true
 }
 
 /// Every process descended from `root`, as `ps` lists them now.

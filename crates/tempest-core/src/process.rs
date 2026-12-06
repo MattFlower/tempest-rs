@@ -240,7 +240,7 @@ mod tests {
     fn the_limit_holds_whatever_the_command_does() {
         // It runs on: ended, with what it had printed.
         let started = Instant::now();
-        let ran = sh("echo first; sleep 30", None, Duration::from_millis(300));
+        let ran = sh("echo first; sleep 30", None, Duration::from_millis(150));
         assert!(ran.timed_out && ran.exit_code.is_none());
         assert_eq!(ran.stdout, "first\n");
         assert!(started.elapsed() < Duration::from_secs(5));
@@ -253,7 +253,7 @@ mod tests {
 
         // It never reads what it is given, and there is a lot of it.
         let started = Instant::now();
-        let ran = sh("sleep 30", Some(&"x".repeat(1_000_000)), Duration::from_millis(300));
+        let ran = sh("sleep 30", Some(&"x".repeat(1_000_000)), Duration::from_millis(150));
         assert!(ran.timed_out);
         assert!(started.elapsed() < Duration::from_secs(5));
     }
@@ -264,10 +264,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mark = dir.path().join("alive");
         // A child that would write a file after the limit has passed.
-        let script = format!("(sleep 1; touch '{}') & sleep 30", mark.display());
-        let ran = sh(&script, None, Duration::from_millis(200));
+        let script = format!("(sleep 0.35; touch '{}') & sleep 30", mark.display());
+        let ran = sh(&script, None, Duration::from_millis(120));
         assert!(ran.timed_out);
-        std::thread::sleep(Duration::from_millis(1500));
+        std::thread::sleep(Duration::from_millis(550));
         assert!(!mark.exists(), "the child outlived its parent");
     }
 }

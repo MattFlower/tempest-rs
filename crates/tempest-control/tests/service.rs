@@ -21,14 +21,14 @@ status() { printf '\033]7501;state=%s:app=claude\033\\' "$1"; }
 status idle
 while IFS= read -r line; do
   status working
-  sleep 0.3
+  sleep 0.05
   case "$line" in
     *ask*)
       status blocked:kind=permission
       IFS= read -r answer
       echo "answered: $answer"
       status working
-      sleep 0.2
+      sleep 0.05
       ;;
   esac
   echo "got: $line"
@@ -108,7 +108,7 @@ impl Scratch {
         let client = HcClient::connect_socket(&self.socket).unwrap();
         let mut control = Control::new(client, Paths::new(self.dir.path().join("data")), caller);
         control.wait_slice = Duration::from_secs(2);
-        control.poll = Duration::from_millis(50);
+        control.poll = Duration::from_millis(15);
         control
     }
 }
@@ -231,7 +231,7 @@ fn agents_are_launched_messaged_read_and_waited_for() {
     let replier = {
         let mut as_second = scratch.control(Some(&second));
         std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(400));
+            std::thread::sleep(Duration::from_millis(150));
             as_second.reply("all done".into(), None, false, false).unwrap()
         })
     };
@@ -249,7 +249,7 @@ fn agents_are_launched_messaged_read_and_waited_for() {
 
     // A wait that runs out of time says so.
     let timed_out =
-        shell.wait(&second, WaitTarget::Exit, Some(Duration::from_millis(300))).unwrap();
+        shell.wait(&second, WaitTarget::Exit, Some(Duration::from_millis(150))).unwrap();
     assert_eq!((timed_out.status, timed_out.exit_code), (WaitStatus::Timeout, ExitCode::Timeout));
 
     // Stopping an agent ends a wait for its exit.
@@ -480,14 +480,14 @@ fn a_paste_is_bracketed_and_not_submitted() {
     while let Err(error) = shell.paste(&pastes, "first line\nsecond\x1b[201~ line") {
         assert_eq!(error.code, "paste_unsupported");
         assert!(Instant::now() < deadline, "the stand-in never asked for bracketed pastes");
-        std::thread::sleep(Duration::from_millis(200));
+        std::thread::sleep(Duration::from_millis(20));
     }
     let text = loop {
         let text = shell.read(&pastes, 20).unwrap().text;
         if text.contains("^[[201~") || Instant::now() > deadline {
             break text;
         }
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(20));
     };
     // Wrapped in one paste, its own end-of-paste marker cleaned out, and
     // no Enter after it.
@@ -542,7 +542,7 @@ fn host_mode_agent_control_launches_messages_shows_pages_and_refuses_worktree_op
         control.mcp_binary = Some(fake_tempest.clone());
         control.mcp_hint = true;
         control.wait_slice = Duration::from_secs(2);
-        control.poll = Duration::from_millis(50);
+        control.poll = Duration::from_millis(15);
         control
     };
 
@@ -1481,6 +1481,7 @@ exit 1
         pages: &pages,
         host_machine: None,
         browser: None,
+        reviews: None,
         connect: &mut connect,
     };
     let req = serde_json::json!({

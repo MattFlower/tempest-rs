@@ -218,7 +218,7 @@ impl EditorView {
                         Some(session) => {
                             let file_path = path.to_string_lossy().into_owned();
                             let found = session.service.lock().file_baseline(
-                                &mut session.history.lock(),
+                                session.history.aggregator(),
                                 &session.request,
                                 &file_path,
                                 &config,

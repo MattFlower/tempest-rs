@@ -232,7 +232,9 @@ impl SessionPanel {
         cx.spawn(async move |this, cx| {
             let insights = cx
                 .background_executor()
-                .spawn(async move { service.lock().insights(&mut history.lock(), &target.request) })
+                .spawn(
+                    async move { service.lock().insights(history.aggregator(), &target.request) },
+                )
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if this.request == request && this.insights.as_ref() != Some(&insights) {

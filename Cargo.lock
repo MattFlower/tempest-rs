@@ -7706,7 +7706,7 @@ dependencies = [
 
 [[package]]
 name = "tempest-app"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "anyhow",
  "block2 0.6.2",
@@ -7741,7 +7741,7 @@ dependencies = [
 
 [[package]]
 name = "tempest-browser"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "block2 0.6.2",
  "futures",
@@ -7758,7 +7758,7 @@ dependencies = [
 
 [[package]]
 name = "tempest-cli"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "libc",
  "serde_json",
@@ -7769,7 +7769,7 @@ dependencies = [
 
 [[package]]
 name = "tempest-companion"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -7797,7 +7797,7 @@ dependencies = [
 
 [[package]]
 name = "tempest-control"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "libc",
  "serde",
@@ -7812,7 +7812,7 @@ dependencies = [
 
 [[package]]
 name = "tempest-core"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "base64 0.22.1",
  "block2 0.6.2",
@@ -7839,7 +7839,7 @@ dependencies = [
 
 [[package]]
 name = "tempest-editor"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "anyhow",
  "futures",
@@ -7859,7 +7859,7 @@ dependencies = [
 
 [[package]]
 name = "tempest-hc"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "base64 0.22.1",
  "libc",
@@ -7872,9 +7872,10 @@ dependencies = [
 
 [[package]]
 name = "tempest-history"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "indexmap",
+ "parking_lot 0.13.0",
  "regex",
  "ruzstd",
  "serde",
@@ -7885,7 +7886,7 @@ dependencies = [
 
 [[package]]
 name = "tempest-hook"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "serde_json",
  "tempest-hc",
@@ -7894,7 +7895,7 @@ dependencies = [
 
 [[package]]
 name = "tempest-host-fs"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "libc",
  "parking_lot 0.13.0",
@@ -7908,7 +7909,7 @@ dependencies = [
 
 [[package]]
 name = "tempest-linear"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "base64 0.22.1",
  "form_urlencoded",
@@ -7925,7 +7926,7 @@ dependencies = [
 
 [[package]]
 name = "tempest-lsp"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "globset",
  "libc",
@@ -7935,7 +7936,7 @@ dependencies = [
 
 [[package]]
 name = "tempest-panels"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "futures",
  "gpui-kit",
@@ -7950,7 +7951,7 @@ dependencies = [
 
 [[package]]
 name = "tempest-pr-review"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "futures",
  "gpui-kit",
@@ -7965,7 +7966,7 @@ dependencies = [
 
 [[package]]
 name = "tempest-term"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "alacritty_terminal",
  "futures",
@@ -7978,7 +7979,7 @@ dependencies = [
 
 [[package]]
 name = "tempest-ui"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "anyhow",
  "block2 0.6.2",
@@ -8001,7 +8002,7 @@ dependencies = [
 
 [[package]]
 name = "tempest-vcs-ui"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "gpui-kit",
  "tempest-core",

@@ -3,7 +3,9 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use tempest_core::config::PathResolver;
 use tempest_core::time::iso8601;
@@ -96,41 +98,104 @@ fn head_metadata(path: &Path) -> HeadMetadata {
     found
 }
 
+/// Immutable indexed snapshot of cached Pi sessions, built outside locks
+/// and swapped in under a short write lock.
+#[derive(Default)]
+struct PiSnapshot {
+    entries: BTreeMap<String, PiCachedSession>,
+    by_path: HashMap<String, String>,
+}
+
+impl PiSnapshot {
+    fn from_entries(entries: BTreeMap<String, PiCachedSession>) -> Arc<Self> {
+        let by_path =
+            entries.iter().map(|(id, entry)| (entry.file_path.clone(), id.clone())).collect();
+        Arc::new(Self { entries, by_path })
+    }
+
+    fn entries(&self) -> &BTreeMap<String, PiCachedSession> {
+        &self.entries
+    }
+
+    fn in_scope<'a>(
+        &'a self,
+        scope: Scope,
+        workspace: Option<&'a str>,
+    ) -> impl Iterator<Item = &'a PiCachedSession> {
+        self.entries.values().filter(move |entry| match scope {
+            Scope::All => true,
+            Scope::Project => workspace.is_some() && entry.workspace_path.as_deref() == workspace,
+        })
+    }
+
+    fn sessions(&self, scope: Scope, workspace: Option<&str>) -> Vec<SessionSummary> {
+        let mut sessions: Vec<SessionSummary> =
+            self.in_scope(scope, workspace).map(PiCachedSession::summary).collect();
+        newest_first(&mut sessions);
+        sessions
+    }
+
+    fn session_by_file_path(&self, path: &str) -> Option<&PiCachedSession> {
+        self.entries.get(self.by_path.get(path)?)
+    }
+
+    fn project_dirs_for_workspace(&self, sessions_dir: &Path, workspace: &str) -> Vec<PathBuf> {
+        let dirs: BTreeSet<&str> = self
+            .in_scope(Scope::Project, Some(workspace))
+            .map(|entry| entry.project_dir.as_str())
+            .collect();
+        dirs.into_iter().map(|dir| sessions_dir.join(dir)).collect()
+    }
+}
+
 pub struct PiMetadataCache {
     sessions_dir: PathBuf,
     cache_file: PathBuf,
-    entries: BTreeMap<String, PiCachedSession>,
-    by_path: HashMap<String, String>,
+    snapshot: Arc<PiSnapshot>,
 }
 
 impl PiMetadataCache {
     /// `sessions_dir` is `~/.pi/agent/sessions`.
     pub fn new(sessions_dir: PathBuf, cache_file: PathBuf) -> Self {
-        Self { sessions_dir, cache_file, entries: BTreeMap::new(), by_path: HashMap::new() }
+        Self { sessions_dir, cache_file, snapshot: Arc::default() }
     }
 
     pub fn load(&mut self) {
-        if let Some(entries) = cache_file::load(&self.cache_file) {
-            self.entries = entries;
-            self.index_paths();
+        if let Some(entries) = Self::load_entries(&self.cache_file) {
+            self.snapshot = PiSnapshot::from_entries(entries);
         }
     }
 
     pub fn save(&self) -> std::io::Result<()> {
-        cache_file::save(&self.cache_file, &self.entries)
+        Self::save_entries(&self.cache_file, &self.snapshot.entries)
     }
 
-    fn index_paths(&mut self) {
-        self.by_path =
-            self.entries.iter().map(|(id, entry)| (entry.file_path.clone(), id.clone())).collect();
+    pub(crate) fn load_entries(cache_file: &Path) -> Option<BTreeMap<String, PiCachedSession>> {
+        cache_file::load(cache_file)
     }
 
-    /// Look for sessions. One whose time and size are as they were keeps
-    /// what was known about it.
-    pub fn scan(&mut self) {
-        let Ok(project_dirs) = std::fs::read_dir(&self.sessions_dir) else {
-            return;
-        };
+    pub(crate) fn save_entries(
+        cache_file: &Path,
+        entries: &BTreeMap<String, PiCachedSession>,
+    ) -> std::io::Result<()> {
+        cache_file::save(cache_file, entries)
+    }
+
+    fn snapshot(&self) -> Arc<PiSnapshot> {
+        Arc::clone(&self.snapshot)
+    }
+
+    fn swap_snapshot(&mut self, snapshot: Arc<PiSnapshot>) -> Arc<PiSnapshot> {
+        std::mem::replace(&mut self.snapshot, snapshot)
+    }
+
+    /// Look for sessions on disk without mutating a cache. Returns `None`
+    /// when `sessions_dir` cannot be read.
+    pub(crate) fn scan_entries(
+        sessions_dir: &Path,
+        known_entries: &BTreeMap<String, PiCachedSession>,
+    ) -> Option<BTreeMap<String, PiCachedSession>> {
+        let project_dirs = std::fs::read_dir(sessions_dir).ok()?;
         let mut found = BTreeMap::new();
         for project in project_dirs.flatten().filter(|entry| entry.path().is_dir()) {
             let project_dir = project.file_name().to_string_lossy().into_owned();
@@ -150,8 +215,7 @@ impl PiMetadataCache {
                     continue;
                 };
                 let session_id = format!("{project_dir}/{stem}");
-                let unchanged = self
-                    .entries
+                let unchanged = known_entries
                     .get(&session_id)
                     .filter(|known| known.file_mtime == mtime && known.file_size == size);
                 let entry = match unchanged {
@@ -174,58 +238,66 @@ impl PiMetadataCache {
                 found.insert(session_id, entry);
             }
         }
-        self.entries = found;
-        self.index_paths();
+        Some(found)
     }
 
-    fn in_scope<'a>(
-        &'a self,
-        scope: Scope,
-        workspace: Option<&'a str>,
-    ) -> impl Iterator<Item = &'a PiCachedSession> {
-        self.entries.values().filter(move |entry| match scope {
-            Scope::All => true,
-            Scope::Project => workspace.is_some() && entry.workspace_path.as_deref() == workspace,
-        })
+    /// Look for sessions. One whose time and size are as they were keeps
+    /// what was known about it.
+    pub fn scan(&mut self) {
+        if let Some(found) = Self::scan_entries(&self.sessions_dir, &self.snapshot.entries) {
+            self.snapshot = PiSnapshot::from_entries(found);
+        }
     }
 
     /// Sessions, newest first. A project's are those that ran in it.
     pub fn sessions(&self, scope: Scope, workspace: Option<&str>) -> Vec<SessionSummary> {
-        let mut sessions: Vec<SessionSummary> =
-            self.in_scope(scope, workspace).map(PiCachedSession::summary).collect();
-        newest_first(&mut sessions);
-        sessions
+        self.snapshot.sessions(scope, workspace)
     }
 
     pub fn session_by_file_path(&self, path: &str) -> Option<&PiCachedSession> {
-        self.entries.get(self.by_path.get(path)?)
+        self.snapshot.session_by_file_path(path)
     }
 
     /// The directories that hold a workspace's sessions.
     pub fn project_dirs_for_workspace(&self, workspace: &str) -> Vec<PathBuf> {
-        let dirs: BTreeSet<&str> = self
-            .in_scope(Scope::Project, Some(workspace))
-            .map(|entry| entry.project_dir.as_str())
-            .collect();
-        dirs.into_iter().map(|dir| self.sessions_dir.join(dir)).collect()
+        self.snapshot.project_dirs_for_workspace(&self.sessions_dir, workspace)
     }
+}
+
+struct PiState {
+    cache: PiMetadataCache,
+    initialized: bool,
+    cache_loaded: bool,
+    next_scan_seq: u64,
+    applied_scan_seq: u64,
 }
 
 pub struct PiStore {
     sessions_dir: PathBuf,
-    cache: PiMetadataCache,
+    cache_file: PathBuf,
     searcher: Ripgrep,
-    initialized: bool,
+    init_lock: Mutex<()>,
+    state: RwLock<PiState>,
+    save_lock: Mutex<()>,
 }
 
 impl PiStore {
     /// `sessions_dir` is `~/.pi/agent/sessions`.
     pub fn new(sessions_dir: PathBuf, cache_file: PathBuf, resolver: &PathResolver) -> Self {
+        let cache = PiMetadataCache::new(sessions_dir.clone(), cache_file.clone());
         Self {
-            cache: PiMetadataCache::new(sessions_dir.clone(), cache_file),
             sessions_dir,
+            cache_file,
             searcher: Ripgrep::new(resolver),
-            initialized: false,
+            init_lock: Mutex::new(()),
+            state: RwLock::new(PiState {
+                cache,
+                initialized: false,
+                cache_loaded: false,
+                next_scan_seq: 0,
+                applied_scan_seq: 0,
+            }),
+            save_lock: Mutex::new(()),
         }
     }
 
@@ -233,6 +305,87 @@ impl PiStore {
     pub fn with_searcher(mut self, searcher: Ripgrep) -> Self {
         self.searcher = searcher;
         self
+    }
+
+    fn save_latest(&self) {
+        let _guard = self.save_lock.lock();
+        let snapshot = self.state.read().cache.snapshot();
+        let _ = PiMetadataCache::save_entries(&self.cache_file, snapshot.entries());
+    }
+
+    fn initialize_with_hook(&self, after_scan: impl FnOnce()) {
+        if self.state.read().initialized {
+            return;
+        }
+        let _init = self.init_lock.lock();
+        if self.state.read().initialized {
+            return;
+        }
+        self.scan_and_commit_inner(true, after_scan);
+    }
+
+    fn scan_and_commit_inner(&self, for_init: bool, after_scan: impl FnOnce()) {
+        let (seq, load_from_disk, seed_snapshot) = {
+            let mut state = self.state.write();
+            if for_init && state.initialized {
+                return;
+            }
+            state.next_scan_seq += 1;
+            (state.next_scan_seq, !state.cache_loaded, state.cache.snapshot())
+        };
+
+        let disk_entries =
+            if load_from_disk { PiMetadataCache::load_entries(&self.cache_file) } else { None };
+        let found_snapshot = {
+            let known = match &disk_entries {
+                Some(disk) if !seed_snapshot.entries().is_empty() => {
+                    let mut merged = disk.clone();
+                    merged.extend(
+                        seed_snapshot.entries().iter().map(|(k, v)| (k.clone(), v.clone())),
+                    );
+                    Some(merged)
+                }
+                _ => None,
+            };
+            let seed_ref =
+                known.as_ref().or(disk_entries.as_ref()).unwrap_or_else(|| seed_snapshot.entries());
+            PiMetadataCache::scan_entries(&self.sessions_dir, seed_ref)
+                .map(PiSnapshot::from_entries)
+        };
+        let disk_snapshot = disk_entries.map(PiSnapshot::from_entries);
+        drop(seed_snapshot);
+        after_scan();
+
+        let (should_save, displaced_snapshot) = {
+            let mut state = self.state.write();
+            let was_loaded = state.cache_loaded;
+            state.cache_loaded = true;
+            state.initialized = true;
+            match found_snapshot {
+                Some(new_snapshot) if seq > state.applied_scan_seq => {
+                    let old = state.cache.swap_snapshot(new_snapshot);
+                    state.applied_scan_seq = seq;
+                    (true, Some(old))
+                }
+                Some(stale) => (false, Some(stale)),
+                None => {
+                    let old = if !was_loaded && state.applied_scan_seq == 0 {
+                        disk_snapshot
+                            .as_ref()
+                            .map(|disk| state.cache.swap_snapshot(Arc::clone(disk)))
+                    } else {
+                        None
+                    };
+                    (false, old)
+                }
+            }
+        };
+        drop(displaced_snapshot);
+        drop(disk_snapshot);
+
+        if should_save {
+            self.save_latest();
+        }
     }
 }
 
@@ -245,47 +398,45 @@ impl HistoryProvider for PiStore {
         self.searcher.is_available()
     }
 
-    fn initialize(&mut self) {
-        if self.initialized {
-            return;
-        }
-        self.cache.load();
-        self.refresh();
-        self.initialized = true;
+    fn initialize(&self) {
+        self.initialize_with_hook(|| {});
     }
 
-    fn sessions(&mut self, scope: Scope, workspace: Option<&str>) -> Vec<SessionSummary> {
+    fn sessions(&self, scope: Scope, workspace: Option<&str>) -> Vec<SessionSummary> {
         self.initialize();
-        self.cache.sessions(scope, workspace)
+        self.state.read().cache.snapshot().sessions(scope, workspace)
     }
 
-    fn search(
-        &mut self,
-        query: &str,
-        scope: Scope,
-        workspace: Option<&str>,
-    ) -> Vec<SessionSummary> {
+    fn search(&self, query: &str, scope: Scope, workspace: Option<&str>) -> Vec<SessionSummary> {
         self.initialize();
         if !self.searcher.is_available() {
-            return matching_first_prompt(self.cache.sessions(scope, workspace), query);
+            let sessions = self.state.read().cache.snapshot().sessions(scope, workspace);
+            return matching_first_prompt(sessions, query);
         }
         let dirs = match (scope, workspace) {
             (Scope::All, _) => vec![self.sessions_dir.clone()],
-            (Scope::Project, Some(workspace)) => self.cache.project_dirs_for_workspace(workspace),
+            (Scope::Project, Some(workspace)) => {
+                let snapshot = self.state.read().cache.snapshot();
+                snapshot.project_dirs_for_workspace(&self.sessions_dir, workspace)
+            }
             (Scope::Project, None) => Vec::new(),
         };
-        let mut found: Vec<SessionSummary> = self
-            .searcher
-            .search_in(query, &dirs, &Options { globs: &["*.jsonl"], ..Options::default() })
+        let matches = self.searcher.search_in(
+            query,
+            &dirs,
+            &Options { globs: &["*.jsonl"], ..Options::default() },
+        );
+        let snapshot = self.state.read().cache.snapshot();
+        let mut found: Vec<SessionSummary> = matches
             .iter()
-            .filter_map(|path| self.cache.session_by_file_path(path))
+            .filter_map(|path| snapshot.session_by_file_path(path))
             .map(PiCachedSession::summary)
             .collect();
         newest_first(&mut found);
         found
     }
 
-    fn messages(&mut self, session_file: &str) -> Vec<SessionMessage> {
+    fn messages(&self, session_file: &str) -> Vec<SessionMessage> {
         let parsed = parse_file(Path::new(session_file)).unwrap_or_default();
         parsed.iter().map(SessionMessage::from).collect()
     }
@@ -295,14 +446,14 @@ impl HistoryProvider for PiStore {
     }
 
     fn sessions_touching_file(
-        &mut self,
+        &self,
         file_path: &str,
         scope: Scope,
         workspace: Option<&str>,
     ) -> Vec<SessionSummary> {
         self.initialize();
-        self.cache
-            .sessions(scope, workspace)
+        let sessions = self.state.read().cache.snapshot().sessions(scope, workspace);
+        sessions
             .into_iter()
             .filter(|session| {
                 let messages = parse_file(Path::new(&session.file_path)).unwrap_or_default();
@@ -311,9 +462,8 @@ impl HistoryProvider for PiStore {
             .collect()
     }
 
-    fn refresh(&mut self) {
-        self.cache.scan();
-        let _ = self.cache.save();
+    fn refresh(&self) {
+        self.scan_and_commit_inner(false, || {});
     }
 
     fn resume_id(&self, session_file: &str) -> Option<String> {
@@ -434,7 +584,7 @@ mod tests {
             "b",
             &[header("/ws/other"), user("Edit lib"), edit("/ws/other/src/lib.rs")],
         );
-        let mut store = fixture.store();
+        let store = fixture.store();
         assert_eq!(store.id(), ProviderId::Pi);
         assert_eq!(store.sessions(Scope::All, None).len(), 2);
         assert!(fixture.cache_file().exists());
@@ -458,7 +608,7 @@ mod tests {
                 .is_empty()
         );
 
-        let mut plain = fixture.store().with_searcher(Ripgrep::unavailable());
+        let plain = fixture.store().with_searcher(Ripgrep::unavailable());
         assert_eq!(prompts(&plain.search("edit MAIN", Scope::All, None)), ["Edit main"]);
         if !store.search_available() {
             eprintln!("skipped: rg is not installed");
@@ -471,5 +621,55 @@ mod tests {
             ["Edit lib"]
         );
         assert!(store.search("src/lib.rs", Scope::Project, None).is_empty());
+    }
+
+    #[test]
+    fn readers_stay_unblocked_and_stale_scan_does_not_overwrite_newer_state() {
+        use std::sync::Arc;
+        use std::time::Duration;
+        let fixture = Fixture::new();
+        let old_path = fixture.session("--ws-app--", "a", &[header("/ws/app"), user("Old prompt")]);
+        let store = Arc::new(fixture.store());
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let worker = store.clone();
+        let handle = std::thread::spawn(move || {
+            worker.scan_and_commit_inner(true, || {
+                entered_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            });
+        });
+        entered_rx.recv_timeout(Duration::from_secs(5)).expect("first scan paused");
+
+        // Readers proceed immediately while the first scan is running.
+        assert!(store.owns(&old_path));
+        assert_eq!(store.messages(&old_path).len(), 1);
+
+        // Disk updates and a newer refresh completes before the first scan commits.
+        fixture.session(
+            "--ws-app--",
+            "a",
+            &[header("/ws/app"), user("A much longer newer prompt")],
+        );
+        fixture.session("--ws-app--", "b", &[header("/ws/app"), user("Second session")]);
+        store.refresh();
+        assert_eq!(
+            prompts(&store.sessions(Scope::All, None)),
+            ["A much longer newer prompt", "Second session"]
+        );
+
+        release_tx.send(()).unwrap();
+        handle.join().unwrap();
+        assert_eq!(
+            prompts(&store.sessions(Scope::All, None)),
+            ["A much longer newer prompt", "Second session"]
+        );
+        let mut reloaded = PiMetadataCache::new(fixture.sessions_dir(), fixture.cache_file());
+        reloaded.load();
+        assert_eq!(
+            prompts(&reloaded.sessions(Scope::All, None)),
+            ["A much longer newer prompt", "Second session"]
+        );
     }
 }

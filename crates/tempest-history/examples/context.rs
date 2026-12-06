@@ -55,7 +55,7 @@ fn main() {
     println!("scanned in {:?}", started.elapsed());
 
     let started = Instant::now();
-    let Some(context) = context_for_file(&mut aggregator, &file, workspace.as_deref()) else {
+    let Some(context) = context_for_file(&aggregator, &file, workspace.as_deref()) else {
         println!("no agent changed {file} ({:?})", started.elapsed());
         return;
     };

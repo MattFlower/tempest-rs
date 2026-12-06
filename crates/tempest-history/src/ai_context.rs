@@ -3,7 +3,6 @@
 //! VCS view's AI Context panel shows.
 
 use std::collections::HashSet;
-use std::ops::DerefMut;
 
 use serde_json::Value;
 use tempest_core::time::parse_iso8601;
@@ -73,7 +72,7 @@ pub struct Timeline {
 
 /// Every provider's sessions, each once: all of them, or with a
 /// workspace only that workspace's. No session is read to list them.
-fn sessions_in(aggregator: &mut Aggregator, workspace: Option<&str>) -> Vec<SessionSummary> {
+fn sessions_in(aggregator: &Aggregator, workspace: Option<&str>) -> Vec<SessionSummary> {
     let scope = if workspace.is_some() { Scope::Project } else { Scope::All };
     let mut seen = HashSet::new();
     let mut sessions = Vec::new();
@@ -95,7 +94,7 @@ fn sessions_in(aggregator: &mut Aggregator, workspace: Option<&str>) -> Vec<Sess
 /// workspace, only that workspace's sessions are looked at. `None` if no
 /// session changed it. Each session is read once at most.
 pub fn context_for_file(
-    aggregator: &mut Aggregator,
+    aggregator: &Aggregator,
     file_path: &str,
     workspace: Option<&str>,
 ) -> Option<FileContext> {
@@ -127,13 +126,12 @@ pub fn context_for_file(
 /// Which of these files some agent changed: what `context_for_file`
 /// would find something for, without building it.
 ///
-/// `lock` gives the aggregator, which others are waiting for (History,
-/// the Session panel): it is taken once to list the sessions and once
-/// for each session read, and let go in between and while what was read
-/// is looked through. Each session is read once at most, however many
-/// files are asked about, and none once every file is accounted for.
-pub fn files_with_context<Held: DerefMut<Target = Aggregator>>(
-    lock: impl Fn() -> Held,
+/// Providers scan and read transcripts without holding a shared lock, so
+/// other readers (History, the Session panel) are never blocked while
+/// this runs. Each session is read once at most, however many files are
+/// asked about, and none once every file is accounted for.
+pub fn files_with_context(
+    aggregator: &Aggregator,
     file_paths: &[String],
     workspace: Option<&str>,
 ) -> HashSet<String> {
@@ -141,7 +139,7 @@ pub fn files_with_context<Held: DerefMut<Target = Aggregator>>(
     if file_paths.is_empty() {
         return found;
     }
-    let sessions = sessions_in(&mut lock(), workspace);
+    let sessions = sessions_in(aggregator, workspace);
     let mut wanted: Vec<String> = file_paths.to_vec();
     wanted.sort_unstable();
     wanted.dedup();
@@ -149,8 +147,7 @@ pub fn files_with_context<Held: DerefMut<Target = Aggregator>>(
         if wanted.is_empty() {
             break;
         }
-        // The lock is held for this line: for one session's reading.
-        let Some(messages) = lock().messages_if_edited(&session.file_path, &wanted) else {
+        let Some(messages) = aggregator.messages_if_edited(&session.file_path, &wanted) else {
             continue;
         };
         let edits = edit_targets(&messages);
@@ -168,7 +165,7 @@ pub fn files_with_context<Held: DerefMut<Target = Aggregator>>(
 
 /// Every change to a file, oldest first.
 pub fn timeline_for_file(
-    aggregator: &mut Aggregator,
+    aggregator: &Aggregator,
     file_path: &str,
     workspace: Option<&str>,
 ) -> Option<Timeline> {
@@ -434,9 +431,8 @@ mod tests {
     use crate::codex_store::CodexStore;
     use crate::provider::{HistoryProvider, ProviderId};
     use serde_json::json;
-    use std::cell::Cell;
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex};
     use tempest_core::config::PathResolver;
 
     const FILE: &str = "/ws/app/src/main.rs";
@@ -503,9 +499,9 @@ mod tests {
                 ),
             ],
         );
-        let mut aggregator = aggregator(&fixture);
-        assert_eq!(context_for_file(&mut aggregator, FILE, None), None);
-        assert_eq!(timeline_for_file(&mut aggregator, FILE, None), None);
+        let aggregator = aggregator(&fixture);
+        assert_eq!(context_for_file(&aggregator, FILE, None), None);
+        assert_eq!(timeline_for_file(&aggregator, FILE, None), None);
     }
 
     #[test]
@@ -537,9 +533,9 @@ mod tests {
                 assistant("Editing.", None, &[edit(FILE, "p", "q")]),
             ],
         );
-        let mut aggregator = aggregator(&fixture);
+        let aggregator = aggregator(&fixture);
 
-        let context = context_for_file(&mut aggregator, FILE, None).unwrap();
+        let context = context_for_file(&aggregator, FILE, None).unwrap();
         assert_eq!((context.sessions.len(), context.total_changes), (2, 3));
         let first = context.sessions.iter().find(|s| s.id == session).unwrap();
         assert_eq!(first.session_summary, "Fix main");
@@ -556,7 +552,7 @@ mod tests {
         assert_eq!(first.file_changes[0].timestamp.as_deref(), Some("2026-01-01T10:01:00Z"));
 
         // Within one workspace.
-        let scoped = context_for_file(&mut aggregator, FILE, Some("/ws/app")).unwrap();
+        let scoped = context_for_file(&aggregator, FILE, Some("/ws/app")).unwrap();
         assert_eq!((scoped.sessions.len(), scoped.total_changes), (1, 2));
     }
 
@@ -587,8 +583,7 @@ mod tests {
                 assistant("Editing.", None, &[edit("/ws/other/notes.txt", "p", "q")]),
             ],
         );
-        let aggregator = Mutex::new(aggregator(&fixture));
-        let lock = || aggregator.lock().unwrap();
+        let aggregator = aggregator(&fixture);
         let asked: Vec<String> = [
             FILE,
             "/ws/app/src/lib.rs",
@@ -598,12 +593,12 @@ mod tests {
         ]
         .map(str::to_owned)
         .into();
-        let all = files_with_context(lock, &asked, None);
+        let all = files_with_context(&aggregator, &asked, None);
         // Exactly the files `context_for_file` finds something for.
         for file in &asked {
             assert_eq!(
                 all.contains(file),
-                context_for_file(&mut lock(), file, None).is_some(),
+                context_for_file(&aggregator, file, None).is_some(),
                 "{file}"
             );
         }
@@ -611,10 +606,10 @@ mod tests {
         sorted.sort_unstable();
         assert_eq!(sorted, ["/ws/app/src/lib.rs", FILE, "/ws/other/notes.txt"]);
         // Within one workspace, another's sessions do not count.
-        let scoped = files_with_context(lock, &asked, Some("/ws/app"));
+        let scoped = files_with_context(&aggregator, &asked, Some("/ws/app"));
         assert_eq!(scoped.len(), 2);
         assert!(!scoped.contains("/ws/other/notes.txt"));
-        assert!(files_with_context(lock, &[], None).is_empty());
+        assert!(files_with_context(&aggregator, &[], None).is_empty());
     }
 
     /// A provider without a record of what its sessions edited, as
@@ -632,8 +627,8 @@ mod tests {
         fn search_available(&self) -> bool {
             false
         }
-        fn initialize(&mut self) {}
-        fn sessions(&mut self, _: Scope, _: Option<&str>) -> Vec<SessionSummary> {
+        fn initialize(&self) {}
+        fn sessions(&self, _: Scope, _: Option<&str>) -> Vec<SessionSummary> {
             let summary = |(file, _): &(String, Vec<SessionMessage>)| SessionSummary {
                 file_path: file.clone(),
                 first_prompt: "A prompt".to_owned(),
@@ -644,10 +639,10 @@ mod tests {
             };
             self.sessions.iter().map(summary).collect()
         }
-        fn search(&mut self, _: &str, _: Scope, _: Option<&str>) -> Vec<SessionSummary> {
+        fn search(&self, _: &str, _: Scope, _: Option<&str>) -> Vec<SessionSummary> {
             Vec::new()
         }
-        fn messages(&mut self, session_file: &str) -> Vec<SessionMessage> {
+        fn messages(&self, session_file: &str) -> Vec<SessionMessage> {
             self.reads.fetch_add(1, Ordering::SeqCst);
             let found = self.sessions.iter().find(|(file, _)| file == session_file);
             found.map(|(_, messages)| messages.clone()).unwrap_or_default()
@@ -656,14 +651,14 @@ mod tests {
             session_file.starts_with("/counting/")
         }
         fn sessions_touching_file(
-            &mut self,
+            &self,
             _: &str,
             _: Scope,
             _: Option<&str>,
         ) -> Vec<SessionSummary> {
             panic!("a session is not read once for every file asked about")
         }
-        fn refresh(&mut self) {}
+        fn refresh(&self) {}
         fn resume_id(&self, _: &str) -> Option<String> {
             None
         }
@@ -689,7 +684,7 @@ mod tests {
     }
 
     #[test]
-    fn a_long_list_of_files_reads_each_session_once_and_lets_go_in_between() {
+    fn a_long_list_of_files_reads_each_session_once() {
         let files: Vec<String> = (0..100).map(|n| format!("/ws/app/src/file{n}.rs")).collect();
         // Fifty sessions; between them they edited the first forty files.
         let sessions: Vec<(String, Vec<SessionMessage>)> = (0..50)
@@ -698,37 +693,22 @@ mod tests {
         let reads = Arc::new(AtomicUsize::new(0));
         let mut aggregator = Aggregator::default();
         aggregator.register(Box::new(Counting { sessions, reads: reads.clone() }));
-        let aggregator = Mutex::new(aggregator);
-        // How often the lock is taken, and the most reads under one hold.
-        let (taken, most) = (Cell::new(0), Cell::new(0));
-        let before = Cell::new(0);
-        let lock = || {
-            most.set(most.get().max(reads.load(Ordering::SeqCst) - before.get()));
-            before.set(reads.load(Ordering::SeqCst));
-            taken.set(taken.get() + 1);
-            // Nobody else is kept waiting: the lock is free each time.
-            aggregator.try_lock().expect("the lock was let go")
-        };
 
-        let found = files_with_context(lock, &files, Some("/ws/app"));
+        let found = files_with_context(&aggregator, &files, Some("/ws/app"));
         assert_eq!(found.len(), 40);
         assert!(found.contains(&files[0]) && found.contains(&files[39]));
         assert!(!found.contains(&files[40]));
         // Fifty sessions, read once each: not once for each of 100 files.
         assert_eq!(reads.load(Ordering::SeqCst), 50);
-        // Once to list them and once for each, with one read at most
-        // under each hold.
-        assert_eq!(taken.get(), 51);
-        assert_eq!(most.get(), 1);
 
         // Once every file is accounted for, the rest are not read.
         reads.store(0, Ordering::SeqCst);
-        let found = files_with_context(|| aggregator.lock().unwrap(), &files[..3], None);
+        let found = files_with_context(&aggregator, &files[..3], None);
         assert_eq!(found.len(), 3);
         assert_eq!(reads.load(Ordering::SeqCst), 3);
         // And one file's context reads each session once too.
         reads.store(0, Ordering::SeqCst);
-        let context = context_for_file(&mut aggregator.lock().unwrap(), &files[0], None).unwrap();
+        let context = context_for_file(&aggregator, &files[0], None).unwrap();
         assert_eq!((context.sessions.len(), context.total_changes), (2, 2));
         assert_eq!(reads.load(Ordering::SeqCst), 50);
     }
@@ -806,11 +786,10 @@ mod tests {
         let mut aggregator = Aggregator::default();
         let sessions = vec![("/counting/s.jsonl".to_owned(), edits_of(&[api.to_owned()]))];
         aggregator.register(Box::new(Counting { sessions, reads: Arc::default() }));
-        let aggregator = Mutex::new(aggregator);
         let asked = [api.to_owned(), ui.to_owned()];
-        let found = files_with_context(|| aggregator.lock().unwrap(), &asked, None);
+        let found = files_with_context(&aggregator, &asked, None);
         assert_eq!(found, HashSet::from([api.to_owned()]));
-        assert_eq!(context_for_file(&mut aggregator.lock().unwrap(), ui, None), None);
+        assert_eq!(context_for_file(&aggregator, ui, None), None);
     }
 
     #[test]
@@ -849,8 +828,8 @@ mod tests {
                 user("Not shown", "2026-01-01T09:04:00Z"),
             ],
         );
-        let mut aggregator = aggregator(&fixture);
-        let timeline = timeline_for_file(&mut aggregator, FILE, Some("/ws/app")).unwrap();
+        let aggregator = aggregator(&fixture);
+        let timeline = timeline_for_file(&aggregator, FILE, Some("/ws/app")).unwrap();
         let details: Vec<&ChangeDetail> =
             timeline.changes.iter().map(|change| &change.detail).collect();
         assert_eq!(
@@ -902,8 +881,8 @@ mod tests {
         let lines: Vec<String> = rollout.iter().map(Value::to_string).collect();
         std::fs::write(dir.join("rollout-1-x.jsonl"), lines.join("\n")).unwrap();
 
-        let mut aggregator = aggregator(&fixture);
-        let context = context_for_file(&mut aggregator, FILE, Some("/ws/app")).unwrap();
+        let aggregator = aggregator(&fixture);
+        let context = context_for_file(&aggregator, FILE, Some("/ws/app")).unwrap();
         let mut summaries: Vec<&str> =
             context.sessions.iter().map(|s| s.session_summary.as_str()).collect();
         summaries.sort_unstable();
@@ -959,8 +938,8 @@ mod tests {
 
         // Asked about every session: only the one that ran in /ws/app
         // changed /ws/app/src/main.rs, though all three name `src/main.rs`.
-        let mut aggregator = aggregator(&fixture);
-        let context = context_for_file(&mut aggregator, FILE, None).unwrap();
+        let aggregator = aggregator(&fixture);
+        let context = context_for_file(&aggregator, FILE, None).unwrap();
         let mut summaries: Vec<&str> =
             context.sessions.iter().map(|s| s.session_summary.as_str()).collect();
         summaries.sort_unstable();
@@ -976,10 +955,9 @@ mod tests {
         );
         let other = "/ws/other/src/main.rs";
         let copy = "/ws/copy/src/main.rs";
-        let aggregator = Mutex::new(aggregator);
         let asked =
             [FILE.to_owned(), other.to_owned(), copy.to_owned(), "/ws/x/src/main.rs".into()];
-        let found = files_with_context(|| aggregator.lock().unwrap(), &asked, None);
+        let found = files_with_context(&aggregator, &asked, None);
         assert_eq!(found, HashSet::from([FILE.to_owned(), other.to_owned(), copy.to_owned()]));
     }
 
@@ -1007,5 +985,129 @@ mod tests {
             None
         ));
         assert!(!tool_call_matches_file(&call(json!(["main.rs"])), FILE, None));
+    }
+
+    /// A provider whose first scan pauses on channels so a test can verify
+    /// that other readers on the same `Aggregator` are never blocked.
+    struct BlockingProvider {
+        sessions: Vec<(String, Vec<SessionMessage>)>,
+        entered: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        release: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    }
+
+    impl HistoryProvider for BlockingProvider {
+        fn id(&self) -> ProviderId {
+            ProviderId::Codex
+        }
+        fn search_available(&self) -> bool {
+            false
+        }
+        fn initialize(&self) {
+            if let Some(tx) = self.entered.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.release.lock().unwrap().take() {
+                let _ = rx.recv_timeout(std::time::Duration::from_secs(5));
+            }
+        }
+        fn sessions(&self, _: Scope, _: Option<&str>) -> Vec<SessionSummary> {
+            self.initialize();
+            self.sessions
+                .iter()
+                .map(|(file, _)| SessionSummary {
+                    file_path: file.clone(),
+                    first_prompt: "Slow provider".to_owned(),
+                    created_at: None,
+                    modified_at: None,
+                    git_branch: None,
+                    cwd: Some("/ws/app".to_owned()),
+                })
+                .collect()
+        }
+        fn search(&self, _: &str, _: Scope, _: Option<&str>) -> Vec<SessionSummary> {
+            Vec::new()
+        }
+        fn messages(&self, session_file: &str) -> Vec<SessionMessage> {
+            self.sessions
+                .iter()
+                .find(|(file, _)| file == session_file)
+                .map(|(_, messages)| messages.clone())
+                .unwrap_or_default()
+        }
+        fn owns(&self, session_file: &str) -> bool {
+            session_file.starts_with("/blocking/")
+        }
+        fn sessions_touching_file(
+            &self,
+            _: &str,
+            _: Scope,
+            _: Option<&str>,
+        ) -> Vec<SessionSummary> {
+            Vec::new()
+        }
+        fn refresh(&self) {}
+        fn resume_id(&self, session_file: &str) -> Option<String> {
+            Some(format!("resume:{session_file}"))
+        }
+    }
+
+    #[test]
+    fn readers_are_not_blocked_while_a_providers_first_scan_runs() {
+        let fixture = Fixture::new();
+        let claude_path = fixture.session(
+            "-ws-app",
+            "s1",
+            &[
+                user("Claude edit", "2026-01-01T10:00:00Z"),
+                assistant("Editing.", None, &[edit(FILE, "a", "b")]),
+            ],
+        );
+        let slow_file = "/ws/app/src/slow.rs".to_owned();
+        let slow_session = "/blocking/s1.jsonl".to_owned();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+
+        let mut aggregator = Aggregator::default();
+        aggregator.register(Box::new(ClaudeStore::new(
+            fixture.claude_dir(),
+            fixture.cache_file(),
+            &PathResolver::default(),
+        )));
+        aggregator.register(Box::new(BlockingProvider {
+            sessions: vec![(slow_session.clone(), edits_of(std::slice::from_ref(&slow_file)))],
+            entered: std::sync::Mutex::new(Some(entered_tx)),
+            release: std::sync::Mutex::new(Some(release_rx)),
+        }));
+        let aggregator = Arc::new(aggregator);
+
+        let asked = vec![FILE.to_owned(), slow_file.clone()];
+        let worker_agg = aggregator.clone();
+        let worker_asked = asked.clone();
+        let handle = std::thread::spawn(move || {
+            files_with_context(&worker_agg, &worker_asked, Some("/ws/app"))
+        });
+
+        // Wait until `files_with_context` is inside the slow provider's first scan.
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("slow provider entered its first scan");
+
+        // Concurrent readers on the aggregator must complete immediately while
+        // the first scan is still blocked.
+        let claude_sessions = aggregator
+            .provider(ProviderId::Claude)
+            .unwrap()
+            .sessions(Scope::Project, Some("/ws/app"));
+        assert_eq!(claude_sessions.len(), 1);
+        assert_eq!(aggregator.messages(&claude_path).len(), 2);
+        assert_eq!(aggregator.messages(&slow_session).len(), 1);
+        assert_eq!(
+            aggregator.provider(ProviderId::Codex).unwrap().resume_id(&slow_session).as_deref(),
+            Some("resume:/blocking/s1.jsonl")
+        );
+
+        release_tx.send(()).unwrap();
+        let found = handle.join().unwrap();
+        assert_eq!(found, HashSet::from([FILE.to_owned(), slow_file]));
     }
 }

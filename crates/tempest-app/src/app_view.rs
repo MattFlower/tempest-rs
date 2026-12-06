@@ -5114,6 +5114,10 @@ impl AppView {
     pub(crate) fn core_entity(&self) -> Entity<AppCore> {
         self.core.clone()
     }
+
+    pub(crate) fn core_notice(&self, cx: &App) -> Option<String> {
+        self.core.read(cx).notice.clone()
+    }
 }
 
 /// Avoid sourcing the user's login/interactive startup files (`~/.zprofile`,

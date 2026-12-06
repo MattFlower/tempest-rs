@@ -72,6 +72,7 @@ pub enum SkipReason {
     OpenEditorUnsaved,
     EditorBecameDirty,
     ChangedSinceReplace,
+    UnconfirmedWrite,
     BackupMissingOrCorrupt,
     IoError(String),
 }
@@ -94,6 +95,9 @@ impl fmt::Display for SkipReason {
             Self::OpenEditorUnsaved => "open in editor with unsaved changes",
             Self::EditorBecameDirty => "edited in an open editor during replace",
             Self::ChangedSinceReplace => "file changed since replace — not overwritten",
+            Self::UnconfirmedWrite => {
+                "replace outcome was not recorded — not overwritten automatically; backup kept"
+            }
             Self::BackupMissingOrCorrupt => "backup snapshot missing or corrupted",
             Self::IoError(msg) => msg.as_str(),
         })
@@ -202,15 +206,15 @@ fn lines_with_endings(text: &str) -> LinesWithEndings<'_> {
     LinesWithEndings { rest: text }
 }
 
-pub fn crop_snippet(
+fn crop_snippet_window(
     line: &str,
     range: (usize, usize),
     max_bytes: usize,
-) -> (String, (usize, usize)) {
+) -> (String, (usize, usize), (usize, usize), usize) {
     let fs = range.0.min(line.len());
     let fe = range.1.min(line.len()).max(fs);
     if line.len() <= max_bytes {
-        return (line.to_owned(), (fs, fe));
+        return (line.to_owned(), (fs, fe), (0, line.len()), 0);
     }
     let mut ws = fs.saturating_sub(max_bytes.saturating_sub((fe - fs).min(max_bytes)) / 2);
     while ws > 0 && !line.is_char_boundary(ws) {
@@ -234,7 +238,16 @@ pub fn crop_snippet(
     }
     let s = (pfx + fs.saturating_sub(ws)).min(end);
     let e = (pfx + fe.min(we).saturating_sub(ws)).min(end).max(s);
-    (out, (s, e))
+    (out, (s, e), (ws, we), pfx)
+}
+
+pub fn crop_snippet(
+    line: &str,
+    range: (usize, usize),
+    max_bytes: usize,
+) -> (String, (usize, usize)) {
+    let (s, r, _, _) = crop_snippet_window(line, range, max_bytes);
+    (s, r)
 }
 
 fn push_capped(out: &mut String, s: &str, max_bytes: usize) {
@@ -359,9 +372,8 @@ impl<'a> ReplacementTemplate<'a> {
     }
 
     fn name_part(name: &'a str) -> TemplatePart<'a> {
-        if name.bytes().all(|b| b.is_ascii_digit())
-            && let Ok(idx) = name.parse::<usize>()
-        {
+        // Match `regex-automata`'s `usize::from_str` rule (which also accepts `${+1}`).
+        if let Ok(idx) = name.parse::<usize>() {
             TemplatePart::Index(idx)
         } else {
             TemplatePart::Name(name)
@@ -413,6 +425,11 @@ pub struct OccurrencePreview {
     pub snippet: String,
     /// Byte range of this occurrence inside `snippet`.
     pub match_range: (usize, usize),
+    /// Byte range `[window_start, window_end)` of the original line copied into `snippet`
+    /// (excluding leading/trailing `'…'`).
+    pub window_range: (usize, usize),
+    /// Byte length of the leading `'…'` in `snippet` (`0` or `'…'.len_utf8()`).
+    pub prefix_len: usize,
     /// Bounded capture strings (`$0`, `$1`, ...) for regex queries (`None` if capture
     /// memory budget was exhausted; empty `Some(vec![])` for plain-text queries).
     pub captures: Option<Vec<Option<String>>>,
@@ -490,8 +507,8 @@ impl CompiledQuery {
                 return (subs, occs, true);
             }
             subs.push((m.start(), m.end()));
-            let (snippet, match_range) =
-                crop_snippet(line, (m.start(), m.end()), MAX_PREVIEW_LINE_BYTES);
+            let (snippet, match_range, window_range, prefix_len) =
+                crop_snippet_window(line, (m.start(), m.end()), MAX_PREVIEW_LINE_BYTES);
             let captures = if self.is_regex {
                 let n = caps.len();
                 if n <= budget.remaining_slots {
@@ -523,45 +540,93 @@ impl CompiledQuery {
             } else {
                 Some(Vec::new())
             };
-            occs.push(OccurrencePreview { snippet, match_range, captures });
+            occs.push(OccurrencePreview {
+                snippet,
+                match_range,
+                window_range,
+                prefix_len,
+                captures,
+            });
         }
         (subs, occs, false)
     }
 
-    pub fn preview_occurrence(
+    /// Preview a single row on a truncated long line, applying EVERY selected
+    /// occurrence visible inside that row's cropped window with its original captures.
+    pub fn preview_occurrence_in_line(
         &self,
-        occ: &OccurrencePreview,
-        included: bool,
+        line: &SearchLine,
+        occ_idx: usize,
+        is_included: impl Fn(usize) -> bool,
         template: &ReplacementTemplate<'_>,
     ) -> Option<(String, (usize, usize))> {
-        if !included {
-            return Some((occ.snippet.clone(), occ.match_range));
-        }
-        let caps = occ.captures.as_deref()?;
-        let max_out = occ.snippet.len() + MAX_PREVIEW_LINE_BYTES * 2;
+        let occ = line.occurrences.get(occ_idx)?;
+        let (ws, we) = occ.window_range;
+        let pfx = occ.prefix_len;
+        let has_trailing_ellipsis = occ.snippet.len() > pfx + we.saturating_sub(ws);
+        let max_out = occ.snippet.len() + MAX_PREVIEW_LINE_BYTES * 4;
         let mut after = String::with_capacity(occ.snippet.len().min(MAX_PREVIEW_LINE_BYTES * 2));
-        let (ms, me) =
-            (occ.match_range.0.min(occ.snippet.len()), occ.match_range.1.min(occ.snippet.len()));
-        push_capped(&mut after, &occ.snippet[..ms], max_out);
-        let out_start = after.len();
-        let cap = (out_start + MAX_PREVIEW_LINE_BYTES).min(max_out);
-        template.expand_into_capped(
-            &|part| match *part {
-                TemplatePart::Literal(s) => s,
-                TemplatePart::Index(idx) => caps.get(idx).and_then(|v| v.as_deref()).unwrap_or(""),
-                TemplatePart::Name(name) => self
-                    .capture_names
-                    .get(name)
-                    .and_then(|&idx| caps.get(idx))
-                    .and_then(|v| v.as_deref())
-                    .unwrap_or(""),
-            },
-            &mut after,
-            cap,
-        );
-        let out_end = after.len();
-        push_capped(&mut after, &occ.snippet[me.max(ms)..], max_out);
-        Some((after, (out_start, out_end)))
+        if pfx > 0 {
+            after.push('…');
+        }
+        let mut cursor = ws;
+        let mut focus_range = None;
+        for (k, &(ms, me)) in line.submatches.iter().enumerate() {
+            if me <= ws || ms >= we {
+                continue;
+            }
+            if ms < cursor {
+                continue;
+            }
+            let pre_s = pfx + (cursor - ws);
+            let pre_e = pfx + (ms - ws);
+            if pre_e <= occ.snippet.len() {
+                push_capped(&mut after, &occ.snippet[pre_s..pre_e], max_out);
+            }
+            let out_start = after.len();
+            let replace_this = is_included(k) && (me <= we || k == occ_idx);
+            if replace_this {
+                let caps = line.occurrences.get(k)?.captures.as_deref()?;
+                let cap = (out_start + MAX_PREVIEW_LINE_BYTES).min(max_out);
+                template.expand_into_capped(
+                    &|part| match *part {
+                        TemplatePart::Literal(s) => s,
+                        TemplatePart::Index(idx) => {
+                            caps.get(idx).and_then(|v| v.as_deref()).unwrap_or("")
+                        }
+                        TemplatePart::Name(name) => self
+                            .capture_names
+                            .get(name)
+                            .and_then(|&idx| caps.get(idx))
+                            .and_then(|v| v.as_deref())
+                            .unwrap_or(""),
+                    },
+                    &mut after,
+                    cap,
+                );
+            } else {
+                let seg_s = pfx + (ms - ws);
+                let seg_e = pfx + (me.min(we) - ws);
+                if seg_e <= occ.snippet.len() {
+                    push_capped(&mut after, &occ.snippet[seg_s..seg_e], max_out);
+                }
+            }
+            if k == occ_idx {
+                focus_range = Some((out_start, after.len()));
+            }
+            cursor = me.min(we);
+        }
+        if cursor < we {
+            let tail_s = pfx + (cursor - ws);
+            let tail_e = pfx + (we - ws);
+            if tail_e <= occ.snippet.len() {
+                push_capped(&mut after, &occ.snippet[tail_s..tail_e], max_out);
+            }
+        }
+        if has_trailing_ellipsis {
+            push_capped(&mut after, "…", max_out);
+        }
+        Some((after, focus_range.unwrap_or(occ.match_range)))
     }
 
     pub fn preview_line_all(
@@ -950,6 +1015,8 @@ pub struct ReplaceOptions<'a> {
     #[cfg(test)]
     pub before_write_hook: Option<&'a dyn Fn(&Path)>,
     #[cfg(test)]
+    pub after_journal_before_write_hook: Option<&'a dyn Fn(&Path)>,
+    #[cfg(test)]
     pub fail_journal_write_at: Option<usize>,
 }
 
@@ -1086,6 +1153,11 @@ pub struct ReplaceBackupFile {
     pub original_sha256: String,
     pub after_sha256: String,
     pub matches_replaced: usize,
+    /// True when the journal recorded a write attempt (`File`) without a matching
+    /// `Outcome` (crash or journal I/O error). Undo surfaces this as a conflict
+    /// instead of overwriting potentially independent edits.
+    #[serde(skip)]
+    pub unconfirmed: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1231,12 +1303,24 @@ fn append_batch_event_inner(
     let mut file = opts.open(&path)?;
     let mut base_len = file.metadata()?.len();
     if base_len > 0 {
-        let mut existing = Vec::new();
-        file.seek(SeekFrom::Start(0))?;
-        file.read_to_end(&mut existing)?;
-        if !existing.ends_with(b"\n") {
-            let clean_len =
-                existing.iter().rposition(|&b| b == b'\n').map_or(0, |i| (i + 1) as u64);
+        let mut last = [0u8; 1];
+        file.seek(SeekFrom::Start(base_len - 1))?;
+        file.read_exact(&mut last)?;
+        if last[0] != b'\n' {
+            // Scan backward in fixed 4 KiB blocks only when recovering a torn tail.
+            let mut pos = base_len;
+            let mut clean_len = 0u64;
+            let mut buf = [0u8; 4096];
+            while pos > 0 {
+                let take = pos.min(buf.len() as u64) as usize;
+                pos -= take as u64;
+                file.seek(SeekFrom::Start(pos))?;
+                file.read_exact(&mut buf[..take])?;
+                if let Some(rel) = buf[..take].iter().rposition(|&b| b == b'\n') {
+                    clean_len = pos + (rel as u64) + 1;
+                    break;
+                }
+            }
             file.set_len(clean_len)?;
             file.sync_all()?;
             base_len = clean_len;
@@ -1316,12 +1400,18 @@ fn load_batch(batch_dir: &Path, expected_id: &str) -> Result<ReplaceBackupManife
     let mut m = manifest.ok_or_else(|| "undo batch header missing".to_owned())?;
     m.files = by_rel
         .into_iter()
-        .filter(|(rel, _)| match outcomes.get(rel) {
-            Some(true) => true,
-            Some(false) => false,
-            None => !replace_complete,
+        .filter_map(|(rel, mut f)| match outcomes.get(&rel) {
+            Some(true) => {
+                f.unconfirmed = false;
+                Some(f)
+            }
+            Some(false) => None,
+            None if replace_complete => None,
+            None => {
+                f.unconfirmed = true;
+                Some(f)
+            }
         })
-        .map(|(_, f)| f)
         .collect();
     m.total_matches = m.files.iter().map(|f| f.matches_replaced).sum();
     Ok(m)
@@ -1350,7 +1440,9 @@ impl ActiveBackup<'_> {
         append_batch_event_inner(&self.batch_dir, event, inject)
     }
 
-    fn save_before_write(&mut self, file: ReplaceBackupFile, orig: &[u8]) -> Result<(), String> {
+    /// Persist and fsync the `.orig` backup blob without yet journaling a write attempt.
+    /// If final validation fails, this blob is removed and Undo never sees the skipped file.
+    fn stage_blob(&mut self, orig: &[u8]) -> Result<String, String> {
         if !self.started {
             ensure_private_dir(&self.batch_dir, true)?;
             if let Some(root) = self.batch_dir.parent() {
@@ -1359,8 +1451,18 @@ impl ActiveBackup<'_> {
             self.append(self.header_event).map_err(|e| e.to_string())?;
             self.started = true;
         }
-        write_private_file(&self.batch_dir.join(&file.backup_blob), orig)
-            .map_err(|e| e.to_string())?;
+        let blob = format!("{}.orig", self.next_blob_idx);
+        self.next_blob_idx += 1;
+        write_private_file(&self.batch_dir.join(&blob), orig).map_err(|e| e.to_string())?;
+        Ok(blob)
+    }
+
+    fn discard_staged_blob(&self, blob: &str) {
+        let _ = fs::remove_file(self.batch_dir.join(blob));
+    }
+
+    /// Durably record that final validation passed and we are about to call `replace_file`.
+    fn record_write_attempt(&mut self, file: ReplaceBackupFile) -> Result<(), String> {
         self.append(&BatchEvent::File { file }).map_err(|e| e.to_string())
     }
 
@@ -1428,34 +1530,28 @@ fn replace_one_disk_file(
         return DiskStep::Skipped { reason: SkipReason::EditorBecameDirty, journal_err: None };
     }
 
-    let mut journaled = false;
-    if let Some(bk) = backup.as_mut() {
-        let blob = format!("{}.orig", bk.next_blob_idx);
-        bk.next_blob_idx += 1;
-        let rec = ReplaceBackupFile {
-            relative_path: rel_str.to_owned(),
-            backup_blob: blob,
-            original_sha256: before_sha,
-            after_sha256: after_sha,
-            matches_replaced: count,
-        };
-        if let Err(err) = bk.save_before_write(rec, &orig) {
-            return DiskStep::JournalAborted(format!("Failed to write undo backup: {err}"));
+    // Stage the `.orig` blob on disk before final validation, without yet journaling a
+    // write attempt so any file skipped at final validation never enters the Undo journal.
+    let staged_blob = if let Some(bk) = backup.as_mut() {
+        match bk.stage_blob(&orig) {
+            Ok(blob) => Some(blob),
+            Err(err) => {
+                return DiskStep::JournalAborted(format!("Failed to write undo backup: {err}"));
+            }
         }
-        journaled = true;
-    }
+    } else {
+        None
+    };
 
-    let fail_after_journal =
-        |reason: SkipReason, backup: &mut Option<ActiveBackup<'_>>| -> DiskStep {
-            let journal_err = if journaled && let Some(bk) = backup.as_mut() {
-                bk.record_outcome(rel_str, false)
-                    .err()
-                    .map(|e| format!("Failed to update undo backup journal: {e}"))
-            } else {
-                None
-            };
-            DiskStep::Skipped { reason, journal_err }
-        };
+    let skip_before_attempt = |reason: SkipReason,
+                               backup: &Option<ActiveBackup<'_>>,
+                               blob: &Option<String>|
+     -> DiskStep {
+        if let (Some(bk), Some(b)) = (backup.as_ref(), blob.as_deref()) {
+            bk.discard_staged_blob(b);
+        }
+        DiskStep::Skipped { reason, journal_err: None }
+    };
 
     #[cfg(test)]
     if let Some(hook) = options.before_write_hook {
@@ -1463,22 +1559,51 @@ fn replace_one_disk_file(
     }
 
     if abort() {
-        return fail_after_journal(SkipReason::EditorBecameDirty, backup);
+        return skip_before_attempt(SkipReason::EditorBecameDirty, backup, &staged_blob);
     }
     let (rc, rr) = match resolve_contained_path(options.worktree, canon_wt, &target.file_path) {
         Ok(p) => p,
-        Err(reason) => return fail_after_journal(reason, backup),
+        Err(reason) => return skip_before_attempt(reason, backup, &staged_blob),
     };
     if rc != canon || rr != rel_path {
-        return fail_after_journal(SkipReason::FileChangedSinceSearch, backup);
+        return skip_before_attempt(SkipReason::FileChangedSinceSearch, backup, &staged_blob);
     }
     match read_regular_file_bounded(&canon, options.max_file_bytes) {
         Ok(latest) if latest == orig => {}
-        Ok(_) => return fail_after_journal(SkipReason::FileChangedSinceSearch, backup),
-        Err(reason) => return fail_after_journal(reason, backup),
+        Ok(_) => {
+            return skip_before_attempt(SkipReason::FileChangedSinceSearch, backup, &staged_blob);
+        }
+        Err(reason) => return skip_before_attempt(reason, backup, &staged_blob),
     }
+
+    // Final validation passed: durably journal the write attempt before invoking `replace_file`.
+    if let (Some(bk), Some(blob)) = (backup.as_mut(), staged_blob) {
+        let rec = ReplaceBackupFile {
+            relative_path: rel_str.to_owned(),
+            backup_blob: blob.clone(),
+            original_sha256: before_sha,
+            after_sha256: after_sha,
+            matches_replaced: count,
+            unconfirmed: false,
+        };
+        if let Err(err) = bk.record_write_attempt(rec) {
+            bk.discard_staged_blob(&blob);
+            return DiskStep::JournalAborted(format!("Failed to write undo backup journal: {err}"));
+        }
+    }
+
+    #[cfg(test)]
+    if let Some(hook) = options.after_journal_before_write_hook {
+        hook(&canon);
+    }
+
     if let Err(err) = replace_file(&canon, &new_bytes) {
-        return fail_after_journal(map_write_error(err), backup);
+        let journal_err = backup.as_mut().and_then(|bk| {
+            bk.record_outcome(rel_str, false)
+                .err()
+                .map(|e| format!("Failed to update undo backup journal: {e}"))
+        });
+        return DiskStep::Skipped { reason: map_write_error(err), journal_err };
     }
     let mut journal_err = None;
     if let Some(bk) = backup.as_mut() {
@@ -1708,6 +1833,12 @@ fn undo_one_disk_file(
     let sha = sha256_hex(&current);
     if sha == file.original_sha256 {
         return Ok(None);
+    }
+    if file.unconfirmed {
+        // The journal recorded a write attempt without a confirmed Outcome(true), so
+        // authorship cannot be established (e.g. crash or failed negative outcome).
+        // Never overwrite automatically; keep the backup and surface the conflict.
+        return Err(SkipReason::UnconfirmedWrite);
     }
     if sha != file.after_sha256 {
         return Err(SkipReason::ChangedSinceReplace);
@@ -2165,6 +2296,7 @@ mod tests {
             should_abort_for_editor: None,
             max_file_bytes: MAX_REPLACE_FILE_BYTES,
             before_write_hook: None,
+            after_journal_before_write_hook: None,
             fail_journal_write_at: None,
         };
         apply_replace_with_progress(targets, &o, &mut |_| {})
@@ -2296,6 +2428,7 @@ mod tests {
             should_abort_for_editor: None,
             max_file_bytes: MAX_REPLACE_FILE_BYTES,
             before_write_hook: Some(&hook),
+            after_journal_before_write_hook: None,
             fail_journal_write_at: None,
         };
         let s = apply_replace_with_progress(&targets, &o, &mut |_| {});
@@ -2442,6 +2575,7 @@ mod tests {
                 original_sha256: "x".into(),
                 after_sha256: "y".into(),
                 matches_replaced: 1,
+                unconfirmed: false,
             };
             append_batch_event(&bd, &BatchEvent::File { file: bf }).unwrap();
         };
@@ -2490,6 +2624,7 @@ mod tests {
             should_abort_for_editor: None,
             max_file_bytes: MAX_REPLACE_FILE_BYTES,
             before_write_hook: None,
+            after_journal_before_write_hook: None,
             fail_journal_write_at: None,
         };
         assert!(apply_replace_with_progress(&t2, &co, &mut |_| {}).cancelled);
@@ -2524,6 +2659,7 @@ mod tests {
             should_abort_for_editor: None,
             max_file_bytes: MAX_REPLACE_FILE_BYTES,
             before_write_hook: Some(&hook),
+            after_journal_before_write_hook: None,
             fail_journal_write_at: None,
         };
         let s = apply_replace_with_progress(&targets, &opts, &mut |_| {});
@@ -2537,6 +2673,53 @@ mod tests {
         assert!(u.skipped_files.is_empty());
         assert_eq!(fs::read_to_string(&fa).unwrap(), "foo 1\n");
         // B was skipped by Replace; Undo MUST NOT overwrite the independent save.
+        assert_eq!(fs::read_to_string(&fb).unwrap(), "bar 2\n");
+
+        // Now test the harder case: A succeeds (Outcome(true) persisted), B passes final
+        // validation and writes File(B), then replace_file(B) fails (read-only) AND writing
+        // B's negative Outcome(false) also fails (injected short write), and B independently
+        // acquires the proposed after-text. Reopening and running Undo must restore A,
+        // surface B as UnconfirmedWrite conflict, and NOT overwrite B.
+        fs::write(&fa, "foo 1\n").unwrap();
+        fs::write(&fb, "foo 2\n").unwrap();
+        let targets2 = [
+            target_all(&fa, "a.txt", &query, b"foo 1\n"),
+            target_all(&fb, "b.txt", &query, b"foo 2\n"),
+        ];
+        let after_hook = |p: &Path| {
+            if p == fb_canon {
+                fs::set_permissions(p, fs::Permissions::from_mode(0o444)).unwrap();
+            }
+        };
+        // Journal writes: 0=Header, 1=File(a), 2=Outcome(a,true), 3=File(b), 4=Outcome(b,false)
+        let opts2 = ReplaceOptions {
+            worktree: &wt,
+            query: &query,
+            replacement: "bar",
+            backup_dir: Some(&backups),
+            cancel: None,
+            should_abort_for_editor: None,
+            max_file_bytes: MAX_REPLACE_FILE_BYTES,
+            before_write_hook: None,
+            after_journal_before_write_hook: Some(&after_hook),
+            fail_journal_write_at: Some(4),
+        };
+        let s2 = apply_replace_with_progress(&targets2, &opts2, &mut |_| {});
+        assert!(s2.error.is_some());
+        assert_eq!(s2.replaced_files.len(), 1);
+        assert_eq!(s2.skipped_files.len(), 1);
+        assert_eq!(s2.skipped_files[0].reason, SkipReason::ReadOnly);
+        let bid2 = s2.backup_id.unwrap();
+
+        // Another editor makes B writable and independently saves the proposed after-text.
+        fs::set_permissions(&fb, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::write(&fb, "bar 2\n").unwrap();
+
+        let u2 = undo_replace_batch(&backups, &bid2, &wt, &HashSet::new(), None, None, &mut |_| {});
+        assert_eq!(u2.restored_files.len(), 1);
+        assert_eq!(u2.skipped_files.len(), 1);
+        assert_eq!(u2.skipped_files[0].reason, SkipReason::UnconfirmedWrite);
+        assert_eq!(fs::read_to_string(&fa).unwrap(), "foo 1\n");
         assert_eq!(fs::read_to_string(&fb).unwrap(), "bar 2\n");
     }
 
@@ -2570,6 +2753,7 @@ mod tests {
                         original_sha256: "x".into(),
                         after_sha256: "y".into(),
                         matches_replaced: 1,
+                        unconfirmed: false,
                     },
                 },
             )
@@ -2644,10 +2828,33 @@ mod tests {
 
         let compiled = CompiledQuery::compile(&query).unwrap();
         let tmpl = compiled.parse_replacement("[$1]");
-        let (p0, r0) = compiled.preview_occurrence(&sl.occurrences[0], true, &tmpl).unwrap();
-        let (p1, r1) = compiled.preview_occurrence(&sl.occurrences[1], true, &tmpl).unwrap();
+        let (p0, r0) = compiled.preview_occurrence_in_line(sl, 0, |_| true, &tmpl).unwrap();
+        let (p1, r1) = compiled.preview_occurrence_in_line(sl, 1, |_| true, &tmpl).unwrap();
         assert_eq!(&p0[r0.0..r0.1], "[1]");
         assert_eq!(&p1[r1.0..r1.1], "[2]");
+
+        // Adjacent selected matches inside the same cropped window on a >4 KiB line must BOTH
+        // be replaced in each row's after-preview.
+        let adj_path = dir.path().join("adj.txt");
+        fs::write(&adj_path, format!("item1 item2 {filler}\n")).unwrap();
+        let found_adj = search_with_snapshots(
+            dir.path(),
+            &query,
+            &PathResolver::default(),
+            &HashMap::new(),
+            &AtomicBool::new(false),
+        );
+        let adj_line =
+            &found_adj.files.iter().find(|f| f.relative_path == "adj.txt").unwrap().lines[0];
+        let d_tmpl = compiled.parse_replacement("$1");
+        let (ap0, ar0) =
+            compiled.preview_occurrence_in_line(adj_line, 0, |_| true, &d_tmpl).unwrap();
+        let (ap1, ar1) =
+            compiled.preview_occurrence_in_line(adj_line, 1, |_| true, &d_tmpl).unwrap();
+        assert!(ap0.starts_with("1 2 "), "expected both nearby matches replaced: {ap0}");
+        assert!(ap1.starts_with("1 2 "), "expected both nearby matches replaced: {ap1}");
+        assert_eq!(&ap0[ar0.0..ar0.1], "1");
+        assert_eq!(&ap1[ar1.0..ar1.1], "2");
 
         // Apply ONLY the second row (index 1) and verify item1 stays intact while item2 -> [2].
         let target = FileReplaceTarget {
@@ -2672,7 +2879,7 @@ mod tests {
         let c = CompiledQuery::compile(&rq).unwrap();
         let caps = c.regex.captures("hello_42").unwrap();
         for pat in [
-            "$0-$1-$2-${word}-${2}-$$-$$1-${}-${missing}-${a-b}-$!-$1a-$99-${unclosed",
+            "$0-$1-$2-${word}-${2}-${+1}-${+0}-${-1}-$$-$$1-${}-${missing}-${a-b}-$!-$1a-$99-${unclosed",
             "prefix ${word} suffix",
             "$",
             "$$$",
@@ -2732,7 +2939,7 @@ mod tests {
             target_all(&fa, "a.txt", &query, b"foo 1\n"),
             target_all(&fb, "b.txt", &query, b"foo 2\n"),
         ];
-        // Journal write 0 = Header, 1 = File(a), 2 = Outcome(a) -> fail at 2 (short write)!
+        // Journal writes: 0 = Header, 1 = File(a), 2 = Outcome(a,true), 3 = File(b) -> fail at 3!
         let opts = ReplaceOptions {
             worktree: &wt,
             query: &query,
@@ -2742,7 +2949,8 @@ mod tests {
             should_abort_for_editor: None,
             max_file_bytes: MAX_REPLACE_FILE_BYTES,
             before_write_hook: None,
-            fail_journal_write_at: Some(2),
+            after_journal_before_write_hook: None,
+            fail_journal_write_at: Some(3),
         };
         let s = apply_replace_with_progress(&targets, &opts, &mut |_| {});
         assert!(s.error.is_some());
@@ -2751,7 +2959,8 @@ mod tests {
         assert_eq!(fs::read_to_string(&fb).unwrap(), "foo 2\n", "later target must not be written");
         let bid = s.backup_id.unwrap();
 
-        // Simulate a torn trailing line without newline and verify Undo still repairs & restores A.
+        // Simulate a torn trailing line without newline (> 4 KiB trailing junk too) and verify
+        // Undo's backward-block repair cleans it and restores confirmed file A.
         let jpath = backups.join(&bid).join("batch.jsonl");
         let mut f = OpenOptions::new().append(true).open(&jpath).unwrap();
         f.write_all(b"{\"kind\":\"Outcome\",\"partial").unwrap();

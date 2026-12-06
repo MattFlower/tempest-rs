@@ -1001,7 +1001,10 @@ impl AppView {
 
         let initiator = cx.entity().downgrade();
         #[cfg(test)]
-        let test_gate = self.core.update(cx, |c, _| c.replace_test_gate.take());
+        let (disk_gate, mut buf_gate) = {
+            let g = self.core.update(cx, |c, _| c.replace_test_gate.take());
+            if disk_targets.is_empty() { (None, g) } else { (g, None) }
+        };
         self.core.update(cx, |_, cx| {
             cx.spawn(async move |core_weak, cx| {
                 let (wt_bg, q_bg, r_bg, c_bg) =
@@ -1038,7 +1041,7 @@ impl AppView {
                             }
                         }
                         #[cfg(test)]
-                        if let Some(gate) = test_gate {
+                        if let Some(gate) = disk_gate {
                             let _ = gate.entered.send(());
                             let _ = gate.release.await;
                         }
@@ -1063,6 +1066,7 @@ impl AppView {
                     .await;
 
                 let (mut buffer_undos, mut buffer_matches) = (Vec::new(), 0usize);
+                let buf_len = buffer_prepared.len();
                 for (idx, edit) in buffer_prepared.into_iter().enumerate() {
                     if cancel.load(Ordering::Relaxed) {
                         buf_cancelled = true;
@@ -1114,6 +1118,17 @@ impl AppView {
                     } else {
                         buffer_matches += edit.matches_replaced;
                         buffer_undos.extend(applied);
+                    }
+                    #[cfg(test)]
+                    if idx == 0
+                        && let Some(gate) = buf_gate.take()
+                    {
+                        let _ = gate.entered.send(());
+                        let _ = gate.release.await;
+                    }
+                    if idx + 1 < buf_len {
+                        // Yield to GPUI between buffers so progress updates and Cancel clicks run.
+                        cx.background_executor().spawn(async {}).await;
                     }
                 }
                 let was_cancelled = disk_summary.cancelled || buf_cancelled;
@@ -1243,6 +1258,7 @@ impl AppView {
 
                 let (mut restored_bufs, mut buf_skipped, mut rem_bufs, mut buf_cancelled) =
                     (0, Vec::new(), Vec::new(), false);
+                let undo_buf_len = record.buffer_undos.len();
                 for (idx, entry) in record.buffer_undos.iter().enumerate() {
                     if cancel.load(Ordering::Relaxed) {
                         buf_cancelled = true;
@@ -1268,6 +1284,9 @@ impl AppView {
                                 reason: SkipReason::ChangedSinceReplace,
                             });
                             rem_bufs.push(entry.clone());
+                        }
+                        if idx + 1 < undo_buf_len {
+                            cx.background_executor().spawn(async {}).await;
                         }
                     }
                 }
@@ -1304,10 +1323,9 @@ impl AppView {
                                 }
                             }
                             for s in &disk_undo.skipped_files {
-                                rem_paths.insert(
-                                    std::fs::canonicalize(&s.file_path)
-                                        .unwrap_or_else(|_| s.file_path.clone()),
-                                );
+                                // `undo_replace_batch` already populates `file_path` as
+                                // `canon_wt.join(relative_path)` on the background thread.
+                                rem_paths.insert(s.file_path.clone());
                             }
                         }
                         let backup_id = keep_disk_retry.then(|| record.backup_id.clone()).flatten();
@@ -2001,11 +2019,14 @@ impl AppView {
         let (before_el, after_el) = if line.line_truncated {
             if let Some(occ) = line.occurrences.get(item.submatch_idx) {
                 let (bt, bh) = crop_and_trim(&occ.snippet, occ.match_range);
-                let after = panel
-                    .compiled
-                    .as_ref()
-                    .zip(template)
-                    .and_then(|(c, t)| c.preview_occurrence(occ, included, t));
+                let after = panel.compiled.as_ref().zip(template).and_then(|(c, t)| {
+                    c.preview_occurrence_in_line(
+                        line,
+                        item.submatch_idx,
+                        |si| panel.is_included(item.file_idx, item.line_idx, si),
+                        t,
+                    )
+                });
                 match after {
                     Some((after_str, ar)) => {
                         let (at, ah) = crop_and_trim(&after_str, ar);
@@ -2613,14 +2634,27 @@ mod tests {
             c.replace_undos.remove(&scratch.worktree);
         });
 
-        // Buffer-only cancel reports cancelled accurately.
-        let (mut erx, rtx) = install_gate(&core, cx);
-        start_replace(&win, cx, "tok", "next", 1);
-        win.update_in(cx, |app, _, cx| {
-            let fi = file_idx(app, "buf.txt");
-            app.replace_single(fi, None, cx);
+        // Buffer-only cancel after the first actual buffer mutation leaves the second buffer untouched.
+        let buf2_f = scratch.repo.join("buf2.txt");
+        std::fs::write(&buf2_f, "disk orig 2\n").unwrap();
+        let ed2 = open_ed(&win, cx, &buf2_f, 2);
+        win.update_in(cx, |_, w, cx| {
+            ed2.update(cx, |e, cx| e.set_text_for_test("tok buf2\n", w, cx))
         });
-        eventually(cx, "buffer gate", |_| erx.try_recv().ok().flatten().is_some());
+        eventually(cx, "buffer 2 dirty", |cx| ed2.read_with(cx, |e, _| e.is_dirty()));
+
+        let (mut erx, rtx) = install_gate(&core, cx);
+        start_replace(&win, cx, "tok", "next", 2);
+        win.update_in(cx, |app, w, cx| {
+            app.request_replace_all_confirm(cx);
+            app.confirm_replace_all(w, cx);
+        });
+        eventually(cx, "buffer gate after 1st mutation", |_| {
+            erx.try_recv().ok().flatten().is_some()
+        });
+        // First buffer already mutated; second has not yet run.
+        assert_eq!(ed.read_with(cx, |e, cx| e.text_for_test(cx)).as_deref(), Some("next buf\n"));
+        assert_eq!(ed2.read_with(cx, |e, cx| e.text_for_test(cx)).as_deref(), Some("tok buf2\n"));
         win.update_in(cx, |app, _, _| {
             app.find
                 .as_ref()
@@ -2640,6 +2674,7 @@ mod tests {
                 "expected cancelled report, got: {summary}"
             );
         });
-        assert_eq!(ed.read_with(cx, |e, cx| e.text_for_test(cx)).as_deref(), Some("tok buf\n"));
+        assert_eq!(ed.read_with(cx, |e, cx| e.text_for_test(cx)).as_deref(), Some("next buf\n"));
+        assert_eq!(ed2.read_with(cx, |e, cx| e.text_for_test(cx)).as_deref(), Some("tok buf2\n"));
     }
 }

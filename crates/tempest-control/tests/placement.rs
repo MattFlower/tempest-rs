@@ -311,6 +311,7 @@ fn a_fan_out_run_on_a_busy_mac_puts_its_contestants_on_a_host_at_the_base_commit
             repo: None,
             from_agent_id: None,
             no_header: true,
+            place: None,
         })
         .unwrap();
     assert_eq!(run.contestants.len(), 2);
@@ -343,4 +344,54 @@ fn a_fan_out_run_on_a_busy_mac_puts_its_contestants_on_a_host_at_the_base_commit
         .create_worktree(CreateWorktreeParams { name: "after".into(), ..Default::default() })
         .unwrap();
     assert_eq!(after.machine, None, "{:?}", after.placement);
+}
+
+#[test]
+fn a_fan_out_run_goes_where_it_is_asked_whatever_the_load() {
+    let Some(scratch) = Scratch::start() else {
+        eprintln!("skipped: hc is not installed");
+        return;
+    };
+    let fan_out = |name: &str, place: &str| tempest_control::types::FanOutParams {
+        prompt: "Fix it".into(),
+        contestants: vec![
+            tempest_core::fan_out::ContestantSpec::new(AgentKind::Claude, None, None),
+            tempest_core::fan_out::ContestantSpec::new(
+                AgentKind::Claude,
+                Some("opus".into()),
+                None,
+            ),
+        ],
+        base: tempest_core::vcs::BaseSpec::Trunk,
+        name: Some(name.into()),
+        repo: None,
+        from_agent_id: None,
+        no_header: true,
+        place: Some(place.into()),
+    };
+
+    // 1. This Mac has room, but the host was named: every contestant goes
+    //    there, at the base commit.
+    let there = scratch.control().fan_out(fan_out("far", "box")).unwrap();
+    assert_eq!(there.contestants.len(), 2);
+    for contestant in &there.contestants {
+        let (machine, path) =
+            tempest_core::hosts::parse_host_path(&contestant.worktree_path).expect("on a host");
+        assert_eq!(machine, "box");
+        assert!(Path::new(path).starts_with(&scratch.far_home), "{path}");
+    }
+
+    // 2. This Mac is busy, but it was asked for: every contestant stays.
+    scratch.busy_here();
+    let here = scratch.control().fan_out(fan_out("near", "here")).unwrap();
+    assert_eq!(here.contestants.len(), 2);
+    for contestant in &here.contestants {
+        assert!(!contestant.worktree_path.starts_with("ssh://"), "{}", contestant.worktree_path);
+        assert!(contestant.worktree_identity.is_some());
+    }
+
+    // 3. A host there is no such thing as is refused before anything is made.
+    let refused = scratch.control().fan_out(fan_out("lost", "nowhere")).unwrap_err();
+    assert_eq!(refused.code, "host_not_found");
+    assert_eq!(scratch.control().fan_out_runs(None).unwrap().len(), 2);
 }

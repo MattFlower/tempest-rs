@@ -206,11 +206,14 @@ impl ContestantWorktree {
 /// Places the contestants of one fan-out run one by one, each counting
 /// the ones before it: on this Mac until it is busy, then on the host
 /// with the most room that keeps a clone of the repository and has the
-/// run's base commit (fetched once per host if need be).
+/// run's base commit (fetched once per host if need be). Asked for this
+/// Mac or a named host instead ([`ContestantPlacer::wanting`]), every
+/// contestant goes there.
 pub struct ContestantPlacer<'a> {
     client: &'a HcClient,
     paths: &'a Paths,
     config: PlacementConfig,
+    want: Want,
     host_folders: HostFolders,
     repo_path: String,
     origin: Option<String>,
@@ -236,7 +239,27 @@ impl<'a> ContestantPlacer<'a> {
             repo_path: repo_path.to_owned(),
             origin,
             base_commit: base_commit.to_owned(),
+            want: Want::Auto,
             asked: Default::default(),
+        }
+    }
+
+    /// Place every contestant as `want` says rather than automatically.
+    pub fn wanting(mut self, want: Want) -> ContestantPlacer<'a> {
+        self.want = want;
+        self
+    }
+
+    /// Whether the machine asked for can take the run's contestants: a
+    /// named host must keep a clone of the repository that has, or can
+    /// fetch, the base commit. Call it before making anything.
+    pub fn check(&self) -> Result<(), String> {
+        match &self.want {
+            Want::Host(machine) if self.clone_on(machine).is_none() => Err(format!(
+                "{machine} keeps no clone of the repository that has or can fetch the base commit {}. Make one worktree of it there from New Worktree in Tempest first (it clones the repository there).",
+                short_commit(&self.base_commit)
+            )),
+            _ => Ok(()),
         }
     }
 
@@ -267,12 +290,13 @@ impl<'a> ContestantPlacer<'a> {
         prepare_script: &str,
         make_here: impl FnOnce() -> Result<tempest_core::worktree::CreatedWorktree, String>,
     ) -> Result<ContestantWorktree, String> {
+        self.check()?;
         let placed = place_new_worktree(
             self.client,
             self.paths,
             &self.config,
             &self.host_folders,
-            &Want::Auto,
+            &self.want,
             &|machine| self.clone_on(machine).is_some(),
         );
         let reservation = ReservationGuard::new(self.paths, placed.reservation);
@@ -314,6 +338,10 @@ impl<'a> ContestantPlacer<'a> {
             machine: Some(machine),
         })
     }
+}
+
+fn short_commit(commit: &str) -> &str {
+    commit.get(..12).unwrap_or(commit)
 }
 
 /// Read a `place` argument: `auto` (or nothing), `here`, or a host's name.

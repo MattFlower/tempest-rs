@@ -13,6 +13,8 @@ here. `PORTING.md` has the full account of what was carried over and how.
 
 ### Added
 
+- **Choose where a fan-out run's contestants go from the command line.** `tempest run fan-out --place` and the `place` option of the `fan_out_agents` MCP tool take `auto` (the default: this Mac until it is busy, then SSH hosts with room), `here` to keep every contestant on this Mac however busy it is, or an SSH host's name to put every contestant on that host. A named host must be connected and already keep a clone of the repository that has, or can fetch, the run's base commit; otherwise the run is refused before any worktree is made.
+
 ### Fixed
 
 ### Changed

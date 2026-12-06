@@ -1647,20 +1647,7 @@ impl Control {
         };
         let kept = |machine: &str| host_folders.repo_for(machine, &repo.path, origin.as_deref());
         if let Want::Host(machine) = want {
-            let machines = self.hc.machines().map_err(hc_error)?;
-            if !machines.iter().any(|known| known.name == *machine) {
-                return Err(ControlError::not_found(
-                    "host_not_found",
-                    format!("There is no SSH host called {machine} (Settings → SSH Hosts)."),
-                ));
-            }
-            if !machines.iter().any(|known| known.name == *machine && known.is_connected()) {
-                return Err(ControlError::new(
-                    503,
-                    "host_unreachable",
-                    format!("{machine} is out of reach."),
-                ));
-            }
+            self.check_host_reachable(machine)?;
             if kept(machine).is_none() {
                 return Err(ControlError::new(
                     400,
@@ -1682,6 +1669,26 @@ impl Control {
         );
         let host_repo = placed.placement.machine().and_then(kept).cloned();
         Ok((placed, host_repo))
+    }
+
+    /// Refuse a host asked for by name that herdr-core does not know or
+    /// cannot reach now.
+    fn check_host_reachable(&self, machine: &str) -> Result<(), ControlError> {
+        let machines = self.hc.machines().map_err(hc_error)?;
+        let Some(known) = machines.iter().find(|known| known.name == machine) else {
+            return Err(ControlError::not_found(
+                "host_not_found",
+                format!("There is no SSH host called {machine} (Settings → SSH Hosts)."),
+            ));
+        };
+        if !known.is_connected() {
+            return Err(ControlError::new(
+                503,
+                "host_unreachable",
+                format!("{machine} is out of reach."),
+            ));
+        }
+        Ok(())
     }
 
     /// Make a new worktree in the clone of `repo` kept on `machine`, run
@@ -1914,6 +1921,20 @@ impl Control {
         )
         .map_err(Self::map_fan_out_error)?;
 
+        // Which machines: automatic, this Mac, or one host by name. Only a
+        // Git repository's contestants can go to a host.
+        let want = crate::placement::parse_want(params.place.as_deref());
+        if let Want::Host(machine) = &want {
+            if repo.vcs_type != tempest_core::types::VcsType::Git {
+                return Err(ControlError::bad_request(format!(
+                    "Only a Git repository's contestants can be made on {machine}."
+                )));
+            }
+            self.check_host_reachable(machine)?;
+        }
+        let want =
+            if repo.vcs_type == tempest_core::types::VcsType::Git { want } else { Want::Here };
+
         let mut reservation =
             reserve_agent_slots(&self.paths, plan.contestants.len(), max_concurrent_agents, || {
                 self.live_agent_count().map_err(|err| err.message)
@@ -1954,7 +1975,8 @@ impl Control {
         };
 
         // Each contestant goes where there is room: this Mac until it is
-        // busy, then a host that has the base commit.
+        // busy, then a host that has the base commit; or all of them where
+        // the caller asked.
         let hc = self.hc.clone();
         let paths = self.paths.clone();
         let placement_config = self.manager().config().placement.clone().unwrap_or_default();
@@ -1967,7 +1989,9 @@ impl Control {
             &repo.path,
             origin,
             &resolved_base.commit,
-        );
+        )
+        .wanting(want);
+        placer.check().map_err(|error| ControlError::new(400, "host_repo_missing", error))?;
 
         for planned in plan.contestants {
             reservation.touch();

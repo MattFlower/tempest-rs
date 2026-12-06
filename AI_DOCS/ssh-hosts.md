@@ -153,7 +153,13 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   the run's base commit (`ensure_commit`, memoized per host); the
   contestant is then made by `create_worktree_at_commit` (a new branch at
   that exact commit, `--no-track`), and its prepare script runs there.
-  Otherwise it stays here. Both the dialog and `fan_out_agents` use it. A
+  Otherwise it stays here. Both the dialog and `fan_out_agents` use it.
+  `fan_out_agents`' `place` (`tempest run fan-out --place`) sets its `Want`
+  (`ContestantPlacer::wanting`): `here` keeps every contestant here, a
+  host's name sends every one there. A named host is checked before
+  anything is made (`check_host_reachable`, then `ContestantPlacer::check`:
+  a clone with the base commit), and is refused as `host_not_found`,
+  `host_unreachable` or `host_repo_missing`. A
   host contestant has no `WorktreeIdentity`: its path is its `ssh://`
   path. In the Agent Runs view its numbers come from `changes_since`
   (numstat, untracked files and their lines, status, by the host's git);

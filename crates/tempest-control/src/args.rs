@@ -109,6 +109,8 @@ pub enum Command {
         repo: Option<String>,
         from: Option<String>,
         no_header: bool,
+        /// `--place`: auto, here, or a host's name.
+        place: Option<String>,
     },
     RunList {
         repo: Option<String>,
@@ -985,6 +987,7 @@ pub fn parse(args: &[String]) -> Result<Parsed, ArgError> {
                 Flag("repo", Some('r'), true),
                 Flag("from", None, true),
                 Flag("no-header", None, false),
+                Flag("place", None, true),
                 JSON,
             ];
             let mut flags = parse_flags(rest, &spec)?;
@@ -1006,7 +1009,7 @@ pub fn parse(args: &[String]) -> Result<Parsed, ArgError> {
             }
             if prompt.is_none() && prompt_file.is_none() {
                 return Err(ArgError {
-                    message: "Usage: tempest run fan-out --prompt <text> --agent <agent[:model[:effort]]> --agent <...> [--base <trunk|head|ref>] [--name <name>] [--repo <id|name>] [--json]".into(),
+                    message: "Usage: tempest run fan-out --prompt <text> --agent <agent[:model[:effort]]> --agent <...> [--base <trunk|head|ref>] [--name <name>] [--repo <id|name>] [--place <auto|here|host>] [--json]".into(),
                     json,
                 });
             }
@@ -1033,6 +1036,7 @@ pub fn parse(args: &[String]) -> Result<Parsed, ArgError> {
                     repo: flags.take("repo"),
                     from: flags.take("from"),
                     no_header: flags.has("no-header"),
+                    place: flags.take("place").filter(|place| !place.trim().is_empty()),
                 },
                 json,
             )
@@ -2183,8 +2187,22 @@ mod tests {
                 repo: None,
                 from: None,
                 no_header: false,
+                place: None,
             }
         );
+        let Command::RunFanOut { place, .. } =
+            command("run fan-out hi --agent claude --agent codex --place box")
+        else {
+            panic!()
+        };
+        assert_eq!(place.as_deref(), Some("box"));
+        let blank: Vec<String> = ["run", "fan-out", "hi", "--agent", "claude", "--agent", "codex"]
+            .into_iter()
+            .chain(["--place", " "])
+            .map(str::to_owned)
+            .collect();
+        let Command::RunFanOut { place, .. } = parse(&blank).unwrap().command else { panic!() };
+        assert_eq!(place, None);
         assert_eq!(command("run list --repo demo"), Command::RunList { repo: Some("demo".into()) });
         assert_eq!(command("run show run-1"), Command::RunShow { id: "run-1".into() });
         assert!(

@@ -3,6 +3,7 @@
 //! Coordinates preflight inspection, host-target identity/link binding through launch and
 //! readiness, safe explicit-refspec Git pushing bound to reviewed WIP snapshots, host worktree
 //! creation & post-prepare HEAD verification, per-move `AppCore` recovery & reservation state,
+//! opt-in `0600` transcript transfer over `machine.exec` stdin (Claude Code and Pi) or
 //! structured hand-off prompt generation, stopping the local agent ONLY after positive
 //! host-agent readiness AND positive local-agent idle/identity verification (or explicit
 //! confirmation for hookless agents), and keeping the local worktree marked as moved with a
@@ -129,6 +130,28 @@ impl BoundHcRunner {
 
 impl HostRunner for BoundHcRunner {
     fn run(&self, argv: &[&str], cwd: Option<&str>, within: Duration) -> Result<RunOutput, String> {
+        self.run_inner(argv, cwd, None, within)
+    }
+
+    fn run_with_stdin(
+        &self,
+        argv: &[&str],
+        cwd: Option<&str>,
+        stdin: &[u8],
+        within: Duration,
+    ) -> Result<RunOutput, String> {
+        self.run_inner(argv, cwd, Some(stdin), within)
+    }
+}
+
+impl BoundHcRunner {
+    fn run_inner(
+        &self,
+        argv: &[&str],
+        cwd: Option<&str>,
+        stdin: Option<&[u8]>,
+        within: Duration,
+    ) -> Result<RunOutput, String> {
         self.verify_live()?;
         let out = self
             .host
@@ -138,7 +161,7 @@ impl HostRunner for BoundHcRunner {
                 argv,
                 cwd,
                 &host_fs::agent_env(&self.binding.machine),
-                None,
+                stdin,
                 within,
             )
             .map_err(|error| host_fs::hc_error(&self.binding.machine, error))?;
@@ -191,6 +214,15 @@ pub(super) struct HostCandidate {
     pub(super) linked_repo: Option<String>,
 }
 
+/// Exact-resume transcript details disclosed to the user (Claude Code and Pi only).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ExactResumeOffer {
+    pub(super) session_id: String,
+    pub(super) expected_root: PathBuf,
+    pub(super) local_transcript: PathBuf,
+    pub(super) transcript_bytes: u64,
+}
+
 /// Agent detected in the local worktree to carry on to the host.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct MoveAgentOffer {
@@ -198,6 +230,7 @@ pub(super) struct MoveAgentOffer {
     pub(super) terminal_id: Option<String>,
     pub(super) session_id: Option<String>,
     pub(super) turn: Option<u64>,
+    pub(super) exact_resume: Option<ExactResumeOffer>,
     pub(super) last_user_request: Option<String>,
     pub(super) last_assistant_summary: Option<String>,
     pub(super) handoff_reason: String,
@@ -218,6 +251,9 @@ pub(super) struct MoveToHostDialogState {
     pub(super) local_error: Option<String>,
     pub(super) host_error: Option<String>,
     pub(super) commit_wip: bool,
+    /// Opt-in consent to copy the local Claude/Pi transcript (`0600`) to the selected host.
+    /// Always defaults to `false` and resets on host switch or preflight refresh.
+    pub(super) copy_transcript: bool,
     pub(super) waiting_for_agent: bool,
     pub(super) agent_offer: MoveAgentOffer,
     pub(super) last_step_error: Option<MoveStepError>,
@@ -227,6 +263,36 @@ impl MoveToHostDialogState {
     pub(super) fn selected_candidate(&self) -> Option<&HostCandidate> {
         let machine = self.selected_machine.as_deref()?;
         self.candidates.iter().find(|c| c.machine == machine)
+    }
+
+    /// Disclosed destination transcript path on the selected host (uses an existing host
+    /// worktree's real path when reusing one, or the planned destination path otherwise).
+    pub(super) fn remote_transcript_dest(&self) -> Option<String> {
+        let offer = self.agent_offer.exact_resume.as_ref()?;
+        let kind = agent_kind_str(self.agent_offer.kind?)?;
+        let host = self.host_inspect.as_ref()?;
+        let effective_host_wt = host
+            .existing_worktree
+            .as_ref()
+            .map(|e| e.path.as_str())
+            .unwrap_or(host.dest_path.as_str());
+        move_to_host::remote_transcript_dest(
+            kind,
+            &host.remote_home,
+            effective_host_wt,
+            &offer.session_id,
+            &offer.local_transcript,
+        )
+    }
+}
+
+fn format_bytes(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KiB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
     }
 }
 
@@ -335,10 +401,11 @@ fn inspect_local_agent(
         };
     };
     let kind_name = agent_display_name(kind);
-    if agent_kind_str(kind).is_none() {
+    let Some(kind_str) = agent_kind_str(kind) else {
         return MoveAgentOffer::default();
-    }
+    };
 
+    let mut exact_resume: Option<ExactResumeOffer> = None;
     let mut last_user = None;
     let mut last_assistant = None;
 
@@ -346,20 +413,34 @@ fn inspect_local_agent(
         match kind {
             PaneTabKind::Claude => {
                 let claude_dir = home.join(".claude");
-                if let Some(path) =
+                if let Some((path, bytes)) =
                     move_to_host::find_local_claude_transcript(&claude_dir, local_worktree, sid)
-                    && let Ok(msgs) = tempest_history::claude::parse_file(&path)
                 {
-                    (last_user, last_assistant) = last_user_and_assistant(&msgs);
+                    if let Ok(msgs) = tempest_history::claude::parse_file(&path) {
+                        (last_user, last_assistant) = last_user_and_assistant(&msgs);
+                    }
+                    exact_resume = Some(ExactResumeOffer {
+                        session_id: sid.to_owned(),
+                        expected_root: claude_dir.join("projects"),
+                        local_transcript: path,
+                        transcript_bytes: bytes,
+                    });
                 }
             }
             PaneTabKind::Pi => {
                 let pi_sessions = home.join(".pi/agent/sessions");
-                if let Some(path) =
+                if let Some((path, bytes)) =
                     move_to_host::validate_local_pi_transcript(&pi_sessions, Path::new(sid))
-                    && let Ok(msgs) = tempest_history::pi::parse_file(&path)
                 {
-                    (last_user, last_assistant) = last_user_and_assistant(&msgs);
+                    if let Ok(msgs) = tempest_history::pi::parse_file(&path) {
+                        (last_user, last_assistant) = last_user_and_assistant(&msgs);
+                    }
+                    exact_resume = Some(ExactResumeOffer {
+                        session_id: sid.to_owned(),
+                        expected_root: pi_sessions,
+                        local_transcript: path,
+                        transcript_bytes: bytes,
+                    });
                 }
             }
             PaneTabKind::Codex => {
@@ -391,15 +472,26 @@ fn inspect_local_agent(
         }
     }
 
-    let handoff_reason = format!(
-        "Tempest will start a fresh {kind_name} on the host with a hand-off prompt (branch, recent commits, last request, and where things stand)."
-    );
+    let handoff_reason = if exact_resume.is_some() {
+        format!(
+            "Default: start a fresh {kind_name} on the host with a hand-off prompt (branch, recent commits, last request, and where things stand), or opt in below to copy its transcript (0600) for exact resume."
+        )
+    } else if move_to_host::supports_exact_resume(kind_str) {
+        format!(
+            "No local {kind_name} transcript was found for this session; Tempest will start a fresh {kind_name} on the host with a hand-off prompt."
+        )
+    } else {
+        format!(
+            "Exact cross-machine resume is not offered for {kind_name}; Tempest will start a fresh {kind_name} on the host with a hand-off prompt."
+        )
+    };
 
     MoveAgentOffer {
         kind: Some(kind),
         terminal_id,
         session_id,
         turn,
+        exact_resume,
         last_user_request: last_user,
         last_assistant_summary: last_assistant,
         handoff_reason,
@@ -411,10 +503,12 @@ struct MoveExecutionOutcome {
     binding: HostTargetBinding,
     push: LocalPushResult,
     setup: HostWorktreeSetup,
+    copied_transcript_dest: Option<String>,
     agent_kind: Option<PaneTabKind>,
     local_agent_terminal_id: Option<String>,
     local_agent_session: Option<String>,
     local_agent_turn: Option<u64>,
+    exact_session_id: Option<String>,
     handoff_prompt: Option<String>,
 }
 
@@ -589,10 +683,10 @@ impl AppCore {
         // Git & prepare succeeded on this exact host target: clear its recovery record.
         self.move_recovery.remove(&MoveRecoveryKey::new(local_worktree_path, &outcome.binding));
 
-        let agent_carry_tag = if outcome.agent_kind.is_some() {
-            Some("handoff".to_owned())
-        } else {
-            Some("none".to_owned())
+        let agent_carry_tag = match (&outcome.agent_kind, &outcome.exact_session_id) {
+            (Some(_), Some(_)) => Some("exact_resume".to_owned()),
+            (Some(_), None) => Some("handoff".to_owned()),
+            (None, _) => Some("none".to_owned()),
         };
         let record = MovedWorktreeRecord {
             local_path: local_worktree_path.to_owned(),
@@ -654,9 +748,20 @@ impl AppCore {
             let agent_name = agent_display_name(kind);
             let mut tab = PaneTab::new(kind, agent_name);
             tab.terminal_id = Some(host_term_id.clone());
-            tab.resume = false;
-            tab.session_id = None;
-            let carry_description = format!("started a fresh {agent_name} with a hand-off prompt");
+            let carry_description = if let Some(exact_sid) = &outcome.exact_session_id {
+                tab.resume = true;
+                tab.session_id = Some(exact_sid.clone());
+                let tx_note = outcome
+                    .copied_transcript_dest
+                    .as_deref()
+                    .map(|p| format!(" (copied transcript 0600 to {p})"))
+                    .unwrap_or_default();
+                format!("resumed exact {agent_name} session{tx_note}")
+            } else {
+                tab.resume = false;
+                tab.session_id = None;
+                format!("started a fresh {agent_name} with a hand-off prompt")
+            };
 
             // Initial expectation; updated to the ACTUAL `prepared.command.hooks_active` once
             // `prepare_host_agent_launch` finishes for this launch.
@@ -1117,6 +1222,7 @@ impl AppView {
             local_error: None,
             host_error: None,
             commit_wip: false,
+            copy_transcript: false,
             waiting_for_agent: false,
             agent_offer: MoveAgentOffer::default(),
             last_step_error: None,
@@ -1279,6 +1385,7 @@ impl AppView {
             state.host_error = None;
             state.host_inspect = None;
             state.host_binding = None;
+            state.copy_transcript = false;
             *error = None;
             let wt = state.worktree.clone();
             let repo = state.repo.clone();
@@ -1373,6 +1480,9 @@ impl AppView {
                 }
                 state.preflight_loading = false;
                 state.agent_offer = agent_offer;
+                if state.agent_offer.exact_resume.is_none() {
+                    state.copy_transcript = false;
+                }
                 match local_res {
                     Ok(local) => {
                         if local.dirty_snapshot.files.is_empty() {
@@ -1415,6 +1525,7 @@ impl AppView {
                 if state.selected_machine.as_deref() != Some(machine.as_str()) =>
             {
                 state.selected_machine = Some(machine);
+                state.copy_transcript = false;
                 state.last_step_error = None;
                 true
             }
@@ -1482,7 +1593,9 @@ impl AppView {
             branch,
             shared_remote,
             worktree_name,
+            preflight_remote_home,
             approved_wip,
+            copy_transcript,
             retry_run_prepare,
             agent_offer,
             recent_commits,
@@ -1527,6 +1640,21 @@ impl AppView {
                     cx,
                 );
             };
+            if state.copy_transcript {
+                let (live_kind, live_term, live_sid, _) =
+                    self.pick_local_agent(&state.worktree.path, cx);
+                let same_agent = live_kind == state.agent_offer.kind
+                    && live_term == state.agent_offer.terminal_id
+                    && live_sid == state.agent_offer.session_id
+                    && state.agent_offer.exact_resume.is_some();
+                if !same_agent {
+                    self.refresh_move_preflight(cx);
+                    return self.fail_dialog(
+                        "The active local agent or session changed while this dialog was open; review the refreshed preflight before opting in to copy its transcript.",
+                        cx,
+                    );
+                }
+            }
             let core = self.core.read(cx);
             let Some(host_client) = core.host.clone() else {
                 return self.fail_dialog("herdr-core is not running.", cx);
@@ -1546,7 +1674,9 @@ impl AppView {
                 branch,
                 shared_remote,
                 host_inspect.worktree_name,
+                host_inspect.remote_home,
                 approved_wip,
+                state.copy_transcript,
                 retry_run_prepare,
                 state.agent_offer.clone(),
                 local.recent_commits,
@@ -1600,6 +1730,7 @@ impl AppView {
                             created_host_worktree: None,
                             prepare_incomplete: false,
                             wip_drifted: false,
+                            copied_transcript: None,
                         }));
                     }
 
@@ -1622,31 +1753,118 @@ impl AppView {
                         retry_run_prepare,
                     )?;
 
-                    let handoff_prompt = agent_offer.kind.map(|kind| {
-                        let ctx = HandoffContext {
-                            repo_name: repo.name.clone(),
-                            machine: binding.machine.clone(),
-                            branch: push.branch.clone(),
-                            commit: push.commit.clone(),
-                            remote: push.remote.clone(),
-                            created_wip_commit: push.created_wip_commit,
-                            previous_agent_kind: Some(agent_display_name(kind).to_owned()),
-                            last_user_request: agent_offer.last_user_request.clone(),
-                            last_assistant_summary: agent_offer.last_assistant_summary.clone(),
-                            recent_commits,
-                        };
-                        move_to_host::build_handoff_prompt(&ctx)
-                    });
+                    let mut copied_transcript_dest = None;
+                    let mut exact_session_id = None;
+                    let mut handoff_prompt = None;
+
+                    if let Some(kind) = agent_offer.kind {
+                        let kind_str = agent_kind_str(kind).unwrap_or("");
+                        if copy_transcript
+                            && move_to_host::supports_exact_resume(kind_str)
+                            && let Some(offer) = &agent_offer.exact_resume
+                        {
+                            let make_tx_err = |message: String| {
+                                Box::new(MoveStepError {
+                                    message,
+                                    created_wip_commit: push.created_wip_commit,
+                                    pushed_branch: Some((
+                                        push.remote.clone(),
+                                        push.branch.clone(),
+                                        push.commit.clone(),
+                                    )),
+                                    created_host_worktree: setup.created_new.then(|| {
+                                        CreatedHostWorktree {
+                                            host_repo: binding.host_repo.clone(),
+                                            path: setup.host_worktree_path.clone(),
+                                            branch: push.branch.clone(),
+                                            expected_head: setup.head_commit.clone(),
+                                        }
+                                    }),
+                                    prepare_incomplete: false,
+                                    wip_drifted: false,
+                                    copied_transcript: None,
+                                })
+                            };
+                            let live_home =
+                                tempest_core::host_worktrees::home_dir(&runner).map_err(|e| {
+                                    make_tx_err(format!(
+                                        "Could not determine home directory on {}: {e}",
+                                        binding.machine
+                                    ))
+                                })?;
+                            if live_home.trim_end_matches('/')
+                                != preflight_remote_home.trim_end_matches('/')
+                            {
+                                return Err(make_tx_err(format!(
+                                    "Host home directory changed during the move ('{preflight_remote_home}' → '{live_home}'); refusing to copy transcript."
+                                )));
+                            }
+                            let target = move_to_host::remote_transcript_target(
+                                kind_str,
+                                &live_home,
+                                &setup.host_worktree_path,
+                                &offer.session_id,
+                                &offer.local_transcript,
+                            )
+                            .ok_or_else(|| {
+                                make_tx_err(
+                                    "Could not compute a safe destination transcript path on the host."
+                                        .to_owned(),
+                                )
+                            })?;
+                            let bytes = move_to_host::prepare_transcript_bytes(
+                                kind_str,
+                                &offer.expected_root,
+                                &offer.local_transcript,
+                                &worktree.path,
+                                &setup.host_worktree_path,
+                            )
+                            .map_err(|e| {
+                                make_tx_err(format!(
+                                    "Could not prepare transcript for transfer: {e}"
+                                ))
+                            })?;
+                            move_to_host::upload_transcript_to_host(&runner, &target, &bytes)
+                                .map_err(|e| {
+                                    make_tx_err(format!(
+                                        "Failed to copy transcript to {}: {e}",
+                                        binding.machine
+                                    ))
+                                })?;
+                            copied_transcript_dest = Some(target.full_path.clone());
+                            exact_session_id = Some(if kind == PaneTabKind::Pi {
+                                target.full_path
+                            } else {
+                                offer.session_id.clone()
+                            });
+                        } else {
+                            let ctx = HandoffContext {
+                                repo_name: repo.name.clone(),
+                                machine: binding.machine.clone(),
+                                branch: push.branch.clone(),
+                                commit: push.commit.clone(),
+                                remote: push.remote.clone(),
+                                created_wip_commit: push.created_wip_commit,
+                                previous_agent_kind: Some(agent_display_name(kind).to_owned()),
+                                last_user_request: agent_offer.last_user_request.clone(),
+                                last_assistant_summary: agent_offer.last_assistant_summary.clone(),
+                                recent_commits,
+                            };
+                            handoff_prompt = Some(move_to_host::build_handoff_prompt(&ctx));
+                        }
+                    }
 
                     Ok(MoveExecutionOutcome {
                         move_id,
                         binding,
                         push,
                         setup,
+                        copied_transcript_dest,
                         agent_kind: agent_offer.kind,
                         local_agent_terminal_id: agent_offer.terminal_id,
                         local_agent_session: agent_offer.session_id,
                         local_agent_turn: agent_offer.turn,
+                        exact_session_id,
                         handoff_prompt,
                     })
                 })
@@ -2084,8 +2302,8 @@ impl AppView {
                 body = body.child(dirty_section);
             }
 
-            // 4. Agent carry-on section (fresh agent on host with structured hand-off prompt).
-            let agent_box = div()
+            // 4. Agent carry-on section (opt-in exact resume for Claude/Pi, hand-off otherwise).
+            let mut agent_box = div()
                 .p_2p5()
                 .rounded_md()
                 .bg(theme::mantle())
@@ -2107,6 +2325,46 @@ impl AppView {
                         .text_color(theme::subtext1())
                         .child(state.agent_offer.handoff_reason.clone()),
                 );
+            if let Some(offer) = &state.agent_offer.exact_resume {
+                let checked = state.copy_transcript;
+                let dest_note = state
+                    .remote_transcript_dest()
+                    .unwrap_or_else(|| "the agent's directory on the host".to_owned());
+                let size_str = format_bytes(offer.transcript_bytes);
+                let machine_name =
+                    state.selected_machine.as_deref().unwrap_or("the host").to_owned();
+                agent_box = agent_box
+                    .child(
+                        Checkbox::new("move-copy-transcript")
+                            .debug_selector(|| "move-copy-transcript".to_owned())
+                            .checked(checked)
+                            .disabled(busy)
+                            .label(format!(
+                                "Copy transcript ({size_str}) to {machine_name} with 0600 permissions for exact resume"
+                            ))
+                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                if let Some(DialogState {
+                                    busy: false,
+                                    dialog: Dialog::MoveToHost(state),
+                                    error,
+                                    ..
+                                }) = &mut this.dialog
+                                {
+                                    state.copy_transcript = *checked;
+                                    *error = None;
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(theme::overlay())
+                            .child(format!(
+                                "Destination on {machine_name}: {dest_note} (mode 0600)"
+                            )),
+                    );
+            }
             body = body.child(agent_box);
 
             // 5. Blockers & Wait-for-agent button.
@@ -3182,6 +3440,7 @@ mod tests {
                 }),
                 prepare_incomplete: true,
                 wip_drifted: false,
+                copied_transcript: None,
             };
             let unrelated_err_b = MoveStepError {
                 message: "push rejected on B".into(),
@@ -3190,6 +3449,7 @@ mod tests {
                 created_host_worktree: None,
                 prepare_incomplete: false,
                 wip_drifted: false,
+                copied_transcript: None,
             };
             app.core.update(cx, |core, _| {
                 core.record_move_recovery(&feat_a, binding_a.clone(), &prep_err_a);
@@ -3349,6 +3609,322 @@ mod tests {
             assert!(err.contains("disconnected") || err.contains("rebound"), "{err}");
             assert!(err.contains("left untouched"), "{err}");
             assert!(app.core.read(cx).moves_in_flight.is_empty());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn move_to_host_e2e_exact_resume_claude_and_pi_opt_in_0600_and_consent_reset(
+        cx: &mut TestAppContext,
+    ) {
+        let Some(host) = ScratchHost::start_with_isolated_home("move-exact") else {
+            eprintln!("skipped: hc is not installed");
+            return;
+        };
+        let far_home = host.far_home.as_ref().unwrap().path().canonicalize().unwrap();
+        let claude_log = install_stub_claude(&far_home);
+        // Also install a stub `pi` binary alongside stub `claude` in `far_home/stub-bin`.
+        let pi_log = far_home.join("pi-args.txt");
+        let pi_stub = far_home.join("stub-bin/pi");
+        std::fs::write(
+            &pi_stub,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > {}\nsleep 30\n",
+                tempest_core::agents::shell_quote(&pi_log.to_string_lossy())
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&pi_stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let fake_local_home = tempfile::tempdir().unwrap();
+        let (scratch, view, cx) = app_on_repo(cx);
+        let (_bare, _host_repo, _repo) =
+            setup_shared_remote_and_host_repo(&scratch, &far_home, &view, &host, cx);
+        view.update_in(cx, |app, _, cx| {
+            app.core.update(cx, |core, _| {
+                core.home_override = Some(fake_local_home.path().to_path_buf());
+                // Add a second dummy host candidate so we can test host-switch consent reset.
+                core.machines.push(tempest_hc::Machine {
+                    name: "other-box".into(),
+                    id: "other-box-id".into(),
+                    target: "other@example.invalid".into(),
+                    state: "disconnected".into(),
+                    ..Default::default()
+                });
+            });
+        });
+
+        // --- Part 1: Claude opt-in exact resume, host-switch consent reset, 0600 + cwd rewrite ---
+        let feat_claude = add_second_worktree(&scratch, "feat-exact-claude", &view, cx);
+        std::fs::write(Path::new(&feat_claude).join("c.txt"), "claude\n").unwrap();
+        git(Path::new(&feat_claude), &["add", "c.txt"]);
+        git(Path::new(&feat_claude), &["commit", "-q", "-m", "claude exact"]);
+
+        let sid_c = "22222222-3333-4444-8555-666666666666";
+        let claude_proj = fake_local_home
+            .path()
+            .join(".claude/projects")
+            .join(claude_project_dir_name(&feat_claude));
+        std::fs::create_dir_all(&claude_proj).unwrap();
+        std::fs::write(
+            claude_proj.join(format!("{sid_c}.jsonl")),
+            format!(
+                "{{\"type\":\"user\",\"cwd\":\"{feat_claude}\",\"sessionId\":\"{sid_c}\",\"message\":{{\"role\":\"user\",\"content\":\"Secret word OCTOPUS\"}}}}\n"
+            ),
+        )
+        .unwrap();
+
+        let local_c_id = uuid::Uuid::new_v4().to_string();
+        let wt_c = view.update_in(cx, |app, window, cx| {
+            let mut tab = PaneTab::new(PaneTabKind::Claude, "Claude");
+            tab.terminal_id = Some(local_c_id.clone());
+            tab.session_id = Some(sid_c.to_owned());
+            let wt = app.core.update(cx, |core, _| {
+                core.trees.insert(
+                    feat_claude.clone(),
+                    tempest_core::pane::PaneNode::Leaf(tempest_core::pane::Pane::new(Some(tab))),
+                );
+                core.worktrees.values().flatten().find(|w| w.path == feat_claude).cloned().unwrap()
+            });
+            app.open_move_worktree_to_host(wt.clone(), window, cx);
+            wt
+        });
+        eventually(cx, "preflight claude exact finished", |cx| {
+            view.read_with(cx, |app, _| {
+                matches!(&app.dialog, Some(DialogState { dialog: Dialog::MoveToHost(s), .. }) if !s.preflight_loading)
+            })
+        });
+        view.update_in(cx, |app, _window, cx| {
+            let Some(DialogState { dialog: Dialog::MoveToHost(s), .. }) = &mut app.dialog else {
+                panic!("expected MoveToHost dialog");
+            };
+            assert!(s.agent_offer.exact_resume.is_some());
+            assert!(!s.copy_transcript, "transcript copy must default to off (opt-in)");
+            let disclosed = s.remote_transcript_dest().unwrap();
+            assert!(disclosed.ends_with(&format!("/{sid_c}.jsonl")), "{disclosed}");
+            // Opt in, then switch host -> consent MUST reset to false!
+            s.copy_transcript = true;
+            app.select_move_host("other-box".into(), cx);
+            let Some(DialogState { dialog: Dialog::MoveToHost(s), .. }) = &app.dialog else {
+                panic!("expected MoveToHost dialog");
+            };
+            assert!(!s.copy_transcript, "switching target host must reset transcript consent");
+            app.select_move_host(host.machine.clone(), cx);
+        });
+        eventually(cx, "preflight claude back on box finished", |cx| {
+            view.read_with(cx, |app, _| {
+                matches!(
+                    &app.dialog,
+                    Some(DialogState { dialog: Dialog::MoveToHost(s), .. })
+                    if !s.preflight_loading && s.selected_machine.as_deref() == Some(host.machine.as_str())
+                )
+            })
+        });
+        view.update_in(cx, |app, window, cx| {
+            let Some(DialogState { dialog: Dialog::MoveToHost(s), .. }) = &mut app.dialog else {
+                panic!("expected MoveToHost dialog");
+            };
+            assert!(!s.copy_transcript);
+            s.copy_transcript = true;
+            app.submit_move_to_host(window, cx);
+        });
+        let expected_host_wt_c = format!(
+            "ssh://{}{}/tempest/worktrees/repos-app/wt-feat-exact-claude",
+            host.machine,
+            far_home.display()
+        );
+        eventually(cx, "claude exact resume moved and launched", |cx| {
+            view.read_with(cx, |app, cx| {
+                if let Some(DialogState { error: Some(err), .. }) = &app.dialog {
+                    panic!("dialog error during claude exact move: {err}");
+                }
+                app.selected.as_deref() == Some(expected_host_wt_c.as_str())
+                    && claude_log.exists()
+                    && app.core.read(cx).pending_move_handovers.values().any(|h| h.started)
+            })
+        });
+        let host_dir_c = far_home
+            .join("tempest/worktrees/repos-app/wt-feat-exact-claude")
+            .canonicalize()
+            .unwrap();
+        let copied_claude = far_home
+            .join(".claude/projects")
+            .join(claude_project_dir_name(&host_dir_c.to_string_lossy()))
+            .join(format!("{sid_c}.jsonl"));
+        assert!(copied_claude.is_file(), "expected {}", copied_claude.display());
+        assert_eq!(std::fs::metadata(&copied_claude).unwrap().permissions().mode() & 0o777, 0o600);
+        let content_c = std::fs::read_to_string(&copied_claude).unwrap();
+        assert!(content_c.contains(&format!("\"cwd\":\"{}\"", host_dir_c.display())));
+        let args_c = std::fs::read_to_string(&claude_log).unwrap();
+        assert!(args_c.contains("--resume"), "{args_c}");
+        assert!(args_c.contains(sid_c), "{args_c}");
+        assert!(!args_c.contains("moved from the user's Mac"), "{args_c}");
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            assert_eq!(
+                core.moved_worktrees.get(&feat_claude).and_then(|r| r.agent_carry.as_deref()),
+                Some("exact_resume")
+            );
+            // Local agent is NOT stopped on raw shell launch alone!
+            assert!(core.locate_terminal_in_any(&feat_claude, &local_c_id).is_some());
+        });
+
+        // Clear the pending reservation from Part 1 so we can cleanly test Part 2–4.
+        let term_c = view.read_with(cx, |app, cx| {
+            app.core.read(cx).pending_move_handovers.keys().next().cloned().unwrap()
+        });
+        view.update_in(cx, |app, _, cx| {
+            app.core.update(cx, |core, cx| {
+                core.confirm_hosted_agent_ready(&expected_host_wt_c, &term_c, cx);
+            });
+        });
+
+        // --- Part 2: Pi opt-in exact resume (`0600`, header cwd rewritten, `--session <dest>`) ---
+        let feat_pi = add_second_worktree(&scratch, "feat-exact-pi", &view, cx);
+        std::fs::write(Path::new(&feat_pi).join("p.txt"), "pi\n").unwrap();
+        git(Path::new(&feat_pi), &["add", "p.txt"]);
+        git(Path::new(&feat_pi), &["commit", "-q", "-m", "pi exact"]);
+
+        let pi_sessions_dir = fake_local_home
+            .path()
+            .join(".pi/agent/sessions")
+            .join(move_to_host::pi_project_dir_name(&feat_pi));
+        std::fs::create_dir_all(&pi_sessions_dir).unwrap();
+        let pi_local_file = pi_sessions_dir.join("2026-12-06T12-00-00-000Z_pi-sid.jsonl");
+        std::fs::write(
+            &pi_local_file,
+            format!(
+                "{{\"type\":\"session\",\"version\":3,\"id\":\"pi-sid\",\"cwd\":\"{feat_pi}\"}}\n\
+                 {{\"type\":\"message\",\"id\":\"m1\",\"message\":{{\"role\":\"user\",\"content\":\"Carry on in Pi\"}}}}\n"
+            ),
+        )
+        .unwrap();
+
+        view.update_in(cx, |app, window, cx| {
+            let mut tab = PaneTab::new(PaneTabKind::Pi, "Pi");
+            tab.terminal_id = Some(uuid::Uuid::new_v4().to_string());
+            tab.session_id = Some(pi_local_file.to_string_lossy().into_owned());
+            let wt = app.core.update(cx, |core, _| {
+                core.trees.insert(
+                    feat_pi.clone(),
+                    tempest_core::pane::PaneNode::Leaf(tempest_core::pane::Pane::new(Some(tab))),
+                );
+                core.worktrees.values().flatten().find(|w| w.path == feat_pi).cloned().unwrap()
+            });
+            app.open_move_worktree_to_host(wt, window, cx);
+        });
+        eventually(cx, "preflight pi exact finished", |cx| {
+            view.read_with(cx, |app, _| {
+                matches!(&app.dialog, Some(DialogState { dialog: Dialog::MoveToHost(s), .. }) if !s.preflight_loading)
+            })
+        });
+        view.update_in(cx, |app, window, cx| {
+            let Some(DialogState { dialog: Dialog::MoveToHost(s), .. }) = &mut app.dialog else {
+                panic!("expected MoveToHost dialog");
+            };
+            assert!(s.agent_offer.exact_resume.is_some());
+            assert!(!s.copy_transcript);
+            s.copy_transcript = true;
+            app.submit_move_to_host(window, cx);
+        });
+        let expected_host_wt_pi = format!(
+            "ssh://{}{}/tempest/worktrees/repos-app/wt-feat-exact-pi",
+            host.machine,
+            far_home.display()
+        );
+        eventually(cx, "pi exact resume moved and launched", |cx| {
+            view.read_with(cx, |app, _| {
+                if let Some(DialogState { error: Some(err), .. }) = &app.dialog {
+                    panic!("dialog error during pi exact move: {err}");
+                }
+                app.selected.as_deref() == Some(expected_host_wt_pi.as_str()) && pi_log.exists()
+            })
+        });
+        let host_dir_pi =
+            far_home.join("tempest/worktrees/repos-app/wt-feat-exact-pi").canonicalize().unwrap();
+        let copied_pi = far_home
+            .join(".pi/agent/sessions")
+            .join(move_to_host::pi_project_dir_name(&host_dir_pi.to_string_lossy()))
+            .join("2026-12-06T12-00-00-000Z_pi-sid.jsonl");
+        assert!(copied_pi.is_file(), "expected {}", copied_pi.display());
+        assert_eq!(std::fs::metadata(&copied_pi).unwrap().permissions().mode() & 0o777, 0o600);
+        let content_pi = std::fs::read_to_string(&copied_pi).unwrap();
+        assert!(
+            content_pi
+                .lines()
+                .next()
+                .unwrap()
+                .contains(&format!("\"cwd\":\"{}\"", host_dir_pi.display()))
+        );
+        let args_pi = std::fs::read_to_string(&pi_log).unwrap();
+        let pi_argv: Vec<&str> = args_pi.lines().collect();
+        let sess_idx = pi_argv.iter().position(|&a| a == "--session").expect(&args_pi);
+        let passed_pi_path = Path::new(pi_argv[sess_idx + 1]).canonicalize().unwrap();
+        assert_eq!(passed_pi_path, copied_pi.canonicalize().unwrap(), "{args_pi}");
+
+        // --- Part 3: Changing active local agent session before submit refuses stale opt-in ---
+        view.update_in(cx, |app, window, cx| {
+            app.open_move_worktree_to_host(wt_c.clone(), window, cx);
+        });
+        eventually(cx, "preflight claude drift check finished", |cx| {
+            view.read_with(cx, |app, _| {
+                matches!(&app.dialog, Some(DialogState { dialog: Dialog::MoveToHost(s), .. }) if !s.preflight_loading)
+            })
+        });
+        view.update_in(cx, |app, window, cx| {
+            let Some(DialogState { dialog: Dialog::MoveToHost(s), .. }) = &mut app.dialog else {
+                panic!("expected MoveToHost dialog");
+            };
+            s.copy_transcript = true;
+            // Mutate the local tab's session_id before submitting!
+            app.core.update(cx, |core, _| {
+                let mut tab = PaneTab::new(PaneTabKind::Claude, "Claude");
+                tab.terminal_id = Some(local_c_id.clone());
+                tab.session_id = Some("99999999-9999-4999-8999-999999999999".into());
+                core.trees.insert(
+                    feat_claude.clone(),
+                    tempest_core::pane::PaneNode::Leaf(tempest_core::pane::Pane::new(Some(tab))),
+                );
+            });
+            app.submit_move_to_host(window, cx);
+            let Some(DialogState { error, dialog: Dialog::MoveToHost(s), .. }) = &app.dialog else {
+                panic!("expected MoveToHost dialog");
+            };
+            assert!(!s.copy_transcript, "consent must reset when local session drifted");
+            assert!(
+                error.as_deref().is_some_and(|e| e.contains("changed")),
+                "expected drift error, got {error:?}"
+            );
+        });
+
+        // --- Part 4: Codex NEVER offers exact resume ---
+        let feat_codex = add_second_worktree(&scratch, "feat-codex-no-exact", &view, cx);
+        std::fs::write(Path::new(&feat_codex).join("x.txt"), "x\n").unwrap();
+        git(Path::new(&feat_codex), &["add", "x.txt"]);
+        git(Path::new(&feat_codex), &["commit", "-q", "-m", "codex commit"]);
+        view.update_in(cx, |app, window, cx| {
+            let mut tab = PaneTab::new(PaneTabKind::Codex, "Codex");
+            tab.terminal_id = Some(uuid::Uuid::new_v4().to_string());
+            tab.session_id = Some("codex-sid-1".into());
+            let wt = app.core.update(cx, |core, _| {
+                core.trees.insert(
+                    feat_codex.clone(),
+                    tempest_core::pane::PaneNode::Leaf(tempest_core::pane::Pane::new(Some(tab))),
+                );
+                core.worktrees.values().flatten().find(|w| w.path == feat_codex).cloned().unwrap()
+            });
+            app.open_move_worktree_to_host(wt, window, cx);
+        });
+        eventually(cx, "preflight codex finished", |cx| {
+            view.read_with(cx, |app, _| {
+                matches!(&app.dialog, Some(DialogState { dialog: Dialog::MoveToHost(s), .. }) if !s.preflight_loading)
+            })
+        });
+        view.read_with(cx, |app, _| {
+            let Some(DialogState { dialog: Dialog::MoveToHost(s), .. }) = &app.dialog else {
+                panic!("expected MoveToHost dialog");
+            };
+            assert!(s.agent_offer.exact_resume.is_none());
+            assert!(s.agent_offer.handoff_reason.contains("not offered for Codex"));
         });
     }
 }

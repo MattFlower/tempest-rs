@@ -16,11 +16,12 @@ mod replace;
 pub use replace::{
     CompiledQuery, FileReplaceTarget, FileSearchGroup, LineReplaceTarget, MAX_LINES_PER_FILE,
     MAX_MATCHES_PER_LINE, MAX_PREVIEW_LINE_BYTES, MAX_REPLACE_FILE_BYTES, MAX_STORED_LINE_BYTES,
-    MAX_TOTAL_OCCURRENCES, MatchRangePair, REPLACE_BACKUP_MAX_AGE_SECS, REPLACE_BACKUP_MAX_COUNT,
-    ReplaceBackupFile, ReplaceBackupManifest, ReplaceOptions, ReplaceProgress, ReplaceSummary,
-    ReplacedFile, SearchLine, SearchWithSnapshots, SkipReason, SkippedFile, UndoSummary,
-    apply_replace_in_memory, apply_replace_with_progress, crop_snippet, list_replace_backups,
-    replace_backup_retention_rule, search_with_snapshots, undo_replace_batch,
+    MAX_TOTAL_OCCURRENCES, MatchRangePair, OccurrencePreview, REPLACE_BACKUP_MAX_AGE_SECS,
+    REPLACE_BACKUP_MAX_COUNT, ReplaceBackupFile, ReplaceBackupManifest, ReplaceOptions,
+    ReplaceProgress, ReplaceSummary, ReplacedFile, ReplacementTemplate, SearchLine,
+    SearchWithSnapshots, SkipReason, SkippedFile, UndoSummary, apply_replace_in_memory,
+    apply_replace_with_progress, crop_snippet, list_replace_backups, replace_backup_retention_rule,
+    search_with_snapshots, undo_replace_batch,
 };
 
 /// How many matches a search returns before it is cut short.
@@ -43,6 +44,9 @@ pub struct SearchResult {
     pub matches: Vec<Match>,
     /// There were more matches than were returned.
     pub truncated: bool,
+    /// Files that emitted an oversized ripgrep JSON match event (> 512 KiB) so
+    /// `search_with_snapshots` can still inspect them within the file size budget.
+    pub oversized_files: Vec<String>,
     pub error: Option<String>,
 }
 
@@ -61,6 +65,8 @@ pub struct Query {
 }
 
 const MAX_RG_JSON_LINE_BYTES: usize = 512 * 1024;
+const OVERSIZED_PREFIX_BYTES: usize = 8 * 1024;
+const MAX_OVERSIZED_FILES: usize = 50;
 
 #[derive(Deserialize)]
 struct RgEvent {
@@ -105,8 +111,30 @@ fn truncate_utf8_prefix(s: &str, max_bytes: usize) -> String {
     s[..end].to_owned()
 }
 
-/// Read one newline-delimited line up to `max_bytes`; if longer, drain the rest
-/// without buffering so oversized minified lines cannot OOM discovery.
+/// Extract the file path from the leading prefix of an oversized ripgrep `"match"` JSON line.
+fn extract_oversized_match_path(prefix: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(prefix).ok().or_else(|| {
+        // Trim any trailing incomplete UTF-8 sequence from the prefix cut.
+        let mut end = prefix.len();
+        while end > 0 {
+            if let Ok(s) = std::str::from_utf8(&prefix[..end]) {
+                return Some(s);
+            }
+            end -= 1;
+        }
+        None
+    })?;
+    if !text.trim_start().starts_with(r#"{"type":"match""#) {
+        return None;
+    }
+    let after_path = text.split_once(r#""path":{"text":"#)?.1;
+    let path = serde_json::Deserializer::from_str(after_path).into_iter::<String>().next()?.ok()?;
+    (!path.is_empty()).then_some(path)
+}
+
+/// Read one newline-delimited line up to `max_bytes`; if longer, keep only a
+/// small prefix (enough to recover the file path) and drain the rest without
+/// buffering so oversized minified lines cannot OOM discovery.
 fn read_line_capped(
     reader: &mut impl BufRead,
     buf: &mut Vec<u8>,
@@ -126,8 +154,13 @@ fn read_line_capped(
             if buf.len() + take <= max_bytes {
                 buf.extend_from_slice(&avail[..take]);
             } else {
+                if buf.len() < OVERSIZED_PREFIX_BYTES {
+                    let need = (OVERSIZED_PREFIX_BYTES - buf.len()).min(take);
+                    buf.extend_from_slice(&avail[..need]);
+                } else {
+                    buf.truncate(OVERSIZED_PREFIX_BYTES);
+                }
                 overflowed = true;
-                buf.clear();
             }
         }
         reader.consume(take);
@@ -153,6 +186,12 @@ fn parse_matches_streaming(
         }
         if overflowed {
             result.truncated = true;
+            if result.oversized_files.len() < MAX_OVERSIZED_FILES
+                && let Some(path) = extract_oversized_match_path(&buf)
+                && !result.oversized_files.contains(&path)
+            {
+                result.oversized_files.push(path);
+            }
             continue;
         }
         let Ok(line_str) = std::str::from_utf8(&buf) else { continue };

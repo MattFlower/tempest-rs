@@ -25,9 +25,9 @@ use tempest_core::config::PathResolver;
 use tempest_core::find_in_files::{
     self, CompiledQuery, FileReplaceTarget, FileSearchGroup, LineReplaceTarget,
     MAX_MATCHES_PER_LINE, MAX_PREVIEW_LINE_BYTES, MAX_REPLACE_FILE_BYTES, MatchRangePair, Query,
-    ReplaceOptions, ReplaceProgress, SearchWithSnapshots, SkipReason, SkippedFile,
-    apply_replace_in_memory, apply_replace_with_progress, crop_snippet, list_replace_backups,
-    replace_backup_retention_rule, undo_replace_batch,
+    ReplaceOptions, ReplaceProgress, ReplacementTemplate, SearchWithSnapshots, SkipReason,
+    SkippedFile, apply_replace_in_memory, apply_replace_with_progress, crop_snippet,
+    list_replace_backups, replace_backup_retention_rule, undo_replace_batch,
 };
 
 use super::AppView;
@@ -991,13 +991,11 @@ impl AppView {
             }
             (core.live_editor_abort_checker(), core.paths.replace_backups_dir())
         };
-        let Some((lock_id, cancel, tx)) = self.start_running_op(
-            &worktree,
-            "Replacing",
-            disk_targets.len() + buffer_work.len(),
-            lock_paths,
-            cx,
-        ) else {
+        let total_files = disk_targets.len() + buffer_work.len();
+        let disk_count = disk_targets.len();
+        let Some((lock_id, cancel, tx)) =
+            self.start_running_op(&worktree, "Replacing", total_files, lock_paths, cx)
+        else {
             return;
         };
 
@@ -1008,12 +1006,15 @@ impl AppView {
             cx.spawn(async move |core_weak, cx| {
                 let (wt_bg, q_bg, r_bg, c_bg) =
                     (PathBuf::from(&worktree), query.clone(), replacement.clone(), cancel.clone());
-                let (disk_summary, buffer_prepared, mut buffer_skipped) = cx
+                let tx_bg = tx.clone();
+                let (disk_summary, buffer_prepared, mut buffer_skipped, mut buf_cancelled) = cx
                     .background_executor()
                     .spawn(async move {
-                        let (mut prepared, mut skipped) = (Vec::new(), early_skipped);
+                        let (mut prepared, mut skipped, mut cancelled) =
+                            (Vec::new(), early_skipped, false);
                         for mut item in buffer_work {
                             if c_bg.load(Ordering::Relaxed) {
+                                cancelled = true;
                                 break;
                             }
                             match apply_replace_in_memory(
@@ -1051,18 +1052,27 @@ impl AppView {
                             max_file_bytes: MAX_REPLACE_FILE_BYTES,
                         };
                         let summary = apply_replace_with_progress(&disk_targets, &opts, &mut |p| {
-                            let _ = tx.unbounded_send(p);
+                            let _ = tx_bg.unbounded_send(ReplaceProgress {
+                                done_files: p.done_files,
+                                total_files,
+                                current_file: p.current_file,
+                            });
                         });
-                        drop(tx);
-                        (summary, prepared, skipped)
+                        (summary, prepared, skipped, cancelled)
                     })
                     .await;
 
                 let (mut buffer_undos, mut buffer_matches) = (Vec::new(), 0usize);
-                for edit in buffer_prepared {
+                for (idx, edit) in buffer_prepared.into_iter().enumerate() {
                     if cancel.load(Ordering::Relaxed) {
+                        buf_cancelled = true;
                         break;
                     }
+                    let _ = tx.unbounded_send(ReplaceProgress {
+                        done_files: disk_count + idx,
+                        total_files,
+                        current_file: edit.relative_path.clone(),
+                    });
                     let all_match = core_weak
                         .read_with(cx, |core, cx| {
                             edit.tab_ids.iter().all(|id| {
@@ -1106,6 +1116,15 @@ impl AppView {
                         buffer_undos.extend(applied);
                     }
                 }
+                let was_cancelled = disk_summary.cancelled || buf_cancelled;
+                if !was_cancelled {
+                    let _ = tx.unbounded_send(ReplaceProgress {
+                        done_files: total_files,
+                        total_files,
+                        current_file: String::new(),
+                    });
+                }
+                drop(tx);
 
                 let _ = core_weak.update(cx, |core, cx| {
                     let changed: HashSet<PathBuf> = disk_summary
@@ -1147,7 +1166,7 @@ impl AppView {
                     disk_summary.replaced_files.len(),
                     buffer_undos.len(),
                     skipped,
-                    disk_summary.cancelled,
+                    was_cancelled,
                 );
                 finish_op_on_initiator(&initiator, &worktree, lock_id, report, false, cx);
             })
@@ -1161,10 +1180,12 @@ impl AppView {
             return;
         }
         let Some(record) = self.core.read(cx).replace_undos.get(&worktree).cloned() else { return };
+        let total_files = record.file_count();
+        let disk_count = record.disk_files_count;
         let Some((lock_id, cancel, tx)) = self.start_running_op(
             &worktree,
             "Undoing",
-            record.file_count(),
+            total_files,
             record.canonical_paths.clone(),
             cx,
         ) else {
@@ -1185,6 +1206,7 @@ impl AppView {
         self.core.update(cx, |_, cx| {
             cx.spawn(async move |core_weak, cx| {
                 let (wt_bg, c_bg) = (PathBuf::from(&worktree), cancel.clone());
+                let tx_bg = tx.clone();
                 let disk_undo = if let Some(batch_id) = record.backup_id.clone() {
                     cx.background_executor()
                         .spawn(async move {
@@ -1193,7 +1215,7 @@ impl AppView {
                                 let _ = gate.entered.send(());
                                 let _ = gate.release.await;
                             }
-                            let res = undo_replace_batch(
+                            undo_replace_batch(
                                 &backup_dir,
                                 &batch_id,
                                 &wt_bg,
@@ -1201,70 +1223,114 @@ impl AppView {
                                 Some(abort_checker.as_ref()),
                                 Some(&c_bg),
                                 &mut |p| {
-                                    let _ = tx.unbounded_send(p);
+                                    let _ = tx_bg.unbounded_send(ReplaceProgress {
+                                        done_files: p.done_files,
+                                        total_files,
+                                        current_file: p.current_file,
+                                    });
                                 },
-                            );
-                            drop(tx);
-                            res
+                            )
                         })
                         .await
                 } else {
-                    drop(tx);
+                    #[cfg(test)]
+                    if let Some(gate) = test_gate {
+                        let _ = gate.entered.send(());
+                        let _ = gate.release.await;
+                    }
                     Default::default()
                 };
 
-                let (mut restored_bufs, mut buf_skipped, mut rem_bufs) =
-                    (0, Vec::new(), Vec::new());
-                for entry in &record.buffer_undos {
+                let (mut restored_bufs, mut buf_skipped, mut rem_bufs, mut buf_cancelled) =
+                    (0, Vec::new(), Vec::new(), false);
+                for (idx, entry) in record.buffer_undos.iter().enumerate() {
                     if cancel.load(Ordering::Relaxed) {
+                        buf_cancelled = true;
                         rem_bufs.push(entry.clone());
-                    } else if mutate_buffer_on_window(
-                        &core_weak,
-                        &entry.tab_id,
-                        &entry.after_text,
-                        &entry.before_text,
-                        cx,
-                    ) {
-                        restored_bufs += 1;
                     } else {
-                        buf_skipped.push(SkippedFile {
-                            file_path: entry.file_path.clone(),
-                            relative_path: entry.relative_path.clone(),
-                            reason: SkipReason::ChangedSinceReplace,
+                        let _ = tx.unbounded_send(ReplaceProgress {
+                            done_files: disk_count + idx,
+                            total_files,
+                            current_file: entry.relative_path.clone(),
                         });
-                        rem_bufs.push(entry.clone());
+                        if mutate_buffer_on_window(
+                            &core_weak,
+                            &entry.tab_id,
+                            &entry.after_text,
+                            &entry.before_text,
+                            cx,
+                        ) {
+                            restored_bufs += 1;
+                        } else {
+                            buf_skipped.push(SkippedFile {
+                                file_path: entry.file_path.clone(),
+                                relative_path: entry.relative_path.clone(),
+                                reason: SkipReason::ChangedSinceReplace,
+                            });
+                            rem_bufs.push(entry.clone());
+                        }
                     }
                 }
+                let was_cancelled = disk_undo.cancelled || buf_cancelled;
+                if !was_cancelled {
+                    let _ = tx.unbounded_send(ReplaceProgress {
+                        done_files: total_files,
+                        total_files,
+                        current_file: String::new(),
+                    });
+                }
+                drop(tx);
 
                 let _ = core_weak.update(cx, |core, cx| {
                     let restored: HashSet<PathBuf> =
                         disk_undo.restored_files.iter().cloned().collect();
                     core.reload_editors_for_replaced_files(restored, cx);
                     core.refresh_file_tree_after_replace(&worktree, cx);
-                    if disk_undo.error.is_none() {
-                        if disk_undo.remaining_disk_files == 0 && rem_bufs.is_empty() {
-                            core.replace_undos.remove(&worktree);
-                        } else {
-                            let mut rem_paths = record.canonical_paths.clone();
-                            for p in &disk_undo.restored_files {
-                                rem_paths.remove(p);
+                    let keep_disk_retry = record.backup_id.is_some()
+                        && (disk_undo.error.is_some() || disk_undo.remaining_disk_files > 0);
+                    if !keep_disk_retry && rem_bufs.is_empty() {
+                        core.replace_undos.remove(&worktree);
+                    } else {
+                        let mut rem_paths: HashSet<PathBuf> =
+                            rem_bufs.iter().map(|b| b.canonical_path.clone()).collect();
+                        if keep_disk_retry {
+                            let orig_buf_paths: HashSet<&PathBuf> =
+                                record.buffer_undos.iter().map(|b| &b.canonical_path).collect();
+                            for p in &record.canonical_paths {
+                                if !disk_undo.restored_files.contains(p)
+                                    && !orig_buf_paths.contains(p)
+                                {
+                                    rem_paths.insert(p.clone());
+                                }
                             }
-                            let backup_id = (disk_undo.remaining_disk_files > 0)
-                                .then(|| record.backup_id.clone())
-                                .flatten();
-                            core.replace_undos.insert(
-                                worktree.clone(),
-                                Arc::new(ReplaceUndoRecord {
-                                    backup_id,
-                                    query_text: record.query_text.clone(),
-                                    replacement: record.replacement.clone(),
-                                    total_matches: record.total_matches,
-                                    disk_files_count: disk_undo.remaining_disk_files,
-                                    canonical_paths: rem_paths,
-                                    buffer_undos: rem_bufs,
-                                }),
-                            );
+                            for s in &disk_undo.skipped_files {
+                                rem_paths.insert(
+                                    std::fs::canonicalize(&s.file_path)
+                                        .unwrap_or_else(|_| s.file_path.clone()),
+                                );
+                            }
                         }
+                        let backup_id = keep_disk_retry.then(|| record.backup_id.clone()).flatten();
+                        let remaining_disk = if disk_undo.error.is_some() {
+                            record
+                                .disk_files_count
+                                .saturating_sub(disk_undo.restored_files.len())
+                                .max(usize::from(backup_id.is_some()))
+                        } else {
+                            disk_undo.remaining_disk_files
+                        };
+                        core.replace_undos.insert(
+                            worktree.clone(),
+                            Arc::new(ReplaceUndoRecord {
+                                backup_id,
+                                query_text: record.query_text.clone(),
+                                replacement: record.replacement.clone(),
+                                total_matches: record.total_matches,
+                                disk_files_count: remaining_disk,
+                                canonical_paths: rem_paths,
+                                buffer_undos: rem_bufs,
+                            }),
+                        );
                     }
                     core.release_replace_lock(lock_id, cx);
                 });
@@ -1275,7 +1341,7 @@ impl AppView {
                     disk_undo.error,
                     disk_undo.restored_files.len() + restored_bufs,
                     skipped,
-                    disk_undo.cancelled,
+                    was_cancelled,
                 );
                 finish_op_on_initiator(&initiator, &worktree, lock_id, report, true, cx);
             })
@@ -1720,7 +1786,12 @@ impl AppView {
                 return list.child(text_el(12., theme::red(), err).px_3().py_2());
             }
             Some(b) if b.data.files.is_empty() => {
-                return list.child(status_line("No results".into()));
+                let msg = if b.data.result.truncated {
+                    "Some matching lines were too long to inspect; narrow the search."
+                } else {
+                    "No results"
+                };
+                return list.child(status_line(msg.into()));
             }
             Some(b) => &b.data,
         };
@@ -1733,11 +1804,15 @@ impl AppView {
             visible.entry(item.file_idx).or_default().push((idx, item));
         }
 
+        let template = panel
+            .replace_open
+            .then(|| {
+                panel.compiled.as_ref().map(|compiled| compiled.parse_replacement(replacement))
+            })
+            .flatten();
         let mut line_previews: HashMap<(usize, usize), (String, Vec<MatchRangePair>)> =
             HashMap::new();
-        if panel.replace_open
-            && let Some(compiled) = &panel.compiled
-        {
+        if let (Some(compiled), Some(tmpl)) = (panel.compiled.as_ref(), template.as_ref()) {
             for (&fi, items) in &visible {
                 let file = &found.files[fi];
                 if file.skip_reason.is_some() {
@@ -1745,16 +1820,14 @@ impl AppView {
                 }
                 for &(_, item) in items {
                     let line = &file.lines[item.line_idx];
+                    if line.line_truncated {
+                        continue;
+                    }
                     line_previews.entry((fi, item.line_idx)).or_insert_with(|| {
                         let sel: Vec<_> = (0..line.submatches.len())
                             .filter(|&s| panel.is_included(fi, item.line_idx, s))
                             .collect();
-                        compiled.preview_line_all(
-                            &line.line_text,
-                            &sel,
-                            replacement,
-                            MAX_MATCHES_PER_LINE,
-                        )
+                        compiled.preview_line_all(&line.line_text, &sel, tmpl, MAX_MATCHES_PER_LINE)
                     });
                 }
             }
@@ -1787,6 +1860,7 @@ impl AppView {
                     item,
                     worktree,
                     line_previews.get(&(file_idx, item.line_idx)),
+                    template.as_ref(),
                     worktree_busy,
                     cx,
                 ));
@@ -1867,6 +1941,7 @@ impl AppView {
         item: FlatMatch,
         worktree: &str,
         cached_preview: Option<&(String, Vec<MatchRangePair>)>,
+        template: Option<&ReplacementTemplate<'_>>,
         worktree_busy: bool,
         cx: &mut Context<Self>,
     ) -> gpui_kit::Stateful<gpui_kit::Div> {
@@ -1880,12 +1955,16 @@ impl AppView {
         };
 
         if !panel.replace_open {
-            let range = if line.line_truncated {
-                (0, 0)
+            let (trimmed, hl) = if let Some(occ) = line.occurrences.get(item.submatch_idx) {
+                crop_and_trim(&occ.snippet, occ.match_range)
             } else {
-                line.submatches.get(item.submatch_idx).copied().unwrap_or((0, 0))
+                let range = if line.line_truncated {
+                    (0, 0)
+                } else {
+                    line.submatches.get(item.submatch_idx).copied().unwrap_or((0, 0))
+                };
+                crop_and_trim(&line.line_text, range)
             };
-            let (trimmed, hl) = crop_and_trim(&line.line_text, range);
             let loc = format!("{}:{}", shown_path(worktree, &file.file_path), line.line_number);
             return hbox()
                 .id(SharedString::from(format!("find-{flat_idx}")))
@@ -1919,8 +1998,36 @@ impl AppView {
         }
 
         let included = panel.is_included(item.file_idx, item.line_idx, item.submatch_idx);
-        let (before_el, after_el) = if let Some((after_str, (br, ar))) = cached_preview
-            .and_then(|(s, rs)| rs.get(item.submatch_idx).or_else(|| rs.first()).map(|r| (s, *r)))
+        let (before_el, after_el) = if line.line_truncated {
+            if let Some(occ) = line.occurrences.get(item.submatch_idx) {
+                let (bt, bh) = crop_and_trim(&occ.snippet, occ.match_range);
+                let after = panel
+                    .compiled
+                    .as_ref()
+                    .zip(template)
+                    .and_then(|(c, t)| c.preview_occurrence(occ, included, t));
+                match after {
+                    Some((after_str, ar)) => {
+                        let (at, ah) = crop_and_trim(&after_str, ar);
+                        (
+                            highlighted_line(bt, bh, style(theme::red())),
+                            highlighted_line(
+                                at,
+                                included.then_some(ah).flatten(),
+                                style(theme::green()),
+                            ),
+                        )
+                    }
+                    None => (
+                        highlighted_line(bt, bh, style(theme::red())),
+                        StyledText::new("Preview unavailable (capture limit reached)"),
+                    ),
+                }
+            } else {
+                (StyledText::new("Preview unavailable"), StyledText::new("Preview unavailable"))
+            }
+        } else if let Some((after_str, (br, ar))) =
+            cached_preview.and_then(|(s, rs)| rs.get(item.submatch_idx).map(|r| (s, *r)))
         {
             let ((bt, bh), (at, ah)) =
                 (crop_and_trim(&line.line_text, br), crop_and_trim(after_str, ar));
@@ -2454,5 +2561,85 @@ mod tests {
                 && ed_win2
                     .read_with(cx, |e, cx| e.text_for_test(cx).as_deref() == Some("after shared\n"))
         });
+    }
+
+    #[gpui_kit::test]
+    fn mixed_undo_disk_error_clears_restored_buffers_and_buffer_cancel_reports_cancelled(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        if !PathResolver::default().resolve("rg", None).is_ok() {
+            return;
+        }
+        let (scratch, win, cx) = app_on_repo(cx);
+        let (disk_f, buf_f) = (scratch.repo.join("disk.txt"), scratch.repo.join("buf.txt"));
+        std::fs::write(&disk_f, "tok disk\n").unwrap();
+        std::fs::write(&buf_f, "disk orig\n").unwrap();
+
+        let ed = open_ed(&win, cx, &buf_f, 1);
+        win.update_in(cx, |_, w, cx| {
+            ed.update(cx, |e, cx| e.set_text_for_test("tok buf\n", w, cx))
+        });
+        eventually(cx, "buffer dirty", |cx| ed.read_with(cx, |e, _| e.is_dirty()));
+
+        // Mixed Replace across disk.txt + dirty buf.txt.
+        start_replace(&win, cx, "tok", "rep", 2);
+        win.update_in(cx, |app, w, cx| {
+            app.request_replace_all_confirm(cx);
+            app.confirm_replace_all(w, cx);
+        });
+        wait_idle(&win, cx);
+        assert_eq!(std::fs::read_to_string(&disk_f).unwrap(), "rep disk\n");
+        assert_eq!(ed.read_with(cx, |e, cx| e.text_for_test(cx)).as_deref(), Some("rep buf\n"));
+
+        // Corrupt the backup journal to force a disk Undo error while buffer Undo succeeds.
+        let core = win.read_with(cx, |app, _| app.core.clone());
+        let bid = core
+            .read_with(cx, |c, _| c.replace_undos.get(&scratch.worktree).unwrap().backup_id.clone())
+            .unwrap();
+        let jpath =
+            core.read_with(cx, |c, _| c.paths.replace_backups_dir()).join(&bid).join("batch.jsonl");
+        std::fs::write(&jpath, b"{broken}\n").unwrap();
+
+        win.update_in(cx, |app, w, cx| app.undo_last_replace(w, cx));
+        wait_idle(&win, cx);
+        assert_eq!(ed.read_with(cx, |e, cx| e.text_for_test(cx)).as_deref(), Some("tok buf\n"));
+        // Buffer was restored, so it MUST NOT remain pending in replace_undos even though disk failed.
+        core.read_with(cx, |c, _| {
+            let rec = c.replace_undos.get(&scratch.worktree).expect("disk retry record kept");
+            assert!(rec.backup_id.is_some());
+            assert!(rec.buffer_undos.is_empty(), "restored buffer must not stay pending");
+        });
+        core.update(cx, |c, _| {
+            c.replace_undos.remove(&scratch.worktree);
+        });
+
+        // Buffer-only cancel reports cancelled accurately.
+        let (mut erx, rtx) = install_gate(&core, cx);
+        start_replace(&win, cx, "tok", "next", 1);
+        win.update_in(cx, |app, _, cx| {
+            let fi = file_idx(app, "buf.txt");
+            app.replace_single(fi, None, cx);
+        });
+        eventually(cx, "buffer gate", |_| erx.try_recv().ok().flatten().is_some());
+        win.update_in(cx, |app, _, _| {
+            app.find
+                .as_ref()
+                .unwrap()
+                .running
+                .as_ref()
+                .unwrap()
+                .cancel
+                .store(true, Ordering::Relaxed);
+        });
+        let _ = rtx.send(());
+        wait_idle(&win, cx);
+        win.read_with(cx, |app, _| {
+            let summary = &app.find.as_ref().unwrap().last_report.as_ref().unwrap().summary;
+            assert!(
+                summary.to_ascii_lowercase().contains("cancelled"),
+                "expected cancelled report, got: {summary}"
+            );
+        });
+        assert_eq!(ed.read_with(cx, |e, cx| e.text_for_test(cx)).as_deref(), Some("tok buf\n"));
     }
 }

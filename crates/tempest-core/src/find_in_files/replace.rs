@@ -13,9 +13,10 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use regex::{Regex, RegexBuilder};
@@ -33,6 +34,8 @@ pub const MAX_MATCHES_PER_LINE: usize = 100;
 pub const MAX_TOTAL_OCCURRENCES: usize = 2_000;
 pub const MAX_PREVIEW_LINE_BYTES: usize = 400;
 pub const MAX_STORED_LINE_BYTES: usize = 4_096;
+pub const MAX_PREVIEW_CAPTURE_BUDGET_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_PREVIEW_CAPTURE_SLOTS: usize = 50_000;
 pub const REPLACE_BACKUP_MAX_AGE_SECS: u64 = 7 * 24 * 60 * 60;
 pub const REPLACE_BACKUP_MAX_COUNT: usize = 20;
 
@@ -58,6 +61,7 @@ pub enum SkipReason {
     MatchNoLongerPresent,
     BinaryFile,
     UnsupportedEncoding,
+    Symlink,
     SymlinkOutsideWorktree,
     DanglingSymlink,
     OutsideWorktree,
@@ -79,6 +83,7 @@ impl fmt::Display for SkipReason {
             Self::MatchNoLongerPresent => "match no longer present at expected position",
             Self::BinaryFile => "binary file",
             Self::UnsupportedEncoding => "unsupported text encoding (not valid UTF-8/UTF-16)",
+            Self::Symlink => "symlink (not modified)",
             Self::SymlinkOutsideWorktree => "symlink points outside worktree",
             Self::DanglingSymlink => "dangling symlink",
             Self::OutsideWorktree => "path is outside worktree",
@@ -167,23 +172,34 @@ fn encode_text(text: &str, enc: TextEncoding) -> Vec<u8> {
     }
 }
 
-fn split_lines(text: &str) -> Vec<(&str, &str)> {
-    let (mut lines, bytes, mut start) = (Vec::new(), text.as_bytes(), 0);
-    for (idx, &b) in bytes.iter().enumerate() {
-        if b == b'\n' {
-            let cr = idx > start && bytes[idx - 1] == b'\r';
-            lines.push(if cr {
-                (&text[start..idx - 1], "\r\n")
-            } else {
-                (&text[start..idx], "\n")
-            });
-            start = idx + 1;
+struct LinesWithEndings<'a> {
+    rest: &'a str,
+}
+
+impl<'a> Iterator for LinesWithEndings<'a> {
+    type Item = (&'a str, &'a str);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.rest.is_empty() {
+            return None;
+        }
+        let bytes = self.rest.as_bytes();
+        if let Some(idx) = bytes.iter().position(|&b| b == b'\n') {
+            let cr = idx > 0 && bytes[idx - 1] == b'\r';
+            let line = if cr { &self.rest[..idx - 1] } else { &self.rest[..idx] };
+            let ending = if cr { "\r\n" } else { "\n" };
+            self.rest = &self.rest[idx + 1..];
+            Some((line, ending))
+        } else {
+            let line = self.rest;
+            self.rest = "";
+            Some((line, ""))
         }
     }
-    if start < text.len() {
-        lines.push((&text[start..], ""));
-    }
-    lines
+}
+
+fn lines_with_endings(text: &str) -> LinesWithEndings<'_> {
+    LinesWithEndings { rest: text }
 }
 
 pub fn crop_snippet(
@@ -260,10 +276,168 @@ fn push_bounded(
 
 pub type MatchRangePair = ((usize, usize), (usize, usize));
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TemplatePart<'a> {
+    Literal(&'a str),
+    Index(usize),
+    Name(&'a str),
+}
+
+/// Linear-time parsed replacement template matching `regex::Captures::expand` syntax,
+/// streamed directly into bounded output sinks without full-expansion scratch allocations.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplacementTemplate<'a> {
+    parts: Vec<TemplatePart<'a>>,
+}
+
+impl<'a> ReplacementTemplate<'a> {
+    pub fn parse(repl: &'a str, is_regex: bool) -> Self {
+        if !is_regex {
+            let parts =
+                if repl.is_empty() { Vec::new() } else { vec![TemplatePart::Literal(repl)] };
+            return Self { parts };
+        }
+        let mut parts = Vec::new();
+        let bytes = repl.as_bytes();
+        let (mut i, mut lit_start, mut no_more_braces) = (0usize, 0usize, false);
+        let is_cap_char = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+        while i < bytes.len() {
+            if bytes[i] != b'$' {
+                i += 1;
+                continue;
+            }
+            if i + 1 >= bytes.len() {
+                break;
+            }
+            match bytes[i + 1] {
+                b'$' => {
+                    if lit_start < i {
+                        parts.push(TemplatePart::Literal(&repl[lit_start..i]));
+                    }
+                    parts.push(TemplatePart::Literal("$"));
+                    i += 2;
+                    lit_start = i;
+                }
+                b'{' => {
+                    if !no_more_braces
+                        && let Some(rel) = bytes[i + 2..].iter().position(|&b| b == b'}')
+                    {
+                        if lit_start < i {
+                            parts.push(TemplatePart::Literal(&repl[lit_start..i]));
+                        }
+                        let j = i + 2 + rel;
+                        let name = &repl[i + 2..j];
+                        parts.push(Self::name_part(name));
+                        i = j + 1;
+                        lit_start = i;
+                    } else {
+                        no_more_braces = true;
+                        i += 2;
+                    }
+                }
+                b if is_cap_char(b) => {
+                    if lit_start < i {
+                        parts.push(TemplatePart::Literal(&repl[lit_start..i]));
+                    }
+                    let mut j = i + 1;
+                    while j < bytes.len() && is_cap_char(bytes[j]) {
+                        j += 1;
+                    }
+                    parts.push(Self::name_part(&repl[i + 1..j]));
+                    i = j;
+                    lit_start = i;
+                }
+                _ => {
+                    i += 1;
+                }
+            }
+        }
+        if lit_start < bytes.len() {
+            parts.push(TemplatePart::Literal(&repl[lit_start..]));
+        }
+        Self { parts }
+    }
+
+    fn name_part(name: &'a str) -> TemplatePart<'a> {
+        if name.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(idx) = name.parse::<usize>()
+        {
+            TemplatePart::Index(idx)
+        } else {
+            TemplatePart::Name(name)
+        }
+    }
+
+    fn expand_into_capped<'b>(
+        &self,
+        lookup: &impl Fn(&TemplatePart<'a>) -> &'b str,
+        out: &mut String,
+        max_bytes: usize,
+    ) {
+        for part in &self.parts {
+            if out.len() >= max_bytes {
+                break;
+            }
+            let piece = lookup(part);
+            if !piece.is_empty() {
+                push_capped(out, piece, max_bytes);
+            }
+        }
+    }
+
+    fn expand_into_bounded(
+        &self,
+        caps: &regex::Captures<'_>,
+        enc: TextEncoding,
+        max_bytes: u64,
+        out: &mut String,
+        encoded: &mut u64,
+    ) -> Result<(), SkipReason> {
+        for part in &self.parts {
+            let piece = match *part {
+                TemplatePart::Literal(s) => s,
+                TemplatePart::Index(idx) => caps.get(idx).map_or("", |m| m.as_str()),
+                TemplatePart::Name(name) => caps.name(name).map_or("", |m| m.as_str()),
+            };
+            if !piece.is_empty() {
+                push_bounded(out, encoded, piece, enc, max_bytes)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OccurrencePreview {
+    /// Cropped window of the original long line centered on this occurrence.
+    pub snippet: String,
+    /// Byte range of this occurrence inside `snippet`.
+    pub match_range: (usize, usize),
+    /// Bounded capture strings (`$0`, `$1`, ...) for regex queries (`None` if capture
+    /// memory budget was exhausted; empty `Some(vec![])` for plain-text queries).
+    pub captures: Option<Vec<Option<String>>>,
+}
+
+#[derive(Clone, Debug)]
+struct CaptureBudget {
+    remaining_bytes: usize,
+    remaining_slots: usize,
+}
+
+impl Default for CaptureBudget {
+    fn default() -> Self {
+        Self {
+            remaining_bytes: MAX_PREVIEW_CAPTURE_BUDGET_BYTES,
+            remaining_slots: MAX_PREVIEW_CAPTURE_SLOTS,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct CompiledQuery {
     regex: Regex,
     is_regex: bool,
+    capture_names: HashMap<String, usize>,
 }
 
 impl CompiledQuery {
@@ -277,7 +451,19 @@ impl CompiledQuery {
             .multi_line(false)
             .build()
             .map_err(|err| format!("Invalid regex: {err}"))?;
-        Ok(Self { regex, is_regex: query.is_regex })
+        let mut capture_names = HashMap::new();
+        if query.is_regex {
+            for (idx, name) in regex.capture_names().enumerate() {
+                if let Some(name) = name {
+                    capture_names.insert(name.to_owned(), idx);
+                }
+            }
+        }
+        Ok(Self { regex, is_regex: query.is_regex, capture_names })
+    }
+
+    pub fn parse_replacement<'a>(&self, repl: &'a str) -> ReplacementTemplate<'a> {
+        ReplacementTemplate::parse(repl, self.is_regex)
     }
 
     fn find_bounded(&self, line: &str, limit: usize) -> (Vec<(usize, usize)>, bool) {
@@ -291,25 +477,103 @@ impl CompiledQuery {
         (out, false)
     }
 
-    fn expand_match(&self, caps: &regex::Captures<'_>, repl: &str, scratch: &mut String) {
-        scratch.clear();
-        if self.is_regex {
-            caps.expand(repl, scratch);
-        } else {
-            scratch.push_str(repl);
+    fn capture_bounded(
+        &self,
+        line: &str,
+        limit: usize,
+        budget: &mut CaptureBudget,
+    ) -> (Vec<(usize, usize)>, Vec<OccurrencePreview>, bool) {
+        let (mut subs, mut occs) = (Vec::new(), Vec::new());
+        for caps in self.regex.captures_iter(line) {
+            let Some(m) = caps.get(0) else { continue };
+            if subs.len() >= limit {
+                return (subs, occs, true);
+            }
+            subs.push((m.start(), m.end()));
+            let (snippet, match_range) =
+                crop_snippet(line, (m.start(), m.end()), MAX_PREVIEW_LINE_BYTES);
+            let captures = if self.is_regex {
+                let n = caps.len();
+                if n <= budget.remaining_slots {
+                    let mut vals = Vec::with_capacity(n);
+                    let mut ok = true;
+                    for i in 0..n {
+                        if let Some(gm) = caps.get(i) {
+                            let mut s = String::new();
+                            push_capped(&mut s, gm.as_str(), MAX_PREVIEW_LINE_BYTES);
+                            if s.len() > budget.remaining_bytes {
+                                ok = false;
+                                break;
+                            }
+                            budget.remaining_bytes -= s.len();
+                            vals.push(Some(s));
+                        } else {
+                            vals.push(None);
+                        }
+                    }
+                    if ok {
+                        budget.remaining_slots -= n;
+                        Some(vals)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                Some(Vec::new())
+            };
+            occs.push(OccurrencePreview { snippet, match_range, captures });
         }
+        (subs, occs, false)
+    }
+
+    pub fn preview_occurrence(
+        &self,
+        occ: &OccurrencePreview,
+        included: bool,
+        template: &ReplacementTemplate<'_>,
+    ) -> Option<(String, (usize, usize))> {
+        if !included {
+            return Some((occ.snippet.clone(), occ.match_range));
+        }
+        let caps = occ.captures.as_deref()?;
+        let max_out = occ.snippet.len() + MAX_PREVIEW_LINE_BYTES * 2;
+        let mut after = String::with_capacity(occ.snippet.len().min(MAX_PREVIEW_LINE_BYTES * 2));
+        let (ms, me) =
+            (occ.match_range.0.min(occ.snippet.len()), occ.match_range.1.min(occ.snippet.len()));
+        push_capped(&mut after, &occ.snippet[..ms], max_out);
+        let out_start = after.len();
+        let cap = (out_start + MAX_PREVIEW_LINE_BYTES).min(max_out);
+        template.expand_into_capped(
+            &|part| match *part {
+                TemplatePart::Literal(s) => s,
+                TemplatePart::Index(idx) => caps.get(idx).and_then(|v| v.as_deref()).unwrap_or(""),
+                TemplatePart::Name(name) => self
+                    .capture_names
+                    .get(name)
+                    .and_then(|&idx| caps.get(idx))
+                    .and_then(|v| v.as_deref())
+                    .unwrap_or(""),
+            },
+            &mut after,
+            cap,
+        );
+        let out_end = after.len();
+        push_capped(&mut after, &occ.snippet[me.max(ms)..], max_out);
+        Some((after, (out_start, out_end)))
     }
 
     pub fn preview_line_all(
         &self,
         line: &str,
         selected: &[usize],
-        repl: &str,
+        template: &ReplacementTemplate<'_>,
         max_matches: usize,
     ) -> (String, Vec<MatchRangePair>) {
         let max_out = line.len().min(MAX_STORED_LINE_BYTES) + MAX_PREVIEW_LINE_BYTES * 4;
         let mut after = String::with_capacity(line.len().min(MAX_PREVIEW_LINE_BYTES * 2));
-        let (mut ranges, mut scratch, mut cursor, mut sp) = (Vec::new(), String::new(), 0, 0);
+        let (mut ranges, mut cursor, mut sp) = (Vec::new(), 0, 0);
         for (idx, caps) in self.regex.captures_iter(line).take(max_matches).enumerate() {
             let Some(m) = caps.get(0) else { continue };
             push_capped(&mut after, &line[cursor..m.start()], max_out);
@@ -318,9 +582,16 @@ impl CompiledQuery {
                 sp += 1;
             }
             if sp < selected.len() && selected[sp] == idx {
-                self.expand_match(&caps, repl, &mut scratch);
                 let cap = (out_start + MAX_PREVIEW_LINE_BYTES).min(max_out);
-                push_capped(&mut after, &scratch, cap);
+                template.expand_into_capped(
+                    &|part| match *part {
+                        TemplatePart::Literal(s) => s,
+                        TemplatePart::Index(i) => caps.get(i).map_or("", |g| g.as_str()),
+                        TemplatePart::Name(n) => caps.name(n).map_or("", |g| g.as_str()),
+                    },
+                    &mut after,
+                    cap,
+                );
             } else {
                 push_capped(&mut after, m.as_str(), max_out);
             }
@@ -336,7 +607,7 @@ impl CompiledQuery {
         &self,
         line: &str,
         expected: &[(usize, (usize, usize))],
-        repl: &str,
+        template: &ReplacementTemplate<'_>,
         enc: TextEncoding,
         max_bytes: u64,
         out: &mut String,
@@ -360,13 +631,12 @@ impl CompiledQuery {
                 return Err(SkipReason::MatchNoLongerPresent);
             }
         }
-        let (mut cursor, mut replaced, mut scratch) = (0, 0, String::new());
+        let (mut cursor, mut replaced) = (0, 0);
         for (idx, c) in caps.iter().enumerate() {
             let Some(m) = c.get(0) else { continue };
             push_bounded(out, encoded, &line[cursor..m.start()], enc, max_bytes)?;
             if map.contains_key(&idx) {
-                self.expand_match(c, repl, &mut scratch);
-                push_bounded(out, encoded, &scratch, enc, max_bytes)?;
+                template.expand_into_bounded(c, enc, max_bytes, out, encoded)?;
                 replaced += 1;
             } else {
                 push_bounded(out, encoded, m.as_str(), enc, max_bytes)?;
@@ -384,10 +654,13 @@ pub struct SearchLine {
     pub line_text: String,
     pub line_truncated: bool,
     pub submatches: Vec<(usize, usize)>,
+    /// Populated when `line_truncated` is true: one bounded preview window and
+    /// bounded capture vector per occurrence in `submatches`.
+    pub occurrences: Vec<OccurrencePreview>,
 }
 
 impl SearchLine {
-    fn from_text(line_number: u32, full: &str, mut subs: Vec<(usize, usize)>) -> Self {
+    fn from_untruncated(line_number: u32, full: &str, mut subs: Vec<(usize, usize)>) -> Self {
         subs.truncate(MAX_MATCHES_PER_LINE);
         let line_truncated = full.len() > MAX_STORED_LINE_BYTES;
         let first = subs.first().copied().unwrap_or((0, 0));
@@ -396,7 +669,7 @@ impl SearchLine {
         } else {
             full.to_owned()
         };
-        Self { line_number, line_text, line_truncated, submatches: subs }
+        Self { line_number, line_text, line_truncated, submatches: subs, occurrences: Vec::new() }
     }
 }
 
@@ -421,6 +694,7 @@ pub struct SearchWithSnapshots {
 fn scan_lines<'a>(
     items: impl Iterator<Item = (u32, &'a str)>,
     compiled: &CompiledQuery,
+    capture_budget: &mut CaptureBudget,
     total_lines: &mut usize,
     total_occ: &mut usize,
     truncated: &mut bool,
@@ -432,7 +706,16 @@ fn scan_lines<'a>(
             *truncated = true;
             break;
         }
-        let (subs, lt) = compiled.find_bounded(text, MAX_MATCHES_PER_LINE.min(rem));
+        let limit = MAX_MATCHES_PER_LINE.min(rem);
+        let (subs, occurrences, lt, line_truncated, line_text) =
+            if text.len() > MAX_STORED_LINE_BYTES {
+                let (subs, occs, lt) = compiled.capture_bounded(text, limit, capture_budget);
+                let lt_text = occs.first().map(|o| o.snippet.clone()).unwrap_or_default();
+                (subs, occs, lt, true, lt_text)
+            } else {
+                let (subs, lt) = compiled.find_bounded(text, limit);
+                (subs, Vec::new(), lt, false, text.to_owned())
+            };
         if subs.is_empty() {
             continue;
         }
@@ -444,7 +727,13 @@ fn scan_lines<'a>(
         *truncated |= lt;
         *total_lines += 1;
         *total_occ += subs.len();
-        lines.push(SearchLine::from_text(ln, text, subs));
+        lines.push(SearchLine {
+            line_number: ln,
+            line_text,
+            line_truncated,
+            submatches: subs,
+            occurrences,
+        });
     }
     (lines, hit_limit)
 }
@@ -482,12 +771,19 @@ pub fn search_with_snapshots(
     for m in raw.matches {
         by_file.entry(m.file_path.clone()).or_default().push(m);
     }
+    let oversized_set: HashSet<String> = raw.oversized_files.into_iter().collect();
+    for path in &oversized_set {
+        by_file.entry(path.clone()).or_default();
+    }
     let (mut groups, mut seen_canon) = (Vec::new(), HashSet::new());
     let (mut total_lines, mut total_occ, mut truncated) = (0usize, 0usize, raw.truncated);
+    let mut capture_budget = CaptureBudget::default();
     let skipped = |file_path, canonical_path, relative_path, sha256, reason, rg: &[Match]| {
         let lines = rg
             .iter()
-            .map(|m| SearchLine::from_text(m.line_number, &m.line_text, m.submatches.clone()))
+            .map(|m| {
+                SearchLine::from_untruncated(m.line_number, &m.line_text, m.submatches.clone())
+            })
             .collect();
         FileSearchGroup {
             file_path,
@@ -513,10 +809,15 @@ pub fn search_with_snapshots(
             continue;
         }
         seen_canon.insert(canon.clone());
-        let splits = split_lines(text);
-        let iter = splits.iter().enumerate().map(|(i, &(t, _))| ((i + 1) as u32, t));
-        let (lines, hit) =
-            scan_lines(iter, &compiled, &mut total_lines, &mut total_occ, &mut truncated);
+        let iter = lines_with_endings(text).enumerate().map(|(i, (t, _))| ((i + 1) as u32, t));
+        let (lines, hit) = scan_lines(
+            iter,
+            &compiled,
+            &mut capture_budget,
+            &mut total_lines,
+            &mut total_occ,
+            &mut truncated,
+        );
         if !lines.is_empty() {
             groups.push(FileSearchGroup {
                 file_path: dp.to_string_lossy().into_owned(),
@@ -535,6 +836,7 @@ pub fn search_with_snapshots(
         if cancel.load(Ordering::Relaxed) {
             return SearchWithSnapshots::default();
         }
+        let scan_all_lines = oversized_set.contains(&file_path);
         let hit_rg = rg_lines.len() > MAX_LINES_PER_FILE;
         if hit_rg {
             rg_lines.truncate(MAX_LINES_PER_FILE);
@@ -568,24 +870,34 @@ pub fn search_with_snapshots(
                 continue;
             }
         };
-        let all_lines = split_lines(&decoded);
-        let mut seen_ln = HashSet::new();
-        let wanted: Vec<_> = rg_lines
-            .iter()
-            .filter(|l| seen_ln.insert(l.line_number))
-            .filter_map(|l| {
-                all_lines
-                    .get(l.line_number.checked_sub(1)? as usize)
-                    .map(|&(t, _)| (l.line_number, t))
-            })
-            .collect();
-        let (lines, hit_s) = scan_lines(
-            wanted.into_iter(),
-            &compiled,
-            &mut total_lines,
-            &mut total_occ,
-            &mut truncated,
-        );
+        let (lines, hit_s) = if scan_all_lines {
+            let iter =
+                lines_with_endings(&decoded).enumerate().map(|(i, (t, _))| ((i + 1) as u32, t));
+            scan_lines(
+                iter,
+                &compiled,
+                &mut capture_budget,
+                &mut total_lines,
+                &mut total_occ,
+                &mut truncated,
+            )
+        } else {
+            let wanted_lns: HashSet<u32> = rg_lines.iter().map(|l| l.line_number).collect();
+            let max_ln = wanted_lns.iter().copied().max().unwrap_or(0) as usize;
+            let iter =
+                lines_with_endings(&decoded).enumerate().take(max_ln).filter_map(|(i, (t, _))| {
+                    let ln = (i + 1) as u32;
+                    wanted_lns.contains(&ln).then_some((ln, t))
+                });
+            scan_lines(
+                iter,
+                &compiled,
+                &mut capture_budget,
+                &mut total_lines,
+                &mut total_occ,
+                &mut truncated,
+            )
+        };
         if !lines.is_empty() {
             groups.push(FileSearchGroup {
                 file_path,
@@ -602,7 +914,12 @@ pub fn search_with_snapshots(
 
     groups.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
     SearchWithSnapshots {
-        result: SearchResult { matches: Vec::new(), truncated, error: None },
+        result: SearchResult {
+            matches: Vec::new(),
+            truncated,
+            oversized_files: Vec::new(),
+            error: None,
+        },
         files: groups,
     }
 }
@@ -632,6 +949,8 @@ pub struct ReplaceOptions<'a> {
     pub max_file_bytes: u64,
     #[cfg(test)]
     pub before_write_hook: Option<&'a dyn Fn(&Path)>,
+    #[cfg(test)]
+    pub fail_journal_write_at: Option<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -689,10 +1008,11 @@ pub fn apply_replace_in_memory(
         return Err(SkipReason::FileChangedSinceSearch);
     }
     let compiled = CompiledQuery::compile(query).map_err(SkipReason::IoError)?;
+    let template = compiled.parse_replacement(repl);
     replace_decoded_bounded(
         text,
         &compiled,
-        repl,
+        &template,
         targets,
         TextEncoding::Utf8,
         MAX_REPLACE_FILE_BYTES,
@@ -702,13 +1022,12 @@ pub fn apply_replace_in_memory(
 fn replace_decoded_bounded(
     text: &str,
     compiled: &CompiledQuery,
-    repl: &str,
+    template: &ReplacementTemplate<'_>,
     targets: &[LineReplaceTarget],
     enc: TextEncoding,
     max_bytes: u64,
 ) -> Result<(String, usize), SkipReason> {
     type LineEntry<'a> = (Option<&'a str>, Vec<(usize, (usize, usize))>);
-    let lines = split_lines(text);
     let mut by_line: BTreeMap<u32, LineEntry<'_>> = BTreeMap::new();
     for t in targets {
         if t.submatches.is_empty() {
@@ -723,15 +1042,6 @@ fn replace_decoded_bounded(
     if by_line.is_empty() {
         return Ok((text.to_owned(), 0));
     }
-    for (&ln, (exp, _)) in &by_line {
-        let &(txt, _) = ln
-            .checked_sub(1)
-            .and_then(|i| lines.get(i as usize))
-            .ok_or(SkipReason::MatchNoLongerPresent)?;
-        if exp.is_some_and(|e| txt != e) {
-            return Err(SkipReason::FileChangedSinceSearch);
-        }
-    }
     let mut encoded: u64 = match enc {
         TextEncoding::Utf8 => 0,
         TextEncoding::Utf8Bom => 3,
@@ -740,22 +1050,31 @@ fn replace_decoded_bounded(
     if encoded > max_bytes {
         return Err(SkipReason::TooLarge);
     }
-    let (mut out, mut total) = (String::with_capacity(text.len().min(max_bytes as usize)), 0);
-    for (idx, &(txt, ending)) in lines.iter().enumerate() {
-        if let Some((_, subs)) = by_line.get(&((idx + 1) as u32)) {
+    let (mut out, mut total, mut matched_lines) =
+        (String::with_capacity(text.len().min(max_bytes as usize)), 0, 0usize);
+    for (idx, (txt, ending)) in lines_with_endings(text).enumerate() {
+        let ln = (idx + 1) as u32;
+        if let Some((exp, subs)) = by_line.get(&ln) {
+            if exp.is_some_and(|e| txt != e) {
+                return Err(SkipReason::FileChangedSinceSearch);
+            }
             total += compiled.replace_line_into(
                 txt,
                 subs,
-                repl,
+                template,
                 enc,
                 max_bytes,
                 &mut out,
                 &mut encoded,
             )?;
+            matched_lines += 1;
         } else {
             push_bounded(&mut out, &mut encoded, txt, enc, max_bytes)?;
         }
         push_bounded(&mut out, &mut encoded, ending, enc, max_bytes)?;
+    }
+    if matched_lines != by_line.len() {
+        return Err(SkipReason::MatchNoLongerPresent);
     }
     Ok((out, total))
 }
@@ -791,22 +1110,181 @@ pub struct ReplaceBackupManifest {
 enum BatchEvent {
     Header { manifest: ReplaceBackupManifest },
     File { file: ReplaceBackupFile },
+    Outcome { relative_path: String, applied: bool },
+    ReplaceComplete,
     Restored { relative_path: String },
     Done { restored_at_ms: u64 },
 }
 
+#[derive(Default)]
+struct BatchLeaseState {
+    active: usize,
+    pruning: bool,
+}
+
+fn batch_leases() -> &'static Mutex<HashMap<PathBuf, BatchLeaseState>> {
+    static LEASES: OnceLock<Mutex<HashMap<PathBuf, BatchLeaseState>>> = OnceLock::new();
+    LEASES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn lease_key(dir: &Path) -> PathBuf {
+    fs::canonicalize(dir).unwrap_or_else(|_| {
+        dir.parent()
+            .and_then(|p| fs::canonicalize(p).ok())
+            .zip(dir.file_name())
+            .map(|(p, n)| p.join(n))
+            .unwrap_or_else(|| dir.to_path_buf())
+    })
+}
+
+struct BatchUseGuard(PathBuf);
+
+impl BatchUseGuard {
+    fn try_acquire(dir: &Path) -> Option<Self> {
+        let key = lease_key(dir);
+        let mut map = batch_leases().lock().unwrap_or_else(|e| e.into_inner());
+        let entry = map.entry(key.clone()).or_default();
+        if entry.pruning {
+            return None;
+        }
+        entry.active += 1;
+        Some(Self(key))
+    }
+}
+
+impl Drop for BatchUseGuard {
+    fn drop(&mut self) {
+        let mut map = batch_leases().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = map.get_mut(&self.0) {
+            entry.active = entry.active.saturating_sub(1);
+            if entry.active == 0 && !entry.pruning {
+                map.remove(&self.0);
+            }
+        }
+    }
+}
+
+struct BatchPruneGuard(PathBuf);
+
+impl BatchPruneGuard {
+    fn try_acquire(dir: &Path) -> Option<Self> {
+        let key = lease_key(dir);
+        let mut map = batch_leases().lock().unwrap_or_else(|e| e.into_inner());
+        let entry = map.entry(key.clone()).or_default();
+        if entry.active > 0 || entry.pruning {
+            return None;
+        }
+        entry.pruning = true;
+        Some(Self(key))
+    }
+}
+
+impl Drop for BatchPruneGuard {
+    fn drop(&mut self) {
+        let mut map = batch_leases().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = map.get_mut(&self.0) {
+            entry.pruning = false;
+            if entry.active == 0 {
+                map.remove(&self.0);
+            }
+        }
+    }
+}
+
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        let f = fs::File::open(dir)?;
+        if let Err(err) = f.sync_all()
+            && !matches!(err.raw_os_error(), Some(libc::EINVAL | libc::ENOTSUP))
+        {
+            return Err(err);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
+/// Append one newline-terminated JSON event to `batch.jsonl`. Repairs any
+/// incomplete trailing line left by a prior crash before appending, and
+/// truncates back to the pre-append length if writing or syncing fails.
 fn append_batch_event(batch_dir: &Path, event: &BatchEvent) -> io::Result<()> {
+    append_batch_event_inner(batch_dir, event, false)
+}
+
+fn append_batch_event_inner(
+    batch_dir: &Path,
+    event: &BatchEvent,
+    inject_short_write: bool,
+) -> io::Result<()> {
     let mut line = serde_json::to_vec(event).map_err(io::Error::other)?;
     line.push(b'\n');
-    write_private_file(&batch_dir.join("batch.jsonl"), &line, true)
+    let path = batch_dir.join("batch.jsonl");
+    let mut opts = OpenOptions::new();
+    opts.create(true).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    let mut file = opts.open(&path)?;
+    let mut base_len = file.metadata()?.len();
+    if base_len > 0 {
+        let mut existing = Vec::new();
+        file.seek(SeekFrom::Start(0))?;
+        file.read_to_end(&mut existing)?;
+        if !existing.ends_with(b"\n") {
+            let clean_len =
+                existing.iter().rposition(|&b| b == b'\n').map_or(0, |i| (i + 1) as u64);
+            file.set_len(clean_len)?;
+            file.sync_all()?;
+            base_len = clean_len;
+        }
+    }
+    file.seek(SeekFrom::Start(base_len))?;
+    let write_res = if inject_short_write {
+        let partial = (line.len() / 2).max(1);
+        file.write_all(&line[..partial]).and_then(|()| Err(io::Error::other("short journal write")))
+    } else {
+        file.write_all(&line).and_then(|()| file.sync_all())
+    };
+    if let Err(err) = write_res {
+        let _ = file.set_len(base_len);
+        let _ = file.sync_all();
+        return Err(err);
+    }
+    drop(file);
+    sync_dir(batch_dir)
 }
 
 fn load_batch(batch_dir: &Path, expected_id: &str) -> Result<ReplaceBackupManifest, String> {
     let bytes = read_private_file(&batch_dir.join("batch.jsonl"), MAX_REPLACE_FILE_BYTES)?
         .ok_or_else(|| "undo batch journal missing".to_owned())?;
-    let (mut manifest, mut by_rel) = (None, BTreeMap::new());
-    for line in bytes.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
-        let Ok(ev) = serde_json::from_slice::<BatchEvent>(line) else { continue };
+    let ends_with_nl = bytes.ends_with(b"\n");
+    let raw_lines: Vec<&[u8]> = bytes.split(|&b| b == b'\n').collect();
+    let last_idx = raw_lines.len().saturating_sub(1);
+    let mut manifest = None;
+    let mut by_rel: BTreeMap<String, ReplaceBackupFile> = BTreeMap::new();
+    let mut outcomes: HashMap<String, bool> = HashMap::new();
+    let mut replace_complete = false;
+    for (idx, line) in raw_lines.iter().enumerate() {
+        if line.is_empty() {
+            continue;
+        }
+        let ev = match serde_json::from_slice::<BatchEvent>(line) {
+            Ok(ev) => ev,
+            Err(_) if idx == last_idx && !ends_with_nl => {
+                // Allow a torn trailing record left without a newline by a crash.
+                break;
+            }
+            Err(err) => {
+                return Err(format!(
+                    "undo batch journal contains a corrupt record at line {}: {err}",
+                    idx + 1
+                ));
+            }
+        };
         match ev {
             BatchEvent::Header { manifest: m } => {
                 if m.id != expected_id {
@@ -816,6 +1294,12 @@ fn load_batch(batch_dir: &Path, expected_id: &str) -> Result<ReplaceBackupManife
             }
             BatchEvent::File { file } => {
                 by_rel.insert(file.relative_path.clone(), file);
+            }
+            BatchEvent::Outcome { relative_path, applied } => {
+                outcomes.insert(relative_path, applied);
+            }
+            BatchEvent::ReplaceComplete => {
+                replace_complete = true;
             }
             BatchEvent::Restored { relative_path } => {
                 if let Some(m) = &mut manifest {
@@ -830,7 +1314,15 @@ fn load_batch(batch_dir: &Path, expected_id: &str) -> Result<ReplaceBackupManife
         }
     }
     let mut m = manifest.ok_or_else(|| "undo batch header missing".to_owned())?;
-    m.files = by_rel.into_values().collect();
+    m.files = by_rel
+        .into_iter()
+        .filter(|(rel, _)| match outcomes.get(rel) {
+            Some(true) => true,
+            Some(false) => false,
+            None => !replace_complete,
+        })
+        .map(|(_, f)| f)
+        .collect();
     m.total_matches = m.files.iter().map(|f| f.matches_replaced).sum();
     Ok(m)
 }
@@ -841,23 +1333,48 @@ struct ActiveBackup<'a> {
     started: bool,
     next_blob_idx: usize,
     written_files: usize,
+    journal_writes: usize,
+    #[cfg(test)]
+    fail_journal_write_at: Option<usize>,
 }
 
 impl ActiveBackup<'_> {
-    fn save_before_write(
-        &mut self,
-        file: ReplaceBackupFile,
-        orig: &[u8],
-    ) -> Result<(), SkipReason> {
-        let io_err = |e: io::Error| SkipReason::IoError(e.to_string());
+    fn append(&mut self, event: &BatchEvent) -> io::Result<()> {
+        let write_idx = self.journal_writes;
+        self.journal_writes += 1;
+        #[cfg(test)]
+        let inject = self.fail_journal_write_at == Some(write_idx);
+        #[cfg(not(test))]
+        let inject = false;
+        let _ = write_idx;
+        append_batch_event_inner(&self.batch_dir, event, inject)
+    }
+
+    fn save_before_write(&mut self, file: ReplaceBackupFile, orig: &[u8]) -> Result<(), String> {
         if !self.started {
-            ensure_private_dir(&self.batch_dir, true).map_err(SkipReason::IoError)?;
-            append_batch_event(&self.batch_dir, self.header_event).map_err(io_err)?;
+            ensure_private_dir(&self.batch_dir, true)?;
+            if let Some(root) = self.batch_dir.parent() {
+                sync_dir(root).map_err(|e| e.to_string())?;
+            }
+            self.append(self.header_event).map_err(|e| e.to_string())?;
             self.started = true;
         }
-        write_private_file(&self.batch_dir.join(&file.backup_blob), orig, false).map_err(io_err)?;
-        append_batch_event(&self.batch_dir, &BatchEvent::File { file }).map_err(io_err)
+        write_private_file(&self.batch_dir.join(&file.backup_blob), orig)
+            .map_err(|e| e.to_string())?;
+        self.append(&BatchEvent::File { file }).map_err(|e| e.to_string())
     }
+
+    fn record_outcome(&mut self, relative_path: &str, applied: bool) -> Result<(), String> {
+        self.append(&BatchEvent::Outcome { relative_path: relative_path.to_owned(), applied })
+            .map_err(|e| e.to_string())
+    }
+}
+
+enum DiskStep {
+    Noop,
+    Replaced { file: ReplacedFile, journal_err: Option<String> },
+    Skipped { reason: SkipReason, journal_err: Option<String> },
+    JournalAborted(String),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -868,39 +1385,50 @@ fn replace_one_disk_file(
     rel_path: &Path,
     rel_str: &str,
     compiled: &CompiledQuery,
+    template: &ReplacementTemplate<'_>,
     options: &ReplaceOptions<'_>,
     backup: &mut Option<ActiveBackup<'_>>,
-) -> Result<Option<ReplacedFile>, SkipReason> {
+) -> DiskStep {
     let abort = || options.should_abort_for_editor.is_some_and(|f| f(&canon));
     if abort() {
-        return Err(SkipReason::EditorBecameDirty);
+        return DiskStep::Skipped { reason: SkipReason::EditorBecameDirty, journal_err: None };
     }
-    let orig = read_regular_file_bounded(&canon, options.max_file_bytes)?;
+    let orig = match read_regular_file_bounded(&canon, options.max_file_bytes) {
+        Ok(b) => b,
+        Err(reason) => return DiskStep::Skipped { reason, journal_err: None },
+    };
     let before_sha = sha256_hex(&orig);
     if target.expected_sha256.as_ref().is_some_and(|e| e != &before_sha) {
-        return Err(SkipReason::FileChangedSinceSearch);
+        return DiskStep::Skipped { reason: SkipReason::FileChangedSinceSearch, journal_err: None };
     }
-    let (decoded, enc) = decode_text(&orig)?;
-    let (new_text, count) = replace_decoded_bounded(
+    let (decoded, enc) = match decode_text(&orig) {
+        Ok(p) => p,
+        Err(reason) => return DiskStep::Skipped { reason, journal_err: None },
+    };
+    let (new_text, count) = match replace_decoded_bounded(
         &decoded,
         compiled,
-        options.replacement,
+        template,
         &target.lines,
         enc,
         options.max_file_bytes,
-    )?;
+    ) {
+        Ok(p) => p,
+        Err(reason) => return DiskStep::Skipped { reason, journal_err: None },
+    };
     if count == 0 {
-        return Ok(None);
+        return DiskStep::Noop;
     }
     let new_bytes = encode_text(&new_text, enc);
     if new_bytes.len() as u64 > options.max_file_bytes {
-        return Err(SkipReason::TooLarge);
+        return DiskStep::Skipped { reason: SkipReason::TooLarge, journal_err: None };
     }
     let after_sha = sha256_hex(&new_bytes);
     if abort() {
-        return Err(SkipReason::EditorBecameDirty);
+        return DiskStep::Skipped { reason: SkipReason::EditorBecameDirty, journal_err: None };
     }
 
+    let mut journaled = false;
     if let Some(bk) = backup.as_mut() {
         let blob = format!("{}.orig", bk.next_blob_idx);
         bk.next_blob_idx += 1;
@@ -911,8 +1439,23 @@ fn replace_one_disk_file(
             after_sha256: after_sha,
             matches_replaced: count,
         };
-        bk.save_before_write(rec, &orig)?;
+        if let Err(err) = bk.save_before_write(rec, &orig) {
+            return DiskStep::JournalAborted(format!("Failed to write undo backup: {err}"));
+        }
+        journaled = true;
     }
+
+    let fail_after_journal =
+        |reason: SkipReason, backup: &mut Option<ActiveBackup<'_>>| -> DiskStep {
+            let journal_err = if journaled && let Some(bk) = backup.as_mut() {
+                bk.record_outcome(rel_str, false)
+                    .err()
+                    .map(|e| format!("Failed to update undo backup journal: {e}"))
+            } else {
+                None
+            };
+            DiskStep::Skipped { reason, journal_err }
+        };
 
     #[cfg(test)]
     if let Some(hook) = options.before_write_hook {
@@ -920,25 +1463,39 @@ fn replace_one_disk_file(
     }
 
     if abort() {
-        return Err(SkipReason::EditorBecameDirty);
+        return fail_after_journal(SkipReason::EditorBecameDirty, backup);
     }
-    let (rc, rr) = resolve_contained_path(options.worktree, canon_wt, &target.file_path)?;
-    if rc != canon
-        || rr != rel_path
-        || read_regular_file_bounded(&canon, options.max_file_bytes)? != orig
-    {
-        return Err(SkipReason::FileChangedSinceSearch);
+    let (rc, rr) = match resolve_contained_path(options.worktree, canon_wt, &target.file_path) {
+        Ok(p) => p,
+        Err(reason) => return fail_after_journal(reason, backup),
+    };
+    if rc != canon || rr != rel_path {
+        return fail_after_journal(SkipReason::FileChangedSinceSearch, backup);
     }
-    replace_file(&canon, &new_bytes).map_err(map_write_error)?;
+    match read_regular_file_bounded(&canon, options.max_file_bytes) {
+        Ok(latest) if latest == orig => {}
+        Ok(_) => return fail_after_journal(SkipReason::FileChangedSinceSearch, backup),
+        Err(reason) => return fail_after_journal(reason, backup),
+    }
+    if let Err(err) = replace_file(&canon, &new_bytes) {
+        return fail_after_journal(map_write_error(err), backup);
+    }
+    let mut journal_err = None;
     if let Some(bk) = backup.as_mut() {
         bk.written_files += 1;
+        if let Err(e) = bk.record_outcome(rel_str, true) {
+            journal_err = Some(format!("Failed to update undo backup journal: {e}"));
+        }
     }
-    Ok(Some(ReplacedFile {
-        file_path: target.file_path.clone(),
-        canonical_path: canon,
-        relative_path: rel_str.to_owned(),
-        matches_replaced: count,
-    }))
+    DiskStep::Replaced {
+        file: ReplacedFile {
+            file_path: target.file_path.clone(),
+            canonical_path: canon,
+            relative_path: rel_str.to_owned(),
+            matches_replaced: count,
+        },
+        journal_err,
+    }
 }
 
 pub fn apply_replace_with_progress(
@@ -951,6 +1508,7 @@ pub fn apply_replace_with_progress(
         Ok(c) => c,
         Err(err) => return ReplaceSummary { error: Some(err), ..summary },
     };
+    let template = compiled.parse_replacement(options.replacement);
     let Some(canon_wt) = fs::canonicalize(options.worktree).ok().filter(|p| p.is_dir()) else {
         return ReplaceSummary { error: Some("Worktree path not found".into()), ..summary };
     };
@@ -975,15 +1533,22 @@ pub fn apply_replace_with_progress(
             ..Default::default()
         },
     };
+    let _batch_lease =
+        options.backup_dir.and_then(|dir| BatchUseGuard::try_acquire(&dir.join(&batch_id)));
     let mut active_backup = options.backup_dir.map(|dir| ActiveBackup {
         batch_dir: dir.join(&batch_id),
         header_event: &header,
         started: false,
         next_blob_idx: 0,
         written_files: 0,
+        journal_writes: 0,
+        #[cfg(test)]
+        fail_journal_write_at: options.fail_journal_write_at,
     });
 
     let total_files = targets.len();
+    let mut processed = 0usize;
+    let mut journal_failed = false;
     for (idx, target) in targets.iter().enumerate() {
         if options.cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             summary.cancelled = true;
@@ -991,6 +1556,7 @@ pub fn apply_replace_with_progress(
         }
         let rel_fb = relative_display(&target.file_path, options.worktree, &canon_wt);
         on_progress(ReplaceProgress { done_files: idx, total_files, current_file: rel_fb.clone() });
+        processed = idx + 1;
         let skip = |rel: String, reason: SkipReason| SkippedFile {
             file_path: target.file_path.clone(),
             relative_path: rel,
@@ -1016,29 +1582,50 @@ pub fn apply_replace_with_progress(
             &rel_path,
             &rel_str,
             &compiled,
+            &template,
             options,
             &mut active_backup,
         ) {
-            Ok(Some(rep)) => {
-                summary.total_matches_replaced += rep.matches_replaced;
-                summary.replaced_files.push(rep);
+            DiskStep::Noop => {}
+            DiskStep::Replaced { file, journal_err } => {
+                summary.total_matches_replaced += file.matches_replaced;
+                summary.replaced_files.push(file);
+                if let Some(err) = journal_err {
+                    summary.error = Some(err);
+                    journal_failed = true;
+                    break;
+                }
             }
-            Ok(None) => {}
-            Err(reason) => summary.skipped_files.push(skip(rel_str, reason)),
+            DiskStep::Skipped { reason, journal_err } => {
+                summary.skipped_files.push(skip(rel_str, reason));
+                if let Some(err) = journal_err {
+                    summary.error = Some(err);
+                    journal_failed = true;
+                    break;
+                }
+            }
+            DiskStep::JournalAborted(err) => {
+                summary.error = Some(err);
+                journal_failed = true;
+                break;
+            }
         }
     }
     on_progress(ReplaceProgress {
-        done_files: total_files,
+        done_files: if summary.cancelled || journal_failed { processed } else { total_files },
         total_files,
         current_file: String::new(),
     });
 
-    if let (Some(backup_root), Some(bk)) = (options.backup_dir, active_backup)
+    if let (Some(backup_root), Some(mut bk)) = (options.backup_dir, active_backup)
         && bk.started
     {
         if bk.written_files == 0 {
             let _ = fs::remove_dir_all(&bk.batch_dir);
         } else {
+            if !journal_failed && let Err(e) = bk.append(&BatchEvent::ReplaceComplete) {
+                summary.error = Some(format!("Failed to finalize undo backup journal: {e}"));
+            }
             summary.backup_id = Some(batch_id.clone());
             prune_replace_backups(backup_root, Some(&batch_id));
         }
@@ -1057,6 +1644,7 @@ pub fn list_replace_backups(backup_dir: &Path, worktree: &Path) -> Vec<ReplaceBa
         let name = entry.file_name().to_string_lossy().into_owned();
         let bdir = backup_dir.join(&name);
         if is_tempest_batch_id(&name)
+            && let Some(_guard) = BatchUseGuard::try_acquire(&bdir)
             && ensure_private_dir(&bdir, false).is_ok()
             && let Ok(m) = load_batch(&bdir, &name)
             && !m.files.is_empty()
@@ -1071,12 +1659,32 @@ pub fn list_replace_backups(backup_dir: &Path, worktree: &Path) -> Vec<ReplaceBa
     out
 }
 
+fn resolve_undo_target(
+    worktree: &Path,
+    canon_wt: &Path,
+    rel: &Path,
+) -> Result<PathBuf, SkipReason> {
+    let target_path = worktree.join(rel);
+    let (canon, resolved_rel) =
+        resolve_contained_path(worktree, canon_wt, &target_path).map_err(|r| match r {
+            SkipReason::FileChangedSinceSearch => SkipReason::ChangedSinceReplace,
+            other => other,
+        })?;
+    if resolved_rel != rel {
+        return Err(SkipReason::OutsideWorktree);
+    }
+    Ok(canon)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn undo_one_disk_file(
     file: &ReplaceBackupFile,
     batch_dir: &Path,
+    worktree: &Path,
     canon_wt: &Path,
     dirty_paths: &HashSet<PathBuf>,
     abort_editor: Option<&(dyn Fn(&Path) -> bool + Send + Sync)>,
+    #[cfg(test)] before_write_hook: Option<&dyn Fn(&Path)>,
 ) -> Result<Option<PathBuf>, SkipReason> {
     let rel = Path::new(&file.relative_path);
     if !is_safe_relative_path(rel) {
@@ -1088,24 +1696,7 @@ fn undo_one_disk_file(
     if !is_valid_blob_name(&file.backup_blob) {
         return Err(SkipReason::BackupMissingOrCorrupt);
     }
-    let target_path = canon_wt.join(rel);
-    let meta = match fs::symlink_metadata(&target_path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            return Err(SkipReason::ChangedSinceReplace);
-        }
-        Err(e) => return Err(SkipReason::IoError(e.to_string())),
-    };
-    if meta.file_type().is_symlink() {
-        return Err(SkipReason::SymlinkOutsideWorktree);
-    }
-    if !meta.is_file() {
-        return Err(SkipReason::NotARegularFile);
-    }
-    let canon = fs::canonicalize(&target_path).map_err(|e| SkipReason::IoError(e.to_string()))?;
-    if canon != target_path {
-        return Err(SkipReason::OutsideWorktree);
-    }
+    let canon = resolve_undo_target(worktree, canon_wt, rel)?;
     if dirty_paths.contains(&canon) {
         return Err(SkipReason::OpenEditorUnsaved);
     }
@@ -1126,14 +1717,24 @@ fn undo_one_disk_file(
         .flatten()
         .filter(|b| sha256_hex(b) == file.original_sha256)
         .ok_or(SkipReason::BackupMissingOrCorrupt)?;
+
+    #[cfg(test)]
+    if let Some(hook) = before_write_hook {
+        hook(&canon);
+    }
+
     if abort_editor.is_some_and(|f| f(&canon)) {
         return Err(SkipReason::EditorBecameDirty);
     }
-    if read_regular_file_bounded(&canon, MAX_REPLACE_FILE_BYTES)? != current {
+    let final_canon = resolve_undo_target(worktree, canon_wt, rel)?;
+    if final_canon != canon {
+        return Err(SkipReason::OutsideWorktree);
+    }
+    if read_regular_file_bounded(&final_canon, MAX_REPLACE_FILE_BYTES)? != current {
         return Err(SkipReason::ChangedSinceReplace);
     }
-    replace_file(&canon, &orig).map_err(map_write_error)?;
-    Ok(Some(canon))
+    replace_file(&final_canon, &orig).map_err(map_write_error)?;
+    Ok(Some(final_canon))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1146,6 +1747,30 @@ pub fn undo_replace_batch(
     cancel: Option<&AtomicBool>,
     on_progress: &mut dyn FnMut(ReplaceProgress),
 ) -> UndoSummary {
+    undo_replace_batch_inner(
+        backup_dir,
+        batch_id,
+        worktree,
+        dirty_paths,
+        abort_editor,
+        cancel,
+        on_progress,
+        #[cfg(test)]
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn undo_replace_batch_inner(
+    backup_dir: &Path,
+    batch_id: &str,
+    worktree: &Path,
+    dirty_paths: &HashSet<PathBuf>,
+    abort_editor: Option<&(dyn Fn(&Path) -> bool + Send + Sync)>,
+    cancel: Option<&AtomicBool>,
+    on_progress: &mut dyn FnMut(ReplaceProgress),
+    #[cfg(test)] before_write_hook: Option<&dyn Fn(&Path)>,
+) -> UndoSummary {
     let fail = |msg: String| UndoSummary { error: Some(msg), ..Default::default() };
     if !is_tempest_batch_id(batch_id) {
         return fail("Invalid replace backup identifier".into());
@@ -1157,6 +1782,9 @@ pub fn undo_replace_batch(
         return fail(format!("Replace backup directory invalid: {r}"));
     }
     let batch_dir = backup_dir.join(batch_id);
+    let Some(_lease) = BatchUseGuard::try_acquire(&batch_dir) else {
+        return fail("Replace backup is no longer available".into());
+    };
     if ensure_private_dir(&batch_dir, false).is_err() {
         return fail("Replace backup not found".into());
     }
@@ -1177,6 +1805,7 @@ pub fn undo_replace_batch(
         .cloned()
         .collect();
     let (mut summary, total_files) = (UndoSummary::default(), pending.len());
+    let mut processed = 0usize;
     for (idx, file) in pending.iter().enumerate() {
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             summary.cancelled = true;
@@ -1187,7 +1816,17 @@ pub fn undo_replace_batch(
             total_files,
             current_file: file.relative_path.clone(),
         });
-        match undo_one_disk_file(file, &batch_dir, &canon_wt, dirty_paths, abort_editor) {
+        processed = idx + 1;
+        match undo_one_disk_file(
+            file,
+            &batch_dir,
+            worktree,
+            &canon_wt,
+            dirty_paths,
+            abort_editor,
+            #[cfg(test)]
+            before_write_hook,
+        ) {
             Ok(restored) => {
                 manifest.restored_paths.insert(file.relative_path.clone());
                 if let Some(canon) = restored {
@@ -1206,7 +1845,7 @@ pub fn undo_replace_batch(
         }
     }
     on_progress(ReplaceProgress {
-        done_files: total_files,
+        done_files: if summary.cancelled { processed } else { total_files },
         total_files,
         current_file: String::new(),
     });
@@ -1223,6 +1862,14 @@ pub fn undo_replace_batch(
         summary.error = Some(format!("Failed to update undo backup status: {e}"));
     }
     summary
+}
+
+fn try_remove_batch_dir(bdir: &Path) -> bool {
+    let Some(_prune_guard) = BatchPruneGuard::try_acquire(bdir) else {
+        return false;
+    };
+    let _ = fs::remove_dir_all(bdir);
+    true
 }
 
 fn prune_replace_backups(backup_dir: &Path, keep_id: Option<&str>) {
@@ -1243,7 +1890,7 @@ fn prune_replace_backups(backup_dir: &Path, keep_id: Option<&str>) {
         }
         let Ok(m) = load_batch(&bdir, &name) else { continue };
         if now_ms.saturating_sub(m.created_at_ms) > max_age_ms {
-            let _ = fs::remove_dir_all(&bdir);
+            try_remove_batch_dir(&bdir);
         } else {
             kept.push((m.created_at_ms, name));
         }
@@ -1251,7 +1898,7 @@ fn prune_replace_backups(backup_dir: &Path, keep_id: Option<&str>) {
     kept.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
     let keep_n = REPLACE_BACKUP_MAX_COUNT.saturating_sub(usize::from(keep_id.is_some()));
     for (_, name) in kept.into_iter().skip(keep_n) {
-        let _ = fs::remove_dir_all(backup_dir.join(&name));
+        try_remove_batch_dir(&backup_dir.join(&name));
     }
 }
 
@@ -1299,6 +1946,10 @@ fn resolve_contained_path(
     canon_wt: &Path,
     path: &Path,
 ) -> Result<(PathBuf, PathBuf), SkipReason> {
+    let current_wt = fs::canonicalize(worktree).map_err(|_| SkipReason::OutsideWorktree)?;
+    if current_wt != canon_wt {
+        return Err(SkipReason::OutsideWorktree);
+    }
     let meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -1307,6 +1958,7 @@ fn resolve_contained_path(
         Err(e) => return Err(SkipReason::IoError(e.to_string())),
     };
     let is_symlink = meta.file_type().is_symlink();
+    let has_sym = is_symlink || has_symlink_inside(worktree, canon_wt, path);
     let canon = match fs::canonicalize(path) {
         Ok(c) => c,
         Err(e) if is_symlink && e.kind() == io::ErrorKind::NotFound => {
@@ -1315,13 +1967,16 @@ fn resolve_contained_path(
         Err(e) => return Err(SkipReason::IoError(e.to_string())),
     };
     let Ok(rel) = canon.strip_prefix(canon_wt).map(Path::to_path_buf) else {
-        return Err(if is_symlink || has_symlink_inside(worktree, canon_wt, path) {
+        return Err(if has_sym {
             SkipReason::SymlinkOutsideWorktree
         } else {
             SkipReason::OutsideWorktree
         });
     };
-    if !is_safe_relative_path(&rel) {
+    if has_sym {
+        return Err(SkipReason::Symlink);
+    }
+    if !is_safe_relative_path(&rel) || !meta.is_file() {
         return Err(SkipReason::NotARegularFile);
     }
     if is_protected_vcs_relative(&rel) {
@@ -1420,13 +2075,9 @@ fn ensure_private_dir(dir: &Path, create: bool) -> Result<(), String> {
     Ok(())
 }
 
-fn write_private_file(path: &Path, bytes: &[u8], append: bool) -> io::Result<()> {
+fn write_private_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut opts = OpenOptions::new();
-    if append {
-        opts.create(true).append(true);
-    } else {
-        opts.write(true).create_new(true);
-    }
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
@@ -1435,18 +2086,12 @@ fn write_private_file(path: &Path, bytes: &[u8], append: bool) -> io::Result<()>
     let mut file = opts.open(path)?;
     let res = file.write_all(bytes).and_then(|()| file.sync_all());
     drop(file);
-    if res.is_err() && !append {
+    if res.is_err() {
         let _ = fs::remove_file(path);
     }
     res?;
-    #[cfg(unix)]
     if let Some(parent) = path.parent() {
-        let dir = fs::File::open(parent)?;
-        if let Err(err) = dir.sync_all()
-            && !matches!(err.raw_os_error(), Some(libc::EINVAL | libc::ENOTSUP))
-        {
-            return Err(err);
-        }
+        sync_dir(parent)?;
     }
     Ok(())
 }
@@ -1485,8 +2130,7 @@ mod tests {
     fn target_all(path: &Path, rel: &str, query: &Query, bytes: &[u8]) -> FileReplaceTarget {
         let c = CompiledQuery::compile(query).unwrap();
         let (decoded, _) = decode_text(bytes).unwrap();
-        let lines = split_lines(&decoded)
-            .into_iter()
+        let lines = lines_with_endings(&decoded)
             .enumerate()
             .filter_map(|(i, (t, _))| {
                 let subs: Vec<_> = c.find_bounded(t, 100).0.into_iter().enumerate().collect();
@@ -1521,6 +2165,7 @@ mod tests {
             should_abort_for_editor: None,
             max_file_bytes: MAX_REPLACE_FILE_BYTES,
             before_write_hook: None,
+            fail_journal_write_at: None,
         };
         apply_replace_with_progress(targets, &o, &mut |_| {})
     }
@@ -1603,15 +2248,10 @@ mod tests {
             submatches: vec![(0, (0, 3)), (1, (4, 7)), (2, (8, 11))],
         };
         let c = CompiledQuery::compile(&q("foo", false)).unwrap();
+        let rep50 = "x".repeat(50);
+        let t50 = c.parse_replacement(&rep50);
         assert_eq!(
-            replace_decoded_bounded(
-                "foo foo foo",
-                &c,
-                &"x".repeat(50),
-                &[lt],
-                TextEncoding::Utf8,
-                64
-            ),
+            replace_decoded_bounded("foo foo foo", &c, &t50, &[lt], TextEncoding::Utf8, 64),
             Err(SkipReason::TooLarge)
         );
     }
@@ -1656,6 +2296,7 @@ mod tests {
             should_abort_for_editor: None,
             max_file_bytes: MAX_REPLACE_FILE_BYTES,
             before_write_hook: Some(&hook),
+            fail_journal_write_at: None,
         };
         let s = apply_replace_with_progress(&targets, &o, &mut |_| {});
         assert_eq!(s.replaced_files.len(), 1);
@@ -1679,17 +2320,25 @@ mod tests {
         std::os::unix::fs::symlink(wt.join("missing.txt"), &dangling).unwrap();
         fs::write(&git_f, "foo\n").unwrap();
 
-        let (a, b, link) = (wt.join("a.txt"), wt.join("b.txt"), wt.join("alias.txt"));
+        let (a, b, link, internal) =
+            (wt.join("a.txt"), wt.join("b.txt"), wt.join("alias.txt"), wt.join("in_link.txt"));
         fs::write(&a, "foo\n").unwrap();
         fs::write(&b, "foo\n").unwrap();
         std::os::unix::fs::symlink(&a, &link).unwrap();
+        std::os::unix::fs::symlink(&a, &internal).unwrap();
         let query = q("foo", false);
         let alias_t = target_all(&link, "a.txt", &query, b"foo\n");
         fs::remove_file(&link).unwrap();
         std::os::unix::fs::symlink(&b, &link).unwrap();
 
-        let targets =
-            [dummy(out_link), dummy(dangling), dummy(outside.clone()), dummy(git_f), alias_t];
+        let targets = [
+            dummy(out_link),
+            dummy(dangling),
+            dummy(outside.clone()),
+            dummy(git_f),
+            alias_t,
+            dummy(internal),
+        ];
         let s = run_rep(&wt, &query, "bar", &targets, None);
         let reasons: Vec<_> = s.skipped_files.iter().map(|x| x.reason.clone()).collect();
         assert_eq!(
@@ -1699,10 +2348,12 @@ mod tests {
                 SkipReason::DanglingSymlink,
                 SkipReason::OutsideWorktree,
                 SkipReason::ProtectedVcsPath,
-                SkipReason::FileChangedSinceSearch,
+                SkipReason::Symlink,
+                SkipReason::Symlink,
             ]
         );
         assert_eq!(fs::read_to_string(&outside).unwrap(), "foo\n");
+        assert_eq!(fs::read_to_string(&a).unwrap(), "foo\n");
         assert_eq!(fs::read_to_string(&b).unwrap(), "foo\n");
     }
 
@@ -1839,7 +2490,303 @@ mod tests {
             should_abort_for_editor: None,
             max_file_bytes: MAX_REPLACE_FILE_BYTES,
             before_write_hook: None,
+            fail_journal_write_at: None,
         };
         assert!(apply_replace_with_progress(&t2, &co, &mut |_| {}).cancelled);
+    }
+
+    #[test]
+    fn undo_skips_file_that_replace_skipped_even_when_disk_matches_after_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let (wt, backups) = (dir.path().join("wt"), dir.path().join("backups"));
+        fs::create_dir_all(&wt).unwrap();
+        let (fa, fb) = (wt.join("a.txt"), wt.join("b.txt"));
+        fs::write(&fa, "foo 1\n").unwrap();
+        fs::write(&fb, "foo 2\n").unwrap();
+        let query = q("foo", false);
+        let targets = [
+            target_all(&fa, "a.txt", &query, b"foo 1\n"),
+            target_all(&fb, "b.txt", &query, b"foo 2\n"),
+        ];
+        let fb_canon = fs::canonicalize(&fb).unwrap();
+        let hook = |p: &Path| {
+            if p == fb_canon {
+                // Another editor independently saves the exact proposed after-text before write.
+                fs::write(p, "bar 2\n").unwrap();
+            }
+        };
+        let opts = ReplaceOptions {
+            worktree: &wt,
+            query: &query,
+            replacement: "bar",
+            backup_dir: Some(&backups),
+            cancel: None,
+            should_abort_for_editor: None,
+            max_file_bytes: MAX_REPLACE_FILE_BYTES,
+            before_write_hook: Some(&hook),
+            fail_journal_write_at: None,
+        };
+        let s = apply_replace_with_progress(&targets, &opts, &mut |_| {});
+        assert_eq!(s.replaced_files.len(), 1);
+        assert_eq!(s.skipped_files.len(), 1);
+        assert_eq!(s.skipped_files[0].reason, SkipReason::FileChangedSinceSearch);
+        let bid = s.backup_id.unwrap();
+
+        let u = undo_replace_batch(&backups, &bid, &wt, &HashSet::new(), None, None, &mut |_| {});
+        assert_eq!(u.restored_files.len(), 1);
+        assert!(u.skipped_files.is_empty());
+        assert_eq!(fs::read_to_string(&fa).unwrap(), "foo 1\n");
+        // B was skipped by Replace; Undo MUST NOT overwrite the independent save.
+        assert_eq!(fs::read_to_string(&fb).unwrap(), "bar 2\n");
+    }
+
+    #[test]
+    fn prune_defers_deleting_batch_with_active_undo_lease() {
+        let dir = tempfile::tempdir().unwrap();
+        let (wt, backups) = (dir.path().join("wt"), dir.path().join("backups"));
+        fs::create_dir_all(&wt).unwrap();
+        ensure_private_dir(&backups, true).unwrap();
+        let (now, wt_s) =
+            (now_unix_ms(), fs::canonicalize(&wt).unwrap().to_string_lossy().into_owned());
+        let mut ids = Vec::new();
+        for i in 0..22u64 {
+            let ts = now - (22 - i) * 1000;
+            let id = format!("{ts}-{i:08x}");
+            let bd = backups.join(&id);
+            ensure_private_dir(&bd, true).unwrap();
+            let m = ReplaceBackupManifest {
+                id: id.clone(),
+                worktree: wt_s.clone(),
+                created_at_ms: ts,
+                ..Default::default()
+            };
+            append_batch_event(&bd, &BatchEvent::Header { manifest: m }).unwrap();
+            append_batch_event(
+                &bd,
+                &BatchEvent::File {
+                    file: ReplaceBackupFile {
+                        relative_path: "a.txt".into(),
+                        backup_blob: "0.orig".into(),
+                        original_sha256: "x".into(),
+                        after_sha256: "y".into(),
+                        matches_replaced: 1,
+                    },
+                },
+            )
+            .unwrap();
+            ids.push(id);
+        }
+        let oldest = backups.join(&ids[0]);
+        let lease = BatchUseGuard::try_acquire(&oldest).unwrap();
+        prune_replace_backups(&backups, Some(&ids[21]));
+        assert!(oldest.exists(), "active batch must survive cross-window prune");
+        drop(lease);
+        prune_replace_backups(&backups, Some(&ids[21]));
+        assert!(!oldest.exists(), "batch should prune once active lease drops");
+    }
+
+    #[test]
+    fn undo_revalidates_parent_containment_before_final_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let (wt, backups, outside_dir) =
+            (dir.path().join("wt"), dir.path().join("backups"), dir.path().join("outside_sub"));
+        fs::create_dir_all(wt.join("sub")).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+        let target = wt.join("sub/a.txt");
+        fs::write(&target, "foo\n").unwrap();
+        let query = q("foo", false);
+        let t = [target_all(&target, "sub/a.txt", &query, b"foo\n")];
+        let bid = run_rep(&wt, &query, "bar", &t, Some(&backups)).backup_id.unwrap();
+        let outside_file = outside_dir.join("a.txt");
+        fs::write(&outside_file, "bar\n").unwrap();
+
+        let hook = |_: &Path| {
+            // Replace parent directory with a symlink pointing outside the worktree after backup read.
+            fs::remove_dir_all(wt.join("sub")).unwrap();
+            std::os::unix::fs::symlink(&outside_dir, wt.join("sub")).unwrap();
+        };
+        let u = undo_replace_batch_inner(
+            &backups,
+            &bid,
+            &wt,
+            &HashSet::new(),
+            None,
+            None,
+            &mut |_| {},
+            Some(&hook),
+        );
+        assert!(u.restored_files.is_empty());
+        assert_eq!(u.skipped_files.len(), 1);
+        assert_eq!(u.skipped_files[0].reason, SkipReason::SymlinkOutsideWorktree);
+        assert_eq!(fs::read_to_string(&outside_file).unwrap(), "bar\n");
+    }
+
+    #[test]
+    fn long_line_per_occurrence_preview_and_selective_second_row_replace() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("long.txt");
+        let filler = "x".repeat(5_120);
+        let line = format!("item1 {filler} item2\n");
+        fs::write(&path, &line).unwrap();
+        let query = q("item([0-9])", true);
+        let found = search_with_snapshots(
+            dir.path(),
+            &query,
+            &PathResolver::default(),
+            &HashMap::new(),
+            &AtomicBool::new(false),
+        );
+        assert_eq!(found.files.len(), 1);
+        let sl = &found.files[0].lines[0];
+        assert!(sl.line_truncated);
+        assert_eq!(sl.submatches.len(), 2);
+        assert_eq!(sl.occurrences.len(), 2);
+
+        let compiled = CompiledQuery::compile(&query).unwrap();
+        let tmpl = compiled.parse_replacement("[$1]");
+        let (p0, r0) = compiled.preview_occurrence(&sl.occurrences[0], true, &tmpl).unwrap();
+        let (p1, r1) = compiled.preview_occurrence(&sl.occurrences[1], true, &tmpl).unwrap();
+        assert_eq!(&p0[r0.0..r0.1], "[1]");
+        assert_eq!(&p1[r1.0..r1.1], "[2]");
+
+        // Apply ONLY the second row (index 1) and verify item1 stays intact while item2 -> [2].
+        let target = FileReplaceTarget {
+            file_path: path.clone(),
+            expected_relative_path: Some(PathBuf::from("long.txt")),
+            expected_sha256: found.files[0].sha256.clone(),
+            lines: vec![LineReplaceTarget {
+                line_number: 1,
+                expected_line_text: None,
+                submatches: vec![(1, sl.submatches[1])],
+            }],
+        };
+        let s = run_rep(dir.path(), &query, "[$1]", &[target], None);
+        assert_eq!(s.replaced_files.len(), 1);
+        assert_eq!(fs::read_to_string(&path).unwrap(), format!("item1 {filler} [2]\n"));
+    }
+
+    #[test]
+    fn streaming_regex_template_bounds_memory_and_matches_regex_expand() {
+        // Parity check against regex::Captures::expand across tricky syntax.
+        let rq = q(r"(?P<word>[a-z]+)_(\d+)", true);
+        let c = CompiledQuery::compile(&rq).unwrap();
+        let caps = c.regex.captures("hello_42").unwrap();
+        for pat in [
+            "$0-$1-$2-${word}-${2}-$$-$$1-${}-${missing}-${a-b}-$!-$1a-$99-${unclosed",
+            "prefix ${word} suffix",
+            "$",
+            "$$$",
+        ] {
+            let mut expected = String::new();
+            caps.expand(pat, &mut expected);
+            let tmpl = c.parse_replacement(pat);
+            let mut actual = String::new();
+            let mut enc = 0u64;
+            tmpl.expand_into_bounded(&caps, TextEncoding::Utf8, 1024, &mut actual, &mut enc)
+                .unwrap();
+            assert_eq!(actual, expected, "mismatch for pattern {pat:?}");
+        }
+
+        // 128 KiB capture repeated 8,192 times (~1 GiB if expanded eagerly) must fail fast
+        // with TooLarge on Replace and stay bounded in Preview.
+        let big = "a".repeat(128 * 1024);
+        let q_big = q("(a+)", true);
+        let c_big = CompiledQuery::compile(&q_big).unwrap();
+        let huge_repl = "$1".repeat(8_192);
+        let tmpl = c_big.parse_replacement(&huge_repl);
+        let lt = LineReplaceTarget {
+            line_number: 1,
+            expected_line_text: None,
+            submatches: vec![(0, (0, big.len()))],
+        };
+        assert_eq!(
+            replace_decoded_bounded(
+                &big,
+                &c_big,
+                &tmpl,
+                &[lt],
+                TextEncoding::Utf8,
+                MAX_REPLACE_FILE_BYTES
+            ),
+            Err(SkipReason::TooLarge)
+        );
+        let (preview, _) = c_big.preview_line_all(&big, &[0], &tmpl, 10);
+        assert!(preview.len() <= MAX_STORED_LINE_BYTES + MAX_PREVIEW_LINE_BYTES * 4);
+
+        // Malformed `${` template must parse in linear time without quadratic scanning.
+        let malformed = "${".repeat(50_000);
+        let parsed = c_big.parse_replacement(&malformed);
+        assert!(!parsed.parts.is_empty());
+    }
+
+    #[test]
+    fn torn_journal_append_stops_later_writes_and_corrupt_interior_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let (wt, backups) = (dir.path().join("wt"), dir.path().join("backups"));
+        fs::create_dir_all(&wt).unwrap();
+        let (fa, fb) = (wt.join("a.txt"), wt.join("b.txt"));
+        fs::write(&fa, "foo 1\n").unwrap();
+        fs::write(&fb, "foo 2\n").unwrap();
+        let query = q("foo", false);
+        let targets = [
+            target_all(&fa, "a.txt", &query, b"foo 1\n"),
+            target_all(&fb, "b.txt", &query, b"foo 2\n"),
+        ];
+        // Journal write 0 = Header, 1 = File(a), 2 = Outcome(a) -> fail at 2 (short write)!
+        let opts = ReplaceOptions {
+            worktree: &wt,
+            query: &query,
+            replacement: "bar",
+            backup_dir: Some(&backups),
+            cancel: None,
+            should_abort_for_editor: None,
+            max_file_bytes: MAX_REPLACE_FILE_BYTES,
+            before_write_hook: None,
+            fail_journal_write_at: Some(2),
+        };
+        let s = apply_replace_with_progress(&targets, &opts, &mut |_| {});
+        assert!(s.error.is_some());
+        assert_eq!(s.replaced_files.len(), 1);
+        assert_eq!(fs::read_to_string(&fa).unwrap(), "bar 1\n");
+        assert_eq!(fs::read_to_string(&fb).unwrap(), "foo 2\n", "later target must not be written");
+        let bid = s.backup_id.unwrap();
+
+        // Simulate a torn trailing line without newline and verify Undo still repairs & restores A.
+        let jpath = backups.join(&bid).join("batch.jsonl");
+        let mut f = OpenOptions::new().append(true).open(&jpath).unwrap();
+        f.write_all(b"{\"kind\":\"Outcome\",\"partial").unwrap();
+        drop(f);
+        let u = undo_replace_batch(&backups, &bid, &wt, &HashSet::new(), None, None, &mut |_| {});
+        assert!(u.error.is_none(), "unexpected undo error: {:?}", u.error);
+        assert_eq!(u.restored_files.len(), 1);
+        assert_eq!(fs::read_to_string(&fa).unwrap(), "foo 1\n");
+
+        // Corrupt interior record (terminated with newline) must fail loudly rather than skip.
+        let mut raw = fs::read(&jpath).unwrap();
+        let nl = raw.iter().position(|&b| b == b'\n').unwrap();
+        raw.splice(nl + 1..nl + 1, b"{corrupt_interior}\n".iter().copied());
+        fs::write(&jpath, raw).unwrap();
+        assert!(load_batch(&backups.join(&bid), &bid).is_err());
+    }
+
+    #[test]
+    fn oversized_ripgrep_event_recovers_file_and_newline_dense_iterates_lazily() {
+        let dir = tempfile::tempdir().unwrap();
+        let big_line_file = dir.path().join("minified.js");
+        let content = format!("{}needle_token{}\n", "a".repeat(300_000), "b".repeat(300_000));
+        fs::write(&big_line_file, &content).unwrap();
+        let found = search_with_snapshots(
+            dir.path(),
+            &q("needle_token", false),
+            &PathResolver::default(),
+            &HashMap::new(),
+            &AtomicBool::new(false),
+        );
+        assert_eq!(found.files.len(), 1);
+        assert_eq!(found.files[0].relative_path, "minified.js");
+        assert_eq!(found.files[0].lines[0].occurrences.len(), 1);
+
+        let dense = "\n".repeat(100_000);
+        assert_eq!(lines_with_endings(&dense).count(), 100_000);
     }
 }

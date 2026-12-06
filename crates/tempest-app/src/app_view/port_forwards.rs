@@ -2836,7 +2836,10 @@ mod tests {
         let (wt_a, wt_b) = view.update_in(cx, |app, window, cx| {
             let (wt_a, wt_b) = app.core.update(cx, |core, _| {
                 core.port_forward_backend = Arc::new(backend.clone());
-                core.port_forward_grace = Duration::from_millis(50);
+                // Long: the test moves time on itself (step 9). The grace period
+                // starts when the closed tab is synced, so a short one could run
+                // out on a busy machine before the test's first tick.
+                core.port_forward_grace = Duration::from_secs(60);
                 core.machines.push(connected_machine("box-a", "me@box-a"));
                 core.machines.push(connected_machine("box-b", "me@box-b"));
                 let wt_a = core.host_folders.add("box-a", "/srv/app-a").unwrap();
@@ -3076,7 +3079,7 @@ mod tests {
                 core.tick_port_forwards(t_now, cx);
                 assert!(core.port_forwards.find(&wt_a, 5173).is_some());
                 // Second tick past grace period reaps it.
-                core.tick_port_forwards(t_now + Duration::from_secs(1), cx);
+                core.tick_port_forwards(t_now + Duration::from_secs(61), cx);
             });
         });
         eventually(cx, "grace period expiry stops and removes unused forward", |cx| {

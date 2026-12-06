@@ -31,7 +31,39 @@ pub(super) fn eventually(
     }
 }
 
+/// Closes every window of a test's app when dropped, so that what is in
+/// them is dropped too. GPUI's test harness ends a test with `App::quit`,
+/// which the test platform ignores: without this a test's windows, their
+/// views and every terminal in them (a shell on a PTY of its own) lived
+/// until the test process exited, and a full run held hundreds of PTYs,
+/// enough to run the machine out of them (`kern.tty.ptmx_max`). Skipped
+/// when the test is panicking, since a second panic would abort the run.
+pub(crate) struct ClosesWindows(TestAppContext);
+
+impl ClosesWindows {
+    pub(crate) fn new(cx: &TestAppContext) -> Self {
+        ClosesWindows(cx.clone())
+    }
+}
+
+impl Drop for ClosesWindows {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            return;
+        }
+        let cx = &mut self.0;
+        for window in cx.windows() {
+            cx.update(|app| {
+                let _ = window.update(app, |_, window, _| window.remove_window());
+            });
+        }
+        cx.run_until_parked();
+    }
+}
+
 pub(crate) struct Scratch {
+    /// First, so the windows are closed before the directory goes.
+    pub _windows: ClosesWindows,
     /// Holds everything; removed when dropped.
     pub _dir: tempfile::TempDir,
     pub config: PathBuf,
@@ -115,7 +147,8 @@ fn app_on_repo_with_root(
     });
     view.update_in(cx, |app, window, cx| app.select_worktree(&worktree, window, cx));
     cx.run_until_parked();
-    (Scratch { _dir: dir, config, repo, worktree }, view, cx)
+    let _windows = ClosesWindows::new(cx);
+    (Scratch { _windows, _dir: dir, config, repo, worktree }, view, cx)
 }
 
 /// Add a second git worktree (`branch_name`) to `scratch.repo`, reload the app's

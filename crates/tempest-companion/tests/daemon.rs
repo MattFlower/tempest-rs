@@ -21,7 +21,7 @@ use tempest_control::service::{Caller, Control};
 use tempest_control::types::{AgentKind, LaunchAgentParams, SendMessageParams};
 use tempest_core::companion::Files;
 use tempest_core::config::Paths;
-use tempest_hc::{HcClient, find_hc, labels};
+use tempest_hc::{HcClient, ScratchCore, find_hc, labels};
 use tokio_tungstenite::tungstenite::protocol::Message;
 
 use common::{Daemon, Phone, Socket};
@@ -51,6 +51,7 @@ done
 struct Scratch {
     socket: PathBuf,
     client: HcClient,
+    _core: ScratchCore,
     dir: tempfile::TempDir,
 }
 
@@ -59,24 +60,9 @@ impl Scratch {
         let hc = find_hc(&std::env::var("PATH").unwrap_or_default())?;
         let dir = tempfile::Builder::new().prefix("tq").tempdir_in("/tmp").unwrap();
         let session = format!("tq-{}", std::process::id());
-        let socket = dir.path().join("herdr-core").join(&session).join(format!("{session}.sock"));
-        let started = std::process::Command::new(&hc)
-            .args(["server", "start"])
-            .env("HC_SESSION", &session)
-            .env("XDG_STATE_HOME", dir.path())
-            .env_remove("XDG_RUNTIME_DIR")
-            .env_remove("HC_SOCKET")
-            .output()
-            .unwrap();
-        assert!(started.status.success(), "{}", String::from_utf8_lossy(&started.stderr));
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let client = loop {
-            match HcClient::connect_socket(&socket) {
-                Ok(client) => break client,
-                Err(error) => assert!(Instant::now() < deadline, "{error}"),
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        };
+        let core = ScratchCore::start(&hc, &session, dir.path()).unwrap();
+        let socket = core.socket();
+        let client = core.connect().unwrap();
         let data = dir.path().join("data");
         std::fs::create_dir_all(&data).unwrap();
         let agent = dir.path().join("fake-agent");
@@ -103,7 +89,7 @@ impl Scratch {
             "-m",
             "first",
         ]);
-        let scratch = Scratch { socket, client, dir };
+        let scratch = Scratch { socket, client, _core: core, dir };
         scratch.control().manager().add_repo(&scratch.repo()).unwrap();
         Some(scratch)
     }
@@ -125,12 +111,6 @@ impl Scratch {
     fn address_of(&self, agent: &str) -> String {
         let wanted = BTreeMap::from([(labels::TERMINAL.to_owned(), agent.to_owned())]);
         self.client.list_all(&wanted).unwrap().remove(0).address
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = self.client.stop_server();
     }
 }
 

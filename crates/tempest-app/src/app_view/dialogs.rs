@@ -7908,7 +7908,11 @@ exit 1
         let standin = root.join("standin-claude.sh");
         std::fs::write(
             &standin,
-            format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n", captured.display()),
+            // Written whole, then moved in place: the test reads it once it exists.
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{0}.part' && mv '{0}.part' '{0}'\n",
+                captured.display()
+            ),
         )
         .unwrap();
         std::fs::set_permissions(&standin, std::fs::Permissions::from_mode(0o755)).unwrap();

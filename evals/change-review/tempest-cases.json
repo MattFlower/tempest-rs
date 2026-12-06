@@ -1,0 +1,43 @@
+{
+  "role": "change-review",
+  "version": 1,
+  "notes": "Merged Tempest pull requests, for seeing how much Change Review shows on this repository's own changes. Unaudited: no one has checked them for defects, so a Must fix here is something to read, not a false block. The request is the squashed commit's message, which describes what was built rather than what was asked for. The audited cases are Limitless's (evals/review/cases.json there); see AI_DOCS/change-review.md.",
+  "cases": [
+    {
+      "id": "tempest-pr-52",
+      "kind": "clean",
+      "repo": "MattFlower/tempest3",
+      "base": "3ea4df1bcb7300d24941387475701a39bdf57b19",
+      "head": "eabeaf181f4ae0b630e67a5a5b903352bf7d700f",
+      "source": "merged pull request #52",
+      "input": {
+        "prompt": "Read Markdown diffs rendered, with changes marked inline (#52)\n\nCode Review, the Git view and the jj view gain a Rendered/Text toggle for\nMarkdown files. The rendered view shows the new document block by block:\nadded blocks on green, removed blocks on red and faded, and reworded\nblocks with removed words struck through and added words highlighted.\nEdits that cannot be marked inline safely (code spans, link addresses,\ntables, fences) fall back to the whole old block then the whole new one.\n\nCode Review sources the whole file from the local checkout at the PR's\nhead when it is up to date, otherwise from GitHub's contents API.\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>"
+      },
+      "defects": []
+    },
+    {
+      "id": "tempest-pr-51",
+      "kind": "clean",
+      "repo": "MattFlower/tempest3",
+      "base": "9422079d42dc4d8076f97167237c7500be63b18b",
+      "head": "40ba8686d2d5b07889e0114db3f73f466f500cef",
+      "source": "merged pull request #51",
+      "input": {
+        "prompt": "Add defaults for new pull requests' watch options (#51)\n\nSettings \u2192 Agents \u2192 New pull requests turns Auto-fix, Merge when ready\nand Auto-archive on for every pull request opened from then on. They\nare kept in config.json as `prDefaults`, with the time the first was\nturned on, so pull requests already open are not reached back to.\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>"
+      },
+      "defects": []
+    },
+    {
+      "id": "tempest-pr-50",
+      "kind": "clean",
+      "repo": "MattFlower/tempest3",
+      "base": "420aa4e9af60bf8ff3d39049d8ec15c1c00e6f78",
+      "head": "9422079d42dc4d8076f97167237c7500be63b18b",
+      "source": "merged pull request #50",
+      "input": {
+        "prompt": "Add to Review and Address in New Session on each AI Critique finding (#50)\n\nEach finding in Code Review's AI Critique can now be left on the pull\nrequest (a comment on its line, pre-filled for the reviewer to edit and\nqueue, or the review summary when the line is not in the diff) or handed\nto a new agent session in the pull request's worktree, told to check the\nfinding and fix it without committing, pushing or posting.\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>"
+      },
+      "defects": []
+    }
+  ]
+}

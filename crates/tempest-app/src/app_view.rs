@@ -11,6 +11,7 @@
 mod agent_forwards;
 mod agents;
 mod browser;
+mod change_review;
 mod chrome;
 pub(crate) mod core;
 mod core_install;
@@ -1962,6 +1963,8 @@ impl AppView {
             "worktree-manager" => self.toggle_worktree_manager(window, cx),
             "fan-out.start" => self.open_fan_out_dialog(None, window, cx),
             "fan-out.compare" => self.toggle_fan_out_view(window, cx),
+            "change-review.run" => self.review_changes(window, cx),
+            "change-review.show-last" => self.show_last_change_review(window, cx),
             "session-manager" => self.toggle_session_manager(window, cx),
             "scheduled-work" => self.toggle_scheduled_work(window, cx),
             "open-with-neovim" => self.open_file_palette(Some(EditorType::Neovim), window, cx),

@@ -127,7 +127,9 @@ const HOST_ITEMS: [(&str, PaneTabKind, bool); 11] = [
 ];
 
 /// The commands that are still local-only on a host folder.
-const LOCAL_ONLY: [&str; 13] = [
+const LOCAL_ONLY: [&str; 15] = [
+    "change-review.run",
+    "change-review.show-last",
     "session-panel.toggle",
     "open-repo-in-browser",
     "view-pr-in-browser",

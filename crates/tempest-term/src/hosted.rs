@@ -395,7 +395,7 @@ impl GatedSinkHandle {
         }
     }
 
-    fn finish_exited(&self, fallback_code: Option<u32>) {
+    fn finish_exited(&self, bound_code: Option<u32>) {
         let prev = {
             let mut state = self.state.lock();
             std::mem::replace(&mut *state, GatedSinkState::Rejected)
@@ -404,11 +404,12 @@ impl GatedSinkHandle {
             for chunk in buffered {
                 self.feeder.feed(&chunk);
             }
-            if let Some(reason) = closed {
-                Sink::deliver_closed(&self.feeder, reason);
-            } else {
-                self.feeder.exited(fallback_code);
-            }
+            let stream_code = closed
+                .as_ref()
+                .filter(|reason| reason.get("reason").and_then(Value::as_str).is_some())
+                .and_then(|reason| reason.get("exit_code").and_then(Value::as_u64))
+                .map(|code| code as u32);
+            self.feeder.exited(bound_code.or(stream_code));
         }
     }
 
@@ -2573,12 +2574,33 @@ mod tests {
             .is_ok()
         );
 
-        let mut exit_code = None;
+        let mut exits = Vec::new();
         while let Ok(ev) = events.try_recv() {
             if let TerminalEvent::Exit(code) = ev {
-                exit_code = Some(code);
+                exits.push(code);
             }
         }
-        assert_eq!(exit_code, Some(Some(127)));
+        assert_eq!(exits, vec![Some(127)]);
+    }
+
+    #[test]
+    fn gated_sink_finish_exited_prefers_bound_code_over_null_close() {
+        let backend = HcBackend::default();
+        let (_terminal, feeder, mut events) =
+            Terminal::with_backend(TermSize::new(80, 24), 0, Box::new(backend));
+        let (mut sink, gate) = GatedSink::new(feeder);
+        // Transport disconnect buffers `Value::Null`; bound terminal metadata knows exit 127.
+        sink.closed(Value::Null);
+        gate.finish_exited(Some(127));
+        // Any late close frame after rejection must be ignored (no duplicate Exit).
+        sink.closed(serde_json::json!({ "reason": "exited", "exit_code": 0 }));
+
+        let mut exits = Vec::new();
+        while let Ok(ev) = events.try_recv() {
+            if let TerminalEvent::Exit(code) = ev {
+                exits.push(code);
+            }
+        }
+        assert_eq!(exits, vec![Some(127)]);
     }
 }

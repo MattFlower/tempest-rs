@@ -727,6 +727,20 @@ impl AppCore {
             self.show_notice(parts.join("\n"), cx);
         }
 
+        // Retire any superseded earlier handovers for this source worktree so a stale
+        // confirmation or delayed readiness snapshot from move A can never act after move B.
+        let superseded: Vec<(String, String)> = self
+            .pending_move_handovers
+            .iter()
+            .filter(|(_, h)| {
+                h.local_worktree == local_worktree_path && h.move_id != outcome.move_id
+            })
+            .map(|(tid, h)| (tid.clone(), h.host_worktree.clone()))
+            .collect();
+        for (tid, wt) in superseded {
+            self.pending_move_handovers.remove(&tid);
+            self.first_prompts.remove(&(wt, tid));
+        }
         self.latest_move_handover.insert(
             local_worktree_path.to_owned(),
             (outcome.move_id.clone(), launched_host_term_id.clone()),
@@ -841,6 +855,17 @@ impl AppCore {
             return;
         };
         self.release_move_in_flight(&handover.local_worktree, &handover.move_id);
+
+        // If a newer move from the same local worktree has superseded this handover,
+        // retire it silently and never stop its local agent automatically.
+        let is_current =
+            self.latest_move_handover.get(&handover.local_worktree).is_some_and(|(mid, tid)| {
+                *mid == handover.move_id && tid.as_deref() == Some(terminal_id)
+            });
+        if !is_current {
+            cx.notify();
+            return;
+        }
 
         // Re-verify host identity/link at readiness before taking any local stop action.
         if let Err(reason) = self.verify_move_host_binding(&handover.local_repo, &handover.binding)
@@ -2954,6 +2979,26 @@ mod tests {
                 app.core.read(cx).locate_terminal_in_any(&feat_a, &local_hookless_id).is_some(),
                 "stale confirmation click for superseded move A must not stop A's local agent"
             );
+            // Even if A's local agent later reports `state: Some("idle")` and a readiness
+            // snapshot fires again for superseded move A, automatic readiness MUST NOT stop A!
+            app.core.update(cx, |core, cx| {
+                if let Some(h) = core.hosted.get_mut(&local_hookless_id) {
+                    h.state = Some("idle".into());
+                }
+                core.confirm_hosted_agent_ready(
+                    &expected_host_wt_a,
+                    "host-term-hookless-local",
+                    cx,
+                );
+                assert!(
+                    core.locate_terminal_in_any(&feat_a, &local_hookless_id).is_some(),
+                    "superseded move A readiness snapshot must NEVER stop A's local agent"
+                );
+                assert!(
+                    !core.pending_move_handovers.contains_key("host-term-hookless-local"),
+                    "superseded move A must be retired when readiness arrives after B"
+                );
+            });
         });
 
         // Old hookless handover exiting MUST NOT release a newer move's `moves_in_flight` guard!

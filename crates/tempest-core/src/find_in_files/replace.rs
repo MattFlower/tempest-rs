@@ -2609,19 +2609,21 @@ mod tests {
         let t2 = [target_all(&f2, "two.txt", &q1, b"alpha 2\n")];
         assert!(run_rep(&wt, &q1, "x", &t2, Some(&sym)).error.is_some());
 
-        let dirty = HashMap::from([(fs::canonicalize(&f2).unwrap(), "buf_hit\n".to_owned())]);
-        assert_eq!(
-            search_with_snapshots(
-                &wt,
-                &q("buf_hit", false),
-                &PathResolver::default(),
-                &dirty,
-                &AtomicBool::new(false)
-            )
-            .files
-            .len(),
-            1
-        );
+        if PathResolver::default().resolve("rg", None).is_ok() {
+            let dirty = HashMap::from([(fs::canonicalize(&f2).unwrap(), "buf_hit\n".to_owned())]);
+            assert_eq!(
+                search_with_snapshots(
+                    &wt,
+                    &q("buf_hit", false),
+                    &PathResolver::default(),
+                    &dirty,
+                    &AtomicBool::new(false)
+                )
+                .files
+                .len(),
+                1
+            );
+        }
         let cancel = AtomicBool::new(true);
         let co = ReplaceOptions {
             worktree: &wt,
@@ -2859,20 +2861,18 @@ mod tests {
         let line = format!("item1 {filler} item2\n");
         fs::write(&path, &line).unwrap();
         let query = q("item([0-9])", true);
-        let found = search_with_snapshots(
-            dir.path(),
-            &query,
-            &PathResolver::default(),
-            &HashMap::new(),
-            &AtomicBool::new(false),
-        );
-        assert_eq!(found.files.len(), 1);
-        let sl = &found.files[0].lines[0];
+        let compiled = CompiledQuery::compile(&query).unwrap();
+
+        let scan_single = |c: &CompiledQuery, txt: &str| {
+            let (mut tl, mut to, mut tr) = (0, 0, false);
+            let mut budget = CaptureBudget::default();
+            scan_lines(std::iter::once((1u32, txt)), c, &mut budget, &mut tl, &mut to, &mut tr).0
+        };
+        let sl = &scan_single(&compiled, line.trim_end_matches('\n'))[0];
         assert!(sl.line_truncated);
         assert_eq!(sl.submatches.len(), 2);
         assert_eq!(sl.occurrences.len(), 2);
 
-        let compiled = CompiledQuery::compile(&query).unwrap();
         let tmpl = compiled.parse_replacement("[$1]");
         let (p0, r0) = compiled.preview_occurrence_in_line(sl, 0, |_| true, &tmpl).unwrap();
         let (p1, r1) = compiled.preview_occurrence_in_line(sl, 1, |_| true, &tmpl).unwrap();
@@ -2881,17 +2881,8 @@ mod tests {
 
         // Adjacent selected matches inside the same cropped window on a >4 KiB line must BOTH
         // be replaced in each row's after-preview.
-        let adj_path = dir.path().join("adj.txt");
-        fs::write(&adj_path, format!("item1 item2 {filler}\n")).unwrap();
-        let found_adj = search_with_snapshots(
-            dir.path(),
-            &query,
-            &PathResolver::default(),
-            &HashMap::new(),
-            &AtomicBool::new(false),
-        );
-        let adj_line =
-            &found_adj.files.iter().find(|f| f.relative_path == "adj.txt").unwrap().lines[0];
+        let adj_text = format!("item1 item2 {filler}");
+        let adj_line = &scan_single(&compiled, &adj_text)[0];
         let d_tmpl = compiled.parse_replacement("$1");
         let (ap0, ar0) =
             compiled.preview_occurrence_in_line(adj_line, 0, |_| true, &d_tmpl).unwrap();
@@ -2907,14 +2898,7 @@ mod tests {
             let aq = q(anchor, true);
             let ac = CompiledQuery::compile(&aq).unwrap();
             let at = ac.parse_replacement("X");
-            let af = search_with_snapshots(
-                dir.path(),
-                &aq,
-                &PathResolver::default(),
-                &HashMap::new(),
-                &AtomicBool::new(false),
-            );
-            let al = &af.files.iter().find(|f| f.relative_path == "adj.txt").unwrap().lines[0];
+            let al = &scan_single(&ac, &adj_text)[0];
             assert!(al.line_truncated);
             let (ap, ar) = ac.preview_occurrence_in_line(al, 0, |_| true, &at).unwrap();
             assert_eq!(&ap[ar.0..ar.1], "X", "anchor {anchor} missing insertion in preview: {ap}");
@@ -2925,11 +2909,23 @@ mod tests {
             }
         }
 
+        if PathResolver::default().resolve("rg", None).is_ok() {
+            let found = search_with_snapshots(
+                dir.path(),
+                &query,
+                &PathResolver::default(),
+                &HashMap::new(),
+                &AtomicBool::new(false),
+            );
+            assert_eq!(found.files.len(), 1);
+            assert_eq!(found.files[0].lines[0].occurrences.len(), 2);
+        }
+
         // Apply ONLY the second row (index 1) and verify item1 stays intact while item2 -> [2].
         let target = FileReplaceTarget {
             file_path: path.clone(),
             expected_relative_path: Some(PathBuf::from("long.txt")),
-            expected_sha256: found.files[0].sha256.clone(),
+            expected_sha256: Some(sha256_hex(line.as_bytes())),
             lines: vec![LineReplaceTarget {
                 line_number: 1,
                 expected_line_text: None,
@@ -3053,16 +3049,28 @@ mod tests {
         let big_line_file = dir.path().join("minified.js");
         let content = format!("{}needle_token{}\n", "a".repeat(300_000), "b".repeat(300_000));
         fs::write(&big_line_file, &content).unwrap();
-        let found = search_with_snapshots(
-            dir.path(),
-            &q("needle_token", false),
-            &PathResolver::default(),
-            &HashMap::new(),
-            &AtomicBool::new(false),
+
+        // Always test oversized JSON path extraction directly (even without `rg` installed).
+        let huge_json = format!(
+            "{{\"type\":\"match\",\"data\":{{\"path\":{{\"text\":\"/ws/minified.js\"}},\"lines\":{{\"text\":\"{}\"}},\"line_number\":1,\"submatches\":[]}}}}\n",
+            content.trim_end()
         );
-        assert_eq!(found.files.len(), 1);
-        assert_eq!(found.files[0].relative_path, "minified.js");
-        assert_eq!(found.files[0].lines[0].occurrences.len(), 1);
+        let parsed = super::super::parse_matches(&huge_json, 10);
+        assert!(parsed.truncated);
+        assert_eq!(parsed.oversized_files, vec!["/ws/minified.js".to_owned()]);
+
+        if PathResolver::default().resolve("rg", None).is_ok() {
+            let found = search_with_snapshots(
+                dir.path(),
+                &q("needle_token", false),
+                &PathResolver::default(),
+                &HashMap::new(),
+                &AtomicBool::new(false),
+            );
+            assert_eq!(found.files.len(), 1);
+            assert_eq!(found.files[0].relative_path, "minified.js");
+            assert_eq!(found.files[0].lines[0].occurrences.len(), 1);
+        }
 
         let dense = "\n".repeat(100_000);
         assert_eq!(lines_with_endings(&dense).count(), 100_000);

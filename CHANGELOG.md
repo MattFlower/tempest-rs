@@ -13,6 +13,8 @@ here. `PORTING.md` has the full account of what was carried over and how.
 
 ### Added
 
+- **The Session panel lists the artifacts Claude publishes to claude.ai.** Pages a Claude session publishes with the claude-artifacts tools now appear under **Artifacts** with their title (updated when Claude renames one) and how many versions it published. Click one to open it in a browser tab beside the agent, or ⌘-click to open it in your default browser; the same works for the pages, documents and diagrams an agent shows in Tempest. Hovering over a published artifact shows its address.
+
 ### Fixed
 
 ### Changed

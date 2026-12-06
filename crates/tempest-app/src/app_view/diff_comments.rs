@@ -672,7 +672,7 @@ fn agent_kind_id(kind: PaneTabKind) -> Option<&'static str> {
     }
 }
 
-fn hosted_matches_worktree_agent(
+pub(super) fn hosted_matches_worktree_agent(
     running: &super::agents::Hosted,
     worktree: &str,
     expected_kind: Option<&str>,

@@ -149,8 +149,14 @@ impl AppCore {
                     watch.finished = chosen.finished;
                     if turned_fix_on || chosen.fix_since.is_some() {
                         watch.reported_failures = chosen.reported_failures;
+                        watch.reported_check_runs = chosen.reported_check_runs;
                         watch.reported_conflict = chosen.reported_conflict;
                         watch.handled = chosen.handled;
+                    } else if !chosen.reported_check_runs.is_empty() {
+                        watch.reported_check_runs.extend(chosen.reported_check_runs);
+                    }
+                    if !chosen.manually_sent_check_runs.is_empty() {
+                        watch.manually_sent_check_runs.extend(chosen.manually_sent_check_runs);
                     }
                     for (to, from) in [
                         (&mut watch.agent_id, chosen.agent_id),

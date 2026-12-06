@@ -4,6 +4,7 @@
 //! Everything here runs `git`, `jj` or `gh` and blocks.
 
 pub mod blast_radius;
+pub mod checks;
 pub mod detail;
 pub mod review;
 pub mod review_sessions;

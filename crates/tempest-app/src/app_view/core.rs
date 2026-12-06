@@ -446,6 +446,9 @@ pub(crate) struct AppCore {
     pub(super) pr_details: HashMap<String, (Instant, Option<tempest_core::pr::detail::PrDetail>)>,
     pub(super) pr_watch: tempest_core::pr::watch::WatchStore,
     pub(super) pr_work: pr_watch::PrWork,
+    /// In-flight manual check-fix sends keyed by `"{pr_key}\0{run_key}"` so two
+    /// windows showing the same PR cannot double-send the same check run.
+    pub(super) pr_checks_sending: HashSet<String>,
     pub(super) pr_statuses: HashMap<String, (Instant, Option<tempest_core::pr::review::Detail>)>,
     pub(super) panel_prs: HashMap<String, Vec<String>>,
     pub(super) pr_viewer: Option<String>,
@@ -721,6 +724,7 @@ impl AppCore {
             pr_details: HashMap::new(),
             pr_watch: Default::default(),
             pr_work: Default::default(),
+            pr_checks_sending: HashSet::new(),
             pr_statuses: HashMap::new(),
             panel_prs: HashMap::new(),
             pr_viewer: None,

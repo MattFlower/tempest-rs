@@ -15,7 +15,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::Tools;
-use super::review::{self, CheckState, Detail, DetailState, MergeMethod, Mergeable};
+use super::checks;
+use super::review::{self, Check, CheckState, Detail, DetailState, MergeMethod, Mergeable};
 use crate::config::{Paths, PrDefaultsConfig, read_json, to_pretty_json, write_atomic};
 use crate::time::parse_iso8601;
 use crate::types::VcsType;
@@ -55,6 +56,13 @@ pub struct Watch {
     /// The failures last reported: the head commit and the failing checks.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reported_failures: Option<String>,
+    /// Individual check runs already sent by auto-fix (keys from `checks::check_run_key`).
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub reported_check_runs: BTreeSet<String>,
+    /// Individual check runs sent manually from PR Review's Checks panel
+    /// (keys from `checks::check_run_key`), so auto-fix does not resend them.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub manually_sent_check_runs: BTreeSet<String>,
     /// The merge conflict last reported: the head commit and base branch.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reported_conflict: Option<String>,
@@ -88,6 +96,7 @@ impl Watch {
         self.agent_id = agent_id.or_else(|| self.agent_id.take());
         self.fix_since = Some(now_iso);
         self.reported_failures = None;
+        self.reported_check_runs.clear();
         self.reported_conflict = None;
         self.handled.clear();
     }
@@ -98,9 +107,52 @@ impl Watch {
         if let Some(failures) = &delivery.failures {
             self.reported_failures = Some(failures.clone());
         }
+        if !delivery.check_runs.is_empty() {
+            if let Some(head) = delivery.check_runs.first().map(|k| checks::check_run_key_head(k)) {
+                self.reported_check_runs.retain(|k| checks::check_run_key_head(k) == head);
+            }
+            self.reported_check_runs.extend(delivery.check_runs.iter().cloned());
+        }
         if let Some(conflict) = &delivery.conflict {
             self.reported_conflict = Some(conflict.clone());
         }
+    }
+
+    /// Whether auto-fix has already sent this specific check run on `head_oid`.
+    pub fn was_auto_fix_reported(&self, head_oid: &str, check: &Check) -> bool {
+        let key = checks::check_run_key(head_oid, check);
+        if self.reported_check_runs.contains(&key) {
+            return true;
+        }
+        // Fallback for legacy `pr-watch.json` files written before per-run tracking.
+        if self.reported_check_runs.is_empty()
+            && let Some(legacy) = &self.reported_failures
+            && let Some((oid, names)) = legacy.split_once(' ')
+            && oid == head_oid
+        {
+            return names.split(',').any(|name| name == check.name);
+        }
+        false
+    }
+
+    /// Whether the user manually sent this specific check run on `head_oid`.
+    pub fn was_manually_sent(&self, head_oid: &str, check: &Check) -> bool {
+        let key = checks::check_run_key(head_oid, check);
+        self.manually_sent_check_runs.contains(&key)
+    }
+
+    /// Whether this check run was already sent either by auto-fix or manually.
+    pub fn check_already_reported(&self, head_oid: &str, check: &Check) -> bool {
+        self.was_auto_fix_reported(head_oid, check) || self.was_manually_sent(head_oid, check)
+    }
+
+    /// Record check runs sent manually from PR Review so auto-fix skips them.
+    pub fn record_manual_check_runs(&mut self, head_oid: &str, run_keys: &[String]) {
+        if run_keys.is_empty() {
+            return;
+        }
+        self.manually_sent_check_runs.retain(|k| checks::check_run_key_head(k) == head_oid);
+        self.manually_sent_check_runs.extend(run_keys.iter().cloned());
     }
 
     /// A watch for a pull request first seen, as Settings has it, when
@@ -389,6 +441,8 @@ pub struct Delivery {
     pub handled: Vec<String>,
     /// The failures key, for [`Watch::reported_failures`].
     pub failures: Option<String>,
+    /// Individual check run keys sent in this delivery.
+    pub check_runs: Vec<String>,
     /// The conflict key, for [`Watch::reported_conflict`].
     pub conflict: Option<String>,
 }
@@ -456,17 +510,34 @@ pub fn decide(
             Mergeable::Unknown => None,
         };
         // Failures are told once the checks have all finished, so that
-        // one message covers the commit.
-        let failures = if failing.is_empty() && !pending {
+        // one message covers the commit. Check runs already sent by auto-fix
+        // or manually from PR Review are skipped.
+        let (unreported_failing, failures, check_runs) = if failing.is_empty() && !pending {
             watch.reported_failures = None;
-            None
+            watch.reported_check_runs.clear();
+            watch.manually_sent_check_runs.clear();
+            (Vec::new(), None, Vec::new())
         } else if !failing.is_empty() && !pending {
-            let mut names: Vec<&str> = failing.iter().map(|check| check.name.as_str()).collect();
-            names.sort_unstable();
-            let key = format!("{} {}", detail.head_ref_oid, names.join(","));
-            (watch.reported_failures.as_deref() != Some(key.as_str())).then_some(key)
+            let unreported: Vec<&Check> = failing
+                .iter()
+                .copied()
+                .filter(|check| !watch.check_already_reported(&detail.head_ref_oid, check))
+                .collect();
+            if unreported.is_empty() {
+                (Vec::new(), None, Vec::new())
+            } else {
+                let mut names: Vec<&str> =
+                    failing.iter().map(|check| check.name.as_str()).collect();
+                names.sort_unstable();
+                let key = format!("{} {}", detail.head_ref_oid, names.join(","));
+                let run_keys: Vec<String> = unreported
+                    .iter()
+                    .map(|check| checks::check_run_key(&detail.head_ref_oid, check))
+                    .collect();
+                (unreported, Some(key), run_keys)
+            }
         } else {
-            None
+            (Vec::new(), None, Vec::new())
         };
         let (feedback_items, handled) = match (feedback, viewer) {
             (Some(feedback), Some(viewer)) => new_feedback(watch, feedback, viewer),
@@ -474,7 +545,7 @@ pub fn decide(
         };
 
         let has_conflict = conflict.is_some();
-        let has_failures = failures.is_some();
+        let has_failures = !unreported_failing.is_empty();
         let has_feedback = !feedback_items.is_empty();
         let sections =
             usize::from(has_conflict) + usize::from(has_failures) + usize::from(has_feedback);
@@ -493,23 +564,7 @@ pub fn decide(
                         short(&detail.head_ref_oid),
                     )
                 } else if has_failures {
-                    let mut message = format!(
-                        "[Tempest auto-fix] {} check{} failed on pull request #{number} ({}) at {}:\n",
-                        failing.len(),
-                        if failing.len() == 1 { "" } else { "s" },
-                        detail.url,
-                        short(&detail.head_ref_oid),
-                    );
-                    for check in &failing {
-                        match &check.url {
-                            Some(url) => message.push_str(&format!("- {} ({url})\n", check.name)),
-                            None => message.push_str(&format!("- {}\n", check.name)),
-                        }
-                    }
-                    message.push_str(&format!(
-                        "Find out why (`gh pr checks {number} --repo {slug}`, `gh run view <run-id> --repo {slug} --log-failed`), fix it, and push."
-                    ));
-                    message
+                    checks::format_auto_fix_failures_message(detail, &unreported_failing)
                 } else {
                     let mut message = format!(
                         "[Tempest auto-fix] New review feedback on pull request #{number} ({}):\n",
@@ -537,15 +592,10 @@ pub fn decide(
                 if has_failures {
                     message.push_str(&format!(
                         "\nFailed check{} ({}):\n",
-                        if failing.len() == 1 { "" } else { "s" },
-                        failing.len(),
+                        if unreported_failing.len() == 1 { "" } else { "s" },
+                        unreported_failing.len(),
                     ));
-                    for check in &failing {
-                        match &check.url {
-                            Some(url) => message.push_str(&format!("- {} ({url})\n", check.name)),
-                            None => message.push_str(&format!("- {}\n", check.name)),
-                        }
-                    }
+                    checks::push_check_bullets(&mut message, &unreported_failing);
                     message.push_str(&format!(
                         "Find out why (`gh pr checks {number} --repo {slug}`, `gh run view <run-id> --repo {slug} --log-failed`) and fix it.\n"
                     ));
@@ -562,7 +612,7 @@ pub fn decide(
                 message.push_str("\nAddress the above and push.");
                 message
             };
-            let delivery = Delivery { handled, failures, conflict };
+            let delivery = Delivery { handled, failures, check_runs, conflict };
             actions.push(Action::Tell { message, delivery });
         }
     }
@@ -806,6 +856,8 @@ mod tests {
                     workflow: None,
                     state: *state,
                     url: Some(format!("https://ci/{name}")),
+                    started_at: None,
+                    completed_at: None,
                 })
                 .collect(),
             labels: vec![],
@@ -1430,5 +1482,51 @@ mod tests {
         assert_eq!(defaults.since.as_deref(), Some("t1"));
         defaults.set(|d| &mut d.merge_when_ready, false, "t4".into());
         assert_eq!(defaults, PrDefaultsConfig::default());
+    }
+
+    #[test]
+    fn manual_sends_prevent_auto_fix_duplicates_and_reruns_with_new_job_id_are_new() {
+        let mut pr = detail(
+            DetailState::Open,
+            &[("build", CheckState::Failure), ("lint", CheckState::Failure)],
+        );
+        pr.checks[0].url = Some("https://github.com/o/r/actions/runs/100/job/201".into());
+        pr.checks[1].url = Some("https://github.com/o/r/actions/runs/100/job/202".into());
+
+        // User manually sends only `build`.
+        let mut watch = Watch { auto_fix: true, ..Watch::default() };
+        let build_key = checks::check_run_key(&pr.head_ref_oid, &pr.checks[0]);
+        watch.record_manual_check_runs(&pr.head_ref_oid, std::slice::from_ref(&build_key));
+        assert!(watch.was_manually_sent(&pr.head_ref_oid, &pr.checks[0]));
+        assert!(!watch.was_auto_fix_reported(&pr.head_ref_oid, &pr.checks[0]));
+
+        // Auto-fix polls: it should send ONLY `lint`, never duplicating `build`.
+        let actions = poll(&mut watch, &pr, None, Some("me"));
+        let msgs = told(&actions);
+        assert_eq!(msgs.len(), 1);
+        assert!(msgs[0].contains("- lint"), "{}", msgs[0]);
+        assert!(!msgs[0].contains("- build"), "{}", msgs[0]);
+        assert!(watch.was_auto_fix_reported(&pr.head_ref_oid, &pr.checks[1]));
+        assert!(!watch.was_auto_fix_reported(&pr.head_ref_oid, &pr.checks[0]));
+
+        // Next poll sends nothing.
+        assert!(poll(&mut watch, &pr, None, Some("me")).is_empty());
+
+        // If `lint` is re-run on the same commit and fails under a new job ID, it IS news.
+        pr.checks[1].url = Some("https://github.com/o/r/actions/runs/100/job/203".into());
+        assert!(!watch.was_auto_fix_reported(&pr.head_ref_oid, &pr.checks[1]));
+        let actions = poll(&mut watch, &pr, None, Some("me"));
+        let msgs = told(&actions);
+        assert_eq!(msgs.len(), 1);
+        assert!(msgs[0].contains("job/203"), "{}", msgs[0]);
+
+        // Legacy `reported_failures` without `reported_check_runs` still blocks duplicates.
+        let legacy = Watch {
+            auto_fix: true,
+            reported_failures: Some(format!("{} build,lint", pr.head_ref_oid)),
+            ..Watch::default()
+        };
+        assert!(legacy.was_auto_fix_reported(&pr.head_ref_oid, &pr.checks[0]));
+        assert!(legacy.was_auto_fix_reported(&pr.head_ref_oid, &pr.checks[1]));
     }
 }

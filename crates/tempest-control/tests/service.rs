@@ -776,7 +776,7 @@ fn host_mode_agent_control_launches_messages_shows_pages_and_refuses_worktree_op
     let far_name = format!("far-{}", std::process::id());
     let hc_bin = find_hc(&std::env::var("PATH").unwrap_or_default()).unwrap();
     // Stops the core however the test ends.
-    let _far_core = ScratchCore::watch(&hc_bin, &far_name, far_root.path());
+    let _far_core = ScratchCore::watch_far(&hc_bin, &far_name, far_root.path(), &scratch._core);
     let started_far = std::process::Command::new(&hc_bin)
         .args(["server", "start"])
         .env("HC_SESSION", &far_name)
@@ -990,7 +990,8 @@ fn host_mode_agent_control_launches_messages_shows_pages_and_refuses_worktree_op
     let fourth_root = tempfile::Builder::new().prefix("tc4").tempdir_in("/tmp").unwrap();
     let fourth_name = format!("fourth-{}", std::process::id());
     // Stops the core however the test ends.
-    let _fourth_core = ScratchCore::watch(&hc_bin, &fourth_name, fourth_root.path());
+    let _fourth_core =
+        ScratchCore::watch_far(&hc_bin, &fourth_name, fourth_root.path(), &scratch._core);
     let started_fourth = std::process::Command::new(&hc_bin)
         .args(["server", "start"])
         .env("HC_SESSION", &fourth_name)
@@ -1546,7 +1547,7 @@ fn send_with_expected_identity_routes_to_exact_remote_and_refuses_colliding_loca
     let far_root = tempfile::Builder::new().prefix("tcs").tempdir_in("/tmp").unwrap();
     let far_name = format!("far-send-{}", std::process::id());
     // Stops the core however the test ends.
-    let _far_core = ScratchCore::watch(&hc_bin, &far_name, far_root.path());
+    let _far_core = ScratchCore::watch_far(&hc_bin, &far_name, far_root.path(), &scratch._core);
     let started_far = std::process::Command::new(&hc_bin)
         .args(["server", "start"])
         .env("HC_SESSION", &far_name)
@@ -1748,7 +1749,7 @@ fn send_with_expected_identity_routes_to_exact_remote_and_refuses_colliding_loca
     let far2_root = tempfile::Builder::new().prefix("tc2").tempdir_in("/tmp").unwrap();
     let far2_name = format!("far2-send-{}", std::process::id());
     // Stops the core however the test ends.
-    let _far2_core = ScratchCore::watch(&hc_bin, &far2_name, far2_root.path());
+    let _far2_core = ScratchCore::watch_far(&hc_bin, &far2_name, far2_root.path(), &scratch._core);
     let started_far2 = std::process::Command::new(&hc_bin)
         .args(["server", "start"])
         .env("HC_SESSION", &far2_name)
@@ -1882,7 +1883,7 @@ fn remote_exact_send_preserves_draft_wait_refuses_unsafe_multiline_and_errors_on
     std::fs::create_dir_all(&far_home).unwrap();
     let far_name = format!("far-draft-{}", std::process::id());
     // Stops the core however the test ends.
-    let _far_core = ScratchCore::watch(&hc_bin, &far_name, far_root.path());
+    let _far_core = ScratchCore::watch_far(&hc_bin, &far_name, far_root.path(), &scratch._core);
     let started_far = std::process::Command::new(&hc_bin)
         .args(["server", "start"])
         .env("HOME", &far_home)
@@ -2336,7 +2337,7 @@ fn remote_send_zero_disclosure_on_rebind_continuous_output_mode_drop_and_wait_un
         std::fs::create_dir_all(&home).unwrap();
         let name = format!("{suffix}-{}", std::process::id());
         // Stops the core however the test ends.
-        let core = ScratchCore::watch(&hc_bin, &name, root.path());
+        let core = ScratchCore::watch_far(&hc_bin, &name, root.path(), &scratch._core);
         let started = std::process::Command::new(&hc_bin)
             .args(["server", "start"])
             .env("HOME", &home)
@@ -3222,7 +3223,7 @@ fn keep_local_agent_scope_ignores_remote_same_path_and_archive_lock_blocks_launc
     let far_root = tempfile::Builder::new().prefix("tck").tempdir_in("/tmp").unwrap();
     let far_name = format!("far-keep-{}", std::process::id());
     // Stops the core however the test ends.
-    let _far_core = ScratchCore::watch(&hc_bin, &far_name, far_root.path());
+    let _far_core = ScratchCore::watch_far(&hc_bin, &far_name, far_root.path(), &scratch._core);
     let started_far = std::process::Command::new(&hc_bin)
         .args(["server", "start"])
         .env("HC_SESSION", &far_name)
@@ -3495,7 +3496,7 @@ for raw in sys.stdin.buffer:
     let far_path_env = format!("{}:{orig_path}", far_bin.display());
     let far_name = format!("far-ambig-{}", std::process::id());
     // Stops the core however the test ends.
-    let _far_core = ScratchCore::watch(&real_hc, &far_name, far_root.path());
+    let _far_core = ScratchCore::watch_far(&real_hc, &far_name, far_root.path(), &scratch._core);
     let started_far = std::process::Command::new(&real_hc)
         .args(["server", "start"])
         .env("HC_SESSION", &far_name)

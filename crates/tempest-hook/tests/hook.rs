@@ -165,7 +165,8 @@ fn hooks_on_a_remote_machine_forward_status_turns_and_session_labels() {
     // Stand up a second "far" herdr-core reached through a script, as SSH hosts are.
     let far_state = tempfile::Builder::new().prefix("thf").tempdir_in("/tmp").unwrap();
     let far_session = format!("th-far-{}", std::process::id());
-    let _far_core = ScratchCore::watch(&scratch.hc, &far_session, far_state.path());
+    let _far_core =
+        ScratchCore::watch_far(&scratch.hc, &far_session, far_state.path(), &scratch._core);
     let link = far_state.path().join("link.sh");
     std::fs::write(
         &link,

@@ -269,11 +269,12 @@ struct Far {
 }
 
 impl Far {
-    fn new(name: &str) -> Far {
+    /// A far machine that `scratch`'s core reaches.
+    fn new(name: &str, scratch: &Scratch) -> Far {
         let state = tempfile::Builder::new().prefix("hf").tempdir_in("/tmp").unwrap();
         let session = format!("t3-far-{name}-{}", std::process::id());
         let hc = find_hc(&std::env::var("PATH").unwrap_or_default()).unwrap();
-        let core = ScratchCore::watch(&hc, &session, state.path());
+        let core = ScratchCore::watch_far(&hc, &session, state.path(), &scratch.core);
         Far { core, state, session }
     }
 
@@ -333,7 +334,7 @@ fn a_program_runs_on_another_machine_and_is_seen_from_here() {
     };
     let client = &scratch.client;
     assert!(client.machines().unwrap().is_empty());
-    let far = Far::new("run");
+    let far = Far::new("run", &scratch);
     let added = client.add_machine_via(&far.via(), "box", Some(&far.session)).unwrap();
     assert_eq!((added.name.as_str(), added.via), ("box", true));
     wait_for("the machine connects", || {
@@ -404,7 +405,7 @@ fn a_machine_that_cannot_be_reached_keeps_its_terminals_for_later() {
         return;
     };
     let client = &scratch.client;
-    let far = Far::new("loss");
+    let far = Far::new("loss", &scratch);
     client.add_machine_via(&far.via(), "box", Some(&far.session)).unwrap();
     let state = || client.machines().unwrap().first().map(|machine| machine.state.clone());
     wait_for("the machine connects", || state().as_deref() == Some("connected"));
@@ -451,7 +452,7 @@ fn exec_argv_and_file_read_write_work_on_another_machine() {
         return;
     };
     let client = &scratch.client;
-    let far = Far::new("files");
+    let far = Far::new("files", &scratch);
     client.add_machine_via(&far.via(), "box", Some(&far.session)).unwrap();
     wait_for("the machine connects", || {
         client
@@ -520,7 +521,7 @@ fn doc_get_set_and_subscribe_round_trip_on_remote_machine() {
     let Some(scratch) = Scratch::start("doc-remote") else {
         return;
     };
-    let far = Far::new("doc-far");
+    let far = Far::new("doc-far", &scratch);
     let client = &scratch.client;
     client.add_machine_via(&far.via(), "box", Some(&far.session)).unwrap();
     wait_for("the machine connects", || {
@@ -584,4 +585,30 @@ fn a_scratch_core_is_stopped_when_its_test_panics() {
     });
     let socket = panicked.unwrap_err().downcast::<std::path::PathBuf>().unwrap();
     assert!(HcClient::connect_socket(&socket).is_err(), "the core outlived its test");
+}
+
+#[test]
+fn a_far_core_stays_stopped_once_its_guard_is_dropped() {
+    let Some(scratch) = Scratch::start("farstop") else {
+        return;
+    };
+    let client = &scratch.client;
+    let far = Far::new("farstop", &scratch);
+    client.add_machine_via(&far.via(), "box", Some(&far.session)).unwrap();
+    wait_for("the machine connects", || {
+        client
+            .machines()
+            .unwrap()
+            .iter()
+            .any(|machine| machine.name == "box" && machine.is_connected())
+    });
+    let socket = far.core.socket();
+    // The far core's directory outlives its guard, so a far core started
+    // again would be found.
+    let Far { core, state: _state, .. } = far;
+    drop(core);
+    // Stopped while the local core still ran, the far core would be started
+    // again by the local core reconnecting to it.
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(HcClient::connect_socket(&socket).is_err(), "the far core was started again");
 }

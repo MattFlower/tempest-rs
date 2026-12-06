@@ -1365,11 +1365,13 @@ mod tests {
     }
 
     impl Far {
-        fn new(name: &str) -> Far {
+        /// A far machine that `scratch`'s core reaches.
+        fn new(name: &str, scratch: &Scratch) -> Far {
             let state = tempfile::Builder::new().prefix("hf").tempdir_in("/tmp").unwrap();
             let session = format!("tt-far-{name}-{}", std::process::id());
             let hc = find_hc(&std::env::var("PATH").unwrap_or_default()).unwrap();
-            let _core = tempest_hc::ScratchCore::watch(&hc, &session, state.path());
+            let _core =
+                tempest_hc::ScratchCore::watch_far(&hc, &session, state.path(), &scratch._core);
             let far = Far { _core, state, session };
             let dir = far.state.path().display();
             std::fs::write(
@@ -1410,7 +1412,7 @@ mod tests {
             return;
         };
         let host = &scratch.host;
-        let far = Far::new("wait");
+        let far = Far::new("wait", &scratch);
         host.client().add_machine_via(&far.via(), "box", Some(&far.session)).unwrap();
         let connected = |host: &SessionHost| {
             host.client().machines().unwrap().first().is_some_and(tempest_hc::Machine::is_connected)
@@ -1639,7 +1641,7 @@ mod tests {
             return;
         };
         let host = &scratch.host;
-        let far = Far::new("off");
+        let far = Far::new("off", &scratch);
         host.client().add_machine_via(&far.via(), "box", Some(&far.session)).unwrap();
         let connected = |host: &SessionHost| {
             host.client()
@@ -1951,7 +1953,7 @@ mod tests {
             return;
         };
         let host = &scratch.host;
-        let far = Far::new("guard");
+        let far = Far::new("guard", &scratch);
         host.client().add_machine_via(&far.via(), "box", Some(&far.session)).unwrap();
         let deadline = Instant::now() + Duration::from_secs(20);
         while !host
@@ -2012,8 +2014,8 @@ mod tests {
             return;
         };
         let host = &scratch.host;
-        let far1 = Far::new("f1");
-        let far2 = Far::new("f2");
+        let far1 = Far::new("f1", &scratch);
+        let far2 = Far::new("f2", &scratch);
         let wait_connected = |host: &SessionHost, want_target: &str| {
             let deadline = Instant::now() + Duration::from_secs(20);
             while !host
@@ -2145,8 +2147,8 @@ mod tests {
             return;
         };
         let host = &scratch.host;
-        let far1 = Far::new("g1");
-        let far2 = Far::new("g2");
+        let far1 = Far::new("g1", &scratch);
+        let far2 = Far::new("g2", &scratch);
         let wait_connected = |client: &HcClient, want_target: &str| {
             let deadline = Instant::now() + Duration::from_secs(20);
             while !client
@@ -2333,8 +2335,8 @@ mod tests {
             return;
         };
         let host = &scratch.host;
-        let far1 = Far::new("h1");
-        let far2 = Far::new("h2");
+        let far1 = Far::new("h1", &scratch);
+        let far2 = Far::new("h2", &scratch);
         let wait_connected = |client: &HcClient, want_target: &str| {
             let deadline = Instant::now() + Duration::from_secs(20);
             while !client

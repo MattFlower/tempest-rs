@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
@@ -91,52 +92,107 @@ pub(crate) fn read_head(path: &Path, limit: u64) -> Option<String> {
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-pub struct MetadataCache {
-    claude_dir: PathBuf,
-    cache_file: PathBuf,
+/// Immutable indexed snapshot of cached Claude sessions, built outside locks
+/// and swapped in under a short write lock.
+#[derive(Default)]
+pub(crate) struct ClaudeSnapshot {
     /// By session id.
     entries: BTreeMap<String, CachedSession>,
     /// File path to session id.
     by_path: HashMap<String, String>,
 }
 
+impl ClaudeSnapshot {
+    pub(crate) fn from_entries(entries: BTreeMap<String, CachedSession>) -> Arc<Self> {
+        let by_path =
+            entries.iter().map(|(id, entry)| (entry.file_path.clone(), id.clone())).collect();
+        Arc::new(Self { entries, by_path })
+    }
+
+    pub(crate) fn entries(&self) -> &BTreeMap<String, CachedSession> {
+        &self.entries
+    }
+
+    pub(crate) fn sessions(&self, scope: Scope, workspace: Option<&str>) -> Vec<SessionSummary> {
+        let project = workspace.map(encode_workspace_path);
+        let mut sessions: Vec<SessionSummary> = self
+            .entries
+            .values()
+            .filter(|entry| match scope {
+                Scope::All => true,
+                Scope::Project => project.as_deref() == Some(entry.project_path.as_str()),
+            })
+            .map(CachedSession::summary)
+            .collect();
+        newest_first(&mut sessions);
+        sessions
+    }
+
+    pub(crate) fn session_by_file_path(&self, path: &str) -> Option<&CachedSession> {
+        self.entries.get(self.by_path.get(path)?)
+    }
+
+    pub(crate) fn contains_file_path(&self, path: &str) -> bool {
+        self.by_path.contains_key(path)
+    }
+}
+
+pub struct MetadataCache {
+    claude_dir: PathBuf,
+    cache_file: PathBuf,
+    snapshot: Arc<ClaudeSnapshot>,
+}
+
 impl MetadataCache {
     /// `claude_dir` is `~/.claude`; `cache_file` is where the cache is kept.
     pub fn new(claude_dir: PathBuf, cache_file: PathBuf) -> Self {
-        Self { claude_dir, cache_file, entries: BTreeMap::new(), by_path: HashMap::new() }
+        Self { claude_dir, cache_file, snapshot: Arc::default() }
     }
 
     /// Read what was saved. A missing or damaged file means starting afresh.
     pub fn load(&mut self) {
-        let saved = std::fs::read(&self.cache_file).ok().and_then(|bytes| {
-            serde_json::from_slice::<BTreeMap<String, CachedSession>>(&bytes).ok()
-        });
-        if let Some(entries) = saved {
-            self.entries = entries;
-            self.index_paths();
+        if let Some(entries) = Self::load_entries(&self.cache_file) {
+            self.snapshot = ClaudeSnapshot::from_entries(entries);
         }
     }
 
     pub fn save(&self) -> std::io::Result<()> {
-        if let Some(dir) = self.cache_file.parent() {
+        Self::save_entries(&self.cache_file, &self.snapshot.entries)
+    }
+
+    pub(crate) fn load_entries(cache_file: &Path) -> Option<BTreeMap<String, CachedSession>> {
+        std::fs::read(cache_file).ok().and_then(|bytes| {
+            serde_json::from_slice::<BTreeMap<String, CachedSession>>(&bytes).ok()
+        })
+    }
+
+    pub(crate) fn save_entries(
+        cache_file: &Path,
+        entries: &BTreeMap<String, CachedSession>,
+    ) -> std::io::Result<()> {
+        if let Some(dir) = cache_file.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let text = serde_json::to_string_pretty(&self.entries).map_err(std::io::Error::other)?;
-        tempest_core::config::write_atomic(&self.cache_file, text.as_bytes())
+        let text = serde_json::to_string_pretty(entries).map_err(std::io::Error::other)?;
+        tempest_core::config::write_atomic(cache_file, text.as_bytes())
     }
 
-    fn index_paths(&mut self) {
-        self.by_path =
-            self.entries.iter().map(|(id, entry)| (entry.file_path.clone(), id.clone())).collect();
+    pub(crate) fn snapshot(&self) -> Arc<ClaudeSnapshot> {
+        Arc::clone(&self.snapshot)
     }
 
-    /// Look for sessions on disk. A file whose time and size are as they
-    /// were keeps what was known about it; the rest are read again.
-    pub fn scan(&mut self) {
-        let projects = self.claude_dir.join("projects");
-        let Ok(project_dirs) = std::fs::read_dir(&projects) else {
-            return;
-        };
+    pub(crate) fn swap_snapshot(&mut self, snapshot: Arc<ClaudeSnapshot>) -> Arc<ClaudeSnapshot> {
+        std::mem::replace(&mut self.snapshot, snapshot)
+    }
+
+    /// Look for sessions on disk without mutating a cache. Returns `None`
+    /// when the projects directory cannot be read.
+    pub(crate) fn scan_entries(
+        claude_dir: &Path,
+        known_entries: &BTreeMap<String, CachedSession>,
+    ) -> Option<BTreeMap<String, CachedSession>> {
+        let projects = claude_dir.join("projects");
+        let project_dirs = std::fs::read_dir(&projects).ok()?;
         let mut found = BTreeMap::new();
         for project in project_dirs.flatten().filter(|entry| entry.path().is_dir()) {
             let encoded = project.file_name().to_string_lossy().into_owned();
@@ -157,7 +213,7 @@ impl MetadataCache {
                     continue;
                 };
                 let file_path = path.to_string_lossy().into_owned();
-                let unchanged = self.entries.get(&session_id).filter(|known| {
+                let unchanged = known_entries.get(&session_id).filter(|known| {
                     known.file_mtime == mtime
                         && known.file_size == size
                         && known.file_path == file_path
@@ -185,36 +241,32 @@ impl MetadataCache {
                 found.insert(session_id, entry);
             }
         }
-        self.entries = found;
-        self.index_paths();
+        Some(found)
+    }
+
+    /// Look for sessions on disk. A file whose time and size are as they
+    /// were keeps what was known about it; the rest are read again.
+    pub fn scan(&mut self) {
+        if let Some(found) = Self::scan_entries(&self.claude_dir, &self.snapshot.entries) {
+            self.snapshot = ClaudeSnapshot::from_entries(found);
+        }
     }
 
     /// Sessions, newest first.
     pub fn sessions(&self, scope: Scope, workspace: Option<&str>) -> Vec<SessionSummary> {
-        let project = workspace.map(encode_workspace_path);
-        let mut sessions: Vec<SessionSummary> = self
-            .entries
-            .values()
-            .filter(|entry| match scope {
-                Scope::All => true,
-                Scope::Project => project.as_deref() == Some(entry.project_path.as_str()),
-            })
-            .map(CachedSession::summary)
-            .collect();
-        newest_first(&mut sessions);
-        sessions
+        self.snapshot.sessions(scope, workspace)
     }
 
     pub fn session_by_file_path(&self, path: &str) -> Option<&CachedSession> {
-        self.entries.get(self.by_path.get(path)?)
+        self.snapshot.session_by_file_path(path)
     }
 
     pub fn file_path_for_session(&self, session_id: &str) -> Option<&str> {
-        self.entries.get(session_id).map(|entry| entry.file_path.as_str())
+        self.snapshot.entries.get(session_id).map(|entry| entry.file_path.as_str())
     }
 
     pub fn file_paths(&self) -> impl Iterator<Item = &str> {
-        self.by_path.keys().map(String::as_str)
+        self.snapshot.by_path.keys().map(String::as_str)
     }
 }
 

@@ -349,8 +349,7 @@ impl HistoryView {
             let found = cx
                 .background_executor()
                 .spawn(async move {
-                    let mut history = history.lock();
-                    let provider = history.provider(provider)?;
+                    let provider = history.aggregator().provider(provider)?;
                     if rescan {
                         provider.refresh();
                     }
@@ -363,7 +362,16 @@ impl HistoryView {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if this.sessions_request != request || this.provider != provider {
+                if this.sessions_request != request {
+                    // A refresh committed after the user changed query or scope;
+                    // re-query the current filter against the freshly scanned store
+                    // so newly indexed sessions are not missed until the next tick.
+                    if rescan && this.provider == provider {
+                        this.load_sessions(false, cx);
+                    }
+                    return;
+                }
+                if this.provider != provider {
                     return;
                 }
                 this.loading = false;
@@ -416,7 +424,7 @@ impl HistoryView {
             let (messages, matches, open_calls, prepared_calls) = cx
                 .background_executor()
                 .spawn(async move {
-                    let messages = history.lock().messages(&loaded_path);
+                    let messages = history.aggregator().messages(&loaded_path);
                     // What has nothing to show is left out here, once.
                     let messages: Vec<SessionMessage> = messages
                         .into_iter()
@@ -475,7 +483,9 @@ impl HistoryView {
         cx.spawn(async move |this, cx| {
             let id = cx
                 .background_executor()
-                .spawn(async move { history.lock().provider(provider)?.resume_id(&file_path) })
+                .spawn(
+                    async move { history.aggregator().provider(provider)?.resume_id(&file_path) },
+                )
                 .await;
             if let Some(id) = id {
                 let _ = this.update(cx, |_, cx| cx.emit(HistoryViewEvent::Resume(provider, id)));
@@ -1768,5 +1778,121 @@ mod tests {
         cx.run_until_parked();
         assert!(view.read_with(cx, |v, _| v.messages_request > req_before));
         assert!(view.read_with(cx, |v, _| v.messages.is_empty()));
+    }
+
+    #[gpui_kit::test]
+    fn changing_scope_during_refresh_requeries_newly_indexed_sessions(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use tempest_history::{HistoryProvider, ProviderId};
+
+        /// Simulates a scope switch reading the pre-refresh snapshot while a
+        /// refresh is in flight, then verifies the follow-up requery sees the
+        /// post-refresh state.
+        struct RefreshRaceProvider {
+            refreshed: AtomicBool,
+            all_scope_calls: AtomicUsize,
+        }
+
+        impl HistoryProvider for RefreshRaceProvider {
+            fn id(&self) -> ProviderId {
+                ProviderId::Claude
+            }
+            fn search_available(&self) -> bool {
+                false
+            }
+            fn initialize(&self) {}
+            fn sessions(&self, scope: Scope, workspace: Option<&str>) -> Vec<SessionSummary> {
+                let initial = SessionSummary {
+                    file_path: "/ws/app/s1.jsonl".into(),
+                    first_prompt: "Initial".into(),
+                    created_at: None,
+                    modified_at: Some("2026-01-01T10:00:00Z".into()),
+                    git_branch: None,
+                    cwd: Some("/ws/app".into()),
+                };
+                if scope == Scope::Project {
+                    return if workspace == Some("/ws/app") { vec![initial] } else { Vec::new() };
+                }
+                let call = self.all_scope_calls.fetch_add(1, Ordering::SeqCst);
+                if call == 0 || !self.refreshed.load(Ordering::SeqCst) {
+                    vec![initial]
+                } else {
+                    vec![
+                        SessionSummary {
+                            file_path: "/ws/other/s2.jsonl".into(),
+                            first_prompt: "Freshly indexed".into(),
+                            created_at: None,
+                            modified_at: Some("2026-01-02T10:00:00Z".into()),
+                            git_branch: None,
+                            cwd: Some("/ws/other".into()),
+                        },
+                        initial,
+                    ]
+                }
+            }
+            fn search(
+                &self,
+                query: &str,
+                scope: Scope,
+                workspace: Option<&str>,
+            ) -> Vec<SessionSummary> {
+                let query = query.to_lowercase();
+                self.sessions(scope, workspace)
+                    .into_iter()
+                    .filter(|s| s.first_prompt.to_lowercase().contains(&query))
+                    .collect()
+            }
+            fn messages(&self, _: &str) -> Vec<SessionMessage> {
+                Vec::new()
+            }
+            fn owns(&self, _: &str) -> bool {
+                true
+            }
+            fn sessions_touching_file(
+                &self,
+                _: &str,
+                _: Scope,
+                _: Option<&str>,
+            ) -> Vec<SessionSummary> {
+                Vec::new()
+            }
+            fn refresh(&self) {
+                self.refreshed.store(true, Ordering::SeqCst);
+            }
+            fn resume_id(&self, _: &str) -> Option<String> {
+                None
+            }
+        }
+
+        cx.update(gpui_kit::init);
+        let mut aggregator = Aggregator::default();
+        aggregator.register(Box::new(RefreshRaceProvider {
+            refreshed: AtomicBool::new(false),
+            all_scope_calls: AtomicUsize::new(0),
+        }));
+        let history = History::from(aggregator);
+
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            HistoryView::new(history, Some("/ws/app".into()), window, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(view.read_with(cx, |v, _| v.sessions.len()), 1);
+
+        // Start a refresh, then change scope to All before the refresh finishes
+        // updating the view; the first Scope::All read sees the pre-refresh
+        // snapshot and the completed refresh must trigger a requery.
+        view.update(cx, |v, cx| {
+            v.rescan = true;
+            v.load_sessions(false, cx);
+            v.scope = Scope::All;
+            v.load_sessions(false, cx);
+        });
+        cx.run_until_parked();
+
+        let prompts: Vec<String> =
+            view.read_with(cx, |v, _| v.sessions.iter().map(|s| s.first_prompt.clone()).collect());
+        assert_eq!(prompts, ["Freshly indexed", "Initial"]);
     }
 }

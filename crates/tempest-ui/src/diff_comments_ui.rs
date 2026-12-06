@@ -3351,7 +3351,7 @@ pub fn load_session_files(
     let Ok(canonical_worktree) = std::fs::canonicalize(worktree_path) else {
         return (Vec::new(), "Worktree path is unavailable".to_owned());
     };
-    let insights = source.service.lock().insights(&mut source.history.lock(), request);
+    let insights = source.service.lock().insights(source.history.aggregator(), request);
     let mut files = Vec::new();
     let mut seen = HashSet::new();
     for changed in &insights.files {
@@ -3413,7 +3413,7 @@ pub fn load_session_file_diff(
     let raw_abs = worktree_path.join(rel_path).to_string_lossy().into_owned();
     let resolver = PathResolver::default();
     let mut baseline = source.service.lock().file_baseline_bounded(
-        &mut source.history.lock(),
+        source.history.aggregator(),
         request,
         &raw_abs,
         Some(&modified_content),
@@ -3425,7 +3425,7 @@ pub fn load_session_file_diff(
         let canonical_abs = canonical_worktree.join(rel_path).to_string_lossy().into_owned();
         if canonical_abs != raw_abs {
             baseline = source.service.lock().file_baseline_bounded(
-                &mut source.history.lock(),
+                source.history.aggregator(),
                 request,
                 &canonical_abs,
                 Some(&modified_content),

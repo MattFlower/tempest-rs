@@ -24,6 +24,10 @@ Usage:
   tempest agent wait <id> [--timeout <sec>] [--for <any|idle|needs-input|exit|message>] [--json]
   tempest agent whoami [--json]
 
+  tempest review [--base <ref>] [--worktree <path>] [--request <text> | --request-file <path|->]
+      [--agent <claude|codex|antigravity>]... [--all] [--json]
+  tempest review show <review-id> [--all] [--json]
+
   tempest run fan-out --prompt <text> --agent <agent[:model[:effort]]> --agent <...>
       [--prompt-file <path|->] [--base <trunk|head|branch>] [--name <name>]
       [--repo <id|name>] [--from <id>] [--no-header] [--json]
@@ -139,6 +143,17 @@ targets your current worktree and attaches your agent ID automatically.
   - Waits until the agent finishes its turn, needs input, sends you a message, or exits (default `--for any`, `--timeout 300`, `0` = no timeout). Use `--for message` or `--for exit` on Pi or hookless agents.
 - `tempest agent whoami [--json]`
   - Prints your own `agentId`, `kind`, `worktree`, `parentAgentId`, and `lastSenderAgentId`.
+
+### Change Review (before a pull request)
+- `tempest review [--base <ref>] [--worktree <path>] [--request <text> | --request-file <path|->] [--agent <claude|codex|antigravity>]... [--all] [--json]`
+  - Reviews everything the worktree has changed since it left trunk (or `--base`), committed or not. Two reviewers that have not seen your conversation look for defects independently; it takes a few minutes and blocks until done.
+  - Pass what the change is for with `--request` (the user's own words, not your summary of what you did): requirements are checked against it.
+  - After the reviewers, a checker reads the code for each finding: does it hold, did this change cause it, and does anything written (a comment, a test, the docs, the request) say the behaviour is meant. **Fix**: it holds, this change caused it and nothing says it is meant. Fix these, and only what each describes. **Ask first**: it holds and this change caused it, but something written says it is meant, or it is a defect only under one reading of the request; the quotation is shown. Change nothing for these: tell the user and let them decide. Anything minor, pre-existing, not part of the change or not confirmed is counted and not shown: leave it alone unless the user asks.
+  - "No findings" is a normal result. Do not re-run a review to look for more.
+  - `--agent` names the reviewers (at most two; by default Claude and Codex when both are installed, else the one there is, twice; Antigravity only when named). Refused on SSH host folders.
+  - Run a review when the user asks for one, or when Tempest's MCP instructions tell you to before a pull request. Do not run one unasked otherwise: whether agents review before pull requests is the user's setting (Settings → Agents → Change Review, `changeReview` in `config.json`). Where that setting offers them, the MCP tools `start_change_review` and `wait_for_change_review` run the same review without blocking for all of it.
+- `tempest review show <review-id> [--all] [--json]`
+  - Shows an earlier review again; `--all` lists what it withheld.
 
 ### Multi-Agent Fan-Out Runs
 - `tempest run fan-out --prompt <text> --agent <agent[:model[:effort]]> --agent <...> [--prompt-file <path|->] [--base <trunk|head|branch>] [--name <name>] [--repo <id|name>] [--from <id>] [--no-header] [--json]`

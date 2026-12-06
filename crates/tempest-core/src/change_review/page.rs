@@ -1,0 +1,185 @@
+//! A review as a page the author reads in the app: Markdown, shown in the
+//! Markdown viewer. The same three parts as the command line prints: what
+//! to fix, what to ask about first, and a count of the rest.
+
+use std::fmt::Write as _;
+use std::path::PathBuf;
+
+use super::{Check, Finding, Intent, REVIEWS_DIR, ReviewReport, Tier, reviews_dir};
+use crate::config::{Paths, write_atomic_private_under};
+
+/// Reviewers' words on one line, with nothing in them read as markup.
+fn inline(text: &str) -> String {
+    let mut out = String::new();
+    for ch in text.split_whitespace().collect::<Vec<_>>().join(" ").chars() {
+        match ch {
+            '<' => out.push_str("&lt;"),
+            '\\' | '`' | '*' | '_' | '[' | ']' | '#' | '|' | '!' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn finding(page: &mut String, finding: &Finding) {
+    let place = if finding.line > 0 {
+        format!("{}:{}", finding.file, finding.line)
+    } else {
+        finding.file.clone()
+    };
+    let _ = writeln!(
+        page,
+        "### {} · {} · {}\n\n`{}`\n\n{}\n",
+        finding.id,
+        finding.severity.as_str(),
+        inline(&finding.title),
+        place.replace('`', "'"),
+        inline(&finding.failure_scenario),
+    );
+    if !finding.rule.is_empty() {
+        let _ = writeln!(page, "Rule: {}\n", inline(&finding.rule));
+    }
+    if finding.grounded && !finding.evidence.trim().is_empty() {
+        // A fence the quoted code cannot close.
+        let _ =
+            writeln!(page, "~~~~~~\n{}\n~~~~~~\n", finding.evidence.replace("~~~~~~", "~~~~~ ~"));
+    }
+    let by = finding.reviewers.join(" and ");
+    let _ = writeln!(page, "{}\n", inline(&found_by(finding, &by)));
+    if let Some(check) = finding.check.as_ref().filter(|_| finding.tier == Tier::Ask) {
+        let (quote, _) = asked_about(check);
+        let _ = writeln!(page, "> {}\n\n{}\n", inline(quote), inline(&written_at(check)));
+    }
+}
+
+/// Who found it and what the check made of it, in a sentence or two.
+pub fn found_by(finding: &Finding, by: &str) -> String {
+    match (&finding.check, finding.tier) {
+        (Some(check), Tier::Fix | Tier::Ask) if !check.why.trim().is_empty() => {
+            format!("Found by {by}. Checked: {}", check.why.trim())
+        }
+        (Some(_), Tier::Fix | Tier::Ask) => format!("Found by {by}. Checked."),
+        (None, Tier::Fix) => format!("Found by {by}. Not checked: {}.", finding.why),
+        _ => format!("Found by {by}. Withheld because: {}.", finding.why),
+    }
+}
+
+/// What a finding to ask about turns on: the passage quoted, and whether
+/// it is the request read two ways and not a statement of intent.
+pub fn asked_about(check: &Check) -> (&str, bool) {
+    if check.intent == Intent::Stated {
+        (check.quote.trim(), false)
+    } else {
+        (check.passage.trim(), true)
+    }
+}
+
+/// Where what the checker quotes is written, and whether it was found
+/// there; for an open reading, the reading under which the code is right.
+pub fn written_at(check: &Check) -> String {
+    let (_, open) = asked_about(check);
+    let (source, found) = if open {
+        (check.passage_source.trim(), check.passage_found)
+    } else {
+        (check.source.trim(), check.quote_found)
+    };
+    let place = if source.is_empty() { "somewhere" } else { source };
+    let written = if found {
+        format!("Written in {place}.")
+    } else {
+        format!("Said to be written in {place}; the quotation was not found there, so check it.")
+    };
+    if open && !check.other_reading.trim().is_empty() {
+        format!("{written} Read another way, the code is right: {}", check.other_reading.trim())
+    } else {
+        written
+    }
+}
+
+/// What the two lists are, as both the page and the command line say it.
+pub const FIX: &str = "Each of these holds, comes from this change, and nothing written says the behaviour is meant. Fix what each describes and no more.";
+pub const ASK: &str = "Each of these holds and comes from this change, but something written says the behaviour is meant, or it is a defect only under one reading of what was asked for. Whether to change it is the author's decision, not one to make while fixing.";
+
+/// The report as Markdown. What it withheld is counted, not listed.
+pub fn report_markdown(report: &ReviewReport) -> String {
+    let short = |sha: &str| sha.chars().take(8).collect::<String>();
+    let reviewers: Vec<String> = report
+        .reviewers
+        .iter()
+        .map(|run| match &run.error {
+            Some(_) => format!("{} (did not finish)", run.agent),
+            None => run.agent.clone(),
+        })
+        .collect();
+    let mut page = format!(
+        "# Change review\n\n{} files, +{} −{} against `{}` ({}). Reviewers: {}.\n\n",
+        report.files_changed,
+        report.additions,
+        report.deletions,
+        report.base_name.replace('`', "'"),
+        short(&report.base),
+        reviewers.join(", "),
+    );
+    let fix: Vec<&Finding> = report.in_tier(Tier::Fix).collect();
+    let ask: Vec<&Finding> = report.in_tier(Tier::Ask).collect();
+    if fix.is_empty() && ask.is_empty() {
+        // One reviewer finding nothing is half a review.
+        page.push_str(if report.reviewers.iter().any(|run| run.error.is_some()) {
+            "**No findings from the one reviewer that finished.** Review again for a full review.\n\n"
+        } else {
+            "**No findings.** Nothing here needs fixing before a pull request.\n\n"
+        });
+    }
+    if !fix.is_empty() {
+        let _ = writeln!(page, "## Fix ({})\n\n{FIX}\n", fix.len());
+        fix.iter().for_each(|found| finding(&mut page, found));
+    }
+    if !ask.is_empty() {
+        let _ = writeln!(page, "## Ask first ({})\n\n{ASK}\n", ask.len());
+        ask.iter().for_each(|found| finding(&mut page, found));
+    }
+    let counts = report.withheld_counts();
+    if !counts.is_empty() {
+        let counts: Vec<String> =
+            counts.iter().map(|(kind, count)| format!("{count} {}", kind.label())).collect();
+        let _ = writeln!(
+            page,
+            "## Not shown\n\n{}. `tempest review show {} --all` lists them.\n",
+            counts.join(", "),
+            report.id
+        );
+    }
+    for note in &report.notes {
+        let _ = writeln!(page, "> {}\n", inline(note));
+    }
+    page
+}
+
+/// Write the report's page beside the report, for the user alone to read.
+pub fn save_page(paths: &Paths, report: &ReviewReport) -> Result<PathBuf, String> {
+    write_atomic_private_under(
+        paths.root(),
+        &[REVIEWS_DIR],
+        &format!("{}.md", report.id),
+        report_markdown(report).as_bytes(),
+    )
+    .map_err(|error| format!("The review's page could not be saved: {error}"))
+}
+
+/// The newest saved review of a worktree, if it has had one.
+pub fn latest_report(paths: &Paths, worktree: &str) -> Option<ReviewReport> {
+    // A report names its worktree by the path git gives, links resolved.
+    let same = std::fs::canonicalize(worktree).ok().map(|path| path.to_string_lossy().into_owned());
+    std::fs::read_dir(reviews_dir(paths))
+        .ok()?
+        .flatten()
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
+        .filter_map(|entry| {
+            serde_json::from_slice::<ReviewReport>(&std::fs::read(entry.path()).ok()?).ok()
+        })
+        .filter(|report| report.worktree == worktree || same.as_deref() == Some(&report.worktree))
+        .max_by_key(|report| report.created_at_ms)
+}

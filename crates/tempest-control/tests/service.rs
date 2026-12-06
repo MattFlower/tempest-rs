@@ -1481,6 +1481,7 @@ exit 1
         pages: &pages,
         host_machine: None,
         browser: None,
+        reviews: None,
         connect: &mut connect,
     };
     let req = serde_json::json!({

@@ -1,0 +1,297 @@
+# Change Review
+
+A review of a worktree's change before a pull request: `tempest review`, and
+the MCP tools `start_change_review` / `wait_for_change_review`. This page is
+about what is easy to get wrong when changing it. The research behind the
+design is in `~/code/accelerate-docs` (code-review notes) and Limitless's
+review evals.
+
+## What it is for, and what it must not become
+
+Reviewers want to report something. Left alone they report nitpicks, defects
+that were there before the change, and things not in the change at all, and
+they rate the same finding differently from run to run. Everything here
+exists to stop that reaching the author:
+
+- **Reviewers report facts, never severity.** Each finding carries a
+  consequence and a trigger from fixed lists, where the defect comes from, and
+  the code that shows it (`change_review/prompt.rs`). Wording a prompt
+  differently did not make reviewers rate alike, so they are not asked to rate.
+- **Code decides severity and whether a finding is shown**
+  (`change_review/decide.rs`): a consequence × trigger table gives the
+  severity; a finding not tied to a changed line, pre-existing, minor or about
+  style is **withheld**: kept in the report, counted, and not shown unless
+  asked for (`--all`).
+- **The report is made to be fixed unread.** The owner hands it to an agent.
+  Two things go wrong then: a fix undoes something written that way on
+  purpose, and fixes for what the change did not cause make the change grow.
+  So what passes the rules above is **checked** by a third run
+  (`prompt::check_prompt`), which answers three questions of fact about each
+  finding: does it hold, did this change cause it, and does anything written
+  (a comment, a test asserting that very behaviour, the docs or rules, the
+  request) say the behaviour is meant, quoted with its place.
+  `decide::settle` places the finding from those answers; the checker's own
+  `hand_off` is not read.
+  - **Fix**: holds, caused by the change, nothing written against it.
+  - **Ask first**: holds and caused by the change, but something written says
+    it is meant, or (a second question, `prompt::reading_prompt`, asked only
+    of what would otherwise be fixed) it is a defect only under one reading
+    of the request where another reading, under which the code is right, is
+    defensible. The passage and the other reading are shown. The quotation goes to the owner; agents are told to change
+    nothing. The quotation is looked up where the checker says it is
+    (`Sources::has_quote`) and the report says when it was not found; that
+    informs, it does not move the finding.
+  - **Withheld**: does not hold or could not be confirmed (`unconfirmed`), or
+    the code behaved that way before (`pre_existing`).
+- **The checker can withhold only on something written.** Its opinion that a
+  behaviour is reasonable is not an intent, and the prompt says so. Measured,
+  that is what kept it from dropping real defects.
+- **Claude checks** when installed, else the first reviewer. Measured, Codex
+  is the better finder and Claude the better checker (below).
+- **A finding the check did not answer stays under Fix, marked not checked**,
+  with a note; of those, one reviewer's word is listed five times at most
+  (`MAX_UNCONFIRMED`). At most 24 findings are checked, eight to a run, the
+  runs at once.
+- Two reviewers finding the same thing no longer decides where it goes, only
+  the order: it comes first, and the report says who found it.
+- **An empty report is a normal answer**, and the prompt, the report and the
+  instructions to agents all say so.
+
+Do not add: a severity field for reviewers to fill in, majority voting among
+more reviewers, running code as a filter on findings, deleting a finding
+that fails a check (demote it; the research found each of the first three made
+results worse, and deletion costs recall), or a way for the checker to
+withhold a finding without quoting something written.
+
+## The parts
+
+- `tempest-core/src/change_review/`: no UI, no herdr-core.
+  - `scope.rs`: what changed since the merge base with trunk (committed or
+    not), by changed line. Rules (`CLAUDE.md`, `AGENTS.md`) are read from the
+    **base** commit, so a change cannot write the rule it is judged by.
+  - `prompt.rs`: the reviewers' prompt, the pairing prompt and the check's.
+  - `decide.rs`: severity, scope and evidence checks, pairing, and where a
+    checked finding goes.
+  - `mod.rs`: `run_review` runs two reviewers in parallel through the headless
+    runner Code Review's guides use (`pr/understanding.rs`), then a pairing
+    call (falling back to text similarity), then the check, and saves the
+    report under
+    `change-reviews/<id>.json` in the data directory, readable by the user
+    only.
+- `tempest-control/src/review.rs`: what agents are offered. `run` (the
+  installed agents, the user's settings and Keychain), `report_json`, the two
+  MCP tools and the instruction text.
+- `tempest-app/src/app_view/change_review.rs`: the commands Review Changes
+  and Show Last Change Review. The review runs on a background thread; the
+  report is written as Markdown (`change_review/page.rs`) beside the saved
+  report and opened in the Markdown viewer if its worktree is still the one in
+  front. One review per worktree at a time, across windows. No request is
+  passed (the app does not know what the change was for), so missing
+  requirements are not looked for from here.
+
+## Reviewers
+
+Claude and Codex when both are installed, else the one there is, twice.
+Antigravity reviews only when named (`--agent antigravity`): headless, it
+runs in its plan mode with a short list of shell commands allowed, and `git`
+is one of them, so it is not held to reading the way the others are. Claude
+runs in plan mode and Codex in a read-only sandbox. The checker runs the
+same way as a reviewer.
+
+Reviewers never see the conversation that wrote the change, only the diff,
+the base's rules and the request.
+
+## The setting
+
+`changeReview` in `config.json` (`ChangeReviewMode`), Settings → Agents →
+Change Review. Unset means `whenAsked`.
+
+| Value | Tools listed | Instructions |
+|-------|--------------|--------------|
+| `off` | no | none |
+| `whenAsked` | yes | run it when the user asks; never unasked |
+| `always` | yes | run it before opening a pull request |
+
+The setting changes what agents are *told*; nothing blocks `gh pr create`.
+It is read when an agent's MCP server starts, so it applies to agents started
+afterwards. `tempest review` in a terminal works whatever it says: that is the
+user's own command. With every other MCP tool switched off, the server is
+still registered for an agent unless Change Review is off too
+(`agents.rs`, `mcp()`).
+
+Not offered on SSH hosts: the reviewers and the repository are on the Mac.
+
+## Why two tools
+
+A review takes minutes; an MCP client gives a tool call about one (Codex 60
+seconds, Antigravity three minutes). `start_change_review` returns at once
+with an id; `wait_for_change_review` blocks for at most 50 seconds and answers
+`running` until the review is done. The review runs on a thread of the MCP
+server (`Reviews` in `review.rs`), which lives as long as the agent's session:
+a review does not outlive the session that asked for it, but a finished
+report is on disk and `wait_for_change_review` reads it from there under any
+server. A worktree has one review running at a time.
+
+What agents get back leaves out withheld findings *and* the reviewers' own
+summaries, which may mention them: an agent shown a minor finding tends to
+act on it.
+
+## Testing
+
+Stand-in agents are shell scripts on a scratch search path
+(`change_review/tests.rs`, and `review_in_scratch` in `tempest-control`'s
+`cli.rs`); the MCP tools are tested with a stand-in runner (`review.rs`). For
+a real run without touching real data:
+
+```sh
+TEMPEST_CONFIG_DIR=<scratch> TEMPEST_KEYCHAIN_SERVICE=tempest3-review-scratch \
+  ./target/debug/tempest review --request-file request.txt
+```
+
+## Measuring it
+
+`crates/tempest-core/examples/review_eval.rs` runs Change Review on changes
+whose defects are known and prints what the author would have been shown
+(grading is `change_review/eval.rs`). Run it before and after any change to
+the prompt, the severity table, the cap or the tiers, and decide by the
+numbers:
+
+```sh
+cargo run --release -p tempest-core --example review_eval -- \
+    --cases ~/code/limitless/evals/review/cases.json --repo ~/code/limitless \
+    --out <scratch dir> --split dev --jobs 2
+```
+
+- **Cases** are Limitless's review cases: a base and head commit, the request,
+  and for `real` cases the adjudicated defects (file and line range). A finding
+  is a defect when it names the same file and a line within five of the
+  defect's. `evals/change-review/tempest-cases.json` holds a few merged
+  Tempest pull requests, unaudited: use them to see how much is shown, not to
+  count false blocks.
+- **Held-out cases are never loaded.** They exist to check a decision once,
+  and anything tuned on them stops being a check. Decide on `--split dev`.
+- **What it reports:** required defects under Fix, shown at all (Fix or Ask
+  first), and reported at all; on clean changes, reviews with anything under
+  Fix and findings shown per review; with `--labels`, how much of the Fix
+  list is a defect the change brought, how much is no defect, and how many
+  such defects are not under Fix; with `--repeats N`, how often the same defect got the same severity.
+- **Each case runs in a scratch repository** made from its two commits alone,
+  with `evals/` removed, so reviewers cannot read the answers or the commits
+  that later fixed the defects.
+- **Cost:** every review is two real agent runs of several minutes. `--limit`
+  and `--ids` keep a run small; reports are saved as they finish, so a stopped
+  run resumes, and `--grade-only` regrades what is saved without running
+  anything. The whole dev split is 49 cases.
+- **A finding at no recorded defect is not thereby wrong.** The cases record
+  serious defects and few small ones, and a "clean" case is clean of serious
+  ones only: read closely, six clean cases held ten real minor defects.
+  `--labels FILE` gives the grader judgements made by reading the code
+  (`eval::Judgement`: file, lines, verdict, severity, whether the change
+  brought it, and the titles of findings known to make that claim). With them
+  every finding is counted by what it turned out to be and by where the
+  report put it, which keeps apart a finding where there is no defect, a
+  small defect rated as a serious one, and a serious one rated too low. A
+  finding nobody judged counts as not judged. Several claims often sit on the
+  same lines with different verdicts, and then only a judgement that names the
+  finding's title settles it: judge findings, not places.
+  A judged finding is one of the recorded defects only if its judgement says
+  which (`recorded`); a finding nobody judged is still matched by place, and
+  the summary says how many were matched each way.
+- **Other ways to review** can be measured on the same cases: `--agent
+  antigravity`, and `--raw codex-review` or `--raw claude-code-review` for
+  those commands as they ship, graded by their own ratings.
+
+### What the check was measured to do (2026-12-06)
+
+The check's prompt was run over all 211 findings Claude + Codex reported on
+a 17-case subset, each finding already judged by two readers ("genuine" =
+real and caused by the change). Of the 77 findings the old rules showed, 43
+were genuine (56%), 29 judgement calls, 1 older than the change, 2 not
+defects. With Claude checking, 48 go to Fix, 36 of them genuine (75%), none
+older and none not a defect. With Codex checking, 62 and 38 (61%): it found
+a stated intent for 22 of 199 findings and marked 167 to fix.
+
+Claude's check held back 12 of 107 genuine findings over all 211: nine to
+Ask first with a quotation (the request or a comment states an intent the
+finding says is wrong, which is the owner's call) and three as older than
+the change. It never marked a genuine finding as not holding. What it cannot
+catch: judgement calls where nothing is written either way ("is this worth
+doing at all"); 10 of the 48 are those.
+
+**The second question** (is the finding a defect only under one reading of
+the request?) came from reading the 25 judgement calls that still reached
+Fix on fresh runs: about half rested on an open reading of the request, the
+rest were true but rare or diagnostic-only. Asked of the 82 findings under
+Fix in the wording now built in, it moved 28 to Ask first: 17 judgement
+calls, 1 non-defect, 9 genuine defects (7 minor, 2 major, one of them a
+recorded defect) and 1 the judges split on. The Fix list went from 66% to
+83% genuine (45 of 54), with 8 judgement calls left. The answer varies from
+run to run: an earlier run, with the companion question below in the same
+prompt, moved 15 (12 judgement calls, 3 genuine), and the two runs agreed on
+67 of 82 findings. A companion
+question (does the program do something wrong or is only a message affected;
+does it need a rare condition) was **rejected on the numbers**: "rare"
+removed 28 genuine findings for 19 judgement calls, "diagnostic only" 14 for
+10. Do not add a likelihood or cost question to the check.
+
+The full account is in the research repository (`agentic-dev-research`,
+`research/change-review-measurement`). Not measured yet: the check as built
+in, on fresh runs over the whole dev split, and how much applying a review's
+fixes grows a change.
+
+### What the dev split showed (2026-12-04)
+
+All 49 dev cases, one review each (Claude and Codex), with the report as it
+was then (**Must fix**: both reviewers; **Worth a look**: one reviewer, five
+at most), before the rule below:
+
+**These recall figures are too high.** They match a finding to a recorded
+defect by place (same file, within five lines), and judging findings by what
+they claim showed that this roughly doubles apparent recall: on a 17-case
+subset the same reviewers showed 8 of 16 required defects by place and 5 by
+claim. The grader now matches by claim where a finding has been judged
+(`--labels`), and the 49 cases have not been regraded that way. What the
+judged subset showed, and what followed from it, is in the research
+repository (`agentic-dev-research`, `research/change-review-measurement`).
+
+| | Result |
+|---|---|
+| Required defects reported by a reviewer | 38 of 51 (75%) |
+| Required defects shown at all | 22 of 51 (43%) |
+| Required defects under Must fix | 13 of 51 (25%) |
+| Clean changes with a Must fix | 2 of 16 |
+| Findings shown per clean change | 1.2 |
+| Findings shown at no known defect, per defective change | 5.1 |
+
+Codex found every defect that was found; Claude found half of them and none
+that Codex missed, so Claude's part is confirmation. Replaying other rules
+over the saved reports (no new agent runs):
+
+- **Reordering the cap does nothing.** No recorded feature of a one-reviewer
+  finding (severity, consequence, trigger, origin, reviewer, security,
+  evidence length) predicts a known defect: all sit near 15%, and every
+  ordering tried landed inside the range of a random shuffle (19 to 28 of 51).
+- **Where it points does.** A one-reviewer finding on a line the change added
+  was a known defect 36 times in 197 (18%); on the unchanged lines a diff
+  shows around a change, 3 in 70 (4%). Hence the rule now in `decide.rs`: one
+  reviewer's finding is withheld (`beside_change`) unless it, or its cause,
+  is on a line the change wrote. Replayed, that gave 23 of 51 shown, 0.9
+  shown per clean change and 4.2 unlabelled per defective one. It has not
+  been confirmed by a fresh run, and the replay could not see `caused_by`
+  lines, which the rule also accepts.
+- **Rejected on the numbers:** no cap (30 of 51 shown, 8.5 unlabelled per
+  review); letting an "unusual" trigger keep its severity (5 of 16 clean
+  changes blocked); rating unmet requirements with an unusual trigger minor
+  (one false block fewer, one real defect fewer).
+
+Not yet measured: severity agreement across repeats (`--repeats`).
+
+A case whose commit is missing from `--repo` is refused. Some dev cases'
+heads are pull-request commits that a plain checkout does not have: fetch
+them by id into a scratch `git clone --shared` and point `--repo` at that.
+
+## Not built yet
+
+Re-review of only the fix, actions on a finding in the app (open its line,
+send it to an agent), a request for reviews started in the app, SSH hosts,
+Jujutsu workspaces without a colocated git repository.

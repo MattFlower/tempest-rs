@@ -26,6 +26,12 @@
 //! and a serious one rated too low. A finding nobody has judged is counted as
 //! not judged, never as wrong.
 //!
+//! Where a finding points is also a poor test of whether it is a recorded
+//! defect: reviewers often report a different problem on the same lines, and
+//! counting those doubled the apparent recall. So a finding that has been
+//! judged is a recorded defect only if its judgement says which one; only a
+//! finding nobody judged is still matched by place.
+//!
 //! Cases marked `heldout` are never run: they exist to check a decision once
 //! it is made, and anything tuned on them stops being a check.
 
@@ -123,6 +129,9 @@ pub struct Judgement {
     pub introduced: bool,
     #[serde(default)]
     pub summary: String,
+    /// The recorded defect this is, by its place in the case's list.
+    #[serde(default)]
+    pub recorded: Option<usize>,
     /// Titles of findings known to make this claim. Several claims can sit
     /// on the same lines, and only the words tell them apart.
     #[serde(default)]
@@ -207,14 +216,34 @@ fn near(finding: &Finding, file: &str, (first, last): (usize, usize)) -> bool {
         && finding.line <= last + LINE_SLACK
 }
 
-/// What `finding` turned out to be. A judgement that names its title
-/// settles it. Otherwise the case's recorded defects and the judgements near
-/// where it points do, when they all say the same.
-pub fn truth_of(case: &EvalCase, judged: &[Judgement], finding: &Finding) -> Truth {
-    if let Some(named) = judged.iter().find(|judgement| {
+/// The judgement that names `finding`, if one does.
+fn named<'a>(judged: &'a [Judgement], finding: &Finding) -> Option<&'a Judgement> {
+    judged.iter().find(|judgement| {
         judgement.file == finding.file && judgement.titles.contains(&finding.title)
-    }) {
-        return named.truth();
+    })
+}
+
+/// Whether `finding` is the case's recorded defect number `index`: by what
+/// its judgement says when it has been judged, and otherwise by where it
+/// points.
+pub fn is_defect(case: &EvalCase, judged: &[Judgement], finding: &Finding, index: usize) -> bool {
+    match named(judged, finding) {
+        Some(judgement) => judgement.recorded == Some(index),
+        None => case.defects.get(index).is_some_and(|defect| points_at(finding, defect)),
+    }
+}
+
+/// What `finding` turned out to be. A judgement that names its title
+/// settles it. Otherwise the case's recorded defects and the judgements of a
+/// place (those that name no finding) near where it points do, when they all
+/// say the same.
+pub fn truth_of(case: &EvalCase, judged: &[Judgement], finding: &Finding) -> Truth {
+    if let Some(named) = named(judged, finding) {
+        return match named.recorded.and_then(|index| case.defects.get(index)) {
+            Some(defect) if serious(&defect.severity) => Truth::Serious,
+            Some(_) => Truth::Small,
+            None => named.truth(),
+        };
     }
     let recorded = case
         .defects
@@ -223,6 +252,8 @@ pub fn truth_of(case: &EvalCase, judged: &[Judgement], finding: &Finding) -> Tru
         .map(|defect| if serious(&defect.severity) { Truth::Serious } else { Truth::Small });
     let judged = judged
         .iter()
+        // One that names its findings speaks for those only.
+        .filter(|judgement| judgement.titles.is_empty())
         .filter(|judgement| near(finding, &judgement.file, judgement.lines))
         .map(Judgement::truth);
     let mut said: Vec<Truth> = recorded.chain(judged).collect();
@@ -339,6 +370,9 @@ pub struct CaseGrade {
     /// How many reviewers did not finish.
     pub reviewers_failed: usize,
     pub outcomes: Outcomes,
+    /// Findings a judgement names; the rest are matched to defects by place.
+    pub named: usize,
+    pub findings: usize,
 }
 
 pub fn grade(case: &EvalCase, judged: &[Judgement], report: &ReviewReport) -> CaseGrade {
@@ -350,8 +384,11 @@ pub fn grade(case: &EvalCase, judged: &[Judgement], report: &ReviewReport) -> Ca
     let found = |keep: &dyn Fn(&&Finding) -> bool| {
         case.defects
             .iter()
-            .filter(|defect| defect.required)
-            .filter(|defect| report.findings.iter().filter(keep).any(|f| points_at(f, defect)))
+            .enumerate()
+            .filter(|(_, defect)| defect.required)
+            .filter(|(index, _)| {
+                report.findings.iter().filter(keep).any(|f| is_defect(case, judged, f, *index))
+            })
             .count()
     };
     CaseGrade {
@@ -367,21 +404,29 @@ pub fn grade(case: &EvalCase, judged: &[Judgement], report: &ReviewReport) -> Ca
             .findings
             .iter()
             .filter(shown)
-            .filter(|finding| !case.defects.iter().any(|defect| points_at(finding, defect)))
+            .filter(|finding| {
+                !(0..case.defects.len()).any(|index| is_defect(case, judged, finding, index))
+            })
             .count(),
         withheld: report.in_tier(Tier::Withheld).count(),
         reviewers_failed: report.reviewers.iter().filter(|run| run.error.is_some()).count(),
         outcomes,
+        named: report.findings.iter().filter(|f| named(judged, f).is_some()).count(),
+        findings: report.findings.len(),
     }
 }
 
 /// Whether repeats of one case gave the same defect the same severity:
 /// `(pairs that agree, pairs compared)`, over every defect (required or not)
 /// and every two repeats that both reported it.
-pub fn severity_agreement(case: &EvalCase, repeats: &[ReviewReport]) -> (usize, usize) {
+pub fn severity_agreement(
+    case: &EvalCase,
+    judged: &[Judgement],
+    repeats: &[ReviewReport],
+) -> (usize, usize) {
     let mut agree = 0;
     let mut compared = 0;
-    for defect in &case.defects {
+    for index in 0..case.defects.len() {
         // The most severe finding a repeat has for the defect speaks for it.
         let given: Vec<Severity> = repeats
             .iter()
@@ -389,7 +434,7 @@ pub fn severity_agreement(case: &EvalCase, repeats: &[ReviewReport]) -> (usize, 
                 report
                     .findings
                     .iter()
-                    .filter(|finding| points_at(finding, defect))
+                    .filter(|finding| is_defect(case, judged, finding, index))
                     .map(|finding| finding.severity)
                     .max()
             })
@@ -428,6 +473,8 @@ pub struct Summary {
     pub severity_pairs: usize,
     /// Every finding of every review, clean cases and real ones together.
     pub outcomes: Outcomes,
+    pub named: usize,
+    pub findings: usize,
 }
 
 pub fn summarize(grades: &[CaseGrade], agreement: (usize, usize)) -> Summary {
@@ -439,6 +486,8 @@ pub fn summarize(grades: &[CaseGrade], agreement: (usize, usize)) -> Summary {
     for grade in grades {
         summary.half_reviews += usize::from(grade.reviewers_failed > 0);
         summary.outcomes.merge(&grade.outcomes);
+        summary.named += grade.named;
+        summary.findings += grade.findings;
         if grade.clean {
             summary.clean_reviews += 1;
             summary.clean_blocked += usize::from(grade.must_fix > 0);
@@ -476,6 +525,10 @@ impl Summary {
     /// The figures as a person reads them.
     pub fn text(&self) -> String {
         let mut lines = vec![
+            format!(
+                "{} of {} findings are matched to recorded defects by what they claim, the rest by where they point.",
+                self.named, self.findings
+            ),
             format!("Changes with known defects: {} reviews", self.real_reviews),
             format!(
                 "  Required defects under Must fix:   {}",
@@ -536,7 +589,7 @@ pub fn grade_all(
         let Some(repeats) = reports.get(&case.id) else { continue };
         let judged = labels.get(&case.id).map_or(&[][..], Vec::as_slice);
         grades.extend(repeats.iter().map(|report| grade(case, judged, report)));
-        let (agree, compared) = severity_agreement(case, repeats);
+        let (agree, compared) = severity_agreement(case, judged, repeats);
         agreement = (agreement.0 + agree, agreement.1 + compared);
     }
     let summary = summarize(&grades, agreement);
@@ -644,6 +697,8 @@ mod tests {
                   "introduced": false },
                 // Two claims on the same lines: only a title tells them apart.
                 { "file": "y.rs", "lines": [5, 5], "verdict": "debatable" },
+                { "file": "w.rs", "lines": [5, 5], "verdict": "debatable" },
+                { "file": "w.rs", "lines": [6, 6], "verdict": "not_real" },
                 { "file": "y.rs", "lines": [5, 5], "verdict": "real", "severity": "nit",
                   "titles": ["Named"] },
             ] } })
@@ -660,20 +715,49 @@ mod tests {
             ("x.rs", 40, "worth_a_look", "major"),
             // Real, and older than the change.
             ("x.rs", 70, "must_fix", "major"),
-            // Judgements disagree here and none names it.
+            // Two judgements of this place disagree and none names it.
+            ("w.rs", 5, "worth_a_look", "major"),
+            // Only the judgement of the place applies: the other names its finding.
             ("y.rs", 5, "worth_a_look", "major"),
             // One names this.
             ("y.rs", 6, "worth_a_look", "major"),
             // Nobody looked.
             ("z.rs", 1, "must_fix", "major"),
         ]);
-        review.findings[6].title = "Named".to_owned();
+        review.findings[7].title = "Named".to_owned();
         let graded = grade(&cases[1], &labels["clean-1"], &review);
         assert_eq!(graded.outcomes.of(Truth::Small), [1, 2, 1]);
         assert_eq!(graded.outcomes.of(Truth::NotADefect), [0, 1, 0]);
         assert_eq!(graded.outcomes.of(Truth::PreExisting), [1, 0, 0]);
-        assert_eq!(graded.outcomes.of(Truth::Debatable), [0, 0, 0]);
+        assert_eq!(graded.outcomes.of(Truth::Debatable), [0, 1, 0]);
         assert_eq!(graded.outcomes.of(Truth::Unjudged), [1, 1, 0]);
+
+        // A judged finding is a recorded defect only if its judgement says so.
+        let labels = load_labels(
+            &json!({ "cases": { "real-1": [
+                { "file": "src/a.rs", "lines": [21, 21], "verdict": "real", "severity": "minor",
+                  "titles": ["Beside it"] },
+                { "file": "src/b.rs", "lines": [40, 40], "verdict": "real", "severity": "minor",
+                  "recorded": 1, "titles": ["Far from it"] },
+            ] } })
+            .to_string(),
+        )
+        .unwrap();
+        let mut by_claim = report(&[
+            // On the first defect's lines, and about something else.
+            ("src/a.rs", 21, "must_fix", "major"),
+            // Nowhere near the second defect's lines, and it.
+            ("src/b.rs", 40, "worth_a_look", "major"),
+        ]);
+        by_claim.findings[0].title = "Beside it".to_owned();
+        by_claim.findings[1].title = "Far from it".to_owned();
+        let by_claim = grade(&cases[0], &labels["real-1"], &by_claim);
+        assert_eq!((by_claim.found_must_fix, by_claim.found_shown), (0, 1));
+        assert_eq!(by_claim.shown_unmatched, 1);
+        assert_eq!((by_claim.named, by_claim.findings), (2, 2));
+        // The recorded defect's severity speaks, not the judgement's.
+        assert_eq!(by_claim.outcomes.of(Truth::Serious), [0, 1, 0]);
+        assert_eq!(by_claim.outcomes.of(Truth::Small), [1, 0, 0]);
 
         // A recorded defect is a judgement too, by its severity.
         let real = report(&[
@@ -687,8 +771,8 @@ mod tests {
 
         let summary = summarize(&[graded, real], (0, 0));
         let text = summary.text();
-        assert!(text.contains("(7 of the 9 shown are judged)"), "{text}");
-        assert!(text.contains("Shown where there is no defect:            1/7 (14%)"), "{text}");
+        assert!(text.contains("(8 of the 10 shown are judged)"), "{text}");
+        assert!(text.contains("Shown where there is no defect:            1/8 (12%)"), "{text}");
         assert!(text.contains("Small defects rated as Must fix:           2/4 (50%)"), "{text}");
         assert!(text.contains("Serious defects not under Must fix:        2/2 (100%)"), "{text}");
     }

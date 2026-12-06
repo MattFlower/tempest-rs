@@ -162,6 +162,9 @@ cargo run --release -p tempest-core --example review_eval -- \
   finding nobody judged counts as not judged. Several claims often sit on the
   same lines with different verdicts, and then only a judgement that names the
   finding's title settles it: judge findings, not places.
+  A judged finding is one of the recorded defects only if its judgement says
+  which (`recorded`); a finding nobody judged is still matched by place, and
+  the summary says how many were matched each way.
 - **Other ways to review** can be measured on the same cases: `--agent
   antigravity`, and `--raw codex-review` or `--raw claude-code-review` for
   those commands as they ship, graded by their own ratings.
@@ -169,6 +172,15 @@ cargo run --release -p tempest-core --example review_eval -- \
 ### What the dev split showed (2026-12-04)
 
 All 49 dev cases, one review each (Claude and Codex), before the rule below:
+
+**These recall figures are too high.** They match a finding to a recorded
+defect by place (same file, within five lines), and judging findings by what
+they claim showed that this roughly doubles apparent recall: on a 17-case
+subset the same reviewers showed 8 of 16 required defects by place and 5 by
+claim. The grader now matches by claim where a finding has been judged
+(`--labels`), and the 49 cases have not been regraded that way. What the
+judged subset showed, and what followed from it, is in the research
+repository (`agentic-dev-research`, `research/change-review-measurement`).
 
 | | Result |
 |---|---|

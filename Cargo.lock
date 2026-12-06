@@ -7614,12 +7614,36 @@ dependencies = [
  "parking_lot 0.13.0",
  "qrcode",
  "serde_json",
+ "tempest-browser",
  "tempest-control",
  "tempest-core",
+ "tempest-editor",
  "tempest-hc",
  "tempest-history",
+ "tempest-host-fs",
  "tempest-lsp",
+ "tempest-panels",
+ "tempest-pr-review",
  "tempest-term",
+ "tempest-ui",
+ "tempest-vcs-ui",
+ "tempfile",
+ "uuid",
+]
+
+[[package]]
+name = "tempest-browser"
+version = "0.36.0"
+dependencies = [
+ "block2 0.6.2",
+ "futures",
+ "gpui-kit",
+ "image",
+ "libc",
+ "objc2 0.6.5",
+ "serde_json",
+ "tempest-core",
+ "tempest-ui",
  "tempfile",
  "uuid",
 ]
@@ -7705,6 +7729,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "tempest-editor"
+version = "0.36.0"
+dependencies = [
+ "anyhow",
+ "futures",
+ "gpui-kit",
+ "lsp-types",
+ "parking_lot 0.13.0",
+ "serde_json",
+ "tempest-core",
+ "tempest-hc",
+ "tempest-history",
+ "tempest-host-fs",
+ "tempest-lsp",
+ "tempest-ui",
+ "tempfile",
+ "uuid",
+]
+
+[[package]]
 name = "tempest-hc"
 version = "0.36.0"
 dependencies = [
@@ -7740,6 +7784,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "tempest-host-fs"
+version = "0.36.0"
+dependencies = [
+ "libc",
+ "parking_lot 0.13.0",
+ "serde_json",
+ "tempest-control",
+ "tempest-core",
+ "tempest-hc",
+ "tempfile",
+ "uuid",
+]
+
+[[package]]
 name = "tempest-lsp"
 version = "0.36.0"
 dependencies = [
@@ -7747,6 +7805,36 @@ dependencies = [
  "libc",
  "serde_json",
  "tempfile",
+]
+
+[[package]]
+name = "tempest-panels"
+version = "0.36.0"
+dependencies = [
+ "futures",
+ "gpui-kit",
+ "parking_lot 0.13.0",
+ "tempest-control",
+ "tempest-core",
+ "tempest-hc",
+ "tempest-history",
+ "tempest-ui",
+ "tempfile",
+]
+
+[[package]]
+name = "tempest-pr-review"
+version = "0.36.0"
+dependencies = [
+ "futures",
+ "gpui-kit",
+ "lsp-types",
+ "serde_json",
+ "tempest-core",
+ "tempest-lsp",
+ "tempest-ui",
+ "tempfile",
+ "uuid",
 ]
 
 [[package]]
@@ -7759,6 +7847,41 @@ dependencies = [
  "portable-pty",
  "serde_json",
  "tempest-hc",
+ "tempfile",
+]
+
+[[package]]
+name = "tempest-ui"
+version = "0.36.0"
+dependencies = [
+ "anyhow",
+ "block2 0.6.2",
+ "futures",
+ "gpui-kit",
+ "image",
+ "lsp-types",
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
+ "objc2-user-notifications",
+ "parking_lot 0.13.0",
+ "serde_json",
+ "tempest-core",
+ "tempest-history",
+ "tempest-host-fs",
+ "tempest-lsp",
+ "tempfile",
+]
+
+[[package]]
+name = "tempest-vcs-ui"
+version = "0.36.0"
+dependencies = [
+ "gpui-kit",
+ "tempest-core",
+ "tempest-hc",
+ "tempest-history",
+ "tempest-host-fs",
+ "tempest-ui",
  "tempfile",
 ]
 

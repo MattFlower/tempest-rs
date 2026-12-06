@@ -1,0 +1,15 @@
+//! Shared GPUI foundation for Tempest's views: theme, icons, widgets,
+//! diff layout/rendering, LSP adapter, macOS native bindings, history,
+//! AI context, and local diff comment UI.
+
+pub mod ai_context_view;
+pub mod assets;
+pub mod diff_comments_ui;
+pub mod diff_render;
+pub mod history_view;
+pub mod lsp;
+pub mod markdown_diff_view;
+pub mod mermaid_render;
+pub mod native;
+pub mod theme;
+pub mod widgets;

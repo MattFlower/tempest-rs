@@ -13,6 +13,8 @@ here. `PORTING.md` has the full account of what was carried over and how.
 
 ### Added
 
+- **Let git on an SSH host use this Mac's SSH keys.** A new **Forward SSH agent** checkbox per host in Settings → SSH Hosts (off by default, and asked about before it is turned on) forwards your Mac's ssh-agent to that host while it is connected. Git there can then clone, fetch and push with your keys: when a new worktree's repository is cloned on the host, in the Git view, and in terminals and agents you start there afterwards. This fixes "Permission denied (publickey)" when the host's own key is protected by a passphrase or the host has none. The keys never leave this Mac, but anyone with root on the host can use them while it is connected, so turn it on only for machines you trust. If cloning on a host fails this way, the New Worktree dialog now says how to turn it on.
+
 ### Fixed
 
 ### Changed

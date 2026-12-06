@@ -11,7 +11,6 @@
 //! by choice, or because this Mac is busy (`tempest_core::placement`) and
 //! a host that takes work has room.
 
-use std::collections::BTreeMap;
 use std::time::Duration;
 
 use gpui_kit::assets::IconName;
@@ -30,6 +29,7 @@ use tempest_core::worktree::SourceRepo;
 use tempest_term::hosted::SessionHost;
 
 use super::AppView;
+use super::agent_forwards::AgentForwardStatus;
 use super::dialogs::{Dialog, DialogState, NewWorktreeMode};
 use crate::{host_fs, theme};
 
@@ -44,7 +44,14 @@ impl HostRunner for HcRunner {
         let out = self
             .host
             .client()
-            .exec_argv(Some(&self.machine), argv, cwd, &BTreeMap::new(), None, within)
+            .exec_argv(
+                Some(&self.machine),
+                argv,
+                cwd,
+                &host_fs::agent_env(&self.machine),
+                None,
+                within,
+            )
             .map_err(|error| host_fs::hc_error(&self.machine, error))?;
         Ok(RunOutput {
             code: if out.timed_out { None } else { out.code },
@@ -87,6 +94,40 @@ pub(super) struct HostWorktreeRequest {
     pub use_existing_branch: bool,
     /// Why it goes to the host rather than here, when Tempest chose.
     pub because: Option<String>,
+}
+
+/// What to add to a git error from `machine` that says it had no key the
+/// server accepts.
+pub(super) fn agent_hint(
+    error: &str,
+    machine: &str,
+    via: bool,
+    forwarding: bool,
+    status: Option<&AgentForwardStatus>,
+) -> Option<String> {
+    if !error.contains("Permission denied (publickey)") {
+        return None;
+    }
+    if via {
+        // Reached through a command: there is no ssh to forward the agent over.
+        return Some(format!(
+            "git on {machine} has no SSH key it can use. Give it one there (a key without a passphrase, or one in an agent running there), or credentials for the server."
+        ));
+    }
+    Some(match (forwarding, status) {
+        (false, _) => format!(
+            "git on {machine} has no SSH key it can use. To let it use this Mac's, turn on Forward SSH agent for {machine} in Settings → SSH Hosts."
+        ),
+        (true, Some(AgentForwardStatus::Failed(why))) => {
+            format!("Your SSH agent is not forwarded to {machine}: {why}")
+        }
+        (true, Some(AgentForwardStatus::Active)) => {
+            "Your SSH agent is forwarded there, but none of its keys was accepted: check that ssh-add -l on this Mac lists the key for this server.".to_owned()
+        }
+        (true, _) => format!(
+            "Your SSH agent is still being forwarded to {machine}: try again in a moment."
+        ),
+    })
 }
 
 /// How often the hosts' own git is asked which worktrees there are.
@@ -466,10 +507,28 @@ impl AppView {
                 .await;
             let _ = this.update_in(cx, |this, window, cx| match started {
                 Ok(started) => this.host_worktree_started(&request, started, window, cx),
-                Err(error) => this.fail_dialog(error, cx),
+                Err(error) => {
+                    let error = this.with_agent_hint(&request.machine, error, cx);
+                    this.fail_dialog(error, cx)
+                }
             });
         })
         .detach();
+    }
+
+    /// `error`, with a word on forwarding this Mac's ssh-agent when git on
+    /// `machine` was refused for want of a key.
+    fn with_agent_hint(&self, machine: &str, error: String, cx: &App) -> String {
+        let core = self.core.read(cx);
+        let via = core.machines.iter().any(|m| m.name == machine && m.via);
+        agent_hint(
+            &error,
+            machine,
+            via,
+            core.forward_agent_allowed(machine),
+            core.agent_forward_status(machine),
+        )
+        .map_or(error.clone(), |hint| format!("{error}\n\n{hint}"))
     }
 
     fn host_worktree_started(
@@ -934,6 +993,24 @@ impl AppView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refused_key_points_at_forwarding_the_agent() {
+        let refused = "Cloning git@github.com:me/app.git failed:\ngit@github.com: Permission denied (publickey).";
+        assert_eq!(agent_hint("Cloning x failed:\nnot found", "box", false, false, None), None);
+        let off = agent_hint(refused, "box", false, false, None).unwrap();
+        assert!(off.contains("turn on Forward SSH agent for box in Settings → SSH Hosts"), "{off}");
+        let via = agent_hint(refused, "box", true, false, None).unwrap();
+        assert!(!via.contains("Forward SSH agent"), "{via}");
+        let failed = AgentForwardStatus::Failed("box did not answer".into());
+        let why = agent_hint(refused, "box", false, true, Some(&failed)).unwrap();
+        assert!(why.ends_with("box did not answer"), "{why}");
+        let on =
+            agent_hint(refused, "box", false, true, Some(&AgentForwardStatus::Active)).unwrap();
+        assert!(on.contains("ssh-add -l"), "{on}");
+        let starting = agent_hint(refused, "box", false, true, Some(&AgentForwardStatus::Starting));
+        assert!(starting.unwrap().contains("try again"));
+    }
 
     fn load(load: f64, cores: u32) -> MachineLoad {
         MachineLoad { load, cores, working_agents: 0 }

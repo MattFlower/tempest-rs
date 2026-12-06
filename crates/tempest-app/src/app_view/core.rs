@@ -373,6 +373,17 @@ pub(crate) struct AppCore {
         Arc<Mutex<HashMap<String, (u64, Box<dyn super::port_forwards::PortForwardHandle>)>>>,
     pub(super) port_forward_backend: Arc<dyn super::port_forwards::PortForwardBackend>,
     pub(super) port_forward_tracker: Arc<tempest_core::port_forward::ssh::TunnelProcessTracker>,
+    /// This Mac's ssh-agent forwarded to hosts (`agent_forwards.rs`); the
+    /// `ssh` processes are in `port_forward_tracker` too, so quitting ends them.
+    pub(super) agent_forwards: HashMap<String, super::agent_forwards::AgentForwardEntry>,
+    pub(super) agent_tunnels: super::agent_forwards::AgentTunnels,
+    pub(super) agent_forward_generation: u64,
+    pub(super) agent_forward_ssh: std::path::PathBuf,
+    /// This Mac's agent socket, in place of `SSH_AUTH_SOCK` (tests).
+    pub(super) agent_forward_local: Option<String>,
+    /// Whether the last look at herdr-core's machines answered: agent
+    /// forwards run only on what it has just said is connected.
+    pub(super) machines_verified: bool,
     pub(super) port_forward_start_cancels:
         HashMap<String, (u64, Arc<std::sync::atomic::AtomicBool>)>,
     pub(super) port_forward_stopping: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>,
@@ -663,6 +674,12 @@ impl AppCore {
             port_forward_tracker: Arc::new(
                 tempest_core::port_forward::ssh::TunnelProcessTracker::new(),
             ),
+            agent_forwards: HashMap::new(),
+            agent_tunnels: Default::default(),
+            agent_forward_generation: 0,
+            agent_forward_ssh: super::agent_forwards::default_ssh(),
+            agent_forward_local: None,
+            machines_verified: false,
             port_forward_start_cancels: HashMap::new(),
             port_forward_stopping: Arc::new(Mutex::new(Vec::new())),
             port_forward_waiters: HashMap::new(),

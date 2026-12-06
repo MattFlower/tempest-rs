@@ -218,6 +218,7 @@ impl AppCore {
     /// connected machine.
     pub(super) fn apply_machines_update(&mut self, machines: Vec<Machine>, cx: &mut Context<Self>) {
         let mut revoked = Vec::new();
+        let mut agent_revoked = Vec::new();
         for machine in &machines {
             if self
                 .host_folders
@@ -226,13 +227,31 @@ impl AppCore {
                 self.bump_host_launch_epoch(&machine.name);
                 revoked.push(machine.name.clone());
             }
+            if self
+                .host_folders
+                .revoke_forward_agent_if_target_changed(&machine.name, &machine.target)
+            {
+                host_fs::set_agent_socket(&machine.name, None);
+                agent_revoked.push(machine.name.clone());
+            }
+        }
+        if !revoked.is_empty() || !agent_revoked.is_empty() {
+            self.save_host_folders(cx);
         }
         if !revoked.is_empty() {
-            self.save_host_folders(cx);
             self.show_notice(
                 format!(
                     "Disabled Keychain key forwarding for {} because its SSH target changed. Re-enable in Settings → SSH Hosts if you trust the new target.",
                     revoked.join(", ")
+                ),
+                cx,
+            );
+        }
+        if !agent_revoked.is_empty() {
+            self.show_notice(
+                format!(
+                    "Stopped forwarding your SSH agent to {} because its SSH target changed. Turn it on again in Settings → SSH Hosts if you trust the new target.",
+                    agent_revoked.join(", ")
                 ),
                 cx,
             );
@@ -308,6 +327,16 @@ impl AppCore {
                 let Ok(host) = this.update(cx, |this, _| this.host.clone()) else {
                     return;
                 };
+                if host.is_none() {
+                    // No herdr-core: no host can be said to be connected.
+                    let alive = this.update(cx, |this, cx| {
+                        this.machines_verified = false;
+                        this.supervise_agent_forwards(cx);
+                    });
+                    if alive.is_err() {
+                        return;
+                    }
+                }
                 if let Some(host) = host {
                     let machines = cx
                         .background_executor()
@@ -315,9 +344,11 @@ impl AppCore {
                         .await;
                     ticks = ticks.wrapping_add(1);
                     let alive = this.update(cx, |this, cx| {
+                        this.machines_verified = machines.is_ok();
                         if let Ok(machines) = machines {
                             this.apply_machines_update(machines, cx);
                         }
+                        this.supervise_agent_forwards(cx);
                         // Worktrees made or removed on a host outside
                         // Tempest: a window asks its git for them.
                         if ticks.is_multiple_of(super::host_repos::SYNC_EVERY_TICKS) {
@@ -980,6 +1011,14 @@ impl AppCore {
                 env.insert(tempest_core::browser::protocol::BROWSER_TOKEN_ENV.to_owned(), token);
             }
         }
+        // This Mac's ssh-agent, when the user forwards it there: the path
+        // stays the same while the forward is started again, so a terminal
+        // keeps it.
+        if kind != "editor"
+            && let Some(socket) = host_fs::agent_socket(machine)
+        {
+            env.insert(tempest_core::port_forward::agent::SSH_AUTH_SOCK.to_owned(), socket);
+        }
         let size = TermSize::new(120, 40);
         let spec = OpenSpec {
             terminal_id: id.to_owned(),
@@ -1255,6 +1294,102 @@ impl AppView {
                     this.notice = Some(msg);
                     cx.notify();
                 }
+            });
+        })
+        .detach();
+    }
+
+    /// Turn forwarding this Mac's ssh-agent to `machine` on or off. Off takes
+    /// effect at once; on asks first, and binds the grant to `machine`'s
+    /// exact current SSH target.
+    pub(super) fn toggle_host_forward_agent(
+        &mut self,
+        machine: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (enabled, target) = {
+            let core = self.core.read(cx);
+            (
+                core.host_folders.host_settings.get(machine).is_some_and(|s| s.forward_agent),
+                core.machine_target(machine).map(str::to_owned),
+            )
+        };
+        if enabled {
+            self.core.update(cx, |core, cx| core.disallow_agent_forward(machine, cx));
+            return;
+        }
+        let Some(target) = target else {
+            self.notice = Some(format!(
+                "Cannot forward your SSH agent to {machine}: its SSH target is unknown."
+            ));
+            cx.notify();
+            return;
+        };
+        let detail = format!(
+            "While {machine} ({target}) is connected, programs there can use the SSH keys in this Mac's ssh-agent: git can clone, fetch and push with them, in new worktrees, the Git view, and terminals and agents started from now on. The keys themselves never leave this Mac.\n\nAnyone with root access to {machine} could use them too while it is connected. Only enable this for a machine you trust."
+        );
+        let answer = window.prompt(
+            gpui_kit::PromptLevel::Warning,
+            &format!("Forward your SSH agent to {machine}?"),
+            Some(&detail),
+            &["Allow", "Cancel"],
+            cx,
+        );
+        let machine = machine.to_owned();
+        cx.spawn_in(window, async move |this, cx| {
+            if answer.await != Ok(0) {
+                return;
+            }
+            // The id the socket is named after (made now for hosts added
+            // with `hc machine add` rather than here), and the host to ask
+            // for its home folder.
+            let Ok((host, client_id)) = this.update(cx, |this, cx| {
+                this.core.update(cx, |core, cx| {
+                    let had_id = core.host_folders.client_id.is_some();
+                    let _ = core.host_folders.remote_session();
+                    if !had_id {
+                        core.save_host_folders(cx);
+                    }
+                    (core.host.clone(), core.host_folders.client_id.clone().unwrap_or_default())
+                })
+            }) else {
+                return;
+            };
+            let resolved = match host {
+                Some(host) => {
+                    let asked = machine.clone();
+                    cx.background_executor()
+                        .spawn(async move {
+                            super::agent_forwards::resolve_agent_socket(&host, &asked, &client_id)
+                        })
+                        .await
+                }
+                None => Err("herdr-core is not running".to_owned()),
+            };
+            let _ = this.update(cx, |this, cx| {
+                let socket = match resolved {
+                    Ok(socket) => socket,
+                    Err(error) => {
+                        this.notice =
+                            Some(format!("Could not forward your SSH agent to {machine}: {error}"));
+                        cx.notify();
+                        return;
+                    }
+                };
+                let ok = this.core.update(cx, |core, cx| {
+                    if core.machine_target(&machine) != Some(target.as_str()) {
+                        return false;
+                    }
+                    core.allow_agent_forward(&machine, &target, &socket, cx);
+                    true
+                });
+                if !ok {
+                    this.notice = Some(format!(
+                        "Did not forward your SSH agent to {machine}: its SSH target changed."
+                    ));
+                }
+                cx.notify();
             });
         })
         .detach();
@@ -2842,6 +2977,51 @@ fn hosts_field(view: &WeakEntity<AppView>, cx: &App) -> AnyElement {
                     .text_color(theme::overlay())
                     .child(keys_hint),
             );
+        let forward_agent =
+            !machine.via && core.host_folders.forward_agent_for(&name, &machine.target);
+        let (agent_view, agent_machine) = (view.clone(), name.clone());
+        let agent_hint = match (forward_agent, core.agent_forward_status(&name)) {
+            (false, _) if machine.via => {
+                "Only for hosts reached with ssh, not through a command".to_owned()
+            }
+            (false, _) => {
+                "Off by default · lets git there use this Mac's SSH keys (clone, fetch, push)"
+                    .to_owned()
+            }
+            (true, Some(super::agent_forwards::AgentForwardStatus::Active)) => {
+                "Forwarding · git there can use this Mac's SSH keys".to_owned()
+            }
+            (true, Some(super::agent_forwards::AgentForwardStatus::Failed(why))) => {
+                format!("Not forwarding: {why}")
+            }
+            (true, _) if machine.is_connected() => "Starting…".to_owned(),
+            (true, _) => "Forwarded again when the host connects".to_owned(),
+        };
+        let agent_row = div()
+            .pl(px(15.))
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                Checkbox::new(SharedString::from(format!("host-forward-agent-{name}")))
+                    .small()
+                    .checked(forward_agent)
+                    .disabled(machine.via)
+                    .label("Forward SSH agent")
+                    .on_click(move |_, window, cx| {
+                        let _ = agent_view.update(cx, |this, cx| {
+                            this.toggle_host_forward_agent(&agent_machine, window, cx)
+                        });
+                    }),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .truncate()
+                    .text_size(px(11.))
+                    .text_color(theme::overlay())
+                    .child(agent_hint),
+            );
         let takes_work = core.host_folders.takes_work(&name);
         let (work_view, work_machine) = (view.clone(), name.clone());
         let work_row = div()
@@ -2912,6 +3092,7 @@ fn hosts_field(view: &WeakEntity<AppView>, cx: &App) -> AnyElement {
                 .gap_1()
                 .child(row)
                 .child(keys_row)
+                .child(agent_row)
                 .child(work_row)
                 .child(pf_row),
         );

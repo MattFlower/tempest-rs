@@ -450,6 +450,10 @@ impl AppCore {
                     this.notify_test_run_exited(&tab_id, *code, cx);
                     cx.notify();
                 }
+                TerminalViewEvent::OpenUrl { url, in_pane: false } => cx.open_url(url),
+                TerminalViewEvent::OpenUrl { url, in_pane: true } => {
+                    this.open_terminal_url_in_tab(&worktree, None, url, cx);
+                }
                 _ => {}
             }
         })

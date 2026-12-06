@@ -1810,6 +1810,10 @@ pub struct HostWorktreeSetup {
     pub host_worktree_path: String,
     pub created_new: bool,
     pub head_commit: String,
+    /// Stable `(dev:ino)` identity of `host_repo`'s canonical `git-common-dir` captured during
+    /// setup so delayed hand-off fallback detects a replaced primary checkout even on the same
+    /// path, branch, and commit SHA.
+    pub host_common_dir_id: Option<String>,
     pub warnings: Vec<String>,
     pub listed: Vec<ListedHostWorktree>,
 }
@@ -2108,10 +2112,13 @@ pub fn setup_host_worktree(
         )
     })?;
 
+    let host_common_dir_id = host_git_common_dir_identity(runner, host_repo).ok();
+
     Ok(HostWorktreeSetup {
         host_worktree_path,
         created_new,
         head_commit: push.commit.clone(),
+        host_common_dir_id,
         warnings,
         listed,
     })
@@ -2183,17 +2190,61 @@ fn host_canonical_git_dir(
     Ok(resolved)
 }
 
+fn host_dir_identity(runner: &dyn HostRunner, dir: &str) -> Result<String, String> {
+    let out = runner.run(
+        &[
+            "python3",
+            "-c",
+            "import os, sys; st = os.stat(os.path.realpath(sys.argv[1])); sys.stdout.write('%d:%d' % (st.st_dev, st.st_ino))",
+            dir,
+        ],
+        None,
+        QUICK,
+    )?;
+    if !out.succeeded() {
+        return Err(format!("Could not inspect directory identity for {dir}: {}", out.reason()));
+    }
+    out.require_complete_utf8("dir identity")?;
+    let id = out.stdout.trim().to_owned();
+    let Some((d, i)) = id.split_once(':') else {
+        return Err(format!("Unexpected directory identity '{id}' for {dir}"));
+    };
+    if d.parse::<u64>().is_err() || i.parse::<u64>().is_err() {
+        return Err(format!("Unexpected directory identity '{id}' for {dir}"));
+    }
+    Ok(id)
+}
+
+/// Resolve a stable `(dev:ino)` identity string for `host_repo`'s canonical `git-common-dir`
+/// so delayed fallback verification can detect a replaced primary checkout even when
+/// `host_repo == host_worktree_path` on the same branch and commit SHA.
+pub fn host_git_common_dir_identity(
+    runner: &dyn HostRunner,
+    host_repo: &str,
+) -> Result<String, String> {
+    let common = host_canonical_git_dir(runner, host_repo, "--git-common-dir")?;
+    host_dir_identity(runner, &common)
+}
+
 /// Verify before dispatching a delayed explicit hand-off fallback that the live directory at
-/// `host_worktree_path` STILL belongs to `host_repo` (matching canonical `git-common-dir`,
-/// top-level worktree root, and linked worktree `gitdir` registration) AND is still on
+/// `host_worktree_path` STILL belongs to the exact original `host_repo` (matching stable
+/// `expected_common_dir_id` `(dev:ino)`, canonical `git-common-dir`, top-level worktree root,
+/// and linked worktree `gitdir` registration including relative-path backlinks) AND is still on
 /// `expected_branch` at `expected_commit`.
 pub fn verify_host_worktree_for_fallback(
     runner: &dyn HostRunner,
     host_repo: &str,
     host_worktree_path: &str,
+    expected_common_dir_id: &str,
     expected_branch: &str,
     expected_commit: &str,
 ) -> Result<(), String> {
+    if expected_common_dir_id.is_empty() {
+        return Err(
+            "Original host repository identity is unknown; refusing to start hand-off fallback."
+                .to_owned(),
+        );
+    }
     let listed = host_worktrees::list_worktrees(runner, host_repo).map_err(|e| {
         format!("Could not verify host worktrees for {host_repo} before hand-off fallback: {e}")
     })?;
@@ -2216,6 +2267,12 @@ pub fn verify_host_worktree_for_fallback(
             "Directory {host_worktree_path} now belongs to a different Git repository than {host_repo}; refusing to start hand-off fallback."
         ));
     }
+    let live_common_id = host_dir_identity(runner, &live_common)?;
+    if live_common_id != expected_common_dir_id {
+        return Err(format!(
+            "Repository at {host_repo} was replaced since the original move; refusing to start hand-off fallback."
+        ));
+    }
     let live_git_dir = host_canonical_git_dir(runner, host_worktree_path, "--git-dir")?;
     if live_git_dir != repo_common {
         let worktrees_prefix = format!("{repo_common}/worktrees/");
@@ -2225,6 +2282,9 @@ pub fn verify_host_worktree_for_fallback(
             ));
         }
         let gitdir_file = format!("{live_git_dir}/gitdir");
+        // Run with `cwd = Some(&live_git_dir)` so relative `gitdir` backlinks
+        // (from `git worktree add --relative-paths` / `worktree.useRelativePaths`)
+        // resolve against the administrative worktree directory rather than `$HOME`.
         let gd_out = runner.run(
             &[
                 "/bin/sh",
@@ -2233,7 +2293,7 @@ pub fn verify_host_worktree_for_fallback(
                 "_",
                 &gitdir_file,
             ],
-            None,
+            Some(&live_git_dir),
             QUICK,
         )?;
         if !gd_out.succeeded() {
@@ -2912,13 +2972,22 @@ def parse_pair(s):
     a, b = s.split(":", 1)
     return int(a), int(b)
 
+def safe_close(fd):
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
 def safe_unlink_owned(leaf_fd, name, dev, ino):
     try:
         st = os.lstat(name, dir_fd=leaf_fd)
         if stat.S_ISREG(st.st_mode) and (st.st_dev, st.st_ino) == (dev, ino):
             os.unlink(name, dir_fd=leaf_fd)
+        return True
     except FileNotFoundError:
-        pass
+        return True
+    except OSError:
+        return False
 
 def publish_no_clobber(leaf_fd, tmp_name, tmp_dev, tmp_ino, filename, want_sha):
     try:
@@ -2945,7 +3014,7 @@ def publish_no_clobber(leaf_fd, tmp_name, tmp_dev, tmp_ino, filename, want_sha):
                 return
             die(43, "a different transcript already exists at destination")
         finally:
-            os.close(efd)
+            safe_close(efd)
     except OSError as e:
         safe_unlink_owned(leaf_fd, tmp_name, tmp_dev, tmp_ino)
         die(18 if e.errno in (errno.ELOOP, errno.ENOTDIR, errno.EISDIR) else 1, str(e))
@@ -2953,12 +3022,14 @@ def publish_no_clobber(leaf_fd, tmp_name, tmp_dev, tmp_ino, filename, want_sha):
     # Verify the published destination inode AND content on an opened non-following FD
     # BEFORE unlinking our staged temp file or reporting success. Once `os.link` succeeds,
     # NEVER unlink `filename` by name (a concurrent writer could replace it atomically);
-    # route ANY post-link verification mismatch or OSError through exit 44 (uncertain final).
+    # route ANY post-link verification mismatch, OSError, or staging-cleanup failure through
+    # exit 44 (uncertain final) and never let cleanup/close mask an existing exit 44.
     try:
         dfd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=leaf_fd)
     except OSError as e:
         safe_unlink_owned(leaf_fd, tmp_name, tmp_dev, tmp_ino)
         die(44, str(e))
+    verified = False
     try:
         try:
             dst = os.fstat(dfd)
@@ -2967,11 +3038,14 @@ def publish_no_clobber(leaf_fd, tmp_name, tmp_dev, tmp_ino, filename, want_sha):
             if sha256_fd(dfd) != want_sha:
                 die(44, "published destination sha256 mismatch; destination state is uncertain")
             os.fchmod(dfd, 0o600)
+            verified = True
         except OSError as e:
             die(44, str(e))
     finally:
-        os.close(dfd)
-        safe_unlink_owned(leaf_fd, tmp_name, tmp_dev, tmp_ino)
+        safe_close(dfd)
+        unlinked = safe_unlink_owned(leaf_fd, tmp_name, tmp_dev, tmp_ino)
+        if verified and not unlinked:
+            die(44, "published transcript verified, but could not remove staged temp file")
 
 cmd = sys.argv[1]
 if cmd == "put-single":
@@ -3004,7 +3078,7 @@ if cmd == "put-single":
             tst = os.fstat(tfd)
             owned_tmp = (tst.st_dev, tst.st_ino)
         finally:
-            os.close(tfd)
+            safe_close(tfd)
         if h.hexdigest() != want_sha:
             safe_unlink_owned(leaf, tmp_name, owned_tmp[0], owned_tmp[1])
             owned_tmp = None
@@ -3014,7 +3088,7 @@ if cmd == "put-single":
     finally:
         if owned_tmp is not None:
             safe_unlink_owned(leaf, tmp_name, owned_tmp[0], owned_tmp[1])
-        os.close(leaf)
+        safe_close(leaf)
 
 elif cmd == "init":
     home, rel, tmp_name, filename = sys.argv[2:6]
@@ -3103,10 +3177,10 @@ elif cmd == "commit":
             os.fchmod(tfd, 0o600)
             os.fsync(tfd)
         finally:
-            os.close(tfd)
+            safe_close(tfd)
         publish_no_clobber(leaf, tmp_name, want_tmp[0], want_tmp[1], filename, want_sha)
     finally:
-        os.close(leaf)
+        safe_close(leaf)
 
 elif cmd == "cleanup":
     home, rel, tmp_name = sys.argv[2:5]
@@ -5197,6 +5271,58 @@ mod tests {
         let _ = fs::remove_file(&target.full_path);
         let _ = fs::remove_file(leaf_dir.join(eio_tmp));
 
+        // Direct test of post-link `os.unlink` PermissionError (both after verified publication
+        // AND while unwinding an existing exit 44): MUST preserve exit 44 (never exit 1)!
+        let unlink_perm_runner = "import os, sys\nns = {}\nsrc = sys.argv[1]\nsrc = src.split('\\ncmd = sys.argv[1]')[0]\nexec(src, ns)\norig_unlink = os.unlink\ndef perm_boom(*a, **kw):\n    raise PermissionError(13, 'EACCES')\nos.unlink = perm_boom\nleaf = ns['open_dir_chain'](sys.argv[2], sys.argv[3], False)\ntry:\n    st = os.lstat(sys.argv[4], dir_fd=leaf)\n    ns['publish_no_clobber'](leaf, sys.argv[4], st.st_dev, st.st_ino, sys.argv[5], sys.argv[6])\nfinally:\n    os.unlink = orig_unlink\n    os.close(leaf)\n";
+        let perm_tmp = ".tempest-tx-postperm000000000000000";
+        fs::write(leaf_dir.join(perm_tmp), payload).unwrap();
+        let perm_ok_status = Command::new("python3")
+            .args([
+                "-c",
+                unlink_perm_runner,
+                REMOTE_TRANSCRIPT_HELPER_PY,
+                &target.remote_home,
+                &target.rel_dir,
+                perm_tmp,
+                &target.filename,
+                &sha256_hex(payload),
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            perm_ok_status.status.code(),
+            Some(44),
+            "post-link unlink PermissionError must exit 44 (never 1), got {:?}",
+            String::from_utf8_lossy(&perm_ok_status.stderr)
+        );
+        let _ = fs::remove_file(&target.full_path);
+        let _ = fs::remove_file(leaf_dir.join(perm_tmp));
+
+        // Also inject PermissionError during cleanup when SHA-256 already triggered exit 44:
+        // cleanup error MUST NOT mask exit 44 into exit 1!
+        fs::write(leaf_dir.join(perm_tmp), payload).unwrap();
+        let perm_mask_status = Command::new("python3")
+            .args([
+                "-c",
+                unlink_perm_runner,
+                REMOTE_TRANSCRIPT_HELPER_PY,
+                &target.remote_home,
+                &target.rel_dir,
+                perm_tmp,
+                &target.filename,
+                "0000000000000000000000000000000000000000000000000000000000000000",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            perm_mask_status.status.code(),
+            Some(44),
+            "post-link unlink PermissionError must never mask exit 44, got {:?}",
+            String::from_utf8_lossy(&perm_mask_status.stderr)
+        );
+        let _ = fs::remove_file(&target.full_path);
+        let _ = fs::remove_file(leaf_dir.join(perm_tmp));
+
         // Exit 44 (uncertain post-link verification) MUST record `final_uncertain = true`
         // for BOTH single-shot and multi-chunk publication!
         struct Exit44Runner;
@@ -5272,8 +5398,11 @@ mod tests {
             err44_multi.artifact.expect("multi-chunk exit 44 must record artifact").final_uncertain
         );
 
-        // 11. `verify_host_worktree_for_fallback` refuses a moved-aside linked worktree replaced
-        //     at its former path by a separate clone of the exact same branch and commit SHA!
+        // 11. `verify_host_worktree_for_fallback`:
+        //     (a) accepts a real linked worktree including one with a RELATIVE `gitdir` backlink,
+        //     (b) refuses a moved-aside linked worktree replaced by a separate clone, AND
+        //     (c) refuses a replaced PRIMARY checkout (`host_repo == host_worktree_path`) on the
+        //         exact same path, branch, and commit SHA via `expected_common_dir_id`!
         let real_wt = fx._dir.path().join("host-wt-fallback");
         run_local_git_ok(
             &fx.host_repo,
@@ -5283,6 +5412,7 @@ mod tests {
         let real_wt_canon = fs::canonicalize(&real_wt).unwrap();
         let real_wt_str = real_wt_canon.to_string_lossy().into_owned();
         let host_repo_str = fx.host_repo.to_string_lossy().into_owned();
+        let expected_common_id = host_git_common_dir_identity(&fx.runner, &host_repo_str).unwrap();
         let commit_sha = String::from_utf8(
             Command::new("git")
                 .current_dir(&real_wt_canon)
@@ -5298,10 +5428,40 @@ mod tests {
             &fx.runner,
             &host_repo_str,
             &real_wt_str,
+            &expected_common_id,
             "feat-sym",
             &commit_sha,
         )
         .expect("real linked worktree must pass fallback verification");
+
+        // Convert the worktree's administrative `gitdir` backlink to a relative path
+        // (matching `git worktree add --relative-paths` / `worktree.useRelativePaths = true`).
+        let live_git_dir = host_canonical_git_dir(&fx.runner, &real_wt_str, "--git-dir").unwrap();
+        let rel_backlink = String::from_utf8(
+            Command::new("python3")
+                .args([
+                    "-c",
+                    "import os, sys; print(os.path.relpath(sys.argv[1], sys.argv[2]))",
+                    &format!("{real_wt_str}/.git"),
+                    &live_git_dir,
+                ])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        assert!(rel_backlink.starts_with(".."), "expected relative backlink, got {rel_backlink:?}");
+        fs::write(Path::new(&live_git_dir).join("gitdir"), &rel_backlink).unwrap();
+        verify_host_worktree_for_fallback(
+            &fx.runner,
+            &host_repo_str,
+            &real_wt_str,
+            &expected_common_id,
+            "feat-sym",
+            &commit_sha,
+        )
+        .expect("relative-path worktree gitdir backlink must pass fallback verification");
+
         // Move the linked worktree aside and put an unrelated clone of the SAME branch+SHA there!
         let moved_aside = fx._dir.path().join("host-wt-moved-aside");
         fs::rename(&real_wt_canon, &moved_aside).unwrap();
@@ -5314,6 +5474,7 @@ mod tests {
             &fx.runner,
             &host_repo_str,
             &real_wt_str,
+            &expected_common_id,
             "feat-sym",
             &commit_sha,
         )
@@ -5321,6 +5482,52 @@ mod tests {
         assert!(
             spoof_err.contains("different Git repository"),
             "separate clone at former worktree path must be refused, got: {spoof_err}"
+        );
+
+        // Primary checkout replacement test: `host_repo == host_worktree_path`, replaced by a
+        // fresh clone at the exact same path on the exact same branch and commit SHA!
+        let primary_branch =
+            run_local_git_ok(&fx.host_repo, &["rev-parse", "--abbrev-ref", "HEAD"])
+                .unwrap()
+                .trim()
+                .to_owned();
+        let primary_sha =
+            run_local_git_ok(&fx.host_repo, &["rev-parse", "HEAD"]).unwrap().trim().to_owned();
+        verify_host_worktree_for_fallback(
+            &fx.runner,
+            &host_repo_str,
+            &host_repo_str,
+            &expected_common_id,
+            &primary_branch,
+            &primary_sha,
+        )
+        .expect("original primary checkout must pass fallback verification");
+        let primary_aside = fx._dir.path().join("host-repo-orig");
+        fs::rename(&fx.host_repo, &primary_aside).unwrap();
+        let primary_clone = Command::new("git")
+            .args([
+                "clone",
+                "-q",
+                "-b",
+                &primary_branch,
+                primary_aside.to_str().unwrap(),
+                &host_repo_str,
+            ])
+            .status()
+            .unwrap();
+        assert!(primary_clone.success());
+        let primary_spoof = verify_host_worktree_for_fallback(
+            &fx.runner,
+            &host_repo_str,
+            &host_repo_str,
+            &expected_common_id,
+            &primary_branch,
+            &primary_sha,
+        )
+        .unwrap_err();
+        assert!(
+            primary_spoof.contains("was replaced"),
+            "replaced primary checkout on same path/branch/SHA must be refused, got: {primary_spoof}"
         );
     }
 }

@@ -192,6 +192,9 @@ pub(super) struct FailedExactResumeFallback {
     pub(super) host_worktree: String,
     /// Raw path of the host checkout (without `ssh://host`) verified off-thread before dispatch.
     pub(super) host_checkout_path: String,
+    /// Stable `(dev:ino)` identity of `binding.host_repo`'s canonical `git-common-dir` captured
+    /// at the original move, verified off-thread to detect replaced primary checkouts too.
+    pub(super) expected_common_dir_id: String,
     pub(super) binding: HostTargetBinding,
     pub(super) branch: String,
     pub(super) expected_commit: String,
@@ -215,6 +218,9 @@ pub(super) struct PendingMoveHandover {
     pub(super) host_worktree: String,
     /// Raw path of the host checkout (without `ssh://host`) for checkout verification on fallback.
     pub(super) host_checkout_path: String,
+    /// Stable `(dev:ino)` identity of `binding.host_repo`'s canonical `git-common-dir` captured
+    /// at setup time for fallback verification.
+    pub(super) expected_common_dir_id: Option<String>,
     /// Original pinned host binding verified through launch preparation, dispatch, and readiness.
     pub(super) binding: HostTargetBinding,
     pub(super) branch: String,
@@ -841,6 +847,7 @@ impl AppCore {
                 local_repo: local_repo.to_owned(),
                 host_worktree: host_wt_path.clone(),
                 host_checkout_path: outcome.setup.host_worktree_path.clone(),
+                expected_common_dir_id: outcome.setup.host_common_dir_id.clone(),
                 binding: outcome.binding.clone(),
                 branch: outcome.push.branch.clone(),
                 expected_commit: outcome.push.commit.clone(),
@@ -1263,7 +1270,9 @@ impl AppCore {
                 self.moved_worktrees.set(rec);
                 self.save_moved_worktrees(cx);
             }
-            if let Some(prompt) = handover.fallback_handoff_prompt.clone() {
+            if let Some(prompt) = handover.fallback_handoff_prompt.clone()
+                && let Some(common_id) = handover.expected_common_dir_id.clone()
+            {
                 // Supersede any older fallback pointing at this same host worktree so the
                 // toolbar always surfaces only the newest failed exact-resume handover.
                 self.failed_exact_resume_fallbacks
@@ -1276,6 +1285,7 @@ impl AppCore {
                         local_repo: handover.local_repo.clone(),
                         host_worktree: handover.host_worktree.clone(),
                         host_checkout_path: handover.host_checkout_path.clone(),
+                        expected_common_dir_id: common_id,
                         binding: handover.binding.clone(),
                         branch: handover.branch.clone(),
                         expected_commit: handover.expected_commit.clone(),
@@ -2454,6 +2464,7 @@ impl AppView {
         cx.spawn_in(window, async move |this, cx| {
             let binding_bg = fb.binding.clone();
             let checkout_bg = fb.host_checkout_path.clone();
+            let common_id_bg = fb.expected_common_dir_id.clone();
             let branch_bg = fb.branch.clone();
             let commit_bg = fb.expected_commit.clone();
             let check = cx
@@ -2465,6 +2476,7 @@ impl AppView {
                         &runner,
                         &binding_bg.host_repo,
                         &checkout_bg,
+                        &common_id_bg,
                         &branch_bg,
                         &commit_bg,
                     )
@@ -2530,6 +2542,7 @@ impl AppView {
                     local_repo: consumed_fb.local_repo.clone(),
                     host_worktree: host_wt.clone(),
                     host_checkout_path: consumed_fb.host_checkout_path.clone(),
+                    expected_common_dir_id: Some(consumed_fb.expected_common_dir_id.clone()),
                     binding: consumed_fb.binding.clone(),
                     branch: consumed_fb.branch.clone(),
                     expected_commit: consumed_fb.expected_commit.clone(),
@@ -3730,6 +3743,7 @@ mod tests {
                         local_repo: repo.path.clone(),
                         host_worktree: expected_host_wt_a.clone(),
                         host_checkout_path: "/srv/wt-a".into(),
+                        expected_common_dir_id: None,
                         binding: binding_live.clone(),
                         branch: "feat-handoff".into(),
                         expected_commit: "0000000000000000000000000000000000000000".into(),
@@ -3811,6 +3825,7 @@ mod tests {
                         local_repo: repo.path.clone(),
                         host_worktree: expected_host_wt_a.clone(),
                         host_checkout_path: "/srv/wt-a".into(),
+                        expected_common_dir_id: None,
                         binding: binding_live.clone(),
                         branch: "feat-handoff".into(),
                         expected_commit: "0000000000000000000000000000000000000000".into(),
@@ -3994,6 +4009,7 @@ mod tests {
                         local_repo: repo.path.clone(),
                         host_worktree: expected_host_wt_a.clone(),
                         host_checkout_path: "/srv/wt-a".into(),
+                        expected_common_dir_id: None,
                         binding: binding_live.clone(),
                         branch: "feat-handoff".into(),
                         expected_commit: "0000000000000000000000000000000000000000".into(),
@@ -4716,6 +4732,7 @@ mod tests {
                         local_repo: repo.path.clone(),
                         host_worktree: expected_host_wt_c.clone(),
                         host_checkout_path: host_dir_c.to_string_lossy().into_owned(),
+                        expected_common_dir_id: None,
                         binding: binding_live,
                         branch: "feat-dest-drift".into(),
                         expected_commit: "0000000000000000000000000000000000000000".into(),
@@ -4771,6 +4788,11 @@ mod tests {
         .unwrap()
         .trim()
         .to_owned();
+        let host_repo_common_id = {
+            use std::os::unix::fs::MetadataExt;
+            let meta = std::fs::metadata(Path::new(&host_repo).join(".git")).unwrap();
+            format!("{}:{}", meta.dev(), meta.ino())
+        };
         let host_term_tampered = uuid::Uuid::new_v4().to_string();
         let binding_live_2 = view.read_with(cx, |app, cx| {
             let core = app.core.read(cx);
@@ -4806,6 +4828,7 @@ mod tests {
                         local_repo: repo.path.clone(),
                         host_worktree: expected_host_wt_c.clone(),
                         host_checkout_path: host_dir_c.to_string_lossy().into_owned(),
+                        expected_common_dir_id: Some(host_repo_common_id),
                         binding: binding_live_2,
                         branch: "feat-exact-claude".into(),
                         expected_commit: host_c_head.clone(),

@@ -922,6 +922,9 @@ mod tests {
                     url: Some(format!("https://ci/{name}")),
                     started_at: None,
                     completed_at: None,
+                    kind: super::review::CheckKind::Unknown,
+                    database_id: None,
+                    app_slug: None,
                 })
                 .collect(),
             labels: vec![],

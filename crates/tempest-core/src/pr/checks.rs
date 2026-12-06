@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use super::Tools;
-use super::review::{self, Check, CheckState, Detail};
+use super::review::{self, Check, CheckKind, CheckState, Detail};
 use crate::time::parse_iso8601;
 
 /// Default tail line cap shown in the Checks panel and included in agent messages.
@@ -159,11 +159,22 @@ pub fn check_run_key_head(key: &str) -> &str {
     key.split_once(':').map_or(key, |(head, _)| head)
 }
 
-/// Unique sorted GitHub Actions workflow run IDs for failed checks on `owner/repo`.
+/// True ONLY when `check` is an authoritative GitHub Actions `CheckRun` from
+/// GitHub's `statusCheckRollup` (explicitly excluding `StatusContext`, unknown
+/// records, and non-Actions GitHub App `CheckRun`s that lack `workflowName` or
+/// have a non-`github-actions` `app.slug`).
+pub fn is_github_actions_check(check: &Check) -> bool {
+    check.kind == CheckKind::CheckRun
+        && check.workflow.as_deref().is_some_and(|w| !w.is_empty())
+        && check.app_slug.as_deref().is_none_or(|slug| slug.eq_ignore_ascii_case("github-actions"))
+}
+
+/// Unique sorted GitHub Actions workflow run IDs for failed GitHub Actions
+/// `CheckRun` entries on `owner/repo` (excluding `StatusContext` and non-Actions providers).
 pub fn failed_actions_run_ids(checks: &[Check], owner: &str, repo: &str) -> Vec<u64> {
     checks
         .iter()
-        .filter(|c| c.state == CheckState::Failure)
+        .filter(|c| c.state == CheckState::Failure && is_github_actions_check(c))
         .filter_map(|c| actions_ref_for_pr(c, owner, repo).map(|a| a.run_id))
         .collect::<BTreeSet<_>>()
         .into_iter()
@@ -497,8 +508,24 @@ struct BoundedOutput {
     stdout_truncated: bool,
 }
 
+fn append_tail_bounded(buf: &mut Vec<u8>, truncated: &mut bool, data: &[u8], max_bytes: usize) {
+    if data.len() >= max_bytes {
+        buf.clear();
+        buf.extend_from_slice(&data[data.len() - max_bytes..]);
+        *truncated = true;
+    } else {
+        if buf.len() + data.len() > max_bytes {
+            let drop = buf.len() + data.len() - max_bytes;
+            buf.drain(..drop);
+            *truncated = true;
+        }
+        buf.extend_from_slice(data);
+    }
+}
+
 /// Stream a pipe into a rolling tail buffer capped at `max_bytes` so unbounded
 /// CI output can never exhaust app memory.
+#[cfg(not(unix))]
 fn read_tail_bounded(mut reader: impl Read, max_bytes: usize) -> (Vec<u8>, bool) {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 8192];
@@ -506,21 +533,7 @@ fn read_tail_bounded(mut reader: impl Read, max_bytes: usize) -> (Vec<u8>, bool)
     loop {
         match reader.read(&mut chunk) {
             Ok(0) => break,
-            Ok(n) => {
-                let data = &chunk[..n];
-                if data.len() >= max_bytes {
-                    buf.clear();
-                    buf.extend_from_slice(&data[data.len() - max_bytes..]);
-                    truncated = true;
-                } else {
-                    if buf.len() + data.len() > max_bytes {
-                        let drop = buf.len() + data.len() - max_bytes;
-                        buf.drain(..drop);
-                        truncated = true;
-                    }
-                    buf.extend_from_slice(data);
-                }
-            }
+            Ok(n) => append_tail_bounded(&mut buf, &mut truncated, &chunk[..n], max_bytes),
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => break,
         }
@@ -528,32 +541,36 @@ fn read_tail_bounded(mut reader: impl Read, max_bytes: usize) -> (Vec<u8>, bool)
     (buf, truncated)
 }
 
-fn kill_process_group(pgid: u32) {
+/// Kill the child's process group ONLY while `child` has NOT been reaped yet
+/// (so its PID/PGID is still reserved in the kernel and cannot have been reused).
+fn kill_unreaped_process_group(child: &std::process::Child) {
     #[cfg(unix)]
     {
-        if let Ok(pid) = i32::try_from(pgid)
+        if let Ok(pid) = i32::try_from(child.id())
             && pid > 0
         {
-            // Safety: child was spawned in its own process group (`process_group(0)`),
-            // so signalling `-pid` kills `gh` and any descendants holding stdout/stderr open.
+            // Safety: child was spawned in its own process group (`process_group(0)`)
+            // and has NOT been reaped yet, so `-pid` refers exclusively to our child's
+            // process group.
             unsafe {
                 libc::kill(-pid, libc::SIGKILL);
             }
         }
     }
     #[cfg(not(unix))]
-    let _ = pgid;
+    let _ = child;
 }
 
-fn terminate_child(child: &mut std::process::Child) {
-    kill_process_group(child.id());
+fn terminate_unreaped_child(child: &mut std::process::Child) {
+    kill_unreaped_process_group(child);
     let _ = child.kill();
     let _ = child.wait();
 }
 
-/// Run `gh` with bounded streaming pipes, timeout, and cooperative cancellation
-/// that kills and reaps the child (and any pipe-holding process-group helpers)
-/// immediately when cancelled or timed out.
+/// Run `gh` with bounded streaming pipes, timeout, and cooperative cancellation.
+/// On Unix, drains both pipes non-blockingly on the calling thread via `poll()`
+/// and keeps the group leader unreaped (`WNOWAIT`) until after any process-group
+/// signal has been sent, eliminating both post-reap PGID reuse and leaked reader threads.
 fn run_gh_bounded(
     tools: &Tools,
     args: &[&str],
@@ -563,6 +580,87 @@ fn run_gh_bounded(
     run_gh_bounded_with_grace(tools, args, cancel, timeout, POST_EXIT_PIPE_GRACE)
 }
 
+#[cfg(unix)]
+fn set_nonblocking(fd: std::os::unix::io::RawFd) {
+    // Safety: valid open pipe fd owned by `ChildStdout` / `ChildStderr`.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags >= 0 {
+            let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+    }
+}
+
+/// Non-reaping child exit check (`WEXITED | WNOHANG | WNOWAIT`): returns `Ok(true)`
+/// once the child has terminated while keeping its PID/PGID reserved until `child.wait()`.
+#[cfg(unix)]
+fn child_exited_without_reaping(child: &std::process::Child) -> Result<bool, std::io::Error> {
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            child.id() as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    if rc == 0 { Ok(info.si_pid != 0) } else { Err(std::io::Error::last_os_error()) }
+}
+
+#[cfg(unix)]
+fn drain_nonblocking_pipe(
+    pipe: &mut Option<impl Read>,
+    buf: &mut Vec<u8>,
+    truncated: &mut bool,
+    max_bytes: usize,
+) {
+    let Some(reader) = pipe.as_mut() else {
+        return;
+    };
+    let mut chunk = [0u8; 8192];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => {
+                *pipe = None;
+                break;
+            }
+            Ok(n) => append_tail_bounded(buf, truncated, &chunk[..n], max_bytes),
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                *pipe = None;
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn poll_pipes(
+    out_pipe: &Option<std::process::ChildStdout>,
+    err_pipe: &Option<std::process::ChildStderr>,
+    timeout_ms: i32,
+) {
+    use std::os::unix::io::AsRawFd;
+    let mut fds = [
+        libc::pollfd {
+            fd: out_pipe.as_ref().map_or(-1, AsRawFd::as_raw_fd),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: err_pipe.as_ref().map_or(-1, AsRawFd::as_raw_fd),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    // Safety: `fds` points to 2 valid `pollfd` entries (negative fds are ignored by `poll`).
+    unsafe {
+        let _ = libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms);
+    }
+}
+
+#[cfg(unix)]
 fn run_gh_bounded_with_grace(
     tools: &Tools,
     args: &[&str],
@@ -570,7 +668,8 @@ fn run_gh_bounded_with_grace(
     timeout: Duration,
     post_exit_grace: Duration,
 ) -> Result<BoundedOutput, String> {
-    use std::sync::mpsc;
+    use std::os::unix::io::AsRawFd;
+    use std::os::unix::process::CommandExt;
 
     if cancel.load(Ordering::Acquire) {
         return Err("Cancelled.".to_owned());
@@ -580,12 +679,8 @@ fn run_gh_bounded_with_grace(
         .env("NO_COLOR", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
+        .stderr(Stdio::piped())
+        .process_group(0);
     let mut child = cmd.spawn().map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
             "GitHub CLI (`gh`) was not found.".to_owned()
@@ -593,105 +688,170 @@ fn run_gh_bounded_with_grace(
             format!("Could not run `gh`: {err}")
         }
     })?;
-    let pgid = child.id();
 
+    let mut out_pipe = child.stdout.take();
+    let mut err_pipe = child.stderr.take();
+    if let Some(p) = &out_pipe {
+        set_nonblocking(p.as_raw_fd());
+    }
+    if let Some(p) = &err_pipe {
+        set_nonblocking(p.as_raw_fd());
+    }
+
+    let mut out_bytes = Vec::new();
+    let mut err_bytes = Vec::new();
+    let mut out_truncated = false;
+    let mut err_truncated = false;
+
+    let deadline = Instant::now() + timeout;
+    let mut exit_seen_at: Option<Instant> = None;
+
+    loop {
+        drain_nonblocking_pipe(
+            &mut out_pipe,
+            &mut out_bytes,
+            &mut out_truncated,
+            MAX_STREAM_TAIL_BYTES,
+        );
+        drain_nonblocking_pipe(&mut err_pipe, &mut err_bytes, &mut err_truncated, MAX_STDERR_BYTES);
+
+        if cancel.load(Ordering::Acquire) {
+            terminate_unreaped_child(&mut child);
+            drop(out_pipe);
+            drop(err_pipe);
+            return Err("Cancelled.".to_owned());
+        }
+
+        if exit_seen_at.is_none() {
+            match child_exited_without_reaping(&child) {
+                Ok(true) => exit_seen_at = Some(Instant::now()),
+                Ok(false) => {
+                    if Instant::now() >= deadline {
+                        terminate_unreaped_child(&mut child);
+                        drop(out_pipe);
+                        drop(err_pipe);
+                        return Err("Timed out waiting for GitHub CLI (`gh`).".to_owned());
+                    }
+                }
+                Err(err) => {
+                    terminate_unreaped_child(&mut child);
+                    drop(out_pipe);
+                    drop(err_pipe);
+                    return Err(format!("Could not wait for `gh`: {err}"));
+                }
+            }
+        }
+
+        if let Some(exited_at) = exit_seen_at {
+            if out_pipe.is_none() && err_pipe.is_none() {
+                let status = child.wait().map_err(|err| format!("Could not reap `gh`: {err}"))?;
+                return Ok(BoundedOutput {
+                    code: status.code().unwrap_or(-1),
+                    stdout: String::from_utf8_lossy(&out_bytes).into_owned(),
+                    stderr: String::from_utf8_lossy(&err_bytes).into_owned(),
+                    stdout_truncated: out_truncated,
+                });
+            }
+            let pipe_deadline = deadline.min(exited_at + post_exit_grace);
+            if Instant::now() >= pipe_deadline {
+                // Child is STILL UNREAPED (`WNOWAIT`), so its PGID cannot have been reused.
+                kill_unreaped_process_group(&child);
+                // Brief non-blocking drain so same-group pipe holders deliver EOF.
+                let flush_until = Instant::now() + Duration::from_millis(100);
+                while Instant::now() < flush_until && (out_pipe.is_some() || err_pipe.is_some()) {
+                    poll_pipes(&out_pipe, &err_pipe, 10);
+                    drain_nonblocking_pipe(
+                        &mut out_pipe,
+                        &mut out_bytes,
+                        &mut out_truncated,
+                        MAX_STREAM_TAIL_BYTES,
+                    );
+                    drain_nonblocking_pipe(
+                        &mut err_pipe,
+                        &mut err_bytes,
+                        &mut err_truncated,
+                        MAX_STDERR_BYTES,
+                    );
+                }
+                let status = child.wait().map_err(|err| format!("Could not reap `gh`: {err}"))?;
+                let pipes_closed = out_pipe.is_none() && err_pipe.is_none();
+                // Closing our read ends immediately leaves zero background threads or leaked FDs,
+                // even if an escaped helper called `setsid()` and kept the write end open.
+                drop(out_pipe);
+                drop(err_pipe);
+                if !pipes_closed {
+                    return Err("Timed out waiting for `gh` output pipes to close.".to_owned());
+                }
+                return Ok(BoundedOutput {
+                    code: status.code().unwrap_or(-1),
+                    stdout: String::from_utf8_lossy(&out_bytes).into_owned(),
+                    stderr: String::from_utf8_lossy(&err_bytes).into_owned(),
+                    stdout_truncated: out_truncated,
+                });
+            }
+        }
+
+        if out_pipe.is_some() || err_pipe.is_some() {
+            poll_pipes(&out_pipe, &err_pipe, 20);
+        } else {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn run_gh_bounded_with_grace(
+    tools: &Tools,
+    args: &[&str],
+    cancel: &AtomicBool,
+    timeout: Duration,
+    _post_exit_grace: Duration,
+) -> Result<BoundedOutput, String> {
+    if cancel.load(Ordering::Acquire) {
+        return Err("Cancelled.".to_owned());
+    }
+    let mut cmd = tools.gh.command(args).map_err(|e| e.0)?;
+    cmd.env("GH_PROMPT_DISABLED", "1")
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|err| format!("Could not run `gh`: {err}"))?;
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
-    let (out_tx, out_rx) = mpsc::channel();
-    let (err_tx, err_rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let res = stdout_pipe
-            .map_or((Vec::new(), false), |p| read_tail_bounded(p, MAX_STREAM_TAIL_BYTES));
-        let _ = out_tx.send(res);
+    let out_thread = std::thread::spawn(move || {
+        stdout_pipe.map_or((Vec::new(), false), |p| read_tail_bounded(p, MAX_STREAM_TAIL_BYTES))
     });
-    std::thread::spawn(move || {
-        let res =
-            stderr_pipe.map_or((Vec::new(), false), |p| read_tail_bounded(p, MAX_STDERR_BYTES));
-        let _ = err_tx.send(res);
+    let err_thread = std::thread::spawn(move || {
+        stderr_pipe.map_or((Vec::new(), false), |p| read_tail_bounded(p, MAX_STDERR_BYTES))
     });
-
     let deadline = Instant::now() + timeout;
     let status = loop {
         if cancel.load(Ordering::Acquire) {
-            terminate_child(&mut child);
+            terminate_unreaped_child(&mut child);
             return Err("Cancelled.".to_owned());
         }
         match child.try_wait() {
             Ok(Some(status)) => break status,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    terminate_child(&mut child);
-                    return Err("Timed out waiting for GitHub CLI (`gh`).".to_owned());
-                }
-                std::thread::sleep(Duration::from_millis(20));
+            Ok(None) if Instant::now() >= deadline => {
+                terminate_unreaped_child(&mut child);
+                return Err("Timed out waiting for GitHub CLI (`gh`).".to_owned());
             }
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
             Err(err) => {
-                terminate_child(&mut child);
+                terminate_unreaped_child(&mut child);
                 return Err(format!("Could not wait for `gh`: {err}"));
             }
         }
     };
-
-    // Keep the deadline (and a short post-exit grace) across BOTH pipe completions
-    // so a detached helper inheriting stdout/stderr can never strand the caller.
-    let pipe_deadline = deadline.min(Instant::now() + post_exit_grace);
-    let mut out_res: Option<(Vec<u8>, bool)> = None;
-    let mut err_res: Option<(Vec<u8>, bool)> = None;
-    loop {
-        if out_res.is_none() {
-            match out_rx.try_recv() {
-                Ok(v) => out_res = Some(v),
-                Err(mpsc::TryRecvError::Disconnected) => out_res = Some((Vec::new(), false)),
-                Err(mpsc::TryRecvError::Empty) => {}
-            }
-        }
-        if err_res.is_none() {
-            match err_rx.try_recv() {
-                Ok(v) => err_res = Some(v),
-                Err(mpsc::TryRecvError::Disconnected) => err_res = Some((Vec::new(), false)),
-                Err(mpsc::TryRecvError::Empty) => {}
-            }
-        }
-        if out_res.is_some() && err_res.is_some() {
-            break;
-        }
-        if cancel.load(Ordering::Acquire) {
-            kill_process_group(pgid);
-            return Err("Cancelled.".to_owned());
-        }
-        if Instant::now() >= pipe_deadline {
-            kill_process_group(pgid);
-            // Give readers a brief window to see EOF after killing the process group.
-            let flush_until = Instant::now() + Duration::from_millis(150);
-            while Instant::now() < flush_until && (out_res.is_none() || err_res.is_none()) {
-                if out_res.is_none()
-                    && let Ok(v) = out_rx.try_recv()
-                {
-                    out_res = Some(v);
-                }
-                if err_res.is_none()
-                    && let Ok(v) = err_rx.try_recv()
-                {
-                    err_res = Some(v);
-                }
-                if out_res.is_some() && err_res.is_some() {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            if out_res.is_none() || err_res.is_none() {
-                return Err("Timed out waiting for `gh` output pipes to close.".to_owned());
-            }
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-
-    let (stdout_bytes, stdout_truncated) = out_res.unwrap_or((Vec::new(), false));
-    let (stderr_bytes, _) = err_res.unwrap_or((Vec::new(), false));
-    let stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
-    let stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
-    Ok(BoundedOutput { code: status.code().unwrap_or(-1), stdout, stderr, stdout_truncated })
+    let (stdout_bytes, stdout_truncated) = out_thread.join().unwrap_or((Vec::new(), false));
+    let (stderr_bytes, _) = err_thread.join().unwrap_or((Vec::new(), false));
+    Ok(BoundedOutput {
+        code: status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
+        stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
+        stdout_truncated,
+    })
 }
 
 fn bounded_error(out: &BoundedOutput, fallback: &str) -> String {
@@ -891,21 +1051,27 @@ pub fn rerun_failed_runs(
     let cancel = AtomicBool::new(false);
     let (mut triggered, mut errors) = (0usize, Vec::new());
     for run_id in unique {
+        // Require authoritative GitHub Actions `CheckRun` entries ONLY — excluding
+        // `StatusContext`, unknown entries, and non-Actions providers even when they
+        // spoof an identical display name and `detailsUrl`.
         let checks_for_run: Vec<(&Check, ActionsRef)> = selected_checks
             .iter()
-            .filter(|c| c.state == CheckState::Failure)
+            .filter(|c| c.state == CheckState::Failure && is_github_actions_check(c))
             .filter_map(|c| {
                 let a = actions_ref_for_pr(c, owner, repo)?;
                 (a.run_id == run_id).then_some((c, a))
             })
             .collect();
-        // Match selected checks against authoritative `github-actions` failed check runs for `run_id`.
+        // Match selected checks against authoritative `github-actions` failed check runs
+        // for `run_id`, verifying exact `database_id` when present.
         let matched_job_ids: BTreeSet<u64> = auth_checks
             .iter()
             .filter(|ac| ac.run_id == run_id)
             .filter(|ac| {
                 checks_for_run.iter().any(|(c, a)| {
-                    c.name.eq_ignore_ascii_case(&ac.name) && a.job_id.is_none_or(|jid| jid == ac.id)
+                    c.name.eq_ignore_ascii_case(&ac.name)
+                        && c.database_id.is_none_or(|did| did == ac.id)
+                        && a.job_id.is_none_or(|jid| jid == ac.id)
                 })
             })
             .map(|ac| ac.id)
@@ -916,11 +1082,14 @@ pub fn rerun_failed_runs(
             ));
             continue;
         }
+        let expected_workflows: BTreeSet<&str> =
+            checks_for_run.iter().filter_map(|(c, _)| c.workflow.as_deref()).collect();
         let id = run_id.to_string();
-        // Verify the workflow run's own headSha and job list agree with the authoritative check run.
+        // Verify the workflow run's own headSha, workflowName, and job list agree with
+        // the authoritative check run.
         let verify = run_gh_bounded(
             tools,
-            &["run", "view", &id, "--repo", &slug, "--json", "headSha,jobs"],
+            &["run", "view", &id, "--repo", &slug, "--json", "headSha,workflowName,jobs"],
             &cancel,
             RERUN_CMD_TIMEOUT,
         );
@@ -929,6 +1098,10 @@ pub fn rerun_failed_runs(
                 serde_json::from_str::<Value>(&out.stdout).ok().is_some_and(|v| {
                     let head_ok =
                         v["headSha"].as_str().is_some_and(|sha| sha.eq_ignore_ascii_case(head_oid));
+                    let wf_ok = expected_workflows.is_empty()
+                        || v["workflowName"].as_str().is_some_and(|wf| {
+                            expected_workflows.iter().any(|exp| exp.eq_ignore_ascii_case(wf))
+                        });
                     let job_ok = v["jobs"].as_array().is_some_and(|jobs| {
                         jobs.iter().any(|job| {
                             job["databaseId"]
@@ -937,7 +1110,7 @@ pub fn rerun_failed_runs(
                                 && is_failed_conclusion(job["conclusion"].as_str())
                         })
                     });
-                    head_ok && job_ok
+                    head_ok && wf_ok && job_ok
                 })
             }
             Ok(out) => {
@@ -1139,6 +1312,9 @@ mod tests {
             url: url.map(str::to_owned),
             started_at: None,
             completed_at: None,
+            kind: CheckKind::CheckRun,
+            database_id: None,
+            app_slug: None,
         }
     }
 
@@ -1380,16 +1556,20 @@ mod tests {
                      printf 'helper\\tStep\\t2026-12-06T00:00:00Z before exit\\n'\n\
                      sleep 30 &\n\
                      exit 0 ;;\n\
+                   *'run view --job 890'*)\n\
+                     printf 'escaped\\tStep\\t2026-12-06T00:00:00Z setsid helper\\n'\n\
+                     /usr/bin/perl -MPOSIX -e 'POSIX::setsid(); sleep 2' &\n\
+                     exit 0 ;;\n\
                    *'api repos/acme/web/commits/abcdef1234567890/check-runs?per_page=100'*)\n\
                      printf '{{\"check_runs\":[\
                        {{\"id\":777,\"name\":\"test\",\"conclusion\":\"failure\",\"app\":{{\"slug\":\"github-actions\"}},\"details_url\":\"https://github.com/acme/web/actions/runs/555/job/777\"}},\
                        {{\"id\":901,\"name\":\"manual-deploy\",\"conclusion\":\"failure\",\"app\":{{\"slug\":\"github-actions\"}},\"details_url\":\"https://github.com/acme/web/actions/runs/999/job/901\"}},\
-                       {{\"id\":902,\"name\":\"external-bot\",\"conclusion\":\"failure\",\"app\":{{\"slug\":\"third-party-ci\"}},\"details_url\":\"https://github.com/acme/web/actions/runs/999/job/901\"}}\
+                       {{\"id\":902,\"name\":\"manual-deploy\",\"conclusion\":\"failure\",\"app\":{{\"slug\":\"third-party-ci\"}},\"details_url\":\"https://github.com/acme/web/actions/runs/999/job/901\"}}\
                      ]}}'; exit 0 ;;\n\
-                   *'run view 555 --repo acme/web --json headSha,jobs'*)\n\
-                     printf '{{\"headSha\":\"abcdef1234567890\",\"jobs\":[{{\"databaseId\":777,\"name\":\"test\",\"conclusion\":\"failure\"}}]}}'; exit 0 ;;\n\
-                   *'run view 999 --repo acme/web --json headSha,jobs'*)\n\
-                     printf '{{\"headSha\":\"abcdef1234567890\",\"jobs\":[{{\"databaseId\":901,\"name\":\"manual-deploy\",\"conclusion\":\"failure\"}}]}}'; exit 0 ;;\n\
+                   *'run view 555 --repo acme/web --json headSha,workflowName,jobs'*)\n\
+                     printf '{{\"headSha\":\"abcdef1234567890\",\"workflowName\":\"CI\",\"jobs\":[{{\"databaseId\":777,\"name\":\"test\",\"conclusion\":\"failure\"}}]}}'; exit 0 ;;\n\
+                   *'run view 999 --repo acme/web --json headSha,workflowName,jobs'*)\n\
+                     printf '{{\"headSha\":\"abcdef1234567890\",\"workflowName\":\"Deploy\",\"jobs\":[{{\"databaseId\":901,\"name\":\"manual-deploy\",\"conclusion\":\"failure\"}}]}}'; exit 0 ;;\n\
                    *'run rerun 555 --failed'*)\n\
                      exit 0 ;;\n\
                  esac\nexit 1\n",
@@ -1462,21 +1642,73 @@ mod tests {
             "expected prompt recovery after killing pipe-holding helper"
         );
 
-        // Two Actions runs share the SAME headSha (`abcdef1234567890`):
-        // Run 555 owns the selected `test` check (Actions job 777), while Run 999 is an
-        // unrelated failed workflow pointed to by an external `external-bot` check.
-        // Run 555 must be re-run; Run 999 must be refused!
-        let spoofed = mk_check(
-            "external-bot",
-            CheckState::Failure,
-            Some("https://github.com/acme/web/actions/runs/999/job/901"),
+        // Helper that moves into its own session/process group (`setsid`) while holding
+        // stdout open: single-threaded nonblocking poll exits cleanly at `post_exit_grace`
+        // without post-reap `kill(-pgid)` or leaked reader threads.
+        #[cfg(unix)]
+        {
+            let t2 = Instant::now();
+            let escaped_res = run_gh_bounded_with_grace(
+                &tools,
+                &["run", "view", "--job", "890", "--repo", "acme/web", "--log-failed"],
+                &no_cancel,
+                Duration::from_secs(5),
+                Duration::from_millis(120),
+            );
+            assert!(
+                t2.elapsed() < Duration::from_secs(1),
+                "setsid pipe-holding helper took {:?}",
+                t2.elapsed()
+            );
+            assert!(
+                escaped_res.is_err_and(|e| e.contains("pipes to close")),
+                "escaped setsid helper should time out cleanly without hanging"
+            );
+        }
+
+        // Two distinct provider records on the SAME headSha with IDENTICAL display name
+        // (`manual-deploy`) and IDENTICAL `detailsUrl` as unrelated Actions job 901:
+        // 1. a `StatusContext` spoofing `manual-deploy` + `.../runs/999/job/901`
+        // 2. a third-party `CheckRun` (`app_slug: third-party-ci`, `workflow: None`, `id: 902`)
+        //    spoofing `manual-deploy` + `.../runs/999/job/901`
+        // Neither appears in `failed_actions_run_ids`, and neither can trigger `rerun_failed_runs`
+        // on Run 999, whereas genuine GitHub Actions `CheckRun` (`test`, Run 555) succeeds!
+        let spoofed_status = Check {
+            name: "manual-deploy".into(),
+            workflow: None,
+            state: CheckState::Failure,
+            url: Some("https://github.com/acme/web/actions/runs/999/job/901".into()),
+            started_at: None,
+            completed_at: None,
+            kind: CheckKind::StatusContext,
+            database_id: None,
+            app_slug: None,
+        };
+        let spoofed_third_party = Check {
+            name: "manual-deploy".into(),
+            workflow: None,
+            state: CheckState::Failure,
+            url: Some("https://github.com/acme/web/actions/runs/999/job/901".into()),
+            started_at: None,
+            completed_at: None,
+            kind: CheckKind::CheckRun,
+            database_id: Some(902),
+            app_slug: Some("third-party-ci".into()),
+        };
+        assert_eq!(
+            failed_actions_run_ids(
+                &[check.clone(), spoofed_status.clone(), spoofed_third_party.clone()],
+                "acme",
+                "web"
+            ),
+            vec![555]
         );
         let outcome = rerun_failed_runs(
             &tools,
             "acme",
             "web",
             "abcdef1234567890",
-            &[check, spoofed],
+            &[check, spoofed_status, spoofed_third_party],
             &[555, 999],
         )
         .unwrap();

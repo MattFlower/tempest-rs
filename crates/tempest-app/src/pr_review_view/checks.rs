@@ -448,6 +448,7 @@ impl PrReviewView {
                     composer.confirmed_own_pr = cur_confirmed_own;
                     composer.stale_reason = None;
                     composer.can_rebind_scope = true;
+                    composer.draft_rev = composer.draft_rev.wrapping_add(1);
                     schedule_draft_regen = true;
                 } else {
                     composer.can_rebind_scope = updated_scope.is_some();
@@ -796,6 +797,7 @@ impl PrReviewView {
             is_confirmed_own_pr(detail),
         );
         composer.setting_draft = true;
+        composer.draft_rev = composer.draft_rev.wrapping_add(1);
         self.checks.composer_textarea.update(cx, |ta, cx| ta.set_value(draft, window, cx));
         if let Some(c) = &mut self.checks.composer {
             c.setting_draft = false;
@@ -1641,6 +1643,7 @@ impl PrReviewView {
                             if let Some(c) = &mut this.checks.composer {
                                 c.target = CheckAgentTarget::Running(Box::new(picked.clone()));
                                 c.target_exited = false;
+                                c.draft_rev = c.draft_rev.wrapping_add(1);
                                 cx.notify();
                             }
                         })),
@@ -1659,6 +1662,7 @@ impl PrReviewView {
                             if let Some(c) = &mut this.checks.composer {
                                 c.target = CheckAgentTarget::New(kind);
                                 c.target_exited = false;
+                                c.draft_rev = c.draft_rev.wrapping_add(1);
                                 cx.notify();
                             }
                         },

@@ -55,6 +55,15 @@ pub enum CheckState {
     Skipped,
 }
 
+/// Authoritative provider kind from GitHub's `statusCheckRollup` `__typename`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CheckKind {
+    #[default]
+    Unknown,
+    CheckRun,
+    StatusContext,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Check {
     pub name: String,
@@ -65,6 +74,12 @@ pub struct Check {
     pub started_at: Option<String>,
     /// ISO 8601 completion timestamp when reported by GitHub.
     pub completed_at: Option<String>,
+    /// Authoritative rollup type (`CheckRun` vs `StatusContext`).
+    pub kind: CheckKind,
+    /// Numeric database ID when reported by GitHub (`databaseId` / numeric `id`).
+    pub database_id: Option<u64>,
+    /// GitHub App slug when reported by GitHub (`app.slug`).
+    pub app_slug: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -815,6 +830,13 @@ pub fn parse_checks(rollup: &Value) -> Vec<Check> {
         .flatten()
         .filter_map(|check| {
             let name = text(&check["name"]).or_else(|| text(&check["context"]))?.trim().to_owned();
+            let kind = match check["__typename"].as_str() {
+                Some("CheckRun") => CheckKind::CheckRun,
+                Some("StatusContext") => CheckKind::StatusContext,
+                _ => CheckKind::Unknown,
+            };
+            let database_id = check["databaseId"].as_u64().or_else(|| check["id"].as_u64());
+            let app_slug = text(&check["app"]["slug"]);
             (!name.is_empty()).then(|| Check {
                 name,
                 workflow: text(&check["workflowName"]),
@@ -822,6 +844,9 @@ pub fn parse_checks(rollup: &Value) -> Vec<Check> {
                 url: text(&check["detailsUrl"]).or_else(|| text(&check["targetUrl"])),
                 started_at: text(&check["startedAt"]),
                 completed_at: text(&check["completedAt"]),
+                kind,
+                database_id,
+                app_slug,
             })
         })
         .collect();
@@ -3821,6 +3846,9 @@ mod tests {
             url: None,
             started_at: None,
             completed_at: None,
+            kind: CheckKind::Unknown,
+            database_id: None,
+            app_slug: None,
         };
         let failing = summarize_checks(&[
             mk("build", CheckState::Failure),

@@ -2645,6 +2645,9 @@ echo '{{"title":"PR Twelve","headRefName":"pr-12","headRefOid":"{pr_oid}","url":
                     url: Some("https://github.com/acme/web/actions/runs/100/job/201".into()),
                     started_at: Some("2026-12-06T00:01:00Z".into()),
                     completed_at: Some("2026-12-06T00:02:15Z".into()),
+                    kind: tempest_core::pr::review::CheckKind::CheckRun,
+                    database_id: Some(201),
+                    app_slug: None,
                 },
                 Check {
                     name: "lint".into(),
@@ -2653,6 +2656,9 @@ echo '{{"title":"PR Twelve","headRefName":"pr-12","headRefOid":"{pr_oid}","url":
                     url: Some("https://github.com/acme/web/actions/runs/100/job/202".into()),
                     started_at: Some("2026-12-06T00:01:00Z".into()),
                     completed_at: Some("2026-12-06T00:01:20Z".into()),
+                    kind: tempest_core::pr::review::CheckKind::CheckRun,
+                    database_id: Some(202),
+                    app_slug: None,
                 },
                 Check {
                     name: "build".into(),
@@ -2661,6 +2667,9 @@ echo '{{"title":"PR Twelve","headRefName":"pr-12","headRefOid":"{pr_oid}","url":
                     url: Some("https://github.com/acme/web/actions/runs/100/job/203".into()),
                     started_at: Some("2026-12-06T00:01:00Z".into()),
                     completed_at: Some("2026-12-06T00:01:40Z".into()),
+                    kind: tempest_core::pr::review::CheckKind::CheckRun,
+                    database_id: Some(203),
+                    app_slug: None,
                 },
             ],
             labels: Vec::new(),
@@ -2712,8 +2721,8 @@ echo '{{"title":"PR Twelve","headRefName":"pr-12","headRefOid":"{pr_oid}","url":
                      printf '{{\"check_runs\":[{{\"id\":201,\"name\":\"cargo test\",\"conclusion\":\"failure\",\"app\":{{\"slug\":\"github-actions\"}},\"details_url\":\"https://github.com/acme/web/actions/runs/100/job/201\"}}]}}\\n'\n\
                      exit 0\n\
                      ;;\n\
-                   *'run view 100 --repo acme/web --json headSha,jobs'*)\n\
-                     printf '{{\"headSha\":\"abcdef1234567890\",\"jobs\":[{{\"databaseId\":201,\"name\":\"cargo test\",\"conclusion\":\"failure\"}}]}}\\n'\n\
+                   *'run view 100 --repo acme/web --json headSha,workflowName,jobs'*)\n\
+                     printf '{{\"headSha\":\"abcdef1234567890\",\"workflowName\":\"CI\",\"jobs\":[{{\"databaseId\":201,\"name\":\"cargo test\",\"conclusion\":\"failure\"}}]}}\\n'\n\
                      exit 0\n\
                      ;;\n\
                    *'run rerun 100 --failed'*)\n\
@@ -3141,6 +3150,90 @@ echo '{{"title":"PR Twelve","headRefName":"pr-12","headRefOid":"{pr_oid}","url":
                 "manual receipt must survive apply_pr_defaults"
             );
         });
+
+        // 3. Automated actions & pre-load polls are gated until `pr-watch.json`
+        // finishes loading: enabling AutoFix before load does NOT dispatch while
+        // `!loaded` (so a saved manual receipt on disk cannot be missed and no
+        // automatic delivery can be lost to the load swap).
+        let recorder = Arc::new(RecordingAgentPost { sent: parking_lot::Mutex::new(Vec::new()) });
+        let agent_id = "agent-preload-gate".to_owned();
+        let mut detail3 = detail.clone();
+        detail3.url = "https://github.com/acme/web/pull/101".into();
+        let pr_key3 = super::super::pr_watch::pr_key(&detail3.url);
+        let check0_key =
+            tempest_core::pr::checks::check_run_key(&detail3.head_ref_oid, &detail3.checks[0]);
+
+        view.update_in(cx, |app, window, cx| {
+            app.core.update(cx, |core, _| {
+                core.pr_work.loaded = false;
+                core.pr_work.poll_after_load.clear();
+                core.pr_watch = WatchStore::empty(scratch.config.join("pr-watch.json"));
+                core.config.gh_path = Some("/usr/bin/false".to_owned());
+                core.pick_post = Some(recorder.clone());
+                core.hosted.insert(
+                    agent_id.clone(),
+                    super::super::agents::Hosted {
+                        address: agent_id.clone(),
+                        worktree: scratch.worktree.clone(),
+                        kind: "claude".into(),
+                        pid: None,
+                        state: None,
+                        labelled_at: 0,
+                        turn: 0,
+                        seen_turn: 0,
+                        session: None,
+                        instance: Some("inst-1".into()),
+                        created_ms: 1000,
+                    },
+                );
+            });
+            // User turns AutoFix on BEFORE disk load finishes.
+            app.set_pr_watch_option(
+                &detail3.url,
+                crate::session_panel::WatchOption::AutoFix,
+                true,
+                window,
+                cx,
+            );
+            // Calling `act_on_pr` before load finishes must NOT post anything.
+            app.core.update(cx, |core, cx| {
+                core.act_on_pr(&pr_key3, &detail3, None, cx);
+                assert!(core.pr_work.poll_after_load.contains(&pr_key3));
+            });
+        });
+        cx.run_until_parked();
+        assert!(
+            recorder.sent.lock().is_empty(),
+            "Auto-fix must not send before pr-watch.json finishes loading"
+        );
+
+        // Now disk load completes with a saved manual receipt for check 0 (`cargo test`)
+        // and saved `agent_id`. After load, `act_on_pr` sends ONLY check 1 (`lint`),
+        // records its automatic receipt in the loaded store, and never resends either!
+        core.update(cx, |core, cx| {
+            let mut saved = WatchStore::empty(scratch.config.join("pr-watch.json"));
+            let mut w = Watch { agent_id: Some(agent_id.clone()), ..Default::default() };
+            w.record_manual_check_runs(std::slice::from_ref(&check0_key));
+            saved.prs.insert(pr_key3.clone(), w);
+            core.merge_loaded_pr_watch(saved, cx);
+            assert!(core.pr_work.poll_after_load.is_empty());
+            core.act_on_pr(&pr_key3, &detail3, None, cx);
+        });
+        eventually(cx, "post-load Auto-fix sends only non-manually-sent check 1", |_| {
+            !recorder.sent.lock().is_empty()
+        });
+        {
+            let sent = recorder.sent.lock();
+            assert_eq!(sent.len(), 1);
+            assert!(sent[0].1.contains("- lint"), "{}", sent[0].1);
+            assert!(!sent[0].1.contains("- cargo test"), "{}", sent[0].1);
+        }
+        // Automatic receipt stays persisted in `pr_watch` -> subsequent poll sends nothing.
+        core.update(cx, |core, cx| {
+            core.act_on_pr(&pr_key3, &detail3, None, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(recorder.sent.lock().len(), 1);
     }
 
     struct DelayedAgentPost {

@@ -120,6 +120,10 @@ pub(super) struct PrWork {
     /// `pr-watch.json` finishes its initial load; replayed in order onto the
     /// loaded store so untouched saved flags are preserved.
     pub(super) pending_ops: Vec<(String, PreloadWatchOp)>,
+    /// Active PR URLs whose watch option was turned on before `pr-watch.json`
+    /// finished loading; polled only after disk receipts have been loaded and
+    /// queued options replayed.
+    pub(super) poll_after_load: HashSet<String>,
 }
 
 impl PrWork {
@@ -227,6 +231,12 @@ impl AppCore {
         self.pr_work.loaded = true;
         if had_pending || std::mem::take(&mut self.pr_work.save_again) {
             self.save_pr_watch(cx);
+        }
+        let pending_polls: Vec<String> = self.pr_work.poll_after_load.drain().collect();
+        for url in pending_polls {
+            if self.pr_watch.prs.get(&url).is_some_and(Watch::is_active) {
+                self.poll_pr(url, cx);
+            }
         }
     }
 
@@ -478,28 +488,21 @@ impl AppCore {
         feedback: Option<&Feedback>,
         cx: &mut Context<Self>,
     ) {
+        if !self.pr_work.loaded {
+            // Gate automated actions until `pr-watch.json` finishes loading and
+            // replaying queued options so saved receipts are never missed and
+            // automatic deliveries cannot be overwritten by the initial load.
+            if self.pr_watch.prs.get(url).is_some_and(Watch::is_active) {
+                self.pr_work.poll_after_load.insert(url.to_owned());
+            }
+            return;
+        }
         if !self.pr_watch.prs.get(url).is_some_and(Watch::is_active) {
             return;
         }
         let viewer = self.pr_viewer.clone();
-        let pending_manual: Vec<String> = if !self.pr_work.loaded {
-            self.pr_work
-                .pending_ops
-                .iter()
-                .filter_map(|(u, op)| match op {
-                    PreloadWatchOp::RecordManualCheckRuns(runs) if u == url => Some(runs.clone()),
-                    _ => None,
-                })
-                .flatten()
-                .collect()
-        } else {
-            Vec::new()
-        };
         let watch = self.pr_watch.entry(url);
         let before = watch.clone();
-        if !pending_manual.is_empty() {
-            watch.record_manual_check_runs(&pending_manual);
-        }
         let actions = watch::decide(watch, detail, feedback, viewer.as_deref(), now_ms());
         let watch = watch.clone();
         if watch != before {
@@ -916,7 +919,11 @@ impl AppView {
             apply_preload_watch_op(core.pr_watch.entry(&url), &op);
             core.save_pr_watch(cx);
             if on {
-                core.poll_pr(url, cx);
+                if core.pr_work.loaded {
+                    core.poll_pr(url, cx);
+                } else {
+                    core.pr_work.poll_after_load.insert(url);
+                }
             }
             cx.notify();
         });

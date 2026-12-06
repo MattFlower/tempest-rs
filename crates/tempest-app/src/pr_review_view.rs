@@ -27,6 +27,7 @@ use tempest_core::config::{AppConfig, Paths};
 use tempest_core::diff::{Row, RowKind};
 use tempest_core::markdown_diff::{self, DiffBlock};
 use tempest_core::pr::Tools;
+use tempest_core::pr::context::{self, DiffGap, EXPAND_CHUNK_LINES, ExpandedDiff, LineRange};
 use tempest_core::pr::review::{
     self, AgingTier, AssignedThreads, CheckState, ChecksRollup, Detail, DetailState, DiffSide,
     FileThreadCounts, FileThreads, ListScope, ListedPr, Lists, LocalRepo, MergeMethod, Mergeable,
@@ -145,6 +146,23 @@ struct ShownDiff {
     head_oid: String,
 }
 
+/// Cached full-file text and progressive context-expansion state for one file
+/// in the active diff snapshot.
+struct FileContextState {
+    /// Full new-side file text at `head_oid`, loaded locally or via GitHub.
+    full_text: Arc<String>,
+    /// Revealed 1-based new-file line ranges (auto-expanded short methods plus
+    /// user-clicked gap expansions).
+    revealed: Vec<LineRange>,
+    /// Current expanded rows and gap metadata built from `full_text`.
+    expanded: ExpandedDiff,
+    /// Prepared rows/pairs/syntax colours for `expanded.rows`, keyed to theme.
+    prepared: PreparedDiff,
+    /// Whether `Full File` mode is showing all lines (preserving `revealed`
+    /// if toggled back off).
+    full_file: bool,
+}
+
 /// Cached thread assignment and per-row placement for the active Changes view,
 /// keyed so horizontal scroll repaints never rescan rows or threads.
 #[derive(Clone, PartialEq, Eq)]
@@ -159,8 +177,7 @@ struct ThreadLayoutKey {
     thread_count: usize,
     fold_moves: bool,
     expanded_moves_gen: u64,
-    show_full_context: bool,
-    full_context_ready: bool,
+    context_gen: u64,
     composer_gen: u64,
     notes_gen: u64,
 }
@@ -176,6 +193,11 @@ struct CachedThreadLayout {
     notes: Rc<HashMap<usize, Vec<PlacedNote>>>,
     /// Its notes whose line the diff does not show, drawn in slot 0.
     unplaced_notes: Rc<Vec<PlacedNote>>,
+    /// Original diff lines GitHub allows inline PR review comments on.
+    commentable_lines: Rc<HashSet<(DiffSide, u64)>>,
+    /// Structured gap metadata keyed by display row index (`row_index` in
+    /// unified mode, `pair_index` in split mode).
+    gaps_by_row: Rc<HashMap<usize, DiffGap>>,
 }
 
 /// Which inline comment box is open in the Changes view.
@@ -264,8 +286,9 @@ pub struct PrReviewView {
     fold_moves: bool,
     expanded_moves: HashSet<(usize, usize)>,
     expanded_moves_gen: u64,
-    show_full_context: bool,
-    full_context: HashMap<usize, (Vec<Row>, PreparedDiff)>,
+    file_contexts: HashMap<usize, FileContextState>,
+    file_context_failed: HashSet<usize>,
+    context_gen: u64,
     loading_context: Option<usize>,
     /// Markdown files are shown rendered, their changes marked, not as text.
     rendered_markdown: bool,
@@ -606,8 +629,9 @@ impl PrReviewView {
             fold_moves: true,
             expanded_moves: HashSet::new(),
             expanded_moves_gen: 0,
-            show_full_context: false,
-            full_context: HashMap::new(),
+            file_contexts: HashMap::new(),
+            file_context_failed: HashSet::new(),
+            context_gen: 0,
             loading_context: None,
             rendered_markdown: std::env::var_os("TEMPEST_REVIEW_MARKDOWN").is_some(),
             markdown_diffs: HashMap::new(),
@@ -916,8 +940,9 @@ impl PrReviewView {
         self.show_mechanical = false;
         self.expanded_moves.clear();
         self.expanded_moves_gen += 1;
-        self.show_full_context = false;
-        self.full_context.clear();
+        self.file_contexts.clear();
+        self.file_context_failed.clear();
+        self.context_gen += 1;
         self.markdown_diffs.clear();
         self.loading_markdown = None;
         self.loading_context = None;
@@ -1028,10 +1053,12 @@ impl PrReviewView {
                         this.composer_gen += 1;
                         this.composer_item = None;
                         this.thread_cache = None;
-                        this.full_context.clear();
+                        this.file_contexts.clear();
+                        this.file_context_failed.clear();
+                        this.context_gen += 1;
                         this.markdown_diffs.clear();
                         this.loading_markdown = None;
-                        this.show_full_context = false;
+                        this.loading_context = None;
                         this.diff_list.reset(0);
                         if this.page == Page::Changes {
                             this.load_diff(cx);
@@ -1136,12 +1163,17 @@ impl PrReviewView {
         self.dwell = Some((pr, file.path.clone(), Instant::now()));
     }
 
+    fn is_full_file_active(&self, selected: usize) -> bool {
+        self.file_contexts
+            .get(&selected)
+            .is_some_and(|ctx| ctx.full_file && ctx.prepared.is_light == theme::is_light())
+    }
+
     fn active_prepared(&self, selected: usize) -> Option<&PreparedDiff> {
-        if self.show_full_context
-            && let Some((_, prepared)) = self.full_context.get(&selected)
-            && prepared.is_light == theme::is_light()
+        if let Some(ctx) = self.file_contexts.get(&selected)
+            && ctx.prepared.is_light == theme::is_light()
         {
-            return Some(prepared);
+            return Some(&ctx.prepared);
         }
         let Some(Ok(shown)) = &self.diff else {
             return None;
@@ -1150,11 +1182,10 @@ impl PrReviewView {
     }
 
     fn active_rows(&self, selected: usize) -> Option<&[Row]> {
-        if self.show_full_context
-            && let Some((rows, prepared)) = self.full_context.get(&selected)
-            && prepared.is_light == theme::is_light()
+        if let Some(ctx) = self.file_contexts.get(&selected)
+            && ctx.prepared.is_light == theme::is_light()
         {
-            return Some(rows.as_slice());
+            return Some(ctx.expanded.rows.as_slice());
         }
         let Some(Ok(shown)) = &self.diff else {
             return None;
@@ -1188,8 +1219,7 @@ impl PrReviewView {
             && cache.key.side_by_side == self.side_by_side
             && cache.key.fold_moves == self.fold_moves
             && cache.key.expanded_moves_gen == self.expanded_moves_gen
-            && cache.key.show_full_context == self.show_full_context
-            && cache.key.full_context_ready == self.full_context.contains_key(&selected)
+            && cache.key.context_gen == self.context_gen
         {
             return 1 + cache.slots.len();
         }
@@ -1228,8 +1258,6 @@ impl PrReviewView {
             _ => &[],
         };
         let selected = shown.selected.min(shown.files.len().saturating_sub(1));
-        let full_context_ready =
-            self.full_context.get(&selected).is_some_and(|(_, p)| p.is_light == theme::is_light());
         let prepared_ready = self.active_prepared(selected).is_some();
         let key = ThreadLayoutKey {
             diff_request: self.diff_request,
@@ -1242,8 +1270,7 @@ impl PrReviewView {
             thread_count: threads.len(),
             fold_moves: self.fold_moves,
             expanded_moves_gen: self.expanded_moves_gen,
-            show_full_context: self.show_full_context,
-            full_context_ready,
+            context_gen: self.context_gen,
             composer_gen: self.composer_gen,
             notes_gen: self.workbench.notes_gen,
         };
@@ -1297,6 +1324,40 @@ impl PrReviewView {
         let (notes, unplaced_notes) = self.place_notes(selected);
         let slots = self.build_display_slots(selected, &placed, &notes);
 
+        let mut commentable_lines = HashSet::new();
+        if let Some(file) = shown.files.get(selected) {
+            for row in &file.rows {
+                if let Some(target) =
+                    review::comment_target_for_line(row.kind, row.old_line, row.new_line)
+                {
+                    commentable_lines.insert(target);
+                }
+            }
+        }
+
+        let mut gaps_by_row = HashMap::new();
+        if let Some(ctx) = self.file_contexts.get(&selected)
+            && ctx.prepared.is_light == theme::is_light()
+            && !ctx.expanded.gaps.is_empty()
+        {
+            if self.side_by_side {
+                let mut gap_iter = ctx.expanded.gaps.iter();
+                for (pair_idx, (left, _)) in ctx.prepared.pairs.iter().enumerate() {
+                    if let Some(row) = left
+                        && row.kind == RowKind::Gap
+                        && !row.text.starts_with('\\')
+                        && let Some(gap) = gap_iter.next()
+                    {
+                        gaps_by_row.insert(pair_idx, gap.clone());
+                    }
+                }
+            } else {
+                for gap in &ctx.expanded.gaps {
+                    gaps_by_row.insert(gap.row_index, gap.clone());
+                }
+            }
+        }
+
         self.thread_cache = Some(CachedThreadLayout {
             key,
             assigned: Rc::new(assigned),
@@ -1306,6 +1367,8 @@ impl PrReviewView {
             slots: Rc::new(slots),
             notes: Rc::new(notes),
             unplaced_notes: Rc::new(unplaced_notes),
+            commentable_lines: Rc::new(commentable_lines),
+            gaps_by_row: Rc::new(gaps_by_row),
         });
     }
 
@@ -1330,7 +1393,7 @@ impl PrReviewView {
             }
             _ => None,
         };
-        let spans = if self.fold_moves && !self.show_full_context {
+        let spans = if self.fold_moves && !self.is_full_file_active(selected) {
             self.signals.moved_spans.get(selected).map(Vec::as_slice).unwrap_or(&[])
         } else {
             &[]
@@ -1341,19 +1404,31 @@ impl PrReviewView {
             if spans.is_empty() {
                 return (0..total).map(DisplaySlot::Row).collect();
             }
-            let mut by_start: HashMap<usize, &MovedSpan> = HashMap::new();
+            let active_rows = self.active_rows(selected);
+            let mut by_start: HashMap<usize, (&MovedSpan, usize)> = HashMap::new();
             for span in spans {
-                if !self.expanded_moves.contains(&(selected, span.start_row)) {
-                    by_start.insert(span.start_row, span);
+                if self.expanded_moves.contains(&(selected, span.start_row)) {
+                    continue;
                 }
+                let mapped_start = if let Some(active) = active_rows
+                    && active.len() != file.rows.len()
+                {
+                    let Some(mapped) = remap_moved_span_start(&file.rows, active, span) else {
+                        continue;
+                    };
+                    mapped
+                } else {
+                    span.start_row
+                };
+                by_start.insert(mapped_start, (span, mapped_start + span.line_count));
             }
             let mut out = Vec::with_capacity(total);
             let mut row_idx = 0;
             while row_idx < total {
-                if let Some(span) = by_start.get(&row_idx)
-                    && span.end_row <= total
+                if let Some(&(span, mapped_end)) = by_start.get(&row_idx)
+                    && mapped_end <= total
                 {
-                    let has_thread_or_composer = (span.start_row..span.end_row).any(|r| {
+                    let has_thread_or_composer = (row_idx..mapped_end).any(|r| {
                         placed.by_row.contains_key(&r)
                             || notes.contains_key(&r)
                             || composer_line.is_some_and(|(side, line)| {
@@ -1367,8 +1442,8 @@ impl PrReviewView {
                             })
                     });
                     if !has_thread_or_composer {
-                        out.push(DisplaySlot::FoldedMove((*span).clone()));
-                        row_idx = span.end_row;
+                        out.push(DisplaySlot::FoldedMove(span.clone()));
+                        row_idx = mapped_end;
                         continue;
                     }
                 }
@@ -1720,10 +1795,11 @@ impl PrReviewView {
                                 this.persist_review_state(cx);
                             }
                         }
-                        this.full_context.clear();
+                        this.file_contexts.clear();
+                        this.file_context_failed.clear();
+                        this.context_gen += 1;
                         this.markdown_diffs.clear();
                         this.loading_markdown = None;
-                        this.show_full_context = false;
                         this.loading_context = None;
                         this.expanded_moves.clear();
                         this.expanded_moves_gen += 1;
@@ -1765,6 +1841,10 @@ impl PrReviewView {
                 this.reset_diff_list();
                 if this.workbench.guided() && this.workbench.pending_jump.is_none() {
                     this.open_first_chapter_file(cx);
+                }
+                if let Some(Ok(shown)) = &this.diff {
+                    let selected = shown.selected;
+                    this.ensure_file_context(selected, false, false, cx);
                 }
                 this.apply_pending_jump(cx);
                 cx.notify();
@@ -2048,72 +2128,279 @@ impl PrReviewView {
         cx.notify();
     }
 
-    fn toggle_full_context(&mut self, cx: &mut Context<Self>) {
+    /// Load full new-side file text for `file_index` (local git / up-to-date
+    /// worktree first, falling back to GitHub `contents` API), compute initial
+    /// short-method auto-expansions and gap metadata, and prepare the expanded
+    /// diff off the main thread.
+    fn ensure_file_context(
+        &mut self,
+        file_index: usize,
+        activate_full: bool,
+        manual: bool,
+        cx: &mut Context<Self>,
+    ) {
         let Some(Ok(shown)) = &self.diff else {
             return;
         };
-        let selected = shown.selected.min(shown.files.len().saturating_sub(1));
-        if self.show_full_context {
-            self.show_full_context = false;
-            self.thread_cache = None;
-            self.reset_diff_list();
-            cx.notify();
-            return;
-        }
-        if self.full_context.get(&selected).is_some_and(|(_, p)| p.is_light == theme::is_light()) {
-            self.show_full_context = true;
-            self.thread_cache = None;
-            self.reset_diff_list();
-            cx.notify();
-            return;
-        }
-        let Some(repo_path) = self.local_repo_path() else {
+        let Some(file) = shown.files.get(file_index).cloned() else {
             return;
         };
-        let worktree = self.local_worktree_path().map(PathBuf::from);
-        let file = shown.files[selected].clone();
+        if !context::is_expandable_file(&file) {
+            return;
+        }
+        let is_light = theme::is_light();
+        if let Some(existing) = self.file_contexts.get(&file_index)
+            && existing.prepared.is_light == is_light
+        {
+            if activate_full && !existing.full_file {
+                self.rebuild_file_context(file_index, true, None, cx);
+            }
+            return;
+        }
+        if !manual && self.file_context_failed.contains(&file_index) {
+            return;
+        }
+        if self.loading_context == Some(file_index) {
+            return;
+        }
+        let Some((owner, repo, _)) = self.selected.clone() else {
+            return;
+        };
+        let repo_path = self.local_repo_path();
+        let up_to_date = matches!(
+            &self.detail,
+            Some(Ok(detail)) if detail.local.as_ref().is_some_and(|l| l.up_to_date == Some(true))
+        );
+        let worktree = self.local_worktree_path().filter(|_| up_to_date).map(PathBuf::from);
         let head_oid = shown.head_oid.clone();
         let tools = self.tools.clone();
         let request = self.diff_request;
-        let is_light = theme::is_light();
-        self.loading_context = Some(selected);
+        // If we already cached `full_text` and only need theme recolouring, reuse it.
+        let cached_text = self
+            .file_contexts
+            .get(&file_index)
+            .map(|c| (c.full_text.clone(), c.revealed.clone(), activate_full || c.full_file));
+        self.loading_context = Some(file_index);
         cx.spawn(async move |this, cx| {
-            let expanded = cx
+            let built = cx
                 .background_executor()
                 .spawn(async move {
-                    let full_text = signals::read_local_file_at_head(
-                        &tools,
-                        &repo_path,
-                        worktree.as_deref(),
-                        &head_oid,
+                    let (full_text, revealed, full_file) = match cached_text {
+                        Some(cached) => cached,
+                        None => {
+                            let local = repo_path.as_deref().and_then(|repo_path| {
+                                signals::read_local_file_at_head(
+                                    &tools,
+                                    repo_path,
+                                    worktree.as_deref(),
+                                    &head_oid,
+                                    &file.path,
+                                )
+                            });
+                            let text = match local {
+                                Some(text) => text,
+                                None => review::fetch_file_at(
+                                    &tools, &owner, &repo, &head_oid, &file.path,
+                                )
+                                .ok()?,
+                            };
+                            let revealed = context::auto_revealed_ranges(&file, &text);
+                            (Arc::new(text), revealed, activate_full)
+                        }
+                    };
+                    let expanded =
+                        context::build_expanded_diff(&file, &full_text, &revealed, full_file);
+                    let parts = prepare_patch_diff(
                         &file.path,
-                    )?;
-                    let rows = signals::expand_diff_with_full_context(&file, &full_text);
-                    let parts =
-                        prepare_patch_diff(&file.path, file.old_path.as_deref(), &rows, is_light);
-                    Some((rows, parts))
+                        file.old_path.as_deref(),
+                        &expanded.rows,
+                        is_light,
+                    );
+                    Some((full_text, revealed, expanded, parts, full_file))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.loading_context = None;
+                if this.loading_context == Some(file_index) {
+                    this.loading_context = None;
+                }
                 if this.diff_request != request {
                     return;
                 }
-                if let Some((rows, parts)) = expanded
+                if let Some((full_text, revealed, expanded, parts, full_file)) = built
                     && parts.is_light == theme::is_light()
                 {
-                    this.full_context.insert(selected, (rows, parts.into()));
-                    this.show_full_context = true;
-                    this.thread_cache = None;
-                    this.reset_diff_list();
+                    let is_selected = matches!(
+                        &this.diff,
+                        Some(Ok(s)) if !this.showing_orphaned && s.selected == file_index
+                    );
+                    let top = is_selected.then(|| this.diff_list.logical_scroll_top());
+                    let anchor = top
+                        .filter(|t| t.item_ix > 0)
+                        .and_then(|t| this.item_line_anchor(t.item_ix));
+                    this.file_contexts.insert(
+                        file_index,
+                        FileContextState {
+                            full_text,
+                            revealed,
+                            expanded,
+                            prepared: parts.into(),
+                            full_file,
+                        },
+                    );
+                    this.file_context_failed.remove(&file_index);
+                    this.context_gen += 1;
+                    if is_selected {
+                        this.thread_cache = None;
+                        this.reset_diff_list();
+                        this.composer_item = this.resolve_composer_item();
+                        if this.pending_scroll_line.is_some() {
+                            this.apply_pending_scroll_line();
+                        } else if let (Some(top), Some((side, line))) = (top, anchor)
+                            && let Some(new_item) = this.item_for_line_anchor(side, line)
+                        {
+                            this.diff_list.scroll_to(ListOffset {
+                                item_ix: new_item,
+                                offset_in_item: top.offset_in_item,
+                            });
+                        }
+                        if this.diff_search_open {
+                            this.recompute_diff_search(cx);
+                        }
+                    }
                 } else {
-                    this.show_toast("Could not read full file at this commit locally.", true, cx);
+                    this.file_context_failed.insert(file_index);
+                    if manual {
+                        this.show_toast(
+                            "Could not load full file context for this commit.",
+                            true,
+                            cx,
+                        );
+                    }
                 }
                 cx.notify();
             });
         })
         .detach();
         cx.notify();
+    }
+
+    /// Rebuild an already-loaded file's expanded diff off the main thread after
+    /// changing `revealed` ranges or toggling `full_file`.
+    fn rebuild_file_context(
+        &mut self,
+        file_index: usize,
+        full_file: bool,
+        scroll_to_line: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(Ok(shown)) = &self.diff else {
+            return;
+        };
+        let Some(file) = shown.files.get(file_index).cloned() else {
+            return;
+        };
+        let Some(existing) = self.file_contexts.get(&file_index) else {
+            return;
+        };
+        let full_text = existing.full_text.clone();
+        let revealed = existing.revealed.clone();
+        let request = self.diff_request;
+        let is_light = theme::is_light();
+        cx.spawn(async move |this, cx| {
+            let built = cx
+                .background_executor()
+                .spawn(async move {
+                    let expanded =
+                        context::build_expanded_diff(&file, &full_text, &revealed, full_file);
+                    let parts = prepare_patch_diff(
+                        &file.path,
+                        file.old_path.as_deref(),
+                        &expanded.rows,
+                        is_light,
+                    );
+                    (full_text, revealed, expanded, parts)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.diff_request != request || built.3.is_light != theme::is_light() {
+                    return;
+                }
+                let is_selected = matches!(
+                    &this.diff,
+                    Some(Ok(s)) if !this.showing_orphaned && s.selected == file_index
+                );
+                let top = is_selected.then(|| this.diff_list.logical_scroll_top());
+                let anchor =
+                    top.filter(|t| t.item_ix > 0).and_then(|t| this.item_line_anchor(t.item_ix));
+                let (full_text, revealed, expanded, parts) = built;
+                this.file_contexts.insert(
+                    file_index,
+                    FileContextState {
+                        full_text,
+                        revealed,
+                        expanded,
+                        prepared: parts.into(),
+                        full_file,
+                    },
+                );
+                this.context_gen += 1;
+                if is_selected {
+                    this.thread_cache = None;
+                    this.reset_diff_list();
+                    this.composer_item = this.resolve_composer_item();
+                    if let Some(target_line) = scroll_to_line
+                        && let Some(item_ix) =
+                            this.item_for_line_anchor(DiffSide::Right, target_line)
+                    {
+                        this.diff_list.scroll_to(ListOffset { item_ix, offset_in_item: px(0.) });
+                    } else if let (Some(top), Some((side, line))) = (top, anchor)
+                        && let Some(new_item) = this.item_for_line_anchor(side, line)
+                    {
+                        this.diff_list.scroll_to(ListOffset {
+                            item_ix: new_item,
+                            offset_in_item: top.offset_in_item,
+                        });
+                    }
+                    if this.diff_search_open {
+                        this.recompute_diff_search(cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Reveal an additional range of hidden context lines in `file_index`
+    /// (for example `↑ Top of <method>`, `↑ 20`, `↓ 20`, or `All`).
+    fn expand_context_range(
+        &mut self,
+        file_index: usize,
+        range: LineRange,
+        scroll_to_line: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(existing) = self.file_contexts.get_mut(&file_index) else {
+            self.ensure_file_context(file_index, false, true, cx);
+            return;
+        };
+        context::add_revealed_range(&mut existing.revealed, range);
+        self.rebuild_file_context(file_index, false, scroll_to_line, cx);
+    }
+
+    fn toggle_full_context(&mut self, cx: &mut Context<Self>) {
+        let Some(Ok(shown)) = &self.diff else {
+            return;
+        };
+        let selected = shown.selected.min(shown.files.len().saturating_sub(1));
+        if let Some(existing) = self.file_contexts.get(&selected)
+            && existing.prepared.is_light == theme::is_light()
+        {
+            let next_full = !existing.full_file;
+            self.rebuild_file_context(selected, next_full, None, cx);
+            return;
+        }
+        self.ensure_file_context(selected, true, true, cx);
     }
 
     fn jump_to_file_line(
@@ -2617,7 +2904,6 @@ impl PrReviewView {
                     .is_none_or(|slot| slot.as_ref().is_none_or(|p| p.is_light != current_light))
         };
         self.showing_orphaned = false;
-        self.show_full_context = false;
         self.composer = None;
         self.composer_gen += 1;
         self.composer_item = None;
@@ -2628,6 +2914,7 @@ impl PrReviewView {
         } else {
             self.apply_pending_scroll_line();
         }
+        self.ensure_file_context(index, false, false, cx);
         if self.diff_search_open {
             self.recompute_diff_search(cx);
         }
@@ -4078,6 +4365,49 @@ impl PrReviewView {
             files_header = files_header.child(modes);
         }
 
+        if let Some(Ok(detail)) = &self.detail
+            && detail.changed_files as usize > shown.files.len()
+        {
+            let expected = detail.changed_files;
+            let loaded = shown.files.len();
+            let pr_files_url = (!detail.url.is_empty()).then(|| format!("{}/files", detail.url));
+            files_header = files_header.child(
+                div()
+                    .id("review-diff-truncated-banner")
+                    .debug_selector(|| "review-diff-truncated-banner".to_owned())
+                    .rounded_md()
+                    .bg(theme::yellow().opacity(0.12))
+                    .px_2()
+                    .py_1()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_1()
+                    .text_size(px(11.))
+                    .child(
+                        div()
+                            .text_color(theme::yellow())
+                            .truncate()
+                            .child(format!("Showing {loaded} of {expected} files")),
+                    )
+                    .when_some(pr_files_url, |row, url| {
+                        row.child(
+                            Button::new("review-diff-truncated-open")
+                                .xsmall()
+                                .label("GitHub")
+                                .tooltip(
+                                    "GitHub truncated this large diff. Open the full diff on GitHub.",
+                                )
+                                .on_click(move |_, _, cx| {
+                                    if let Some(safe) = safe_http_url(&url) {
+                                        cx.open_url(safe);
+                                    }
+                                }),
+                        )
+                    }),
+            );
+        }
+
         if self.interdiff.head_moved && self.interdiff.changed_files > 0 {
             files_header = files_header.child(
                 div()
@@ -4423,6 +4753,11 @@ impl PrReviewView {
                 note_callbacks: self.note_callbacks(),
                 pending_comments: Rc::default(),
                 can_ask: false,
+                file_index: 0,
+                commentable_lines: Rc::default(),
+                gaps_by_row: Rc::default(),
+                loading_context: false,
+                can_expand_context: false,
             };
             let mut list_box = div()
                 .id("review-orphaned-threads")
@@ -4499,6 +4834,9 @@ impl PrReviewView {
             }
             Rc::new(map)
         };
+        let commentable_lines = cache.map(|c| c.commentable_lines.clone()).unwrap_or_default();
+        let gaps_by_row = cache.map(|c| c.gaps_by_row.clone()).unwrap_or_default();
+        let can_expand_context = context::is_expandable_file(file);
         let ctx = DiffRenderContext {
             file_path: Rc::<str>::from(file.path.as_str()),
             commit_id: Rc::<str>::from(shown.head_oid.as_str()),
@@ -4517,6 +4855,11 @@ impl PrReviewView {
             note_callbacks: self.note_callbacks(),
             pending_comments: pending_by_line,
             can_ask: matches!(self.detail, Some(Ok(_))),
+            file_index: selected,
+            commentable_lines,
+            gaps_by_row,
+            loading_context: self.loading_context == Some(selected),
+            can_expand_context,
         };
         let markdown_offered =
             markdown_diff_view::offers_rendered(&file.path, file.binary) && !file.rows.is_empty();
@@ -4639,7 +4982,8 @@ impl PrReviewView {
             .get(selected)
             .is_some_and(|s| *s == FileReviewStatus::Viewed);
         let moved_lines = self.signals.moved_line_count(selected);
-        let has_local_repo = self.local_repo_path().is_some();
+        let is_full_file = self.is_full_file_active(selected);
+        let can_full_file = context::is_expandable_file(file);
         let has_worktree = self.local_worktree_path().is_some();
         let selected_has_ai = worktree_root
             .as_ref()
@@ -4825,7 +5169,7 @@ impl PrReviewView {
                                     .on_click(cx.listener(|this, _, _, cx| this.toggle_notes(cx))),
                                 )
                             })
-                            .when(moved_lines > 0 && !self.show_full_context && !rendered_now, |row| {
+                            .when(moved_lines > 0 && !is_full_file && !rendered_now, |row| {
                                 row.child(
                                     chrome::tool_button(
                                         "review-toggle-moves",
@@ -4845,12 +5189,7 @@ impl PrReviewView {
                                     )),
                                 )
                             })
-                            .when(
-                                has_local_repo
-                                    && !file.binary
-                                    && !file.rows.is_empty()
-                                    && !rendered_now,
-                                |row| {
+                            .when(can_full_file && !rendered_now, |row| {
                                 let label = if self.loading_context == Some(selected) {
                                     "Loading…"
                                 } else {
@@ -4863,7 +5202,7 @@ impl PrReviewView {
                                         Some(label),
                                         "Show the whole file around the changes",
                                     )
-                                    .selected(self.show_full_context)
+                                    .selected(is_full_file)
                                     .on_click(cx.listener(
                                         |this, _, _, cx| {
                                             this.toggle_full_context(cx);
@@ -5743,13 +6082,16 @@ impl Render for PrReviewView {
         let is_light = theme::is_light();
         if self.theme_light != is_light {
             self.theme_light = is_light;
-            self.full_context.clear();
             self.markdown_diffs.clear();
             self.loading_markdown = None;
             if let Some(Ok(shown)) = &mut self.diff {
                 shown.prepared.fill(None);
                 let selected = shown.selected;
                 self.prepare_diff_file(selected, cx);
+                if self.file_contexts.contains_key(&selected) {
+                    let full_file = self.file_contexts.get(&selected).is_some_and(|c| c.full_file);
+                    self.rebuild_file_context(selected, full_file, None, cx);
+                }
             }
             self.sync_diagram_render(cx);
         }
@@ -5904,6 +6246,223 @@ struct DiffRenderContext {
     pending_comments: Rc<HashMap<(DiffSide, u64), Vec<PendingReviewComment>>>,
     /// Lines can be asked about (the pull request has loaded).
     can_ask: bool,
+    file_index: usize,
+    /// Original diff lines GitHub allows inline comments on.
+    commentable_lines: Rc<HashSet<(DiffSide, u64)>>,
+    /// Structured gap metadata keyed by display row index.
+    gaps_by_row: Rc<HashMap<usize, DiffGap>>,
+    loading_context: bool,
+    can_expand_context: bool,
+}
+
+/// Locate where an original [`MovedSpan`] starts inside `active_rows` when
+/// extra context lines have been inserted around the diff hunks.
+fn remap_moved_span_start(
+    orig_rows: &[Row],
+    active_rows: &[Row],
+    span: &MovedSpan,
+) -> Option<usize> {
+    let first = orig_rows.get(span.start_row)?;
+    let matches_row =
+        |a: &Row, b: &Row| a.kind == b.kind && a.old_line == b.old_line && a.new_line == b.new_line;
+    active_rows.iter().enumerate().find_map(|(idx, row)| {
+        if !matches_row(row, first) || idx + span.line_count > active_rows.len() {
+            return None;
+        }
+        let all_match = (0..span.line_count).all(|offset| {
+            orig_rows
+                .get(span.start_row + offset)
+                .is_some_and(|orig| matches_row(&active_rows[idx + offset], orig))
+        });
+        all_match.then_some(idx)
+    })
+}
+
+fn gap_action_pill(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    accent: bool,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let base = div()
+        .id(id.into())
+        .flex_none()
+        .px_1p5()
+        .py_0p5()
+        .rounded_sm()
+        .cursor_pointer()
+        .text_size(px(10.5))
+        .font_family(".SystemUIFont")
+        .whitespace_nowrap();
+    if accent {
+        base.bg(theme::blue().opacity(0.14))
+            .text_color(theme::blue())
+            .hover(|s| s.bg(theme::blue().opacity(0.24)))
+            .child(label.into())
+    } else {
+        base.bg(theme::mantle().opacity(0.65))
+            .text_color(theme::subtext())
+            .hover(|s| s.bg(theme::surface1()).text_color(theme::text()))
+            .child(label.into())
+    }
+}
+
+fn render_gap_bar(
+    row_index: usize,
+    row: &PreparedRow,
+    gap: Option<&DiffGap>,
+    ctx: &DiffRenderContext,
+) -> AnyElement {
+    let file_index = ctx.file_index;
+    let mut actions = div().flex().items_center().gap_1().flex_none();
+
+    if let Some(gap) = gap {
+        if let Some(method) = &gap.enclosing_method
+            && let Some(to_method) = gap.expand_to_method_range()
+        {
+            let lines_k = gap.lines_to_method().unwrap_or(0);
+            let label = match method.name.as_deref() {
+                Some(name) if name.chars().count() <= 28 => {
+                    format!("↑ Top of {name} (+{lines_k})")
+                }
+                Some(name) => {
+                    let short: String = name.chars().take(26).collect();
+                    format!("↑ Top of {short}… (+{lines_k})")
+                }
+                None => format!("↑ Top of method (+{lines_k})"),
+            };
+            let start_line = method.start_line;
+            let view = ctx.view.clone();
+            actions = actions.child(
+                gap_action_pill(format!("review-gap-method-{file_index}-{row_index}"), label, true)
+                    .debug_selector(move || format!("review-gap-method-{file_index}-{row_index}"))
+                    .on_click(move |_, _, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.expand_context_range(file_index, to_method, Some(start_line), cx);
+                        });
+                    }),
+            );
+        }
+
+        let hidden = gap.hidden_lines();
+        if hidden <= EXPAND_CHUNK_LINES {
+            let arrow = if !gap.has_above {
+                "↑"
+            } else if !gap.has_below {
+                "↓"
+            } else {
+                "↕"
+            };
+            let word = if hidden == 1 { "line" } else { "lines" };
+            let range = gap.expand_all_range();
+            let view = ctx.view.clone();
+            actions = actions.child(
+                gap_action_pill(
+                    format!("review-gap-all-{file_index}-{row_index}"),
+                    format!("{arrow} Expand {hidden} {word}"),
+                    false,
+                )
+                .debug_selector(move || format!("review-gap-all-{file_index}-{row_index}"))
+                .on_click(move |_, _, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.expand_context_range(file_index, range, None, cx);
+                    });
+                }),
+            );
+        } else {
+            if gap.has_above {
+                let range = gap.expand_down_range(EXPAND_CHUNK_LINES);
+                let view = ctx.view.clone();
+                actions = actions.child(
+                    gap_action_pill(
+                        format!("review-gap-down-{file_index}-{row_index}"),
+                        format!("↓ {EXPAND_CHUNK_LINES}"),
+                        false,
+                    )
+                    .debug_selector(move || format!("review-gap-down-{file_index}-{row_index}"))
+                    .on_click(move |_, _, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.expand_context_range(file_index, range, None, cx);
+                        });
+                    }),
+                );
+            }
+            if gap.has_below {
+                let range = gap.expand_up_range(EXPAND_CHUNK_LINES);
+                let view = ctx.view.clone();
+                actions = actions.child(
+                    gap_action_pill(
+                        format!("review-gap-up-{file_index}-{row_index}"),
+                        format!("↑ {EXPAND_CHUNK_LINES}"),
+                        false,
+                    )
+                    .debug_selector(move || format!("review-gap-up-{file_index}-{row_index}"))
+                    .on_click(move |_, _, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.expand_context_range(file_index, range, None, cx);
+                        });
+                    }),
+                );
+            }
+            let range = gap.expand_all_range();
+            let view = ctx.view.clone();
+            actions = actions.child(
+                gap_action_pill(
+                    format!("review-gap-all-{file_index}-{row_index}"),
+                    format!("All ({hidden})"),
+                    false,
+                )
+                .debug_selector(move || format!("review-gap-all-{file_index}-{row_index}"))
+                .on_click(move |_, _, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.expand_context_range(file_index, range, None, cx);
+                    });
+                }),
+            );
+        }
+    } else if ctx.loading_context {
+        actions = actions.child(
+            div().text_size(px(10.5)).text_color(theme::overlay()).child("Loading context…"),
+        );
+    } else if ctx.can_expand_context {
+        let view = ctx.view.clone();
+        actions = actions.child(
+            gap_action_pill(
+                format!("review-gap-load-{file_index}-{row_index}"),
+                "↕ Expand context",
+                false,
+            )
+            .debug_selector(move || format!("review-gap-load-{file_index}-{row_index}"))
+            .on_click(move |_, _, cx| {
+                let _ = view.update(cx, |this, cx| {
+                    this.ensure_file_context(file_index, false, true, cx);
+                });
+            }),
+        );
+    }
+
+    div()
+        .w_full()
+        .h(px(24.))
+        .px_2()
+        .bg(theme::surface0())
+        .border_y_1()
+        .border_color(theme::surface1().opacity(0.6))
+        .flex()
+        .items_center()
+        .gap_2()
+        .overflow_hidden()
+        .child(actions)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .font_family("Menlo")
+                .text_size(px(11.))
+                .text_color(theme::overlay())
+                .child(row.text.clone()),
+        )
+        .into_any_element()
 }
 
 fn comment_gutter_button(
@@ -6013,6 +6572,9 @@ fn render_unified_item(
     row: &PreparedRow,
     ctx: &DiffRenderContext,
 ) -> AnyElement {
+    if row.kind == RowKind::Gap && !row.text.starts_with('\\') {
+        return render_gap_bar(row_index, row, ctx.gaps_by_row.get(&row_index), ctx);
+    }
     let target = review::comment_target_for_line(row.kind, row.old_line, row.new_line);
     let active_composer = target.and_then(|(side, line)| {
         let wanted = InlineComposer::NewLine {
@@ -6024,19 +6586,21 @@ fn render_unified_item(
         (ctx.composer.as_ref() == Some(&wanted)).then_some((side, line))
     });
     let gutter: AnyElement = match target {
-        Some((side, line)) if ctx.can_comment => comment_gutter_button(
-            format!("review-add-{row_index}-{}", side.as_str()),
-            InlineComposer::NewLine {
-                path: ctx.file_path.to_string(),
-                side,
-                line,
-                commit_id: ctx.commit_id.to_string(),
-            },
-            item_index,
-            active_composer.is_some(),
-            ctx.view.clone(),
-        )
-        .into_any_element(),
+        Some((side, line)) if ctx.can_comment && ctx.commentable_lines.contains(&(side, line)) => {
+            comment_gutter_button(
+                format!("review-add-{row_index}-{}", side.as_str()),
+                InlineComposer::NewLine {
+                    path: ctx.file_path.to_string(),
+                    side,
+                    line,
+                    commit_id: ctx.commit_id.to_string(),
+                },
+                item_index,
+                active_composer.is_some(),
+                ctx.view.clone(),
+            )
+            .into_any_element()
+        }
         _ => gutter_spacer(row.kind == RowKind::Gap).into_any_element(),
     };
     let ask = ask_gutter(target.map(|(side, line)| (side, line as usize)), row_index, ctx);
@@ -6091,6 +6655,12 @@ fn render_split_item(
         .filter(|row| row.kind != RowKind::Gap)
         .and_then(|row| row.new_line.map(|n| n as u64));
     let is_gap = pair.0.as_ref().is_some_and(|row| row.kind == RowKind::Gap);
+    if is_gap
+        && let Some(gap_row) = pair.0.as_ref()
+        && !gap_row.text.starts_with('\\')
+    {
+        return render_gap_bar(row_index, gap_row, ctx.gaps_by_row.get(&row_index), ctx);
+    }
     let matches_composer = |side: DiffSide, line: Option<u64>| {
         let line = line?;
         let wanted = InlineComposer::NewLine {
@@ -6104,35 +6674,43 @@ fn render_split_item(
     let left_active = matches_composer(DiffSide::Left, left_line);
     let right_active = matches_composer(DiffSide::Right, right_line);
     let left_gutter: AnyElement = match left_line {
-        Some(line) if ctx.can_comment => comment_gutter_button(
-            format!("review-add-{row_index}-LEFT"),
-            InlineComposer::NewLine {
-                path: ctx.file_path.to_string(),
-                side: DiffSide::Left,
-                line,
-                commit_id: ctx.commit_id.to_string(),
-            },
-            item_index,
-            left_active.is_some(),
-            ctx.view.clone(),
-        )
-        .into_any_element(),
+        Some(line)
+            if ctx.can_comment && ctx.commentable_lines.contains(&(DiffSide::Left, line)) =>
+        {
+            comment_gutter_button(
+                format!("review-add-{row_index}-LEFT"),
+                InlineComposer::NewLine {
+                    path: ctx.file_path.to_string(),
+                    side: DiffSide::Left,
+                    line,
+                    commit_id: ctx.commit_id.to_string(),
+                },
+                item_index,
+                left_active.is_some(),
+                ctx.view.clone(),
+            )
+            .into_any_element()
+        }
         _ => gutter_spacer(is_gap).into_any_element(),
     };
     let right_gutter: AnyElement = match right_line {
-        Some(line) if ctx.can_comment => comment_gutter_button(
-            format!("review-add-{row_index}-RIGHT"),
-            InlineComposer::NewLine {
-                path: ctx.file_path.to_string(),
-                side: DiffSide::Right,
-                line,
-                commit_id: ctx.commit_id.to_string(),
-            },
-            item_index,
-            right_active.is_some(),
-            ctx.view.clone(),
-        )
-        .into_any_element(),
+        Some(line)
+            if ctx.can_comment && ctx.commentable_lines.contains(&(DiffSide::Right, line)) =>
+        {
+            comment_gutter_button(
+                format!("review-add-{row_index}-RIGHT"),
+                InlineComposer::NewLine {
+                    path: ctx.file_path.to_string(),
+                    side: DiffSide::Right,
+                    line,
+                    commit_id: ctx.commit_id.to_string(),
+                },
+                item_index,
+                right_active.is_some(),
+                ctx.view.clone(),
+            )
+            .into_any_element()
+        }
         _ => gutter_spacer(is_gap).into_any_element(),
     };
     let left_ask =
@@ -8685,5 +9263,285 @@ mod tests {
                 && saved.pending_comments.len() == 1
                 && saved.pinned_notes.len() == 1
         });
+    }
+
+    #[gpui_kit::test]
+    fn short_method_auto_expands_and_long_method_expands_to_top_via_github_fallback(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        let mut full_lines: Vec<String> =
+            vec!["// header comment".into(), "fn short_fn(x: i32) -> i32 {".into()];
+        for i in 1..=7 {
+            full_lines.push(format!("    let s{i} = x + {i};"));
+        }
+        full_lines.push("    let answer = s7 * 2;".into());
+        full_lines.push("    answer".into());
+        full_lines.push("}".into());
+        full_lines.push(String::new());
+        full_lines.push("fn long_fn(y: i32) -> i32 {".into());
+        for i in 1..=30 {
+            full_lines.push(format!("    let l{i} = y + {i};"));
+        }
+        full_lines.push("    let done = l30 * 3;".into());
+        full_lines.push("    done".into());
+        full_lines.push("}".into());
+        full_lines.push("// trailing footer".into());
+        let full_text = full_lines.join("\n") + "\n";
+        let full_file = root.join("calc.rs");
+        std::fs::write(&full_file, &full_text).unwrap();
+
+        let diff_text = "\
+diff --git a/src/calc.rs b/src/calc.rs
+--- a/src/calc.rs
++++ b/src/calc.rs
+@@ -7,6 +7,6 @@ fn short_fn(x: i32) -> i32 {
+     let s5 = x + 5;
+     let s6 = x + 6;
+     let s7 = x + 7;
+-    let answer = s7;
++    let answer = s7 * 2;
+     answer
+ }
+@@ -42,6 +42,6 @@ fn long_fn(y: i32) -> i32 {
+     let l28 = y + 28;
+     let l29 = y + 29;
+     let l30 = y + 30;
+-    let done = l30;
++    let done = l30 * 3;
+     done
+ }
+";
+        let diff_file = root.join("pr.diff");
+        std::fs::write(&diff_file, diff_text).unwrap();
+
+        let detail = serde_json::json!({
+            "number": 9,
+            "title": "Context expansion test",
+            "body": "",
+            "url": "https://github.com/o/r/pull/9",
+            "state": "OPEN",
+            "isDraft": false,
+            "author": {"login": "ann"},
+            "createdAt": "2026-01-01T00:00:00Z",
+            "updatedAt": "2026-01-01T00:00:00Z",
+            "headRefName": "ctx",
+            "baseRefName": "main",
+            "headRefOid": "0123456789abcdef0123",
+            "isCrossRepository": false,
+            "additions": 2,
+            "deletions": 2,
+            "changedFiles": 1,
+            "mergeable": "MERGEABLE",
+            "reviewDecision": null,
+            "reviewRequests": [],
+            "latestReviews": [],
+            "statusCheckRollup": [],
+            "comments": []
+        });
+        let detail_file = root.join("detail.json");
+        std::fs::write(&detail_file, detail.to_string()).unwrap();
+
+        let gh_path = root.join("gh");
+        let script = format!(
+            "#!/bin/sh\n\
+             case \"$1 $2\" in\n\
+               \"pr view\")\n\
+                 cat \"{}\"\n\
+                 exit 0 ;;\n\
+               \"pr diff\")\n\
+                 cat \"{}\"\n\
+                 exit 0 ;;\n\
+             esac\n\
+             for arg in \"$@\"; do\n\
+               case \"$arg\" in\n\
+                 *contents/src/calc.rs*)\n\
+                   cat \"{}\"\n\
+                   exit 0 ;;\n\
+               esac\n\
+             done\n\
+             echo '{{\"data\":{{\"repository\":{{\"pullRequest\":{{\"reviewThreads\":{{\"nodes\":[]}}}}}}}}}}'\n",
+            detail_file.display(),
+            diff_file.display(),
+            full_file.display(),
+        );
+        std::fs::write(&gh_path, script).unwrap();
+        let mut perms = std::fs::metadata(&gh_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&gh_path, perms).unwrap();
+
+        let config = AppConfig {
+            gh_path: Some(gh_path.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let tools = Tools::new(&config, &tempest_core::config::PathResolver::default());
+
+        // Pass `Vec::new()` for local repos so full-file context MUST come from GitHub.
+        let (view, cx) =
+            cx.add_window_view(|window, cx| PrReviewView::new(tools, Vec::new(), window, cx));
+        view.update(cx, |view, cx| view.open_changes(("o".into(), "r".into(), 9), cx));
+
+        eventually(cx, "file context loads via GitHub and auto-expands short_fn", |cx| {
+            view.read_with(cx, |view, _| view.file_contexts.contains_key(&0))
+        });
+
+        let (mid_gap_row, to_method_range, method_start) = view.read_with(cx, |view, _| {
+            let rows = view.active_rows(0).unwrap();
+            assert!(
+                rows.iter().any(|r| r.new_line == Some(2) && r.text.contains("fn short_fn")),
+                "short method header should auto-expand on open"
+            );
+            assert!(
+                !rows.iter().any(|r| r.new_line == Some(14)),
+                "long method header should stay collapsed until requested"
+            );
+            let ctx_state = view.file_contexts.get(&0).unwrap();
+            let mid = ctx_state
+                .expanded
+                .gaps
+                .iter()
+                .find(|g| {
+                    g.enclosing_method.as_ref().and_then(|m| m.name.as_deref()) == Some("long_fn")
+                })
+                .expect("middle gap should identify enclosing long_fn");
+            // Expanded line 2 is outside original diff hunks and must not be commentable.
+            let cache = view.thread_cache.as_ref().unwrap();
+            assert!(!cache.commentable_lines.contains(&(DiffSide::Right, 2)));
+            assert!(cache.commentable_lines.contains(&(DiffSide::Right, 10)));
+            (
+                mid.row_index,
+                mid.expand_to_method_range().unwrap(),
+                mid.enclosing_method.as_ref().unwrap().start_line,
+            )
+        });
+
+        cx.refresh().unwrap();
+        let method_selector: &'static str =
+            Box::leak(format!("review-gap-method-0-{mid_gap_row}").into_boxed_str());
+        assert!(
+            cx.debug_bounds(method_selector).is_some(),
+            "Top of long_fn button should be rendered on the gap bar"
+        );
+
+        // Expand back up to the top of `long_fn`.
+        view.update(cx, |view, cx| {
+            view.expand_context_range(0, to_method_range, Some(method_start), cx);
+        });
+        eventually(cx, "long_fn signature is revealed", |cx| {
+            view.read_with(cx, |view, _| {
+                view.active_rows(0).is_some_and(|rows| {
+                    rows.iter().any(|r| r.new_line == Some(14) && r.text.contains("fn long_fn"))
+                })
+            })
+        });
+
+        // Full File toggle works with no local repository and reveals line 48 with zero gaps.
+        view.update(cx, |view, cx| view.toggle_full_context(cx));
+        eventually(cx, "full file mode reveals all lines with no gaps", |cx| {
+            view.read_with(cx, |view, _| {
+                view.is_full_file_active(0)
+                    && view.active_rows(0).is_some_and(|rows| {
+                        rows.iter().all(|r| r.kind != RowKind::Gap)
+                            && rows.iter().any(|r| r.new_line == Some(48))
+                    })
+            })
+        });
+
+        // Toggling Full File back off restores gaps while preserving `long_fn` expansion.
+        view.update(cx, |view, cx| view.toggle_full_context(cx));
+        eventually(cx, "exiting full file mode preserves expanded method", |cx| {
+            view.read_with(cx, |view, _| {
+                !view.is_full_file_active(0)
+                    && view.active_rows(0).is_some_and(|rows| {
+                        rows.iter().any(|r| r.new_line == Some(14) && r.text.contains("fn long_fn"))
+                            && rows.iter().any(|r| r.kind == RowKind::Gap)
+                    })
+            })
+        });
+    }
+
+    #[gpui_kit::test]
+    fn truncated_pr_diff_shows_warning_banner_in_changes(cx: &mut gpui_kit::TestAppContext) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        let detail = serde_json::json!({
+            "number": 10,
+            "title": "Huge PR",
+            "body": "",
+            "url": "https://github.com/o/r/pull/10",
+            "state": "OPEN",
+            "isDraft": false,
+            "author": {"login": "ann"},
+            "createdAt": "2026-01-01T00:00:00Z",
+            "updatedAt": "2026-01-01T00:00:00Z",
+            "headRefName": "huge",
+            "baseRefName": "main",
+            "headRefOid": "0123456789abcdef0123",
+            "isCrossRepository": false,
+            "additions": 1000,
+            "deletions": 100,
+            "changedFiles": 350,
+            "mergeable": "MERGEABLE",
+            "reviewDecision": null,
+            "reviewRequests": [],
+            "latestReviews": [],
+            "statusCheckRollup": [],
+            "comments": []
+        });
+        let detail_file = root.join("detail.json");
+        std::fs::write(&detail_file, detail.to_string()).unwrap();
+
+        let diff_file = root.join("pr.diff");
+        std::fs::write(
+            &diff_file,
+            "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1,2 +1,2 @@\n-old\n+new\n ok\n",
+        )
+        .unwrap();
+
+        let gh_path = root.join("gh");
+        let script = format!(
+            "#!/bin/sh\n\
+             case \"$1 $2\" in\n\
+               \"pr view\") cat \"{}\"; exit 0 ;;\n\
+               \"pr diff\") cat \"{}\"; exit 0 ;;\n\
+             esac\n\
+             echo '{{\"data\":{{\"repository\":{{\"pullRequest\":{{\"reviewThreads\":{{\"nodes\":[]}}}}}}}}}}'\n",
+            detail_file.display(),
+            diff_file.display(),
+        );
+        std::fs::write(&gh_path, script).unwrap();
+        let mut perms = std::fs::metadata(&gh_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&gh_path, perms).unwrap();
+
+        let config = AppConfig {
+            gh_path: Some(gh_path.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let tools = Tools::new(&config, &tempest_core::config::PathResolver::default());
+
+        let (view, cx) =
+            cx.add_window_view(|window, cx| PrReviewView::new(tools, Vec::new(), window, cx));
+        view.update(cx, |view, cx| view.open_changes(("o".into(), "r".into(), 10), cx));
+        eventually(cx, "truncated diff and detail load", |cx| {
+            view.read_with(cx, |view, _| {
+                matches!(view.diff, Some(Ok(ref s)) if s.prepared[0].is_some())
+                    && matches!(view.detail, Some(Ok(_)))
+            })
+        });
+        cx.refresh().unwrap();
+        assert!(
+            cx.debug_bounds("review-diff-truncated-banner").is_some(),
+            "truncation warning banner should appear when changedFiles > loaded diff files"
+        );
     }
 }

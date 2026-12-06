@@ -7682,11 +7682,13 @@ name = "tempest-core"
 version = "0.35.0"
 dependencies = [
  "base64 0.22.1",
+ "block2 0.6.2",
  "comrak",
  "humantime",
  "ignore",
  "libc",
  "notify",
+ "objc2 0.6.5",
  "regex",
  "ring",
  "rustls",

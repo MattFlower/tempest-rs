@@ -4835,27 +4835,43 @@ impl AppCore {
             }
             None => {
                 #[cfg(test)]
-                let command = if self.live || self.test_zdotdir.is_some() {
-                    launch.command
+                if !self.live && self.test_zdotdir.is_none() && tab.kind == PaneTabKind::Shell {
+                    Terminal::headless(tab.scrollback_content.clone(), size)
                 } else {
-                    test_shell_command(launch.command)
-                };
-                #[cfg(not(test))]
-                let command = launch.command;
-                #[cfg(test)]
-                if let Some(zdotdir) = &self.test_zdotdir {
-                    launch.env.insert("ZDOTDIR".to_owned(), zdotdir.to_string_lossy().into_owned());
+                    let command = if self.live || self.test_zdotdir.is_some() {
+                        launch.command
+                    } else {
+                        test_shell_command(launch.command)
+                    };
+                    if let Some(zdotdir) = &self.test_zdotdir {
+                        launch
+                            .env
+                            .insert("ZDOTDIR".to_owned(), zdotdir.to_string_lossy().into_owned());
+                    }
+                    let options = SpawnOptions {
+                        command,
+                        env: launch.env.into_iter().collect(),
+                        cwd: Some(PathBuf::from(cwd)),
+                        restored_scrollback: tab.scrollback_content.clone(),
+                        ..Default::default()
+                    };
+                    let (terminal, events, pending) = Terminal::spawn_deferred(options, size);
+                    cx.background_executor().spawn(async move { pending.start() }).detach();
+                    (terminal, events)
                 }
-                let options = SpawnOptions {
-                    command,
-                    env: launch.env.into_iter().collect(),
-                    cwd: Some(PathBuf::from(cwd)),
-                    restored_scrollback: tab.scrollback_content.clone(),
-                    ..Default::default()
-                };
-                let (terminal, events, pending) = Terminal::spawn_deferred(options, size);
-                cx.background_executor().spawn(async move { pending.start() }).detach();
-                (terminal, events)
+                #[cfg(not(test))]
+                {
+                    let options = SpawnOptions {
+                        command: launch.command,
+                        env: launch.env.into_iter().collect(),
+                        cwd: Some(PathBuf::from(cwd)),
+                        restored_scrollback: tab.scrollback_content.clone(),
+                        ..Default::default()
+                    };
+                    let (terminal, events, pending) = Terminal::spawn_deferred(options, size);
+                    cx.background_executor().spawn(async move { pending.start() }).detach();
+                    (terminal, events)
+                }
             }
         };
         let view = cx.new(|cx| TerminalView::new(terminal, events, cx));

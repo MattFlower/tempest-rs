@@ -15,7 +15,9 @@ tempfile = "3.27.0"
 [lib]
 name = "tempest_hook"
 path = "src/lib.rs"
+doctest = false
 
 [[bin]]
 name = "tempest-hook"
 path = "src/main.rs"
+test = false

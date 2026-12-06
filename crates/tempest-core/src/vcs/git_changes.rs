@@ -1603,12 +1603,8 @@ mod tests {
     impl Repo {
         fn new() -> Repo {
             let dir = tempfile::tempdir().unwrap();
-            let repo = Repo { dir, tool: Tool::new("git", None, PathResolver::default()) };
-            repo.git(&["init", "-q", "-b", "main"]);
-            repo.git(&["config", "user.name", "Tester"]);
-            repo.git(&["config", "user.email", "t@example.com"]);
-            repo.git(&["config", "commit.gpgsign", "false"]);
-            repo
+            crate::vcs::test_support::init_empty_git_repo(dir.path());
+            Repo { dir, tool: Tool::new("git", None, PathResolver::default()) }
         }
 
         fn git(&self, args: &[&str]) -> String {

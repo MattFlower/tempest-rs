@@ -408,7 +408,7 @@ mod tests {
         std::fs::write(
             &ssh,
             format!(
-                "#!/bin/sh\necho \"$@\" > {seen}\n[ -e {slow} ] && sleep 3\nfor a; do last=$a; done\nHOME={home} SSH_AUTH_SOCK={agent} exec /bin/sh -c \"$last\"\n",
+                "#!/bin/sh\necho \"$@\" > {seen}\n[ -e {slow} ] && sleep 0.6\nfor a; do last=$a; done\nHOME={home} SSH_AUTH_SOCK={agent} exec /bin/sh -c \"$last\"\n",
                 seen = args_seen.display(),
                 slow = slow.display(),
                 home = far_home,
@@ -521,7 +521,7 @@ mod tests {
         });
         assert!(host_fs::agent_socket("box").is_none());
         eventually(cx, "the given-up start ends its ssh", |_| tracker.active_count() == 0);
-        std::thread::sleep(Duration::from_secs(4));
+        std::thread::sleep(Duration::from_millis(900));
         assert_eq!(tracker.active_count(), 0, "nothing starts after it was turned off");
         view.read_with(cx, |app, cx| {
             let core = app.core.read(cx);

@@ -82,21 +82,23 @@ pub struct SidebarInfo {
     pub last_modified_at_ms: Option<i64>,
 }
 
-/// Order a repository's worktrees for display in the sidebar according to `order`.
+/// Order any slice of worktree items (local worktrees, SSH host worktrees, or a
+/// mix of both) for display in the sidebar according to `order`.
 ///
-/// - [`WorktreeOrder::Manual`]: follows `manual_order`; worktrees not yet listed
-///   in `manual_order` appear after the listed ones in their original VCS order.
+/// - [`WorktreeOrder::Manual`]: follows `manual_order`; items not yet listed in
+///   `manual_order` appear after the listed ones in their original order.
 /// - [`WorktreeOrder::Created`]: newest creation timestamp first; ties and
-///   unknown timestamps keep their original VCS order.
+///   unknown timestamps keep their original order.
 /// - [`WorktreeOrder::LastModified`]: most recently modified first; ties fall
-///   back to creation timestamp descending, then original VCS order.
-pub fn ordered_worktrees<'a>(
-    worktrees: &'a [Worktree],
+///   back to creation timestamp descending, then original order.
+pub fn ordered_worktree_items<'a, T>(
+    items: &'a [T],
     order: WorktreeOrder,
     manual_order: &[String],
+    path_of: impl Fn(&T) -> &str,
     timestamps: impl Fn(&str) -> (Option<i64>, Option<i64>),
-) -> Vec<&'a Worktree> {
-    let mut indexed: Vec<(usize, &'a Worktree)> = worktrees.iter().enumerate().collect();
+) -> Vec<&'a T> {
+    let mut indexed: Vec<(usize, &'a T)> = items.iter().enumerate().collect();
     match order {
         WorktreeOrder::Manual => {
             if !manual_order.is_empty() {
@@ -105,8 +107,8 @@ pub fn ordered_worktrees<'a>(
                     .enumerate()
                     .map(|(index, path)| (path.as_str(), index))
                     .collect();
-                indexed.sort_by_key(|(orig_idx, wt)| {
-                    match positions.get(wt.path.as_str()).copied() {
+                indexed.sort_by_key(|(orig_idx, item)| {
+                    match positions.get(path_of(item)).copied() {
                         Some(pos) => (0u8, pos, *orig_idx),
                         None => (1u8, *orig_idx, *orig_idx),
                     }
@@ -114,19 +116,29 @@ pub fn ordered_worktrees<'a>(
             }
         }
         WorktreeOrder::Created => {
-            indexed.sort_by_key(|(orig_idx, wt)| {
-                let (created, _) = timestamps(&wt.path);
+            indexed.sort_by_key(|(orig_idx, item)| {
+                let (created, _) = timestamps(path_of(item));
                 (std::cmp::Reverse(created), *orig_idx)
             });
         }
         WorktreeOrder::LastModified => {
-            indexed.sort_by_key(|(orig_idx, wt)| {
-                let (created, modified) = timestamps(&wt.path);
+            indexed.sort_by_key(|(orig_idx, item)| {
+                let (created, modified) = timestamps(path_of(item));
                 (std::cmp::Reverse(modified), std::cmp::Reverse(created), *orig_idx)
             });
         }
     }
-    indexed.into_iter().map(|(_, wt)| wt).collect()
+    indexed.into_iter().map(|(_, item)| item).collect()
+}
+
+/// Order a repository's local worktrees for display in the sidebar.
+pub fn ordered_worktrees<'a>(
+    worktrees: &'a [Worktree],
+    order: WorktreeOrder,
+    manual_order: &[String],
+    timestamps: impl Fn(&str) -> (Option<i64>, Option<i64>),
+) -> Vec<&'a Worktree> {
+    ordered_worktree_items(worktrees, order, manual_order, |wt| wt.path.as_str(), timestamps)
 }
 
 /// Move `dragged_path` before (`place_after == false`) or after

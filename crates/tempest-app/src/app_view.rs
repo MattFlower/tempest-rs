@@ -4099,18 +4099,11 @@ impl AppView {
             if !repo.is_expanded {
                 continue;
             }
-            // Order worktrees according to the active sidebar order, then split
-            // out those put out of the way under a line of their own.
-            let ordered: Vec<Worktree> = {
-                let core = self.core.read(cx);
-                core.ordered_worktrees_for(&repo.path, worktrees).into_iter().cloned().collect()
-            };
-            let (hidden, shown): (Vec<&Worktree>, Vec<&Worktree>) =
-                ordered.iter().partition(|worktree| self.is_worktree_hidden(&worktree.path, cx));
-            for worktree in shown {
-                list = list.child(self.render_worktree_row(worktree, &repo.id, manual_order, cx));
-            }
-            // The same project's worktrees on other machines, with its own.
+            // Partition local worktrees into visible and hidden, then order the
+            // visible local worktrees together with linked SSH host worktrees
+            // under the same repository heading.
+            let (local_hidden, local_shown): (Vec<&Worktree>, Vec<&Worktree>) =
+                worktrees.iter().partition(|worktree| self.is_worktree_hidden(&worktree.path, cx));
             let on_hosts: Vec<_> = {
                 let kept = &self.core.read(cx).host_folders;
                 kept.repos_linked_to(&repo.path)
@@ -4118,9 +4111,51 @@ impl AppView {
                     .cloned()
                     .collect()
             };
-            for folder in &on_hosts {
-                list = list.child(self.render_host_folder(folder, true, px(26.), cx));
+            let mut visible_items: Vec<(String, SidebarWorktreeItem)> =
+                Vec::with_capacity(local_shown.len() + on_hosts.len());
+            for worktree in local_shown {
+                visible_items
+                    .push((worktree.path.clone(), SidebarWorktreeItem::Local(worktree.clone())));
             }
+            for folder in on_hosts {
+                visible_items.push((folder.worktree_path(), SidebarWorktreeItem::Host(folder)));
+            }
+            let ordered_visible: Vec<SidebarWorktreeItem> = {
+                let core = self.core.read(cx);
+                core.ordered_worktree_items_for(&repo.path, &visible_items, |(path, _)| {
+                    path.as_str()
+                })
+                .into_iter()
+                .map(|(_, item)| item.clone())
+                .collect()
+            };
+            for item in &ordered_visible {
+                match item {
+                    SidebarWorktreeItem::Local(worktree) => {
+                        list = list.child(self.render_worktree_row(
+                            worktree,
+                            &repo.path,
+                            manual_order,
+                            cx,
+                        ));
+                    }
+                    SidebarWorktreeItem::Host(folder) => {
+                        list = list.child(self.render_host_folder(
+                            folder,
+                            true,
+                            px(26.),
+                            Some(&repo.path),
+                            manual_order,
+                            cx,
+                        ));
+                    }
+                }
+            }
+            let hidden: Vec<Worktree> = {
+                let raw_hidden: Vec<Worktree> = local_hidden.into_iter().cloned().collect();
+                let core = self.core.read(cx);
+                core.ordered_worktrees_for(&repo.path, &raw_hidden).into_iter().cloned().collect()
+            };
             if hidden.is_empty() {
                 continue;
             }
@@ -4157,10 +4192,10 @@ impl AppView {
                     .child(format!("Hidden  {}", hidden.len())),
             );
             if open {
-                for worktree in hidden {
+                for worktree in &hidden {
                     list = list.child(div().opacity(0.6).child(self.render_worktree_row(
                         worktree,
-                        &repo.id,
+                        &repo.path,
                         manual_order,
                         cx,
                     )));
@@ -4194,18 +4229,18 @@ impl AppView {
         self.change_config(|config| config.worktree_order = Some(order), cx);
     }
 
-    /// Reorder a dragged worktree inside its repository when manual ordering is active.
+    /// Reorder a dragged worktree (local or SSH host) inside its repository
+    /// group when manual ordering is active.
     pub(super) fn reorder_worktree(
         &mut self,
-        repo_id: &str,
-        repo_path: &str,
+        group_key: &str,
         dragged_path: &str,
         target_path: &str,
         place_after: bool,
         cx: &mut Context<Self>,
     ) -> bool {
         let moved = self.core.update(cx, |core, cx| {
-            core.reorder_worktree(repo_id, repo_path, dragged_path, target_path, place_after, cx)
+            core.reorder_worktree(group_key, dragged_path, target_path, place_after, cx)
         });
         if moved {
             cx.notify();
@@ -4214,21 +4249,22 @@ impl AppView {
     }
 
     /// Top or bottom half of a worktree row while a worktree drag is active:
-    /// accepts only another worktree from the same repository and section, and
-    /// draws an insertion bar along the edge where it will land.
-    fn worktree_drop_zone(
+    /// accepts only another worktree from the same repository group and
+    /// visibility section, and draws an insertion bar along the edge where it
+    /// will land.
+    pub(super) fn worktree_drop_zone(
         &self,
-        worktree_id: &str,
-        repo_id: &str,
+        selector_key: &str,
+        group_key: &str,
         worktree_path: &str,
         place_after: bool,
         cx: &mut Context<Self>,
     ) -> gpui_kit::Div {
-        let selector_id = worktree_id.to_owned();
+        let selector_id = selector_key.to_owned();
         let can_core = self.core.clone();
-        let can_repo = repo_id.to_owned();
+        let can_group = group_key.to_owned();
         let can_path = worktree_path.to_owned();
-        let drop_repo = repo_id.to_owned();
+        let drop_group = group_key.to_owned();
         let drop_path = worktree_path.to_owned();
         div()
             .debug_selector(move || {
@@ -4244,7 +4280,7 @@ impl AppView {
             .map(|zone| if place_after { zone.bottom_0() } else { zone.top_0() })
             .can_drop(move |dragged, _, cx| {
                 dragged.downcast_ref::<DraggedWorktree>().is_some_and(|d| {
-                    if d.repo_id != can_repo || d.worktree_path == can_path {
+                    if d.group_key != can_group || d.worktree_path == can_path {
                         return false;
                     }
                     let core = can_core.read(cx);
@@ -4260,10 +4296,9 @@ impl AppView {
             })
             .on_drop(cx.listener(move |this, dragged: &DraggedWorktree, _, cx| {
                 cx.stop_propagation();
-                if dragged.repo_id == drop_repo {
+                if dragged.group_key == drop_group {
                     this.reorder_worktree(
-                        &dragged.repo_id,
-                        &dragged.repo_path,
+                        &dragged.group_key,
                         &dragged.worktree_path,
                         &drop_path,
                         place_after,
@@ -4279,7 +4314,7 @@ impl AppView {
     fn render_worktree_row(
         &self,
         worktree: &Worktree,
-        repo_id: &str,
+        group_key: &str,
         manual_order: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -4366,8 +4401,7 @@ impl AppView {
             })
             .when(manual_order, |row| {
                 let dragged = DraggedWorktree {
-                    repo_id: repo_id.to_owned(),
-                    repo_path: worktree.repo_path.clone(),
+                    group_key: group_key.to_owned(),
                     worktree_path: worktree.path.clone(),
                     label: worktree.label().to_owned(),
                 };
@@ -4378,14 +4412,14 @@ impl AppView {
                 .when(cx.has_active_drag(), |row| {
                     row.child(self.worktree_drop_zone(
                         &worktree.id,
-                        repo_id,
+                        group_key,
                         &worktree.path,
                         false,
                         cx,
                     ))
                     .child(self.worktree_drop_zone(
                         &worktree.id,
-                        repo_id,
+                        group_key,
                         &worktree.path,
                         true,
                         cx,
@@ -5281,13 +5315,21 @@ struct DraggedTab {
     label: String,
 }
 
-/// A worktree row being dragged to reorder it inside its repository.
+/// A worktree row (local or SSH host) being dragged to reorder it inside its
+/// repository group.
 #[derive(Clone, Debug)]
-struct DraggedWorktree {
-    repo_id: String,
-    repo_path: String,
-    worktree_path: String,
-    label: String,
+pub(super) struct DraggedWorktree {
+    pub(super) group_key: String,
+    pub(super) worktree_path: String,
+    pub(super) label: String,
+}
+
+/// One visible worktree row under a local repository heading: either a local
+/// checkout or a linked SSH host worktree.
+#[derive(Clone)]
+enum SidebarWorktreeItem {
+    Local(Worktree),
+    Host(tempest_core::hosts::HostFolder),
 }
 
 /// An edge that can be dragged to resize what it bounds.
@@ -6084,14 +6126,12 @@ mod tests {
         assert_eq!(visual_order(cx), vec![alpha.clone(), default_wt.clone(), beta.clone()]);
 
         // Cross-repo / mismatched-repo reorder calls are rejected.
-        let repo_id = view.read_with(cx, |app, cx| app.core.read(cx).repos[0].id.clone());
-        let moved = view.update(cx, |app, cx| {
-            app.reorder_worktree("other-repo", "/other/repo", &alpha, &beta, false, cx)
-        });
+        let moved = view
+            .update(cx, |app, cx| app.reorder_worktree("/other/repo", &alpha, &beta, false, cx));
         assert!(!moved);
         let moved_wrong_mode = view.update(cx, |app, cx| {
             app.set_worktree_order(WorktreeOrder::LastModified, cx);
-            app.reorder_worktree(&repo_id, &default_wt, &beta, &alpha, false, cx)
+            app.reorder_worktree(&default_wt, &beta, &alpha, false, cx)
         });
         assert!(!moved_wrong_mode);
     }
@@ -6119,7 +6159,7 @@ mod tests {
 
         // Reorder in window 1 and verify both windows immediately observe beta -> default -> alpha.
         win1.update(cx1, |app, cx| {
-            assert!(app.reorder_worktree(&repo_id, &default_wt, &beta, &default_wt, false, cx));
+            assert!(app.reorder_worktree(&default_wt, &beta, &default_wt, false, cx));
         });
         cx1.run_until_parked();
 
@@ -6176,7 +6216,6 @@ mod tests {
         cx.run_until_parked();
 
         let core = view.read_with(cx, |app, _| app.core.clone());
-        let repo_id = core.read_with(cx, |core, _| core.repos[0].id.clone());
 
         // 1. Stale sidebar scan (lower generation) must not overwrite newer scan results,
         //    and a newer scan with a lower last_modified_at_ms (e.g. reverted tracked file)
@@ -6233,13 +6272,245 @@ mod tests {
         view.update(cx, |app, cx| {
             app.set_worktree_hidden(&alpha, true, cx);
             assert!(
-                !app.reorder_worktree(&repo_id, &default_wt, &alpha, &beta, true, cx),
+                !app.reorder_worktree(&default_wt, &alpha, &beta, true, cx),
                 "reordering a hidden worktree onto a visible one must be rejected"
             );
             assert!(
-                !app.reorder_worktree(&repo_id, &default_wt, &beta, &alpha, false, cx),
+                !app.reorder_worktree(&default_wt, &beta, &alpha, false, cx),
                 "reordering a visible worktree onto a hidden one must be rejected"
             );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn ssh_host_worktrees_support_all_three_ordering_modes_and_drag_drop(cx: &mut TestAppContext) {
+        use super::test_support::{add_second_worktree, app_on_repo, eventually};
+        use tempest_core::hosts::{HostFolder, HostRepo};
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let default_wt = scratch.worktree.clone();
+        std::thread::sleep(Duration::from_millis(40));
+        let alpha = add_second_worktree(&scratch, "alpha", &view, cx);
+        cx.run_until_parked();
+
+        eventually(cx, "local timestamps populated", |cx| {
+            view.read_with(cx, |app, cx| {
+                let info = &app.core.read(cx).sidebar_info;
+                [&default_wt, &alpha].iter().all(|p| {
+                    info.get(*p).is_some_and(|i| {
+                        i.created_at_ms.is_some() && i.last_modified_at_ms.is_some()
+                    })
+                })
+            })
+        });
+        let (default_created, alpha_created, alpha_modified) = view.read_with(cx, |app, cx| {
+            let info = &app.core.read(cx).sidebar_info;
+            (
+                info[&default_wt].created_at_ms.unwrap(),
+                info[&alpha].created_at_ms.unwrap(),
+                info[&alpha].last_modified_at_ms.unwrap(),
+            )
+        });
+        assert!(alpha_created > default_created);
+
+        // Add a linked SSH host repo (with two worktrees) and an unlinked SSH host repo (with two worktrees).
+        let remote_one = "ssh://box/srv/wt/remote-one".to_owned();
+        let remote_two = "ssh://box/srv/wt/remote-two".to_owned();
+        let unlinked_group = "ssh://box/srv/other".to_owned();
+        let unlinked_main = "ssh://box/srv/other".to_owned();
+        let unlinked_feat = "ssh://box/srv/other-feat".to_owned();
+
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        core.update(cx, |core, cx| {
+            core.host_folders.add_repo(HostRepo {
+                machine: "box".into(),
+                path: "/srv/app".into(),
+                name: "app".into(),
+                local_repo: Some(default_wt.clone()),
+                origin: None,
+                managed: false,
+            });
+            for (path, name, branch) in [
+                ("/srv/wt/remote-one", "remote-one", "feat/one"),
+                ("/srv/wt/remote-two", "remote-two", "feat/two"),
+            ] {
+                core.host_folders.folders.push(HostFolder {
+                    machine: "box".into(),
+                    path: path.into(),
+                    name: name.into(),
+                    repo: Some("/srv/app".into()),
+                    branch: Some(branch.into()),
+                });
+            }
+            core.host_folders.add_repo(HostRepo {
+                machine: "box".into(),
+                path: "/srv/other".into(),
+                name: "other".into(),
+                local_repo: None,
+                origin: None,
+                managed: false,
+            });
+            for (path, name, branch) in
+                [("/srv/other", "other", "main"), ("/srv/other-feat", "other-feat", "feat")]
+            {
+                core.host_folders.folders.push(HostFolder {
+                    machine: "box".into(),
+                    path: path.into(),
+                    name: name.into(),
+                    repo: Some("/srv/other".into()),
+                    branch: Some(branch.into()),
+                });
+            }
+            // Place SSH worktree timestamps relative to the real local worktree timestamps:
+            // - remote_one created strictly between default and alpha, modified newest overall
+            // - remote_two created newest overall, modified second-newest
+            let mid_created = default_created + (alpha_created - default_created) / 2;
+            let scan_gen = core.next_sidebar_info_gen();
+            let ts = |created: i64, modified: i64| super::core::SidebarInfoUpdate::TimestampsOnly {
+                created_at_ms: Some(created),
+                last_modified_at_ms: Some(modified),
+            };
+            core.apply_sidebar_infos(
+                scan_gen,
+                vec![
+                    (remote_one.clone(), ts(mid_created, alpha_modified + 10_000)),
+                    (remote_two.clone(), ts(alpha_created + 10_000, alpha_modified + 5_000)),
+                    // Unlinked group: Created = unlinked_feat > unlinked_main
+                    //                 LastModified = unlinked_main > unlinked_feat
+                    (unlinked_main.clone(), ts(1_000, 5_000)),
+                    (unlinked_feat.clone(), ts(2_000, 4_000)),
+                ],
+            );
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        let id_of = |path: &str, cx: &mut gpui_kit::VisualTestContext| -> String {
+            view.read_with(cx, |app, cx| {
+                app.core
+                    .read(cx)
+                    .worktrees
+                    .values()
+                    .flatten()
+                    .find(|w| w.path == path)
+                    .expect("local worktree listed")
+                    .id
+                    .clone()
+            })
+        };
+        let row_bounds = |path: &str, cx: &mut gpui_kit::VisualTestContext| -> Bounds<Pixels> {
+            let selector: &'static str = if tempest_core::hosts::is_host_path(path) {
+                format!("host-folder-{path}").leak()
+            } else {
+                let id = id_of(path, cx);
+                format!("worktree-{id}").leak()
+            };
+            cx.debug_bounds(selector).expect("worktree row drawn")
+        };
+        let visual_order = |paths: &[&str], cx: &mut gpui_kit::VisualTestContext| -> Vec<String> {
+            let mut entries: Vec<(f32, String)> = paths
+                .iter()
+                .map(|path| (f32::from(row_bounds(path, cx).origin.y), (*path).to_owned()))
+                .collect();
+            entries.sort_by(|a, b| a.0.total_cmp(&b.0));
+            entries.into_iter().map(|(_, path)| path).collect()
+        };
+
+        // 1. Creation date interleaves linked SSH worktrees with local ones, and sorts unlinked host repos.
+        view.update(cx, |app, cx| app.set_worktree_order(WorktreeOrder::Created, cx));
+        cx.run_until_parked();
+        assert_eq!(
+            visual_order(&[&default_wt, &alpha, &remote_one, &remote_two], cx),
+            vec![remote_two.clone(), alpha.clone(), remote_one.clone(), default_wt.clone()]
+        );
+        assert_eq!(
+            visual_order(&[&unlinked_main, &unlinked_feat], cx),
+            vec![unlinked_feat.clone(), unlinked_main.clone()]
+        );
+
+        // 2. Last modified reorders both linked and unlinked SSH worktrees.
+        view.update(cx, |app, cx| app.set_worktree_order(WorktreeOrder::LastModified, cx));
+        cx.run_until_parked();
+        assert_eq!(
+            visual_order(&[&default_wt, &alpha, &remote_one, &remote_two], cx),
+            vec![remote_one.clone(), remote_two.clone(), alpha.clone(), default_wt.clone()]
+        );
+        assert_eq!(
+            visual_order(&[&unlinked_main, &unlinked_feat], cx),
+            vec![unlinked_main.clone(), unlinked_feat.clone()]
+        );
+
+        // 3. Manual mode supports dragging a linked SSH worktree above a local worktree via mouse.
+        view.update(cx, |app, cx| app.set_worktree_order(WorktreeOrder::Manual, cx));
+        cx.run_until_parked();
+        assert_eq!(
+            visual_order(&[&default_wt, &alpha, &remote_one, &remote_two], cx),
+            vec![default_wt.clone(), alpha.clone(), remote_one.clone(), remote_two.clone()]
+        );
+
+        let remote_two_center = row_bounds(&remote_two, cx).center();
+        let default_box = row_bounds(&default_wt, cx);
+        let default_top = point(
+            default_box.origin.x + default_box.size.width * 0.5,
+            default_box.origin.y + default_box.size.height * 0.25,
+        );
+        let drop_before_remote_sel: &'static str =
+            format!("worktree-drop-before-{remote_one}").leak();
+        cx.simulate_mouse_down(
+            remote_two_center,
+            MouseButton::Left,
+            gpui_kit::Modifiers::default(),
+        );
+        cx.simulate_mouse_move(
+            default_top,
+            Some(MouseButton::Left),
+            gpui_kit::Modifiers::default(),
+        );
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds(drop_before_remote_sel).is_some(),
+            "SSH worktree rows mount drop zones during manual drag"
+        );
+        cx.simulate_mouse_up(default_top, MouseButton::Left, gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(
+            visual_order(&[&default_wt, &alpha, &remote_one, &remote_two], cx),
+            vec![remote_two.clone(), default_wt.clone(), alpha.clone(), remote_one.clone()]
+        );
+
+        // 4. Dragging inside an unlinked SSH host repo reorders its worktrees, and cross-group fails.
+        let feat_center = row_bounds(&unlinked_feat, cx).center();
+        let main_box = row_bounds(&unlinked_main, cx);
+        let main_top = point(
+            main_box.origin.x + main_box.size.width * 0.5,
+            main_box.origin.y + main_box.size.height * 0.25,
+        );
+        cx.simulate_mouse_down(feat_center, MouseButton::Left, gpui_kit::Modifiers::default());
+        cx.simulate_mouse_move(main_top, Some(MouseButton::Left), gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+        cx.simulate_mouse_up(main_top, MouseButton::Left, gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(
+            visual_order(&[&unlinked_main, &unlinked_feat], cx),
+            vec![unlinked_feat.clone(), unlinked_main.clone()]
+        );
+        let cross_group = view.update(cx, |app, cx| {
+            app.reorder_worktree(&default_wt, &unlinked_feat, &default_wt, false, cx)
+        });
+        assert!(
+            !cross_group,
+            "cannot reorder a worktree from an unlinked host repo into a local repo"
+        );
+
+        // 5. Persist mixed local + SSH manual order and unlinked host repo order in session-state.json.
+        cx.executor().advance_clock(SAVE_DELAY + Duration::from_millis(50));
+        eventually(cx, "mixed local and SSH manual order saved to session-state.json", |_| {
+            let mut store = SessionStateStore::new(&Paths::new(&scratch.config));
+            store.load();
+            store.worktree_order(&default_wt)
+                == [remote_two.clone(), default_wt.clone(), alpha.clone(), remote_one.clone()]
+                && store.worktree_order(&unlinked_group)
+                    == [unlinked_feat.clone(), unlinked_main.clone()]
         });
     }
 }

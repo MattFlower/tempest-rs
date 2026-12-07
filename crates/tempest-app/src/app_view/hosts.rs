@@ -1713,7 +1713,7 @@ impl AppView {
                     .into_any_element(),
             );
             for folder in folders.iter().filter(|f| f.machine == name && f.repo.is_none()) {
-                rows.push(self.render_host_folder(folder, false, px(26.), cx));
+                rows.push(self.render_host_folder(folder, false, px(26.), None, false, cx));
             }
             // A repository that is also one of this Mac's is listed there.
             for repo in host_repos.iter().filter(|repo| repo.machine == name) {
@@ -1733,12 +1733,16 @@ impl AppView {
     }
 
     /// A folder on a host. `tagged` says which machine it is on, for one
-    /// listed among a local repository's worktrees.
+    /// listed among a local repository's worktrees. When `drag_group` is `Some`
+    /// and `manual_order` is true, the row can be dragged and dropped to
+    /// reorder within that repository group.
     pub(super) fn render_host_folder(
         &self,
         folder: &HostFolder,
         tagged: bool,
         indent: gpui_kit::Pixels,
+        drag_group: Option<&str>,
+        manual_order: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let path = folder.worktree_path();
@@ -1793,6 +1797,21 @@ impl AppView {
             .on_click(
                 cx.listener(move |this, _, window, cx| this.select_worktree(&select, window, cx)),
             )
+            .when_some(drag_group.filter(|_| manual_order), |row, group_key| {
+                let dragged = super::DraggedWorktree {
+                    group_key: group_key.to_owned(),
+                    worktree_path: path.clone(),
+                    label: folder.name.clone(),
+                };
+                row.on_drag(dragged, |dragged, _, _, cx| {
+                    let label = dragged.label.clone();
+                    cx.new(|_| crate::terminal_view::DraggedFileLabel(label))
+                })
+                .when(cx.has_active_drag(), |row| {
+                    row.child(self.worktree_drop_zone(&path, group_key, &path, false, cx))
+                        .child(self.worktree_drop_zone(&path, group_key, &path, true, cx))
+                })
+            })
             .child(
                 div()
                     .w(px(14.))
@@ -2552,6 +2571,7 @@ impl AppView {
             }
             core.file_trees.remove(path);
             core.file_lists.remove(path);
+            core.sidebar_info.remove(path);
             // Its scripts end with it.
             core.forget_run_pane(path, cx);
             core.on_worktree_forgotten_forwards(path, cx);

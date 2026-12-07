@@ -1,7 +1,10 @@
 //! Find in Files: a panel over the window that searches the current
 //! worktree as the query is typed and opens the match that is chosen.
+//! A folder on a host is searched there, through herdr-core.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -29,6 +32,11 @@ pub(super) struct FindPanel {
     selected: usize,
     /// Counts searches, so an answer to an older one is ignored.
     request: u64,
+    /// The newest request, for a search on a host still waiting its turn.
+    latest: Arc<AtomicU64>,
+    /// Searches on a host run one at a time, so typing never fills
+    /// herdr-core's slots for running programs there.
+    host_turn: Arc<Mutex<()>>,
 }
 
 /// A path as shown in the results: relative to the worktree.
@@ -66,6 +74,8 @@ impl AppView {
             searching: false,
             selected: 0,
             request: 0,
+            latest: Arc::default(),
+            host_turn: Arc::default(),
         });
         cx.notify();
     }
@@ -88,14 +98,15 @@ impl AppView {
 
     /// The query or its options changed: search again once typing pauses.
     fn find_changed(&mut self, cx: &mut Context<Self>) {
-        // Never a folder on another machine: there is nothing here to search.
-        let worktree =
-            self.selected.clone().filter(|path| !tempest_core::hosts::is_host_path(path));
+        let worktree = self.selected.clone();
+        let host = self.core.read(cx).host.clone();
         let Some(panel) = &mut self.find else {
             return;
         };
         panel.request += 1;
         let request = panel.request;
+        panel.latest.store(request, Ordering::Relaxed);
+        let (latest, host_turn) = (panel.latest.clone(), panel.host_turn.clone());
         let text = panel.input.read(cx).value().trim().to_owned();
         let Some(worktree) = worktree.filter(|_| !text.is_empty()) else {
             panel.result = None;
@@ -117,13 +128,34 @@ impl AppView {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    find_in_files::search(
-                        &PathBuf::from(worktree),
-                        &query,
-                        &PathResolver::default(),
+                    let Some((machine, there)) = tempest_core::hosts::parse_host_path(&worktree)
+                    else {
+                        return Some(find_in_files::search(
+                            &PathBuf::from(&worktree),
+                            &query,
+                            &PathResolver::default(),
+                        ));
+                    };
+                    let Some(host) = host else {
+                        return Some(SearchResult {
+                            error: Some("herdr-core (hc) is not running.".into()),
+                            ..Default::default()
+                        });
+                    };
+                    let _turn = host_turn.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    // Typed past while waiting for the one before.
+                    if latest.load(Ordering::Relaxed) != request {
+                        return None;
+                    }
+                    Some(
+                        crate::host_fs::HostFs::new(host.client().clone(), machine)
+                            .search(there, &query),
                     )
                 })
                 .await;
+            let Some(result) = result else {
+                return;
+            };
             let _ = this.update(cx, |this, cx| {
                 if let Some(panel) = this.find.as_mut().filter(|panel| panel.request == request) {
                     panel.result = Some(result);
@@ -311,5 +343,77 @@ mod tests {
         assert_eq!(shown_path("/ws/app", "/ws/app/src/main.rs"), "src/main.rs");
         assert_eq!(shown_path("/ws/app/", "/ws/app/src/main.rs"), "src/main.rs");
         assert_eq!(shown_path("/ws/app", "/elsewhere/x.rs"), "/elsewhere/x.rs");
+    }
+
+    #[gpui_kit::test]
+    fn a_folder_on_a_host_is_searched_there(cx: &mut gpui_kit::TestAppContext) {
+        use super::super::test_support::{app_on_repo, eventually};
+        use crate::host_fs::test_support::ScratchHost;
+        use tempest_term::hosted::SessionHost;
+
+        let Some(host) = ScratchHost::start("find") else {
+            eprintln!("skipped: hc is not installed");
+            return;
+        };
+        let remote_dir = tempfile::tempdir().unwrap();
+        let there = remote_dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(there.join("src")).unwrap();
+        std::fs::write(there.join("src/lib.rs"), "pub fn f() {}\n\nfn far_needle() {}\n").unwrap();
+        std::fs::write(there.join("notes.txt"), "nothing to see\n").unwrap();
+        let there_str = there.to_string_lossy().into_owned();
+
+        let (_scratch, view, cx) = app_on_repo(cx);
+        let machines = host.client.machines().unwrap();
+        let worktree = view.update_in(cx, |app, window, cx| {
+            let worktree = app.core.update(cx, |core, _| {
+                core.host = Some(SessionHost::from_client(host.client.clone()));
+                core.machines = machines;
+                core.host_folders.add(&host.machine, &there_str).unwrap()
+            });
+            app.select_worktree(&worktree, window, cx);
+            // Offered, not refused as on this Mac only.
+            app.run_command("find-in-files", window, cx);
+            assert!(app.notice.is_none(), "{:?}", app.notice);
+            assert!(app.find.is_some());
+            worktree
+        });
+        cx.simulate_input("far_NEEDLE");
+        // Past the pause the search waits for.
+        cx.run_until_parked();
+        cx.executor().advance_clock(DEBOUNCE * 2);
+        eventually(cx, "the host's match is listed", |cx| {
+            view.read_with(cx, |app, _| {
+                app.find
+                    .as_ref()
+                    .and_then(|panel| panel.result.as_ref())
+                    .is_some_and(|result| !result.matches.is_empty())
+            })
+        });
+        let lib = format!("{worktree}/src/lib.rs");
+        view.read_with(cx, |app, _| {
+            let result = app.find.as_ref().unwrap().result.as_ref().unwrap();
+            assert_eq!(result.error, None);
+            assert_eq!(result.matches.len(), 1);
+            let found = &result.matches[0];
+            assert_eq!((found.file_path.as_str(), found.line_number), (lib.as_str(), 3));
+            assert_eq!(shown_path(&worktree, &found.file_path), "src/lib.rs");
+        });
+
+        // Choosing it opens the file on the host, at its line.
+        cx.simulate_keystrokes("enter");
+        eventually(cx, "the host file is open at the match", |cx| {
+            view.read_with(cx, |app, cx| {
+                let Some(tab) = app.current_pane(cx).and_then(|pane| pane.selected_tab()) else {
+                    return false;
+                };
+                tab.editor_file_path.as_deref() == Some(lib.as_str())
+                    && app.core.read(cx).editors.get(&tab.id).is_some_and(|editor| {
+                        let editor = editor.read(cx);
+                        editor.text_for_test(cx).is_some_and(|text| text.contains("far_needle"))
+                            && editor.cursor_line(cx) == Some(2)
+                    })
+            })
+        });
+        view.read_with(cx, |app, _| assert!(app.find.is_none()));
     }
 }

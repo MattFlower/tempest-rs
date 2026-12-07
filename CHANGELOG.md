@@ -13,6 +13,8 @@ here. `PORTING.md` has the full account of what was carried over and how.
 
 ### Added
 
+- **Find in Files works in a folder on an SSH host.** ⇧⌘F searches the host's files on the host itself as you type, with the same match-case and regular-expression switches, and choosing a result opens that file from the host in the editor at the matching line. It uses ripgrep if the host has it, and otherwise `git grep` (in a Git repository) or `grep`, so nothing needs installing there. Before, Find in Files said it was not available for a folder on another machine.
+
 ### Fixed
 
 ### Changed

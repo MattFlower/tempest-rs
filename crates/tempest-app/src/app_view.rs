@@ -1262,10 +1262,7 @@ impl AppView {
             core.schedule_save(cx);
         });
         self.save_layout(cx);
-        // The file tree follows the worktree. Find in Files is still local-only.
-        if tempest_core::hosts::is_host_path(path) {
-            self.find = None;
-        }
+        // The file tree follows the worktree.
         if self.sidebar_mode == SidebarMode::Files {
             self.show_files(cx);
         }

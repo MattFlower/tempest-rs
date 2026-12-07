@@ -13,10 +13,16 @@ pushed until the user has confirmed the version in Step 1.
 
 1. Check that you are in the main checkout, not a git worktree: if `git rev-parse --git-dir` and `git rev-parse --git-common-dir` print different paths, stop and tell the user to run the release from the main checkout.
 2. Check that the checkout has a remote to release from: `gh repo view --json nameWithOwner -q .nameWithOwner`. Call what it prints REPO. If there is none, stop and say so.
-3. Read `CHANGELOG.md` and review the items under the `## Unreleased` section.
-4. If the Unreleased section has no meaningful entries (only empty headings), stop and tell the user there is nothing to release.
-5. Based on the scope of changes, suggest a version number following semver. Show the user the summary and your suggested version.
-6. Ask the user to confirm or provide a different version number. Do not proceed until confirmed.
+3. Check that the checkout is on main, matches `origin/main` and has no changes: `git fetch origin`, then `git status --short` prints nothing and `git rev-parse HEAD` equals `git rev-parse origin/main` (with jj: `jj st` shows an empty working copy on top of `main`, and `main` equals `main@origin`). If not, stop and tell the user what differs. Call that commit SHA.
+4. Check that CI passed on that commit: `gh run list --repo REPO --workflow CI --commit SHA --json databaseId,status,conclusion`. The CI workflow runs on every push to main (tests, `cargo fmt --check`, clippy), so this stands in for building and testing here.
+   - **completed, success**: go on.
+   - **in progress or queued**: tell the user, watch it with `gh run watch RUN_ID --repo REPO --exit-status`, and go on only if it succeeds.
+   - **failure or cancelled**: stop and report it (`gh run view RUN_ID --repo REPO --log-failed`). Do not release a commit whose CI is red.
+   - **no run for the commit**: tell the user, and ask whether to run `cargo test --workspace` here instead. Go on only if they agree and it passes.
+5. Read `CHANGELOG.md` and review the items under the `## Unreleased` section.
+6. If the Unreleased section has no meaningful entries (only empty headings), stop and tell the user there is nothing to release.
+7. Based on the scope of changes, suggest a version number following semver. Show the user the summary and your suggested version.
+8. Ask the user to confirm or provide a different version number. Do not proceed until confirmed.
 
 ## Step 2: Determine today's date
 
@@ -46,8 +52,9 @@ Run `date +%Y-%m-%d`. Do not guess or hardcode the date.
 The version is in one place: `version` under `[workspace.package]` in the root `Cargo.toml`. Every crate, the bundle's `Info.plist` (`scripts/bundle.sh` reads it from there) and `TERM_PROGRAM_VERSION` follow it.
 
 1. Change it with the Edit tool.
-2. Run `cargo check --workspace` so that `Cargo.lock` takes the new version.
-3. Run `cargo test --workspace`. If anything fails, stop and report it; do not release.
+2. Run `cargo update --workspace` so that `Cargo.lock` takes the new version (it rewrites only the workspace crates' entries and compiles nothing). Check with `git diff --stat` that only `CHANGELOG.md`, `Cargo.toml` and `Cargo.lock` changed, and that the `Cargo.lock` diff is only the workspace crates' version lines.
+
+No local build or test run: Step 1 checked that CI passed on this commit, and the release workflow runs `cargo test --workspace` again and publishes nothing unless it passes.
 
 ## Step 5: Commit
 

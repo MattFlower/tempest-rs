@@ -178,6 +178,17 @@ lenient_enum! {
     default One
 }
 
+lenient_enum! {
+    /// How bad the worst realistic outcome is if a finding under Ask first
+    /// is left as it is. Orders that list; moves nothing.
+    pub enum Harm {
+        Serious => "serious",
+        Limited => "limited",
+        Unrated => "unrated",
+    }
+    default Unrated
+}
+
 /// What the checker made of a finding.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -207,6 +218,34 @@ pub struct Check {
     pub passage_found: bool,
     #[serde(deserialize_with = "lenient_text")]
     pub other_reading: String,
+    /// Asked only of what is headed for Ask first, with the reason.
+    pub harm: Harm,
+    #[serde(deserialize_with = "lenient_text")]
+    pub harm_why: String,
+}
+
+/// How bad one finding is if left, as the checker answers it.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+struct HarmAnswer {
+    #[serde(deserialize_with = "lenient_text")]
+    key: String,
+    harm: Harm,
+    #[serde(deserialize_with = "lenient_text")]
+    because: String,
+}
+
+fn parse_harms(raw: &str) -> Result<Vec<HarmAnswer>, String> {
+    let json = extract_json_object(raw)?;
+    let mut value: Value =
+        serde_json::from_str(&json).map_err(|e| format!("The check is not valid JSON: {e}"))?;
+    strip_nulls(&mut value);
+    let answers = value
+        .get_mut("findings")
+        .map(Value::take)
+        .filter(Value::is_array)
+        .ok_or_else(|| "The checker's reply has no list of findings.".to_owned())?;
+    serde_json::from_value(answers).map_err(|e| format!("The check does not match the schema: {e}"))
 }
 
 /// The second question's answer about one finding.
@@ -860,8 +899,11 @@ pub fn run_review(
         for (id, mut check) in answers.into_iter().flatten().flatten() {
             check.quote_found = check.intent != Intent::None
                 && sources.has_quote(&check.source, &check.quote, request.request);
-            // Only the second question may say how the request reads.
+            // Only the later questions may say how the request reads, or
+            // how bad it would be to leave.
             check.reading = Reading::One;
+            check.harm = Harm::Unrated;
+            check.harm_why.clear();
             checks.insert(id, check);
         }
         if !checks.is_empty() {
@@ -899,6 +941,27 @@ pub fn run_review(
                 "Some findings under Fix were not checked for resting on one reading of the request, because that step did not finish. If a fix seems to go beyond what was asked for, ask before making it."
                     .to_owned(),
             );
+        }
+
+        // What is headed for Ask first is put in order of what leaving it
+        // would cost, so that the list's serious few are not buried. If
+        // this fails the list is only in its usual order.
+        let to_weigh: Vec<(&Finding, &str)> = to_check
+            .iter()
+            .filter_map(|finding| {
+                let check =
+                    checks.get(&finding.id).filter(|check| decide::would_be_asked(check))?;
+                Some((*finding, check.why.as_str()))
+            })
+            .collect();
+        let prompts: Vec<String> =
+            to_weigh.chunks(CHECK_BATCH).map(|batch| prompt::harm_prompt(&scope, batch)).collect();
+        let answers = ask_checker(context, agent, worktree, &prompts, parse_harms);
+        for answer in answers.into_iter().flatten().flatten() {
+            if let Some(check) = checks.get_mut(&answer.key.trim().to_uppercase()) {
+                check.harm = answer.harm;
+                check.harm_why = answer.because;
+            }
         }
     }
     let unchecked = decide::settle(&mut findings, checks);

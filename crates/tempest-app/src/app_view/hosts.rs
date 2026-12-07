@@ -11,7 +11,7 @@ use std::time::Duration;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::input::InputState;
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
 use gpui_kit::component::setting::{
     NumberFieldOptions, SettingField, SettingGroup, SettingItem, SettingPage,
@@ -1619,9 +1619,7 @@ impl AppView {
                 names.push(folder.machine.clone());
             }
         }
-        if names.is_empty() {
-            return rows;
-        }
+        // The heading is there with no hosts too, for its + button.
         rows.push(
             div()
                 .mt_3()
@@ -1632,7 +1630,19 @@ impl AppView {
                 .text_size(px(10.))
                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                 .text_color(theme::overlay())
-                .child("HOSTS")
+                .child(div().flex_1().child("HOSTS"))
+                .child(
+                    div().debug_selector(|| "hosts-add-host".to_owned()).child(
+                        Button::new("hosts-add-host")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Plus)
+                            .tooltip("Add SSH Host…")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.run_command("add-host", window, cx)
+                            })),
+                    ),
+                )
                 .into_any_element(),
         );
         for name in names {
@@ -2300,31 +2310,46 @@ impl AppView {
     ) {
         let path = cx.new(|cx| InputState::new(window, cx).placeholder("/home/me/project"));
         self.open_dialog(
-            Dialog::AddHostFolder { machine: machine.to_owned(), path: path.clone() },
+            Dialog::AddHostFolder {
+                machine: machine.to_owned(),
+                path: path.clone(),
+                folders: Default::default(),
+            },
             window,
             cx,
         );
+        // The list under the field follows what is typed.
+        cx.subscribe_in(&path, window, |this, _, event: &InputEvent, _, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.follow_host_folder_field(cx);
+            }
+        })
+        .detach();
         let Some(host) = self.core.read(cx).host.clone() else {
             return;
         };
         let machine = machine.to_owned();
-        cx.spawn_in(window, async move |_, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let home = cx
                 .background_executor()
                 .spawn(async move {
-                    host.client().exec(Some(&machine), "printf %s \"$HOME\"", None, ASK_WITHIN)
+                    // With a `/` after it, so that the reply's trailing white
+                    // space, which is dropped, is never part of the path.
+                    host.client().exec(Some(&machine), "printf %s/ \"$HOME\"", None, ASK_WITHIN)
                 })
                 .await;
-            let Ok(home) = home else { return };
-            if !home.succeeded() || !home.text().starts_with('/') {
+            let Ok(home) = home.map(|ran| (ran.succeeded(), ran.text())) else { return };
+            let (true, home) = home else { return };
+            if !home.starts_with('/') || !home.ends_with('/') {
                 return;
             }
             let _ = path.update_in(cx, |path, window, cx| {
                 // Only if nothing has been typed meanwhile.
                 if path.value().is_empty() {
-                    path.set_value(format!("{}/", home.text().trim_end_matches('/')), window, cx);
+                    path.set_value(format!("{}/", home.trim_end_matches('/')), window, cx);
                 }
             });
+            let _ = this.update(cx, |this, cx| this.follow_host_folder_field(cx));
         })
         .detach();
     }
@@ -3465,6 +3490,22 @@ mod tests {
         assert!(!install);
         assert!(said.contains("Connection refused"), "{said}");
         assert!(!add_failure(&refused("already_added"), "vps").1);
+    }
+
+    #[gpui_kit::test]
+    fn the_hosts_heading_has_a_button_that_adds_a_host(cx: &mut gpui_kit::TestAppContext) {
+        use super::super::test_support::app_on_repo;
+        // It is there before any host has been added.
+        let (_scratch, view, cx) = app_on_repo(cx);
+        cx.run_until_parked();
+        view.update(cx, |app, cx| assert_eq!(app.render_hosts(cx).len(), 1, "only the heading"));
+        let bounds = cx.debug_bounds("hosts-add-host").expect("the heading has a + button");
+        cx.simulate_click(bounds.center(), gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+        // Without herdr-core, Add SSH Host says it is needed.
+        view.read_with(cx, |app, _| {
+            assert!(app.notice.as_deref().is_some_and(|notice| notice.contains("herdr-core")));
+        });
     }
 
     #[gpui_kit::test]

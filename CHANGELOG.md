@@ -14,10 +14,22 @@ here. `PORTING.md` has the full account of what was carried over and how.
 ### Added
 
 - **Choose whether custom scripts stay open, close on completion, or run in the background with a notification.** In **Run → Manage Scripts…**, each custom script now has a **Run pane** choice (**Keep open**, **Close on complete**, or **Notify only**, stored as `outputBehavior` in `repo-settings.json`). **Keep open** behaves as before. **Close on complete** opens the Run pane while the script runs and closes its tab (and hides the Run pane if nothing else needs it) once the script exits with status 0, leaving it open if it fails or is stopped. **Notify only** runs the script without raising the Run pane and posts a notification when it finishes; on failure, the tab is kept in the Run pane so clicking the notification opens the output.
+- The sidebar always shows a **HOSTS** heading, even before you add a host, with a **+** button that opens **Add SSH Host…**. Before, the heading appeared only once you had a host, and adding one meant going through the **…** menu beside **Add repository**.
+- **Add a Folder on an SSH host now shows the folders there as you type.**
+  Under the path field is a list of the folders in the one you have typed,
+  asked of the host, narrowed to those starting with what follows the last
+  `/` (at most ten at a time: type more of the name to narrow them). Click
+  a folder to go into it, or `..` to go up, and press Tab to complete the
+  name you are typing, as a shell does; Tab stays in the field. Hidden
+  folders appear once you type a `.`.
 
 ### Fixed
 
+- Automatic Linear ticket pickup no longer stops without saying why when Tempest's limit on concurrent agents is reached. **Settings → Linear** now shows, under each repository, that pickup is waiting for a free agent slot, how many agents are active, and the limit (`maxConcurrentAgents` in `config.json`, 8 unless set).
+
 ### Changed
+
+- The limit on concurrent agents (`maxConcurrentAgents`, 8 unless set) now counts only agents that are working, waiting for your input, or just starting. Idle and finished agent tabs left open no longer use up a slot, so they don't stop a fan-out run or automatic Linear ticket pickup from starting new agents.
 
 ### Removed
 
@@ -36,6 +48,7 @@ here. `PORTING.md` has the full account of what was carried over and how.
 
 ### Fixed
 
+- Installing or updating Tempest's helpers on an SSH host could leave `~/.local/share/tempest/bin/.install.lock` behind if a helper installation was interrupted while waiting for or taking the lock, causing later helper installs on that host to fail with "another helper installation is in progress" until the lock directory was removed by hand. Interrupted installations now finish the lock step and release any lock they acquired before exiting.
 - `tempest agent read --raw` keeps the colours and styles of an agent's terminal output as ANSI escape sequences, as it did in Tempest 2, and the `read_agent_output` MCP tool takes `raw: true` to do the same. Before, `--raw` was accepted but the output was always plain text.
 - A fan-out run on a busy Mac never used an SSH host whose clone of the repository has its only remote under a name other than `origin` (such as `upstream`) when the run's base commit had to be fetched there first. The host now fetches from that remote.
 - **Tempest works on Linux.** Code, diffs and terminals were drawn in a proportional font, with wide gaps between letters, because the macOS font they asked for is not there: terminals now use the desktop's monospace font and everything else an installed monospace font. Agents, Run scripts, worktree scripts and terminal editors needed `/bin/zsh`; they now start through your own login shell (`$SHELL`) and read its start-up files, as on a Mac. **Open In** lists the editors, terminals and file managers found on Linux (VS Code, Cursor, Zed, IntelliJ IDEA, Alacritty, Ghostty, kitty, WezTerm, GNOME Terminal, Nautilus, Dolphin, or the desktop's file manager) and opens them; **Reveal in Finder** is **Show in File Manager**, and opening a browser download or a file from an agent uses the desktop's default program. **Move to Trash** uses `gio` or `trash-put`. Language servers Tempest downloads (rust-analyzer, lua-language-server, clangd, marksman) were Mac builds that could not run; they are now Linux builds, and where none is published (clangd on ARM) Tempest says to install it yourself. Notifications appear through the desktop's notification service, and the notification sound plays from the desktop's sound theme. **Settings → Environment** keeps values in the desktop keyring (`secret-tool`) instead of refusing. The window carries the app id `com.tempest.app` (`com.tempest.app.dev` for development builds) for window rules. **Scheduled Work** says that schedules do not run on Linux yet, rather than seeming to. Keyboard shortcuts use Ctrl where a Mac uses ⌘ (Super works too), and are shown that way, as Ctrl+Shift+P, in the command palette, **Settings → Keyboard** and tooltips; shortcuts you record are kept in a form that works on both systems. In a terminal, Ctrl with a letter still goes to the program (Ctrl+C, Ctrl+R, Ctrl+W, Ctrl+Q) and the terminal's Copy, Paste and Find are Ctrl+Shift+C, V and F; with Vim on in the editor, Ctrl with a letter is Vim's.
@@ -44,7 +57,7 @@ here. `PORTING.md` has the full account of what was carried over and how.
 
 ### Changed
 
-- **Change Review looks harder at filters, and asks before widening a change.** When Codex is one of the reviewers of `tempest review`, it also makes a separate pass that only tries to get past whatever the change filters, redacts or validates, and looks for output that skips such a filter: the kind of defect a general review tends to miss. The report's Reviewers line says when it ran. A finding in older code that the change merely adds a new way to reach now goes under **Ask first**, with a line saying so, because fixing it would mean changing code the change did not write. Up to 40 findings are checked against the code, where it was 24.
+- **Change Review looks harder at filters, and asks before widening a change.** When Codex is one of the reviewers of `tempest review`, it also makes a separate pass that only tries to get past whatever the change filters, redacts or validates, and looks for output that skips such a filter: the kind of defect a general review tends to miss. The report's Reviewers line says when it ran. A finding in older code that the change merely adds a new way to reach now goes under **Ask first**, with a line saying so, because fixing it would mean changing code the change did not write. The **Ask first** list now starts with the findings that would be serious to leave (a leak, lost data, a safety check passed, work silently skipped), each with a line saying why. Up to 40 findings are checked against the code, where it was 24.
 
 ## [0.37.0] - 2026-12-06
 

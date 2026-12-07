@@ -591,6 +591,148 @@ else
     -o -type f -print0
 fi";
 
+/// At most this many folders are asked of a host at a time; typing more of
+/// the name narrows them.
+pub const FOLDER_LIST_LIMIT: usize = 10;
+
+/// POSIX `/bin/sh` script (`$1` = folder, `$2` = a pattern from
+/// [`folder_glob`], `$3` = most to print) that prints the names of the
+/// folders in it that match (links to folders too), NUL-terminated, for the
+/// folder picker of Add a Folder on a host, then a lone `/` record if there
+/// were more. Exit codes: 2 not found, 3 not a folder, 4 not to be looked
+/// in (no permission to enter or to read it).
+pub const LIST_FOLDERS_SCRIPT: &str = "\
+[ -e \"$1\" ] || exit 2
+[ -d \"$1\" ] || exit 3
+[ -r \"$1\" ] && [ -x \"$1\" ] || exit 4
+cd -- \"$1\" 2>/dev/null || exit 4
+set +f
+IFS=
+n=0
+for f in $2; do
+  [ \"$f\" = \".\" ] || [ \"$f\" = \"..\" ] && continue
+  [ -d \"$f\" ] || continue
+  if [ \"$n\" -ge \"$3\" ]; then printf '/\\0'; exit 0; fi
+  printf '%s\\0' \"$f\"
+  n=$((n + 1))
+done
+exit 0";
+
+/// The shell pattern for [`LIST_FOLDERS_SCRIPT`] matching names that begin
+/// with `fragment`: ASCII letters in either case, `*`, `?` and `[` as
+/// themselves, other characters as typed (a backslash as any one character,
+/// which [`matching_folders`] then narrows). With no `.` typed first,
+/// hidden folders are left out, as the shell leaves them out of `*`.
+pub fn folder_glob(fragment: &str) -> String {
+    let mut glob = String::new();
+    for c in fragment.chars() {
+        match c {
+            c if c.is_ascii_alphabetic() => {
+                glob.push('[');
+                glob.push(c.to_ascii_lowercase());
+                glob.push(c.to_ascii_uppercase());
+                glob.push(']');
+            }
+            '*' | '?' | '[' => {
+                glob.push('[');
+                glob.push(c);
+                glob.push(']');
+            }
+            '\\' => glob.push('?'),
+            c => glob.push(c),
+        }
+    }
+    glob.push('*');
+    glob
+}
+
+/// The names [`LIST_FOLDERS_SCRIPT`] printed, sorted without regard to case,
+/// and whether there were more than it printed.
+pub fn parse_folder_names(raw: &[u8]) -> (Vec<String>, bool) {
+    let mut more = false;
+    let mut names: Vec<String> = nul_records(raw)
+        .filter_map(|slice| std::str::from_utf8(slice).ok())
+        .filter(|name| {
+            more |= *name == "/";
+            !name.is_empty() && *name != "." && *name != ".." && !name.contains('/')
+        })
+        .map(str::to_owned)
+        .collect();
+    names.sort_by_key(|name| (name.to_lowercase(), name.clone()));
+    names.dedup();
+    (names, more)
+}
+
+/// What is typed in a folder field, split into the folder to list (`/` for
+/// the root, never ending in `/` otherwise) and the start of a name in it.
+/// `None` for anything that is not an absolute path.
+pub fn folder_query(typed: &str) -> Option<(String, &str)> {
+    if !typed.starts_with('/') {
+        return None;
+    }
+    let slash = typed.rfind('/')?;
+    let dir = typed[..slash].trim_end_matches('/');
+    let dir = if dir.is_empty() { "/".to_owned() } else { dir.to_owned() };
+    Some((dir, &typed[slash + 1..]))
+}
+
+/// The folders of `names` that begin with `fragment`, case aside, with
+/// exact-case matches first. Hidden folders only once a `.` is typed, as a
+/// shell completes.
+pub fn matching_folders<'a>(names: &'a [String], fragment: &str) -> Vec<&'a str> {
+    // Character by character, so that a letter's lower case does not
+    // depend on where in the word it is (a final sigma).
+    let lower = |text: &str| text.chars().flat_map(char::to_lowercase).collect::<String>();
+    let wanted = lower(fragment);
+    let mut found: Vec<&str> = names
+        .iter()
+        .map(String::as_str)
+        .filter(|name| fragment.starts_with('.') || !name.starts_with('.'))
+        .filter(|name| lower(name).starts_with(&wanted))
+        .collect();
+    found.sort_by_key(|name| !name.starts_with(fragment));
+    found
+}
+
+/// The path a folder's name in `dir` makes, ending in `/` so that what is in
+/// it is listed next.
+pub fn folder_choice(dir: &str, name: &str) -> String {
+    format!("{}/{name}/", dir.trim_end_matches('/'))
+}
+
+/// What Tab makes of `typed` given the folders in its folder: the one match
+/// in full (ending in `/`), or as much as all the matches share (those in
+/// the case typed, if any are). `None` when
+/// that adds nothing.
+pub fn complete_folder(typed: &str, names: &[String]) -> Option<String> {
+    let (dir, fragment) = folder_query(typed)?;
+    let mut found = matching_folders(names, fragment);
+    // A match in the case typed is what was meant, where there is one.
+    if found.iter().any(|name| name.starts_with(fragment)) {
+        found.retain(|name| name.starts_with(fragment));
+    }
+    let completed = match found.as_slice() {
+        [] => return None,
+        [only] => folder_choice(&dir, only),
+        [first, rest @ ..] => {
+            let mut shared = first.to_string();
+            for name in rest {
+                let common = shared
+                    .char_indices()
+                    .zip(name.chars())
+                    .find(|((_, a), b)| a != b)
+                    .map_or(shared.len().min(name.len()), |((at, _), _)| at);
+                shared.truncate(common);
+            }
+            if shared.chars().count() <= fragment.chars().count() {
+                return None;
+            }
+            format!("{}/{shared}", dir.trim_end_matches('/'))
+        }
+    };
+    (completed != typed).then_some(completed)
+}
+
 /// Iterate only complete NUL-terminated records from `raw`, ignoring any
 /// trailing bytes not terminated by NUL (which could be a truncated name).
 fn nul_records(raw: &[u8]) -> impl Iterator<Item = &[u8]> {
@@ -1845,6 +1987,125 @@ mod tests {
             parse_host_path(&host_path("build.example.com", "/").unwrap()),
             Some(("build.example.com", "/"))
         );
+    }
+
+    #[test]
+    fn the_folder_script_lists_matching_folders_and_links_to_them_only() {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path();
+        for dir in ["code", "Codex", ".config", "My Stuff", "-dash", "a*b", "[x]"] {
+            std::fs::create_dir(root.join(dir)).unwrap();
+        }
+        std::fs::write(root.join("notes.txt"), "x").unwrap();
+        std::fs::write(root.join("coffee"), "x").unwrap();
+        std::os::unix::fs::symlink(root.join("code"), root.join("work")).unwrap();
+        std::os::unix::fs::symlink(root.join("notes.txt"), root.join("note-link")).unwrap();
+        std::os::unix::fs::symlink(root.join("gone"), root.join("dangling")).unwrap();
+        let run = |dir: &std::path::Path, fragment: &str, limit: usize| {
+            std::process::Command::new("/bin/sh")
+                .args(["-c", LIST_FOLDERS_SCRIPT, "_"])
+                .arg(dir)
+                .arg(folder_glob(fragment))
+                .arg(limit.to_string())
+                .output()
+                .unwrap()
+        };
+        let list = |fragment: &str, limit: usize| {
+            let ran = run(root, fragment, limit);
+            assert_eq!(ran.status.code(), Some(0));
+            parse_folder_names(&ran.stdout)
+        };
+        let names = |list: &[&str]| list.iter().map(|name| name.to_string()).collect::<Vec<_>>();
+        // Everything that is not hidden: folders and links to them.
+        assert_eq!(
+            list("", 20),
+            (names(&["-dash", "[x]", "a*b", "code", "Codex", "My Stuff", "work"]), false)
+        );
+        // Begins with what is typed, either case; hidden only once a `.` is.
+        assert_eq!(list("co", 20), (names(&["code", "Codex"]), false));
+        assert_eq!(list("CO", 20), (names(&["code", "Codex"]), false));
+        assert_eq!(list(".", 20), (names(&[".config"]), false));
+        assert_eq!(list("my s", 20), (names(&["My Stuff"]), false));
+        // Pattern characters typed are themselves.
+        assert_eq!(list("a*", 20), (names(&["a*b"]), false));
+        assert_eq!(list("[", 20), (names(&["[x]"]), false));
+        assert_eq!(list("*", 20), (names(&[]), false));
+        assert_eq!(list("zz", 20), (names(&[]), false));
+        // No more than asked for, and says there were more.
+        let (few, more) = list("", 3);
+        assert_eq!(few.len(), 3);
+        assert!(more);
+        assert_eq!(list("co", 2), (names(&["code", "Codex"]), false));
+
+        assert_eq!(list_code(run(&root.join("notes.txt"), "", 10)), Some(3));
+        assert_eq!(list_code(run(&root.join("gone"), "", 10)), Some(2));
+        // Neither entered nor read without permission (unless run as root).
+        use std::os::unix::fs::PermissionsExt;
+        let private = root.join("private");
+        std::fs::create_dir_all(private.join("reports")).unwrap();
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } != 0 {
+            for mode in [0o111, 0o600] {
+                std::fs::set_permissions(&private, std::fs::Permissions::from_mode(mode)).unwrap();
+                assert_eq!(list_code(run(&private, "", 10)), Some(4), "mode {mode:o}");
+            }
+        }
+        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn list_code(ran: std::process::Output) -> Option<i32> {
+        ran.status.code()
+    }
+
+    #[test]
+    fn a_folder_pattern_folds_ascii_case_and_quotes_pattern_characters() {
+        assert_eq!(folder_glob(""), "*");
+        assert_eq!(folder_glob("Co"), "[cC][oO]*");
+        assert_eq!(folder_glob("a*?[b]"), "[aA][*][?][[][bB]]*");
+        assert_eq!(folder_glob(".x-1 é\\"), ".[xX]-1 é?*");
+    }
+
+    #[test]
+    fn a_typed_folder_is_listed_and_completed_as_a_shell_would() {
+        assert_eq!(folder_query("/home/me/pro"), Some(("/home/me".to_owned(), "pro")));
+        assert_eq!(folder_query("/home/me/"), Some(("/home/me".to_owned(), "")));
+        assert_eq!(folder_query("/home//me"), Some(("/home".to_owned(), "me")));
+        assert_eq!(folder_query("/"), Some(("/".to_owned(), "")));
+        assert_eq!(folder_query("/ho"), Some(("/".to_owned(), "ho")));
+        assert_eq!(folder_query(""), None);
+        assert_eq!(folder_query("~/code"), None);
+
+        let names: Vec<String> =
+            [".cache", "Projects", "code", "codex", "projects-old"].map(String::from).into();
+        assert_eq!(matching_folders(&names, ""), ["Projects", "code", "codex", "projects-old"]);
+        assert_eq!(matching_folders(&names, "proj"), ["projects-old", "Projects"]);
+        assert_eq!(matching_folders(&names, "."), [".cache"]);
+        assert!(matching_folders(&names, "zz").is_empty());
+        // A space typed is part of the name; a final sigma is a sigma.
+        let spaced: Vec<String> = ["My Project", "MyStuff", "ΟΣΑ"].map(String::from).into();
+        assert_eq!(matching_folders(&spaced, "My "), ["My Project"]);
+        assert_eq!(matching_folders(&spaced, "ΟΣ"), ["ΟΣΑ"]);
+        assert_eq!(matching_folders(&spaced, "οσ"), ["ΟΣΑ"]);
+
+        assert_eq!(folder_choice("/", "srv"), "/srv/");
+        assert_eq!(folder_choice("/home/me", "code"), "/home/me/code/");
+
+        // One match: all of it, and into it.
+        assert_eq!(complete_folder("/home/me/.c", &names).as_deref(), Some("/home/me/.cache/"));
+        assert_eq!(complete_folder("/home/me/Pr", &names).as_deref(), Some("/home/me/Projects/"));
+        // Several: what they share.
+        assert_eq!(complete_folder("/home/me/c", &names).as_deref(), Some("/home/me/code"));
+        // Nothing more to add, or nothing that matches.
+        assert_eq!(complete_folder("/home/me/code", &names), None);
+        assert_eq!(
+            complete_folder("/home/me/proj", &names).as_deref(),
+            Some("/home/me/projects-old/")
+        );
+        assert_eq!(complete_folder("/home/me/zz", &names), None);
+        assert_eq!(complete_folder("code", &names), None);
+        // Typed exactly, a lone match goes into it.
+        let one = vec!["src".to_owned()];
+        assert_eq!(complete_folder("/x/src", &one).as_deref(), Some("/x/src/"));
     }
 
     #[test]

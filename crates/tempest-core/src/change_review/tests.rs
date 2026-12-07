@@ -39,6 +39,7 @@ impl Agents {
         if !Path::new(&format!("{root}/{name}.check")).exists() {
             self.checks(name, &json!({ "findings": [] }));
             self.readings(name, &json!({ "findings": [] }));
+            self.harms(name, &json!({ "findings": [] }));
             self.focused(name, &json!({ "findings": [] }));
         }
         let script = format!(
@@ -48,6 +49,7 @@ impl Agents {
              'Two reviewers reviewed'*) printf '%s' \"$prompt\" > '{root}/{name}.pairing-prompt'; cat '{root}/{name}.pairing' ;;\n\
              'You are doing one focused pass'*) printf '%s' \"$prompt\" > '{root}/{name}.focused-prompt'; cat '{root}/{name}.focused' ;;\n\
              'You are deciding which review findings'*) printf '%s' \"$prompt\" > '{root}/{name}.check-prompt'; cat '{root}/{name}.check' ;;\n\
+             'You are helping order'*) cat '{root}/{name}.harm' ;;\n\
              'You are helping decide which review findings'*) printf '%s' \"$prompt\" > '{root}/{name}.reading-prompt'; cat '{root}/{name}.reading' ;;\n\
              *) printf '%s' \"$prompt\" > '{root}/{name}.prompt'; cat '{root}/{name}.review' ;;\n\
              esac\n\
@@ -68,6 +70,12 @@ impl Agents {
     fn focused(&self, name: &str, reply: &Value) {
         let root = self.dir.path().display();
         std::fs::write(format!("{root}/{name}.focused"), reply.to_string()).unwrap();
+    }
+
+    /// What `name` answers when it is asked what leaving a finding would cost.
+    fn harms(&self, name: &str, reply: &Value) {
+        let root = self.dir.path().display();
+        std::fs::write(format!("{root}/{name}.harm"), reply.to_string()).unwrap();
     }
 
     /// What `name` answers when it is asked how the request reads.
@@ -378,6 +386,41 @@ fn codex_also_tries_to_get_past_the_changes_filters() {
     alone.install("claude", &review(json!([])), &NO_PAIRS(), 0);
     let report = alone.review(repo.path(), &ReviewRequest::default()).unwrap();
     assert!(report.focused.is_none() && alone.read("claude.focused-prompt").is_empty());
+}
+
+#[test]
+fn what_would_be_serious_to_leave_comes_first_under_ask_first() {
+    let agents = Agents::new();
+    let found = review(json!([
+        finding("Crash on empty", 3, "crash", "normal_use"),
+        finding("Number lost", 20, "wrong_result", "normal_use"),
+    ]));
+    let pairs = json!({ "pairs": [{ "a": "A1", "b": "B1" }, { "a": "A2", "b": "B2" }] });
+    agents.install("claude", &found, &pairs, 0);
+    let meant = |key: &str| json!({ "key": key, "holds": "yes", "cause": "new_path", "intent": "none", "harm": "serious" });
+    agents.checks("claude", &json!({ "findings": [meant("F1"), meant("F2")] }));
+    let repo = repository();
+    // Unrated, they are in their usual order, and nothing is said.
+    let report = agents.review(repo.path(), &ReviewRequest::default()).unwrap();
+    let titles = |report: &ReviewReport| -> Vec<String> {
+        report.findings.iter().map(|f| f.title.clone()).collect()
+    };
+    assert_eq!(titles(&report), ["Crash on empty", "Number lost"]);
+    assert!(!page::report_markdown(&report).contains("Serious if left"));
+
+    agents.harms(
+        "claude",
+        &json!({ "findings": [
+            { "key": "F1", "harm": "limited", "because": "The user sees the error." },
+            { "key": "F2", "harm": "serious", "reach": "unusual", "because": "The total is stored wrong." },
+        ] }),
+    );
+    let report = agents.review(repo.path(), &ReviewRequest::default()).unwrap();
+    assert_eq!(titles(&report), ["Number lost", "Crash on empty"]);
+    assert!(report.findings.iter().all(|f| f.tier == Tier::Ask));
+    let text = page::report_markdown(&report);
+    assert!(text.contains("Serious if left: The total is stored wrong."), "{text}");
+    assert_eq!(text.matches("Serious if left").count(), 1);
 }
 
 #[test]

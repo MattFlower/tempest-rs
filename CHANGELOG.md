@@ -13,6 +13,16 @@ here. `PORTING.md` has the full account of what was carried over and how.
 
 ### Added
 
+### Fixed
+
+### Changed
+
+### Removed
+
+## [0.38.0] - 2026-12-06
+
+### Added
+
 - **Automatically pick up Linear tickets and keep their statuses in sync.** Open **Repository Settings…** for any repository to configure its Linear team, workflow status names (**Available**, **In Progress**, and **Done**, with quick-pick buttons loaded from your Linear workspace), and whether Tempest transitions tickets automatically. Creating a worktree from a Linear issue (via **New Worktree → From Linear**, automatic pickup, `tempest worktree create --from-issue`, or the `create_worktree` MCP tool) moves the ticket to the configured **In Progress** status, and archiving a Linear-linked worktree in Tempest moves it to the configured **Done** status (skipping tickets already marked completed or canceled); either transition can be disabled independently per repository. Turn on **Automatically pick up available Linear tickets** in **Repository Settings…** to continually claim up to a configurable number of **Available** tickets (1–10, prioritized by Linear priority and ticket order, optionally filtered by team, assignee scope, and label), write a per-instance claim marker and move each ticket to **In Progress** before creating its worktree (verifying the claim marker still belongs to this instance so two machines racing on the same ticket do not both start it), and start a coding agent to work on it until completion. Archiving a finished worktree frees a slot and triggers the next available ticket right away. Repositories with automatic pickup enabled show an `Auto N/M` badge in the sidebar, offer **Check for Linear Tickets** in their right-click menu, and appear under **Automatic ticket pickup** in **Settings → Linear** with **Pause**/**Resume** and **Check Now** controls. **Connect with Linear** now requests read and write access; existing read-only sign-ins see a **Reconnect** prompt in **Settings → Linear**.
 - **Pull requests for a folder on an SSH host.** **Create Pull Request…**, **Link Existing Pull Request…**, **View PR in Browser** and **Open Repo in Browser** now work in a host folder that is a Git repository with a GitHub `origin`. Once the folder has a pull request, **Create Pull Request…** there pushes your new commits to it, after checking with GitHub that it is that branch's pull request. The branch is pushed from the host with the host's own access to GitHub (or this Mac's keys, with **Forward SSH agent** on), and the pull request is opened and looked up with `gh` on this Mac, so `gh` does not need to be installed or signed in on the host. The form starts with the host's last commit message and warns about files left uncommitted there. Nothing is pushed when the folder is on the repository's default branch, when its branch already has an open pull request, or when `origin` pushes to a different GitHub repository than it fetches from. Before, these commands said they were not available for a folder on another machine. **Check Out Pull Request for Review…** still makes its worktree on this Mac only, and the review-comment monitor and Session panel are not offered in a host folder yet.
 - **Run scripts in a folder on an SSH host.** A host folder's toolbar now has the **Run** menu, and **Run Script** and the Run pane work there: Tempest reads the folder's `package.json`, `pom.xml` and `build.gradle` on the host, and offers the custom scripts of Repository Settings when the folder's repository is linked to one on this Mac (**Manage Scripts…** opens them). A script runs on the host, in that folder, through your login shell there (so your `PATH` and start-up files apply), with `WORKTREE_NAME`, `REMOTE_REPOS` and its parameters set; a script file under your home directory is found under your home directory on the host. Stop, Restart and closing the tab end it on the host, and scripts end when Tempest quits, as they do on this Mac.
@@ -33,8 +43,6 @@ here. `PORTING.md` has the full account of what was carried over and how.
 ### Changed
 
 - **Change Review looks harder at filters, and asks before widening a change.** When Codex is one of the reviewers of `tempest review`, it also makes a separate pass that only tries to get past whatever the change filters, redacts or validates, and looks for output that skips such a filter: the kind of defect a general review tends to miss. The report's Reviewers line says when it ran. A finding in older code that the change merely adds a new way to reach now goes under **Ask first**, with a line saying so, because fixing it would mean changing code the change did not write. Up to 40 findings are checked against the code, where it was 24.
-
-### Removed
 
 ## [0.37.0] - 2026-12-06
 

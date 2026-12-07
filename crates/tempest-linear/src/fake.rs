@@ -60,6 +60,12 @@ struct State {
     attachment_delete_error: Option<String>,
     /// Make comment reads (`comments(...)`) fail with this error message.
     comments_error: Option<String>,
+    /// Make paginated comment reads (`after != null`) fail with this error message.
+    comments_page_error: Option<String>,
+    /// Repeat the same `endCursor` on comment pages (testing cursor loop protection).
+    comments_repeat_cursor: bool,
+    /// Ignore `$first` on comment reads and return all comments on one final page.
+    comments_ignore_limit: bool,
     requests: Vec<Recorded>,
 }
 
@@ -183,6 +189,21 @@ impl FakeLinear {
     /// Force comment reads (`comments(...)`) to fail with `message` (or clear with `None`).
     pub fn set_comments_error(&self, message: Option<&str>) {
         self.state.lock().unwrap().comments_error = message.map(str::to_owned);
+    }
+
+    /// Force continuation comment pages (`after != null`) to fail with `message`.
+    pub fn set_comments_page_error(&self, message: Option<&str>) {
+        self.state.lock().unwrap().comments_page_error = message.map(str::to_owned);
+    }
+
+    /// Force comment pagination to repeat the same cursor and page.
+    pub fn set_comments_repeat_cursor(&self, repeat: bool) {
+        self.state.lock().unwrap().comments_repeat_cursor = repeat;
+    }
+
+    /// Force comment reads to ignore `$first` and return all comments in one final page.
+    pub fn set_comments_ignore_limit(&self, ignore: bool) {
+        self.state.lock().unwrap().comments_ignore_limit = ignore;
     }
 
     /// Replace the workflow states for `team_key`.
@@ -667,6 +688,12 @@ fn graphql(state: &mut State, authorization: Option<&str>, body: &str) -> (u16, 
                     if let Some(error) = &state.comments_error {
                         return (200, json!({ "errors": [{ "message": error }] }));
                     }
+                    let after_cursor = request["variables"]["after"].as_str();
+                    if after_cursor.is_some()
+                        && let Some(error) = &state.comments_page_error
+                    {
+                        return (200, json!({ "errors": [{ "message": error }] }));
+                    }
                     let issue_id = issue["id"].as_str().unwrap_or_default();
                     let mut all = state.comments.get(issue_id).cloned().unwrap_or_default();
                     // Linear's `comments(orderBy: createdAt)` returns newest first.
@@ -676,17 +703,26 @@ fn graphql(state: &mut State, authorization: Option<&str>, body: &str) -> (u16, 
                             .unwrap_or_default()
                             .cmp(a["createdAt"].as_str().unwrap_or_default())
                     });
-                    let first = request["variables"]["first"].as_u64().unwrap_or(50) as usize;
-                    let start: usize = request["variables"]["after"]
-                        .as_str()
-                        .and_then(|a| a.parse().ok())
-                        .unwrap_or(0);
-                    let end = (start + first).min(all.len());
-                    let more = end < all.len();
-                    issue["comments"] = json!({
-                        "nodes": all[start.min(end)..end],
-                        "pageInfo": { "hasNextPage": more, "endCursor": more.then(|| end.to_string()) }
-                    });
+                    if state.comments_ignore_limit {
+                        issue["comments"] = json!({
+                            "nodes": all,
+                            "pageInfo": { "hasNextPage": false, "endCursor": null }
+                        });
+                    } else {
+                        let first = request["variables"]["first"].as_u64().unwrap_or(50) as usize;
+                        let start: usize = after_cursor.and_then(|a| a.parse().ok()).unwrap_or(0);
+                        let end = (start + first).min(all.len());
+                        let more = end < all.len();
+                        let end_cursor = if state.comments_repeat_cursor && more {
+                            Some(after_cursor.unwrap_or("cursor-stuck").to_owned())
+                        } else {
+                            more.then(|| end.to_string())
+                        };
+                        issue["comments"] = json!({
+                            "nodes": all[start.min(end)..end],
+                            "pageInfo": { "hasNextPage": more, "endCursor": end_cursor }
+                        });
+                    }
                 }
                 (200, json!({ "data": { "issue": issue } }))
             }

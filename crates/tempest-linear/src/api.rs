@@ -6,6 +6,7 @@
 //! me, open, in these teams, with these labels…) and becomes Linear's
 //! `IssueFilter`; [`LinearClient::search_issues`] pages through the result.
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -97,13 +98,13 @@ pub struct Comment {
 
 impl Comment {
     /// Display name of whoever wrote this comment (workspace user, external
-    /// synced user, or bot actor), if Linear reported one.
+    /// synced user, or bot actor), if Linear reported one with visible text.
     pub fn author_name(&self) -> Option<&str> {
         [&self.user, &self.external_user, &self.bot_actor]
             .into_iter()
             .flatten()
             .filter_map(|actor| actor.name.as_deref().map(str::trim))
-            .find(|name| !name.is_empty())
+            .find(|name| name.chars().any(|c| !c.is_control() && !c.is_whitespace()))
     }
 }
 
@@ -384,14 +385,7 @@ const WORKFLOW_STATES_QUERY: &str = "query WorkflowStates($first: Int!, $after: 
 
 fn issue_query() -> String {
     format!(
-        "query Issue($id: String!) {{ \
-           issue(id: $id) {{ \
-             {SUMMARY_FIELDS} description branchName \
-             comments(first: {COMMENTS_PAGE_SIZE}, orderBy: createdAt) {{ \
-               nodes {{ {COMMENT_FIELDS} }} \
-               pageInfo {{ hasNextPage endCursor }} \
-             }} \
-           }} }}"
+        "query Issue($id: String!) {{ issue(id: $id) {{ {SUMMARY_FIELDS} description branchName }} }}"
     )
 }
 
@@ -451,16 +445,8 @@ struct ViewerData {
 }
 
 #[derive(Deserialize)]
-struct IssueWithComments {
-    #[serde(flatten)]
-    issue: Issue,
-    #[serde(default)]
-    comments: Option<Connection<Comment>>,
-}
-
-#[derive(Deserialize)]
-struct IssueWithCommentsData {
-    issue: Option<IssueWithComments>,
+struct IssueData {
+    issue: Option<Issue>,
 }
 
 #[derive(Deserialize)]
@@ -694,32 +680,19 @@ impl LinearClient {
         }
     }
 
-    /// One issue by identifier (`TEM-9`) or ID, including its comments; `None`
-    /// if there is none the signed-in person can see.
+    /// One issue by identifier (`TEM-9`) or ID, including its comments loaded
+    /// best-effort; `None` if there is none the signed-in person can see.
+    ///
+    /// Comments are fetched in a separate query so a comment error or timeout
+    /// never disguises an existing issue as missing or blocks worktree creation.
     pub fn issue(&self, id: &str) -> Result<Option<Issue>> {
-        match self.query::<IssueWithCommentsData>(&issue_query(), json!({ "id": id })) {
+        match self.query::<IssueData>(&issue_query(), json!({ "id": id })) {
             Ok(data) => match data.issue {
-                Some(found) => {
-                    let mut issue = found.issue;
-                    if let Some(conn) = found.comments {
-                        let mut comments = conn.nodes;
-                        let truncated = if !conn.page_info.has_next_page {
-                            false
-                        } else if comments.len() >= MAX_ISSUE_COMMENTS {
-                            comments.truncate(MAX_ISSUE_COMMENTS);
-                            true
-                        } else if let Some(cursor) = conn.page_info.end_cursor {
-                            self.fetch_comments_from(
-                                &issue.summary.id,
-                                Some(cursor),
-                                &mut comments,
-                            )?
-                        } else {
-                            true
-                        };
-                        issue.comments = comments;
-                        issue.comments_truncated = truncated;
-                    }
+                Some(mut issue) => {
+                    let (comments, comments_truncated, _warning) = self
+                        .load_comments_best_effort(&issue.summary.id, &issue.summary.identifier);
+                    issue.comments = comments;
+                    issue.comments_truncated = comments_truncated;
                     Ok(Some(issue))
                 }
                 None => Ok(None),
@@ -747,40 +720,60 @@ impl LinearClient {
         mut after: Option<String>,
         comments: &mut Vec<Comment>,
     ) -> Result<bool> {
+        let mut seen_cursors: HashSet<String> = HashSet::new();
+        if let Some(cursor) = &after {
+            seen_cursors.insert(cursor.clone());
+        }
+        let mut seen_ids: HashSet<String> = comments
+            .iter()
+            .filter_map(|c| {
+                let cid = c.id.trim();
+                (!cid.is_empty()).then(|| cid.to_owned())
+            })
+            .collect();
+
         loop {
             let remaining = MAX_ISSUE_COMMENTS.saturating_sub(comments.len());
             if remaining == 0 {
                 return Ok(true);
             }
             let page_size = (remaining as u32).min(COMMENTS_PAGE_SIZE);
-            let data: IssueCommentsData = match self.query(
+            let data: IssueCommentsData = self.query(
                 &issue_comments_query(),
                 json!({ "id": id, "first": page_size, "after": after }),
-            ) {
-                Ok(data) => data,
-                Err(Error::Api(message)) if message.to_ascii_lowercase().contains("not found") => {
-                    return Ok(false);
-                }
-                Err(error) => return Err(error),
-            };
+            )?;
             let Some(conn) = data.issue.map(|i| i.comments) else {
-                return Ok(false);
+                return Err(Error::Api(format!(
+                    "Linear did not return issue {id} while loading comments."
+                )));
             };
-            let received = conn.nodes.len();
-            comments.extend(conn.nodes);
+
+            let mut added = 0usize;
+            let mut overflowed = false;
+            for node in conn.nodes {
+                let cid = node.id.trim();
+                if !cid.is_empty() && !seen_ids.insert(cid.to_owned()) {
+                    continue;
+                }
+                if comments.len() >= MAX_ISSUE_COMMENTS {
+                    overflowed = true;
+                    break;
+                }
+                comments.push(node);
+                added += 1;
+            }
+            if overflowed {
+                return Ok(true);
+            }
             if !conn.page_info.has_next_page {
                 return Ok(false);
             }
-            if comments.len() >= MAX_ISSUE_COMMENTS {
-                comments.truncate(MAX_ISSUE_COMMENTS);
-                return Ok(true);
-            }
-            if received == 0 {
+            if comments.len() >= MAX_ISSUE_COMMENTS || added == 0 {
                 return Ok(true);
             }
             match conn.page_info.end_cursor {
-                Some(cursor) => after = Some(cursor),
-                None => return Ok(true),
+                Some(cursor) if seen_cursors.insert(cursor.clone()) => after = Some(cursor),
+                _ => return Ok(true),
             }
         }
     }
@@ -790,13 +783,28 @@ impl LinearClient {
         issue_id: &str,
         identifier: &str,
     ) -> (Vec<Comment>, bool, Option<String>) {
-        match self.issue_comments(issue_id) {
-            Ok((comments, truncated)) => (comments, truncated, None),
-            Err(err) => (
-                Vec::new(),
-                false,
-                Some(format!("Could not fetch comments for Linear issue {identifier}: {err}")),
-            ),
+        let mut comments = Vec::new();
+        match self.fetch_comments_from(issue_id, None, &mut comments) {
+            Ok(truncated) => (comments, truncated, None),
+            Err(err) => {
+                if comments.is_empty() {
+                    (
+                        comments,
+                        false,
+                        Some(format!(
+                            "Could not fetch comments for Linear issue {identifier}: {err}"
+                        )),
+                    )
+                } else {
+                    (
+                        comments,
+                        true,
+                        Some(format!(
+                            "Could not fetch all comments for Linear issue {identifier}: {err}"
+                        )),
+                    )
+                }
+            }
         }
     }
 

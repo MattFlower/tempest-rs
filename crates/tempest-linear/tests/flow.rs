@@ -638,4 +638,66 @@ fn fetches_paginated_comments_on_issue_and_claim_and_handles_comment_errors() {
     // Because Linear returns newest first, the 200 fetched comments include #205 and drop #1..#5.
     assert!(issue_205.comments.iter().any(|c| c.body == "Entry #205"));
     assert!(!issue_205.comments.iter().any(|c| c.body == "Entry #1"));
+
+    // F6: An ESC-only user.name falls through to externalUser.name.
+    fake.add_issue(issue_json("TEM-74", "Esc author", "Body", "me/tem-74"));
+    let mut esc_comment = comment_json("esc-1", "\x1b", "Hello", "2026-12-01T10:00:00Z");
+    esc_comment["externalUser"] = serde_json::json!({ "name": "Rae" });
+    fake.add_comment("TEM-74", esc_comment);
+    let esc_detail = provider
+        .fetch_issue(
+            Path::new("/"),
+            &tempest_core::issue::linear::parse_linear_target("TEM-74").unwrap(),
+        )
+        .unwrap();
+    assert_eq!(esc_detail.comments[0].author, "Rae");
+
+    // F2, F3 & F5: A page-2 error containing "not found" must NOT disguise the
+    // issue as missing, must NOT block `client.issue`, must NOT report complete,
+    // and must preserve the 50 comments already fetched on page 1.
+    fake.set_comments_page_error(Some("Comment cursor not found"));
+    let direct_err = client.issue_comments("TEM-72").unwrap_err();
+    assert!(direct_err.to_string().contains("Comment cursor not found"), "{direct_err}");
+
+    let partial_issue = client.issue("TEM-72").unwrap().expect("issue still loads");
+    assert_eq!(partial_issue.comments.len(), 50);
+    assert!(partial_issue.comments_truncated);
+
+    let claimed_partial = client
+        .claim_issue_for_worktree(
+            "TEM-72",
+            "Todo",
+            Some("In Progress"),
+            "inst-1",
+            "c-partial",
+            Duration::ZERO,
+        )
+        .unwrap();
+    match claimed_partial {
+        ClaimOutcome::Claimed { issue, comments_warning, .. } => {
+            assert_eq!(issue.comments.len(), 50, "page-1 comments must be preserved");
+            assert!(issue.comments_truncated, "partial fetch must flag truncation");
+            assert!(
+                comments_warning.as_deref().is_some_and(|w| w.contains("Comment cursor not found")),
+                "warning must surface page-2 error, got {comments_warning:?}"
+            );
+        }
+        other => panic!("expected Claimed, got {other:?}"),
+    }
+    fake.set_comments_page_error(None);
+
+    // F9: An oversized final page (> 200 nodes with hasNextPage=false) is still
+    // capped at 200 and marked truncated.
+    fake.set_comments_ignore_limit(true);
+    let (capped, capped_truncated) = client.issue_comments("TEM-73").unwrap();
+    assert_eq!(capped.len(), 200);
+    assert!(capped_truncated);
+    fake.set_comments_ignore_limit(false);
+
+    // F10: A repeated cursor stops cleanly without duplicating comments.
+    fake.set_comments_repeat_cursor(true);
+    let (deduped, repeat_truncated) = client.issue_comments("TEM-72").unwrap();
+    assert_eq!(deduped.len(), 50);
+    assert!(repeat_truncated);
+    fake.set_comments_repeat_cursor(false);
 }

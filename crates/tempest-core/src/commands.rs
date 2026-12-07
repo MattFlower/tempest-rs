@@ -168,6 +168,7 @@ pub const COMMANDS: &[Command] = &[
     // pull request, and only what needs doing is reported.
     command("change-review.run", "Review Changes", Worktree, None, false),
     command("change-review.show-last", "Show Last Change Review", Worktree, None, false),
+    command("review-stats.export", "Export Review Statistics", App, None, false),
     // Not in tempest2: every terminal herdr-core keeps, and where each shows.
     command("session-manager", "Session Manager", View, None, false),
     // Rebuilt over macOS launchd so schedules run with Tempest closed.

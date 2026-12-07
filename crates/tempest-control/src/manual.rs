@@ -27,6 +27,10 @@ Usage:
   tempest review [--base <ref>] [--worktree <path>] [--request <text> | --request-file <path|->]
       [--agent <claude|codex|antigravity>]... [--all] [--json]
   tempest review show <review-id> [--all] [--json]
+  tempest review stats [--unredacted] [--json]
+  tempest review stats status [--json]
+  tempest review stats export [path] [--unredacted] [--json]
+  tempest review stats clear [--json]
 
   tempest run fan-out --prompt <text> --agent <agent[:model[:effort]]> --agent <...>
       [--prompt-file <path|->] [--base <trunk|head|branch>] [--name <name>]
@@ -170,6 +174,12 @@ targets your current worktree and attaches your agent ID automatically.
   - Run a review when the user asks for one, or when Tempest's MCP instructions tell you to before a pull request. Do not run one unasked otherwise: whether agents review before pull requests is the user's setting (Settings → Agents → Change Review, `changeReview` in `config.json`). Where that setting offers them, the MCP tools `start_change_review` and `wait_for_change_review` run the same review without blocking for all of it.
 - `tempest review show <review-id> [--all] [--json]`
   - Shows an earlier review again; `--all` lists what it withheld.
+- `tempest review stats [--unredacted] [--json]`
+  - Summarizes local opt-in PR Review and Change Review statistics (redacted by default; opt in under Settings → Diagnostics → Review statistics).
+- `tempest review stats export [path] [--unredacted] [--json]`
+  - Writes a redacted JSON bundle and companion Markdown debrief you can share manually or inspect in a Tempest session to improve PR Review and Change Review.
+- `tempest review stats status [--json]` / `tempest review stats clear [--json]`
+  - Reports opt-in status and event counts, or clears the local statistics log.
 
 ### Multi-Agent Fan-Out Runs
 - `tempest run fan-out --prompt <text> --agent <agent[:model[:effort]]> --agent <...> [--prompt-file <path|->] [--base <trunk|head|branch>] [--name <name>] [--repo <id|name>] [--place <auto|here|host>] [--from <id>] [--no-header] [--json]`

@@ -13,6 +13,15 @@ use tempest_core::schedule::{
 
 use crate::types::{AgentKind, BaseSpec, ContestantSpec, WaitTarget};
 
+/// What `tempest review stats` does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReviewStatsAction {
+    Summary { redact: bool },
+    Status,
+    Export { output: Option<String>, redact: bool },
+    Clear,
+}
+
 /// What the user asked for.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
@@ -100,6 +109,10 @@ pub enum Command {
     ReviewShow {
         id: String,
         all: bool,
+    },
+    /// Inspect, export, or clear opt-in PR Review & Change Review statistics.
+    ReviewStats {
+        action: ReviewStatsAction,
     },
     RunFanOut {
         prompt: Option<String>,
@@ -971,6 +984,52 @@ pub fn parse(args: &[String]) -> Result<Parsed, ArgError> {
             };
             no_extra(&flags.positionals[1..], json)?;
             done(Command::ReviewShow { id, all: flags.has("all") }, json)
+        }
+        ("review", Some("stats")) => {
+            let sub = rest.first().map(String::as_str);
+            match sub {
+                Some("status") => {
+                    let mut flags = parse_flags(&rest[1..], &[JSON])?;
+                    let json = flags.has("json");
+                    no_extra(&flags.positionals, json)?;
+                    done(Command::ReviewStats { action: ReviewStatsAction::Status }, json)
+                }
+                Some("clear") => {
+                    let mut flags = parse_flags(&rest[1..], &[JSON])?;
+                    let json = flags.has("json");
+                    no_extra(&flags.positionals, json)?;
+                    done(Command::ReviewStats { action: ReviewStatsAction::Clear }, json)
+                }
+                Some("export") => {
+                    let mut flags =
+                        parse_flags(&rest[1..], &[Flag("unredacted", None, false), JSON])?;
+                    let json = flags.has("json");
+                    let output = flags.positionals.first().cloned();
+                    if flags.positionals.len() > 1 {
+                        no_extra(&flags.positionals[1..], json)?;
+                    }
+                    done(
+                        Command::ReviewStats {
+                            action: ReviewStatsAction::Export {
+                                output,
+                                redact: !flags.has("unredacted"),
+                            },
+                        },
+                        json,
+                    )
+                }
+                _ => {
+                    let mut flags = parse_flags(rest, &[Flag("unredacted", None, false), JSON])?;
+                    let json = flags.has("json");
+                    no_extra(&flags.positionals, json)?;
+                    done(
+                        Command::ReviewStats {
+                            action: ReviewStatsAction::Summary { redact: !flags.has("unredacted") },
+                        },
+                        json,
+                    )
+                }
+            }
         }
         ("review", _) => {
             let spec = [
@@ -2407,12 +2466,45 @@ mod tests {
             command("review show cr-1 --all"),
             Command::ReviewShow { id: "cr-1".into(), all: true }
         );
+        assert_eq!(
+            command("review stats"),
+            Command::ReviewStats { action: ReviewStatsAction::Summary { redact: true } }
+        );
+        assert_eq!(
+            command("review stats --unredacted --json"),
+            Command::ReviewStats { action: ReviewStatsAction::Summary { redact: false } }
+        );
+        assert_eq!(
+            command("review stats status --json"),
+            Command::ReviewStats { action: ReviewStatsAction::Status }
+        );
+        assert_eq!(
+            command("review stats export /tmp/out.json"),
+            Command::ReviewStats {
+                action: ReviewStatsAction::Export {
+                    output: Some("/tmp/out.json".into()),
+                    redact: true,
+                }
+            }
+        );
+        assert_eq!(
+            command("review stats export --unredacted"),
+            Command::ReviewStats {
+                action: ReviewStatsAction::Export { output: None, redact: false }
+            }
+        );
+        assert_eq!(
+            command("review stats clear"),
+            Command::ReviewStats { action: ReviewStatsAction::Clear }
+        );
         for bad in [
             "review --agent pi",
             "review -a claude -a codex -a claude",
             "review --request a --request-file b",
             "review everything",
             "review show",
+            "review stats export a.json b.json",
+            "review stats status extra",
         ] {
             assert!(run(bad).is_err(), "{bad}");
         }

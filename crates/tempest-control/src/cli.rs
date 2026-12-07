@@ -15,7 +15,7 @@ use tempest_core::config::Paths;
 use tempest_core::schedule::default_scheduler;
 use tempest_hc::labels;
 
-use crate::args::{self, Command, Launch};
+use crate::args::{self, Command, Launch, ReviewStatsAction};
 use crate::browser::{
     BrowserClient, console_to_safe_json, eval_to_safe_json, format_console_quoted,
     format_eval_quoted, format_snapshot_quoted, quote_page_title, screenshot_metadata_json,
@@ -275,6 +275,7 @@ fn execute(
                 request,
                 agents,
                 id: None,
+                source: tempest_core::review_stats::ReviewSource::Cli,
             };
             let report = review::run(schedule_env.paths, &ask)
                 .map_err(|message| ControlError::new(422, "review_failed", message))?;
@@ -284,6 +285,63 @@ fn execute(
             let report = change_review::load_report(schedule_env.paths, &id)
                 .map_err(|message| ControlError::not_found("review_not_found", message))?;
             show_review(io, json, &report, all);
+        }
+        Command::ReviewStats { action } => {
+            let config = tempest_core::config::AppConfig::load(schedule_env.paths);
+            match action {
+                ReviewStatsAction::Status => {
+                    let info = tempest_core::review_stats::status(
+                        schedule_env.paths,
+                        config.review_telemetry_enabled(),
+                    );
+                    let text = format!(
+                        "Review statistics: {}\nLog: {}\nEvents: {} ({} PR Review, {} Change Review)\nSize: {} bytes",
+                        if info.enabled { "enabled (opt-in)" } else { "disabled (opt-in)" },
+                        info.log_path,
+                        info.event_count,
+                        info.pr_review_events,
+                        info.change_review_events,
+                        info.size_bytes,
+                    );
+                    io.show(json, &json!({ "ok": true, "status": info }), text);
+                }
+                ReviewStatsAction::Summary { redact } => {
+                    let bundle = tempest_core::review_stats::build_bundle(
+                        &schedule_env.paths.review_telemetry_file(),
+                        redact,
+                    );
+                    let text = tempest_core::review_stats::format_bundle_markdown(&bundle);
+                    io.show(json, &json!({ "ok": true, "bundle": bundle }), text);
+                }
+                ReviewStatsAction::Export { output, redact } => {
+                    let output_path = output.as_deref().map(std::path::Path::new);
+                    let exported = tempest_core::review_stats::export_bundle_files(
+                        schedule_env.paths,
+                        output_path,
+                        redact,
+                    )
+                    .map_err(|message| ControlError::new(500, "export_failed", message))?;
+                    let text = format!(
+                        "Exported {} {} review event(s):\n  JSON:     {}\n  Markdown: {}",
+                        exported.event_count,
+                        if exported.redacted { "redacted" } else { "unredacted" },
+                        exported.json_path.display(),
+                        exported.markdown_path.display(),
+                    );
+                    io.show(json, &json!({ "ok": true, "export": exported }), text);
+                }
+                ReviewStatsAction::Clear => {
+                    let cleared =
+                        tempest_core::review_stats::clear_telemetry(schedule_env.paths)
+                            .map_err(|message| ControlError::new(500, "clear_failed", message))?;
+                    let text = if cleared {
+                        "Cleared local review statistics.".to_owned()
+                    } else {
+                        "No local review statistics to clear.".to_owned()
+                    };
+                    io.show(json, &json!({ "ok": true, "cleared": cleared }), text);
+                }
+            }
         }
         Command::RunFanOut {
             prompt,
@@ -1331,6 +1389,81 @@ mod tests {
         let (code, _, err) = review_in_scratch(json!([]), "review show cr-none");
         assert_eq!(code, 1);
         assert!(err.contains("There is no review cr-none"), "{err}");
+    }
+
+    #[test]
+    fn review_stats_cli_reports_status_exports_redacted_and_clears() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path());
+        let mut config = tempest_core::config::AppConfig::default();
+        config.set_review_telemetry_enabled(true);
+        config.save(&paths).unwrap();
+
+        tempest_core::review_stats::append_telemetry(
+            &paths,
+            &tempest_core::review_stats::ReviewTelemetryEvent::PrOpened {
+                pr: "SecretOrg/private-repo#12".into(),
+                head_oid: "cafebabe".into(),
+                file_count: 3,
+                logic_lines: 40,
+                total_lines: 100,
+                mechanical_files: 1,
+                pure_move_files: 0,
+                diff_load_ms: Some(250),
+                cached_guide_hit: Some(false),
+                ts_ms: 1000,
+            },
+        )
+        .unwrap();
+
+        let backend = default_scheduler();
+        let env = ScheduleEnv {
+            paths: &paths,
+            backend: backend.as_ref(),
+            tempest_binary: None,
+            hc_session_override: None,
+            connect_session: None,
+            notifier: &SystemFailureNotifier,
+            on_host: false,
+            cwd: "/",
+        };
+        let run_cli = |line: &str| {
+            let args: Vec<String> = line.split_whitespace().map(str::to_owned).collect();
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let mut input: &[u8] = &[];
+            let mut io = Io { out: &mut out, err: &mut err, stdin: &mut input };
+            let mut connect = || Err(ControlError::not_running());
+            let code = run_with_schedule(&args, &mut io, &env, &mut connect);
+            (code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
+        };
+
+        let (code, out, err) = run_cli("review stats status --json");
+        assert_eq!((code, err.as_str()), (0, ""));
+        let val: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(val["status"]["enabled"], json!(true));
+        assert_eq!(val["status"]["eventCount"], json!(1));
+        assert_eq!(val["status"]["prReviewEvents"], json!(1));
+
+        let (code, out, err) = run_cli("review stats");
+        assert_eq!((code, err.as_str()), (0, ""));
+        assert!(out.contains("# Tempest Review Statistics Debrief"), "{out}");
+        assert!(!out.contains("SecretOrg"), "{out}");
+
+        let target = dir.path().join("bundle.json");
+        let (code, out, err) = run_cli(&format!("review stats export {} --json", target.display()));
+        assert_eq!((code, err.as_str()), (0, ""));
+        let exported: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(exported["export"]["redacted"], json!(true));
+        let json_text = std::fs::read_to_string(&target).unwrap();
+        let md_text = std::fs::read_to_string(target.with_extension("md")).unwrap();
+        assert!(!json_text.contains("SecretOrg"), "{json_text}");
+        assert!(!md_text.contains("SecretOrg"), "{md_text}");
+
+        let (code, out, err) = run_cli("review stats clear --json");
+        assert_eq!((code, err.as_str()), (0, ""));
+        let cleared: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(cleared["cleared"], json!(true));
+        assert!(!paths.review_telemetry_file().exists());
     }
 
     #[test]

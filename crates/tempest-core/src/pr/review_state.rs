@@ -5,9 +5,7 @@
 //! a background executor.
 
 use std::collections::HashSet;
-use std::fs::OpenOptions;
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -16,6 +14,10 @@ use super::review::PendingReviewComment;
 use super::unified_diff::DiffFile;
 use crate::config::{Paths, write_atomic};
 use crate::diff::RowKind;
+
+pub use crate::review_stats::{
+    ReviewTelemetryEvent, append_telemetry, append_telemetry_to, summarize_telemetry_markdown,
+};
 
 const SCHEMA_VERSION: u32 = 1;
 
@@ -476,264 +478,6 @@ pub fn save_state(paths: &Paths, state: &PrReviewState) -> Result<(), String> {
     write_atomic(&path, &json).map_err(|e| format!("Could not write review state: {e}"))
 }
 
-/// Local-only beta telemetry events appended to `review-telemetry.jsonl`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum ReviewTelemetryEvent {
-    PrOpened {
-        pr: String,
-        head_oid: String,
-        file_count: usize,
-        logic_lines: usize,
-        total_lines: usize,
-        ts_ms: u64,
-    },
-    FileDwell {
-        pr: String,
-        path: String,
-        duration_ms: u64,
-        ts_ms: u64,
-    },
-    FileViewedToggled {
-        pr: String,
-        path: String,
-        viewed: bool,
-        ts_ms: u64,
-    },
-    InterdiffAcknowledged {
-        pr: String,
-        changed_files: usize,
-        ts_ms: u64,
-    },
-    EditorOpened {
-        pr: String,
-        path: String,
-        line: Option<usize>,
-        ts_ms: u64,
-    },
-    FeedbackNote {
-        pr: String,
-        note: String,
-        ts_ms: u64,
-    },
-    /// A verified understanding guide was generated for the PR.
-    GuideBuilt {
-        pr: String,
-        head_oid: String,
-        agent: String,
-        chapters: usize,
-        grounded: usize,
-        ungrounded: usize,
-        ts_ms: u64,
-    },
-    /// The reviewer asked about a selection in place.
-    InlineAsk {
-        pr: String,
-        path: String,
-        ts_ms: u64,
-    },
-    /// The reviewer rated one guide block (orientation, chapter, note, ...).
-    BlockRated {
-        pr: String,
-        block_kind: String,
-        helpful: bool,
-        ts_ms: u64,
-    },
-    /// The held-back critique or quiz was revealed after the reviewer's own pass.
-    PostPassRevealed {
-        pr: String,
-        section: String,
-        ts_ms: u64,
-    },
-    QuizCompleted {
-        pr: String,
-        correct: usize,
-        total: usize,
-        ts_ms: u64,
-    },
-}
-
-/// Append one telemetry event as a single JSON line to `path`.
-/// Errors are non-fatal and returned so callers can log or ignore them.
-pub fn append_telemetry_to(path: &Path, event: &ReviewTelemetryEvent) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let mut line = serde_json::to_string(event).map_err(|e| e.to_string())?;
-    line.push('\n');
-    let mut file =
-        OpenOptions::new().create(true).append(true).open(path).map_err(|e| e.to_string())?;
-    file.write_all(line.as_bytes()).map_err(|e| e.to_string())
-}
-
-pub fn append_telemetry(paths: &Paths, event: &ReviewTelemetryEvent) -> Result<(), String> {
-    append_telemetry_to(&paths.review_telemetry_file(), event)
-}
-
-/// Summarize local JSONL telemetry into a pasteable Markdown beta debrief.
-///
-/// When `redact_names` is true (default for work-machine testing), repository,
-/// PR numbers, and file paths are replaced with anonymous labels (`PR-1`, etc.)
-/// so the debrief is safe to share outside a corporate environment.
-pub fn summarize_telemetry_markdown(path: &Path, redact_names: bool) -> String {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return "No PR Review telemetry recorded yet.".to_owned();
-    };
-    let mut events = Vec::new();
-    for line in text.lines() {
-        if let Ok(event) = serde_json::from_str::<ReviewTelemetryEvent>(line) {
-            events.push(event);
-        }
-    }
-    if events.is_empty() {
-        return "No PR Review telemetry recorded yet.".to_owned();
-    }
-
-    let mut pr_ids: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
-    let mut label_for = |pr: &str| -> String {
-        if !redact_names {
-            return pr.to_owned();
-        }
-        let next = pr_ids.len() + 1;
-        let id = *pr_ids.entry(pr.to_owned()).or_insert(next);
-        format!("PR-{id}")
-    };
-
-    let mut opened = 0usize;
-    let mut total_lines = 0usize;
-    let mut logic_lines = 0usize;
-    let mut dwell_events = 0usize;
-    let mut dwell_ms = 0u64;
-    let mut viewed_toggles = 0usize;
-    let mut interdiffs_acked = 0usize;
-    let mut editor_opens = 0usize;
-    let mut notes: Vec<(String, String)> = Vec::new();
-    let mut guides_built = 0usize;
-    let mut guide_grounded = 0usize;
-    let mut guide_ungrounded = 0usize;
-    let mut inline_asks = 0usize;
-    let mut helpful_ratings = 0usize;
-    let mut unhelpful_ratings = 0usize;
-    // Block kinds are Tempest's own labels, never repository content.
-    let mut ratings_by_kind: std::collections::BTreeMap<String, (usize, usize)> =
-        std::collections::BTreeMap::new();
-    let mut reveals = 0usize;
-    let mut quizzes = 0usize;
-    let mut quiz_correct = 0usize;
-    let mut quiz_total = 0usize;
-
-    for event in &events {
-        match event {
-            ReviewTelemetryEvent::PrOpened { pr, logic_lines: l, total_lines: t, .. } => {
-                let _ = label_for(pr);
-                opened += 1;
-                logic_lines += l;
-                total_lines += t;
-            }
-            ReviewTelemetryEvent::FileDwell { pr, duration_ms, .. } => {
-                let _ = label_for(pr);
-                dwell_events += 1;
-                dwell_ms += duration_ms;
-            }
-            ReviewTelemetryEvent::FileViewedToggled { pr, .. } => {
-                let _ = label_for(pr);
-                viewed_toggles += 1;
-            }
-            ReviewTelemetryEvent::InterdiffAcknowledged { pr, .. } => {
-                let _ = label_for(pr);
-                interdiffs_acked += 1;
-            }
-            ReviewTelemetryEvent::EditorOpened { pr, .. } => {
-                let _ = label_for(pr);
-                editor_opens += 1;
-            }
-            ReviewTelemetryEvent::FeedbackNote { pr, note, .. } => {
-                notes.push((label_for(pr), note.clone()));
-            }
-            ReviewTelemetryEvent::GuideBuilt { pr, grounded, ungrounded, .. } => {
-                let _ = label_for(pr);
-                guides_built += 1;
-                guide_grounded += grounded;
-                guide_ungrounded += ungrounded;
-            }
-            ReviewTelemetryEvent::InlineAsk { pr, .. } => {
-                let _ = label_for(pr);
-                inline_asks += 1;
-            }
-            ReviewTelemetryEvent::BlockRated { pr, block_kind, helpful, .. } => {
-                let _ = label_for(pr);
-                let entry = ratings_by_kind.entry(block_kind.clone()).or_default();
-                if *helpful {
-                    helpful_ratings += 1;
-                    entry.0 += 1;
-                } else {
-                    unhelpful_ratings += 1;
-                    entry.1 += 1;
-                }
-            }
-            ReviewTelemetryEvent::PostPassRevealed { pr, .. } => {
-                let _ = label_for(pr);
-                reveals += 1;
-            }
-            ReviewTelemetryEvent::QuizCompleted { pr, correct, total, .. } => {
-                let _ = label_for(pr);
-                quizzes += 1;
-                quiz_correct += correct;
-                quiz_total += total;
-            }
-        }
-    }
-
-    let avg_dwell_s =
-        if dwell_events > 0 { (dwell_ms as f64 / dwell_events as f64) / 1000.0 } else { 0.0 };
-    let reduced_pct = if total_lines > 0 {
-        ((total_lines.saturating_sub(logic_lines)) as f64 / total_lines as f64) * 100.0
-    } else {
-        0.0
-    };
-
-    let mut out = String::new();
-    out.push_str("# Tempest PR Review Beta Debrief\n\n");
-    out.push_str(&format!(
-        "- PRs inspected: {opened} ({} distinct)\n\
-         - Lines: {logic_lines} logic / {total_lines} total ({reduced_pct:.0}% mechanical or pure-move folded)\n\
-         - File dwell: {dwell_events} visits, {:.1}s avg, {:.1}m total\n\
-         - Actions: {viewed_toggles} viewed toggles · {interdiffs_acked} interdiffs caught up · {editor_opens} editor jumps\n",
-        pr_ids.len().max(if opened > 0 { 1 } else { 0 }),
-        avg_dwell_s,
-        (dwell_ms as f64) / 60_000.0,
-    ));
-    if guides_built + inline_asks + helpful_ratings + unhelpful_ratings + reveals + quizzes > 0 {
-        let grounded_pct = if guide_grounded + guide_ungrounded > 0 {
-            guide_grounded as f64 / (guide_grounded + guide_ungrounded) as f64 * 100.0
-        } else {
-            0.0
-        };
-        let quiz_pct =
-            if quiz_total > 0 { quiz_correct as f64 / quiz_total as f64 * 100.0 } else { 0.0 };
-        out.push_str(&format!(
-            "- Guides: {guides_built} built ({guide_grounded} grounded / {guide_ungrounded} ungrounded claims, {grounded_pct:.0}% grounded)\n\
-             - Inline asks: {inline_asks}\n\
-             - Block ratings: {helpful_ratings} helpful · {unhelpful_ratings} not helpful\n\
-             - Post-pass reveals: {reveals}\n\
-             - Quizzes: {quizzes} completed, {quiz_correct}/{quiz_total} correct ({quiz_pct:.0}%)\n",
-        ));
-        if !ratings_by_kind.is_empty() {
-            out.push_str("\n## Block ratings\n");
-            for (kind, (yes, no)) in &ratings_by_kind {
-                out.push_str(&format!("- {kind}: {yes} helpful · {no} not helpful\n"));
-            }
-        }
-    }
-    if !notes.is_empty() {
-        out.push_str("\n## Notes\n");
-        for (pr, note) in notes {
-            out.push_str(&format!("- **{pr}:** {note}\n"));
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -822,6 +566,7 @@ mod tests {
                 pr: "Owner/Repo.rs#42".into(),
                 path: "src/lib.rs".into(),
                 duration_ms: 4200,
+                file_category: Some("logic".into()),
                 ts_ms: 30,
             },
         )
@@ -925,6 +670,14 @@ mod tests {
                 chapters: 4,
                 grounded: 9,
                 ungrounded: 1,
+                duration_ms: Some(12_000),
+                incremental: false,
+                unplaced_hunks: 0,
+                rejected_quotes: 0,
+                unexplained_files: 0,
+                has_diagram: false,
+                critique_count: 0,
+                quiz_count: 4,
                 ts_ms: 1,
             },
             ReviewTelemetryEvent::InlineAsk {
@@ -959,15 +712,14 @@ mod tests {
         assert!(text.contains("\"kind\":\"quiz_completed\""));
 
         let redacted = summarize_telemetry_markdown(&log, true);
-        assert!(
-            redacted.contains("Guides: 1 built (9 grounded / 1 ungrounded claims, 90% grounded)")
-        );
-        assert!(redacted.contains("Inline asks: 1"));
-        assert!(redacted.contains("Block ratings: 1 helpful · 1 not helpful"));
-        assert!(redacted.contains("- chapter: 1 helpful · 0 not helpful"));
-        assert!(redacted.contains("Post-pass reveals: 1"));
-        assert!(redacted.contains("Quizzes: 1 completed, 3/4 correct (75%)"));
-        assert!(redacted.contains("PRs inspected: 0 (1 distinct)"));
+        assert!(redacted.contains("Guides: 1 built"), "{redacted}");
+        assert!(redacted.contains("9 grounded / 1 ungrounded claims, 90% grounded"), "{redacted}");
+        assert!(redacted.contains("Inline asks: 1"), "{redacted}");
+        assert!(redacted.contains("Block ratings: 1 helpful · 1 not helpful"), "{redacted}");
+        assert!(redacted.contains("- chapter: 1 helpful · 0 not helpful"), "{redacted}");
+        assert!(redacted.contains("Post-pass reveals: 1"), "{redacted}");
+        assert!(redacted.contains("Quizzes: 1 completed, 3/4 correct (75%)"), "{redacted}");
+        assert!(redacted.contains("PRs inspected: 0 (1 distinct)"), "{redacted}");
         for secret in ["SecretCorp", "internal-repo", "secret_module", "deadbeef"] {
             assert!(!redacted.contains(secret), "{secret} leaked");
         }

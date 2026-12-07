@@ -824,6 +824,16 @@ impl AppView {
                                 core.save_config(cx);
                             });
                         }
+                        PrReviewEvent::SetReviewTelemetryEnabled(enabled) => {
+                            let enabled = *enabled;
+                            this.change_config(
+                                |config| config.set_review_telemetry_enabled(enabled),
+                                cx,
+                            );
+                        }
+                        PrReviewEvent::ExportReviewStats => {
+                            this.export_review_stats(cx);
+                        }
                         PrReviewEvent::SetListScope { ignored_repos, recent_only } => {
                             this.core.update(cx, |core, cx| {
                                 core.config.pr_review_ignored_repos =

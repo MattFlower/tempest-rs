@@ -22,8 +22,9 @@ pub mod page;
 pub mod prompt;
 pub mod scope;
 
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
@@ -33,9 +34,12 @@ use crate::pr::understanding::{
     AgentContext, AgentInvocation, ReviewAgentKind, agent_invocation, extract_json_object,
     lenient_enum, lenient_usize, loose_key, strip_nulls,
 };
+use crate::review_stats::{
+    self, ChangeReviewCompletedEvent, ChangeReviewerStat, FocusedPassStat, ReviewSource,
+    ReviewTelemetryEvent,
+};
 use decide::{Assessed, Sources, assess, pair_by_text};
 use scope::ChangeScope;
-use std::collections::HashMap;
 
 pub const REPORT_SCHEMA_VERSION: u32 = 2;
 /// How long one reviewer may take.
@@ -582,6 +586,9 @@ pub struct Finding {
     /// The repository rule it breaks, when it quotes one that is there.
     pub rule: String,
     pub security: bool,
+    /// Whether this finding came from (or paired with) the focused pass.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub focused: bool,
     /// Who reported it.
     pub reviewers: Vec<String>,
     /// Both reviewers found it.
@@ -666,6 +673,8 @@ pub struct ReviewRequest<'a> {
     /// The id the report is saved under, from [`new_review_id`], for a
     /// caller that has to name the review before it is done.
     pub id: Option<&'a str>,
+    /// Where the review was started from (CLI, MCP, app), for opt-in statistics.
+    pub source: ReviewSource,
 }
 
 /// Two reviewers: the ones named, else Claude and Codex if both are
@@ -742,6 +751,36 @@ pub fn run_review(
     worktree: &Path,
     request: &ReviewRequest<'_>,
 ) -> Result<ReviewReport, String> {
+    let started = Instant::now();
+    let telemetry_enabled = context.config.review_telemetry_enabled();
+    match run_review_inner(context, paths, worktree, request, started, telemetry_enabled) {
+        Ok(report) => Ok(report),
+        Err(error) => {
+            if telemetry_enabled {
+                let _ = review_stats::append_telemetry(
+                    paths,
+                    &ReviewTelemetryEvent::ChangeReviewFailed {
+                        worktree: worktree.to_string_lossy().into_owned(),
+                        source: request.source,
+                        duration_ms: started.elapsed().as_millis() as u64,
+                        error_kind: review_stats::classify_error(&error),
+                        ts_ms: crate::time::now_ms(),
+                    },
+                );
+            }
+            Err(error)
+        }
+    }
+}
+
+fn run_review_inner(
+    context: &AgentContext<'_>,
+    paths: &Paths,
+    worktree: &Path,
+    request: &ReviewRequest<'_>,
+    started: Instant,
+    telemetry_enabled: bool,
+) -> Result<ReviewReport, String> {
     let git = context
         .resolver
         .resolve("git", context.config.git_path.as_deref())
@@ -749,6 +788,8 @@ pub fn run_review(
     let scope = ChangeScope::collect(worktree, &git, request.base)?;
     let agents = choose_reviewers(context, &request.reviewers)?;
     let has_request = request.request.is_some_and(|text| !text.trim().is_empty());
+    let request_truncated =
+        request.request.is_some_and(|text| text.trim().chars().count() > prompt::MAX_REQUEST_CHARS);
     let prompt = prompt::review_prompt(&scope, request.request);
     // The repository's root, wherever in it the review was asked for.
     let worktree: &Path = &scope.worktree;
@@ -767,35 +808,46 @@ pub fn run_review(
     // this finds most of them; Claude asked the same found none.
     let focused_for = agents.iter().rposition(|agent| *agent == ReviewAgentKind::Codex);
     let focused_prompt = focused_for.map(|_| prompt::focused_prompt(&scope));
-    let (replies, focused): (Vec<Result<RawReview, String>>, _) = std::thread::scope(|threads| {
-        let focused = focused_prompt.as_deref().map(|prompt| {
-            threads.spawn(move || {
-                context
-                    .run(ReviewAgentKind::Codex, worktree, prompt, REVIEW_TIMEOUT)
-                    .and_then(|printed| parse_focused(&printed))
-            })
-        });
-        let running: Vec<_> = invocations
-            .iter()
-            .map(|invocation| {
+    let reviewers_started = Instant::now();
+    let (replies, focused): (Vec<(Result<RawReview, String>, u64)>, _) =
+        std::thread::scope(|threads| {
+            let focused = focused_prompt.as_deref().map(|prompt| {
                 threads.spawn(move || {
-                    let invocation = invocation.as_ref().map_err(Clone::clone)?;
-                    let printed = runner.run(invocation, worktree, REVIEW_TIMEOUT)?;
-                    parse_review(&printed)
+                    let t0 = Instant::now();
+                    let res = context
+                        .run(ReviewAgentKind::Codex, worktree, prompt, REVIEW_TIMEOUT)
+                        .and_then(|printed| parse_focused(&printed));
+                    (res, t0.elapsed().as_millis() as u64)
                 })
-            })
-            .collect();
-        let replies = running
-            .into_iter()
-            .map(|thread| {
-                thread.join().unwrap_or_else(|_| Err("The reviewer's run panicked.".to_owned()))
-            })
-            .collect();
-        let focused = focused.map(|thread| {
-            thread.join().unwrap_or_else(|_| Err("The focused pass panicked.".to_owned()))
+            });
+            let running: Vec<_> = invocations
+                .iter()
+                .map(|invocation| {
+                    threads.spawn(move || {
+                        let t0 = Instant::now();
+                        let res = (|| {
+                            let invocation = invocation.as_ref().map_err(Clone::clone)?;
+                            let printed = runner.run(invocation, worktree, REVIEW_TIMEOUT)?;
+                            parse_review(&printed)
+                        })();
+                        (res, t0.elapsed().as_millis() as u64)
+                    })
+                })
+                .collect();
+            let replies = running
+                .into_iter()
+                .map(|thread| {
+                    thread
+                        .join()
+                        .unwrap_or_else(|_| (Err("The reviewer's run panicked.".to_owned()), 0))
+                })
+                .collect();
+            let focused = focused.map(|thread| {
+                thread.join().unwrap_or_else(|_| (Err("The focused pass panicked.".to_owned()), 0))
+            });
+            (replies, focused)
         });
-        (replies, focused)
-    });
+    let reviewers_duration_ms = reviewers_started.elapsed().as_millis() as u64;
 
     // One agent reviewing twice is still two reviewers, told apart by number.
     let names: Vec<String> = if agents[0] == agents[1] {
@@ -803,7 +855,7 @@ pub fn run_review(
     } else {
         agents.iter().map(|agent| agent.display_name().to_owned()).collect()
     };
-    if let [Err(first), Err(second)] = replies.as_slice() {
+    if let [(Err(first), _), (Err(second), _)] = replies.as_slice() {
         return Err(if first == second {
             format!("Neither reviewer finished: {first}")
         } else {
@@ -812,15 +864,16 @@ pub fn run_review(
     }
 
     let mut notes = Vec::new();
-    if request.request.is_some_and(|text| text.trim().chars().count() > prompt::MAX_REQUEST_CHARS) {
+    if request_truncated {
         notes.push(format!(
             "The request is longer than the reviewers are shown: they saw its first {} characters.",
             prompt::MAX_REQUEST_CHARS
         ));
     }
     let mut runs = Vec::new();
+    let mut reviewer_stats = Vec::new();
     let mut raw: Vec<Vec<RawFinding>> = Vec::new();
-    for (reply, name) in replies.into_iter().zip(&names) {
+    for ((reply, duration_ms), name) in replies.into_iter().zip(&names) {
         let (summary, findings, error) = match reply {
             Ok(review) => (review.summary.trim().to_owned(), review.findings, None),
             Err(error) => (String::new(), Vec::new(), Some(error)),
@@ -830,12 +883,21 @@ pub fn run_review(
                 "{name} did not finish, so this is one reviewer's review: nothing in it was found by both."
             ));
         }
+        reviewer_stats.push(ChangeReviewerStat {
+            agent: name.clone(),
+            reported: findings.len(),
+            duration_ms,
+            succeeded: error.is_none(),
+            error_kind: error.as_deref().map(review_stats::classify_error),
+        });
         runs.push(ReviewerRun { agent: name.clone(), summary, reported: findings.len(), error });
         raw.push(findings);
     }
     // What the focused pass found joins that reviewer's findings, so that
     // the other reviewer's can be paired with it.
-    let focused = focused_for.zip(focused).map(|(reviewer, reply)| {
+    let mut focused_duration_ms = 0u64;
+    let focused = focused_for.zip(focused).map(|(reviewer, (reply, duration_ms))| {
+        focused_duration_ms = duration_ms;
         let agent = ReviewAgentKind::Codex.display_name().to_owned();
         match reply {
             Ok(findings) => {
@@ -855,25 +917,32 @@ pub fn run_review(
 
     // Which findings are the same defect: asked of a model, checked in
     // `decide`, and worked out from the text when the model fails.
-    let pairs = if raw[0].is_empty() || raw[1].is_empty() {
-        Vec::new()
+    let pairing_started = Instant::now();
+    let (pairs, pairing_mode) = if raw[0].is_empty() || raw[1].is_empty() {
+        (Vec::new(), "skipped")
     } else if raw[0].len() > MAX_PAIRED || raw[1].len() > MAX_PAIRED {
         notes.push(format!(
             "A reviewer reported more than {MAX_PAIRED} findings, so the two reviewers' findings were matched by their wording. Fewer may be marked as found by both than should be."
         ));
-        pair_by_text(&raw[0], &raw[1])
+        (pair_by_text(&raw[0], &raw[1]), "text_fallback_cap")
     } else {
         let asked = context
             .run(agents[0], worktree, &prompt::pairing_prompt(&raw[0], &raw[1]), PAIRING_TIMEOUT)
             .and_then(|printed| parse_pairs(&printed));
-        asked.unwrap_or_else(|_| {
-            notes.push(
-                "The reviewers' findings were matched by their wording, because the step that compares them failed. Fewer may be marked as found by both than should be."
-                    .to_owned(),
-            );
-            pair_by_text(&raw[0], &raw[1])
-        })
+        match asked {
+            Ok(pairs) => (pairs, "model"),
+            Err(_) => {
+                notes.push(
+                    "The reviewers' findings were matched by their wording, because the step that compares them failed. Fewer may be marked as found by both than should be."
+                        .to_owned(),
+                );
+                (pair_by_text(&raw[0], &raw[1]), "text_fallback_error")
+            }
+        }
     };
+    let pairing_duration_ms =
+        if pairing_mode == "skipped" { 0 } else { pairing_started.elapsed().as_millis() as u64 };
+    let pairs_found = pairs.len();
 
     let mut sources = Sources::new(&scope);
     let mut assessed: Vec<Vec<Assessed>> = Vec::new();
@@ -889,13 +958,24 @@ pub fn run_review(
         findings.iter().filter(|finding| finding.tier == Tier::Fix).take(MAX_CHECKED).collect();
     let mut checks: HashMap<String, Check> = HashMap::new();
     let mut checker = None;
+    let mut check_duration_ms = 0u64;
+    let mut check_batches = 0usize;
+    let mut check_batch_failures = 0usize;
+    let mut reading_duration_ms = 0u64;
+    let mut reading_checked_count = 0usize;
+    let mut reading_batch_failures = 0usize;
+    let mut harm_duration_ms = 0u64;
     if !to_check.is_empty() {
         let agent = choose_checker(context, &agents);
         let prompts: Vec<String> = to_check
             .chunks(CHECK_BATCH)
             .map(|batch| prompt::check_prompt(&scope, request.request, batch))
             .collect();
+        check_batches = prompts.len();
+        let check_started = Instant::now();
         let answers = ask_checker(context, agent, worktree, &prompts, parse_checks);
+        check_duration_ms = check_started.elapsed().as_millis() as u64;
+        check_batch_failures = answers.iter().filter(|a| a.is_err()).count();
         for (id, mut check) in answers.into_iter().flatten().flatten() {
             check.quote_found = check.intent != Intent::None
                 && sources.has_quote(&check.source, &check.quote, request.request);
@@ -917,12 +997,18 @@ pub fn run_review(
             .copied()
             .filter(|finding| checks.get(&finding.id).is_some_and(decide::would_be_fixed))
             .collect();
+        reading_checked_count = to_read.len();
         let prompts: Vec<String> = to_read
             .chunks(CHECK_BATCH)
             .map(|batch| prompt::reading_prompt(&scope, request.request, batch))
             .collect();
+        let reading_started = Instant::now();
         let answers = ask_checker(context, agent, worktree, &prompts, parse_readings);
+        if !prompts.is_empty() {
+            reading_duration_ms = reading_started.elapsed().as_millis() as u64;
+        }
         let unread = answers.iter().filter(|answer| answer.is_err()).count();
+        reading_batch_failures = unread;
         for answer in answers.into_iter().flatten().flatten() {
             let Some(check) = checks.get_mut(&answer.key.trim().to_uppercase()) else {
                 continue;
@@ -956,7 +1042,11 @@ pub fn run_review(
             .collect();
         let prompts: Vec<String> =
             to_weigh.chunks(CHECK_BATCH).map(|batch| prompt::harm_prompt(&scope, batch)).collect();
+        let harm_started = Instant::now();
         let answers = ask_checker(context, agent, worktree, &prompts, parse_harms);
+        if !prompts.is_empty() {
+            harm_duration_ms = harm_started.elapsed().as_millis() as u64;
+        }
         for answer in answers.into_iter().flatten().flatten() {
             if let Some(check) = checks.get_mut(&answer.key.trim().to_uppercase()) {
                 check.harm = answer.harm;
@@ -964,6 +1054,7 @@ pub fn run_review(
             }
         }
     }
+    let checked_count = checks.len();
     let unchecked = decide::settle(&mut findings, checks);
     if unchecked > 0 {
         notes.push(format!(
@@ -1003,6 +1094,179 @@ pub fn run_review(
         notes,
     };
     save_report(paths, &report)?;
+
+    if telemetry_enabled {
+        let mut withheld_by_reason = BTreeMap::new();
+        for (reason, count) in report.withheld_counts() {
+            let key = serde_json::to_value(reason)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or_else(|| reason.label().to_owned());
+            withheld_by_reason.insert(key, count);
+        }
+        let mut severity_shown = BTreeMap::new();
+        let mut consequence_shown = BTreeMap::new();
+        let mut fix_count = 0usize;
+        let mut ask_count = 0usize;
+        let mut withheld_count = 0usize;
+        let mut fix_corroborated = 0usize;
+        let mut ask_corroborated = 0usize;
+        let mut reading_open_count = 0usize;
+        let mut harm_serious_count = 0usize;
+        let mut harm_limited_count = 0usize;
+        let mut harm_unrated_count = 0usize;
+        let mut quote_total = 0usize;
+        let mut quote_found_count = 0usize;
+        let mut passage_total = 0usize;
+        let mut passage_found_count = 0usize;
+        let mut ask_stated_intent = 0usize;
+        let mut ask_open_reading = 0usize;
+        let mut ask_new_path = 0usize;
+        let mut security_shown = 0usize;
+        let mut grounded_shown = 0usize;
+        let mut ungrounded_shown = 0usize;
+        let mut focused_fix = 0usize;
+        let mut focused_ask = 0usize;
+        let mut focused_withheld = 0usize;
+
+        for finding in &report.findings {
+            match finding.tier {
+                Tier::Fix => {
+                    fix_count += 1;
+                    if finding.corroborated {
+                        fix_corroborated += 1;
+                    }
+                    if finding.focused {
+                        focused_fix += 1;
+                    }
+                }
+                Tier::Ask => {
+                    ask_count += 1;
+                    if finding.corroborated {
+                        ask_corroborated += 1;
+                    }
+                    if finding.focused {
+                        focused_ask += 1;
+                    }
+                    if let Some(check) = &finding.check {
+                        if check.intent == Intent::Stated {
+                            ask_stated_intent += 1;
+                        } else if check.cause == Cause::NewPath {
+                            ask_new_path += 1;
+                        } else if check.reading == Reading::Open {
+                            ask_open_reading += 1;
+                        }
+                        match check.harm {
+                            Harm::Serious => harm_serious_count += 1,
+                            Harm::Limited => harm_limited_count += 1,
+                            Harm::Unrated => harm_unrated_count += 1,
+                        }
+                    }
+                }
+                Tier::Withheld => {
+                    withheld_count += 1;
+                    if finding.focused {
+                        focused_withheld += 1;
+                    }
+                }
+            }
+            if let Some(check) = &finding.check {
+                if check.intent != Intent::None {
+                    quote_total += 1;
+                    if check.quote_found {
+                        quote_found_count += 1;
+                    }
+                }
+                if check.reading == Reading::Open {
+                    reading_open_count += 1;
+                    passage_total += 1;
+                    if check.passage_found {
+                        passage_found_count += 1;
+                    }
+                }
+            }
+            if finding.tier != Tier::Withheld {
+                *severity_shown.entry(finding.severity.as_str().to_owned()).or_default() += 1;
+                *consequence_shown.entry(finding.consequence.as_str().to_owned()).or_default() += 1;
+                if finding.security {
+                    security_shown += 1;
+                }
+                if finding.grounded {
+                    grounded_shown += 1;
+                } else {
+                    ungrounded_shown += 1;
+                }
+            }
+        }
+
+        let focused_stat = report.focused.as_ref().map(|run| FocusedPassStat {
+            agent: run.agent.clone(),
+            reported: run.reported,
+            duration_ms: focused_duration_ms,
+            succeeded: run.error.is_none(),
+            error_kind: run.error.as_deref().map(review_stats::classify_error),
+            reaching_fix: focused_fix,
+            reaching_ask: focused_ask,
+            withheld: focused_withheld,
+        });
+
+        let event =
+            ReviewTelemetryEvent::ChangeReviewCompleted(Box::new(ChangeReviewCompletedEvent {
+                review_id: report.id.clone(),
+                worktree: report.worktree.clone(),
+                base: report.base.clone(),
+                head: report.head.clone(),
+                source: request.source,
+                has_request,
+                request_truncated,
+                files_changed: report.files_changed,
+                additions: report.additions,
+                deletions: report.deletions,
+                untracked_files: scope.untracked.len(),
+                total_duration_ms: started.elapsed().as_millis() as u64,
+                reviewers_duration_ms,
+                pairing_duration_ms,
+                check_duration_ms,
+                reading_duration_ms,
+                harm_duration_ms,
+                reviewers: reviewer_stats,
+                focused: focused_stat,
+                pairing_mode: pairing_mode.to_owned(),
+                pairs_found,
+                checker_agent: report.checker.clone(),
+                fix_count,
+                ask_count,
+                withheld_count,
+                fix_corroborated,
+                ask_corroborated,
+                fix_unchecked: unchecked,
+                checked_count,
+                check_batches,
+                check_batch_failures,
+                reading_checked_count,
+                reading_open_count,
+                reading_batch_failures,
+                harm_serious_count,
+                harm_limited_count,
+                harm_unrated_count,
+                quote_total,
+                quote_found_count,
+                passage_total,
+                passage_found_count,
+                ask_stated_intent,
+                ask_open_reading,
+                ask_new_path,
+                withheld_by_reason,
+                severity_shown,
+                consequence_shown,
+                security_shown,
+                grounded_shown,
+                ungrounded_shown,
+                ts_ms: report.created_at_ms,
+            }));
+        let _ = review_stats::append_telemetry(paths, &event);
+    }
+
     Ok(report)
 }
 

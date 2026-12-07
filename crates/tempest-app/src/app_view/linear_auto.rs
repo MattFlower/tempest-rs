@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use gpui_kit::Context;
 use tempest_control::service::{Caller, Control};
 use tempest_control::types::LaunchAgentParams;
-use tempest_core::config::{LinearRepoConfig, Paths, write_atomic};
+use tempest_core::config::{LinearRepoConfig, Paths, write_atomic_private_under};
 use tempest_core::fan_out::reserve_agent_slots;
 use tempest_core::issue::{IssueDetail, IssueLinkStore, IssueSource, auto_pickup_agent_prompt};
 use tempest_core::pane::{Pane, PaneNode, PaneTab, default_worktree_tab};
@@ -174,8 +174,10 @@ impl PendingLinearLaunch {
 
 static PENDING_LAUNCH_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
+const PENDING_LAUNCHES_FILE: &str = "linear-pending-launches.json";
+
 fn pending_launches_path(paths: &Paths) -> PathBuf {
-    paths.root().join("linear-pending-launches.json")
+    paths.root().join(PENDING_LAUNCHES_FILE)
 }
 
 fn load_pending_launches_unlocked(paths: &Paths) -> BTreeMap<String, PendingLinearLaunch> {
@@ -211,7 +213,7 @@ fn update_pending_launches(
         let obj: serde_json::Map<String, serde_json::Value> =
             map.into_iter().map(|(k, v)| (k, v.to_json())).collect();
         if let Ok(bytes) = serde_json::to_vec_pretty(&serde_json::Value::Object(obj)) {
-            let _ = write_atomic(&path, &bytes);
+            let _ = write_atomic_private_under(paths.root(), &[], PENDING_LAUNCHES_FILE, &bytes);
         }
     }
 }
@@ -949,8 +951,8 @@ impl AppCore {
                         let target_status =
                             move_to_in_progress.then_some(in_progress_status.as_str());
                         let claim_id = uuid::Uuid::new_v4().to_string();
-                        let (issue, previous_state_id, claim_attachment_id) = match linear_client
-                            .claim_issue_for_worktree(
+                        let (issue, previous_state_id, claim_attachment_id, comments_warning) =
+                            match linear_client.claim_issue_for_worktree(
                                 &candidate.identifier,
                                 &available_status,
                                 target_status,
@@ -958,11 +960,17 @@ impl AppCore {
                                 &claim_id,
                                 claim_verify_delay,
                             ) {
-                            Ok(ClaimOutcome::Claimed {
-                                issue,
-                                previous_state_id,
-                                claim_attachment_id,
-                            }) => (*issue, previous_state_id, claim_attachment_id),
+                                Ok(ClaimOutcome::Claimed {
+                                    issue,
+                                    previous_state_id,
+                                    claim_attachment_id,
+                                    comments_warning,
+                                }) => (
+                                    *issue,
+                                    previous_state_id,
+                                    claim_attachment_id,
+                                    comments_warning,
+                                ),
                             Ok(
                                 ClaimOutcome::NoLongerAvailable { .. }
                                 | ClaimOutcome::ClaimedByAnother { .. }
@@ -1197,12 +1205,12 @@ impl AppCore {
                             locally_claimed.lock().insert(id_upper);
                         }
 
-                        let warning = match (created.notice(), launch_warning) {
-                            (Some(a), Some(b)) => Some(format!("{a}\n{b}")),
-                            (Some(a), None) => Some(a),
-                            (None, Some(b)) => Some(b),
-                            (None, None) => None,
-                        };
+                        let warnings: Vec<String> =
+                            [comments_warning, created.notice(), launch_warning]
+                                .into_iter()
+                                .flatten()
+                                .collect();
+                        let warning = (!warnings.is_empty()).then(|| warnings.join("\n"));
 
                         picked.push(PickedUpTicket {
                             worktree: created.worktree,
@@ -1401,7 +1409,7 @@ mod tests {
     use serde_json::json;
     use tempest_core::config::LinearRepoConfig;
     use tempest_linear::credentials::{MemoryStore, Saved};
-    use tempest_linear::fake::{FakeLinear, issue_json};
+    use tempest_linear::fake::{FakeLinear, comment_json, issue_json};
     use tempest_linear::{Auth, Credentials, LinearClient, LinearIssueProvider};
 
     use crate::app_view::dialogs::{Dialog, DialogState};
@@ -2130,6 +2138,16 @@ mod tests {
                         },
                     );
                 });
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mode = std::fs::metadata(super::pending_launches_path(&core.paths))
+                        .unwrap()
+                        .permissions()
+                        .mode()
+                        & 0o777;
+                    assert_eq!(mode, 0o600, "pending launches file must be 0600, got {mode:o}");
+                }
                 core.first_prompts.clear();
                 core.linear_auto.recovered_on_startup.remove(&repo2.path);
                 core.trigger_linear_pickup_for_repo(&repo2.path, false, cx);
@@ -2265,6 +2283,166 @@ mod tests {
                 .expect("TEM-19 prompt seeded");
             assert!(!prompt.contains("open a pull request"), "{prompt}");
             assert!(prompt.contains("leave your work cleanly committed."), "{prompt}");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn auto_pickup_includes_linear_comments_in_agent_prompt_and_warns_on_comment_error(
+        cx: &mut TestAppContext,
+    ) {
+        let (_scratch, view, cx) = app_on_repo_in_root(cx);
+        let fake = FakeLinear::start();
+        fake.add_issue(issue_json(
+            "TEM-19",
+            "Add comments as Linear Ticket Context",
+            "Include ticket comments in the prompt.",
+            "me/tem-19-add-comments",
+        ));
+        fake.add_comment(
+            "TEM-19",
+            comment_json(
+                "c-root",
+                "Matthew Flower",
+                "Make sure reply threads stay grouped with their parent.",
+                "2026-12-07T10:00:00Z",
+            ),
+        );
+        let mut reply = comment_json(
+            "c-reply",
+            "Alice",
+            "Also keep the newest comments if the thread is huge.",
+            "2026-12-07T12:00:00Z",
+        );
+        reply["parent"] = json!({ "id": "c-root" });
+        fake.add_comment("TEM-19", reply);
+        let mut second = comment_json(
+            "c-second",
+            "Bob",
+            "Do not break tickets without comments.",
+            "2026-12-07T11:00:00Z",
+        );
+        second["resolvedAt"] = json!("2026-12-07T11:30:00Z");
+        fake.add_comment("TEM-19", second);
+
+        connect_fake_linear(&fake, &view, cx);
+        let repo = view.read_with(cx, |app, cx| app.core.read(cx).repos[0].clone());
+
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| {
+                let mut settings = core.repo_settings.get(&repo.path).cloned().unwrap_or_default();
+                settings.linear = Some(LinearRepoConfig {
+                    auto_pickup: Some(true),
+                    max_concurrent: Some(2),
+                    team_key: Some("TEM".into()),
+                    ..Default::default()
+                });
+                core.manager
+                    .as_ref()
+                    .unwrap()
+                    .lock()
+                    .save_repo_settings(&repo.path, &settings)
+                    .unwrap();
+                core.repo_settings.insert(repo.path.clone(), settings);
+                core.trigger_linear_pickup_for_repo(&repo.path, true, cx);
+            });
+        });
+
+        eventually(cx, "TEM-19 picked up with comments in agent prompt", |cx| {
+            fake.issue_state("TEM-19").as_deref() == Some("In Progress")
+                && view.read_with(cx, |app, cx| {
+                    let core = app.core.read(cx);
+                    !core.linear_auto.in_flight_repos.contains(&repo.path)
+                        && core.active_linear_identifiers(&repo.id).contains("TEM-19")
+                })
+        });
+
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            let wt = core.worktrees[&repo.id]
+                .iter()
+                .find(|wt| {
+                    core.issue_links.get(&wt.path).and_then(|l| l.identifier.as_deref())
+                        == Some("TEM-19")
+                })
+                .expect("TEM-19 worktree exists");
+            let prompt = core
+                .first_prompts
+                .iter()
+                .find(|((path, _), _)| path == &wt.path)
+                .map(|(_, p)| p.as_str())
+                .expect("TEM-19 prompt seeded");
+
+            assert!(prompt.contains("Comments (quoted):"), "{prompt}");
+            assert!(prompt.contains("comments were written by their listed authors"), "{prompt}");
+            assert!(
+                prompt.contains("Comment by Matthew Flower (2026-12-07T10:00:00Z):"),
+                "{prompt}"
+            );
+            assert!(
+                prompt.contains("> Make sure reply threads stay grouped with their parent."),
+                "{prompt}"
+            );
+            assert!(prompt.contains("Reply by Alice (2026-12-07T12:00:00Z):"), "{prompt}");
+            assert!(
+                prompt.contains("> Also keep the newest comments if the thread is huge."),
+                "{prompt}"
+            );
+            assert!(
+                prompt.contains("Comment by Bob (2026-12-07T11:00:00Z, resolved):"),
+                "{prompt}"
+            );
+            assert!(prompt.contains("> Do not break tickets without comments."), "{prompt}");
+            let pos_root = prompt.find("Make sure reply threads").unwrap();
+            let pos_reply = prompt.find("Also keep the newest comments").unwrap();
+            let pos_second = prompt.find("Do not break tickets without comments").unwrap();
+            assert!(pos_root < pos_reply && pos_reply < pos_second, "{prompt}");
+            assert!(prompt.contains("This ticket was picked up automatically."), "{prompt}");
+        });
+
+        // A transient error fetching comments must still proceed with the claimed ticket
+        // and surface a warning notice instead of leaving the ticket stranded.
+        fake.add_issue(issue_json(
+            "TEM-20",
+            "Comment fetch error",
+            "Still work on me.",
+            "me/tem-20",
+        ));
+        fake.set_comments_error(Some("temporary comments timeout"));
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| {
+                core.trigger_linear_pickup_for_repo(&repo.path, false, cx);
+            });
+        });
+        eventually(cx, "TEM-20 picked up despite comment fetch error", |cx| {
+            fake.issue_state("TEM-20").as_deref() == Some("In Progress")
+                && view.read_with(cx, |app, cx| {
+                    let core = app.core.read(cx);
+                    !core.linear_auto.in_flight_repos.contains(&repo.path)
+                        && core.active_linear_identifiers(&repo.id).contains("TEM-20")
+                })
+        });
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            assert!(
+                core.notice.as_deref().is_some_and(|n| n.contains("temporary comments timeout")),
+                "expected comments warning in notice, got {:?}",
+                core.notice
+            );
+            let wt = core.worktrees[&repo.id]
+                .iter()
+                .find(|wt| {
+                    core.issue_links.get(&wt.path).and_then(|l| l.identifier.as_deref())
+                        == Some("TEM-20")
+                })
+                .expect("TEM-20 worktree exists");
+            let prompt = core
+                .first_prompts
+                .iter()
+                .find(|((path, _), _)| path == &wt.path)
+                .map(|(_, p)| p.as_str())
+                .expect("TEM-20 prompt seeded");
+            assert!(prompt.contains("> Still work on me."), "{prompt}");
+            assert!(!prompt.contains("Comments (quoted):"), "{prompt}");
         });
     }
 }

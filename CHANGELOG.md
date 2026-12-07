@@ -13,6 +13,18 @@ here. `PORTING.md` has the full account of what was carried over and how.
 
 ### Added
 
+### Fixed
+
+- Building or updating a reading guide in PR Review (**Build Guide**, **Rebuild Guide**, or **Update for new commits**) now keeps running in the background when you switch to another pull request. Before, clicking away lost the in-progress state and dropped the finished guide if you returned before it finished. Pull requests with a guide build in progress now show a `✦ Building…` badge in the sidebar, keep showing progress if you return to them, notify you when they finish or fail in the background, and let you build guides for multiple pull requests at once.
+
+### Changed
+
+### Removed
+
+## [0.40.0] - 2026-12-07
+
+### Added
+
 - **Browse past and in-progress Change Reviews per worktree, with point-in-time file previews and live progress in the Session panel.** Click the **Change Reviews** icon in the activity bar — or run **Change Reviews** from the command palette — to inspect every change review that ran for a worktree (whether started by an agent over MCP, `tempest review`, or **Review Changes** in the app). Each review shows who invoked it, the request given to the reviewers, reviewer outcomes, and all findings filterable across **Shown**, **Fix**, **Ask first**, **Withheld**, and **All**. Clicking any finding's file link (or a checker's file citation) opens an inline syntax-highlighted preview of that file as it existed at the exact time the review ran — including uncommitted working-tree edits captured when the review started, with a **File** / **Diff** toggle and an **Open Live** button to jump to the current file in the editor (older reviews fall back to the recorded commit). While a change review is running from any source, the right-hand **Session** panel shows a live progress card with elapsed time, pipeline stage indicator (**Diff**, **Review**, **Pair**, **Check**), progress bar, and per-reviewer status; clicking it opens the **Change Reviews** screen directly.
 - **Ask automatically picked-up Linear agents to open a pull request.** Under **Repository Settings… → Linear**, turning on **Automatically pick up available Linear tickets** now offers **Ask the agent to open a pull request when done** (`linear.requestPr` in `repo-settings.json`, off by default). When turned on, the agent launched for each picked-up ticket is instructed to push its branch and open a pull request with `Closes <TICKET-ID>` in the description once its changes are verified and committed, and the repository's summary in **Settings → Linear** shows `Requests PR`.
 - **Linear ticket comments are included in the agent prompt.** When Tempest builds an agent prompt for a Linear issue — through automatic ticket pickup, **New Worktree → From Linear**, or `tempest worktree create --from-issue` / the `create_worktree` MCP tool (when no custom prompt is provided) — it now fetches the issue's comments (including any quoted passage on inline comments) and includes them as quoted context in chronological order (with threaded replies grouped under their parent comment and bounded so very long threads keep the most recent discussion).
@@ -22,15 +34,13 @@ here. `PORTING.md` has the full account of what was carried over and how.
 
 ### Fixed
 
-- Building or updating a reading guide in PR Review (**Build Guide**, **Rebuild Guide**, or **Update for new commits**) now keeps running in the background when you switch to another pull request. Before, clicking away lost the in-progress state and dropped the finished guide if you returned before it finished. Pull requests with a guide build in progress now show a `✦ Building…` badge in the sidebar, keep showing progress if you return to them, notify you when they finish or fail in the background, and let you build guides for multiple pull requests at once.
+- **Pull request discovery and Auto-fix now run continuously in the background.** Before, Tempest only noticed pull requests opened by an agent or on a worktree's branch while that worktree was selected with the Session panel open, so new pull requests in unfocused worktrees (or when the Session panel was closed) were not detected or watched until you switched to that session. Tempest now checks all worktrees' agent transcripts and repository branches in the background, applies your **Settings → Agents → New pull requests** defaults (such as **Auto-fix**, **Merge when ready**, and **Auto-archive on merge or close**) immediately without waiting for focus, fetches review feedback right away when Auto-fix turns on automatically, resolves running agents even in worktrees you have not clicked yet, and checks watched pull requests in the background every 30 seconds instead of every two minutes.
 - Antigravity tabs now stay marked as working while background tasks, workflows, or subagents are still running after the main session yields to wait for them, and child subagent hook events no longer overwrite the main session or prematurely mark the tab done. Before, an Antigravity tab could switch to done and trigger completion notifications while its subprocesses were still working.
 
 ### Changed
 
 - **The Session panel now has an Instructions section above Changes for linked tickets and plan files.** Linear and GitHub issues linked to a worktree move out of **Changes** into **Instructions** directly above it, alongside links to any plan files written for the session (Claude plans under `~/.claude/plans`, Antigravity plan artifacts, and plan Markdown files edited in the session). Click a plan file to open it in the Markdown viewer, or use its **…** menu to **Open in editor** or **Copy path**.
 - The **Environment** and **Context** sections in the Session panel now start collapsed, and **Context** shows only the percentage of context in use beside its heading until expanded.
-
-### Removed
 
 ## [0.39.0] - 2026-12-07
 

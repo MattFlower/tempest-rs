@@ -180,6 +180,27 @@ impl Service {
         build(request, path, acc, plans, self.artifact_file.as_ref())
     }
 
+    /// Pull request URLs recorded in a session's transcript, together with
+    /// whether the read reached the end of the transcript (`true` when caught
+    /// up to EOF; `false` when the transcript was missing, unreadable, or hit
+    /// the per-read budget and needs another pass).
+    pub fn pull_requests_checked(
+        &mut self,
+        aggregator: &Aggregator,
+        request: &Request,
+    ) -> (Vec<PullRequest>, bool) {
+        let Some((kind, path)) = self.transcript_for(request) else {
+            return (Vec::new(), false);
+        };
+        let Some(key) = self.parse(aggregator, kind, &path) else {
+            return (Vec::new(), false);
+        };
+        let Some(entry) = self.cache.get(&key) else {
+            return (Vec::new(), false);
+        };
+        (entry.acc.pull_requests.values().cloned().collect(), entry.caught_up)
+    }
+
     /// A file as it was before the session touched it: from Claude's own
     /// backup, else by undoing the session's edits, else the last commit.
     pub fn file_baseline(

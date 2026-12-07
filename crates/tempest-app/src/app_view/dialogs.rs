@@ -5922,6 +5922,7 @@ impl AppCore {
         if let Some(issue) = self.issue_links.remove(old_path) {
             self.issue_links.insert(new_path.to_owned(), issue);
         }
+        self.rename_pr_watch_worktree(old_path, new_path, cx);
         if self.moved_worktrees.rename_local(old_path, new_path) {
             self.save_moved_worktrees(cx);
         }
@@ -6843,6 +6844,7 @@ impl AppCore {
         self.forget_run_pane(path, cx);
         self.on_worktree_forgotten_forwards(path, cx);
         self.stop_pr_monitor(path, cx);
+        self.forget_pr_worktree_state(path);
         self.sidebar_info.remove(path);
         self.issue_links.remove(path);
         if self.moved_worktrees.remove(path) {
@@ -6896,6 +6898,7 @@ impl AppCore {
         self.forget_run_pane(path, cx);
         self.on_worktree_forgotten_forwards(path, cx);
         self.stop_pr_monitor(path, cx);
+        self.forget_pr_worktree_state(path);
         self.sidebar_info.remove(path);
         self.issue_links.remove(path);
         if self.moved_worktrees.remove(path) {

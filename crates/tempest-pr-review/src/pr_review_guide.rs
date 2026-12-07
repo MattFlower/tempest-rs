@@ -14,7 +14,8 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::{Disableable as _, Icon, Sizable};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, FontWeight, Hsla, Image, ObjectFit, SharedString, Window, div, img, px,
+    AnyElement, App, FontWeight, Hsla, Image, ObjectFit, ScrollHandle, SharedString, Window, div,
+    img, px,
 };
 use tempest_core::pr::understanding::{
     AnchoredNote, AttentionLevel, ClaimProvenance, CritiqueFinding, CritiqueSeverity, GuideChapter,
@@ -75,12 +76,94 @@ pub type Rate = Rc<dyn Fn(String, bool, &mut Window, &mut App)>;
 pub type SetDepth = Rc<dyn Fn(BriefDepth, &mut Window, &mut App)>;
 /// Open a Mermaid diagram: `title`, `mermaid`.
 pub type OpenDiagram = Rc<dyn Fn(String, String, &mut Window, &mut App)>;
+/// Set the inline Mermaid diagram zoom mode.
+pub type SetDiagramZoom = Rc<dyn Fn(DiagramZoom, &mut Window, &mut App)>;
 /// A post-pass tab was chosen.
 pub type SelectTab = Rc<dyn Fn(PostPassTab, &mut Window, &mut App)>;
 /// A quiz option was chosen: `question_id`, `option_idx`.
 pub type AnswerQuiz = Rc<dyn Fn(String, usize, &mut Window, &mut App)>;
 /// Something was asked of one critique finding.
 pub type CritiqueAction = Rc<dyn Fn(CritiqueFinding, &mut Window, &mut App)>;
+
+/// Inline zoom mode for the orientation brief's Mermaid diagram.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DiagramZoom {
+    /// Fit inside the card's width and viewport height.
+    Fit,
+    /// Explicit scale factor relative to the diagram's natural logical size (`1.0` = 100%).
+    Scale(f32),
+}
+
+impl Default for DiagramZoom {
+    fn default() -> Self {
+        Self::Scale(1.)
+    }
+}
+
+impl DiagramZoom {
+    pub const STEPS: &'static [f32] = &[0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0];
+    pub const MIN_SCALE: f32 = 0.25;
+    pub const MAX_SCALE: f32 = 3.0;
+
+    /// Next larger zoom step, using the measured `fitted_scale` when in [`Self::Fit`]
+    /// so zooming in from Fit always enlarges what is currently on screen.
+    pub fn step_in_from(self, fitted_scale: Option<f32>) -> Option<Self> {
+        let current = match self {
+            Self::Scale(s) => s,
+            Self::Fit => fitted_scale.unwrap_or(1.0),
+        };
+        Self::STEPS.iter().copied().find(|&step| step > current + 0.01).map(Self::Scale)
+    }
+
+    /// Next smaller zoom step, using the measured `fitted_scale` when in [`Self::Fit`]
+    /// so zooming out from Fit never enlarges a fitted diagram.
+    pub fn step_out_from(self, fitted_scale: Option<f32>) -> Option<Self> {
+        let current = match self {
+            Self::Scale(s) => s,
+            Self::Fit => fitted_scale?,
+        };
+        Self::STEPS.iter().rev().copied().find(|&step| step < current - 0.01).map(Self::Scale)
+    }
+
+    pub fn label(self) -> String {
+        match self {
+            Self::Fit => "Fit".to_owned(),
+            Self::Scale(s) => format!("{}%", (s * 100.).round() as u32),
+        }
+    }
+}
+
+/// Minimum and maximum inline viewport heights (excluding padding) for compact
+/// and expanded states. Generous defaults keep diagrams legible from the start.
+const DIAGRAM_COMPACT_MIN_H: f32 = 160.;
+const DIAGRAM_COMPACT_MAX_H: f32 = 560.;
+const DIAGRAM_EXPANDED_MIN_H: f32 = 240.;
+const DIAGRAM_EXPANDED_MAX_H: f32 = 1100.;
+const DIAGRAM_VIEWPORT_PADDING: f32 = 24.;
+
+fn diagram_content_height(natural_height: f32, zoom: DiagramZoom) -> f32 {
+    match zoom {
+        DiagramZoom::Fit => natural_height,
+        DiagramZoom::Scale(scale) => (natural_height * scale).max(1.),
+    }
+}
+
+fn diagram_viewport_height(natural_height: f32, zoom: DiagramZoom, expanded: bool) -> f32 {
+    let content_h = diagram_content_height(natural_height, zoom);
+    if expanded && !matches!(zoom, DiagramZoom::Fit) {
+        content_h.clamp(DIAGRAM_EXPANDED_MIN_H, DIAGRAM_EXPANDED_MAX_H)
+    } else {
+        content_h.clamp(DIAGRAM_COMPACT_MIN_H, DIAGRAM_COMPACT_MAX_H)
+    }
+}
+
+/// Current inline rendering and viewport state for the guide's Mermaid diagram.
+pub struct DiagramViewState<'a> {
+    pub render: &'a InlineDiagram,
+    pub expanded: bool,
+    pub zoom: DiagramZoom,
+    pub scroll: &'a ScrollHandle,
+}
 
 /// Inline rasterization state for the orientation brief's Mermaid diagram.
 #[derive(Clone, Default)]
@@ -105,6 +188,8 @@ pub struct BriefCallbacks {
     pub on_rate: Rate,
     /// Toggle between compact and expanded inline diagram height.
     pub on_toggle_diagram_expand: Action,
+    /// Change the inline diagram zoom mode.
+    pub on_set_diagram_zoom: SetDiagramZoom,
     /// Pop out to a browser tab: `title`, `mermaid`.
     pub on_open_diagram: OpenDiagram,
 }
@@ -524,10 +609,15 @@ pub fn render_orientation_brief(
     current_head_oid: &str,
     depth: BriefDepth,
     mostly_familiar: bool,
-    diagram_render: &InlineDiagram,
-    diagram_expanded: bool,
+    diagram: DiagramViewState<'_>,
     callbacks: &BriefCallbacks,
 ) -> AnyElement {
+    let DiagramViewState {
+        render: diagram_render,
+        expanded: diagram_expanded,
+        zoom: diagram_zoom,
+        scroll: diagram_scroll,
+    } = diagram;
     let orientation = &guide.orientation;
     let mut brief = div()
         .id("guide-brief")
@@ -755,17 +845,94 @@ pub fn render_orientation_brief(
     if let Some(diagram) = &guide.diagram {
         let on_open = callbacks.on_open_diagram.clone();
         let on_toggle_expand = callbacks.on_toggle_diagram_expand.clone();
+        let on_set_zoom = callbacks.on_set_diagram_zoom.clone();
         let title = if diagram.caption.trim().is_empty() {
             format!("PR #{} diagram", guide.number)
         } else {
             diagram.caption.clone()
         };
         let mermaid = diagram.mermaid.clone();
-        let can_expand =
-            matches!(diagram_render, InlineDiagram::Ready { height, .. } if *height > 420.);
+        let diagram_ready = matches!(diagram_render, InlineDiagram::Ready { .. });
+        let can_expand = !matches!(diagram_zoom, DiagramZoom::Fit)
+            && matches!(
+                diagram_render,
+                InlineDiagram::Ready { height, .. }
+                    if diagram_expanded
+                        || diagram_content_height(*height, diagram_zoom) > DIAGRAM_COMPACT_MAX_H
+            );
 
-        let mut header =
-            div().flex().items_center().gap_2().child(heading("DIAGRAM")).child(div().flex_1());
+        let mut header = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1p5()
+            .child(heading("DIAGRAM"))
+            .child(div().flex_1());
+        if diagram_ready {
+            let fitted_scale = match diagram_render {
+                InlineDiagram::Ready { width, height, .. }
+                    if matches!(diagram_zoom, DiagramZoom::Fit) =>
+                {
+                    let bounds = diagram_scroll.bounds();
+                    let bw = f32::from(bounds.size.width);
+                    let bh = f32::from(bounds.size.height);
+                    if bw > 1. && bh > 1. && *width > 0. && *height > 0. {
+                        let avail_w = (bw - DIAGRAM_VIEWPORT_PADDING).max(1.);
+                        let avail_h = (bh - DIAGRAM_VIEWPORT_PADDING).max(1.);
+                        Some((avail_w / *width).min(avail_h / *height).min(1.))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            let next_out = diagram_zoom.step_out_from(fitted_scale);
+            let next_in = diagram_zoom.step_in_from(fitted_scale);
+            let is_fit = matches!(diagram_zoom, DiagramZoom::Fit);
+            let out_cb = on_set_zoom.clone();
+            let reset_cb = on_set_zoom.clone();
+            let in_cb = on_set_zoom.clone();
+            let fit_cb = on_set_zoom;
+            let next_fit = if is_fit { DiagramZoom::Scale(1.) } else { DiagramZoom::Fit };
+
+            let zoom_out_btn = button("guide-diagram-zoom-out", "−")
+                .px_1p5()
+                .tooltip(text_tooltip("Zoom out"))
+                .when(next_out.is_none(), |el| el.opacity(0.4).cursor_default())
+                .when_some(next_out, |el, target| {
+                    el.on_click(move |_, window, cx| out_cb(target, window, cx))
+                });
+            let zoom_reset_btn = button("guide-diagram-zoom-reset", diagram_zoom.label())
+                .px_2()
+                .text_size(px(11.))
+                .tooltip(text_tooltip("Reset zoom to 100%"))
+                .on_click(move |_, window, cx| reset_cb(DiagramZoom::Scale(1.), window, cx));
+            let zoom_in_btn = button("guide-diagram-zoom-in", "+")
+                .px_1p5()
+                .tooltip(text_tooltip("Zoom in"))
+                .when(next_in.is_none(), |el| el.opacity(0.4).cursor_default())
+                .when_some(next_in, |el, target| {
+                    el.on_click(move |_, window, cx| in_cb(target, window, cx))
+                });
+            let zoom_fit_btn = button("guide-diagram-zoom-fit", "Fit")
+                .tooltip(text_tooltip(if is_fit {
+                    "Show at 100% size"
+                } else {
+                    "Fit diagram to card"
+                }))
+                .when(is_fit, |el| {
+                    el.bg(theme::blue().opacity(0.16))
+                        .border_color(theme::blue().opacity(0.5))
+                        .text_color(theme::blue())
+                })
+                .on_click(move |_, window, cx| fit_cb(next_fit, window, cx));
+
+            header = header
+                .child(zoom_out_btn)
+                .child(zoom_reset_btn)
+                .child(zoom_in_btn)
+                .child(zoom_fit_btn);
+        }
         if can_expand {
             let toggle = on_toggle_expand.clone();
             header = header.child(
@@ -799,7 +966,7 @@ pub fn render_orientation_brief(
                 .id("guide-diagram-loading")
                 .debug_selector(|| "guide-diagram-loading".to_owned())
                 .w_full()
-                .h(px(120.))
+                .h(px(160.))
                 .rounded_md()
                 .border_1()
                 .border_color(theme::surface0())
@@ -812,34 +979,84 @@ pub fn render_orientation_brief(
                 .child("Rendering diagram…")
                 .into_any_element(),
             InlineDiagram::Ready { image, width, height } => {
-                let display_h = if diagram_expanded {
-                    height.clamp(160., 1000.)
-                } else {
-                    height.clamp(120., 420.)
-                };
+                let viewport_h = diagram_viewport_height(*height, diagram_zoom, diagram_expanded);
                 let toggle = on_toggle_expand;
-                div()
-                    .id("guide-diagram-inline")
-                    .debug_selector(|| "guide-diagram-inline".to_owned())
-                    .w_full()
-                    .p_2()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(theme::surface0())
-                    .bg(theme::mantle())
-                    .flex()
-                    .justify_center()
-                    .when(can_expand, |el| {
-                        el.cursor_pointer().on_click(move |_, window, cx| toggle(window, cx))
-                    })
-                    .child(
-                        img(image.clone())
-                            .object_fit(ObjectFit::Contain)
+                match diagram_zoom {
+                    DiagramZoom::Fit => div()
+                        .id("guide-diagram-inline")
+                        .debug_selector(|| "guide-diagram-inline".to_owned())
+                        .w_full()
+                        .p_3()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(theme::surface0())
+                        .bg(theme::mantle())
+                        .overflow_hidden()
+                        .track_scroll(diagram_scroll)
+                        .flex()
+                        .justify_center()
+                        .when(can_expand, |el| {
+                            el.cursor_pointer().on_click(move |_, window, cx| toggle(window, cx))
+                        })
+                        .child(
+                            div()
+                                .id("guide-diagram-canvas")
+                                .debug_selector(|| "guide-diagram-canvas".to_owned())
+                                .w_full()
+                                .max_w(px(*width))
+                                .h(px(viewport_h))
+                                .child(
+                                    img(image.clone()).object_fit(ObjectFit::Contain).size_full(),
+                                ),
+                        )
+                        .into_any_element(),
+                    DiagramZoom::Scale(scale) => {
+                        let scaled_w = (*width * scale).max(1.);
+                        let scaled_h = (*height * scale).max(1.);
+                        let stage_w = scaled_w + DIAGRAM_VIEWPORT_PADDING;
+                        let stage_h = scaled_h + DIAGRAM_VIEWPORT_PADDING;
+                        let needs_y_scroll = scaled_h > viewport_h + 0.5;
+                        div()
+                            .id("guide-diagram-inline")
+                            .debug_selector(|| "guide-diagram-inline".to_owned())
                             .w_full()
-                            .max_w(px(*width))
-                            .h(px(display_h)),
-                    )
-                    .into_any_element()
+                            .h(px(viewport_h + DIAGRAM_VIEWPORT_PADDING))
+                            .rounded_md()
+                            .border_1()
+                            .border_color(theme::surface0())
+                            .bg(theme::mantle())
+                            .when(needs_y_scroll, |el| el.overflow_scroll())
+                            .when(!needs_y_scroll, |el| el.overflow_x_scroll())
+                            .track_scroll(diagram_scroll)
+                            .when(can_expand, |el| {
+                                el.cursor_pointer()
+                                    .on_click(move |_, window, cx| toggle(window, cx))
+                            })
+                            .child(
+                                div()
+                                    .w(px(stage_w))
+                                    .min_w_full()
+                                    .h(px(stage_h))
+                                    .min_h_full()
+                                    .p_3()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        div()
+                                            .id("guide-diagram-canvas")
+                                            .debug_selector(|| "guide-diagram-canvas".to_owned())
+                                            .flex_none()
+                                            .w(px(scaled_w))
+                                            .h(px(scaled_h))
+                                            .child(
+                                                img(image.clone()).w(px(scaled_w)).h(px(scaled_h)),
+                                            ),
+                                    ),
+                            )
+                            .into_any_element()
+                    }
+                }
             }
             InlineDiagram::Failed(error) => div()
                 .id("guide-diagram-fallback")
@@ -1844,5 +2061,42 @@ mod tests {
         };
         let texts: Vec<_> = verification_parts(&messy).into_iter().map(|(text, _)| text).collect();
         assert_eq!(texts, ["3 grounded", "· 2 ungrounded", "+4 unplaced"]);
+    }
+
+    #[test]
+    fn diagram_zoom_steps_labels_and_viewport_heights() {
+        let mut z = DiagramZoom::default();
+        assert_eq!(z, DiagramZoom::Scale(1.0));
+        assert_eq!(z.label(), "100%");
+        assert_eq!(z.step_in_from(None), Some(DiagramZoom::Scale(1.25)));
+        assert_eq!(z.step_out_from(None), Some(DiagramZoom::Scale(0.75)));
+
+        while let Some(next) = z.step_in_from(None) {
+            z = next;
+        }
+        assert_eq!(z, DiagramZoom::Scale(DiagramZoom::MAX_SCALE));
+        assert_eq!(z.step_in_from(None), None);
+
+        while let Some(next) = z.step_out_from(None) {
+            z = next;
+        }
+        assert_eq!(z, DiagramZoom::Scale(DiagramZoom::MIN_SCALE));
+        assert_eq!(z.step_out_from(None), None);
+
+        // Fit steps strictly up/down relative to the actual fitted scale.
+        assert_eq!(DiagramZoom::Fit.label(), "Fit");
+        assert_eq!(DiagramZoom::Fit.step_out_from(None), None);
+        assert_eq!(DiagramZoom::Fit.step_out_from(Some(0.25)), None);
+        assert_eq!(DiagramZoom::Fit.step_in_from(Some(0.25)), Some(DiagramZoom::Scale(0.5)));
+        assert_eq!(DiagramZoom::Fit.step_out_from(Some(0.5)), Some(DiagramZoom::Scale(0.25)));
+        assert_eq!(DiagramZoom::Fit.step_in_from(Some(0.5)), Some(DiagramZoom::Scale(0.75)));
+        assert_eq!(DiagramZoom::Fit.step_out_from(Some(1.0)), Some(DiagramZoom::Scale(0.75)));
+        assert_eq!(DiagramZoom::Fit.step_in_from(Some(1.0)), Some(DiagramZoom::Scale(1.25)));
+
+        assert_eq!(diagram_viewport_height(320., DiagramZoom::Scale(1.0), false), 320.);
+        assert_eq!(diagram_viewport_height(700., DiagramZoom::Scale(1.0), false), 560.);
+        assert_eq!(diagram_viewport_height(700., DiagramZoom::Scale(1.0), true), 700.);
+        assert_eq!(diagram_viewport_height(700., DiagramZoom::Scale(2.0), true), 1100.);
+        assert_eq!(diagram_viewport_height(700., DiagramZoom::Fit, true), 560.);
     }
 }

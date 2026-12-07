@@ -117,10 +117,13 @@ fn session_prs(insights: &Insights) -> Vec<String> {
 
 impl EventEmitter<SessionPanelEvent> for SessionPanel {}
 
-/// How full a context window is, as a rounded whole-number percentage.
+/// How full a context window is, as a rounded whole-number percentage
+/// (halves rounded up).
 fn context_percent(context: &ContextUsage) -> u64 {
-    let window = context.window_tokens.max(1) as f64;
-    (context.used_tokens as f64 / window * 100.).round() as u64
+    let window = u128::from(context.window_tokens.max(1));
+    let used = u128::from(context.used_tokens);
+    let rounded = (used * 100 + window / 2) / window;
+    u64::try_from(rounded).unwrap_or(u64::MAX)
 }
 
 /// A token count in few characters: `950`, `1.5k`, `42k`, `1.2M`.
@@ -1428,6 +1431,8 @@ mod tests {
             compactions: 0,
         };
         assert_eq!(context_percent(&usage(0, 200_000)), 0);
+        assert_eq!(context_percent(&usage(1_000, 200_000)), 1);
+        assert_eq!(context_percent(&usage(29_000, 200_000)), 15);
         assert_eq!(context_percent(&usage(84_000, 200_000)), 42);
         assert_eq!(context_percent(&usage(1, 3)), 33);
         assert_eq!(context_percent(&usage(2, 3)), 67);

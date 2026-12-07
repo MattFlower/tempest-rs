@@ -3,8 +3,8 @@
 //! A folder on a host is searched there, through herdr-core.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -30,13 +30,21 @@ pub(super) struct FindPanel {
     result: Option<SearchResult>,
     searching: bool,
     selected: usize,
-    /// Counts searches, so an answer to an older one is ignored.
+    /// This panel's newest search, so an answer to an older one is ignored.
     request: u64,
-    /// The newest request, for a search on a host still waiting its turn.
+}
+
+/// Kept by the window across panels, so a panel opened again never takes
+/// an answer meant for the one before.
+#[derive(Default)]
+pub(super) struct FindSearches {
+    /// Numbers every search; the newest, for a search on a host still
+    /// waiting its turn.
     latest: Arc<AtomicU64>,
     /// Searches on a host run one at a time, so typing never fills
-    /// herdr-core's slots for running programs there.
-    host_turn: Arc<Mutex<()>>,
+    /// herdr-core's slots for running programs there. Waiting for a turn
+    /// holds no thread.
+    host_turn: Arc<futures::lock::Mutex<()>>,
 }
 
 /// A path as shown in the results: relative to the worktree.
@@ -74,8 +82,6 @@ impl AppView {
             searching: false,
             selected: 0,
             request: 0,
-            latest: Arc::default(),
-            host_turn: Arc::default(),
         });
         cx.notify();
     }
@@ -103,10 +109,10 @@ impl AppView {
         let Some(panel) = &mut self.find else {
             return;
         };
-        panel.request += 1;
-        let request = panel.request;
-        panel.latest.store(request, Ordering::Relaxed);
-        let (latest, host_turn) = (panel.latest.clone(), panel.host_turn.clone());
+        let latest = self.find_searches.latest.clone();
+        let host_turn = self.find_searches.host_turn.clone();
+        let request = latest.fetch_add(1, Ordering::Relaxed) + 1;
+        panel.request = request;
         let text = panel.input.read(cx).value().trim().to_owned();
         let Some(worktree) = worktree.filter(|_| !text.is_empty()) else {
             panel.result = None;
@@ -142,7 +148,7 @@ impl AppView {
                             ..Default::default()
                         });
                     };
-                    let _turn = host_turn.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let _turn = host_turn.lock().await;
                     // Typed past while waiting for the one before.
                     if latest.load(Ordering::Relaxed) != request {
                         return None;
@@ -362,7 +368,7 @@ mod tests {
         std::fs::write(there.join("notes.txt"), "nothing to see\n").unwrap();
         let there_str = there.to_string_lossy().into_owned();
 
-        let (_scratch, view, cx) = app_on_repo(cx);
+        let (scratch, view, cx) = app_on_repo(cx);
         let machines = host.client.machines().unwrap();
         let worktree = view.update_in(cx, |app, window, cx| {
             let worktree = app.core.update(cx, |core, _| {
@@ -415,5 +421,13 @@ mod tests {
             })
         });
         view.read_with(cx, |app, _| assert!(app.find.is_none()));
+
+        // Going to another worktree closes Find: its rows are this one's.
+        view.update_in(cx, |app, window, cx| {
+            app.run_command("find-in-files", window, cx);
+            assert!(app.find.is_some());
+            app.select_worktree(&scratch.worktree, window, cx);
+            assert!(app.find.is_none());
+        });
     }
 }

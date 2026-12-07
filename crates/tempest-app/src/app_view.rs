@@ -475,6 +475,7 @@ pub struct AppView {
     refocus: bool,
     /// Find in Files, when it is open.
     find: Option<find::FindPanel>,
+    find_searches: find::FindSearches,
     /// The worktrees showing their VCS view in place of their panes.
     vcs_mode: HashSet<String>,
     git_views: HashMap<String, Entity<crate::vcs_view::GitView>>,
@@ -720,6 +721,7 @@ impl AppView {
             notice: None,
             refocus,
             find: None,
+            find_searches: Default::default(),
             vcs_mode: HashSet::new(),
             git_views: HashMap::new(),
             jj_views: HashMap::new(),
@@ -1247,6 +1249,10 @@ impl AppView {
         self.file_menu = None;
         self.tab_menu = None;
         self.ensure_worktree_tree(path, cx);
+        // Find's results are another worktree's.
+        if self.selected.as_deref() != Some(path) {
+            self.find = None;
+        }
         self.selected = Some(path.to_owned());
         let win_id = self.window_id.clone();
         self.core.update(cx, |core, cx| {

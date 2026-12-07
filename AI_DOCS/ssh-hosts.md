@@ -213,15 +213,19 @@ path form in the file tree, editor tabs, saved session state and layout
   host, as tempest2's design has it: one `machine.exec` of
   `find_in_files::host_search_script` with the folder as `cwd` and the query
   as an argument (never in the script). The script uses `rg --json` if the
-  host has it, else `git grep -z` in a repository, else `grep -r --null`,
-  names the tool on its first line, and stops the search with `head` once
-  more than `MAX_RESULTS` matches are out. `parse_host_search` finds the
-  highlights again for the grep tools (with Rust's `regex` for a regular
-  expression, so ERE-only syntax is listed but not highlighted), and drops
-  paths that are absolute, climb out with `..`, or pass through
-  `DEFAULT_IGNORED_DIRS`. Searches on one panel run one at a time (a later
-  query skips the ones it overtook), so typing never fills herdr-core's
-  `exec` slots.
+  host has it, else `git grep -z` in a repository (with the `grep.*`
+  settings that change its output pinned, and `DEFAULT_IGNORED_DIRS`
+  excluded by pathspec), else `grep -r --null`, names the tool on its first
+  line, and stops the search with `head` after `HOST_OUTPUT_LINES`.
+  `parse_host_search` reads grep records name first (a name can hold a
+  newline), finds the highlights again for the grep tools (with Rust's
+  `regex` for a regular expression, so ERE-only syntax is listed but not
+  highlighted), drops paths that are absolute, climb out with `..`, or pass
+  through `DEFAULT_IGNORED_DIRS`, and only then applies the 50-per-file and
+  `MAX_RESULTS` caps. Host searches from a window run one at a time behind
+  an async lock (`FindSearches`, kept across panels with the request
+  counter); a later query skips the ones it overtook, so typing never fills
+  herdr-core's `exec` slots. Going to another worktree closes Find.
 - **Git view (`vcs_view.rs`, `host_fs::RemoteGit`)**: shares `GitChanges` via
   the `GitHost` trait. Every Git command runs through `machine.exec` with
   `argv` (`["git", "--literal-pathspecs", ...]`, no shell quoting, `-z`

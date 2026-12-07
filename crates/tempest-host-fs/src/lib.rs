@@ -1700,6 +1700,10 @@ impl HostFs {
             result.truncated = true;
         }
         result.truncated |= out.truncated;
+        if result.matches.is_empty() && result.truncated && result.error.is_none() {
+            result.error =
+                Some("The search was cut short before any match came back; narrow it.".into());
+        }
         for found in &mut result.matches {
             found.file_path = hosts::join_host_path(&root, &found.file_path);
         }

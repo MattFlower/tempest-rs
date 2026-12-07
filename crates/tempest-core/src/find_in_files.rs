@@ -127,6 +127,9 @@ pub fn search(worktree: &Path, query: &Query, resolver: &PathResolver) -> Search
 /// search there stops once they are read.
 const HOST_OUTPUT_LINES: usize = 2000;
 
+/// Matches kept from one file, so one noisy file cannot crowd out the rest.
+const MAX_PER_FILE: usize = 50;
+
 /// A POSIX `/bin/sh` script that searches the folder it runs in, on a host.
 /// Its arguments are what [`host_search_args`] gives. It searches with
 /// ripgrep if the host has it, else with `git grep` in a repository, else
@@ -137,11 +140,13 @@ pub fn host_search_script() -> String {
         DEFAULT_IGNORED_DIRS.iter().map(|dir| format!(" --glob '!{dir}'")).collect();
     let excludes: String =
         DEFAULT_IGNORED_DIRS.iter().map(|dir| format!(" --exclude-dir='{dir}'")).collect();
+    let pathspecs: String =
+        DEFAULT_IGNORED_DIRS.iter().map(|dir| format!(" ':(exclude,glob)**/{dir}/**'")).collect();
     format!(
         r#"mode=$1 case=$2 query=$3
 if command -v rg >/dev/null 2>&1; then
   echo rg
-  set -- --json --hidden --no-messages --max-count 50{globs}
+  set -- --json --hidden --no-messages --max-count {per_file}{globs}
   [ "$mode" = literal ] && set -- "$@" -F
   [ "$case" = insensitive ] && set -- "$@" -i
   rg "$@" -e "$query" -- . | head -n {lines}
@@ -150,16 +155,19 @@ elif git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   set -- -n -z -I --untracked --no-color
   if [ "$mode" = literal ]; then set -- "$@" -F; else set -- "$@" -E; fi
   [ "$case" = insensitive ] && set -- "$@" -i
-  git grep "$@" -e "$query" -- . | head -n {lines}
+  git -c grep.fullName=false -c grep.column=false -c grep.lineNumber=true \
+    -c grep.patternType=basic -c grep.fallbackToNoIndex=false \
+    grep "$@" -e "$query" -- .{pathspecs} | head -n {lines}
 else
   echo grep
-  set -- -r -n -I -s --null -m 50{excludes}
+  set -- -r -n -I -s --null -m {per_file}{excludes}
   if [ "$mode" = literal ]; then set -- "$@" -F; else set -- "$@" -E; fi
   [ "$case" = insensitive ] && set -- "$@" -i
   grep "$@" -e "$query" . | head -n {lines}
 fi
 "#,
         lines = HOST_OUTPUT_LINES + 1,
+        per_file = MAX_PER_FILE,
     )
 }
 
@@ -174,7 +182,7 @@ pub fn host_search_args(query: &Query) -> [&str; 3] {
 
 /// Read what [`host_search_script`] wrote. Paths stay relative to the
 /// folder searched; one that leaves it, or passes through a folder that is
-/// never searched, is dropped.
+/// never searched, is dropped before matches are counted.
 pub fn parse_host_search(stdout: &[u8], stderr: &[u8], query: &Query) -> SearchResult {
     let stderr = String::from_utf8_lossy(stderr);
     let first_error =
@@ -191,18 +199,36 @@ pub fn parse_host_search(stdout: &[u8], stderr: &[u8], query: &Query) -> SearchR
             first_error().unwrap_or_default()
         ));
     }
-    let mut result = match tool {
-        b"rg" => parse_matches(&String::from_utf8_lossy(output), MAX_RESULTS),
-        b"git" | b"grep" => parse_grep_lines(output, query, MAX_RESULTS),
+    let found = match tool {
+        b"rg" => parse_matches(&String::from_utf8_lossy(output), usize::MAX).matches,
+        b"git" | b"grep" => parse_grep_records(output, query),
         _ => return SearchResult::failed("Search failed"),
     };
-    result.matches.retain_mut(|found| match relative_below(&found.file_path) {
-        Some(relative) => {
-            found.file_path = relative;
-            true
+    let mut result = SearchResult::default();
+    let mut in_file = (String::new(), 0usize);
+    for mut found in found {
+        let Some(relative) = relative_below(&found.file_path) else {
+            continue;
+        };
+        // At most 50 from one file, as ripgrep is asked; git grep cannot be.
+        if in_file.0 != relative {
+            in_file = (relative.clone(), 0);
         }
-        None => false,
-    });
+        in_file.1 += 1;
+        if in_file.1 > MAX_PER_FILE {
+            continue;
+        }
+        if result.matches.len() >= MAX_RESULTS {
+            result.truncated = true;
+            break;
+        }
+        found.file_path = relative;
+        result.matches.push(found);
+    }
+    // `head` stopped the search: there may be more than was read.
+    if output.iter().filter(|&&byte| byte == b'\n').count() >= HOST_OUTPUT_LINES {
+        result.truncated = true;
+    }
     if result.matches.is_empty()
         && let Some(line) = first_error()
     {
@@ -222,46 +248,47 @@ fn relative_below(path: &str) -> Option<String> {
     ok.then(|| relative.to_owned())
 }
 
-/// Read `grep --null -n` (`path\0line:text`) and `git grep -z -n`
-/// (`path\0line\0text`) lines. Neither says where on the line the query
-/// matched, so that is found again here.
-fn parse_grep_lines(output: &[u8], query: &Query, max_results: usize) -> SearchResult {
+/// Read `grep --null -n` (`path\0line:text\n`) and `git grep -z -n`
+/// (`path\0line\0text\n`) records. A name can hold a newline, so each
+/// record is read name first, up to its NUL. Neither tool says where on
+/// the line the query matched, so that is found again here. A record cut
+/// short at the end is not read.
+fn parse_grep_records(output: &[u8], query: &Query) -> Vec<Match> {
     let finder = Finder::new(query);
-    let mut result = SearchResult::default();
-    let mut lines = output.split(|&byte| byte == b'\n');
-    // The last piece is empty, or a line cut short.
-    let _ = lines.next_back();
-    for line in lines {
-        let Some(nul) = line.iter().position(|&byte| byte == 0) else {
+    let mut matches = Vec::new();
+    let mut rest = output;
+    while !rest.is_empty() {
+        let Some(nul) = rest.iter().position(|&byte| byte == 0) else {
+            break;
+        };
+        let Some(end) = rest[nul..].iter().position(|&byte| byte == b'\n').map(|at| nul + at)
+        else {
+            break;
+        };
+        let (path, record) = (&rest[..nul], &rest[nul + 1..end]);
+        rest = &rest[end + 1..];
+        let Ok(path) = std::str::from_utf8(path) else {
             continue;
         };
-        let Ok(path) = std::str::from_utf8(&line[..nul]) else {
-            continue;
-        };
-        let rest = &line[nul + 1..];
-        let digits = rest.iter().take_while(|byte| byte.is_ascii_digit()).count();
+        let digits = record.iter().take_while(|byte| byte.is_ascii_digit()).count();
         let Some(line_number) =
-            std::str::from_utf8(&rest[..digits]).ok().and_then(|n| n.parse::<u32>().ok())
+            std::str::from_utf8(&record[..digits]).ok().and_then(|n| n.parse::<u32>().ok())
         else {
             continue;
         };
-        if !matches!(rest.get(digits), Some(b':' | 0)) {
+        if !matches!(record.get(digits), Some(b':' | 0)) {
             continue;
         }
-        if result.matches.len() >= max_results {
-            result.truncated = true;
-            continue;
-        }
-        let text = String::from_utf8_lossy(&rest[digits + 1..]);
+        let text = String::from_utf8_lossy(&record[digits + 1..]);
         let text = text.strip_suffix('\r').unwrap_or(&text).to_owned();
-        result.matches.push(Match {
+        matches.push(Match {
             file_path: path.to_owned(),
             line_number,
             submatches: finder.find_all(&text),
             line_text: text,
         });
     }
-    result
+    matches
 }
 
 /// Finds a query on a line, for output that does not say where it matched.
@@ -532,9 +559,23 @@ mod tests {
         // out what the repository ignores.
         let bin = tools(&["git", "grep", "head"]).expect("git");
         git(&["init", "-q"]);
-        write(".gitignore", "node_modules\n*.log\n");
+        write(".gitignore", "*.log\n");
         write("debug.log", "needle in a log\n");
+        // Whatever the user's own settings for git grep say.
+        for (key, value) in [("grep.fullName", "true"), ("grep.column", "true")] {
+            git(&["config", key, value]);
+        }
+        git(&["add", "-A"]);
         check(bin.path(), "git");
+        // A folder below the top of the repository: paths are still its own.
+        let (_, below) = run_host_script_with(
+            &dir.path().join("src"),
+            bin.path(),
+            &query("let needle", false, false),
+        );
+        let found: Vec<(&str, u32)> =
+            below.matches.iter().map(|m| (m.file_path.as_str(), m.line_number)).collect();
+        assert_eq!(found, [("a.rs", 2)]);
     }
 
     #[test]
@@ -545,10 +586,26 @@ mod tests {
         let result = parse_host_search(output, b"", &query);
         let files: Vec<&str> = result.matches.iter().map(|m| m.file_path.as_str()).collect();
         assert_eq!(files, ["ok.txt"], "and a line cut short is not read");
+        // A newline in a name is part of the name, not the start of another.
+        let output = b"git\nevil\nnotes.txt\x003\x00x marks\nplain.txt\x001\x00x\n";
+        let result = parse_host_search(output, b"", &query);
+        let found: Vec<(&str, u32, &str)> = result
+            .matches
+            .iter()
+            .map(|m| (m.file_path.as_str(), m.line_number, m.line_text.as_str()))
+            .collect();
+        assert_eq!(found, [("evil\nnotes.txt", 3, "x marks"), ("plain.txt", 1, "x")]);
+        // Dropped paths and a noisy file do not use up what is shown.
+        let noisy: String = (1..=MAX_RESULTS).map(|n| format!("build/x\x00{n}:x\n")).collect();
+        let busy: String = (1..=60).map(|n| format!("src/a\x00{n}:x\n")).collect();
+        let result =
+            parse_host_search(format!("grep\n{noisy}{busy}src/b\x001:x\n").as_bytes(), b"", &query);
+        let in_a = result.matches.iter().filter(|m| m.file_path == "src/a").count();
+        assert_eq!((in_a, result.matches.len(), result.truncated), (MAX_PER_FILE, 51, false));
         // Nothing came back but an error.
         let failed = parse_host_search(b"", b"sh: cannot run\n", &query);
         assert_eq!(failed.error.as_deref(), Some("sh: cannot run"));
-        let many: String = (1..=MAX_RESULTS + 1).map(|n| format!("f\x00{n}:x\n")).collect();
+        let many: String = (1..=MAX_RESULTS + 1).map(|n| format!("f{n}\x001:x\n")).collect();
         let cut = parse_host_search(format!("grep\n{many}").as_bytes(), b"", &query);
         assert_eq!((cut.matches.len(), cut.truncated), (MAX_RESULTS, true));
     }

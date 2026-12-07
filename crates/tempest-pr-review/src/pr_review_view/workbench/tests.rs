@@ -160,11 +160,12 @@ fn open_view<'a>(
     let (tools, paths) = (gh.tools.clone(), paths.clone());
     let gh_path = gh.dir.path().join("gh").to_string_lossy().into_owned();
     let (view, cx) = cx.add_window_view(move |window, cx| {
-        let config = tempest_core::config::AppConfig {
+        let mut config = tempest_core::config::AppConfig {
             // Any executable stands for the agent's CLI; the runner answers.
             claude_path: Some(gh_path),
             ..Default::default()
         };
+        config.set_review_telemetry_enabled(true);
         let mut view =
             PrReviewView::new(tools, Vec::new(), window, cx).with_paths(paths).with_config(config);
         if let Some(runner) = runner {
@@ -376,6 +377,35 @@ fn the_post_pass_is_held_back_until_asked_and_the_quiz_is_recorded(cx: &mut Test
     });
     view.read_with(cx, |view, _| assert!(view.workbench.post_pass_open));
     assert!(cx.debug_bounds("guide-post-pass").is_some());
+}
+
+#[gpui_kit::test]
+fn no_automatic_telemetry_is_written_without_opt_in(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let gh = FakeGh::new(false);
+    std::fs::write(gh.dir.path().join("pr.diff"), TWO_FILE_DIFF).unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let paths = Paths::new(data.path());
+    let (tools, view_paths) = (gh.tools.clone(), paths.clone());
+    let (view, cx) = cx.add_window_view(move |window, cx| {
+        // Default AppConfig leaves opt-in review telemetry disabled.
+        PrReviewView::new(tools, Vec::new(), window, cx).with_paths(view_paths)
+    });
+
+    view.update(cx, |view, cx| view.open_changes(("SecretCorp".into(), "private".into(), 7), cx));
+    eventually(cx, "diff loads", |cx| {
+        view.read_with(cx, |view, _| matches!(view.diff, Some(Ok(_))))
+    });
+    view.update(cx, |view, cx| {
+        view.toggle_viewed(0, cx);
+        view.toggle_diff_layout(cx);
+    });
+    cx.run_until_parked();
+
+    assert!(
+        !paths.review_telemetry_file().exists(),
+        "no telemetry should be written before the user opts in"
+    );
 }
 
 #[gpui_kit::test]

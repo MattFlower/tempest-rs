@@ -168,6 +168,7 @@ pub const COMMANDS: &[Command] = &[
     // pull request, and only what needs doing is reported.
     command("change-review.run", "Review Changes", Worktree, None, false),
     command("change-review.show-last", "Show Last Change Review", Worktree, None, false),
+    command("review-stats.export", "Export Review Statistics", App, None, false),
     // Not in tempest2: every terminal herdr-core keeps, and where each shows.
     command("session-manager", "Session Manager", View, None, false),
     // Rebuilt over macOS launchd so schedules run with Tempest closed.
@@ -188,6 +189,7 @@ pub const COMMANDS: &[Command] = &[
     // Not in tempest2.
     command("about", "About Tempest", App, None, false),
     command("open-plan", "Open Current Plan", Claude, None, true),
+    command("claude-cloud", "Claude Cloud Sessions", Claude, None, false),
     command("open-user-claude-settings", "Open User Claude Settings", Claude, None, true),
     command("open-workspace-claude-settings", "Open Worktree Claude Settings", Claude, None, true),
     command("open-repo-in-browser", "Open Repo in Browser", Github, None, true),

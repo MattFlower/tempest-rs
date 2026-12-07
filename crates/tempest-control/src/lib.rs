@@ -8,6 +8,7 @@
 pub mod args;
 pub mod browser;
 pub mod cli;
+pub mod cloud;
 pub mod format;
 pub mod host_launch;
 pub mod inbox;

@@ -1135,7 +1135,7 @@ fn cli_fan_out_creates_worktrees_runs_prepare_launches_agents_and_enforces_caps(
     // Record argv into a file in each worktree so we can verify model, effort, and prompt.
     let probe_agent = r#"#!/bin/sh
 printf '%s\n' "$@" > .launched-args.tmp && mv .launched-args.tmp .launched-args
-printf '\033]7501;state=idle:app=claude\033\\'
+printf '\033]7501;state=working:app=claude\033\\'
 sleep 30
 "#;
     std::fs::write(&agent, probe_agent).unwrap();
@@ -1249,7 +1249,8 @@ sleep 30
     assert!(args0.contains("--effort\nhigh"), "{args0}");
     assert!(args0.contains("Implement dark mode"), "{args0}");
 
-    // Global cap (4): 3 agents already running, requesting 2 more -> refused!
+    // Global cap (4): 3 agents already working, requesting 2 more -> refused!
+    // (Idle agents would not count: see `counts_toward_agent_cap`.)
     let (exit, out, _) = run_cli(&[
         "run",
         "fan-out",

@@ -19,7 +19,7 @@ use tempest_core::fan_out::{
 use tempest_core::scripts::{
     CustomScriptDraft, draft_has_script, draft_is_empty, kept_script_path, upsert_custom_script,
 };
-use tempest_core::types::{AgentKind, VcsType};
+use tempest_core::types::{AgentKind, ScriptOutputBehavior, VcsType};
 use tempest_core::vcs::{BranchOption, DIRTY_WORKTREE_ERROR, VcsError};
 use tempest_core::worktree::{SourceRepo, Worktree, holds};
 use tempest_core::worktree_titles::TitleSource;
@@ -114,6 +114,7 @@ pub(super) struct ScriptEditorState {
     pub command: Entity<TextareaState>,
     pub file: Entity<InputState>,
     pub parameters: Vec<ScriptParameterRow>,
+    pub output_behavior: ScriptOutputBehavior,
     pub error: Option<String>,
     pub test_run: Option<TestRunState>,
 }
@@ -271,8 +272,12 @@ pub(super) enum Dialog {
         /// copies it there.
         install: bool,
     },
-    /// A folder on a host to work in.
-    AddHostFolder { machine: String, path: Entity<InputState> },
+    /// A folder on a host to work in, and the folders in the one typed.
+    AddHostFolder {
+        machine: String,
+        path: Entity<InputState>,
+        folders: super::host_folder_picker::HostFolderList,
+    },
     /// Forward a loopback TCP port from a host worktree's SSH host to this Mac.
     ForwardHostPort {
         machine: String,
@@ -467,6 +472,10 @@ impl AppView {
         let plain = !modifiers.platform && !modifiers.control && !modifiers.alt && !modifiers.shift;
         match event.keystroke.key.as_str() {
             "tab" if !modifiers.platform && !modifiers.control && !modifiers.alt => {
+                // In Add a Folder's path field, Tab completes a folder's name.
+                if !modifiers.shift && self.complete_host_folder(window, cx) {
+                    return true;
+                }
                 // Keep Tab / Shift-Tab traversal trapped inside the open modal dialog.
                 if let Some(dialog_focus) = self.dialog.as_ref().map(|state| state.focus.clone()) {
                     for _ in 0..64 {
@@ -1334,15 +1343,8 @@ impl AppView {
                 // Commit an open in-place script form unless it is a completely
                 // blank new-script form.
                 if let Some(editor) = script_editor {
-                    let (name, from_file, command, file_path, parameters) =
-                        read_script_editor(editor, cx);
-                    let script_draft = CustomScriptDraft {
-                        name: &name,
-                        from_file,
-                        command: &command,
-                        file_path: &file_path,
-                        parameters: &parameters,
-                    };
+                    let values = read_script_editor(editor, cx);
+                    let script_draft = values.as_draft();
                     if (editor.editing_id.is_some() || !draft_is_empty(&script_draft))
                         && let Err(error) = upsert_custom_script(
                             &mut settings.custom_scripts,
@@ -1482,8 +1484,10 @@ impl AppView {
                 let (target, install) = (target.read(cx).value().trim().to_owned(), *install);
                 self.submit_add_host(target, install, window, cx);
             }
-            Dialog::AddHostFolder { machine, path } => {
-                let (machine, path) = (machine.clone(), path.read(cx).value().trim().to_owned());
+            Dialog::AddHostFolder { machine, path, .. } => {
+                // A space at the end may be part of the folder's name.
+                let path = path.read(cx).value().trim_start().to_owned();
+                let machine = machine.clone();
                 self.submit_add_host_folder(machine, path, window, cx);
             }
             Dialog::ForwardHostPort { machine, worktree, port_input, open_in_browser } => {
@@ -2546,6 +2550,10 @@ impl AppView {
                                     format!("({})", names.join(", "))
                                 },
                             );
+                        let behavior_badge = match script.effective_output_behavior() {
+                            ScriptOutputBehavior::KeepOpen => None,
+                            other => Some(other.label()),
+                        };
                         let delete_tip = format!("Delete \"{}\"", script.name);
                         body = body.child(
                             div()
@@ -2571,10 +2579,28 @@ impl AppView {
                                         .gap_0p5()
                                         .child(
                                             div()
-                                                .text_size(px(12.))
-                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                .truncate()
-                                                .child(script.name.clone()),
+                                                .flex()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .min_w_0()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(12.))
+                                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                        .truncate()
+                                                        .child(script.name.clone()),
+                                                )
+                                                .children(behavior_badge.map(|badge| {
+                                                    div()
+                                                        .flex_none()
+                                                        .px_1p5()
+                                                        .py(px(1.))
+                                                        .rounded_sm()
+                                                        .bg(theme::surface0())
+                                                        .text_size(px(10.))
+                                                        .text_color(theme::subtext())
+                                                        .child(badge)
+                                                })),
                                         )
                                         .child(
                                             div()
@@ -2667,21 +2693,34 @@ impl AppView {
 
                     // In-place script editor (add or edit) or "+ Add Script" button.
                     if let Some(editor) = script_editor {
-                        let (cur_name, from_file, cur_cmd, cur_file, cur_params) =
-                            read_script_editor(editor, cx);
-                        let cur_draft = CustomScriptDraft {
-                            name: &cur_name,
-                            from_file,
-                            command: &cur_cmd,
-                            file_path: &cur_file,
-                            parameters: &cur_params,
-                        };
+                        let cur_values = read_script_editor(editor, cx);
+                        let from_file = cur_values.from_file;
+                        let cur_behavior = cur_values.output_behavior;
+                        let cur_draft = cur_values.as_draft();
                         let has_script = draft_has_script(&cur_draft);
                         let is_running = matches!(
                             editor.test_run,
                             Some(TestRunState::Starting { .. } | TestRunState::Running { .. })
                         );
                         let can_test = has_script && !is_running && !busy;
+                        let behavior_button =
+                            |id: &'static str,
+                             behavior: ScriptOutputBehavior,
+                             cx: &mut Context<Self>| {
+                                let button = Button::new(id)
+                                    .debug_selector(move || id.to_owned())
+                                    .xsmall()
+                                    .disabled(busy)
+                                    .label(behavior.label())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.set_custom_script_output_behavior(behavior, cx);
+                                    }));
+                                if behavior == cur_behavior {
+                                    button.primary()
+                                } else {
+                                    button.outline()
+                                }
+                            };
                         let mode_button =
                             |id: &'static str,
                              text: &'static str,
@@ -2902,6 +2941,41 @@ impl AppView {
                             )
                             .child(script_input)
                             .child(params_section)
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(label("Run pane"))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(behavior_button(
+                                                "repo-script-output-keep-open",
+                                                ScriptOutputBehavior::KeepOpen,
+                                                cx,
+                                            ))
+                                            .child(behavior_button(
+                                                "repo-script-output-close-on-complete",
+                                                ScriptOutputBehavior::CloseOnComplete,
+                                                cx,
+                                            ))
+                                            .child(behavior_button(
+                                                "repo-script-output-notify-only",
+                                                ScriptOutputBehavior::NotifyOnly,
+                                                cx,
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(theme::overlay())
+                                            .child(cur_behavior.description()),
+                                    ),
+                            )
                             .children(editor.error.clone().map(|error| {
                                 div().text_size(px(11.)).text_color(theme::red()).child(error)
                             }))
@@ -3624,13 +3698,14 @@ impl AppView {
                     .into_any_element();
                 ("Add SSH Host".into(), body, if *install { "Install and Add" } else { "Add" })
             }
-            Dialog::AddHostFolder { machine, path } => {
+            Dialog::AddHostFolder { machine, path, folders } => {
                 let body = div()
                     .flex()
                     .flex_col()
                     .gap_2()
                     .child(label("Folder on that machine"))
                     .child(field(path))
+                    .child(self.render_host_folder_list(path, folders, cx))
                     .into_any_element();
                 (format!("Add a Folder on {machine}").into(), body, "Add")
             }
@@ -3860,7 +3935,7 @@ impl AppView {
                 let (running, cap) = {
                     let core = self.core.read(cx);
                     (
-                        core.live_agent_count(),
+                        core.active_agent_count(),
                         effective_agent_cap(core.config.max_concurrent_agents),
                     )
                 };
@@ -3894,7 +3969,7 @@ impl AppView {
                             .text_size(px(11.))
                             .text_color(if over_cap { theme::red() } else { theme::subtext1() })
                             .child(format!(
-                                "Starting {count} agents spends model quota {count}× over. Limit: {MIN_CONTESTANTS}–{MAX_CONTESTANTS} contestants (global concurrent cap: {cap}, {running} running now)."
+                                "Starting {count} agents spends model quota {count}× over. Limit: {MIN_CONTESTANTS}–{MAX_CONTESTANTS} contestants (global concurrent cap: {cap}, {running} active now)."
                             )),
                     );
 
@@ -4531,28 +4606,44 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Box<ScriptEditorState> {
-        let (editing_id, initial_name, from_file, initial_command, initial_file, initial_params) =
-            match initial {
-                Some(script) => {
-                    let from_file =
-                        script.script_path.as_deref().is_some_and(|path| !path.is_empty());
-                    let params: Vec<(String, String)> = script
-                        .parameters
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(|p| (p.display_name, p.name))
-                        .collect();
-                    (
-                        Some(script.id),
-                        script.name,
-                        from_file,
-                        script.script,
-                        script.script_path.unwrap_or_default(),
-                        params,
-                    )
-                }
-                None => (None, String::new(), false, String::new(), String::new(), Vec::new()),
-            };
+        let (
+            editing_id,
+            initial_name,
+            from_file,
+            initial_command,
+            initial_file,
+            initial_params,
+            output_behavior,
+        ) = match initial {
+            Some(script) => {
+                let from_file = script.script_path.as_deref().is_some_and(|path| !path.is_empty());
+                let output_behavior = script.effective_output_behavior();
+                let params: Vec<(String, String)> = script
+                    .parameters
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|p| (p.display_name, p.name))
+                    .collect();
+                (
+                    Some(script.id),
+                    script.name,
+                    from_file,
+                    script.script,
+                    script.script_path.unwrap_or_default(),
+                    params,
+                    output_behavior,
+                )
+            }
+            None => (
+                None,
+                String::new(),
+                false,
+                String::new(),
+                String::new(),
+                Vec::new(),
+                ScriptOutputBehavior::KeepOpen,
+            ),
+        };
         let name = cx.new(|cx| {
             let mut input = InputState::new(window, cx).placeholder("e.g. Lint & Fix");
             if !initial_name.is_empty() {
@@ -4608,6 +4699,7 @@ impl AppView {
             command,
             file,
             parameters,
+            output_behavior,
             error: None,
             test_run: None,
         })
@@ -4755,6 +4847,25 @@ impl AppView {
         }
     }
 
+    /// Switch how the custom script's Run pane behaves on start and completion.
+    pub(super) fn set_custom_script_output_behavior(
+        &mut self,
+        behavior: ScriptOutputBehavior,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(DialogState {
+            busy: false,
+            dialog: Dialog::RepoSettings { script_editor: Some(editor), .. },
+            ..
+        }) = &mut self.dialog
+            && editor.output_behavior != behavior
+        {
+            editor.output_behavior = behavior;
+            editor.error = None;
+            cx.notify();
+        }
+    }
+
     /// Append a blank parameter row to the in-place script editor.
     pub(super) fn add_custom_script_parameter(
         &mut self,
@@ -4818,17 +4929,10 @@ impl AppView {
             }) => Some((editor.editing_id.clone(), read_script_editor(editor, cx))),
             _ => None,
         };
-        let Some((editing_id, (name, from_file, command, file_path, parameters))) = extracted
-        else {
+        let Some((editing_id, values)) = extracted else {
             return false;
         };
-        let script_draft = CustomScriptDraft {
-            name: &name,
-            from_file,
-            command: &command,
-            file_path: &file_path,
-            parameters: &parameters,
-        };
+        let script_draft = values.as_draft();
         let result = if let Some(DialogState {
             busy: false,
             dialog: Dialog::RepoSettings { draft, .. },
@@ -4899,16 +5003,16 @@ impl AppView {
             }
             _ => None,
         };
-        let Some((repo_path, launched, (name, from_file, command, file_path, _))) = extracted
-        else {
+        let Some((repo_path, launched, values)) = extracted else {
             return;
         };
         let draft = CustomScriptDraft {
-            name: &name,
-            from_file,
-            command: &command,
-            file_path: &file_path,
+            name: &values.name,
+            from_file: values.from_file,
+            command: &values.command,
+            file_path: &values.file_path,
             parameters: &[],
+            output_behavior: values.output_behavior,
         };
         if !draft_has_script(&draft) {
             return;
@@ -4931,17 +5035,22 @@ impl AppView {
         }
 
         let label = {
-            let trimmed = name.trim();
+            let trimmed = values.name.trim();
             if trimmed.is_empty() { "Test Run".to_owned() } else { trimmed.to_owned() }
         };
+        // Test Run always opens the Run pane visibly and keeps it open so the
+        // author can inspect the draft's output regardless of its completion mode.
         let choice = ScriptChoice {
             source: "Custom",
             name: label,
-            script: (!from_file && !command.trim().is_empty()).then_some(command),
-            script_path: from_file
-                .then(|| kept_script_path(&file_path, &tempest_core::config::home_dir()))
+            script: (!values.from_file && !values.command.trim().is_empty())
+                .then_some(values.command),
+            script_path: values
+                .from_file
+                .then(|| kept_script_path(&values.file_path, &tempest_core::config::home_dir()))
                 .filter(|path| !path.is_empty()),
             parameters: Vec::new(),
+            output_behavior: ScriptOutputBehavior::KeepOpen,
         };
         match self.start_script(worktree_path.clone(), choice, BTreeMap::new(), cx) {
             Some(tab_id) => {
@@ -5635,11 +5744,30 @@ fn current_launched_target(editor: &ScriptEditorState, cx: &Context<AppView>) ->
     LaunchedTarget { from_file: editor.from_file, target }
 }
 
-/// Read the current text values of the in-place custom script editor.
-fn read_script_editor(
-    editor: &ScriptEditorState,
-    cx: &Context<AppView>,
-) -> (String, bool, String, String, Vec<(String, String)>) {
+struct ScriptEditorValues {
+    name: String,
+    from_file: bool,
+    command: String,
+    file_path: String,
+    parameters: Vec<(String, String)>,
+    output_behavior: ScriptOutputBehavior,
+}
+
+impl ScriptEditorValues {
+    fn as_draft(&self) -> CustomScriptDraft<'_> {
+        CustomScriptDraft {
+            name: &self.name,
+            from_file: self.from_file,
+            command: &self.command,
+            file_path: &self.file_path,
+            parameters: &self.parameters,
+            output_behavior: self.output_behavior,
+        }
+    }
+}
+
+/// Read the current values of the in-place custom script editor.
+fn read_script_editor(editor: &ScriptEditorState, cx: &Context<AppView>) -> ScriptEditorValues {
     let name = editor.name.read(cx).value().to_string();
     let command = editor.command.read(cx).value().to_string();
     let file_path = editor.file.read(cx).value().to_string();
@@ -5650,7 +5778,14 @@ fn read_script_editor(
             (row.display_name.read(cx).value().to_string(), row.name.read(cx).value().to_string())
         })
         .collect();
-    (name, editor.from_file, command, file_path, parameters)
+    ScriptEditorValues {
+        name,
+        from_file: editor.from_file,
+        command,
+        file_path,
+        parameters,
+        output_behavior: editor.output_behavior,
+    }
 }
 
 /// The existing branches that match what has been typed, to pick from.
@@ -7708,6 +7843,125 @@ mod tests {
         view.read_with(cx, |app, _| {
             assert!(matches!(test_run_state(app), Some(TestRunState::Stopped)));
         });
+    }
+
+    #[gpui_kit::test]
+    fn a_custom_script_output_behavior_is_configurable_and_persisted(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let worktree = scratch.worktree.clone();
+        let repo = view.read_with(cx, |app, cx| app.core.read(cx).repos[0].clone());
+
+        // 1. Add a custom script with CloseOnComplete via the editor buttons.
+        view.update_in(cx, |app, window, cx| {
+            app.open_manage_scripts(repo.clone(), window, cx);
+            app.open_new_custom_script(window, cx);
+            if let Some(DialogState {
+                dialog: Dialog::RepoSettings { script_editor: Some(editor), .. },
+                ..
+            }) = &app.dialog
+            {
+                editor.name.clone().update(cx, |input, cx| input.set_value("Format", window, cx));
+                editor
+                    .command
+                    .clone()
+                    .update(cx, |area, cx| area.set_value("echo formatted", window, cx));
+            }
+        });
+        cx.run_until_parked();
+        let close_btn = cx
+            .debug_bounds("repo-script-output-close-on-complete")
+            .expect("Close on complete button is drawn")
+            .center();
+        cx.simulate_click(close_btn, gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+        view.update_in(cx, |app, window, cx| assert!(app.commit_custom_script(window, cx)));
+        view.read_with(cx, |app, _| {
+            let Some(DialogState { dialog: Dialog::RepoSettings { draft, .. }, .. }) = &app.dialog
+            else {
+                panic!("Manage Scripts should still be open");
+            };
+            let scripts = draft.custom_scripts.as_ref().unwrap();
+            assert_eq!(scripts.len(), 1);
+            assert_eq!(scripts[0].output_behavior, Some(ScriptOutputBehavior::CloseOnComplete));
+        });
+
+        // 2. Re-open Edit on the script, verify CloseOnComplete loaded, switch to NotifyOnly,
+        //    verify Test Run still opens the Run pane visibly, then save to disk.
+        view.update_in(cx, |app, window, cx| app.open_edit_custom_script(0, window, cx));
+        cx.run_until_parked();
+        view.read_with(cx, |app, _| {
+            let Some(DialogState {
+                dialog: Dialog::RepoSettings { script_editor: Some(editor), .. },
+                ..
+            }) = &app.dialog
+            else {
+                panic!("script editor should be open");
+            };
+            assert_eq!(editor.output_behavior, ScriptOutputBehavior::CloseOnComplete);
+        });
+        let notify_btn = cx
+            .debug_bounds("repo-script-output-notify-only")
+            .expect("Notify only button is drawn")
+            .center();
+        cx.simulate_click(notify_btn, gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+
+        // Test Run stays visible in the Run pane even when draft is NotifyOnly.
+        view.update_in(cx, |app, _, cx| app.test_run_custom_script(cx));
+        eventually(cx, "test run stays visible for NotifyOnly draft", |cx| {
+            view.read_with(cx, |app, cx| {
+                let core = app.core.read(cx);
+                core.run_pane_visible(&worktree)
+                    && core.run_pane_output(&worktree, cx).contains("formatted")
+            })
+        });
+
+        // Save the whole Manage Scripts dialog (committing the open editor automatically).
+        view.update_in(cx, |app, window, cx| app.submit_dialog(window, cx));
+        eventually(cx, "Manage Scripts saved", |cx| {
+            view.read_with(cx, |app, _| app.dialog.is_none())
+        });
+        let saved: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(scratch.config.join("repo-settings.json")).unwrap(),
+        )
+        .unwrap();
+        let scripts = saved[&repo.path]["customScripts"].as_array().unwrap();
+        assert_eq!(scripts[0]["outputBehavior"], "notifyOnly");
+
+        // Refreshed toolbar scripts carry the configured output_behavior.
+        eventually(cx, "toolbar scripts refreshed with NotifyOnly", |cx| {
+            view.read_with(cx, |app, cx| {
+                app.core.read(cx).scripts.get(&worktree).is_some_and(|list| {
+                    list.iter().any(|choice| {
+                        choice.name == "Format"
+                            && choice.output_behavior == ScriptOutputBehavior::NotifyOnly
+                    })
+                })
+            })
+        });
+
+        // 3. Switching back to KeepOpen omits outputBehavior from repo-settings.json.
+        view.update_in(cx, |app, window, cx| {
+            app.open_manage_scripts(repo.clone(), window, cx);
+            app.open_edit_custom_script(0, window, cx);
+        });
+        cx.run_until_parked();
+        let keep_btn = cx
+            .debug_bounds("repo-script-output-keep-open")
+            .expect("Keep open button is drawn")
+            .center();
+        cx.simulate_click(keep_btn, gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+        view.update_in(cx, |app, window, cx| app.submit_dialog(window, cx));
+        eventually(cx, "Manage Scripts saved with KeepOpen", |cx| {
+            view.read_with(cx, |app, _| app.dialog.is_none())
+        });
+        let saved: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(scratch.config.join("repo-settings.json")).unwrap(),
+        )
+        .unwrap();
+        let scripts = saved[&repo.path]["customScripts"].as_array().unwrap();
+        assert!(scripts[0].get("outputBehavior").is_none());
     }
 
     #[gpui_kit::test]

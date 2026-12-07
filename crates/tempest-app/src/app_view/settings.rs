@@ -21,6 +21,7 @@ use tempest_core::config::{
 };
 use tempest_core::formatters::{self, FormatterOption, LspFormattingSupport};
 use tempest_core::keystroke::format_keystroke;
+use tempest_core::review_stats;
 use tempest_core::secrets::{MacKeychain, SecretStore};
 use tempest_core::types::PaneTabKind;
 
@@ -56,6 +57,7 @@ impl AppCore {
         let was_light = self.config.theme == Some(tempest_core::config::Theme::Light);
         let updates_were = (self.config.check_for_updates, self.config.install_updates_on_quit);
         let perf_was = self.config.performance_logging.clone();
+        let review_telemetry_was = self.config.review_telemetry.clone();
         let browser_auto_was = self.config.browser_automation.clone();
         let worktree_order_was = self.config.worktree_order.unwrap_or_default();
         change(&mut self.config);
@@ -63,6 +65,18 @@ impl AppCore {
             && self.config.worktree_order.unwrap_or_default() != WorktreeOrder::Manual
         {
             self.refresh_sidebar_info(cx);
+        }
+        if review_telemetry_was != self.config.review_telemetry {
+            let next_config = self.config.clone();
+            let views: Vec<_> = self.windows.iter().map(|w| w.view.clone()).collect();
+            cx.defer(move |cx| {
+                for view in views {
+                    let review = view.upgrade().and_then(|v| v.read(cx).pr_review.clone());
+                    if let Some(review) = review {
+                        review.update(cx, |review, cx| review.set_config(&next_config, cx));
+                    }
+                }
+            });
         }
         if browser_auto_was != self.config.browser_automation {
             let next = self.config.browser_automation.clone();
@@ -211,6 +225,75 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         self.core.update(cx, |core, cx| core.set_keybinding(command, binding, cx));
+    }
+
+    /// Export a redacted PR Review & Change Review statistics bundle (JSON + Markdown)
+    /// off the main thread and reveal it in Finder.
+    pub(super) fn export_review_stats(&mut self, cx: &mut Context<Self>) {
+        let paths = self.core.read(cx).paths.clone();
+        cx.spawn(async move |this, cx| {
+            let exported = cx
+                .background_executor()
+                .spawn(async move { review_stats::export_bundle_files(&paths, None, true) })
+                .await;
+            let _ = this.update(cx, |this, cx| match exported {
+                Ok(files) => {
+                    if this.core.read(cx).live {
+                        cx.reveal_path(&files.json_path);
+                    }
+                    this.notice = Some(format!(
+                        "Exported {} redacted review event(s) to {} and {}.",
+                        files.event_count,
+                        files.json_path.display(),
+                        files.markdown_path.display(),
+                    ));
+                    cx.notify();
+                }
+                Err(error) => {
+                    this.notice = Some(format!("Could not export review statistics: {error}"));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Copy the redacted Markdown summary of PR Review & Change Review statistics.
+    pub(super) fn copy_review_stats_summary(&mut self, cx: &mut Context<Self>) {
+        let path = self.core.read(cx).paths.review_telemetry_file();
+        cx.spawn(async move |this, cx| {
+            let summary = cx
+                .background_executor()
+                .spawn(async move { review_stats::summarize_telemetry_markdown(&path, true) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(summary));
+                this.notice =
+                    Some("Copied redacted review statistics summary to clipboard.".into());
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Remove the local review statistics log and rotated backup.
+    pub(super) fn clear_review_stats(&mut self, cx: &mut Context<Self>) {
+        let paths = self.core.read(cx).paths.clone();
+        cx.spawn(async move |this, cx| {
+            let cleared = cx
+                .background_executor()
+                .spawn(async move { review_stats::clear_telemetry(&paths) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.notice = Some(match cleared {
+                    Ok(true) => "Cleared local review statistics.".into(),
+                    Ok(false) => "No local review statistics to clear.".into(),
+                    Err(error) => format!("Could not clear review statistics: {error}"),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Close Settings in this window and release the singleton Settings slot.
@@ -1192,6 +1275,7 @@ fn pages(view: &WeakEntity<AppView>, app: &AppCore) -> Vec<SettingPage> {
         diagnostics_page(view, app),
         super::phone::phone_page(view),
         super::linear::linear_page(view),
+        super::claude_cloud::claude_cloud_page(view),
     ]
 }
 
@@ -1200,7 +1284,7 @@ fn pages(view: &WeakEntity<AppView>, app: &AppCore) -> Vec<SettingPage> {
 pub(super) fn page_index_for(wanted: &str) -> Option<usize> {
     let trimmed = wanted.trim();
     if let Ok(index) = trimmed.parse::<usize>() {
-        return (index < 11).then_some(index);
+        return (index < 12).then_some(index);
     }
     match trimmed.to_ascii_lowercase().as_str() {
         "general" => Some(0),
@@ -1214,6 +1298,7 @@ pub(super) fn page_index_for(wanted: &str) -> Option<usize> {
         "diagnostics" => Some(8),
         "phone" => Some(9),
         "linear" => Some(10),
+        "claude-cloud" | "claude cloud" | "cloud" => Some(11),
         _ => None,
     }
 }
@@ -1476,17 +1561,23 @@ fn per_language_formatters_group(view: &WeakEntity<AppView>, app: &AppCore) -> S
     group
 }
 
-/// Performance diagnostics: background logging toggle, thresholds, reset, and log path.
+/// Performance diagnostics and opt-in review statistics.
 fn diagnostics_page(view: &WeakEntity<AppView>, app: &AppCore) -> SettingPage {
     let perf_log_path = app.paths.perf_log_file().to_string_lossy().into_owned();
+    let review_log_path = app.paths.review_telemetry_file().to_string_lossy().into_owned();
     let threshold_options =
         NumberFieldOptions { min: 0.0, max: MAX_PERF_THRESHOLD_MS as f64, step: 50.0 };
     let reset_view = view.clone();
     let copy_path = perf_log_path.clone();
+    let export_view = view.clone();
+    let copy_summary_view = view.clone();
+    let clear_view = view.clone();
+    let copy_review_path = review_log_path.clone();
+    let reveal_review_path = review_log_path.clone();
 
     SettingPage::new("Diagnostics")
         .icon(Icon::new(IconName::Cpu))
-        .description("Record slow background work in release builds without opening developer tools.")
+        .description("Local diagnostics and opt-in review statistics. Nothing is sent automatically.")
         .group(
             SettingGroup::new()
                 .title("Performance log")
@@ -1641,6 +1732,176 @@ fn diagnostics_page(view: &WeakEntity<AppView>, app: &AppCore) -> SettingPage {
                             .into_any_element()
                     })
                     .keywords(["diagnostics", "log", "path", "backend.jsonl", "performance"]),
+                ),
+        )
+        .group(
+            SettingGroup::new()
+                .title("Review statistics")
+                .description(
+                    "Opt-in local metrics for PR Review and Change Review so you can export redacted files to share or analyze in a Tempest session. Never records source code, diffs, comments, or prompts.",
+                )
+                .item(
+                    SettingItem::new(
+                        "Gather PR Review and Change Review statistics",
+                        switch(
+                            view,
+                            AppConfig::review_telemetry_enabled,
+                            AppConfig::set_review_telemetry_enabled,
+                        ),
+                    )
+                    .description(
+                        "Off by default. Records timings, guide verification, findings breakdown, and feature usage to a private local JSONL log.",
+                    )
+                    .keywords([
+                        "diagnostics",
+                        "review",
+                        "pr review",
+                        "change review",
+                        "statistics",
+                        "telemetry",
+                        "reviewTelemetry",
+                        "self-improvement",
+                    ]),
+                )
+                .item(
+                    SettingItem::render(move |_, _, _| {
+                        let export = export_view.clone();
+                        let copy_summary = copy_summary_view.clone();
+                        let clear = clear_view.clone();
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap_2()
+                            .child({
+                                let btn = div().child(
+                                    Button::new("diagnostics-review-stats-export")
+                                        .outline()
+                                        .xsmall()
+                                        .icon(IconName::FolderOpen)
+                                        .label("Export Redacted Bundle…")
+                                        .on_click(move |_, _, cx| {
+                                            let _ = export.update(cx, |this, cx| {
+                                                this.export_review_stats(cx);
+                                            });
+                                        }),
+                                );
+                                #[cfg(test)]
+                                let btn =
+                                    btn.debug_selector(|| "diagnostics-review-stats-export".into());
+                                btn
+                            })
+                            .child({
+                                let btn = div().child(
+                                    Button::new("diagnostics-review-stats-copy")
+                                        .outline()
+                                        .xsmall()
+                                        .icon(IconName::Copy)
+                                        .label("Copy Redacted Summary")
+                                        .on_click(move |_, _, cx| {
+                                            let _ = copy_summary.update(cx, |this, cx| {
+                                                this.copy_review_stats_summary(cx);
+                                            });
+                                        }),
+                                );
+                                #[cfg(test)]
+                                let btn =
+                                    btn.debug_selector(|| "diagnostics-review-stats-copy".into());
+                                btn
+                            })
+                            .child({
+                                let btn = div().child(
+                                    Button::new("diagnostics-review-stats-clear")
+                                        .outline()
+                                        .xsmall()
+                                        .label("Clear Data")
+                                        .on_click(move |_, _, cx| {
+                                            let _ = clear.update(cx, |this, cx| {
+                                                this.clear_review_stats(cx);
+                                            });
+                                        }),
+                                );
+                                #[cfg(test)]
+                                let btn =
+                                    btn.debug_selector(|| "diagnostics-review-stats-clear".into());
+                                btn
+                            })
+                            .into_any_element()
+                    })
+                    .keywords([
+                        "diagnostics",
+                        "review",
+                        "statistics",
+                        "export",
+                        "debrief",
+                        "clear",
+                        "telemetry",
+                    ]),
+                )
+                .item(
+                    SettingItem::render(move |_, _, _| {
+                        let path_to_copy = copy_review_path.clone();
+                        let path_to_reveal = reveal_review_path.clone();
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .rounded_md()
+                            .px_3()
+                            .py_2()
+                            .bg(theme::surface0())
+                            .border_1()
+                            .border_color(theme::surface1())
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .font_family(tempest_ui::theme::mono_font())
+                                    .text_size(px(11.))
+                                    .text_color(theme::subtext())
+                                    .truncate()
+                                    .child(review_log_path.clone()),
+                            )
+                            .child(
+                                Button::new("diagnostics-reveal-review-log")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::FolderOpen)
+                                    .tooltip("Reveal in Finder")
+                                    .on_click(move |_, _, cx| {
+                                        let target = std::path::Path::new(&path_to_reveal);
+                                        if target.exists() {
+                                            cx.reveal_path(target);
+                                        } else if let Some(parent) = target.parent() {
+                                            cx.reveal_path(parent);
+                                        }
+                                    }),
+                            )
+                            .child(
+                                Button::new("diagnostics-copy-review-log-path")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Copy)
+                                    .tooltip("Copy log path")
+                                    .on_click(move |_, _, cx| {
+                                        cx.write_to_clipboard(
+                                            gpui_kit::ClipboardItem::new_string(
+                                                path_to_copy.clone(),
+                                            ),
+                                        );
+                                    }),
+                            )
+                            .into_any_element()
+                    })
+                    .keywords([
+                        "diagnostics",
+                        "review",
+                        "review-telemetry.jsonl",
+                        "path",
+                        "telemetry",
+                    ]),
                 ),
         )
 }
@@ -2428,6 +2689,79 @@ mod tests {
                 .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
                 .is_some_and(|disk| disk["changeReview"] == "off")
         });
+    }
+
+    #[gpui_kit::test]
+    fn diagnostics_page_toggles_review_statistics_opt_in_and_exports_redacted_bundle(
+        cx: &mut TestAppContext,
+    ) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let config_path = scratch.config.join("config.json");
+        let paths = view.read_with(cx, |app, cx| app.core.read(cx).paths.clone());
+
+        // Off by default (strictly opt-in).
+        view.read_with(cx, |app, cx| {
+            assert!(!app.core.read(cx).config.review_telemetry_enabled());
+        });
+
+        // Search in Settings locates the opt-in setting on the Diagnostics page.
+        view.update_in(cx, |app, window, cx| app.run_command("open-settings", window, cx));
+        cx.run_until_parked();
+        let settings_state =
+            view.read_with(cx, |app, _| app.settings_state.clone().expect("settings state"));
+        settings_state.update_in(cx, |state, window, cx| {
+            state.set_query("Gather PR Review and Change Review statistics", window, cx);
+        });
+        cx.run_until_parked();
+        let diag_page = settings_state.read_with(cx, |state, _| state.selected_index().page_ix);
+        assert_eq!(diag_page, 8);
+
+        // Enabling persists reviewTelemetry.enabled = true to config.json.
+        view.update(cx, |app, cx| {
+            app.change_config(|config| config.set_review_telemetry_enabled(true), cx);
+        });
+        eventually(cx, "reviewTelemetry saved to config.json", |_| {
+            std::fs::read_to_string(&config_path)
+                .ok()
+                .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+                .is_some_and(|disk| disk["reviewTelemetry"]["enabled"] == true)
+        });
+
+        // Record a sample event and run the Export Review Statistics command.
+        tempest_core::review_stats::append_telemetry(
+            &paths,
+            &tempest_core::review_stats::ReviewTelemetryEvent::PrOpened {
+                pr: "SecretCo/app#7".into(),
+                head_oid: "abcd1234".into(),
+                file_count: 2,
+                logic_lines: 10,
+                total_lines: 25,
+                mechanical_files: 1,
+                pure_move_files: 0,
+                diff_load_ms: Some(120),
+                cached_guide_hit: Some(true),
+                ts_ms: 100,
+            },
+        )
+        .unwrap();
+        view.update_in(cx, |app, window, cx| app.run_command("review-stats.export", window, cx));
+        eventually(cx, "redacted bundle exported", |cx| {
+            view.read_with(cx, |app, _| {
+                app.notice
+                    .as_deref()
+                    .is_some_and(|n| n.contains("Exported 1 redacted review event(s)"))
+            })
+        });
+
+        let exports_dir = paths.review_telemetry_exports_dir();
+        let files: Vec<_> =
+            std::fs::read_dir(&exports_dir).unwrap().flatten().map(|e| e.path()).collect();
+        assert_eq!(files.len(), 2, "expected .json and .md export files: {files:?}");
+        for file in files {
+            let body = std::fs::read_to_string(&file).unwrap();
+            assert!(!body.contains("SecretCo"), "export leaked repo name: {body}");
+            assert!(!body.contains("abcd1234"), "export leaked commit sha: {body}");
+        }
     }
 
     /// Exercises the Environment page's real Keychain path under a scratch

@@ -14,13 +14,36 @@ here. `PORTING.md` has the full account of what was carried over and how.
 ### Added
 
 - **Order worktrees by creation date, last modified, or manually with drag and drop.** The **WORKTREES** heading at the top of the sidebar now has an ordering menu (also under **Settings → General → Worktrees → Worktree order**, `worktreeOrder` in `config.json`) to sort each repository's worktrees — including linked and unlinked SSH host worktrees — by **Creation date** (newest first), **Last modified** (most recently committed or edited first), or **Manual** (the default). When set to **Manual**, drag any worktree row onto the top or bottom half of another worktree in the same repository to place it above or below; your order is saved per repository in `session-state.json`, stays intact across renames and when temporarily switching to another ordering mode, and syncs across open windows.
-- The sidebar always shows a **HOSTS** heading, even before you add a host, with a **+** button that opens **Add SSH Host…**. Before, the heading appeared only once you had a host, and adding one meant going through the **…** menu beside **Add repository**.
+- **Opt-in local statistics for PR Review and Change Review.** Turn on **Gather PR Review and Change Review statistics** under **Settings → Diagnostics → Review statistics** (`reviewTelemetry.enabled` in `config.json`, off by default) or from PR Review's feedback bar to record structured local metrics in `review-telemetry.jsonl` (private `0600` file, rotated at 10 MiB). For PR Review, Tempest records diff load timings, mechanical/pure-move line folding, cached guide hits, file dwell time by category, guide build latency and verification health (grounded claims, unplaced hunks, rejected quotes, unexplained files, failures), guided-mode switches, block ratings, inline Ask latency and pin/comment follow-through, critique-to-review conversion, quiz scores, diff toggles, comments, review submissions, and Checks panel/fix/re-run usage. For Change Review (`tempest review`, MCP tools, and **Review Changes**), Tempest records run source, total and per-stage latencies, per-agent reporting and failure rates, focused-pass yield, pairing fallbacks, Fix / Ask first / Withheld counts and reasons, checker batch failures, intent and open-reading quote verification rates, harm ordering, and repeat-review fix resolution and diff growth. Source code, diffs, comments, finding prose, and prompts are never recorded. Export a redacted JSON bundle and companion Markdown debrief (with repository names, PR numbers, worktree paths, file paths, commit hashes, and review IDs replaced by anonymous labels, ready to share or pass to a Tempest session) from **Settings → Diagnostics**, PR Review's feedback bar, the **Export Review Statistics** command, or `tempest review stats` (`export`, `status`, `clear`, and `--unredacted` / `--json`).
 
 ### Fixed
 
 ### Changed
 
 ### Removed
+
+## [0.39.0] - 2026-12-07
+
+### Added
+
+- **Choose whether custom scripts stay open, close on completion, or run in the background with a notification.** In **Run → Manage Scripts…**, each custom script now has a **Run pane** choice (**Keep open**, **Close on complete**, or **Notify only**, stored as `outputBehavior` in `repo-settings.json`). **Keep open** behaves as before. **Close on complete** opens the Run pane while the script runs and closes its tab (and hides the Run pane if nothing else needs it) once the script exits with status 0, leaving it open if it fails or is stopped. **Notify only** runs the script without raising the Run pane and posts a notification when it finishes; on failure, the tab is kept in the Run pane so clicking the notification opens the output.
+- The sidebar always shows a **HOSTS** heading, even before you add a host, with a **+** button that opens **Add SSH Host…**. Before, the heading appeared only once you had a host, and adding one meant going through the **…** menu beside **Add repository**.
+- **Add a Folder on an SSH host now shows the folders there as you type.**
+  Under the path field is a list of the folders in the one you have typed,
+  asked of the host, narrowed to those starting with what follows the last
+  `/` (at most ten at a time: type more of the name to narrow them). Click
+  a folder to go into it, or `..` to go up, and press Tab to complete the
+  name you are typing, as a shell does; Tab stays in the field. Hidden
+  folders appear once you type a `.`.
+- **View, create, follow, and steer Claude Cloud and Managed Agents sessions in Tempest.** Click the **Claude Cloud Sessions** cloud icon in the activity bar — or run **Claude Cloud Sessions** from the command palette — to browse and interact with both **Claude Code Cloud** (`claude.ai/code` / `claude --cloud`) sessions and **Anthropic Managed Agents** sessions side by side. Claude Code Cloud reuses your existing `claude` CLI OAuth sign-in (`CLAUDE_CODE_OAUTH_TOKEN`, `~/.claude/.credentials.json`, or Keychain) automatically; Managed Agents uses an Anthropic API key stored in Keychain under **Settings → Claude Cloud** (or `ANTHROPIC_API_KEY`). From **Claude Cloud Sessions**, click **New Session** to start either kind (prefilling the active worktree's GitHub repository and branch), follow running sessions live (real-time event streaming for Managed Agents and live polling for Claude Code Cloud), send follow-up messages, **Allow** or **Deny** pending tool approvals, **Interrupt** a running Managed Agent, **Archive** finished sessions, click **Open in Browser** to view a Claude Code Cloud session at `claude.ai/code` in a Tempest browser tab, click **Teleport Here** to pull a cloud session into a local Claude tab (`claude --teleport`) with Tempest's hooks and MCP tools, or click **Connect Terminal** to attach via `ant beta:sessions connect`. The same workflows are also available from the command line through `tempest cloud status|list|show|events|create|send|approve|deny|interrupt|archive|agents|environments` (with `--json`).
+
+### Fixed
+
+- Automatic Linear ticket pickup no longer stops without saying why when Tempest's limit on concurrent agents is reached. **Settings → Linear** now shows, under each repository, that pickup is waiting for a free agent slot, how many agents are active, and the limit (`maxConcurrentAgents` in `config.json`, 8 unless set).
+
+### Changed
+
+- The limit on concurrent agents (`maxConcurrentAgents`, 8 unless set) now counts only agents that are working, waiting for your input, or just starting. Idle and finished agent tabs left open no longer use up a slot, so they don't stop a fan-out run or automatic Linear ticket pickup from starting new agents.
 
 ## [0.38.0] - 2026-12-06
 

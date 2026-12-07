@@ -38,6 +38,10 @@ pub(super) struct AgentLaunchOverride {
     pub prompt: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
+    /// Claude only: launch `claude --teleport <session_id>`.
+    pub teleport_session_id: Option<String>,
+    /// Shell only: launch `ant beta:sessions connect <session_id>`.
+    pub ant_connect_session_id: Option<String>,
 }
 
 enum ContestantAction {
@@ -138,14 +142,18 @@ pub(super) fn keeps_fan_out_view(command_id: &str) -> bool {
 }
 
 impl AppCore {
-    /// Number of currently live coding-agent terminals across all worktrees
-    /// (primary trees, detached windows, and in-flight detached moves),
-    /// used to enforce the global concurrent-agent cap.
-    pub(super) fn live_agent_count(&self) -> usize {
+    /// Number of live coding agents across all worktrees (primary trees,
+    /// detached windows, and in-flight detached moves) that count toward the
+    /// global concurrent-agent cap: idle and finished agents are left out
+    /// (see [`tempest_core::fan_out::counts_toward_agent_cap`]).
+    pub(super) fn active_agent_count(&self) -> usize {
         let hosted_live = self
             .hosted
             .values()
-            .filter(|h| matches!(h.kind.as_str(), "claude" | "codex" | "pi" | "antigravity"))
+            .filter(|h| {
+                matches!(h.kind.as_str(), "claude" | "codex" | "pi" | "antigravity")
+                    && tempest_core::fan_out::counts_toward_agent_cap(h.state.as_deref())
+            })
             .count();
         if self.host.is_some() {
             return hosted_live;
@@ -537,7 +545,7 @@ impl AppView {
                 core.host.clone(),
                 core.paths.clone(),
                 core.hook_binary.clone(),
-                core.live_agent_count(),
+                core.active_agent_count(),
                 core.config.max_concurrent_agents,
             )
         };
@@ -704,7 +712,7 @@ impl AppView {
                                     paths.clone(),
                                     caller,
                                 );
-                                control.live_agent_count().map_err(|err| err.message)
+                                control.active_agent_count().map_err(|err| err.message)
                             } else {
                                 Ok(snapshot_running_agents)
                             }
@@ -863,6 +871,7 @@ impl AppView {
                                     prompt: Some(plan.prompt.clone()),
                                     model: planned.spec.model.clone(),
                                     effort: planned.spec.effort.clone(),
+                                    ..Default::default()
                                 });
                                 (Some(id), None, false, ov)
                             };
@@ -1042,6 +1051,7 @@ impl AppView {
         self.set_pr_review_open(false, window, cx);
         self.managing = None;
         self.scheduled_work = None;
+        self.claude_cloud = None;
 
         if let Some(existing) = self.fan_out_view.clone() {
             if let Some(run_id) = select_run_id {

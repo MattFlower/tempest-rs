@@ -12,6 +12,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, Context, Entity, SharedString, Task, WeakEntity, Window, div, px};
 use tempest_core::config::RepoSettings;
 use tempest_core::scripts::{self, BuildFiles, Launch};
+use tempest_core::types::ScriptOutputBehavior;
 use tempest_core::worktree::SourceRepo;
 use tempest_term::hosted::{OpenSpec, PreLaunchLock, SessionHost};
 
@@ -194,6 +195,15 @@ pub(super) struct RunTab {
     view: Entity<TerminalView>,
     /// For a script on a host: what ends this run there.
     host_run: Option<HostRun>,
+    /// How the Run pane behaves when this script starts and completes.
+    output_behavior: ScriptOutputBehavior,
+    /// Whether starting this tab opened a previously hidden Run pane.
+    opened_pane: bool,
+    /// Set when the user explicitly clicked Stop on this tab.
+    stop_requested: bool,
+    /// Set when the terminal failed to spawn so the following `Exited(None)`
+    /// does not post a second failure notification.
+    spawn_failed: bool,
 }
 
 /// A worktree's Run pane.
@@ -235,12 +245,16 @@ pub(super) fn gather_scripts_from(
         .iter()
         .flatten()
         .cloned()
-        .map(|script| ScriptChoice {
-            source: "Custom",
-            name: script.name,
-            script: Some(script.script).filter(|text| !text.is_empty()),
-            script_path: script.script_path,
-            parameters: script.parameters.unwrap_or_default(),
+        .map(|script| {
+            let output_behavior = script.effective_output_behavior();
+            ScriptChoice {
+                source: "Custom",
+                name: script.name,
+                script: Some(script.script).filter(|text| !text.is_empty()),
+                script_path: script.script_path,
+                parameters: script.parameters.unwrap_or_default(),
+                output_behavior,
+            }
         })
         .collect();
     let offered = |off: Option<bool>, hidden: &Option<Vec<String>>, found: Vec<scripts::Script>| {
@@ -283,6 +297,7 @@ pub(super) fn gather_scripts_from(
             script: Some(script.command),
             script_path: None,
             parameters: Vec::new(),
+            output_behavior: ScriptOutputBehavior::KeepOpen,
         }));
     }
     choices
@@ -454,10 +469,16 @@ impl AppCore {
             let tab = pane.tabs.iter().find(|tab| tab.terminal_id == terminal_id)?;
             Some((path.as_str(), tab))
         })?;
-        let worktree = self.worktrees.values().flatten().find(|ws| ws.path == worktree_path);
+        let worktree_name = self
+            .worktrees
+            .values()
+            .flatten()
+            .find(|ws| ws.path == worktree_path)
+            .map(|worktree| worktree.label().to_owned())
+            .or_else(|| self.host_folders.find(worktree_path).map(|folder| folder.name.clone()));
         Some(tempest_core::attention::Subject {
             worktree_path: worktree_path.to_owned(),
-            worktree_name: worktree.map(|worktree| worktree.label().to_owned()),
+            worktree_name,
             kind: "run".to_owned(),
             label: Some(tab.label.clone()),
         })
@@ -586,20 +607,17 @@ impl AppCore {
                 else {
                     return;
                 };
-                let pane = this.run_panes.entry(worktree.path.clone()).or_default();
-                pane.tabs.push(RunTab {
-                    id: id.clone(),
+                this.push_run_tab(
+                    &worktree.path,
+                    id,
                     terminal_id,
-                    label: choice.name,
+                    choice.name,
                     launch,
                     view,
-                    host_run: None,
-                });
-                pane.active = Some(id.clone());
-                pane.visible = true;
-                this.notify_test_run_started(&worktree.path, &id, cx);
-                this.save_layout(cx);
-                cx.notify();
+                    None,
+                    choice.output_behavior,
+                    cx,
+                );
             });
         })
         .detach();
@@ -694,20 +712,17 @@ impl AppCore {
                     this.notice = Some(message);
                     return cx.notify();
                 };
-                let pane = this.run_panes.entry(worktree_path.clone()).or_default();
-                pane.tabs.push(RunTab {
-                    id: id.clone(),
+                this.push_run_tab(
+                    &worktree_path,
+                    id,
                     terminal_id,
-                    label: choice.name,
+                    choice.name,
                     launch,
                     view,
-                    host_run: Some(host_run),
-                });
-                pane.active = Some(id.clone());
-                pane.visible = true;
-                this.notify_test_run_started(&worktree_path, &id, cx);
-                this.save_layout(cx);
-                cx.notify();
+                    Some(host_run),
+                    choice.output_behavior,
+                    cx,
+                );
             });
         })
         .detach();
@@ -937,12 +952,10 @@ impl AppCore {
                     this.terminal_notification(&terminal_id, title, body.as_deref(), cx);
                 }
                 TerminalViewEvent::SpawnFailed(message) => {
-                    this.notify_test_run_failed(&tab_id, message, cx);
-                    cx.notify();
+                    this.on_run_tab_spawn_failed(&worktree, &tab_id, &terminal_id, message, cx);
                 }
                 TerminalViewEvent::Exited(code) => {
-                    this.notify_test_run_exited(&tab_id, *code, cx);
-                    cx.notify();
+                    this.on_run_tab_exited(&worktree, &tab_id, &terminal_id, *code, cx);
                 }
                 TerminalViewEvent::OpenUrl { url, in_pane: false } => cx.open_url(url),
                 TerminalViewEvent::OpenUrl { url, in_pane: true } => {
@@ -953,6 +966,162 @@ impl AppCore {
         })
         .detach();
         Some(view)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_run_tab(
+        &mut self,
+        worktree_path: &str,
+        id: String,
+        terminal_id: String,
+        label: String,
+        launch: Launch,
+        view: Entity<TerminalView>,
+        host_run: Option<HostRun>,
+        output_behavior: ScriptOutputBehavior,
+        cx: &mut Context<Self>,
+    ) {
+        let pane = self.run_panes.entry(worktree_path.to_owned()).or_default();
+        let was_visible = pane.visible;
+        let raise_pane = output_behavior != ScriptOutputBehavior::NotifyOnly;
+        let opened_pane = match output_behavior {
+            ScriptOutputBehavior::KeepOpen => {
+                if was_visible {
+                    for existing in &mut pane.tabs {
+                        existing.opened_pane = false;
+                    }
+                }
+                false
+            }
+            ScriptOutputBehavior::CloseOnComplete => {
+                if !was_visible {
+                    for existing in &mut pane.tabs {
+                        existing.opened_pane = false;
+                    }
+                    true
+                } else {
+                    pane.tabs.iter().any(|existing| existing.opened_pane)
+                }
+            }
+            ScriptOutputBehavior::NotifyOnly => false,
+        };
+        pane.tabs.push(RunTab {
+            id: id.clone(),
+            terminal_id,
+            label,
+            launch,
+            view,
+            host_run,
+            output_behavior,
+            opened_pane,
+            stop_requested: false,
+            spawn_failed: false,
+        });
+        if raise_pane {
+            pane.active = Some(id.clone());
+            pane.visible = true;
+        } else if pane.active.is_none() {
+            pane.active = Some(id.clone());
+        }
+        self.notify_test_run_started(worktree_path, &id, cx);
+        if raise_pane {
+            self.save_layout(cx);
+        }
+        cx.notify();
+    }
+
+    fn on_run_tab_exited(
+        &mut self,
+        worktree: &str,
+        tab_id: &str,
+        terminal_id: &str,
+        code: Option<u32>,
+        cx: &mut Context<Self>,
+    ) {
+        self.notify_test_run_exited(tab_id, code, cx);
+        let Some((behavior, opened_pane, stop_requested, spawn_failed, was_active)) =
+            self.run_panes.get(worktree).and_then(|pane| {
+                let tab = pane.tabs.iter().find(|t| t.id == tab_id)?;
+                Some((
+                    tab.output_behavior,
+                    tab.opened_pane,
+                    tab.stop_requested,
+                    tab.spawn_failed,
+                    pane.active.as_deref() == Some(tab_id),
+                ))
+            })
+        else {
+            cx.notify();
+            return;
+        };
+        match behavior {
+            ScriptOutputBehavior::KeepOpen => {
+                cx.notify();
+            }
+            ScriptOutputBehavior::CloseOnComplete => {
+                if !stop_requested && code == Some(0) {
+                    self.close_run_tab(worktree, tab_id, cx);
+                    let hid_pane = self.run_panes.get_mut(worktree).is_some_and(|pane| {
+                        let still_has_temp_tab = pane.tabs.iter().any(|tab| tab.opened_pane);
+                        if pane.visible
+                            && (pane.tabs.is_empty()
+                                || (opened_pane && was_active && !still_has_temp_tab))
+                        {
+                            pane.visible = false;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    if hid_pane {
+                        self.save_layout(cx);
+                        cx.notify();
+                    }
+                } else {
+                    cx.notify();
+                }
+            }
+            ScriptOutputBehavior::NotifyOnly => {
+                if stop_requested || spawn_failed {
+                    cx.notify();
+                    return;
+                }
+                if code == Some(0) {
+                    self.script_notification(terminal_id, "Completed", false, cx);
+                    self.close_run_tab(worktree, tab_id, cx);
+                } else {
+                    let body = match code {
+                        Some(code) => format!("Failed (exit {code})"),
+                        None => "Script ended unexpectedly".to_owned(),
+                    };
+                    self.script_notification(terminal_id, &body, true, cx);
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    fn on_run_tab_spawn_failed(
+        &mut self,
+        worktree: &str,
+        tab_id: &str,
+        terminal_id: &str,
+        message: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.notify_test_run_failed(tab_id, message, cx);
+        let notify = self
+            .run_panes
+            .get_mut(worktree)
+            .and_then(|pane| pane.tabs.iter_mut().find(|tab| tab.id == tab_id))
+            .is_some_and(|tab| {
+                tab.spawn_failed = true;
+                tab.output_behavior == ScriptOutputBehavior::NotifyOnly && !tab.stop_requested
+            });
+        if notify {
+            self.script_notification(terminal_id, "Failed to start", true, cx);
+        }
+        cx.notify();
     }
 
     pub(super) fn run_tab(&self, worktree: &str, tab_id: &str) -> Option<&RunTab> {
@@ -984,6 +1153,13 @@ impl AppCore {
 
     /// End a tab's script, leaving what it printed.
     pub(super) fn stop_run_tab(&mut self, worktree: &str, tab_id: &str, cx: &mut Context<Self>) {
+        if let Some(tab) = self
+            .run_panes
+            .get_mut(worktree)
+            .and_then(|pane| pane.tabs.iter_mut().find(|tab| tab.id == tab_id))
+        {
+            tab.stop_requested = true;
+        }
         let Some(tab) = self.run_tab(worktree, tab_id) else {
             return;
         };
@@ -1029,6 +1205,13 @@ impl AppCore {
             cx.notify();
             return;
         }
+        if let Some(tab) = self
+            .run_panes
+            .get_mut(worktree)
+            .and_then(|pane| pane.tabs.iter_mut().find(|tab| tab.id == tab_id))
+        {
+            tab.stop_requested = true;
+        }
         let Some(old_run) = host_run else {
             // The old run is asked to end before the new one starts, so that
             // a port or a lock it holds has the best chance of being free.
@@ -1052,6 +1235,14 @@ impl AppCore {
                     this.replace_run(&worktree, &tab_id, &old_terminal_id, &launch, Some(run), cx)
                 }
                 Err(why) => {
+                    if let Some(tab) = this
+                        .run_panes
+                        .get_mut(&worktree)
+                        .and_then(|pane| pane.tabs.iter_mut().find(|tab| tab.id == tab_id))
+                        && tab.terminal_id == old_terminal_id
+                    {
+                        tab.stop_requested = false;
+                    }
                     this.notice = Some(format!("Could not restart the script: {why}"));
                     cx.notify();
                 }
@@ -1094,6 +1285,8 @@ impl AppCore {
             let on_host = tab.host_run.is_some();
             tab.terminal_id = terminal_id;
             tab.host_run = host_run;
+            tab.stop_requested = false;
+            tab.spawn_failed = false;
             if on_host {
                 release_in_background(&old, cx);
             }
@@ -1215,6 +1408,9 @@ impl AppView {
             self.core.update(cx, |core, cx| {
                 let pane = core.run_panes.entry(path).or_default();
                 pane.visible = !pane.visible;
+                for tab in &mut pane.tabs {
+                    tab.opened_pane = false;
+                }
                 cx.notify();
             });
             self.save_layout(cx);
@@ -1288,6 +1484,7 @@ impl AppView {
         self.managing = None;
         self.fan_out_view = None;
         self.scheduled_work = None;
+        self.claude_cloud = None;
         self.file_menu = None;
         self.tab_menu = None;
         if self.selected.as_deref() != Some(worktree) {
@@ -1628,6 +1825,7 @@ mod tests {
             script: None,
             script_path: Some("-n".to_owned()),
             parameters: Vec::new(),
+            output_behavior: ScriptOutputBehavior::KeepOpen,
         };
         view.update_in(cx, |app, window, cx| app.run_script(worktree.clone(), choice, window, cx));
         // zsh given `-n` alone would read it as "do not run commands".
@@ -1684,6 +1882,7 @@ mod tests {
                             parameters: None,
                             show_output: None,
                             run_mode: None,
+                            output_behavior: None,
                         }]),
                         ..Default::default()
                     },
@@ -1793,6 +1992,7 @@ mod tests {
                     script: Some("sleep 300".to_owned()),
                     script_path: None,
                     parameters: Vec::new(),
+                    output_behavior: ScriptOutputBehavior::KeepOpen,
                 };
                 app.start_script(worktree.clone(), choice, BTreeMap::new(), cx)
             })
@@ -1832,6 +2032,7 @@ mod tests {
             script: Some("echo quick-output".to_owned()),
             script_path: None,
             parameters: Vec::new(),
+            output_behavior: ScriptOutputBehavior::KeepOpen,
         };
         let quick = view
             .update_in(cx, |app, _, cx| {
@@ -1865,6 +2066,7 @@ mod tests {
             script: Some("touch never.txt; sleep 300".to_owned()),
             script_path: None,
             parameters: Vec::new(),
+            output_behavior: ScriptOutputBehavior::KeepOpen,
         };
         let never = view
             .update_in(cx, |app, _, cx| {
@@ -1904,6 +2106,7 @@ mod tests {
                 name: "WHO".to_owned(),
                 display_name: "Who".to_owned(),
             }],
+            output_behavior: ScriptOutputBehavior::KeepOpen,
         };
         view.update_in(cx, |app, window, cx| app.run_script(worktree.clone(), choice, window, cx));
         cx.run_until_parked();
@@ -1969,6 +2172,7 @@ mod tests {
             ),
             script_path: None,
             parameters: Vec::new(),
+            output_behavior: ScriptOutputBehavior::KeepOpen,
         };
         view.update_in(cx, |app, window, cx| {
             app.core.update(cx, |core, _| core.performed_effects.clear());
@@ -2080,6 +2284,7 @@ mod tests {
             script: Some("sleep 30".to_owned()),
             script_path: None,
             parameters: Vec::new(),
+            output_behavior: ScriptOutputBehavior::KeepOpen,
         };
 
         view.update_in(cx, |app, window, cx| {
@@ -2323,6 +2528,7 @@ mod tests {
             script: Some("sleep 30".to_owned()),
             script_path: None,
             parameters: Vec::new(),
+            output_behavior: ScriptOutputBehavior::KeepOpen,
         };
         view.update_in(cx, |app, window, cx| {
             app.run_script(worktree.clone(), choice, window, cx);
@@ -2410,6 +2616,7 @@ mod tests {
             script: Some("sleep 30".to_owned()),
             script_path: None,
             parameters: Vec::new(),
+            output_behavior: ScriptOutputBehavior::KeepOpen,
         };
 
         // 1. External worktree removal via sidebar refresh forgets its Run pane and banner.
@@ -2529,11 +2736,585 @@ mod tests {
             script: Some("echo \"marker=$TEMPEST_ZPROFILE_MARKER\"".to_owned()),
             script_path: None,
             parameters: Vec::new(),
+            output_behavior: ScriptOutputBehavior::KeepOpen,
         };
         view.update_in(cx, |app, window, cx| app.run_script(worktree.clone(), choice, window, cx));
         eventually(cx, "real zsh -l login shell sourced .zprofile", |cx| {
             view.read_with(cx, |app, cx| app.core.read(cx).run_pane_visible(&worktree))
                 && output(&view, &worktree, cx).contains("marker=from-zprofile")
+        });
+    }
+
+    #[gpui_kit::test]
+    fn close_on_complete_closes_tab_and_hides_pane_on_success_but_keeps_open_on_failure(
+        cx: &mut TestAppContext,
+    ) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let worktree = scratch.worktree.clone();
+        let marker = std::path::Path::new(&worktree).join("close-on-complete-ok.txt");
+
+        // 1. Succeeding CloseOnComplete script closes its tab and hides the Run pane.
+        let ok_choice = ScriptChoice {
+            source: "Custom",
+            name: "Format".to_owned(),
+            script: Some(format!("echo ok > '{}'", marker.display())),
+            script_path: None,
+            parameters: Vec::new(),
+            output_behavior: ScriptOutputBehavior::CloseOnComplete,
+        };
+        view.update_in(cx, |app, window, cx| {
+            app.run_script(worktree.clone(), ok_choice, window, cx);
+        });
+        eventually(cx, "close-on-complete script ran, closed its tab, and hid the pane", |cx| {
+            marker.exists()
+                && view.read_with(cx, |app, cx| {
+                    let core = app.core.read(cx);
+                    !core.run_pane_visible(&worktree)
+                        && core.run_panes.get(&worktree).is_some_and(|pane| pane.tabs.is_empty())
+                })
+        });
+
+        // 2. Failing CloseOnComplete script keeps its tab and pane open for inspection.
+        let fail_choice = ScriptChoice {
+            source: "Custom",
+            name: "Lint".to_owned(),
+            script: Some("echo lint-boom; exit 3".to_owned()),
+            script_path: None,
+            parameters: Vec::new(),
+            output_behavior: ScriptOutputBehavior::CloseOnComplete,
+        };
+        view.update_in(cx, |app, window, cx| {
+            app.run_script(worktree.clone(), fail_choice, window, cx);
+        });
+        eventually(cx, "failing close-on-complete script stays open", |cx| {
+            view.read_with(cx, |app, cx| {
+                let core = app.core.read(cx);
+                core.run_pane_visible(&worktree)
+                    && core.run_panes.get(&worktree).is_some_and(|pane| {
+                        pane.tabs.len() == 1
+                            && pane.tabs[0].view.read(cx).exit_code() == Some(Some(3))
+                    })
+            }) && output(&view, &worktree, cx).contains("lint-boom")
+        });
+
+        // Clean up the failed tab and start a visible KeepOpen server tab.
+        let failed_id =
+            view.read_with(cx, |app, cx| app.core.read(cx).run_panes[&worktree].tabs[0].id.clone());
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| core.close_run_tab(&worktree, &failed_id, cx));
+        });
+        let server_choice = ScriptChoice {
+            source: "Custom",
+            name: "Dev Server".to_owned(),
+            script: Some("sleep 30".to_owned()),
+            script_path: None,
+            parameters: Vec::new(),
+            output_behavior: ScriptOutputBehavior::KeepOpen,
+        };
+        view.update_in(cx, |app, window, cx| {
+            app.run_script(worktree.clone(), server_choice, window, cx);
+        });
+        eventually(cx, "dev server tab is running in visible Run pane", |cx| {
+            view.read_with(cx, |app, cx| {
+                let core = app.core.read(cx);
+                core.run_pane_visible(&worktree)
+                    && core.run_panes.get(&worktree).is_some_and(|pane| pane.tabs.len() == 1)
+            })
+        });
+        let server_id =
+            view.read_with(cx, |app, cx| app.core.read(cx).run_panes[&worktree].tabs[0].id.clone());
+
+        // 3. When Run pane was already visible with another tab, CloseOnComplete closes
+        //    only its own tab and leaves the pane visible on the remaining tab.
+        let quick_marker = std::path::Path::new(&worktree).join("close-on-complete-2.txt");
+        let quick_choice = ScriptChoice {
+            source: "Custom",
+            name: "Check".to_owned(),
+            script: Some(format!("echo ok > '{}'", quick_marker.display())),
+            script_path: None,
+            parameters: Vec::new(),
+            output_behavior: ScriptOutputBehavior::CloseOnComplete,
+        };
+        view.update_in(cx, |app, window, cx| {
+            app.run_script(worktree.clone(), quick_choice, window, cx);
+        });
+        eventually(
+            cx,
+            "second close-on-complete closes itself while keeping server tab visible",
+            |cx| {
+                quick_marker.exists()
+                    && view.read_with(cx, |app, cx| {
+                        let core = app.core.read(cx);
+                        core.run_pane_visible(&worktree)
+                            && core.run_panes.get(&worktree).is_some_and(|pane| {
+                                pane.tabs.len() == 1
+                                    && pane.tabs[0].id == server_id
+                                    && pane.active.as_deref() == Some(server_id.as_str())
+                            })
+                    })
+            },
+        );
+
+        // 4. When Run pane was hidden (even with a background tab), CloseOnComplete
+        //    re-hides the pane once its own tab finishes.
+        view.update(cx, |app, cx| app.toggle_run_pane(cx));
+        view.read_with(cx, |app, cx| assert!(!app.core.read(cx).run_pane_visible(&worktree)));
+        let restore_marker = std::path::Path::new(&worktree).join("close-on-complete-3.txt");
+        let restore_choice = ScriptChoice {
+            source: "Custom",
+            name: "Quick".to_owned(),
+            script: Some(format!("echo ok > '{}'", restore_marker.display())),
+            script_path: None,
+            parameters: Vec::new(),
+            output_behavior: ScriptOutputBehavior::CloseOnComplete,
+        };
+        view.update_in(cx, |app, window, cx| {
+            app.run_script(worktree.clone(), restore_choice, window, cx);
+        });
+        eventually(cx, "close-on-complete restores previously hidden pane", |cx| {
+            restore_marker.exists()
+                && view.read_with(cx, |app, cx| {
+                    let core = app.core.read(cx);
+                    !core.run_pane_visible(&worktree)
+                        && core.run_panes.get(&worktree).is_some_and(|pane| {
+                            pane.tabs.len() == 1 && pane.tabs[0].id == server_id
+                        })
+                })
+        });
+
+        // 5. Stopping a CloseOnComplete script leaves its tab open.
+        let stop_choice = ScriptChoice {
+            source: "Custom",
+            name: "Long".to_owned(),
+            script: Some("echo started-long; sleep 30".to_owned()),
+            script_path: None,
+            parameters: Vec::new(),
+            output_behavior: ScriptOutputBehavior::CloseOnComplete,
+        };
+        let stop_tab_id = view
+            .update_in(cx, |app, _, cx| {
+                app.start_script(worktree.clone(), stop_choice, BTreeMap::new(), cx)
+            })
+            .unwrap();
+        eventually(cx, "long close-on-complete tab started", |cx| {
+            output(&view, &worktree, cx).contains("started-long")
+        });
+        view.update(cx, |app, cx| app.stop_run_tab(&worktree, &stop_tab_id, cx));
+        eventually(cx, "stopped close-on-complete tab stays open", |cx| {
+            view.read_with(cx, |app, cx| {
+                let core = app.core.read(cx);
+                core.run_pane_visible(&worktree)
+                    && core
+                        .run_tab(&worktree, &stop_tab_id)
+                        .is_some_and(|tab| tab.view.read(cx).exit_code().is_some())
+            })
+        });
+    }
+
+    #[gpui_kit::test]
+    fn notify_only_runs_without_raising_pane_and_notifies_on_success_and_failure(
+        cx: &mut TestAppContext,
+    ) {
+        use tempest_core::attention::{Effect, notification_terminal};
+        use tempest_core::config::NotificationsConfig;
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let worktree = scratch.worktree.clone();
+        let marker = std::path::Path::new(&worktree).join("notify-only-ok.txt");
+
+        // 1. Succeeding NotifyOnly script never opens the Run pane, posts a completion
+        //    notification that survives tab cleanup, and closes its tab.
+        let ok_choice = ScriptChoice {
+            source: "Custom",
+            name: "Sync".to_owned(),
+            script: Some(format!("echo synced > '{}'", marker.display())),
+            script_path: None,
+            parameters: Vec::new(),
+            output_behavior: ScriptOutputBehavior::NotifyOnly,
+        };
+        view.update_in(cx, |app, window, cx| {
+            app.core.update(cx, |core, _| core.performed_effects.clear());
+            app.run_script(worktree.clone(), ok_choice, window, cx);
+        });
+        eventually(cx, "notify-only script completes with notification and hidden pane", |cx| {
+            marker.exists()
+                && view.read_with(cx, |app, cx| {
+                    let core = app.core.read(cx);
+                    !core.run_pane_visible(&worktree)
+                        && core.run_panes.get(&worktree).is_some_and(|pane| pane.tabs.is_empty())
+                        && core.performed_effects.iter().any(
+                            |effect| matches!(effect, Effect::Notify(n) if n.body == "Completed"),
+                        )
+                })
+        });
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            let posted = core
+                .performed_effects
+                .iter()
+                .find_map(|effect| match effect {
+                    Effect::Notify(n) => Some(n),
+                    _ => None,
+                })
+                .expect("completion notification posted");
+            assert_eq!(posted.title, "default · Sync");
+            assert_eq!(posted.body, "Completed");
+            assert_eq!(posted.terminal_id, None);
+            assert!(
+                !core.performed_effects.contains(&Effect::Withdraw(posted.identifier.clone())),
+                "closing the completed background tab must not withdraw its banner"
+            );
+        });
+
+        // 2. Failing NotifyOnly script still does not raise the Run pane, posts a
+        //    failure notification linked to the kept tab, and clicking it reveals the tab.
+        let fail_choice = ScriptChoice {
+            source: "Custom",
+            name: "Deploy".to_owned(),
+            script: Some("echo deploy-failed-details; exit 5".to_owned()),
+            script_path: None,
+            parameters: Vec::new(),
+            output_behavior: ScriptOutputBehavior::NotifyOnly,
+        };
+        view.update_in(cx, |app, window, cx| {
+            app.core.update(cx, |core, _| core.performed_effects.clear());
+            app.run_script(worktree.clone(), fail_choice, window, cx);
+        });
+        eventually(
+            cx,
+            "failing notify-only script posts linked notification without raising pane",
+            |cx| {
+                view.read_with(cx, |app, cx| {
+                    let core = app.core.read(cx);
+                    !core.run_pane_visible(&worktree)
+                    && core.run_panes.get(&worktree).is_some_and(|pane| pane.tabs.len() == 1)
+                    && core.performed_effects.iter().any(|effect| {
+                        matches!(effect, Effect::Notify(n) if n.body == "Failed (exit 5)")
+                    })
+                })
+            },
+        );
+        let (fail_banner_id, fail_term_id) = view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            let posted = core
+                .performed_effects
+                .iter()
+                .find_map(|effect| match effect {
+                    Effect::Notify(n) => Some(n),
+                    _ => None,
+                })
+                .expect("failure notification posted");
+            assert_eq!(posted.title, "default · Deploy");
+            assert_eq!(posted.body, "Failed (exit 5)");
+            let term = notification_terminal(&posted.identifier)
+                .expect("failure banner links to its terminal")
+                .to_owned();
+            assert_eq!(core.run_panes[&worktree].tabs[0].terminal_id, term);
+            (posted.identifier.clone(), term)
+        });
+
+        // Clicking the failure banner opens the Run pane to the failed tab and withdraws it.
+        view.update_in(cx, |app, window, cx| {
+            window.activate_window();
+            app.core.update(cx, |core, _| core.performed_effects.clear());
+            app.focus_terminal(fail_term_id.clone(), cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            assert!(core.run_pane_visible(&worktree), "clicking failure banner reveals Run pane");
+            assert!(
+                core.performed_effects.contains(&Effect::Withdraw(fail_banner_id.clone())),
+                "revealing failed tab withdraws its banner: {:?}",
+                core.performed_effects
+            );
+        });
+        assert!(output(&view, &worktree, cx).contains("deploy-failed-details"));
+
+        // 3. Respects notification silence while still running in the background.
+        let silent_marker = std::path::Path::new(&worktree).join("notify-only-silent.txt");
+        let silent_choice = ScriptChoice {
+            source: "Custom",
+            name: "Silent".to_owned(),
+            script: Some(format!("echo quiet > '{}'", silent_marker.display())),
+            script_path: None,
+            parameters: Vec::new(),
+            output_behavior: ScriptOutputBehavior::NotifyOnly,
+        };
+        view.update_in(cx, |app, window, cx| {
+            app.toggle_run_pane(cx);
+            app.core.update(cx, |core, _| {
+                core.config.notifications =
+                    Some(NotificationsConfig { silenced: Some(true), ..Default::default() });
+                core.performed_effects.clear();
+            });
+            app.run_script(worktree.clone(), silent_choice, window, cx);
+        });
+        eventually(cx, "silenced notify-only script finishes without raising or notifying", |cx| {
+            silent_marker.exists()
+                && view.read_with(cx, |app, cx| {
+                    let core = app.core.read(cx);
+                    !core.run_pane_visible(&worktree)
+                        && core
+                            .run_panes
+                            .get(&worktree)
+                            .is_some_and(|pane| pane.tabs.iter().all(|t| t.label != "Silent"))
+                })
+        });
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            assert!(
+                !core.performed_effects.iter().any(|e| matches!(e, Effect::Notify(_))),
+                "silenced notifications must suppress NotifyOnly banners: {:?}",
+                core.performed_effects
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn overlapping_close_on_complete_runs_restore_a_previously_hidden_pane(
+        cx: &mut TestAppContext,
+    ) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let worktree = scratch.worktree.clone();
+
+        // Keep a server tab running in a hidden Run pane.
+        let server = ScriptChoice {
+            source: "Custom",
+            name: "Server".to_owned(),
+            script: Some("sleep 30".to_owned()),
+            script_path: None,
+            parameters: Vec::new(),
+            output_behavior: ScriptOutputBehavior::KeepOpen,
+        };
+        view.update_in(cx, |app, window, cx| app.run_script(worktree.clone(), server, window, cx));
+        eventually(cx, "server tab is running", |cx| {
+            view.read_with(cx, |app, cx| {
+                app.core.read(cx).run_panes.get(&worktree).is_some_and(|p| p.tabs.len() == 1)
+            })
+        });
+        let server_id =
+            view.read_with(cx, |app, cx| app.core.read(cx).run_panes[&worktree].tabs[0].id.clone());
+        view.update(cx, |app, cx| app.toggle_run_pane(cx));
+        view.read_with(cx, |app, cx| assert!(!app.core.read(cx).run_pane_visible(&worktree)));
+
+        // Launch two overlapping CloseOnComplete scripts gated on marker files.
+        let gate_a = std::path::Path::new(&worktree).join("gate-a");
+        let gate_b = std::path::Path::new(&worktree).join("gate-b");
+        let make_gated = |name: &str, gate: &std::path::Path| ScriptChoice {
+            source: "Custom",
+            name: name.to_owned(),
+            script: Some(format!("while [ ! -f '{}' ]; do sleep 0.05; done", gate.display())),
+            script_path: None,
+            parameters: Vec::new(),
+            output_behavior: ScriptOutputBehavior::CloseOnComplete,
+        };
+        let tab_a = view
+            .update_in(cx, |app, _, cx| {
+                app.start_script(worktree.clone(), make_gated("A", &gate_a), BTreeMap::new(), cx)
+            })
+            .unwrap();
+        eventually(cx, "first CloseOnComplete tab opened the pane", |cx| {
+            view.read_with(cx, |app, cx| {
+                let core = app.core.read(cx);
+                core.run_pane_visible(&worktree) && core.run_tab(&worktree, &tab_a).is_some()
+            })
+        });
+        let tab_b = view
+            .update_in(cx, |app, _, cx| {
+                app.start_script(worktree.clone(), make_gated("B", &gate_b), BTreeMap::new(), cx)
+            })
+            .unwrap();
+        eventually(cx, "second overlapping CloseOnComplete tab started", |cx| {
+            view.read_with(cx, |app, cx| {
+                let core = app.core.read(cx);
+                core.run_pane_visible(&worktree) && core.run_tab(&worktree, &tab_b).is_some()
+            })
+        });
+
+        // Finishing B first closes B while keeping the pane open for A.
+        std::fs::write(&gate_b, "").unwrap();
+        eventually(cx, "B closed while A stays visible", |cx| {
+            view.read_with(cx, |app, cx| {
+                let core = app.core.read(cx);
+                core.run_pane_visible(&worktree)
+                    && core.run_tab(&worktree, &tab_b).is_none()
+                    && core.run_tab(&worktree, &tab_a).is_some()
+            })
+        });
+
+        // Finishing A closes A and restores the pane to hidden with Server intact.
+        std::fs::write(&gate_a, "").unwrap();
+        eventually(cx, "both temporary runs finished and hid the pane again", |cx| {
+            view.read_with(cx, |app, cx| {
+                let core = app.core.read(cx);
+                !core.run_pane_visible(&worktree)
+                    && core
+                        .run_panes
+                        .get(&worktree)
+                        .is_some_and(|pane| pane.tabs.len() == 1 && pane.tabs[0].id == server_id)
+            })
+        });
+
+        // A retained failed CloseOnComplete tab hidden by the user does not block
+        // a later CloseOnComplete run from re-hiding the pane.
+        let fail_script = ScriptChoice {
+            source: "Custom",
+            name: "Fail".to_owned(),
+            script: Some("exit 2".to_owned()),
+            script_path: None,
+            parameters: Vec::new(),
+            output_behavior: ScriptOutputBehavior::CloseOnComplete,
+        };
+        let fail_tab = view
+            .update_in(cx, |app, _, cx| {
+                app.start_script(worktree.clone(), fail_script, BTreeMap::new(), cx)
+            })
+            .unwrap();
+        eventually(cx, "failed CloseOnComplete tab stays open", |cx| {
+            view.read_with(cx, |app, cx| {
+                let core = app.core.read(cx);
+                core.run_pane_visible(&worktree)
+                    && core
+                        .run_tab(&worktree, &fail_tab)
+                        .is_some_and(|t| t.view.read(cx).exit_code() == Some(Some(2)))
+            })
+        });
+        view.update(cx, |app, cx| app.toggle_run_pane(cx));
+        let ok_after_fail = ScriptChoice {
+            source: "Custom",
+            name: "QuickOk".to_owned(),
+            script: Some("true".to_owned()),
+            script_path: None,
+            parameters: Vec::new(),
+            output_behavior: ScriptOutputBehavior::CloseOnComplete,
+        };
+        let ok_tab = view
+            .update_in(cx, |app, _, cx| {
+                app.start_script(worktree.clone(), ok_after_fail, BTreeMap::new(), cx)
+            })
+            .unwrap();
+        eventually(cx, "subsequent CloseOnComplete still re-hides pane", |cx| {
+            view.read_with(cx, |app, cx| {
+                let core = app.core.read(cx);
+                !core.run_pane_visible(&worktree) && core.run_tab(&worktree, &ok_tab).is_none()
+            })
+        });
+
+        // Manually toggling the pane closed and open again while a CloseOnComplete
+        // script is running clears its ownership so it will not hide the reopened pane.
+        let gate_c = std::path::Path::new(&worktree).join("gate-c");
+        let tab_c = view
+            .update_in(cx, |app, _, cx| {
+                app.start_script(worktree.clone(), make_gated("C", &gate_c), BTreeMap::new(), cx)
+            })
+            .unwrap();
+        eventually(cx, "C opened the hidden pane", |cx| {
+            view.read_with(cx, |app, cx| {
+                let core = app.core.read(cx);
+                core.run_pane_visible(&worktree) && core.run_tab(&worktree, &tab_c).is_some()
+            })
+        });
+        view.update(cx, |app, cx| {
+            app.toggle_run_pane(cx);
+            app.toggle_run_pane(cx);
+        });
+        std::fs::write(&gate_c, "").unwrap();
+        eventually(cx, "C closes itself without hiding the user-reopened pane", |cx| {
+            view.read_with(cx, |app, cx| {
+                let core = app.core.read(cx);
+                core.run_pane_visible(&worktree) && core.run_tab(&worktree, &tab_c).is_none()
+            })
+        });
+    }
+
+    #[gpui_kit::test]
+    fn notify_only_spawn_failure_posts_once_and_suppresses_when_stopped(cx: &mut TestAppContext) {
+        use tempest_core::attention::Effect;
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let worktree = scratch.worktree.clone();
+        let choice = ScriptChoice {
+            source: "Custom",
+            name: "Bg".to_owned(),
+            script: Some("sleep 30".to_owned()),
+            script_path: None,
+            parameters: Vec::new(),
+            output_behavior: ScriptOutputBehavior::NotifyOnly,
+        };
+        let tab_id = view
+            .update_in(cx, |app, _, cx| {
+                app.start_script(worktree.clone(), choice.clone(), BTreeMap::new(), cx)
+            })
+            .unwrap();
+        eventually(cx, "notify-only tab exists", |cx| {
+            view.read_with(cx, |app, cx| app.core.read(cx).run_tab(&worktree, &tab_id).is_some())
+        });
+        let term_id = view.read_with(cx, |app, cx| {
+            app.core.read(cx).run_tab(&worktree, &tab_id).unwrap().terminal_id.clone()
+        });
+
+        // SpawnFailed followed by Exited(None) (local PTY failure sequence) posts
+        // only one banner without leaking the raw working directory path.
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| {
+                core.performed_effects.clear();
+                core.on_run_tab_spawn_failed(
+                    &worktree,
+                    &tab_id,
+                    &term_id,
+                    "No such file or directory: /Users/secret/path",
+                    cx,
+                );
+                core.on_run_tab_exited(&worktree, &tab_id, &term_id, None, cx);
+            });
+        });
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            let notices: Vec<_> = core
+                .performed_effects
+                .iter()
+                .filter_map(|e| match e {
+                    Effect::Notify(n) => Some(n.body.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(notices, vec!["Failed to start"]);
+        });
+
+        // A tab that was explicitly stopped before SpawnFailed posts no failure banner.
+        let tab_id_2 = view
+            .update_in(cx, |app, _, cx| {
+                app.start_script(worktree.clone(), choice, BTreeMap::new(), cx)
+            })
+            .unwrap();
+        eventually(cx, "second notify-only tab exists", |cx| {
+            view.read_with(cx, |app, cx| app.core.read(cx).run_tab(&worktree, &tab_id_2).is_some())
+        });
+        let term_id_2 = view.read_with(cx, |app, cx| {
+            app.core.read(cx).run_tab(&worktree, &tab_id_2).unwrap().terminal_id.clone()
+        });
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| {
+                core.stop_run_tab(&worktree, &tab_id_2, cx);
+                core.performed_effects.clear();
+                core.on_run_tab_spawn_failed(
+                    &worktree,
+                    &tab_id_2,
+                    &term_id_2,
+                    "The script was stopped before it started.",
+                    cx,
+                );
+                core.on_run_tab_exited(&worktree, &tab_id_2, &term_id_2, None, cx);
+            });
+        });
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            assert!(
+                !core.performed_effects.iter().any(|e| matches!(e, Effect::Notify(_))),
+                "stopped launch must not post a failure banner: {:?}",
+                core.performed_effects
+            );
         });
     }
 }

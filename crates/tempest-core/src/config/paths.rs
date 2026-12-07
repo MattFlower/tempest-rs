@@ -148,8 +148,10 @@ paths! {
     review_sessions_file => "review-sessions.json";
     /// Cached verified PR understanding guides keyed by commit range.
     review_cache_dir => "review-cache";
-    /// Local-only beta telemetry for PR Review comprehension work.
+    /// Local-only opt-in statistics for PR Review and Change Review.
     review_telemetry_file => "review-telemetry.jsonl";
+    /// Redacted review-statistics bundles exported for sharing or Tempest sessions.
+    review_telemetry_exports_dir => "review-stats-exports";
     /// Reverse patches saved before discarding hunks or lines in the Git view.
     discard_backups_dir => "discard-backups";
     /// Original file snapshots saved before Replace in Files for one-click Undo.

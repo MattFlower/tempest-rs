@@ -6,17 +6,22 @@ use std::time::Duration;
 
 use serde::Serialize;
 use serde_json::{Value, json};
+use tempest_claude_cloud::{
+    CloudClient, CreateCloudSessionRequest, CreateManagedSessionRequest, ManagedRepoMount,
+    SessionSource, pending_tool_approvals,
+};
 use tempest_core::change_review::{self, ReviewReport};
 use tempest_core::config::Paths;
 use tempest_core::schedule::default_scheduler;
 use tempest_hc::labels;
 
-use crate::args::{self, Command, Launch};
+use crate::args::{self, Command, Launch, ReviewStatsAction};
 use crate::browser::{
     BrowserClient, console_to_safe_json, eval_to_safe_json, format_console_quoted,
     format_eval_quoted, format_snapshot_quoted, quote_page_title, screenshot_metadata_json,
     snapshot_to_safe_json,
 };
+use crate::cloud;
 use crate::format;
 use crate::manual::{HELP_TEXT, SKILL_MANUAL};
 use crate::old_names;
@@ -136,6 +141,7 @@ fn execute(
     schedule_env: &ScheduleEnv<'_>,
     connect: &mut dyn FnMut() -> Result<Control, ControlError>,
     browser: &BrowserClient,
+    cloud_client: &CloudClient,
 ) -> Result<ExitCode, ControlError> {
     match command {
         Command::Help => io.line(HELP_TEXT),
@@ -269,6 +275,7 @@ fn execute(
                 request,
                 agents,
                 id: None,
+                source: tempest_core::review_stats::ReviewSource::Cli,
             };
             let report = review::run(schedule_env.paths, &ask)
                 .map_err(|message| ControlError::new(422, "review_failed", message))?;
@@ -278,6 +285,63 @@ fn execute(
             let report = change_review::load_report(schedule_env.paths, &id)
                 .map_err(|message| ControlError::not_found("review_not_found", message))?;
             show_review(io, json, &report, all);
+        }
+        Command::ReviewStats { action } => {
+            let config = tempest_core::config::AppConfig::load(schedule_env.paths);
+            match action {
+                ReviewStatsAction::Status => {
+                    let info = tempest_core::review_stats::status(
+                        schedule_env.paths,
+                        config.review_telemetry_enabled(),
+                    );
+                    let text = format!(
+                        "Review statistics: {}\nLog: {}\nEvents: {} ({} PR Review, {} Change Review)\nSize: {} bytes",
+                        if info.enabled { "enabled (opt-in)" } else { "disabled (opt-in)" },
+                        info.log_path,
+                        info.event_count,
+                        info.pr_review_events,
+                        info.change_review_events,
+                        info.size_bytes,
+                    );
+                    io.show(json, &json!({ "ok": true, "status": info }), text);
+                }
+                ReviewStatsAction::Summary { redact } => {
+                    let bundle = tempest_core::review_stats::build_bundle(
+                        &schedule_env.paths.review_telemetry_file(),
+                        redact,
+                    );
+                    let text = tempest_core::review_stats::format_bundle_markdown(&bundle);
+                    io.show(json, &json!({ "ok": true, "bundle": bundle }), text);
+                }
+                ReviewStatsAction::Export { output, redact } => {
+                    let output_path = output.as_deref().map(std::path::Path::new);
+                    let exported = tempest_core::review_stats::export_bundle_files(
+                        schedule_env.paths,
+                        output_path,
+                        redact,
+                    )
+                    .map_err(|message| ControlError::new(500, "export_failed", message))?;
+                    let text = format!(
+                        "Exported {} {} review event(s):\n  JSON:     {}\n  Markdown: {}",
+                        exported.event_count,
+                        if exported.redacted { "redacted" } else { "unredacted" },
+                        exported.json_path.display(),
+                        exported.markdown_path.display(),
+                    );
+                    io.show(json, &json!({ "ok": true, "export": exported }), text);
+                }
+                ReviewStatsAction::Clear => {
+                    let cleared =
+                        tempest_core::review_stats::clear_telemetry(schedule_env.paths)
+                            .map_err(|message| ControlError::new(500, "clear_failed", message))?;
+                    let text = if cleared {
+                        "Cleared local review statistics.".to_owned()
+                    } else {
+                        "No local review statistics to clear.".to_owned()
+                    };
+                    io.show(json, &json!({ "ok": true, "cleared": cleared }), text);
+                }
+            }
         }
         Command::RunFanOut {
             prompt,
@@ -732,6 +796,325 @@ fn execute(
                 ));
             }
         }
+        Command::CloudStatus => {
+            let status = cloud_client.auth_status(true);
+            io.show(json, &json!({ "ok": true, "status": status }), cloud::format_status(&status));
+        }
+        Command::CloudList { source, archived } => {
+            if let Some(src) = source {
+                let sessions = cloud_client
+                    .list_sessions_for(src, archived, true)
+                    .map_err(cloud::map_cloud_error)?;
+                let listed =
+                    tempest_claude_cloud::ListSessionsResult { sessions, warnings: Vec::new() };
+                io.show(
+                    json,
+                    &json!({ "ok": true, "sessions": listed.sessions, "warnings": listed.warnings }),
+                    cloud::format_sessions(&listed),
+                );
+            } else {
+                let listed = cloud_client.list_sessions(None, archived, true);
+                if listed.sessions.is_empty() && !listed.warnings.is_empty() {
+                    return Err(ControlError::new(
+                        502,
+                        "cloud_list_failed",
+                        listed.warnings.join("; "),
+                    ));
+                }
+                io.show(
+                    json,
+                    &json!({ "ok": true, "sessions": listed.sessions, "warnings": listed.warnings }),
+                    cloud::format_sessions(&listed),
+                );
+            }
+        }
+        Command::CloudShow { id, source } => {
+            let src = cloud::resolve_source(cloud_client, &id, source);
+            let session =
+                cloud_client.get_session(src, &id, true).map_err(cloud::map_cloud_error)?;
+            let events =
+                cloud_client.list_events(src, &id, true).map_err(cloud::map_cloud_error)?;
+            let pending = pending_tool_approvals(&events);
+            io.show(
+                json,
+                &json!({
+                    "ok": true,
+                    "session": session,
+                    "events": events,
+                    "pendingApprovals": pending,
+                }),
+                cloud::format_session_detail(&session, &events),
+            );
+        }
+        Command::CloudEvents { id, source } => {
+            let src = cloud::resolve_source(cloud_client, &id, source);
+            let events =
+                cloud_client.list_events(src, &id, true).map_err(cloud::map_cloud_error)?;
+            io.show(
+                json,
+                &json!({ "ok": true, "sessionId": id, "events": events }),
+                cloud::format_events(&events),
+            );
+        }
+        Command::CloudCreate {
+            source,
+            prompt,
+            prompt_file,
+            title,
+            repo,
+            branch,
+            repo_token_env,
+            model,
+            agent_id,
+            environment_id,
+        } => {
+            let prompt = read_prompt_source(&prompt, prompt_file.as_deref(), io)?;
+            let src = match source {
+                Some(explicit) => explicit,
+                None if agent_id.is_some() || repo_token_env.is_some() => {
+                    SessionSource::ManagedAgent
+                }
+                None => {
+                    let st = cloud_client.auth_status(true);
+                    if st.claude_code_connected {
+                        SessionSource::ClaudeCodeCloud
+                    } else if st.claude_code_source.is_some() {
+                        // Do not silently route a Cloud session to Managed Agents
+                        // when Claude Code Cloud is configured but temporarily
+                        // unreachable or rejected.
+                        let reason = st.claude_code_note.unwrap_or_else(|| {
+                            "Claude Code Cloud credentials could not be verified".into()
+                        });
+                        return Err(ControlError::new(
+                            503,
+                            "cloud_unavailable",
+                            format!(
+                                "Claude Code Cloud is configured but unavailable ({reason}). Pass --source managed to create a Managed Agents session instead."
+                            ),
+                        ));
+                    } else if st.managed_agents_connected {
+                        SessionSource::ManagedAgent
+                    } else {
+                        SessionSource::ClaudeCodeCloud
+                    }
+                }
+            };
+            let (session, prompt_error) = match src {
+                SessionSource::ClaudeCodeCloud => {
+                    let prompt = prompt.ok_or_else(|| {
+                        ControlError::bad_request(
+                            "A prompt is required to create a Claude Code Cloud session (pass --prompt or a positional message).",
+                        )
+                    })?;
+                    let s = cloud_client
+                        .create_cloud_session(
+                            &CreateCloudSessionRequest {
+                                prompt,
+                                title,
+                                environment_id,
+                                repo_url: repo,
+                                branch,
+                                model,
+                            },
+                            true,
+                        )
+                        .map_err(cloud::map_cloud_error)?;
+                    (s, None)
+                }
+                SessionSource::ManagedAgent => {
+                    if branch.is_some() && repo.is_none() {
+                        return Err(ControlError::bad_request(
+                            "--branch requires --repo when creating a Managed Agents session.",
+                        ));
+                    }
+                    if repo_token_env.is_some() && repo.is_none() {
+                        return Err(ControlError::bad_request(
+                            "--repo-token-env requires --repo when creating a Managed Agents session.",
+                        ));
+                    }
+                    let repo_token = match repo_token_env.as_deref() {
+                        Some(var) => {
+                            let val = std::env::var(var)
+                                .ok()
+                                .map(|v| v.trim().to_owned())
+                                .filter(|v| !v.is_empty())
+                                .ok_or_else(|| {
+                                    ControlError::bad_request(format!(
+                                        "Environment variable {var} is not set or empty for --repo-token-env."
+                                    ))
+                                })?;
+                            Some(val)
+                        }
+                        None => None,
+                    };
+                    let agent_id = match agent_id {
+                        Some(id) => id,
+                        None => cloud_client
+                            .list_managed_agents()
+                            .map_err(cloud::map_cloud_error)?
+                            .into_iter()
+                            .next()
+                            .map(|a| a.id)
+                            .ok_or_else(|| {
+                                ControlError::bad_request(
+                                    "No Managed Agents found on this account; pass --agent <id> or create an agent in Anthropic Console.",
+                                )
+                            })?,
+                    };
+                    let environment_id = match environment_id {
+                        Some(id) => id,
+                        None => cloud_client
+                            .list_environments(SessionSource::ManagedAgent, true)
+                            .map_err(cloud::map_cloud_error)?
+                            .into_iter()
+                            .next()
+                            .map(|e| e.id)
+                            .ok_or_else(|| {
+                                ControlError::bad_request(
+                                    "No Managed Agents environments found; pass --env <id>.",
+                                )
+                            })?,
+                    };
+                    let repo_mount = repo.map(|url| ManagedRepoMount {
+                        url,
+                        mount_path: "/workspace/repo".into(),
+                        branch,
+                        authorization_token: repo_token,
+                    });
+                    let created = cloud_client
+                        .create_managed_session(&CreateManagedSessionRequest {
+                            agent_id,
+                            environment_id,
+                            title,
+                            model,
+                            prompt,
+                            repo: repo_mount,
+                        })
+                        .map_err(cloud::map_cloud_error)?;
+                    (created.session, created.prompt_error)
+                }
+            };
+            if let Some(prompt_err) = prompt_error {
+                io.show(
+                    json,
+                    &json!({
+                        "ok": false,
+                        "session": session,
+                        "error": format!("Session {} was created, but sending the initial prompt failed: {prompt_err}", session.id),
+                    }),
+                    format!(
+                        "Created {} session {}, but sending the initial prompt failed: {}",
+                        session.source.short_label(),
+                        cloud::clean_inline(&session.id),
+                        cloud::clean_inline(&prompt_err)
+                    ),
+                );
+                return Ok(ExitCode::Error);
+            }
+            io.show(
+                json,
+                &json!({ "ok": true, "session": session }),
+                format!(
+                    "Created {} session {}: {}",
+                    session.source.short_label(),
+                    cloud::clean_inline(&session.id),
+                    cloud::clean_inline(session.display_title())
+                ),
+            );
+        }
+        Command::CloudSend { id, message, source } => {
+            let text = match message {
+                Some(m) => m,
+                None => io.read_all(),
+            };
+            let src = cloud::resolve_source(cloud_client, &id, source);
+            cloud_client.send_message(src, &id, &text, true).map_err(cloud::map_cloud_error)?;
+            io.show(
+                json,
+                &json!({ "ok": true, "sessionId": id, "source": src }),
+                format!("Sent message to {id}."),
+            );
+        }
+        Command::CloudApprove { id, tool_use_id } => {
+            cloud_client
+                .send_tool_confirmation(&id, &tool_use_id, true, None)
+                .map_err(cloud::map_cloud_error)?;
+            io.show(
+                json,
+                &json!({ "ok": true, "sessionId": id, "toolUseId": tool_use_id, "result": "allow" }),
+                format!("Approved tool call {tool_use_id} in {id}."),
+            );
+        }
+        Command::CloudDeny { id, tool_use_id, reason } => {
+            cloud_client
+                .send_tool_confirmation(&id, &tool_use_id, false, reason.as_deref())
+                .map_err(cloud::map_cloud_error)?;
+            io.show(
+                json,
+                &json!({ "ok": true, "sessionId": id, "toolUseId": tool_use_id, "result": "deny" }),
+                format!("Denied tool call {tool_use_id} in {id}."),
+            );
+        }
+        Command::CloudInterrupt { id } => {
+            cloud_client.interrupt_managed_session(&id).map_err(cloud::map_cloud_error)?;
+            io.show(
+                json,
+                &json!({ "ok": true, "sessionId": id }),
+                format!("Interrupted Managed Agent session {id}."),
+            );
+        }
+        Command::CloudArchive { id, source } => {
+            let src = cloud::resolve_source(cloud_client, &id, source);
+            let archived =
+                cloud_client.archive_session(src, &id, true).map_err(cloud::map_cloud_error)?;
+            io.show(
+                json,
+                &json!({ "ok": true, "session": archived }),
+                format!("Archived session {}.", archived.id),
+            );
+        }
+        Command::CloudAgents => {
+            let agents = cloud_client.list_managed_agents().map_err(cloud::map_cloud_error)?;
+            io.show(json, &json!({ "ok": true, "agents": agents }), cloud::format_agents(&agents));
+        }
+        Command::CloudEnvironments { source } => {
+            let mut envs = Vec::new();
+            let mut warnings = Vec::new();
+            match source {
+                Some(src) => {
+                    envs = cloud_client
+                        .list_environments(src, true)
+                        .map_err(cloud::map_cloud_error)?;
+                }
+                None => {
+                    match cloud_client.list_environments(SessionSource::ClaudeCodeCloud, true) {
+                        Ok(list) => envs.extend(list),
+                        Err(tempest_claude_cloud::Error::NotConfigured(_)) => {}
+                        Err(err) => warnings.push(format!("Claude Code Cloud: {err}")),
+                    }
+                    match cloud_client.list_environments(SessionSource::ManagedAgent, true) {
+                        Ok(list) => envs.extend(list),
+                        Err(tempest_claude_cloud::Error::NotConfigured(_)) => {}
+                        Err(err) => warnings.push(format!("Managed Agents: {err}")),
+                    }
+                    if envs.is_empty() && !warnings.is_empty() {
+                        return Err(ControlError::new(
+                            502,
+                            "cloud_environments_failed",
+                            warnings.join("; "),
+                        ));
+                    }
+                }
+            }
+            let mut text = cloud::format_environments(&envs);
+            for warn in &warnings {
+                text.push_str(&format!(
+                    "\nWarning: {}",
+                    tempest_core::browser::snapshot::strip_terminal_escapes(warn)
+                ));
+            }
+            io.show(json, &json!({ "ok": true, "environments": envs, "warnings": warnings }), text);
+        }
     }
     Ok(ExitCode::Idle)
 }
@@ -780,16 +1163,39 @@ pub fn run_with_schedule_and_browser(
     connect: &mut dyn FnMut() -> Result<Control, ControlError>,
     browser: Option<BrowserClient>,
 ) -> i32 {
+    run_with_all(args, io, schedule_env, connect, browser, None)
+}
+
+/// Run one command with explicit [`ScheduleEnv`], optional [`BrowserClient`],
+/// and optional [`CloudClient`] (for tests).
+pub fn run_with_all(
+    args: &[String],
+    io: &mut Io,
+    schedule_env: &ScheduleEnv<'_>,
+    connect: &mut dyn FnMut() -> Result<Control, ControlError>,
+    browser: Option<BrowserClient>,
+    cloud_client: Option<CloudClient>,
+) -> i32 {
     let browser = browser.unwrap_or_else(|| {
         let on_host = std::env::var(tempest_core::agents::HOST_MACHINE_ENV)
             .ok()
             .is_some_and(|m| !m.trim().is_empty());
         BrowserClient::from_env(&Paths::from_env(), on_host, false)
     });
+    let cloud_client = cloud_client.unwrap_or_else(CloudClient::system);
     let (json, outcome) = match args::parse(args) {
-        Ok(parsed) => {
-            (parsed.json, execute(parsed.command, parsed.json, io, schedule_env, connect, &browser))
-        }
+        Ok(parsed) => (
+            parsed.json,
+            execute(
+                parsed.command,
+                parsed.json,
+                io,
+                schedule_env,
+                connect,
+                &browser,
+                &cloud_client,
+            ),
+        ),
         Err(error) => (error.json, Err(ControlError::new(400, "invalid_args", error.message))),
     };
     match outcome {
@@ -983,6 +1389,81 @@ mod tests {
         let (code, _, err) = review_in_scratch(json!([]), "review show cr-none");
         assert_eq!(code, 1);
         assert!(err.contains("There is no review cr-none"), "{err}");
+    }
+
+    #[test]
+    fn review_stats_cli_reports_status_exports_redacted_and_clears() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path());
+        let mut config = tempest_core::config::AppConfig::default();
+        config.set_review_telemetry_enabled(true);
+        config.save(&paths).unwrap();
+
+        tempest_core::review_stats::append_telemetry(
+            &paths,
+            &tempest_core::review_stats::ReviewTelemetryEvent::PrOpened {
+                pr: "SecretOrg/private-repo#12".into(),
+                head_oid: "cafebabe".into(),
+                file_count: 3,
+                logic_lines: 40,
+                total_lines: 100,
+                mechanical_files: 1,
+                pure_move_files: 0,
+                diff_load_ms: Some(250),
+                cached_guide_hit: Some(false),
+                ts_ms: 1000,
+            },
+        )
+        .unwrap();
+
+        let backend = default_scheduler();
+        let env = ScheduleEnv {
+            paths: &paths,
+            backend: backend.as_ref(),
+            tempest_binary: None,
+            hc_session_override: None,
+            connect_session: None,
+            notifier: &SystemFailureNotifier,
+            on_host: false,
+            cwd: "/",
+        };
+        let run_cli = |line: &str| {
+            let args: Vec<String> = line.split_whitespace().map(str::to_owned).collect();
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let mut input: &[u8] = &[];
+            let mut io = Io { out: &mut out, err: &mut err, stdin: &mut input };
+            let mut connect = || Err(ControlError::not_running());
+            let code = run_with_schedule(&args, &mut io, &env, &mut connect);
+            (code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
+        };
+
+        let (code, out, err) = run_cli("review stats status --json");
+        assert_eq!((code, err.as_str()), (0, ""));
+        let val: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(val["status"]["enabled"], json!(true));
+        assert_eq!(val["status"]["eventCount"], json!(1));
+        assert_eq!(val["status"]["prReviewEvents"], json!(1));
+
+        let (code, out, err) = run_cli("review stats");
+        assert_eq!((code, err.as_str()), (0, ""));
+        assert!(out.contains("# Tempest Review Statistics Debrief"), "{out}");
+        assert!(!out.contains("SecretOrg"), "{out}");
+
+        let target = dir.path().join("bundle.json");
+        let (code, out, err) = run_cli(&format!("review stats export {} --json", target.display()));
+        assert_eq!((code, err.as_str()), (0, ""));
+        let exported: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(exported["export"]["redacted"], json!(true));
+        let json_text = std::fs::read_to_string(&target).unwrap();
+        let md_text = std::fs::read_to_string(target.with_extension("md")).unwrap();
+        assert!(!json_text.contains("SecretOrg"), "{json_text}");
+        assert!(!md_text.contains("SecretOrg"), "{md_text}");
+
+        let (code, out, err) = run_cli("review stats clear --json");
+        assert_eq!((code, err.as_str()), (0, ""));
+        let cleared: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(cleared["cleared"], json!(true));
+        assert!(!paths.review_telemetry_file().exists());
     }
 
     #[test]

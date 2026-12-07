@@ -9,7 +9,7 @@ use super::{
     EditorSaveActionsConfig, FormattingConfig, Paths, normalize_editor_save_actions,
     normalize_formatting, read_json, to_pretty_json, write_atomic,
 };
-use crate::types::{AgentKind, ScriptRunMode};
+use crate::types::{AgentKind, ScriptOutputBehavior, ScriptRunMode};
 
 /// Which Linear tickets automatic pickup considers for a repository.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -212,6 +212,16 @@ pub struct CustomScript {
     /// Defaults to modal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_mode: Option<ScriptRunMode>,
+    /// How the Run pane behaves when this script runs and completes.
+    /// Omitted when default (`KeepOpen`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_behavior: Option<ScriptOutputBehavior>,
+}
+
+impl CustomScript {
+    pub fn effective_output_behavior(&self) -> ScriptOutputBehavior {
+        self.output_behavior.unwrap_or_default()
+    }
 }
 
 type RunModes = Option<BTreeMap<String, ScriptRunMode>>;
@@ -489,5 +499,39 @@ mod tests {
         let source = RepoSettings { linear: Some(normalized.clone()), ..Default::default() };
         target.take_general_from(&source);
         assert_eq!(target.linear, Some(normalized));
+    }
+
+    #[test]
+    fn custom_script_output_behavior_round_trips_and_defaults_to_keep_open() {
+        let legacy: CustomScript = serde_json::from_value(json!({
+            "id": "1",
+            "name": "Build",
+            "script": "cargo build"
+        }))
+        .unwrap();
+        assert_eq!(legacy.output_behavior, None);
+        assert_eq!(legacy.effective_output_behavior(), ScriptOutputBehavior::KeepOpen);
+        let serialized = serde_json::to_value(&legacy).unwrap();
+        assert!(serialized.get("outputBehavior").is_none());
+
+        let close: CustomScript = serde_json::from_value(json!({
+            "id": "2",
+            "name": "Format",
+            "script": "cargo fmt",
+            "outputBehavior": "closeOnComplete"
+        }))
+        .unwrap();
+        assert_eq!(close.effective_output_behavior(), ScriptOutputBehavior::CloseOnComplete);
+        assert_eq!(serde_json::to_value(&close).unwrap()["outputBehavior"], "closeOnComplete");
+
+        let notify: CustomScript = serde_json::from_value(json!({
+            "id": "3",
+            "name": "Sync",
+            "script": "./sync.sh",
+            "outputBehavior": "notifyOnly"
+        }))
+        .unwrap();
+        assert_eq!(notify.effective_output_behavior(), ScriptOutputBehavior::NotifyOnly);
+        assert_eq!(serde_json::to_value(&notify).unwrap()["outputBehavior"], "notifyOnly");
     }
 }

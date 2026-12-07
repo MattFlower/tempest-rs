@@ -64,6 +64,7 @@ pub struct ScriptChoice {
     pub script: Option<String>,
     pub script_path: Option<String>,
     pub parameters: Vec<tempest_core::config::ScriptParameter>,
+    pub output_behavior: tempest_core::types::ScriptOutputBehavior,
 }
 
 impl ScriptChoice {

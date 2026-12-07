@@ -27,6 +27,10 @@ Usage:
   tempest review [--base <ref>] [--worktree <path>] [--request <text> | --request-file <path|->]
       [--agent <claude|codex|antigravity>]... [--all] [--json]
   tempest review show <review-id> [--all] [--json]
+  tempest review stats [--unredacted] [--json]
+  tempest review stats status [--json]
+  tempest review stats export [path] [--unredacted] [--json]
+  tempest review stats clear [--json]
 
   tempest run fan-out --prompt <text> --agent <agent[:model[:effort]]> --agent <...>
       [--prompt-file <path|->] [--base <trunk|head|branch>] [--name <name>]
@@ -54,6 +58,21 @@ Usage:
 
   tempest sessions [list] [--json]       Terminals and agents running in the background
   tempest sessions stop <id> | --all     Stop one, or all of them (works while Tempest is closed)
+
+  tempest cloud status [--json]
+  tempest cloud list [--source <cloud|managed>] [--archived] [--json]
+  tempest cloud show <id> [--source <cloud|managed>] [--json]
+  tempest cloud events <id> [--source <cloud|managed>] [--json]
+  tempest cloud create [prompt] [--prompt <text>] [--prompt-file <path|->] [--source <cloud|managed>]
+      [--title <text>] [--repo <url>] [--branch <rev>] [--repo-token-env <var>] [--model <model>]
+      [--agent <id>] [--env <id>] [--json]
+  tempest cloud send <id> [message] [--source <cloud|managed>] [--stdin] [--json]
+  tempest cloud approve <id> <tool_use_id> [--json]
+  tempest cloud deny <id> <tool_use_id> [--reason <text>] [--json]
+  tempest cloud interrupt <id> [--json]
+  tempest cloud archive <id> [--source <cloud|managed>] [--json]
+  tempest cloud agents [--json]
+  tempest cloud environments [--source <cloud|managed>] [--json]
 
   tempest schedule list [--repo <id|name>] [--enabled | --paused] [--json]
   tempest schedule add <name> --agent <claude|codex|pi|antigravity> --prompt <text>
@@ -155,6 +174,12 @@ targets your current worktree and attaches your agent ID automatically.
   - Run a review when the user asks for one, or when Tempest's MCP instructions tell you to before a pull request. Do not run one unasked otherwise: whether agents review before pull requests is the user's setting (Settings → Agents → Change Review, `changeReview` in `config.json`). Where that setting offers them, the MCP tools `start_change_review` and `wait_for_change_review` run the same review without blocking for all of it.
 - `tempest review show <review-id> [--all] [--json]`
   - Shows an earlier review again; `--all` lists what it withheld.
+- `tempest review stats [--unredacted] [--json]`
+  - Summarizes local opt-in PR Review and Change Review statistics (redacted by default; opt in under Settings → Diagnostics → Review statistics).
+- `tempest review stats export [path] [--unredacted] [--json]`
+  - Writes a redacted JSON bundle and companion Markdown debrief you can share manually or inspect in a Tempest session to improve PR Review and Change Review.
+- `tempest review stats status [--json]` / `tempest review stats clear [--json]`
+  - Reports opt-in status and event counts, or clears the local statistics log.
 
 ### Multi-Agent Fan-Out Runs
 - `tempest run fan-out --prompt <text> --agent <agent[:model[:effort]]> --agent <...> [--prompt-file <path|->] [--base <trunk|head|branch>] [--name <name>] [--repo <id|name>] [--place <auto|here|host>] [--from <id>] [--no-header] [--json]`

@@ -410,6 +410,10 @@ pub(crate) struct AppCore {
     pub(super) linear: tempest_linear::LinearIssueProvider,
     /// What Settings → Linear shows.
     pub(super) linear_settings: super::linear::LinearSettings,
+    /// Client for Claude Code Cloud & Anthropic Managed Agents sessions.
+    pub(super) cloud_client: tempest_claude_cloud::CloudClient,
+    /// What Settings → Claude Cloud shows.
+    pub(super) claude_cloud_settings: super::claude_cloud::ClaudeCloudSettings,
     /// Automatic Linear ticket pickup loop state and cached teams/workflow states.
     pub(super) linear_auto: super::linear_auto::LinearAutoState,
     /// Where Linear sends the browser back to; tests use 0 (any free port).
@@ -774,6 +778,8 @@ impl AppCore {
                 ),
             )),
             linear_settings: Default::default(),
+            cloud_client: tempest_claude_cloud::CloudClient::system(),
+            claude_cloud_settings: Default::default(),
             linear_auto: Default::default(),
             linear_redirect_port: tempest_linear::oauth::REDIRECT_PORT,
             #[cfg(test)]

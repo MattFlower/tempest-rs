@@ -392,6 +392,38 @@ impl AppConfig {
             event_loop_lag_threshold_ms: Some(DEFAULT_EVENT_LOOP_LAG_THRESHOLD_MS),
         });
     }
+
+    /// Whether opt-in PR Review and Change Review statistics gathering is enabled.
+    /// Off unless explicitly turned on.
+    pub fn review_telemetry_enabled(&self) -> bool {
+        ReviewTelemetryConfig::resolve(self.review_telemetry.as_ref()).enabled
+    }
+
+    /// Toggle opt-in PR Review and Change Review statistics gathering.
+    pub fn set_review_telemetry_enabled(&mut self, enabled: bool) {
+        self.review_telemetry = Some(ReviewTelemetryConfig { enabled: Some(enabled) });
+    }
+}
+
+/// Opt-in local statistics for PR Review and Change Review (`reviewTelemetry` in `config.json`).
+/// Off by default; never sends data anywhere automatically.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewTelemetryConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+}
+
+/// [`ReviewTelemetryConfig`] with defaults applied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResolvedReviewTelemetryConfig {
+    pub enabled: bool,
+}
+
+impl ReviewTelemetryConfig {
+    pub fn resolve(config: Option<&ReviewTelemetryConfig>) -> ResolvedReviewTelemetryConfig {
+        ResolvedReviewTelemetryConfig { enabled: config.and_then(|c| c.enabled) == Some(true) }
+    }
 }
 
 pub const DEFAULT_NOTIFICATION_SOUND: &str = "Glass";
@@ -550,6 +582,9 @@ pub struct AppConfig {
     pub editor_save_actions: Option<EditorSaveActionsConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub performance_logging: Option<PerformanceLoggingConfig>,
+    /// Opt-in local statistics for PR Review and Change Review. Off unless `enabled: true`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review_telemetry: Option<ReviewTelemetryConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub notifications: Option<NotificationsConfig>,
     /// Whether a released build looks for a newer release in the
@@ -572,8 +607,8 @@ pub struct AppConfig {
     /// week. Off unless `true`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pr_review_recent_only: Option<bool>,
-    /// Global cap on concurrently running agents when starting a multi-agent
-    /// fan-out run. Defaults to [`crate::fan_out::DEFAULT_MAX_CONCURRENT_AGENTS`].
+    /// Global cap on concurrently active (not idle) agents when starting a
+    /// multi-agent fan-out run or picking up a Linear ticket. Defaults to [`crate::fan_out::DEFAULT_MAX_CONCURRENT_AGENTS`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_concurrent_agents: Option<usize>,
     /// Turn off copying gitignored files matched by `.worktreeinclude` into
@@ -632,6 +667,7 @@ impl Default for AppConfig {
             formatting: None,
             editor_save_actions: None,
             performance_logging: None,
+            review_telemetry: None,
             notifications: None,
             check_for_updates: None,
             install_updates_on_quit: None,
@@ -691,6 +727,7 @@ const KNOWN_KEYS: &[&str] = &[
     "formatting",
     "editorSaveActions",
     "performanceLogging",
+    "reviewTelemetry",
     "notifications",
     "checkForUpdates",
     "installUpdatesOnQuit",
@@ -840,6 +877,10 @@ fn normalize_performance_logging(raw: &Map<String, Value>) -> Option<Performance
     })
 }
 
+fn normalize_review_telemetry(raw: &Map<String, Value>) -> Option<ReviewTelemetryConfig> {
+    unless_empty(ReviewTelemetryConfig { enabled: boolean(raw, "enabled") })
+}
+
 fn normalize_notifications(raw: &Map<String, Value>) -> Option<NotificationsConfig> {
     // The old name first: Tempest saves both alike, so where they differ an
     // older build, which knows only the old one, changed it since.
@@ -940,6 +981,7 @@ pub fn normalize_config(raw: &Value) -> AppConfig {
         raw.get("editorSaveActions").and_then(normalize_editor_save_actions);
     config.performance_logging =
         section(raw, "performanceLogging").and_then(normalize_performance_logging);
+    config.review_telemetry = section(raw, "reviewTelemetry").and_then(normalize_review_telemetry);
     config.notifications = section(raw, "notifications").and_then(normalize_notifications);
     config.check_for_updates = boolean(raw, "checkForUpdates");
     config.install_updates_on_quit = boolean(raw, "installUpdatesOnQuit");
@@ -1244,6 +1286,28 @@ mod tests {
             "performanceLogging": { "enabled": "yes", "slowTaskThresholdMs": -1 },
         }));
         assert_eq!(malformed.performance_logging, None);
+    }
+
+    #[test]
+    fn review_telemetry_is_opt_in_and_round_trips() {
+        let mut config = AppConfig::default();
+        assert!(!config.review_telemetry_enabled());
+
+        config.set_review_telemetry_enabled(true);
+        assert!(config.review_telemetry_enabled());
+        let disk = config.on_disk();
+        assert_eq!(disk["reviewTelemetry"], json!({ "enabled": true }));
+        assert_eq!(normalize_config(&disk), config);
+
+        config.set_review_telemetry_enabled(false);
+        assert!(!config.review_telemetry_enabled());
+        assert_eq!(config.on_disk()["reviewTelemetry"], json!({ "enabled": false }));
+
+        let malformed = normalize_config(&json!({
+            "reviewTelemetry": { "enabled": "yes" },
+        }));
+        assert_eq!(malformed.review_telemetry, None);
+        assert!(!malformed.review_telemetry_enabled());
     }
 
     #[test]

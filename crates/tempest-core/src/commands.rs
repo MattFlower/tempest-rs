@@ -188,6 +188,7 @@ pub const COMMANDS: &[Command] = &[
     // Not in tempest2.
     command("about", "About Tempest", App, None, false),
     command("open-plan", "Open Current Plan", Claude, None, true),
+    command("claude-cloud", "Claude Cloud Sessions", Claude, None, false),
     command("open-user-claude-settings", "Open User Claude Settings", Claude, None, true),
     command("open-workspace-claude-settings", "Open Worktree Claude Settings", Claude, None, true),
     command("open-repo-in-browser", "Open Repo in Browser", Github, None, true),

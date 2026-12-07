@@ -15,6 +15,7 @@ test-support = []
 futures = "0.3.34"
 gpui-kit = { version = "=0.12.0", features = ["tree-sitter-languages"] }
 parking_lot = "0.13.0"
+tempest-claude-cloud = { path = "../tempest-claude-cloud" }
 tempest-control = { path = "../tempest-control" }
 tempest-core = { path = "../tempest-core" }
 tempest-hc = { path = "../tempest-hc" }
@@ -23,4 +24,5 @@ tempest-ui = { path = "../tempest-ui" }
 
 [dev-dependencies]
 gpui-kit = { version = "=0.12.0", features = ["test-support"] }
+tempest-claude-cloud = { path = "../tempest-claude-cloud", features = ["test-support"] }
 tempfile = "3.27.0"

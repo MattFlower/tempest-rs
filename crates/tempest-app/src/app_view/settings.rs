@@ -1166,6 +1166,7 @@ fn pages(view: &WeakEntity<AppView>, app: &AppCore) -> Vec<SettingPage> {
         diagnostics_page(view, app),
         super::phone::phone_page(view),
         super::linear::linear_page(view),
+        super::claude_cloud::claude_cloud_page(view),
     ]
 }
 
@@ -1174,7 +1175,7 @@ fn pages(view: &WeakEntity<AppView>, app: &AppCore) -> Vec<SettingPage> {
 pub(super) fn page_index_for(wanted: &str) -> Option<usize> {
     let trimmed = wanted.trim();
     if let Ok(index) = trimmed.parse::<usize>() {
-        return (index < 11).then_some(index);
+        return (index < 12).then_some(index);
     }
     match trimmed.to_ascii_lowercase().as_str() {
         "general" => Some(0),
@@ -1188,6 +1189,7 @@ pub(super) fn page_index_for(wanted: &str) -> Option<usize> {
         "diagnostics" => Some(8),
         "phone" => Some(9),
         "linear" => Some(10),
+        "claude-cloud" | "claude cloud" | "cloud" => Some(11),
         _ => None,
     }
 }

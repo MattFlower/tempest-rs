@@ -1491,6 +1491,60 @@ impl AppCore {
     ) -> Option<(AgentCommand, &'static str)> {
         let kind = match tab.kind {
             PaneTabKind::Shell => {
+                let launch_key = (worktree_path.to_owned(), terminal_id.to_owned());
+                if let Some((prepared_kind, command)) = self.prepared.remove(&launch_key)
+                    && prepared_kind == "shell"
+                {
+                    return Some((command, "shell"));
+                }
+                if self.launching.contains(&launch_key) || self.tab_errors.contains_key(&tab.id) {
+                    return None;
+                }
+                if let Some(ant_session_id) = self
+                    .launch_overrides
+                    .get(&launch_key)
+                    .and_then(|ov| ov.ant_connect_session_id.clone())
+                {
+                    self.launching.insert(launch_key.clone());
+                    self.launch_overrides.remove(&launch_key);
+                    let config = self.config.clone();
+                    let paths = self.paths.clone();
+                    let cloud_client = self.cloud_client.clone();
+                    let allow_keychain = self.live;
+                    let tab_id = tab.id.clone();
+                    cx.spawn(async move |this, cx| {
+                        let built = cx
+                            .background_executor()
+                            .spawn(async move {
+                                let resolver = PathResolver::default();
+                                let launcher = AgentLauncher::new(&config, &resolver, &paths);
+                                let api_key = if !allow_keychain && cloud_client.is_system_default()
+                                {
+                                    None
+                                } else {
+                                    cloud_client.managed_api_key_for_terminal(allow_keychain)
+                                };
+                                launcher
+                                    .ant_connect(&ant_session_id, api_key)
+                                    .map_err(|err| err.to_string())
+                            })
+                            .await;
+                        let _ = this.update(cx, |this, cx| {
+                            this.launching.remove(&launch_key);
+                            match built {
+                                Ok(command) => {
+                                    this.prepared.insert(launch_key, ("shell".to_owned(), command));
+                                }
+                                Err(error) => {
+                                    this.tab_errors.insert(tab_id, error);
+                                }
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                    return None;
+                }
                 #[cfg(test)]
                 let command = if self.live {
                     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
@@ -1551,6 +1605,8 @@ impl AppCore {
         let hook = self.hook_binary.clone();
         let tab_kind = tab.kind;
         let launch_override = self.launch_overrides.remove(&launch_key);
+        let teleport_session_id =
+            launch_override.as_ref().and_then(|o| o.teleport_session_id.clone());
         let params = LaunchParams {
             worktree_path: worktree_path.to_owned(),
             terminal_id: Some(terminal_id.to_owned()),
@@ -1573,12 +1629,22 @@ impl AppCore {
         };
         let tab_id = tab.id.clone();
         cx.spawn(async move |this, cx| {
-            let built =
-                cx.background_executor()
-                    .spawn(async move {
+            let built = cx
+                .background_executor()
+                .spawn(async move {
+                    if let Some(session_id) = teleport_session_id {
+                        build_teleport_command(
+                            &config,
+                            &paths,
+                            hook.as_deref(),
+                            &session_id,
+                            &params.worktree_path,
+                        )
+                    } else {
                         build_command(tab_kind, &config, &paths, hook.as_deref(), &params)
-                    })
-                    .await;
+                    }
+                })
+                .await;
             let _ = this.update(cx, |this, cx| {
                 this.launching.remove(&launch_key);
                 match built {
@@ -1656,6 +1722,7 @@ impl AppView {
         self.managing = None;
         self.fan_out_view = None;
         self.scheduled_work = None;
+        self.claude_cloud = None;
         self.vcs_mode.remove(path);
         if self.maximized_panes.get(path).is_some_and(|maximized| maximized != pane_id) {
             self.maximized_panes.remove(path);
@@ -1780,6 +1847,7 @@ impl AppView {
                 self.managing = None;
                 self.fan_out_view = None;
                 self.scheduled_work = None;
+                self.claude_cloud = None;
                 self.vcs_mode.remove(&path);
                 self.select_worktree(&path, window, cx);
             }
@@ -2236,6 +2304,28 @@ impl AppView {
         })
         .detach();
     }
+}
+
+fn build_teleport_command(
+    config: &AppConfig,
+    paths: &Paths,
+    hook_binary: Option<&Path>,
+    session_id: &str,
+    worktree_path: &str,
+) -> Result<AgentCommand, String> {
+    let resolver = PathResolver::default();
+    let keychain = MacKeychain::from_env()
+        .map_err(|error| format!("Invalid Keychain configuration: {error}"))?;
+    let tempest = hook_binary
+        .and_then(|hook| Some(hook.parent()?.join("tempest")))
+        .filter(|tempest| tempest.is_file());
+    let launcher = AgentLauncher {
+        hook_binary,
+        mcp_binary: tempest.as_deref(),
+        secrets: Some(&keychain),
+        ..AgentLauncher::new(config, &resolver, paths)
+    };
+    launcher.claude_teleport(session_id, worktree_path).map_err(|error| error.to_string())
 }
 
 /// Build an agent's command line. Slow: call it off the main thread.

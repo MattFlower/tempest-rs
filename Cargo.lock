@@ -7722,6 +7722,7 @@ dependencies = [
  "qrcode",
  "serde_json",
  "tempest-browser",
+ "tempest-claude-cloud",
  "tempest-control",
  "tempest-core",
  "tempest-editor",
@@ -7753,6 +7754,22 @@ dependencies = [
  "tempest-core",
  "tempest-ui",
  "tempfile",
+ "uuid",
+]
+
+[[package]]
+name = "tempest-claude-cloud"
+version = "0.38.0"
+dependencies = [
+ "form_urlencoded",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tempest-claude-cloud",
+ "tempest-core",
+ "tempfile",
+ "thiserror 2.0.21",
+ "ureq",
  "uuid",
 ]
 
@@ -7802,6 +7819,7 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
+ "tempest-claude-cloud",
  "tempest-core",
  "tempest-hc",
  "tempest-linear",
@@ -7945,6 +7963,7 @@ dependencies = [
  "futures",
  "gpui-kit",
  "parking_lot 0.13.0",
+ "tempest-claude-cloud",
  "tempest-control",
  "tempest-core",
  "tempest-hc",

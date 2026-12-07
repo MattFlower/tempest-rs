@@ -55,6 +55,21 @@ Usage:
   tempest sessions [list] [--json]       Terminals and agents running in the background
   tempest sessions stop <id> | --all     Stop one, or all of them (works while Tempest is closed)
 
+  tempest cloud status [--json]
+  tempest cloud list [--source <cloud|managed>] [--archived] [--json]
+  tempest cloud show <id> [--source <cloud|managed>] [--json]
+  tempest cloud events <id> [--source <cloud|managed>] [--json]
+  tempest cloud create [prompt] [--prompt <text>] [--prompt-file <path|->] [--source <cloud|managed>]
+      [--title <text>] [--repo <url>] [--branch <rev>] [--repo-token-env <var>] [--model <model>]
+      [--agent <id>] [--env <id>] [--json]
+  tempest cloud send <id> [message] [--source <cloud|managed>] [--stdin] [--json]
+  tempest cloud approve <id> <tool_use_id> [--json]
+  tempest cloud deny <id> <tool_use_id> [--reason <text>] [--json]
+  tempest cloud interrupt <id> [--json]
+  tempest cloud archive <id> [--source <cloud|managed>] [--json]
+  tempest cloud agents [--json]
+  tempest cloud environments [--source <cloud|managed>] [--json]
+
   tempest schedule list [--repo <id|name>] [--enabled | --paused] [--json]
   tempest schedule add <name> --agent <claude|codex|pi|antigravity> --prompt <text>
       (--hourly <min> | --daily <HH:MM> | --weekdays <HH:MM> | --weekly <day@HH:MM> | --calendar <spec>)

@@ -22,8 +22,11 @@ Keep a Changelog headings (`### Added`, `### Fixed`, `### Changed`,
 A single fragment may include multiple headings if one pull request both adds
 and changes behavior. Leave out empty headings.
 
-If an existing fragment in `changelog.d/` already covers the unreleased feature
-you are modifying, edit that fragment instead of adding a duplicate.
+Always add a new fragment file per pull request rather than editing an existing
+fragment in `changelog.d/` (cutting a release deletes consumed fragments, so
+editing an existing one can conflict with a release). If two fragments describe
+the same unreleased feature, `/release` combines them when folding entries into
+`CHANGELOG.md`.
 
 ## Checking and releasing
 

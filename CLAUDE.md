@@ -102,8 +102,10 @@ the `/release` skill), so a change without a fragment ships unannounced.
   names, except a config key, file, command or variable the user deals with.
 - A larger change starts with a bold sentence that sums it up, then the
   details in plain sentences (see the entries already in `CHANGELOG.md`).
-- If a fragment in `changelog.d/` already covers the unreleased feature you
-  are changing, edit that fragment rather than adding a second one.
+- Always add a new fragment file for each pull request; do not edit existing
+  fragments in `changelog.d/` (cutting a release deletes them, which would
+  create a conflict). If two pull requests touch the same unreleased feature,
+  `/release` combines their entries when folding fragments into `CHANGELOG.md`.
 - Leave out what users cannot notice: refactors, tests, CI, docs in
   `AI_DOCS/`, the website.
 - Before opening a pull request, run `scripts/changelog.py check` and verify

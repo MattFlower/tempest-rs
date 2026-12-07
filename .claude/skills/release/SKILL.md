@@ -36,7 +36,8 @@ Run `date +%Y-%m-%d`. Do not guess or hardcode the date.
 scripts/changelog.py release VERSION --date YYYY-MM-DD
 ```
 
-2. Read the first 30 lines of `CHANGELOG.md` to check the edit, and run `scripts/changelog.py check`. The release workflow takes its notes from the `## [VERSION]` section, so the heading must have exactly that form (`## [VERSION] - YYYY-MM-DD`), empty subsections are omitted, and `## Unreleased` stays at the top pointing to `changelog.d/`.
+2. Read the new `## [VERSION]` section at the top of `CHANGELOG.md`. If multiple fragments covered the same feature (for example an initial PR and a follow-up PR), combine them into one cohesive entry in `CHANGELOG.md`.
+3. Run `scripts/changelog.py check` and verify the top of `CHANGELOG.md`. The release workflow takes its notes from the `## [VERSION]` section, so the heading must have exactly that form (`## [VERSION] - YYYY-MM-DD`), empty subsections are omitted, and `## Unreleased` stays at the top pointing to `changelog.d/`.
 
 ## Step 4: Update the version
 

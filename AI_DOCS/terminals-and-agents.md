@@ -103,6 +103,7 @@ them they survive the app. The ones to know:
 - `tempest.session`, `tempest.transcript`: the agent's own session id and
   transcript, set by the hook helper, used to resume and by the history.
 - `tempest.seen`: the turn the user last looked at (drives "finished, unseen").
+- `tempest.notify-on-complete`: `0` suppresses turn-completion notifications, sounds, OSC 9/99 notifications, and completion counts on the Dock and Attention badges (permission prompts still notify). Absent or any other value keeps normal notifications.
 - `tempest.show`: a page an agent asked to be shown (a counter, a colon, a file).
 - `tempest.titled`: when the terminal's agent last gave a worktree a title. A
   nudge only: see "Worktree titles" below.

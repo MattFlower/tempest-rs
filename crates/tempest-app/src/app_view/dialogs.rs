@@ -1035,6 +1035,7 @@ impl AppView {
                             Ok((created, worktrees)) => {
                                 this.core.update(cx, |core, cx| {
                                     core.worktrees.insert(repo_id, worktrees);
+                                    core.refresh_sidebar_info(cx);
                                     cx.notify();
                                 });
                                 this.dialog = None;
@@ -1160,6 +1161,7 @@ impl AppView {
                             Ok((created, worktrees, detail, initial_prompt)) => {
                                 this.core.update(cx, |core, cx| {
                                     core.worktrees.insert(repo_id, worktrees);
+                                    core.refresh_sidebar_info(cx);
                                     core.issue_links
                                         .insert(created.worktree.path.clone(), detail.to_linked());
                                     if start_agent {
@@ -1468,6 +1470,7 @@ impl AppView {
                                     core.repos.push(repo.clone());
                                 }
                                 core.worktrees.insert(repo.id, worktrees);
+                                core.refresh_sidebar_info(cx);
                                 cx.notify();
                             });
                             this.close_dialog(window, cx);
@@ -5383,6 +5386,7 @@ impl AppView {
             let _ = this.update(cx, |this, cx| {
                 this.core.update(cx, |core, cx| {
                     core.worktrees.insert(repo_id, worktrees);
+                    core.refresh_sidebar_info(cx);
                     cx.notify();
                 });
                 cx.notify();
@@ -5427,6 +5431,10 @@ impl AppView {
                                 core.forget_run_pane(path, cx);
                             }
                             core.repos = repos;
+                            if let Some(session) = &mut core.session {
+                                session.forget_repo_worktree_order(&repo.path);
+                                core.schedule_save(cx);
+                            }
                             // Its counterparts on hosts are listed under their hosts again.
                             let affected_machines: Vec<String> = core
                                 .host_folders
@@ -6493,6 +6501,13 @@ impl AppCore {
                             (std::collections::HashSet::new(), false)
                         };
                         this.worktrees.insert(repo_id, worktrees);
+                        if this
+                            .session
+                            .as_mut()
+                            .is_some_and(|session| session.remove_worktree_from_order(&worktree.path))
+                        {
+                            this.schedule_save(cx);
+                        }
                         if let Some(id) = cleared_linear_id {
                             this.clear_local_linear_claim(&id);
                         }

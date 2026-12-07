@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use super::{
     BaseSpec, BranchHealth, BranchOption, DiffStats, ResolvedBase, Tool, VcsError, VcsProvider,
-    WorktreeEntry, is_commit_id, parse_diff_stat_summary,
+    WorktreeEntry, is_commit_id, max_timestamp, parse_diff_stat_summary, path_modified_ms,
 };
 use crate::types::VcsType;
 
@@ -425,6 +425,22 @@ impl VcsProvider for JjProvider {
             .ok()?;
         // A merge has several heads: the newest counts.
         output.lines().filter_map(|line| line.trim().parse().ok()).max()
+    }
+
+    fn last_modified_time_ms(&self, workspace_path: &Path) -> Option<i64> {
+        let template = r#"committer.timestamp().format("%s") ++ "\n""#;
+        let vcs_ms = self
+            .jj
+            .run(
+                &["log", "-r", "@ | heads(::@- ~ empty())", "--no-graph", "-T", template],
+                workspace_path,
+            )
+            .ok()
+            .and_then(|output| {
+                output.lines().filter_map(|line| line.trim().parse::<i64>().ok()).max()
+            })
+            .and_then(|secs| secs.checked_mul(1000));
+        max_timestamp(vcs_ms, path_modified_ms(workspace_path))
     }
 
     fn deletable_branch(&self, workspace_path: &Path) -> Option<String> {

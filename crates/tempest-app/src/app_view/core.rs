@@ -19,7 +19,9 @@ use parking_lot::Mutex;
 use tempest_core::agents::AgentCommand;
 use tempest_core::attention::Attention;
 use tempest_core::commands::KeybindingOverrides;
-use tempest_core::config::{AppConfig, PathResolver, Paths, SessionsOnQuit, write_atomic};
+use tempest_core::config::{
+    AppConfig, PathResolver, Paths, SessionsOnQuit, WorktreeOrder, write_atomic,
+};
 use tempest_core::pane::{EditorType, Pane, PaneNode, PaneTab};
 use tempest_core::scrollback_store::{ScrollbackRecord, ScrollbackStore};
 use tempest_core::session_state::{SessionStateStore, WindowFrameState, WindowSessionState};
@@ -41,6 +43,43 @@ use crate::editor_view::EditorView;
 use crate::lsp::LspNotice;
 use crate::terminal_view::{TerminalView, TerminalViewEvent};
 use crate::theme;
+
+/// Background sidebar refresh result for a single worktree.
+pub(super) enum SidebarInfoUpdate {
+    Full(SidebarInfo),
+    TimestampsOnly { created_at_ms: Option<i64>, last_modified_at_ms: Option<i64> },
+}
+
+struct HostTimestampBatches {
+    host: SessionHost,
+    by_machine: Vec<(String, Vec<String>)>,
+}
+
+/// Fetch creation and last-modified timestamps for worktrees on connected SSH
+/// hosts in one batched invocation per machine.
+fn collect_host_worktree_timestamps(
+    batches: Option<HostTimestampBatches>,
+) -> Vec<(String, SidebarInfoUpdate)> {
+    let Some(HostTimestampBatches { host, by_machine }) = batches else {
+        return Vec::new();
+    };
+    let mut updates = Vec::new();
+    for (machine, dirs) in by_machine {
+        let runner = super::host_repos::HcRunner { host: host.clone(), machine: machine.clone() };
+        let dir_refs: Vec<&str> = dirs.iter().map(String::as_str).collect();
+        for (dir, created_at_ms, last_modified_at_ms) in
+            tempest_core::host_worktrees::worktree_timestamps(&runner, &dir_refs)
+        {
+            if let Some(wt_path) = tempest_core::hosts::host_path(&machine, &dir) {
+                updates.push((
+                    wt_path,
+                    SidebarInfoUpdate::TimestampsOnly { created_at_ms, last_modified_at_ms },
+                ));
+            }
+        }
+    }
+    updates
+}
 
 /// One additional window queued for restoration on startup: carries its
 /// original persisted `WindowSessionState` so detached trees and scrollback
@@ -274,6 +313,10 @@ pub(crate) struct AppCore {
     pub(super) repos: Vec<SourceRepo>,
     pub(super) worktrees: HashMap<String, Vec<Worktree>>,
     pub(super) sidebar_info: HashMap<String, SidebarInfo>,
+    /// Monotonic generation bumped whenever a sidebar info scan starts.
+    pub(super) sidebar_info_gen: u64,
+    /// Generation of the newest sidebar info scan applied so far; older scans are dropped.
+    pub(super) sidebar_info_applied_gen: u64,
     pub(super) titles_read: HashMap<String, String>,
     /// Primary pane tree per worktree path.
     pub(super) trees: HashMap<String, PaneNode>,
@@ -651,6 +694,8 @@ impl AppCore {
             repos: Vec::new(),
             worktrees: HashMap::new(),
             sidebar_info: HashMap::new(),
+            sidebar_info_gen: 0,
+            sidebar_info_applied_gen: 0,
             titles_read: HashMap::new(),
             trees: HashMap::new(),
             terminals: HashMap::new(),
@@ -2519,6 +2564,11 @@ impl AppCore {
         let refresh_paths = self.paths.clone();
         let refresh = cx.spawn(async move |this, cx| {
             loop {
+                let Ok((scan_gen, host_batches)) = this.update(cx, |this, _| {
+                    (this.next_sidebar_info_gen(), this.host_worktree_timestamp_batches())
+                }) else {
+                    break;
+                };
                 let manager = manager.clone();
                 let trace = perf_trace.clone();
                 let paths = refresh_paths.clone();
@@ -2530,12 +2580,25 @@ impl AppCore {
                                 let mut manager = manager.lock();
                                 (manager.check_for_worktree_changes(), manager.sidebar_targets())
                             };
-                            let infos: Vec<(String, SidebarInfo)> = targets
+                            let mut infos: Vec<(String, SidebarInfoUpdate)> = targets
                                 .into_iter()
-                                .filter_map(|target| {
-                                    Some((target.worktree_path.clone(), target.info()?))
+                                .map(|target| {
+                                    let path = target.worktree_path.clone();
+                                    let entry = match target.info() {
+                                        Some(info) => SidebarInfoUpdate::Full(info),
+                                        None => {
+                                            let (created_at_ms, last_modified_at_ms) =
+                                                target.timestamps();
+                                            SidebarInfoUpdate::TimestampsOnly {
+                                                created_at_ms,
+                                                last_modified_at_ms,
+                                            }
+                                        }
+                                    };
+                                    (path, entry)
                                 })
                                 .collect();
+                            infos.extend(collect_host_worktree_timestamps(host_batches));
                             let issue_links =
                                 tempest_core::issue::IssueLinkStore::load(&paths).all().clone();
                             (changes, infos, issue_links)
@@ -2547,7 +2610,7 @@ impl AppCore {
                         this.reload_fan_out_runs(cx);
                     }
                     this.apply_worktree_changes(changes, cx);
-                    this.sidebar_info.extend(infos);
+                    this.apply_sidebar_infos(scan_gen, infos);
                     if this.issue_links != issue_links {
                         this.issue_links = issue_links;
                     }
@@ -2870,6 +2933,7 @@ impl AppCore {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 let mut changed = !changes.is_empty();
+                let had_changes = changed;
                 for (repo_id, worktrees) in changes {
                     this.worktrees.insert(repo_id, worktrees);
                 }
@@ -2877,6 +2941,9 @@ impl AppCore {
                 if this.issue_links != issue_links {
                     this.issue_links = issue_links;
                     changed = true;
+                }
+                if had_changes {
+                    this.refresh_sidebar_info(cx);
                 }
                 if changed {
                     cx.notify();
@@ -3344,6 +3411,229 @@ impl AppCore {
         }
         self.schedule_save(cx);
         cx.notify();
+    }
+
+    pub(super) fn next_sidebar_info_gen(&mut self) -> u64 {
+        self.sidebar_info_gen += 1;
+        self.sidebar_info_gen
+    }
+
+    pub(super) fn apply_sidebar_infos(
+        &mut self,
+        scan_gen: u64,
+        infos: Vec<(String, SidebarInfoUpdate)>,
+    ) {
+        if scan_gen < self.sidebar_info_applied_gen {
+            return;
+        }
+        self.sidebar_info_applied_gen = scan_gen;
+        let max_opt = |a: Option<i64>, b: Option<i64>| match (a, b) {
+            (Some(x), Some(y)) => Some(x.max(y)),
+            (Some(x), None) | (None, Some(x)) => Some(x),
+            (None, None) => None,
+        };
+        for (path, entry) in infos {
+            let prev = self.sidebar_info.get(&path);
+            let prev_created = prev.and_then(|info| info.created_at_ms);
+            let prev_modified = prev.and_then(|info| info.last_modified_at_ms);
+            match entry {
+                SidebarInfoUpdate::Full(mut info) => {
+                    info.created_at_ms = info.created_at_ms.or(prev_created);
+                    info.last_modified_at_ms = max_opt(prev_modified, info.last_modified_at_ms);
+                    self.sidebar_info.insert(path, info);
+                }
+                SidebarInfoUpdate::TimestampsOnly { created_at_ms, last_modified_at_ms } => {
+                    let info = self.sidebar_info.entry(path).or_default();
+                    if info.created_at_ms.is_none() {
+                        info.created_at_ms = created_at_ms;
+                    }
+                    info.last_modified_at_ms =
+                        max_opt(info.last_modified_at_ms, last_modified_at_ms);
+                }
+            }
+        }
+    }
+
+    /// Connected SSH hosts and the worktree directories on each to probe for timestamps.
+    fn host_worktree_timestamp_batches(&self) -> Option<HostTimestampBatches> {
+        let host = self.host.clone()?;
+        let mut by_machine: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for folder in &self.host_folders.folders {
+            if folder.repo.is_none() {
+                continue;
+            }
+            if !self.machines.iter().any(|m| m.name == folder.machine && m.is_connected()) {
+                continue;
+            }
+            by_machine.entry(folder.machine.clone()).or_default().push(folder.path.clone());
+        }
+        if by_machine.is_empty() {
+            return None;
+        }
+        Some(HostTimestampBatches { host, by_machine: by_machine.into_iter().collect() })
+    }
+
+    /// Re-read branch, diff and timestamp info for every worktree off the main thread.
+    pub(super) fn refresh_sidebar_info(&mut self, cx: &mut Context<Self>) {
+        let Some(manager) = self.manager.clone() else {
+            return;
+        };
+        let scan_gen = self.next_sidebar_info_gen();
+        let host_batches = self.host_worktree_timestamp_batches();
+        cx.spawn(async move |this, cx| {
+            let infos = cx
+                .background_executor()
+                .spawn(async move {
+                    let targets = manager.lock().sidebar_targets();
+                    let mut infos: Vec<(String, SidebarInfoUpdate)> = targets
+                        .into_iter()
+                        .map(|target| {
+                            let path = target.worktree_path.clone();
+                            let entry = match target.info() {
+                                Some(info) => SidebarInfoUpdate::Full(info),
+                                None => {
+                                    let (created_at_ms, last_modified_at_ms) = target.timestamps();
+                                    SidebarInfoUpdate::TimestampsOnly {
+                                        created_at_ms,
+                                        last_modified_at_ms,
+                                    }
+                                }
+                            };
+                            (path, entry)
+                        })
+                        .collect();
+                    infos.extend(collect_host_worktree_timestamps(host_batches));
+                    infos
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.apply_sidebar_infos(scan_gen, infos);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn worktree_order(&self) -> WorktreeOrder {
+        self.config.worktree_order.unwrap_or_default()
+    }
+
+    pub(super) fn manual_worktree_order(&self, group_key: &str) -> &[String] {
+        self.session.as_ref().map_or(&[], |session| session.worktree_order(group_key))
+    }
+
+    pub(super) fn ordered_worktree_items_for<'a, T>(
+        &self,
+        group_key: &str,
+        items: &'a [T],
+        path_of: impl Fn(&T) -> &str,
+    ) -> Vec<&'a T> {
+        tempest_core::worktree::ordered_worktree_items(
+            items,
+            self.worktree_order(),
+            self.manual_worktree_order(group_key),
+            path_of,
+            |path| {
+                self.sidebar_info
+                    .get(path)
+                    .map_or((None, None), |info| (info.created_at_ms, info.last_modified_at_ms))
+            },
+        )
+    }
+
+    pub(super) fn ordered_worktrees_for<'a>(
+        &self,
+        repo_path: &str,
+        worktrees: &'a [Worktree],
+    ) -> Vec<&'a Worktree> {
+        self.ordered_worktree_items_for(repo_path, worktrees, |w| w.path.as_str())
+    }
+
+    /// All worktree paths (local and/or linked SSH host worktrees) belonging to
+    /// `group_key`, which is either a local repository path or an unlinked SSH
+    /// host repository path (`ssh://<machine><path>`).
+    fn worktree_paths_for_group(&self, group_key: &str) -> Option<Vec<String>> {
+        if let Some(repo) = self.repos.iter().find(|r| r.path == group_key) {
+            let mut paths: Vec<String> = self
+                .worktrees
+                .get(&repo.id)
+                .map(|list| {
+                    list.iter()
+                        .filter(|w| w.repo_path == repo.path)
+                        .map(|w| w.path.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+            for linked in self.host_folders.repos_linked_to(&repo.path) {
+                for folder in self.host_folders.worktrees_of(linked) {
+                    paths.push(folder.worktree_path());
+                }
+            }
+            return Some(paths);
+        }
+        let host_repo = self.host_folders.repos.iter().find(|r| {
+            r.local_repo.is_none()
+                && tempest_core::hosts::host_path(&r.machine, &r.path).as_deref() == Some(group_key)
+        })?;
+        Some(
+            self.host_folders
+                .worktrees_of(host_repo)
+                .into_iter()
+                .map(|folder| folder.worktree_path())
+                .collect(),
+        )
+    }
+
+    /// Reorder a dragged worktree (local or SSH host) inside its repository
+    /// group when manual ordering is active.
+    pub(super) fn reorder_worktree(
+        &mut self,
+        group_key: &str,
+        dragged_path: &str,
+        target_path: &str,
+        place_after: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.worktree_order() != WorktreeOrder::Manual {
+            return false;
+        }
+        // Re-check live visibility against the shared session so a hide/unhide
+        // from another window mid-drag cannot drop across the visible/hidden boundary.
+        if self.is_worktree_hidden(dragged_path) != self.is_worktree_hidden(target_path) {
+            return false;
+        }
+        let Some(member_paths) = self.worktree_paths_for_group(group_key) else {
+            return false;
+        };
+        if !member_paths.iter().any(|p| p == dragged_path)
+            || !member_paths.iter().any(|p| p == target_path)
+        {
+            return false;
+        }
+        let current_order: Vec<String> = tempest_core::worktree::ordered_worktree_items(
+            &member_paths,
+            WorktreeOrder::Manual,
+            self.manual_worktree_order(group_key),
+            |p| p.as_str(),
+            |_| (None, None),
+        )
+        .into_iter()
+        .cloned()
+        .collect();
+        let Some(next) = tempest_core::worktree::reorder_worktree_paths(
+            &current_order,
+            dragged_path,
+            target_path,
+            place_after,
+        ) else {
+            return false;
+        };
+        if let Some(session) = &mut self.session {
+            session.set_worktree_order(group_key, next);
+        }
+        self.schedule_save(cx);
+        cx.notify();
+        true
     }
 
     pub(super) fn toggle_repo(&mut self, repo_id: &str, cx: &mut Context<Self>) {

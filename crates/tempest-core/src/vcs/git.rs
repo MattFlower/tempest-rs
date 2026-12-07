@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 
 use super::{
     BaseSpec, BranchHealth, BranchOption, DIRTY_WORKTREE_ERROR, DiffStats, ResolvedBase, Tool,
-    VcsError, VcsProvider, WorktreeEntry, is_commit_id, parse_diff_stat_summary,
+    VcsError, VcsProvider, WorktreeEntry, is_commit_id, max_timestamp, parse_diff_stat_summary,
+    path_modified_ms, symlink_modified_ms,
 };
 use crate::types::VcsType;
 
@@ -516,6 +517,34 @@ impl VcsProvider for GitProvider {
         output.trim().parse().ok()
     }
 
+    fn last_modified_time_ms(&self, worktree_path: &Path) -> Option<i64> {
+        const MAX_STATUS_BYTES: u64 = 256 * 1024;
+        let mut latest = self.last_commit_time(worktree_path).and_then(|s| s.checked_mul(1000));
+        latest = max_timestamp(latest, path_modified_ms(worktree_path));
+        if let Ok((stdout, truncated)) = self.git.output_raw_prefix(
+            &[
+                "-c",
+                "color.ui=never",
+                "--no-optional-locks",
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--untracked-files=all",
+            ],
+            worktree_path,
+            MAX_STATUS_BYTES,
+        ) {
+            let slice = if truncated {
+                // Keep only complete NUL-terminated records when killed early.
+                stdout.iter().rposition(|&b| b == 0).map_or(&[][..], |end| &stdout[..=end])
+            } else {
+                &stdout[..]
+            };
+            latest = max_timestamp(latest, latest_dirty_mtime_ms(worktree_path, slice));
+        }
+        latest
+    }
+
     fn diff_stats(&self, worktree_path: &Path) -> Result<DiffStats, VcsError> {
         let base = self.base_branch(worktree_path);
         self.run(&["diff", "--stat", base], worktree_path).map(|out| parse_diff_stat_summary(&out))
@@ -578,6 +607,58 @@ impl VcsProvider for GitProvider {
     }
 }
 
+fn rel_path_from_bytes(bytes: &[u8]) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        Path::new(OsStr::from_bytes(bytes)).to_path_buf()
+    }
+    #[cfg(not(unix))]
+    {
+        PathBuf::from(String::from_utf8_lossy(bytes).as_ref())
+    }
+}
+
+/// Latest modification timestamp among changed/untracked paths reported by
+/// `git status --porcelain=v1 -z`, capped so huge dirty trees stay fast.
+fn latest_dirty_mtime_ms(worktree_path: &Path, raw: &[u8]) -> Option<i64> {
+    const MAX_STAT_ENTRIES: usize = 256;
+    let mut latest: Option<i64> = None;
+    let mut iter = raw.split(|&b| b == 0);
+    let mut checked = 0usize;
+    while let Some(entry) = iter.next() {
+        if entry.len() < 4 || entry[2] != b' ' {
+            continue;
+        }
+        let (x, y) = (entry[0], entry[1]);
+        let path_bytes = &entry[3..];
+        let is_rename_or_copy = matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C');
+        // Rename/copy entries emit the original path as the next NUL token.
+        let orig_bytes = if is_rename_or_copy { iter.next() } else { None };
+        if path_bytes.is_empty() {
+            continue;
+        }
+        checked += 1;
+        if checked > MAX_STAT_ENTRIES {
+            break;
+        }
+        let full = worktree_path.join(rel_path_from_bytes(path_bytes));
+        let mtime = symlink_modified_ms(&full).or_else(|| full.parent().and_then(path_modified_ms));
+        latest = max_timestamp(latest, mtime);
+        // Pure renames preserve the file's mtime, so check source and
+        // destination directory mtimes as well.
+        if is_rename_or_copy {
+            latest = max_timestamp(latest, full.parent().and_then(path_modified_ms));
+            if let Some(orig) = orig_bytes.filter(|b| !b.is_empty()) {
+                let orig_full = worktree_path.join(rel_path_from_bytes(orig));
+                latest = max_timestamp(latest, orig_full.parent().and_then(path_modified_ms));
+            }
+        }
+    }
+    latest
+}
+
 /// Parse `git worktree list --porcelain`. The first block is the main
 /// worktree, named "default". The rest are named after their directory, so
 /// worktree names do not depend on branch names.
@@ -635,6 +716,75 @@ mod tests {
         );
         assert_eq!(git.last_commit_time(&repo), Some(981_173_106));
         assert_eq!(git.last_commit_time(&root.join("missing")), None);
+    }
+
+    #[test]
+    fn last_modified_time_ms_reflects_uncommitted_file_edits() {
+        let (_guard, root) = scratch();
+        let repo = git_repo(&root, "app");
+        let git = GitProvider::new(&repo, tool("git"));
+        std::fs::create_dir_all(repo.join("sub")).unwrap();
+        std::fs::write(repo.join("sub/file.txt"), "v1\n").unwrap();
+        sh(&repo, "git add sub/file.txt && git commit -qm nested");
+        let before = git.last_modified_time_ms(&repo).expect("has modified time");
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        std::fs::write(repo.join("sub/file.txt"), "v2 edited\n").unwrap();
+        let after = git.last_modified_time_ms(&repo).expect("has modified time");
+        assert!(
+            after > before,
+            "nested file edit should advance last_modified_time_ms ({after} > {before})"
+        );
+        assert_eq!(git.last_modified_time_ms(&root.join("missing")), None);
+    }
+
+    #[test]
+    fn last_modified_time_ms_reflects_in_place_edits_inside_untracked_dirs_and_staged_renames() {
+        let (_guard, root) = scratch();
+        let repo = git_repo(&root, "app");
+        let git = GitProvider::new(&repo, tool("git"));
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::create_dir_all(repo.join("docs")).unwrap();
+        std::fs::write(repo.join("src/old.txt"), "unchanged\n").unwrap();
+        std::fs::write(repo.join("docs/keep.txt"), "keep\n").unwrap();
+        sh(&repo, "git add src/old.txt docs/keep.txt && git commit -qm setup");
+
+        // Create an untracked directory containing a file, wait, then overwrite the file in place.
+        std::fs::create_dir_all(repo.join("drafts")).unwrap();
+        std::fs::write(repo.join("drafts/note.txt"), "v1\n").unwrap();
+        let after_create = git.last_modified_time_ms(&repo).expect("has modified time");
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        std::fs::write(repo.join("drafts/note.txt"), "v2 in place\n").unwrap();
+        let after_in_place = git.last_modified_time_ms(&repo).expect("has modified time");
+        assert!(
+            after_in_place > after_create,
+            "overwriting an existing file inside an untracked dir must advance last_modified_time_ms ({after_in_place} > {after_create})"
+        );
+
+        // Remove the untracked dir and test a pure staged rename between existing nested dirs.
+        std::fs::remove_dir_all(repo.join("drafts")).unwrap();
+        let before_rename = git.last_modified_time_ms(&repo).expect("has modified time");
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        sh(&repo, "git mv src/old.txt docs/new.txt");
+        let after_rename = git.last_modified_time_ms(&repo).expect("has modified time");
+        assert!(
+            after_rename > before_rename,
+            "a pure staged rename between nested dirs must advance last_modified_time_ms ({after_rename} > {before_rename})"
+        );
+    }
+
+    #[test]
+    fn output_raw_prefix_truncates_large_output_without_buffering_everything() {
+        let (_guard, root) = scratch();
+        let (bytes, truncated) = tool("sh")
+            .output_raw_prefix(&["-c", "yes abcdefghij | head -c 10000"], &root, 64)
+            .unwrap();
+        assert!(truncated);
+        assert_eq!(bytes.len(), 64);
+
+        let (small, small_truncated) =
+            tool("sh").output_raw_prefix(&["-c", "printf hello"], &root, 64).unwrap();
+        assert!(!small_truncated);
+        assert_eq!(small, b"hello");
     }
 
     #[test]

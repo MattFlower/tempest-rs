@@ -328,6 +328,8 @@ pub struct Launch {
     pub from: Option<String>,
     pub no_header: bool,
     pub focus: bool,
+    /// `Some(false)` when `--no-notify` is passed, `Some(true)` for `--no-notify=false`.
+    pub notify_on_complete: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -471,7 +473,7 @@ fn parse_flags(args: &[String], spec: &[Flag]) -> Result<Flags, ArgError> {
 const ONE_PROMPT: &str =
     "Provide the prompt either positionally, via --prompt, or via --prompt-file (not multiple)";
 
-const LAUNCH_FLAGS: [Flag; 9] = [
+const LAUNCH_FLAGS: [Flag; 10] = [
     Flag("prompt", Some('p'), true),
     Flag("prompt-file", None, true),
     Flag("model", Some('m'), true),
@@ -481,6 +483,7 @@ const LAUNCH_FLAGS: [Flag; 9] = [
     Flag("from", None, true),
     Flag("no-header", None, false),
     Flag("focus", None, false),
+    Flag("no-notify", None, false),
 ];
 
 fn launch_options(flags: &mut Flags, json: bool) -> Result<Launch, ArgError> {
@@ -495,6 +498,7 @@ fn launch_options(flags: &mut Flags, json: bool) -> Result<Launch, ArgError> {
         from: flags.take("from"),
         no_header: flags.has("no-header"),
         focus: flags.has("focus"),
+        notify_on_complete: flags.take("no-notify").map(|value| value != "true"),
     };
     if launch.prompt.is_some() && launch.prompt_file.is_some() {
         return Err(ArgError { message: ONE_PROMPT.to_owned(), json });
@@ -716,10 +720,11 @@ pub fn parse(args: &[String]) -> Result<Parsed, ArgError> {
                 || options.model.is_some()
                 || options.effort.is_some()
                 || options.plan_mode
-                || options.label.is_some();
+                || options.label.is_some()
+                || options.notify_on_complete.is_some();
             if agent.is_none() && wants_agent {
                 return Err(ArgError {
-                    message: "--prompt, --prompt-file, --model, --effort, --plan-mode and --label require --agent".into(),
+                    message: "--prompt, --prompt-file, --model, --effort, --plan-mode, --label and --no-notify require --agent".into(),
                     json,
                 });
             }
@@ -2300,7 +2305,29 @@ mod tests {
             (Some("opus"), Some("high"))
         );
         assert!(launch.plan_mode && launch.no_header && !launch.focus);
+        assert_eq!(launch.notify_on_complete, None);
         assert_eq!(launch.label.as_deref(), Some("Reviewer"));
+
+        let Command::AgentLaunch { launch, .. } = command("agent launch codex review --no-notify")
+        else {
+            panic!("expected a launch");
+        };
+        assert_eq!(launch.notify_on_complete, Some(false));
+
+        let Command::AgentLaunch { launch, .. } =
+            command("agent launch codex review --no-notify=false")
+        else {
+            panic!("expected a launch");
+        };
+        assert_eq!(launch.notify_on_complete, Some(true));
+
+        let Command::WorktreeCreate { launch: Some(launch), .. } =
+            command("worktree create rev --agent codex --no-notify")
+        else {
+            panic!("expected worktree create with launch");
+        };
+        assert_eq!(launch.notify_on_complete, Some(false));
+        assert!(error("worktree create x --no-notify").ends_with("require --agent"));
 
         let Command::AgentLaunch { launch, .. } = command("agent launch pi -") else { panic!() };
         assert_eq!(launch.prompt_file.as_deref(), Some("-"));

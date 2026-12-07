@@ -481,6 +481,7 @@ impl AppCore {
             worktree_name,
             kind: "run".to_owned(),
             label: Some(tab.label.clone()),
+            notify_on_complete: true,
         })
     }
 

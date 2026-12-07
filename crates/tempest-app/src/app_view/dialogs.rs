@@ -271,8 +271,12 @@ pub(super) enum Dialog {
         /// copies it there.
         install: bool,
     },
-    /// A folder on a host to work in.
-    AddHostFolder { machine: String, path: Entity<InputState> },
+    /// A folder on a host to work in, and the folders in the one typed.
+    AddHostFolder {
+        machine: String,
+        path: Entity<InputState>,
+        folders: super::host_folder_picker::HostFolderList,
+    },
     /// Forward a loopback TCP port from a host worktree's SSH host to this Mac.
     ForwardHostPort {
         machine: String,
@@ -467,6 +471,10 @@ impl AppView {
         let plain = !modifiers.platform && !modifiers.control && !modifiers.alt && !modifiers.shift;
         match event.keystroke.key.as_str() {
             "tab" if !modifiers.platform && !modifiers.control && !modifiers.alt => {
+                // In Add a Folder's path field, Tab completes a folder's name.
+                if !modifiers.shift && self.complete_host_folder(window, cx) {
+                    return true;
+                }
                 // Keep Tab / Shift-Tab traversal trapped inside the open modal dialog.
                 if let Some(dialog_focus) = self.dialog.as_ref().map(|state| state.focus.clone()) {
                     for _ in 0..64 {
@@ -1479,8 +1487,10 @@ impl AppView {
                 let (target, install) = (target.read(cx).value().trim().to_owned(), *install);
                 self.submit_add_host(target, install, window, cx);
             }
-            Dialog::AddHostFolder { machine, path } => {
-                let (machine, path) = (machine.clone(), path.read(cx).value().trim().to_owned());
+            Dialog::AddHostFolder { machine, path, .. } => {
+                // A space at the end may be part of the folder's name.
+                let path = path.read(cx).value().trim_start().to_owned();
+                let machine = machine.clone();
                 self.submit_add_host_folder(machine, path, window, cx);
             }
             Dialog::ForwardHostPort { machine, worktree, port_input, open_in_browser } => {
@@ -3621,13 +3631,14 @@ impl AppView {
                     .into_any_element();
                 ("Add SSH Host".into(), body, if *install { "Install and Add" } else { "Add" })
             }
-            Dialog::AddHostFolder { machine, path } => {
+            Dialog::AddHostFolder { machine, path, folders } => {
                 let body = div()
                     .flex()
                     .flex_col()
                     .gap_2()
                     .child(label("Folder on that machine"))
                     .child(field(path))
+                    .child(self.render_host_folder_list(path, folders, cx))
                     .into_any_element();
                 (format!("Add a Folder on {machine}").into(), body, "Add")
             }

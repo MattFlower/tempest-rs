@@ -24,6 +24,7 @@ mod fan_out;
 mod files;
 mod find;
 mod history;
+mod host_folder_picker;
 mod host_repos;
 mod hosts;
 #[cfg(test)]

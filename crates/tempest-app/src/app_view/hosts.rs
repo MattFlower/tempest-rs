@@ -11,7 +11,7 @@ use std::time::Duration;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::input::InputState;
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
 use gpui_kit::component::setting::{
     NumberFieldOptions, SettingField, SettingGroup, SettingItem, SettingPage,
@@ -2310,31 +2310,46 @@ impl AppView {
     ) {
         let path = cx.new(|cx| InputState::new(window, cx).placeholder("/home/me/project"));
         self.open_dialog(
-            Dialog::AddHostFolder { machine: machine.to_owned(), path: path.clone() },
+            Dialog::AddHostFolder {
+                machine: machine.to_owned(),
+                path: path.clone(),
+                folders: Default::default(),
+            },
             window,
             cx,
         );
+        // The list under the field follows what is typed.
+        cx.subscribe_in(&path, window, |this, _, event: &InputEvent, _, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.follow_host_folder_field(cx);
+            }
+        })
+        .detach();
         let Some(host) = self.core.read(cx).host.clone() else {
             return;
         };
         let machine = machine.to_owned();
-        cx.spawn_in(window, async move |_, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let home = cx
                 .background_executor()
                 .spawn(async move {
-                    host.client().exec(Some(&machine), "printf %s \"$HOME\"", None, ASK_WITHIN)
+                    // With a `/` after it, so that the reply's trailing white
+                    // space, which is dropped, is never part of the path.
+                    host.client().exec(Some(&machine), "printf %s/ \"$HOME\"", None, ASK_WITHIN)
                 })
                 .await;
-            let Ok(home) = home else { return };
-            if !home.succeeded() || !home.text().starts_with('/') {
+            let Ok(home) = home.map(|ran| (ran.succeeded(), ran.text())) else { return };
+            let (true, home) = home else { return };
+            if !home.starts_with('/') || !home.ends_with('/') {
                 return;
             }
             let _ = path.update_in(cx, |path, window, cx| {
                 // Only if nothing has been typed meanwhile.
                 if path.value().is_empty() {
-                    path.set_value(format!("{}/", home.text().trim_end_matches('/')), window, cx);
+                    path.set_value(format!("{}/", home.trim_end_matches('/')), window, cx);
                 }
             });
+            let _ = this.update(cx, |this, cx| this.follow_host_folder_field(cx));
         })
         .detach();
     }

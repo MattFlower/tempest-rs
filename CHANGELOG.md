@@ -14,6 +14,13 @@ here. `PORTING.md` has the full account of what was carried over and how.
 ### Added
 
 - The sidebar always shows a **HOSTS** heading, even before you add a host, with a **+** button that opens **Add SSH Host…**. Before, the heading appeared only once you had a host, and adding one meant going through the **…** menu beside **Add repository**.
+- **Add a Folder on an SSH host now shows the folders there as you type.**
+  Under the path field is a list of the folders in the one you have typed,
+  asked of the host, narrowed to those starting with what follows the last
+  `/` (at most ten at a time: type more of the name to narrow them). Click
+  a folder to go into it, or `..` to go up, and press Tab to complete the
+  name you are typing, as a shell does; Tab stays in the field. Hidden
+  folders appear once you type a `.`.
 
 ### Fixed
 

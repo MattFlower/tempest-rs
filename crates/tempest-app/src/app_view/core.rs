@@ -426,6 +426,7 @@ pub(crate) struct AppCore {
     pub(super) remote_browser_rpc_responses: Vec<super::port_forwards::PendingRemoteRpcCleanup>,
     pub(super) phone: super::phone::Phone,
     pub(super) core_install_declined: bool,
+    pub(super) core_install: super::core_install::CoreInstallState,
     pub(super) updates: updates::Updates,
     pub(super) host_folders: tempest_core::hosts::HostFolders,
     pub(super) moved_worktrees: tempest_core::move_to_host::MovedWorktreesStore,
@@ -757,6 +758,7 @@ impl AppCore {
             remote_browser_rpc_responses: Vec::new(),
             phone: Default::default(),
             core_install_declined: false,
+            core_install: super::core_install::CoreInstallState::Idle,
             updates: updates::Updates::default(),
             host_folders: Default::default(),
             moved_worktrees: Default::default(),
@@ -879,6 +881,12 @@ impl AppCore {
         }
         if self.cross_window_drag_target == Some(removed.handle) {
             self.cross_window_drag_target = None;
+        }
+        if matches!(
+            &self.core_install,
+            super::core_install::CoreInstallState::Prompting { window_id: id, .. } if id == window_id
+        ) {
+            self.core_install = super::core_install::CoreInstallState::Idle;
         }
         // If a detached window closed, drop any view entities owned exclusively
         // by its tabs (editors, live WKWebViews, viewers) so nothing leaks.

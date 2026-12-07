@@ -4367,7 +4367,12 @@ impl AppView {
         }
     }
 
-    pub(super) fn on_test_run_started(&mut self, worktree: &str, tab_id: &str) {
+    pub(super) fn on_test_run_started(
+        &mut self,
+        worktree: &str,
+        tab_id: &str,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(DialogState {
             dialog: Dialog::RepoSettings { script_editor: Some(editor), .. },
             ..
@@ -4381,6 +4386,7 @@ impl AppView {
                 launched: launched.clone(),
                 stop_requested: false,
             });
+            cx.notify();
         }
     }
 
@@ -4388,7 +4394,7 @@ impl AppView {
         &mut self,
         tab_id: &str,
         exit_code: Option<u32>,
-        cx: &Context<Self>,
+        cx: &mut Context<Self>,
     ) {
         let current = match &self.dialog {
             Some(DialogState {
@@ -4430,10 +4436,16 @@ impl AppView {
                 _ => return,
             };
             editor.test_run = next;
+            cx.notify();
         }
     }
 
-    pub(super) fn on_test_run_failed(&mut self, tab_id: &str, message: &str, cx: &Context<Self>) {
+    pub(super) fn on_test_run_failed(
+        &mut self,
+        tab_id: &str,
+        message: &str,
+        cx: &mut Context<Self>,
+    ) {
         let current = match &self.dialog {
             Some(DialogState {
                 dialog: Dialog::RepoSettings { script_editor: Some(editor), .. },
@@ -4460,6 +4472,7 @@ impl AppView {
                 _ => return,
             };
             editor.test_run = next;
+            cx.notify();
         }
     }
 
@@ -6978,6 +6991,73 @@ mod tests {
         view.read_with(cx, |app, _| {
             assert!(matches!(test_run_state(app), Some(TestRunState::Stopped)));
         });
+    }
+
+    #[gpui_kit::test]
+    fn test_run_lifecycle_callbacks_notify_the_view(cx: &mut TestAppContext) {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let repo = view.read_with(cx, |app, cx| app.core.read(cx).repos[0].clone());
+        let notifications = Arc::new(AtomicUsize::new(0));
+        let count = notifications.clone();
+        cx.update(|_, cx| {
+            cx.observe(&view, move |_, _| {
+                count.fetch_add(1, Ordering::Relaxed);
+            })
+            .detach();
+        });
+
+        view.update_in(cx, |app, window, cx| {
+            app.open_manage_scripts(repo, window, cx);
+            app.open_new_custom_script(window, cx);
+            if let Some(DialogState {
+                dialog: Dialog::RepoSettings { script_editor: Some(editor), .. },
+                ..
+            }) = &mut app.dialog
+            {
+                let launched = LaunchedTarget { from_file: false, target: "echo hi".to_owned() };
+                editor.command.clone().update(cx, |area, cx| {
+                    area.set_value("echo hi", window, cx);
+                });
+                editor.test_run = Some(TestRunState::Starting {
+                    worktree: scratch.worktree.clone(),
+                    tab_id: "run-42".to_owned(),
+                    launched,
+                });
+            }
+        });
+        cx.run_until_parked();
+
+        notifications.store(0, Ordering::Relaxed);
+        view.update(cx, |app, cx| app.on_test_run_started(&scratch.worktree, "run-42", cx));
+        cx.run_until_parked();
+        assert!(notifications.load(Ordering::Relaxed) >= 1, "on_test_run_started must notify");
+
+        notifications.store(0, Ordering::Relaxed);
+        view.update(cx, |app, cx| app.on_test_run_exited("run-42", Some(0), cx));
+        cx.run_until_parked();
+        assert!(notifications.load(Ordering::Relaxed) >= 1, "on_test_run_exited must notify");
+
+        view.update(cx, |app, _| {
+            if let Some(DialogState {
+                dialog: Dialog::RepoSettings { script_editor: Some(editor), .. },
+                ..
+            }) = &mut app.dialog
+            {
+                editor.test_run = Some(TestRunState::Starting {
+                    worktree: scratch.worktree.clone(),
+                    tab_id: "run-43".to_owned(),
+                    launched: LaunchedTarget { from_file: false, target: "echo hi".to_owned() },
+                });
+            }
+        });
+        cx.run_until_parked();
+        notifications.store(0, Ordering::Relaxed);
+        view.update(cx, |app, cx| app.on_test_run_failed("run-43", "spawn failed", cx));
+        cx.run_until_parked();
+        assert!(notifications.load(Ordering::Relaxed) >= 1, "on_test_run_failed must notify");
     }
 
     #[gpui_kit::test]

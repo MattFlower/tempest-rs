@@ -13,6 +13,16 @@ here. `PORTING.md` has the full account of what was carried over and how.
 
 ### Added
 
+### Fixed
+
+### Changed
+
+### Removed
+
+## [0.40.0] - 2026-12-07
+
+### Added
+
 - **Browse past and in-progress Change Reviews per worktree, with point-in-time file previews and live progress in the Session panel.** Click the **Change Reviews** icon in the activity bar — or run **Change Reviews** from the command palette — to inspect every change review that ran for a worktree (whether started by an agent over MCP, `tempest review`, or **Review Changes** in the app). Each review shows who invoked it, the request given to the reviewers, reviewer outcomes, and all findings filterable across **Shown**, **Fix**, **Ask first**, **Withheld**, and **All**. Clicking any finding's file link (or a checker's file citation) opens an inline syntax-highlighted preview of that file as it existed at the exact time the review ran — including uncommitted working-tree edits captured when the review started, with a **File** / **Diff** toggle and an **Open Live** button to jump to the current file in the editor (older reviews fall back to the recorded commit). While a change review is running from any source, the right-hand **Session** panel shows a live progress card with elapsed time, pipeline stage indicator (**Diff**, **Review**, **Pair**, **Check**), progress bar, and per-reviewer status; clicking it opens the **Change Reviews** screen directly.
 - **Ask automatically picked-up Linear agents to open a pull request.** Under **Repository Settings… → Linear**, turning on **Automatically pick up available Linear tickets** now offers **Ask the agent to open a pull request when done** (`linear.requestPr` in `repo-settings.json`, off by default). When turned on, the agent launched for each picked-up ticket is instructed to push its branch and open a pull request with `Closes <TICKET-ID>` in the description once its changes are verified and committed, and the repository's summary in **Settings → Linear** shows `Requests PR`.
 - **Linear ticket comments are included in the agent prompt.** When Tempest builds an agent prompt for a Linear issue — through automatic ticket pickup, **New Worktree → From Linear**, or `tempest worktree create --from-issue` / the `create_worktree` MCP tool (when no custom prompt is provided) — it now fetches the issue's comments (including any quoted passage on inline comments) and includes them as quoted context in chronological order (with threaded replies grouped under their parent comment and bounded so very long threads keep the most recent discussion).
@@ -28,8 +38,6 @@ here. `PORTING.md` has the full account of what was carried over and how.
 
 - **The Session panel now has an Instructions section above Changes for linked tickets and plan files.** Linear and GitHub issues linked to a worktree move out of **Changes** into **Instructions** directly above it, alongside links to any plan files written for the session (Claude plans under `~/.claude/plans`, Antigravity plan artifacts, and plan Markdown files edited in the session). Click a plan file to open it in the Markdown viewer, or use its **…** menu to **Open in editor** or **Copy path**.
 - The **Environment** and **Context** sections in the Session panel now start collapsed, and **Context** shows only the percentage of context in use beside its heading until expanded.
-
-### Removed
 
 ## [0.39.0] - 2026-12-07
 

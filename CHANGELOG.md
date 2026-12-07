@@ -22,6 +22,7 @@ here. `PORTING.md` has the full account of what was carried over and how.
 
 ### Fixed
 
+- Installing or updating Tempest's helpers on an SSH host could leave `~/.local/share/tempest/bin/.install.lock` behind if a helper installation was interrupted while waiting for or taking the lock, causing later helper installs on that host to fail with "another helper installation is in progress" until the lock directory was removed by hand. Interrupted installations now finish the lock step and release any lock they acquired before exiting.
 - `tempest agent read --raw` keeps the colours and styles of an agent's terminal output as ANSI escape sequences, as it did in Tempest 2, and the `read_agent_output` MCP tool takes `raw: true` to do the same. Before, `--raw` was accepted but the output was always plain text.
 - A fan-out run on a busy Mac never used an SSH host whose clone of the repository has its only remote under a name other than `origin` (such as `upstream`) when the run's base commit had to be fetched there first. The host now fetches from that remote.
 - **Install herdr-core…** can no longer open overlapping install prompts or run two installers at once across windows, closing the window before answering no longer suppresses the startup offer on the next launch, and install progress and completion notices now update across every open window (and avoid re-running the installer before you quit and reopen Tempest).

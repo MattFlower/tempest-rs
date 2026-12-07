@@ -140,7 +140,7 @@ const LOCAL_ONLY: [&str; 13] = [
     "pr.create",
     "pr.link",
     "pr.review",
-    "find-in-files",
+    "replace-in-files",
     "open-plan",
     "open-workspace-claude-settings",
     "fan-out.start",
@@ -3486,8 +3486,9 @@ mod tests {
             assert_eq!(app.render_hosts(cx).len(), 3, "a heading, the host, the folder");
 
             // What is still local-only is refused, and says so.
-            app.run_command("find-in-files", window, cx);
+            app.run_command("replace-in-files", window, cx);
             assert!(app.notice.as_deref().is_some_and(|notice| notice.contains("another machine")));
+            assert!(app.find.is_none());
             app.notice = None;
             app.run_command("pr.create", window, cx);
             assert!(app.notice.is_some());

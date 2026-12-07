@@ -323,10 +323,12 @@ pub fn launch(
         {
             (Some(path), _) => {
                 let file = script_file(path, worktree_path, home);
-                vec!["/bin/zsh".to_owned(), "-l".to_owned(), file.to_string_lossy().into_owned()]
+                let shell = crate::shell::login_shell().to_owned();
+                vec![shell, "-l".to_owned(), file.to_string_lossy().into_owned()]
             }
             (None, Some(text)) => {
-                vec!["/bin/zsh".to_owned(), "-l".to_owned(), "-c".to_owned(), text.to_owned()]
+                let shell = crate::shell::login_shell().to_owned();
+                vec![shell, "-l".to_owned(), "-c".to_owned(), text.to_owned()]
             }
             (None, None) => return None,
         };
@@ -798,7 +800,7 @@ mod tests {
         let inline =
             launch("/ws/app", "fix-login", &remotes, Some("make deploy"), None, &params, home)
                 .unwrap();
-        assert_eq!(inline.command, ["/bin/zsh", "-l", "-c", "make deploy"]);
+        assert_eq!(inline.command, [crate::shell::login_shell(), "-l", "-c", "make deploy"]);
         assert_eq!(inline.cwd, "/ws/app");
         assert_eq!(inline.env["REMOTE_REPOS"], "me/app upstream/app");
         assert_eq!(inline.env["WORKTREE_NAME"], "fix-login");
@@ -818,7 +820,7 @@ mod tests {
         let file =
             launch("/ws/app", "x", &[], Some("ignored"), Some("/ws/app/run.sh"), &none, home)
                 .unwrap();
-        assert_eq!(file.command, ["/bin/zsh", "-l", "/ws/app/run.sh"]);
+        assert_eq!(file.command, [crate::shell::login_shell(), "-l", "/ws/app/run.sh"]);
         assert_eq!(launch("/ws/app", "x", &[], None, None, &none, home), None);
         assert_eq!(launch("/ws/app", "x", &[], Some(""), Some(""), &none, home), None);
     }
@@ -842,7 +844,7 @@ mod tests {
             assert_eq!(script_file(kept, "/ws/app", home), Path::new(file), "{kept}");
             let launched =
                 launch("/ws/app", "x", &[], None, Some(kept), &BTreeMap::new(), home).unwrap();
-            assert_eq!(launched.command, ["/bin/zsh", "-l", file], "{kept}");
+            assert_eq!(launched.command, [crate::shell::login_shell(), "-l", file], "{kept}");
             assert_eq!(launched.cwd, "/ws/app");
         }
     }
@@ -874,7 +876,7 @@ mod tests {
         // And the launch runs the file as tempest2 does.
         let path = file.to_string_lossy();
         let launched = launch("/ws/app", "x", &[], Some(""), Some(&path), &BTreeMap::new(), home);
-        assert_eq!(launched.unwrap().command, ["/bin/zsh", "-l", path.as_ref()]);
+        assert_eq!(launched.unwrap().command, [crate::shell::login_shell(), "-l", path.as_ref()]);
     }
 
     #[test]

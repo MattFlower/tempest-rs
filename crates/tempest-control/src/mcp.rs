@@ -638,7 +638,7 @@ fn show_page(
             ));
         }
         (Some(false), false) => {
-            let _ = std::process::Command::new("/usr/bin/open").arg(&file).status();
+            let _ = tempest_core::process::system_open(&file, false).status();
             "displayed"
         }
         (_, true) => "updated (reload it in the browser)",

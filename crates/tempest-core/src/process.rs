@@ -146,6 +146,25 @@ pub fn run_with_timeout(
 /// Everything above standard error is marked close-on-exec in the child just
 /// before it execs, which leaves the standard library's own pipe for
 /// reporting a failed exec working.
+/// The command that opens `path` in the app the desktop gives its kind
+/// (`open` on macOS, `xdg-open` elsewhere), or with `reveal` shows it in
+/// the file manager: selected in Finder, or its folder opened elsewhere.
+pub fn system_open(path: &Path, reveal: bool) -> Command {
+    if cfg!(target_os = "macos") {
+        let mut command = Command::new("/usr/bin/open");
+        if reveal {
+            command.arg("-R");
+        }
+        command.arg(path);
+        command
+    } else {
+        let mut command = Command::new("xdg-open");
+        let folder = if reveal { path.parent().unwrap_or(path) } else { path };
+        command.arg(folder);
+        command
+    }
+}
+
 #[cfg(unix)]
 pub fn keep_only_standard_descriptors(command: &mut std::process::Command) {
     use std::os::unix::process::CommandExt as _;

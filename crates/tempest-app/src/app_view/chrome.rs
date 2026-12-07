@@ -451,7 +451,7 @@ impl AppView {
             .border_color(theme::surface0())
             .child(activity_button(
                 IconName::Layers,
-                "Worktrees  ⌘1",
+                tempest_core::keystroke::shortcut_label("Worktrees  ⌘1"),
                 "sidebar.workspaces",
                 showing(SidebarMode::Worktrees),
                 true,
@@ -460,7 +460,7 @@ impl AppView {
             ))
             .child(activity_button(
                 IconName::FolderTree,
-                "Files  ⌘2",
+                tempest_core::keystroke::shortcut_label("Files  ⌘2"),
                 "sidebar.files",
                 showing(SidebarMode::Files),
                 has_worktree,
@@ -469,7 +469,7 @@ impl AppView {
             ))
             .child(activity_button(
                 IconName::GitBranch,
-                "Version Control  ⌘5",
+                tempest_core::keystroke::shortcut_label("Version Control  ⌘5"),
                 "vcs-view",
                 vcs,
                 has_worktree,
@@ -491,7 +491,7 @@ impl AppView {
             .child(divider())
             .child(activity_button(
                 IconName::GitPullRequest,
-                "PR Review  ⌘4",
+                tempest_core::keystroke::shortcut_label("PR Review  ⌘4"),
                 "dashboard-view",
                 review,
                 true,
@@ -548,7 +548,7 @@ impl AppView {
             ))
             .child(activity_button(
                 IconName::Settings,
-                "Settings  ⌘,",
+                tempest_core::keystroke::shortcut_label("Settings  ⌘,"),
                 "open-settings",
                 false,
                 true,

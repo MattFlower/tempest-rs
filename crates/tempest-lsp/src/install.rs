@@ -202,8 +202,13 @@ impl Installer {
                 }
                 Ok(path)
             }
-            Spec::Github { repo, tag, asset_arm64, asset_x64, extract, binary } => {
-                let asset = if cfg!(target_arch = "aarch64") { asset_arm64 } else { asset_x64 };
+            Spec::Github { repo, tag, assets, extract, binary } => {
+                let Some(asset) = assets.here() else {
+                    return Err(format!(
+                        "{} publishes no build for this machine; install {} yourself and put it on PATH.",
+                        recipe.name, recipe.name
+                    ));
+                };
                 let root = self.dir.join("bin").join(recipe.name);
                 let path = root.join(binary);
                 let _one_at_a_time = self.lock.lock().unwrap();
@@ -457,8 +462,7 @@ mod tests {
             installer: Spec::Github {
                 repo: "o/r",
                 tag,
-                asset_arm64: asset,
-                asset_x64: asset,
+                assets: crate::recipes::Assets::everywhere(asset),
                 extract,
                 binary,
             },
@@ -624,8 +628,7 @@ mod tests {
             installer: Spec::Github {
                 repo: "o/r",
                 tag: "v1",
-                asset_arm64: "a.bin",
-                asset_x64: "a.bin",
+                assets: crate::recipes::Assets::everywhere("a.bin"),
                 extract: Extract::Untar,
                 binary: "bin/x",
             },
@@ -700,8 +703,15 @@ mod tests {
             },
             args: &[],
         };
-        let installer =
-            Installer::new(dir.path().join("lsp"), format!("{}:/bin:/usr/bin", bin.display()));
+        // The stand-in needs `chmod`; a system directory may hold a real `go`.
+        let tools = dir.path().join("tools");
+        std::fs::create_dir_all(&tools).unwrap();
+        let chmod = ["/bin/chmod", "/usr/bin/chmod"].into_iter().find(|p| Path::new(p).is_file());
+        std::os::unix::fs::symlink(chmod.unwrap(), tools.join("chmod")).unwrap();
+        let installer = Installer::new(
+            dir.path().join("lsp"),
+            format!("{}:{}", bin.display(), tools.display()),
+        );
         assert_eq!(
             installer.resolve(&recipe, &quiet).unwrap_err(),
             "gopls requires 'go' on PATH; not found. Install Go."

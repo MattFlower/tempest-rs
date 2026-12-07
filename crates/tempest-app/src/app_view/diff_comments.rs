@@ -1432,7 +1432,7 @@ mod tests {
     use crate::app_view::AVAILABLE_COMMANDS;
     use crate::app_view::agents::Hosted;
     use crate::app_view::browser::AgentPost;
-    use crate::app_view::test_support::{app_on_repo, eventually, git};
+    use crate::app_view::test_support::{app_on_repo, empty_zdotdir, eventually, git};
 
     #[derive(Default)]
     struct Recorder {
@@ -1961,8 +1961,7 @@ mod tests {
         )
         .unwrap();
         std::fs::set_permissions(&fake_codex, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let zdotdir = scratch.config.join("empty-zdotdir");
-        std::fs::create_dir_all(&zdotdir).unwrap();
+        let zdotdir = empty_zdotdir(scratch.config.join("empty-zdotdir"));
         view.update(cx, |app, cx| {
             app.core.update(cx, |core, _| {
                 core.test_zdotdir = Some(zdotdir);
@@ -2146,8 +2145,7 @@ mod tests {
         let broken_bin = scratch.config.join("broken-claude");
         std::fs::write(&broken_bin, "#!/nonexistent/tempest-missing-interpreter\n").unwrap();
         std::fs::set_permissions(&broken_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let zdotdir = scratch.config.join("empty-zdotdir");
-        std::fs::create_dir_all(&zdotdir).unwrap();
+        let zdotdir = empty_zdotdir(scratch.config.join("empty-zdotdir"));
         view.update(cx, |app, cx| {
             app.core.update(cx, |core, _| {
                 core.test_zdotdir = Some(zdotdir);
@@ -2441,8 +2439,7 @@ mod tests {
         )
         .unwrap();
         std::fs::set_permissions(&slow_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let zdotdir = scratch.config.join("empty-zdotdir-inflight");
-        std::fs::create_dir_all(&zdotdir).unwrap();
+        let zdotdir = empty_zdotdir(scratch.config.join("empty-zdotdir-inflight"));
         let (id3, id4) = view.update(cx, |app, cx| {
             app.core.update(cx, |core, _| {
                 core.test_zdotdir = Some(zdotdir);
@@ -2963,8 +2960,7 @@ mod tests {
         let slow_fail = scratch.config.join("slow-fail-claude");
         std::fs::write(&slow_fail, "#!/bin/sh\nsleep 0.3\nexit 1\n").unwrap();
         std::fs::set_permissions(&slow_fail, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let zdotdir = scratch.config.join("empty-zdotdir-delayed");
-        std::fs::create_dir_all(&zdotdir).unwrap();
+        let zdotdir = empty_zdotdir(scratch.config.join("empty-zdotdir-delayed"));
         view.update(cx, |app, cx| {
             app.core.update(cx, |core, _| {
                 core.test_zdotdir = Some(zdotdir);
@@ -3926,8 +3922,7 @@ mod tests {
         let slow_fail = scratch.config.join("slow-ctrlc-claude");
         std::fs::write(&slow_fail, "#!/bin/sh\nsleep 0.3\nexit 1\n").unwrap();
         std::fs::set_permissions(&slow_fail, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let zdotdir = scratch.config.join("empty-zdotdir-ctrlc");
-        std::fs::create_dir_all(&zdotdir).unwrap();
+        let zdotdir = empty_zdotdir(scratch.config.join("empty-zdotdir-ctrlc"));
         view.update(cx, |app, cx| {
             app.core.update(cx, |core, _| {
                 core.test_zdotdir = Some(zdotdir);

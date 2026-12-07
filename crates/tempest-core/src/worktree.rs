@@ -272,7 +272,7 @@ pub fn parse_remote_slugs(remote_output: &str) -> Vec<String> {
 
 /// Run a script with the user's login shell and collect what it printed.
 pub fn run_script(script: &str, cwd: &Path) -> ScriptResult {
-    let output = Command::new("/bin/zsh")
+    let output = Command::new(crate::shell::login_shell())
         .args(["-l", "-c", script])
         .current_dir(cwd)
         .stdin(Stdio::null())

@@ -2748,12 +2748,13 @@ impl PrReviewView {
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
         let mods = &event.keystroke.modifiers;
-        if mods.platform && !mods.shift && !mods.alt && key == "b" {
+        let command = tempest_ui::keys::command_held(mods);
+        if command && !mods.shift && !mods.alt && key == "b" {
             self.list_collapsed = !self.list_collapsed;
             cx.notify();
             return;
         }
-        if mods.platform
+        if command
             && !mods.shift
             && !mods.alt
             && key == "f"
@@ -2764,7 +2765,7 @@ impl PrReviewView {
             self.focus_check_log_search(window, cx);
             return;
         }
-        if mods.platform && !mods.shift && !mods.alt && key == "f" && self.page == Page::Changes {
+        if command && !mods.shift && !mods.alt && key == "f" && self.page == Page::Changes {
             self.diff_search_open = true;
             self.diff_search.update(cx, |input, cx| input.focus(window, cx));
             cx.notify();
@@ -4064,7 +4065,7 @@ impl PrReviewView {
                     )
                     .children(duration.map(|dur| {
                         div()
-                            .font_family("Menlo")
+                            .font_family(tempest_ui::theme::mono_font())
                             .text_size(px(11.))
                             .text_color(theme::overlay())
                             .child(dur)
@@ -5193,7 +5194,7 @@ impl PrReviewView {
                             .border_b_1()
                             .border_color(theme::surface0())
                             .text_size(px(12.))
-                            .child(div().min_w_0().truncate().font_family("Menlo").child(title))
+                            .child(div().min_w_0().truncate().font_family(tempest_ui::theme::mono_font()).child(title))
                             .child(
                                 div()
                                     .flex_none()
@@ -5370,7 +5371,7 @@ impl PrReviewView {
                                     "review-find-in-diff",
                                     IconName::Search,
                                     None,
-                                    "Find in this file (⌘F)",
+                                    tempest_core::keystroke::shortcut_label("Find in this file (⌘F)"),
                                 )
                                 .selected(self.diff_search_open)
                                 .on_click(cx.listener(
@@ -5868,7 +5869,7 @@ impl PrReviewView {
                 .px_1()
                 .rounded_sm()
                 .bg(theme::surface0())
-                .font_family("Menlo")
+                .font_family(tempest_ui::theme::mono_font())
                 .text_size(px(11.))
                 .text_color(theme::subtext1())
                 .child(name)
@@ -6494,7 +6495,7 @@ fn render_gap_bar(
                 .flex_1()
                 .min_w_0()
                 .truncate()
-                .font_family("Menlo")
+                .font_family(tempest_ui::theme::mono_font())
                 .text_size(px(11.))
                 .text_color(theme::overlay())
                 .child(row.text.clone()),
@@ -6646,7 +6647,7 @@ fn render_unified_item(
             .flex_1()
             .min_w_0()
             .overflow_hidden()
-            .font_family("Menlo")
+            .font_family(tempest_ui::theme::mono_font())
             .child(unified_row(row, ctx.h_scroll)),
     );
     let attached = ctx.placed.by_row.get(&row_index);
@@ -6765,7 +6766,7 @@ fn render_split_item(
                 .flex_1()
                 .min_w_0()
                 .overflow_hidden()
-                .font_family("Menlo")
+                .font_family(tempest_ui::theme::mono_font())
                 .child(split_row(pair, ctx.h_scroll)),
         )
         .child(right_ask)

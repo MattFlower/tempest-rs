@@ -1907,6 +1907,12 @@ impl EditorView {
 
     /// Whether keyboard focus is directly inside the document's text input
     /// (not in Find/Replace or an inline picker/rename popup).
+    /// Whether Vim is on and the text has the keyboard: Ctrl with a
+    /// letter is then a Vim command, not a shortcut.
+    pub fn vim_has_keyboard(&self, window: &Window, cx: &gpui_kit::App) -> bool {
+        self.vim.is_some() && self.is_text_focused(window, cx)
+    }
+
     pub fn is_text_focused(&self, window: &Window, cx: &gpui_kit::App) -> bool {
         if self.has_open_popup() {
             return false;
@@ -2857,7 +2863,10 @@ impl EditorView {
     /// Cmd+click on a TypeScript/JavaScript import specifier resolves the
     /// module off the main thread and opens the target file in a tab.
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if event.button != MouseButton::Left || !event.modifiers.platform || event.modifiers.alt {
+        if event.button != MouseButton::Left
+            || !tempest_ui::keys::command_held(&event.modifiers)
+            || event.modifiers.alt
+        {
             return;
         }
         if self.store.is_remote()
@@ -2952,7 +2961,11 @@ impl EditorView {
             cx.stop_propagation();
             return;
         }
-        if keystroke.key == "s" && modifiers.platform && !modifiers.shift && !modifiers.alt {
+        if keystroke.key == "s"
+            && tempest_ui::keys::command_held(&modifiers)
+            && !modifiers.shift
+            && !modifiers.alt
+        {
             self.save(window, cx).detach();
             cx.stop_propagation();
         }

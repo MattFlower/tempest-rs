@@ -237,6 +237,7 @@ pub(crate) fn window_options_for_saved(
     WindowOptions {
         window_bounds: Some(window_bounds),
         display_id,
+        app_id: Some(tempest_core::config::app_id().to_owned()),
         ..gpui_kit::component::TitleBar::window_options()
     }
 }
@@ -1624,6 +1625,7 @@ impl AppCore {
                 let bounds = Bounds::centered(None, size(px(1400.), px(900.)), cx);
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    app_id: Some(tempest_core::config::app_id().to_owned()),
                     ..gpui_kit::component::TitleBar::window_options()
                 }
             });

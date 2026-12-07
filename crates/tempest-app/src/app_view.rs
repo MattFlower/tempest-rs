@@ -225,7 +225,30 @@ fn is_available(command_id: &str) -> bool {
 }
 
 /// The normalized chord for a key press, in the registry's spelling.
-fn chord_from_event(event: &KeyDownEvent) -> Option<String> {
+/// The chord a key press stands for in the keymap, where `cmd` is the
+/// command key: ⌘ on macOS; Ctrl or Super elsewhere, unless the press is a
+/// control character that `yield_ctrl` keeps for a terminal program or Vim.
+fn chord_from_event(event: &KeyDownEvent, yield_ctrl: bool) -> Option<String> {
+    let keystroke = &event.keystroke;
+    let modifiers = keystroke.modifiers;
+    let ctrl_is_command = !cfg!(target_os = "macos")
+        && modifiers.control
+        && !(yield_ctrl && tempest_ui::keys::is_control_character(keystroke));
+    chord_with(event, modifiers.platform || ctrl_is_command, modifiers.control && !ctrl_is_command)
+}
+
+/// The chord a key press makes taken literally, Ctrl as Ctrl: off macOS,
+/// tried when the press as a command chord is bound to nothing, so that
+/// bindings written with `ctrl` (Signature Help's `ctrl+shift+space`)
+/// still work there.
+fn literal_chord_from_event(event: &KeyDownEvent) -> Option<String> {
+    let modifiers = event.keystroke.modifiers;
+    (!cfg!(target_os = "macos") && modifiers.control)
+        .then(|| chord_with(event, modifiers.platform, true))
+        .flatten()
+}
+
+fn chord_with(event: &KeyDownEvent, cmd: bool, ctrl: bool) -> Option<String> {
     let keystroke = &event.keystroke;
     let modifiers = keystroke.modifiers;
     // Bindings name the unshifted key, whatever the platform reports.
@@ -243,13 +266,7 @@ fn chord_from_event(event: &KeyDownEvent) -> Option<String> {
         "~" => "`",
         other => other,
     };
-    tempest_core::keystroke::chord(
-        &key.to_lowercase(),
-        modifiers.platform,
-        modifiers.control,
-        modifiers.alt,
-        modifiers.shift,
-    )
+    tempest_core::keystroke::chord(&key.to_lowercase(), cmd, ctrl, modifiers.alt, modifiers.shift)
 }
 
 /// One terminal's contents waiting to be written out.
@@ -1642,7 +1659,7 @@ impl AppView {
                 if event.keystroke.key == "escape" {
                     self.recording_key = None;
                     cx.notify();
-                } else if let Some(chord) = chord_from_event(event) {
+                } else if let Some(chord) = chord_from_event(event, false) {
                     self.recording_key = None;
                     self.set_keybinding(command, Some(Some(chord)), cx);
                 }
@@ -1699,11 +1716,32 @@ impl AppView {
             cx.stop_propagation();
             return;
         }
-        let Some(chord) = chord_from_event(event) else {
+        // Off macOS, Ctrl with a letter in a terminal, or in the editor
+        // with Vim on, is a control character for the program or Vim;
+        // and the terminal's Copy, Paste and Find are its own.
+        let in_terminal = !cfg!(target_os = "macos")
+            && window
+                .context_stack()
+                .iter()
+                .any(|context| context.contains(crate::terminal_view::KEY_CONTEXT));
+        if in_terminal && tempest_ui::keys::terminal_command(&event.keystroke).is_some() {
+            return;
+        }
+        let editor = self.active_editor(window, cx);
+        let in_editor = editor.is_some();
+        let yield_ctrl = in_terminal
+            || (!cfg!(target_os = "macos")
+                && editor.is_some_and(|editor| editor.read(cx).vim_has_keyboard(window, cx)));
+        let Some(chord) = chord_from_event(event, yield_ctrl) else {
             return;
         };
-        let in_editor = self.active_editor(window, cx).is_some();
-        let outcome = self.core.update(cx, |core, _| core.keymap.press_in(&chord, in_editor));
+        let mut outcome = self.core.update(cx, |core, _| core.keymap.press_in(&chord, in_editor));
+        if outcome == KeyOutcome::Unbound
+            && let Some(literal) =
+                literal_chord_from_event(event).filter(|literal| *literal != chord)
+        {
+            outcome = self.core.update(cx, |core, _| core.keymap.press_in(&literal, in_editor));
+        }
         match outcome {
             KeyOutcome::Unbound => {}
             KeyOutcome::Aborted => cx.stop_propagation(),
@@ -2487,6 +2525,11 @@ impl AppView {
             Some(Open::Spawn(command)) => {
                 std::thread::spawn(move || {
                     if let Some((program, arguments)) = command.split_first() {
+                        // Found as the menu found it: on the login shell's PATH.
+                        let program = tempest_core::open_in::spawn_program(
+                            program,
+                            &tempest_core::config::PathResolver::default(),
+                        );
                         let _ = std::process::Command::new(program)
                             .args(arguments)
                             .stdin(std::process::Stdio::null())
@@ -2993,7 +3036,7 @@ impl AppView {
                 .children(memory.map(|shown| {
                     div()
                         .id(SharedString::from(format!("lsp-memory-{}", tab.id)))
-                        .font_family("Menlo")
+                        .font_family(tempest_ui::theme::mono_font())
                         .child(shown)
                         .tooltip(|window, cx| {
                             gpui_kit::component::tooltip::Tooltip::new("Resident memory")
@@ -3588,6 +3631,7 @@ impl AppView {
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(rect)),
             display_id,
+            app_id: Some(tempest_core::config::app_id().to_owned()),
             ..gpui_kit::component::TitleBar::window_options()
         }
     }
@@ -5239,10 +5283,17 @@ impl AppView {
 /// builder tests) still use the real `-l` / `-lic` login shells.
 #[cfg(test)]
 pub(super) fn test_shell_command(mut command: Vec<String>) -> Vec<String> {
-    if command.first().map(String::as_str) == Some("/bin/zsh") {
-        match command.get(1).map(String::as_str) {
-            Some("-lic") => command[1] = "-fc".to_owned(),
-            Some("-l") => command[1] = "-f".to_owned(),
+    let shell = tempest_core::shell::login_shell();
+    if command.first().map(String::as_str) == Some(shell) {
+        let zsh = tempest_core::shell::is_zsh(shell);
+        match (command.get(1).map(String::as_str), zsh) {
+            (Some("-lic"), true) => command[1] = "-fc".to_owned(),
+            (Some("-l"), true) => command[1] = "-f".to_owned(),
+            // bash and the rest read nothing when neither login nor interactive.
+            (Some("-lic"), false) => command[1] = "-c".to_owned(),
+            (Some("-l"), false) => {
+                command.remove(1);
+            }
             _ => {}
         }
     }

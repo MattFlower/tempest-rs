@@ -6,12 +6,20 @@
 //! Keychain API: items tempest2 created are owned by that tool, so reading
 //! them any other way would prompt for access, again after every rebuild of
 //! an unsigned development build.
+//!
+//! On Linux the same items go to the desktop's Secret Service (GNOME
+//! Keyring, KWallet) through `secret-tool`, with the service and account as
+//! the item's `service` and `account` attributes.
 
 use std::process::Command;
 
 /// The Keychain service every agent's variables are stored under. The name
 /// is historical (Pi was first) and shared with tempest2.
 pub const ENV_VAR_SERVICE: &str = "tempest-pi-env";
+
+/// What the store of secrets is called where Tempest runs, for the
+/// settings: "Keychain" on macOS, "keyring" (the Secret Service) elsewhere.
+pub const KEYCHAIN_NAME: &str = if cfg!(target_os = "macos") { "Keychain" } else { "keyring" };
 
 /// Environment variable overriding [`ENV_VAR_SERVICE`] for tests and smoke runs.
 pub const KEYCHAIN_SERVICE_ENV: &str = "TEMPEST_KEYCHAIN_SERVICE";
@@ -54,6 +62,7 @@ pub fn keychain_service_override() -> Option<String> {
 }
 
 /// `security`'s exit status for "item not found".
+#[cfg(target_os = "macos")]
 const NOT_FOUND: i32 = 44;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -62,8 +71,10 @@ pub enum SecretError {
     InvalidName(String),
     #[error("Failed to {action} keychain item {name}: {detail}")]
     Keychain { action: &'static str, name: String, detail: String },
-    #[error("Keychain-backed env vars are only supported on macOS")]
+    #[error("Keychain-backed env vars are not supported here")]
     Unsupported,
+    #[error("Saving env vars needs the desktop's Secret Service and secret-tool (libsecret): {0}")]
+    NoSecretService(String),
 }
 
 /// Whether `name` can be an environment variable name.
@@ -80,8 +91,8 @@ pub trait SecretStore: Send + Sync {
     fn delete(&self, name: &str) -> Result<(), SecretError>;
 }
 
-/// The macOS login keychain. These calls run a subprocess, so keep them off
-/// the main thread.
+/// The macOS login keychain, or on Linux the Secret Service. These calls
+/// run a subprocess, so keep them off the main thread.
 #[derive(Clone, Debug)]
 pub struct MacKeychain {
     service: String,
@@ -97,15 +108,13 @@ impl MacKeychain {
         env_var_service().map(Self::new)
     }
 
+    #[cfg(target_os = "macos")]
     fn run(
         &self,
         action: &'static str,
         name: &str,
         args: &[&str],
     ) -> Result<(i32, String), SecretError> {
-        if !cfg!(target_os = "macos") {
-            return Err(SecretError::Unsupported);
-        }
         let failed =
             |detail: String| SecretError::Keychain { action, name: name.to_owned(), detail };
         let output = Command::new("/usr/bin/security")
@@ -122,6 +131,57 @@ impl MacKeychain {
     }
 }
 
+/// The Secret Service, through `secret-tool`: the Linux keychain.
+#[cfg(not(target_os = "macos"))]
+impl MacKeychain {
+    /// Run `secret-tool` with `args`, then the item's attributes, giving it
+    /// `input` on its standard input. `Ok(None)` when no item matched: the
+    /// tool then fails without a word.
+    fn secret_tool(
+        &self,
+        action: &'static str,
+        name: &str,
+        args: &[&str],
+        input: Option<&str>,
+    ) -> Result<Option<String>, SecretError> {
+        use std::io::Write;
+        use std::process::Stdio;
+
+        let failed =
+            |detail: String| SecretError::Keychain { action, name: name.to_owned(), detail };
+        let mut child = Command::new("secret-tool")
+            .args(args)
+            .args(["service", &self.service, "account", name])
+            .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|error| match error.kind() {
+                std::io::ErrorKind::NotFound => {
+                    SecretError::NoSecretService("secret-tool is not installed".to_owned())
+                }
+                _ => failed(error.to_string()),
+            })?;
+        if let (Some(mut stdin), Some(input)) = (child.stdin.take(), input) {
+            // The value goes on standard input, never as an argument:
+            // arguments can be read by any process on the machine.
+            stdin.write_all(input.as_bytes()).map_err(|error| failed(error.to_string()))?;
+        }
+        let output = child.wait_with_output().map_err(|error| failed(error.to_string()))?;
+        let said = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        if output.status.success() {
+            return Ok(Some(String::from_utf8_lossy(&output.stdout).into_owned()));
+        }
+        if said.is_empty() {
+            return Ok(None);
+        }
+        if said.contains("Could not connect") || said.contains("org.freedesktop.secrets") {
+            return Err(SecretError::NoSecretService(said));
+        }
+        Err(failed(said))
+    }
+}
+
 impl SecretStore for MacKeychain {
     fn set(&self, name: &str, value: &str) -> Result<(), SecretError> {
         if !is_valid_env_var_name(name) {
@@ -132,14 +192,63 @@ impl SecretStore for MacKeychain {
             name: name.to_owned(),
             detail,
         };
-        if !cfg!(target_os = "macos") {
-            return Err(SecretError::Unsupported);
-        }
-        // The value is one quoted word of a command line; a line break or
-        // other control character in it could start another command.
+        // On macOS the value is one quoted word of a command line, where a
+        // line break or other control character could start another
+        // command; refused everywhere, so a value works on either system.
         if value.chars().any(char::is_control) || self.service.chars().any(char::is_control) {
             return Err(failed("the value holds a control character".to_owned()));
         }
+        #[cfg(not(target_os = "macos"))]
+        let saved = {
+            let label = format!("Tempest: {name}");
+            let stored =
+                self.secret_tool("save", name, &["store", "--label", &label], Some(value))?;
+            stored.map(|_| ()).ok_or_else(|| failed("the Secret Service refused".to_owned()))
+        };
+        #[cfg(target_os = "macos")]
+        let saved = self.set_in_keychain(name, value, failed);
+        saved
+    }
+
+    fn get(&self, name: &str) -> Result<Option<String>, SecretError> {
+        if !is_valid_env_var_name(name) {
+            return Ok(None);
+        }
+        #[cfg(not(target_os = "macos"))]
+        let value = self.secret_tool("read", name, &["lookup"], None);
+        #[cfg(target_os = "macos")]
+        let value = {
+            let args = ["find-generic-password", "-a", name, "-s", &self.service, "-w"];
+            let (code, stdout) = self.run("read", name, &args)?;
+            // `security` prints the password followed by a newline.
+            Ok((code != NOT_FOUND).then(|| stdout.strip_suffix('\n').unwrap_or(&stdout).to_owned()))
+        };
+        value
+    }
+
+    fn delete(&self, name: &str) -> Result<(), SecretError> {
+        if !is_valid_env_var_name(name) {
+            return Ok(());
+        }
+        #[cfg(not(target_os = "macos"))]
+        let deleted = self.secret_tool("delete", name, &["clear"], None).map(|_| ());
+        #[cfg(target_os = "macos")]
+        let deleted = {
+            let args = ["delete-generic-password", "-a", name, "-s", &self.service];
+            self.run("delete", name, &args).map(|_| ())
+        };
+        deleted
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl MacKeychain {
+    fn set_in_keychain(
+        &self,
+        name: &str,
+        value: &str,
+        failed: impl Fn(String) -> SecretError,
+    ) -> Result<(), SecretError> {
         // Given to `security -i` on its standard input, never as an
         // argument: arguments can be read by any process on the machine.
         // `-U` updates an existing item.
@@ -174,27 +283,6 @@ impl SecretStore for MacKeychain {
             }));
         }
         Ok(())
-    }
-
-    fn get(&self, name: &str) -> Result<Option<String>, SecretError> {
-        if !is_valid_env_var_name(name) {
-            return Ok(None);
-        }
-        let args = ["find-generic-password", "-a", name, "-s", &self.service, "-w"];
-        let (code, stdout) = self.run("read", name, &args)?;
-        if code == NOT_FOUND {
-            return Ok(None);
-        }
-        // `security` prints the password followed by a newline.
-        Ok(Some(stdout.strip_suffix('\n').unwrap_or(&stdout).to_owned()))
-    }
-
-    fn delete(&self, name: &str) -> Result<(), SecretError> {
-        if !is_valid_env_var_name(name) {
-            return Ok(());
-        }
-        let args = ["delete-generic-password", "-a", name, "-s", &self.service];
-        self.run("delete", name, &args).map(|_| ())
     }
 }
 

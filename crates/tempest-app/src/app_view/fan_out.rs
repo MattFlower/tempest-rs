@@ -3742,7 +3742,7 @@ mod tests {
             .env("HC_SESSION", &session_name)
             .env("XDG_STATE_HOME", root.path())
             .env_remove("XDG_RUNTIME_DIR")
-            .env_remove("HC_SOCKET")
+            .env("HC_SOCKET", tempest_hc::scratch_socket(root.path(), &session_name))
             .output()
             .unwrap();
         assert!(started.status.success(), "hc server start failed");

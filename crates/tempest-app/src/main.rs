@@ -111,6 +111,10 @@ fn register_command_action(core: gpui_kit::Entity<app_view::AppCore>, cx: &mut A
     });
 }
 
+/// Quit: ⌘Q on macOS, Ctrl+Q elsewhere (where a terminal keeps Ctrl+Q for
+/// its program).
+const QUIT_KEYS: &str = if cfg!(target_os = "macos") { "cmd-q" } else { "ctrl-q" };
+
 fn main() {
     let mut bench_mode = None;
     let mut background = 0;
@@ -136,8 +140,12 @@ fn main() {
         return bench::run(bench::Args { mode, background });
     }
 
+    // Ready by the time the first terminal asks which font to draw in.
+    native::prefetch_system_monospace_family();
     gpui_kit::application().with_assets(assets::AppAssets).run(|cx: &mut App| {
         gpui_kit::init(cx);
+        // Who the desktop's notifications are from (Linux; a bundle says so on macOS).
+        cx.set_app_identity(tempest_core::config::app_id(), tempest_core::config::app_name());
         // The theme the settings ask for, known before the first frame so
         // that the window does not come up in the other one. (A small file,
         // read once at startup.) Without this the component library
@@ -146,10 +154,12 @@ fn main() {
         let config = tempest_core::config::AppConfig::load(&paths);
         theme::set_light(config.theme == Some(tempest_core::config::Theme::Light), cx);
         // Everything but quitting goes through Tempest's own keymap; see AppView::on_key.
-        cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
+        cx.bind_keys([KeyBinding::new(QUIT_KEYS, Quit, None)]);
         // And a browser pane's own keys, which apply only inside one.
         cx.bind_keys(browser_view::key_bindings());
-        // And a terminal's: Tab is the program's, not a move to the next control.
+        // And a terminal's: Tab is the program's, not a move to the next
+        // control, and off macOS Ctrl+Q is too. After Quit: a binding with
+        // no context ties with one in a context, and the later one wins.
         cx.bind_keys(terminal_view::key_bindings());
         // And the About modal's: Tab stays inside the dialog.
         cx.bind_keys(app_view::about_key_bindings());

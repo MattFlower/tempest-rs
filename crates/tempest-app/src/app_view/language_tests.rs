@@ -194,7 +194,7 @@ fn editor_shortcuts_yield_to_find_bar_and_modals(cx: &mut TestAppContext) {
 
     // Opening the editor's Find bar moves focus out of the document text, so
     // editor-scoped shortcuts like F2 must not fire Rename.
-    cx.simulate_keystrokes("cmd-f");
+    cx.simulate_keystrokes("secondary-f");
     cx.run_until_parked();
     cx.simulate_keystrokes("f2");
     cx.run_until_parked();

@@ -1169,7 +1169,7 @@ fn message_row(
                     div()
                         .flex_1()
                         .truncate()
-                        .font_family("Menlo")
+                        .font_family(crate::theme::mono_font())
                         .text_color(theme::subtext())
                         .child(call.summary.lines().next().unwrap_or_default().to_owned()),
                 ),
@@ -1188,7 +1188,7 @@ fn message_row(
                             .border_1()
                             .border_color(theme::surface0())
                             .overflow_hidden()
-                            .font_family("Menlo")
+                            .font_family(crate::theme::mono_font())
                             .text_size(px(11.))
                             .child(
                                 div()
@@ -1256,7 +1256,7 @@ fn message_row(
                             .bg(theme::mantle())
                             .border_1()
                             .border_color(theme::surface0())
-                            .font_family("Menlo")
+                            .font_family(crate::theme::mono_font())
                             .text_size(px(11.))
                             .text_color(theme::subtext())
                             .child(text.clone()),

@@ -67,6 +67,16 @@ fn copy_dir_all(src: &Path, dst: &Path) {
 }
 
 /// Wait for something that background work brings about.
+/// A `ZDOTDIR` for a test that runs the real login shell without reading
+/// anyone's start-up files. It holds an empty `.zshenv`: with no start-up
+/// file at all, zsh as Linux distributions build it starts its
+/// `zsh-newuser-install` menu, which waits for a key that never comes.
+pub(super) fn empty_zdotdir(dir: PathBuf) -> PathBuf {
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(".zshenv"), "# Left empty for a test.\n").unwrap();
+    dir
+}
+
 pub(super) fn eventually(
     cx: &mut VisualTestContext,
     what: &str,

@@ -4,6 +4,35 @@
 //! Versions are pinned on purpose: moving one is a code change. The
 //! language ids are Tempest 2's (Monaco's), as `tempest-core::files` infers them.
 
+/// A release asset's file name on each platform Tempest runs on; empty
+/// where the project publishes none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Assets {
+    pub macos_arm64: &'static str,
+    pub macos_x64: &'static str,
+    pub linux_arm64: &'static str,
+    pub linux_x64: &'static str,
+}
+
+impl Assets {
+    /// The same file everywhere.
+    pub const fn everywhere(name: &'static str) -> Assets {
+        Assets { macos_arm64: name, macos_x64: name, linux_arm64: name, linux_x64: name }
+    }
+
+    /// The one for this machine, if there is one.
+    pub fn here(&self) -> Option<&'static str> {
+        let arm = cfg!(target_arch = "aarch64");
+        let name = match (cfg!(target_os = "macos"), arm) {
+            (true, true) => self.macos_arm64,
+            (true, false) => self.macos_x64,
+            (false, true) => self.linux_arm64,
+            (false, false) => self.linux_x64,
+        };
+        (!name.is_empty()).then_some(name)
+    }
+}
+
 /// How a server's binary is obtained.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Installer {
@@ -23,9 +52,8 @@ pub enum Installer {
         /// `owner/name`.
         repo: &'static str,
         tag: &'static str,
-        /// The asset's file name on Apple Silicon and on Intel.
-        asset_arm64: &'static str,
-        asset_x64: &'static str,
+        /// The asset's file name on each platform.
+        assets: Assets,
         extract: Extract,
         /// Where the binary is, relative to the recipe's directory, once
         /// unpacked.
@@ -196,8 +224,12 @@ pub const RECIPES: &[Recipe] = &[
         installer: Installer::Github {
             repo: "rust-lang/rust-analyzer",
             tag: "2026-11-23",
-            asset_arm64: "rust-analyzer-aarch64-apple-darwin.gz",
-            asset_x64: "rust-analyzer-x86_64-apple-darwin.gz",
+            assets: Assets {
+                macos_arm64: "rust-analyzer-aarch64-apple-darwin.gz",
+                macos_x64: "rust-analyzer-x86_64-apple-darwin.gz",
+                linux_arm64: "rust-analyzer-aarch64-unknown-linux-gnu.gz",
+                linux_x64: "rust-analyzer-x86_64-unknown-linux-gnu.gz",
+            },
             extract: Extract::Gunzip,
             binary: "rust-analyzer",
         },
@@ -210,22 +242,31 @@ pub const RECIPES: &[Recipe] = &[
         installer: Installer::Github {
             repo: "LuaLS/lua-language-server",
             tag: "3.19.2",
-            asset_arm64: "lua-language-server-3.19.2-darwin-arm64.tar.gz",
-            asset_x64: "lua-language-server-3.19.2-darwin-x64.tar.gz",
+            assets: Assets {
+                macos_arm64: "lua-language-server-3.19.2-darwin-arm64.tar.gz",
+                macos_x64: "lua-language-server-3.19.2-darwin-x64.tar.gz",
+                linux_arm64: "lua-language-server-3.19.2-linux-arm64.tar.gz",
+                linux_x64: "lua-language-server-3.19.2-linux-x64.tar.gz",
+            },
             extract: Extract::Untar,
             binary: "bin/lua-language-server",
         },
         args: &[],
     },
-    // One fat binary for both architectures, in a version-named directory.
+    // On a Mac one fat binary for both architectures; on Linux, Intel only.
+    // In a version-named directory.
     Recipe {
         name: "clangd",
         language_ids: &["c", "cpp"],
         installer: Installer::Github {
             repo: "clangd/clangd",
             tag: "23.1.0",
-            asset_arm64: "clangd-mac-23.1.0.zip",
-            asset_x64: "clangd-mac-23.1.0.zip",
+            assets: Assets {
+                macos_arm64: "clangd-mac-23.1.0.zip",
+                macos_x64: "clangd-mac-23.1.0.zip",
+                linux_arm64: "",
+                linux_x64: "clangd-linux-23.1.0.zip",
+            },
             extract: Extract::Unzip,
             binary: "clangd_23.1.0/bin/clangd",
         },
@@ -237,9 +278,14 @@ pub const RECIPES: &[Recipe] = &[
         installer: Installer::Github {
             repo: "artempyanykh/marksman",
             tag: "2026-02-08",
-            asset_arm64: "marksman-macos",
-            asset_x64: "marksman-macos",
+            assets: Assets {
+                macos_arm64: "marksman-macos",
+                macos_x64: "marksman-macos",
+                linux_arm64: "marksman-linux-arm64",
+                linux_x64: "marksman-linux-x64",
+            },
             extract: Extract::None,
+            // Kept under the Mac's name, which earlier versions installed it as.
             binary: "marksman-macos",
         },
         args: &["server"],
@@ -304,5 +350,17 @@ mod tests {
         }
         assert_eq!(recipe_for_language("rust").unwrap().version(), Some("2026-11-23"));
         assert_eq!(recipe_for_language("java").unwrap().version(), None);
+    }
+
+    #[test]
+    fn every_release_has_a_build_for_both_macs_and_intel_linux() {
+        for recipe in RECIPES {
+            if let Installer::Github { assets, .. } = recipe.installer {
+                for name in [assets.macos_arm64, assets.macos_x64, assets.linux_x64] {
+                    assert!(!name.is_empty(), "{}: {assets:?}", recipe.name);
+                }
+                assert!(!assets.linux_x64.contains("darwin") && !assets.linux_x64.contains("mac"));
+            }
+        }
     }
 }

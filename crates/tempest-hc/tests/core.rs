@@ -287,9 +287,10 @@ impl Far {
         std::fs::write(
             &script,
             format!(
-                "[ -e {0}.down ] && exit 1\necho $$ > {0}\nunset XDG_RUNTIME_DIR HC_SOCKET HC_SESSION\nXDG_STATE_HOME={1} exec sh -c \"$1\"\n",
+                "[ -e {0}.down ] && exit 1\necho $$ > {0}\nunset XDG_RUNTIME_DIR HC_SOCKET HC_SESSION\nXDG_STATE_HOME={1} HC_SOCKET={2} exec sh -c \"$1\"\n",
                 noted.display(),
                 self.state.path().display(),
+                tempest_hc::scratch_socket(self.state.path(), &self.session).display(),
             ),
         )
         .unwrap();

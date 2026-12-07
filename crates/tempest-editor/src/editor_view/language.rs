@@ -1311,15 +1311,19 @@ impl EditorView {
             .flex_col()
             .gap_1()
             .text_size(px(12.))
-            .child(div().flex().gap_2().child(div().font_family("Menlo").child(label)).children(
-                (signature.count > 1).then(|| {
-                    div().flex_none().text_color(theme::overlay()).child(format!(
-                        "{}/{}",
-                        signature.index + 1,
-                        signature.count
-                    ))
-                }),
-            ))
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(div().font_family(tempest_ui::theme::mono_font()).child(label))
+                    .children((signature.count > 1).then(|| {
+                        div().flex_none().text_color(theme::overlay()).child(format!(
+                            "{}/{}",
+                            signature.index + 1,
+                            signature.count
+                        ))
+                    })),
+            )
             .children(signature.documentation.as_ref().map(|said| {
                 // The first paragraph says what it is; the rest is on hover.
                 let first = said.split("\n\n").next().unwrap_or_default();

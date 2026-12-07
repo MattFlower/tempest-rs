@@ -405,7 +405,7 @@ struct DiffScrollState {
     viewport: f32,
     /// Last measured width of the widest line plus right padding.
     content: f32,
-    /// Cached advance width of one Menlo 12px column (shaped once from `"m"`).
+    /// Cached advance width of one monospace 12px column (shaped once from `"m"`).
     char_width: Option<f32>,
     /// Active scrollbar thumb drag: `(start_mouse_x, start_offset, travel)`.
     drag: Option<(f32, f32, f32)>,
@@ -460,10 +460,10 @@ impl DiffScroll {
     }
 }
 
-/// Measure one monospace column in Menlo 12px once, avoiding shaping long
+/// Measure one monospace column at 12px once, avoiding shaping long
 /// lines on the main thread during paint.
 pub fn measure_char_width(window: &Window) -> f32 {
-    let font = gpui_kit::Font { family: SharedString::from("Menlo"), ..gpui_kit::Font::default() };
+    let font = gpui_kit::Font { family: crate::theme::mono_font(), ..gpui_kit::Font::default() };
     let run = gpui_kit::TextRun {
         len: 1,
         font,
@@ -739,7 +739,7 @@ pub fn render_diff(shown: Option<&ShownDiff>, side_by_side: bool) -> AnyElement 
         .flex()
         .flex_col()
         .child(header)
-        .child(div().flex_1().overflow_hidden().font_family("Menlo").child(body))
+        .child(div().flex_1().overflow_hidden().font_family(crate::theme::mono_font()).child(body))
         .into_any_element()
 }
 

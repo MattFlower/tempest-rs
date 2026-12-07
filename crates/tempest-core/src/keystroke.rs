@@ -88,10 +88,29 @@ pub fn is_valid_keystroke(input: &str) -> bool {
     !parse_keystroke(input).is_empty()
 }
 
-fn format_chord(chord: &str) -> String {
+/// How a chord is shown: with macOS's glyphs (`⌘⇧P`), or spelled out as
+/// Linux shows shortcuts (`Ctrl+Shift+P`). There `cmd` is Ctrl: Tempest
+/// reads Ctrl (or Super) as the command key.
+fn format_chord(chord: &str, glyphs: bool) -> String {
     let mut parts: Vec<&str> = chord.split('+').collect();
     // "cmd+=" splits cleanly; a trailing empty part cannot occur in normalized chords.
     let key = parts.pop().unwrap_or_default();
+    if !glyphs {
+        let mut words: Vec<String> = Vec::with_capacity(parts.len() + 1);
+        for modifier in parts {
+            let word = match modifier {
+                "cmd" | "ctrl" => "Ctrl",
+                "alt" => "Alt",
+                "shift" => "Shift",
+                _ => continue,
+            };
+            if !words.iter().any(|held| held == word) {
+                words.push(word.to_owned());
+            }
+        }
+        words.push(spelled_key(key));
+        return words.join("+");
+    }
     let mut out = String::new();
     for modifier in parts {
         out.push_str(match modifier {
@@ -121,9 +140,102 @@ fn format_chord(chord: &str) -> String {
     out
 }
 
-/// A display form with ⌘⇧⌥⌃ glyphs, chords separated by a space.
+/// A key's name as Linux spells it in a shortcut: `Enter`, `Left`, `P`.
+fn spelled_key(key: &str) -> String {
+    match key {
+        "escape" => "Esc".to_owned(),
+        "pageup" => "PgUp".to_owned(),
+        "pagedown" => "PgDn".to_owned(),
+        other if other.chars().count() == 1 => other.to_uppercase(),
+        other => {
+            let mut chars = other.chars();
+            chars
+                .next()
+                .map(|first| first.to_uppercase().chain(chars).collect())
+                .unwrap_or_default()
+        }
+    }
+}
+
+/// A display form: with ⌘⇧⌥⌃ glyphs on macOS, spelled out elsewhere
+/// (`Ctrl+Shift+P`); chords separated by a space.
 pub fn format_keystroke(keystroke: &str) -> String {
-    parse_keystroke(keystroke).iter().map(|chord| format_chord(chord)).collect::<Vec<_>>().join(" ")
+    format_keystroke_with(keystroke, cfg!(target_os = "macos"))
+}
+
+fn format_keystroke_with(keystroke: &str, glyphs: bool) -> String {
+    parse_keystroke(keystroke)
+        .iter()
+        .map(|chord| format_chord(chord, glyphs))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+const GLYPH_MODIFIERS: [char; 4] = ['⌘', '⌃', '⌥', '⇧'];
+
+/// Rewrite the macOS shortcuts written into a label (`Copy ⌘C`, `⌘⌥⇧U`,
+/// `⌘⏎ to save`, `⌘-click to open`) as Linux spells them (`Ctrl+C`,
+/// `Ctrl+Alt+Shift+U`, `Ctrl+Enter`, `Ctrl-click`). Everything else in
+/// the text is left as it is.
+pub fn spell_out_shortcuts(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 16);
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if !GLYPH_MODIFIERS.contains(&c) {
+            out.push(c);
+            continue;
+        }
+        let mut words: Vec<&str> = Vec::new();
+        let mut held = Some(c);
+        while let Some(modifier) = held {
+            let word = match modifier {
+                '⌘' | '⌃' => "Ctrl",
+                '⌥' => "Alt",
+                _ => "Shift",
+            };
+            if !words.contains(&word) {
+                words.push(word);
+            }
+            held = chars.next_if(|next| GLYPH_MODIFIERS.contains(next));
+        }
+        out.push_str(&words.join("+"));
+        // "⌘-click" stays a word joined by its dash; "⌥Click" gains a plus.
+        match chars.peek() {
+            Some('-') | None => continue,
+            Some(next) if next.is_whitespace() => continue,
+            _ => {}
+        }
+        let key = chars.next().unwrap_or_default();
+        out.push('+');
+        match key {
+            '⏎' => out.push_str("Enter"),
+            '⌫' => out.push_str("Backspace"),
+            '⇥' => out.push_str("Tab"),
+            '␣' => out.push_str("Space"),
+            '←' => out.push_str("Left"),
+            '→' => out.push_str("Right"),
+            '↑' => out.push_str("Up"),
+            '↓' => out.push_str("Down"),
+            other => out.extend(other.to_uppercase()),
+        }
+    }
+    out
+}
+
+/// A label with shortcuts in it, for this system: as written on macOS,
+/// spelled out ([`spell_out_shortcuts`]) elsewhere. Labels are few and
+/// fixed, so each one spelled out is kept for the life of the process.
+pub fn shortcut_label(text: &'static str) -> &'static str {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    if cfg!(target_os = "macos") || !text.contains(GLYPH_MODIFIERS) {
+        return text;
+    }
+    static SPELLED: OnceLock<Mutex<HashMap<&'static str, &'static str>>> = OnceLock::new();
+    let mut spelled =
+        SPELLED.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    spelled.entry(text).or_insert_with(|| Box::leak(spell_out_shortcuts(text).into_boxed_str()))
 }
 
 #[cfg(test)]
@@ -169,7 +281,50 @@ mod tests {
     }
 
     #[test]
+    fn formats_spelled_out_off_macos() {
+        let spelled = |keys| format_keystroke_with(keys, false);
+        assert_eq!(spelled("cmd+shift+p"), "Ctrl+Shift+P");
+        assert_eq!(spelled("cmd+k cmd+s"), "Ctrl+K Ctrl+S");
+        assert_eq!(spelled("cmd+alt+left"), "Ctrl+Alt+Left");
+        assert_eq!(spelled("cmd+shift+enter"), "Ctrl+Shift+Enter");
+        assert_eq!(spelled("ctrl+shift+space"), "Ctrl+Shift+Space");
+        assert_eq!(spelled("cmd+ctrl+a"), "Ctrl+A");
+        assert_eq!(spelled("shift+f12"), "Shift+F12");
+        assert_eq!(spelled("cmd+,"), "Ctrl+,");
+        assert_eq!(spelled("cmd+]"), "Ctrl+]");
+    }
+
+    #[test]
+    fn shortcuts_in_labels_are_spelled_out() {
+        assert_eq!(spell_out_shortcuts("⌘C"), "Ctrl+C");
+        assert_eq!(spell_out_shortcuts("Worktrees  ⌘1"), "Worktrees  Ctrl+1");
+        assert_eq!(spell_out_shortcuts("Settings  ⌘,"), "Settings  Ctrl+,");
+        assert_eq!(
+            spell_out_shortcuts("Unstage Selected Lines (⌘⌥⇧U)"),
+            "Unstage Selected Lines (Ctrl+Alt+Shift+U)"
+        );
+        assert_eq!(spell_out_shortcuts("Discard Hunk (⌘⌥⌫)"), "Discard Hunk (Ctrl+Alt+Backspace)");
+        assert_eq!(
+            spell_out_shortcuts("⌘⏎ to save · Esc to cancel"),
+            "Ctrl+Enter to save · Esc to cancel"
+        );
+        assert_eq!(
+            spell_out_shortcuts("⌘-click to open in your browser"),
+            "Ctrl-click to open in your browser"
+        );
+        assert_eq!(spell_out_shortcuts("⌥Click"), "Alt+Click");
+        assert_eq!(spell_out_shortcuts("Pick (⌘⇧E)"), "Pick (Ctrl+Shift+E)");
+        assert_eq!(spell_out_shortcuts("no shortcut here"), "no shortcut here");
+        if !cfg!(target_os = "macos") {
+            assert_eq!(shortcut_label("Find (⌘F)"), "Find (Ctrl+F)");
+            assert!(std::ptr::eq(shortcut_label("Find (⌘F)"), shortcut_label("Find (⌘F)")));
+        }
+        assert_eq!(shortcut_label("plain"), "plain");
+    }
+
+    #[test]
     fn formats_with_glyphs() {
+        let format_keystroke = |keys| format_keystroke_with(keys, true);
         assert_eq!(format_keystroke("cmd+shift+p"), "⌘⇧P");
         assert_eq!(format_keystroke("cmd+k cmd+s"), "⌘K ⌘S");
         assert_eq!(format_keystroke("cmd+alt+left"), "⌘⌥←");

@@ -25,24 +25,19 @@ use crate::browser_view::{
     BrowserView, BrowserViewEvent, MarkdownAskDelivery, PickAgent, PickDelivery, pick_text,
 };
 
-/// How a downloaded file is opened or revealed in Finder. Called off the main thread.
+/// How a downloaded file is opened or revealed in the file manager. Called off the main thread.
 pub(crate) trait DownloadOpener: Send + Sync {
     fn open(&self, root: &Path, name: &str, reveal: bool) -> Result<(), String>;
 }
 
 /// Opens or reveals a verified regular file strictly inside its downloads folder
-/// through macOS `/usr/bin/open`.
+/// through the desktop (`open` on macOS, `xdg-open` elsewhere).
 struct SystemDownloadOpener;
 
 impl DownloadOpener for SystemDownloadOpener {
     fn open(&self, root: &Path, name: &str, reveal: bool) -> Result<(), String> {
         let verified = verify_download_in_root(root, name, &tempest_core::config::home_dir())?;
-        let mut command = std::process::Command::new("/usr/bin/open");
-        if reveal {
-            command.arg("-R");
-        }
-        command.arg(&verified);
-        let status = command
+        let status = tempest_core::process::system_open(&verified, reveal)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -4250,6 +4245,10 @@ mod tests {
     #[gpui_kit::test]
     fn markdown_ask_claude_launch_runs_through_login_interactive_shell(cx: &mut TestAppContext) {
         use std::os::unix::fs::PermissionsExt as _;
+        if !tempest_core::shell::is_zsh(tempest_core::shell::login_shell()) {
+            eprintln!("skipped: the login shell is not zsh, which ZDOTDIR is for");
+            return;
+        }
 
         let (scratch, view, cx) = app_on_repo(cx);
         let zdotdir = scratch.config.join("zdotdir");

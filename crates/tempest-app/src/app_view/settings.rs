@@ -1592,7 +1592,7 @@ fn diagnostics_page(view: &WeakEntity<AppView>, app: &AppCore) -> SettingPage {
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .font_family("Menlo")
+                                    .font_family(tempest_ui::theme::mono_font())
                                     .text_size(px(11.))
                                     .text_color(theme::subtext())
                                     .truncate()
@@ -1745,7 +1745,10 @@ impl AppView {
                 let Err(error) = kept else {
                     return;
                 };
-                core.notice = Some(format!("Could not keep {name} in the Keychain: {error}"));
+                core.notice = Some(format!(
+                    "Could not keep {name} in the {}: {error}",
+                    tempest_core::secrets::KEYCHAIN_NAME
+                ));
                 if !already && core.env_latest.get(&name) == Some(&asked) {
                     let failed = name.clone();
                     core.change_config(
@@ -1795,7 +1798,10 @@ impl AppView {
             cx.spawn(async move |_this, cx| {
                 if let Ok(Err(error)) = forgotten.await {
                     core.update(cx, |core, cx| {
-                        core.notice = Some(format!("The Keychain kept the value: {error}"));
+                        core.notice = Some(format!(
+                            "The {} kept the value: {error}",
+                            tempest_core::secrets::KEYCHAIN_NAME
+                        ));
                         cx.notify();
                     });
                 }
@@ -1835,9 +1841,10 @@ fn in_keychain_order<T: Send + 'static>(
 fn environment_page(view: &WeakEntity<AppView>) -> SettingPage {
     let mut page = SettingPage::new("Environment")
         .icon(Icon::new(IconName::SquareTerminal))
-        .description(
-            "Variables an agent is started with, such as an API key. Names are kept in the settings; values in your Keychain.",
-        );
+        .description(format!(
+            "Variables an agent is started with, such as an API key. Names are kept in the settings; values in your {}.",
+            tempest_core::secrets::KEYCHAIN_NAME
+        ));
     for agent in EnvAgent::ALL {
         let view = view.clone();
         page = page.group(
@@ -1866,8 +1873,19 @@ fn environment_field(agent: EnvAgent, view: &WeakEntity<AppView>, cx: &App) -> A
                 .flex()
                 .items_center()
                 .gap_2()
-                .child(div().flex_1().font_family("Menlo").text_size(px(12.)).child(name.clone()))
-                .child(div().text_size(px(11.)).text_color(theme::overlay()).child("in Keychain"))
+                .child(
+                    div()
+                        .flex_1()
+                        .font_family(tempest_ui::theme::mono_font())
+                        .text_size(px(12.))
+                        .child(name.clone()),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(theme::overlay())
+                        .child(format!("in {}", tempest_core::secrets::KEYCHAIN_NAME)),
+                )
                 .child(
                     Button::new(SharedString::from(format!("env-remove-{agent:?}-{name}")))
                         .ghost()
@@ -2070,6 +2088,69 @@ mod tests {
         );
         typed("", cx);
         view.read_with(cx, |app, cx| assert_eq!(app.core.read(cx).config.codex_args, None));
+    }
+
+    /// Off macOS, Ctrl is the command key: a shortcut recorded with it is
+    /// kept as `cmd`, so one keymap serves both systems, and it runs. In a
+    /// terminal, Ctrl with a letter is the program's.
+    #[cfg(not(target_os = "macos"))]
+    #[gpui_kit::test]
+    fn off_macos_ctrl_is_the_command_key_but_not_in_a_terminal(cx: &mut TestAppContext) {
+        use super::super::AppView;
+        use gpui_kit::{Entity, VisualTestContext};
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let worktree = scratch.worktree.clone();
+        let keys = |view: &Entity<AppView>, cx: &mut VisualTestContext| {
+            view.read_with(cx, |app, cx| {
+                app.core
+                    .read(cx)
+                    .config
+                    .keybindings
+                    .as_ref()
+                    .and_then(|keys| keys.get("run-pane.toggle").cloned())
+                    .flatten()
+            })
+        };
+        view.update_in(cx, |app, window, cx| app.run_command("open-settings", window, cx));
+        view.update(cx, |app, cx| {
+            app.recording_key = Some("run-pane.toggle");
+            cx.notify();
+        });
+        cx.simulate_keystrokes("ctrl-alt-r");
+        assert_eq!(keys(&view, cx).as_deref(), Some("cmd+alt+r"));
+        cx.simulate_keystrokes("escape");
+        cx.simulate_keystrokes("ctrl-alt-r");
+        view.read_with(cx, |app, cx| assert!(app.core.read(cx).run_pane_visible(&worktree)));
+        cx.simulate_keystrokes("ctrl-alt-r");
+        view.read_with(cx, |app, cx| assert!(!app.core.read(cx).run_pane_visible(&worktree)));
+
+        // Given Ctrl+Y, the shortcut runs from anywhere but a terminal.
+        view.update(cx, |app, cx| {
+            app.set_keybinding("run-pane.toggle", Some(Some("cmd+y".to_owned())), cx)
+        });
+        let terminal = view.read_with(cx, |app, cx| {
+            app.current_pane(cx)
+                .and_then(|pane| pane.selected_tab())
+                .and_then(|tab| tab.terminal_id.clone())
+        });
+        view.update(cx, |app, cx| app.focus_terminal(terminal.expect("a terminal tab"), cx));
+        eventually(cx, "the terminal has the keyboard", |cx| {
+            cx.update(|window, _| {
+                window
+                    .context_stack()
+                    .iter()
+                    .any(|context| context.contains(crate::terminal_view::KEY_CONTEXT))
+            })
+        });
+        cx.simulate_keystrokes("ctrl-y");
+        view.read_with(cx, |app, cx| assert!(!app.core.read(cx).run_pane_visible(&worktree)));
+        // Ctrl+Alt is not a control character: still the shortcut's there.
+        view.update(cx, |app, cx| {
+            app.set_keybinding("run-pane.toggle", Some(Some("cmd+alt+y".to_owned())), cx)
+        });
+        cx.simulate_keystrokes("ctrl-alt-y");
+        view.read_with(cx, |app, cx| assert!(app.core.read(cx).run_pane_visible(&worktree)));
     }
 
     #[gpui_kit::test]

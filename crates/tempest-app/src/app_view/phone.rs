@@ -758,7 +758,7 @@ fn pairing_field(view: &WeakEntity<AppView>, cx: &App) -> AnyElement {
             )))
             .child(
                 div()
-                    .font_family("Menlo")
+                    .font_family(tempest_ui::theme::mono_font())
                     .text_size(px(26.))
                     .child(digits),
             )
@@ -990,7 +990,7 @@ fn copyable(id: &'static str, label: &str, value: String, tooltip: &'static str)
                 .px_2()
                 .py_1()
                 .bg(theme::surface0())
-                .font_family("Menlo")
+                .font_family(tempest_ui::theme::mono_font())
                 .text_size(px(11.))
                 .text_color(theme::subtext())
                 .truncate()

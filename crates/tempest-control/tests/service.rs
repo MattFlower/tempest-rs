@@ -787,7 +787,7 @@ fn host_mode_agent_control_launches_messages_shows_pages_and_refuses_worktree_op
         .env("HC_SESSION", &far_name)
         .env("XDG_STATE_HOME", far_root.path())
         .env_remove("XDG_RUNTIME_DIR")
-        .env_remove("HC_SOCKET")
+        .env("HC_SOCKET", tempest_hc::scratch_socket(far_root.path(), &far_name))
         .output()
         .unwrap();
     assert!(started_far.status.success());
@@ -805,8 +805,9 @@ fn host_mode_agent_control_launches_messages_shows_pages_and_refuses_worktree_op
     std::fs::write(
         &link_script,
         format!(
-            "unset XDG_RUNTIME_DIR HC_SOCKET HC_SESSION\nXDG_STATE_HOME={} exec sh -c \"$1\"\n",
+            "unset XDG_RUNTIME_DIR HC_SOCKET HC_SESSION\nXDG_STATE_HOME={} HC_SOCKET={} exec sh -c \"$1\"\n",
             far_root.path().display(),
+            tempest_hc::scratch_socket(far_root.path(), &far_name).display(),
         ),
     )
     .unwrap();
@@ -1002,7 +1003,7 @@ fn host_mode_agent_control_launches_messages_shows_pages_and_refuses_worktree_op
         .env("HC_SESSION", &fourth_name)
         .env("XDG_STATE_HOME", fourth_root.path())
         .env_remove("XDG_RUNTIME_DIR")
-        .env_remove("HC_SOCKET")
+        .env("HC_SOCKET", tempest_hc::scratch_socket(fourth_root.path(), &fourth_name))
         .output()
         .unwrap();
     assert!(started_fourth.status.success());
@@ -1023,8 +1024,9 @@ fn host_mode_agent_control_launches_messages_shows_pages_and_refuses_worktree_op
     std::fs::write(
         &fourth_link,
         format!(
-            "unset XDG_RUNTIME_DIR HC_SOCKET HC_SESSION\nXDG_STATE_HOME={} exec sh -c \"$1\"\n",
+            "unset XDG_RUNTIME_DIR HC_SOCKET HC_SESSION\nXDG_STATE_HOME={} HC_SOCKET={} exec sh -c \"$1\"\n",
             fourth_root.path().display(),
+            tempest_hc::scratch_socket(fourth_root.path(), &fourth_name).display(),
         ),
     )
     .unwrap();
@@ -1595,7 +1597,7 @@ fn send_with_expected_identity_routes_to_exact_remote_and_refuses_colliding_loca
         .env("HC_SESSION", &far_name)
         .env("XDG_STATE_HOME", far_root.path())
         .env_remove("XDG_RUNTIME_DIR")
-        .env_remove("HC_SOCKET")
+        .env("HC_SOCKET", tempest_hc::scratch_socket(far_root.path(), &far_name))
         .output()
         .unwrap();
     assert!(started_far.status.success());
@@ -1613,8 +1615,9 @@ fn send_with_expected_identity_routes_to_exact_remote_and_refuses_colliding_loca
     std::fs::write(
         &link,
         format!(
-            "unset XDG_RUNTIME_DIR HC_SOCKET HC_SESSION\nXDG_STATE_HOME={} exec sh -c \"$1\"\n",
+            "unset XDG_RUNTIME_DIR HC_SOCKET HC_SESSION\nXDG_STATE_HOME={} HC_SOCKET={} exec sh -c \"$1\"\n",
             far_root.path().display(),
+            tempest_hc::scratch_socket(far_root.path(), &far_name).display(),
         ),
     )
     .unwrap();
@@ -1797,7 +1800,7 @@ fn send_with_expected_identity_routes_to_exact_remote_and_refuses_colliding_loca
         .env("HC_SESSION", &far2_name)
         .env("XDG_STATE_HOME", far2_root.path())
         .env_remove("XDG_RUNTIME_DIR")
-        .env_remove("HC_SOCKET")
+        .env("HC_SOCKET", tempest_hc::scratch_socket(far2_root.path(), &far2_name))
         .output()
         .unwrap();
     assert!(started_far2.status.success());
@@ -1815,8 +1818,9 @@ fn send_with_expected_identity_routes_to_exact_remote_and_refuses_colliding_loca
     std::fs::write(
         &link2,
         format!(
-            "unset XDG_RUNTIME_DIR HC_SOCKET HC_SESSION\nXDG_STATE_HOME={} exec sh -c \"$1\"\n",
+            "unset XDG_RUNTIME_DIR HC_SOCKET HC_SESSION\nXDG_STATE_HOME={} HC_SOCKET={} exec sh -c \"$1\"\n",
             far2_root.path().display(),
+            tempest_hc::scratch_socket(far2_root.path(), &far2_name).display(),
         ),
     )
     .unwrap();
@@ -1932,7 +1936,7 @@ fn remote_exact_send_preserves_draft_wait_refuses_unsafe_multiline_and_errors_on
         .env("HC_SESSION", &far_name)
         .env("XDG_STATE_HOME", far_root.path())
         .env_remove("XDG_RUNTIME_DIR")
-        .env_remove("HC_SOCKET")
+        .env("HC_SOCKET", tempest_hc::scratch_socket(far_root.path(), &far_name))
         .output()
         .unwrap();
     assert!(started_far.status.success());
@@ -1950,9 +1954,10 @@ fn remote_exact_send_preserves_draft_wait_refuses_unsafe_multiline_and_errors_on
     std::fs::write(
         &link,
         format!(
-            "unset XDG_RUNTIME_DIR HC_SOCKET HC_SESSION\nHOME={} XDG_STATE_HOME={} exec sh -c \"$1\"\n",
+            "unset XDG_RUNTIME_DIR HC_SOCKET HC_SESSION\nHOME={} XDG_STATE_HOME={} HC_SOCKET={} exec sh -c \"$1\"\n",
             far_home.display(),
             far_root.path().display(),
+            tempest_hc::scratch_socket(far_root.path(), &far_name).display(),
         ),
     )
     .unwrap();
@@ -2386,7 +2391,7 @@ fn remote_send_zero_disclosure_on_rebind_continuous_output_mode_drop_and_wait_un
             .env("HC_SESSION", &name)
             .env("XDG_STATE_HOME", root.path())
             .env_remove("XDG_RUNTIME_DIR")
-            .env_remove("HC_SOCKET")
+            .env("HC_SOCKET", tempest_hc::scratch_socket(root.path(), &name))
             .output()
             .unwrap();
         assert!(started.status.success());
@@ -2410,9 +2415,10 @@ fn remote_send_zero_disclosure_on_rebind_continuous_output_mode_drop_and_wait_un
     std::fs::write(
         &link1,
         format!(
-            "unset XDG_RUNTIME_DIR HC_SOCKET HC_SESSION\nHOME={} XDG_STATE_HOME={} exec sh -c \"$1\"\n",
+            "unset XDG_RUNTIME_DIR HC_SOCKET HC_SESSION\nHOME={} XDG_STATE_HOME={} HC_SOCKET={} exec sh -c \"$1\"\n",
             far1_home.display(),
             far1_root.path().display(),
+            tempest_hc::scratch_socket(far1_root.path(), &far1_name).display(),
         ),
     )
     .unwrap();
@@ -2422,10 +2428,11 @@ fn remote_send_zero_disclosure_on_rebind_continuous_output_mode_drop_and_wait_un
     std::fs::write(
         &link2,
         format!(
-            "unset XDG_RUNTIME_DIR HC_SOCKET HC_SESSION\ntee -a {} | HOME={} XDG_STATE_HOME={} sh -c \"$1\"\n",
+            "unset XDG_RUNTIME_DIR HC_SOCKET HC_SESSION\ntee -a {} | HOME={} XDG_STATE_HOME={} HC_SOCKET={} sh -c \"$1\"\n",
             wire_log.display(),
             far2_home.display(),
             far2_root.path().display(),
+            tempest_hc::scratch_socket(far2_root.path(), &far2_name).display(),
         ),
     )
     .unwrap();
@@ -3271,7 +3278,7 @@ fn keep_local_agent_scope_ignores_remote_same_path_and_archive_lock_blocks_launc
         .env("HC_SESSION", &far_name)
         .env("XDG_STATE_HOME", far_root.path())
         .env_remove("XDG_RUNTIME_DIR")
-        .env_remove("HC_SOCKET")
+        .env("HC_SOCKET", tempest_hc::scratch_socket(far_root.path(), &far_name))
         .output()
         .unwrap();
     assert!(started_far.status.success());
@@ -3289,8 +3296,9 @@ fn keep_local_agent_scope_ignores_remote_same_path_and_archive_lock_blocks_launc
     std::fs::write(
         &link,
         format!(
-            "unset XDG_RUNTIME_DIR HC_SOCKET HC_SESSION\nXDG_STATE_HOME={} exec sh -c \"$1\"\n",
+            "unset XDG_RUNTIME_DIR HC_SOCKET HC_SESSION\nXDG_STATE_HOME={} HC_SOCKET={} exec sh -c \"$1\"\n",
             far_root.path().display(),
+            tempest_hc::scratch_socket(far_root.path(), &far_name).display(),
         ),
     )
     .unwrap();
@@ -3546,7 +3554,7 @@ for raw in sys.stdin.buffer:
         .env("HOME", &far_home)
         .env("PATH", &far_path_env)
         .env_remove("XDG_RUNTIME_DIR")
-        .env_remove("HC_SOCKET")
+        .env("HC_SOCKET", tempest_hc::scratch_socket(far_root.path(), &far_name))
         .output()
         .unwrap();
     assert!(started_far.status.success());
@@ -3567,9 +3575,10 @@ for raw in sys.stdin.buffer:
     std::fs::write(
         &link,
         format!(
-            "unset XDG_RUNTIME_DIR HC_SOCKET HC_SESSION\nHOME={} XDG_STATE_HOME={} exec sh -c \"$1\"\n",
+            "unset XDG_RUNTIME_DIR HC_SOCKET HC_SESSION\nHOME={} XDG_STATE_HOME={} HC_SOCKET={} exec sh -c \"$1\"\n",
             far_home.display(),
             far_root.path().display(),
+            tempest_hc::scratch_socket(far_root.path(), &far_name).display(),
         ),
     )
     .unwrap();

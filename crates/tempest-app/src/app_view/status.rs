@@ -467,7 +467,7 @@ impl AppView {
                             .child(div().flex_1().child(server.server_name.clone()))
                             .children(memory.get(&server.id).map(|shown| {
                                 marked(div(), "status-lsp-memory")
-                                    .font_family("Menlo")
+                                    .font_family(tempest_ui::theme::mono_font())
                                     .text_color(theme::overlay())
                                     .child(shown.clone())
                             }))
@@ -498,7 +498,7 @@ impl AppView {
                                 .max_w(px(520.))
                                 .flex()
                                 .flex_col()
-                                .font_family("Menlo")
+                                .font_family(tempest_ui::theme::mono_font())
                                 .text_size(px(10.))
                                 .text_color(theme::overlay());
                             for line in log {
@@ -652,7 +652,8 @@ fn usage_card(
     let cell = |text: String| div().w(px(104.)).flex_none().text_right().child(text);
     let name = |text: String| div().w(px(96.)).flex_none().truncate().child(text);
     let row = |label: Option<String>, tokens: &UsageTokens, total: bool| {
-        let mut row = div().px_3().flex().items_center().font_family("Menlo");
+        let mut row =
+            div().px_3().flex().items_center().font_family(tempest_ui::theme::mono_font());
         row = if total { row.py_2() } else { row.py_1p5() };
         if agents.is_some() {
             row = row.child(
@@ -688,7 +689,7 @@ fn usage_card(
         header = header.child(
             div()
                 .text_size(px(11.))
-                .font_family("Menlo")
+                .font_family(tempest_ui::theme::mono_font())
                 .text_color(theme::teal())
                 .child(format!("{rate:.1}% cache hit")),
         );
@@ -841,7 +842,7 @@ fn subscription_card(
                             .w(px(34.))
                             .flex_none()
                             .text_right()
-                            .font_family("Menlo")
+                            .font_family(tempest_ui::theme::mono_font())
                             .text_color(colour)
                             .child(format!("{}%", window.used_percent)),
                     )

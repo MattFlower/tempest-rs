@@ -180,7 +180,11 @@ pub fn editor_command(editor: &str, file_path: &str, line: Option<u32>) -> Vec<S
         return std::iter::once(editor.to_owned()).chain(args).collect();
     }
     let script = r#"editor="$1"; shift; exec "$editor" "$@""#;
-    ["/bin/zsh", "-lic", script, "_", editor].into_iter().map(str::to_owned).chain(args).collect()
+    [crate::shell::login_shell(), "-lic", script, "_", editor]
+        .into_iter()
+        .map(str::to_owned)
+        .chain(args)
+        .collect()
 }
 
 /// Whether bytes look like text an editor can show: valid UTF-8 with no
@@ -327,11 +331,17 @@ mod tests {
     #[test]
     fn editor_commands() {
         let terminal = |editor: &str, args: &[&str]| -> Vec<String> {
-            ["/bin/zsh", "-lic", r#"editor="$1"; shift; exec "$editor" "$@""#, "_", editor]
-                .iter()
-                .chain(args)
-                .map(|part| part.to_string())
-                .collect()
+            [
+                crate::shell::login_shell(),
+                "-lic",
+                r#"editor="$1"; shift; exec "$editor" "$@""#,
+                "_",
+                editor,
+            ]
+            .iter()
+            .chain(args)
+            .map(|part| part.to_string())
+            .collect()
         };
         assert_eq!(
             editor_command("nvim", "/path/to/file.ts", None),

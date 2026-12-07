@@ -1109,7 +1109,7 @@ impl FanOutView {
                         .rounded_md()
                         .bg(theme::crust())
                         .p_2()
-                        .font_family("Menlo")
+                        .font_family(tempest_ui::theme::mono_font())
                         .text_size(px(11.))
                         .flex()
                         .flex_col();

@@ -1153,18 +1153,13 @@ impl AppView {
             })))
             .child(div().h(px(1.)).mx_2().my_1().bg(theme::surface1()))
             .when(!is_host, |list| {
-                list.child(item("file-reveal", "Reveal in Finder", false).on_click(cx.listener(
-                    move |this, _, _, cx| {
+                list.child(item("file-reveal", crate::native::REVEAL_LABEL, false).on_click(
+                    cx.listener(move |this, _, _, cx| {
                         this.file_menu = None;
-                        let path = reveal.full_path.clone();
-                        std::thread::spawn(move || {
-                            let _ = std::process::Command::new("/usr/bin/open")
-                                .args(["-R", &path])
-                                .status();
-                        });
+                        cx.reveal_path(Path::new(&reveal.full_path));
                         cx.notify();
-                    },
-                )))
+                    }),
+                ))
             })
             .child(item("file-copy-path", "Copy Path", false).on_click(cx.listener(
                 move |this, _, _, cx| {

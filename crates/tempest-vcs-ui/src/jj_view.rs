@@ -1502,7 +1502,7 @@ impl JjView {
         let graph = |text: &str| {
             div()
                 .flex_none()
-                .font_family("Menlo")
+                .font_family(tempest_ui::theme::mono_font())
                 .text_size(px(12.))
                 .text_color(theme::subtext())
                 .whitespace_nowrap()
@@ -1561,7 +1561,7 @@ impl JjView {
                 .child(
                     div()
                         .flex_none()
-                        .font_family("Menlo")
+                        .font_family(tempest_ui::theme::mono_font())
                         .text_color(if revision.is_working_copy {
                             theme::green()
                         } else {
@@ -1633,7 +1633,7 @@ impl JjView {
                         .text_size(px(11.))
                         .child(
                             div()
-                                .font_family("Menlo")
+                                .font_family(tempest_ui::theme::mono_font())
                                 .text_color(theme::blue())
                                 .child(revision.change_id.clone()),
                         )
@@ -1641,7 +1641,7 @@ impl JjView {
                         .child(div().flex_1())
                         .child(
                             div()
-                                .font_family("Menlo")
+                                .font_family(tempest_ui::theme::mono_font())
                                 .text_color(theme::overlay())
                                 .child(revision.commit_id.clone()),
                         ),
@@ -1944,7 +1944,11 @@ impl JjView {
                 .text_size(px(12.))
                 .hover(|style| style.bg(theme::surface1()))
                 .child(
-                    div().flex_none().font_family("Menlo").text_color(theme::blue()).child(label),
+                    div()
+                        .flex_none()
+                        .font_family(tempest_ui::theme::mono_font())
+                        .text_color(theme::blue())
+                        .child(label),
                 )
                 .child(div().flex_1().truncate().text_color(theme::subtext()).child(detail))
         };
@@ -2074,7 +2078,7 @@ impl JjView {
                 let mut top = div().flex().items_center().gap_1p5().child(
                     div()
                         .flex_none()
-                        .font_family("Menlo")
+                        .font_family(tempest_ui::theme::mono_font())
                         .text_size(px(11.))
                         .font_weight(gpui_kit::FontWeight::BOLD)
                         .text_color(theme::mauve())
@@ -2211,7 +2215,7 @@ impl JjView {
                                         .flex_1()
                                         .min_w_0()
                                         .truncate()
-                                        .font_family("Menlo")
+                                        .font_family(tempest_ui::theme::mono_font())
                                         .text_size(px(11.))
                                         .text_color(theme::subtext())
                                         .child(format!("{} → {}", dialog.target, source)),
@@ -2357,7 +2361,7 @@ impl JjView {
                             .child("Restore")
                             .child(
                                 div()
-                                    .font_family("Menlo")
+                                    .font_family(tempest_ui::theme::mono_font())
                                     .font_weight(gpui_kit::FontWeight::BOLD)
                                     .text_color(theme::blue())
                                     .child(file_name),
@@ -2365,7 +2369,7 @@ impl JjView {
                             .child("in revision")
                             .child(
                                 div()
-                                    .font_family("Menlo")
+                                    .font_family(tempest_ui::theme::mono_font())
                                     .font_weight(gpui_kit::FontWeight::BOLD)
                                     .text_color(theme::mauve())
                                     .child(dialog.target.clone()),

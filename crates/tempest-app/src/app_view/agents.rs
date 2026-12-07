@@ -1500,7 +1500,8 @@ impl AppCore {
                 };
                 #[cfg(not(test))]
                 let command = {
-                    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
+                    let shell = std::env::var("SHELL")
+                        .unwrap_or_else(|_| tempest_core::shell::login_shell().into());
                     vec![shell, "-l".into()]
                 };
                 return Some((AgentCommand { command, ..Default::default() }, "shell"));

@@ -3115,7 +3115,7 @@ fn hosts_field(view: &WeakEntity<AppView>, cx: &App) -> AnyElement {
                             )
                             .child(
                                 div()
-                                    .font_family("Menlo")
+                                    .font_family(tempest_ui::theme::mono_font())
                                     .text_size(px(11.))
                                     .text_color(theme::overlay())
                                     .truncate()

@@ -15,6 +15,8 @@ here. `PORTING.md` has the full account of what was carried over and how.
 
 ### Fixed
 
+- `tempest agent read --raw` keeps the colours and styles of an agent's terminal output as ANSI escape sequences, as it did in Tempest 2, and the `read_agent_output` MCP tool takes `raw: true` to do the same. Before, `--raw` was accepted but the output was always plain text.
+
 ### Changed
 
 ### Removed

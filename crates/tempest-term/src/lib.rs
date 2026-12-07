@@ -30,6 +30,18 @@ use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use parking_lot::Mutex;
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, SlavePty, native_pty_system};
 
+/// Play `bytes` into a fresh terminal of `size` that keeps `history` lines
+/// of scrollback, and give back its last `max_lines` lines as text with
+/// escape sequences (see [`Terminal::serialize`]). For a terminal's stream
+/// heard from herdr-core, whose first paint is the screen and history.
+pub fn replay(bytes: &[u8], size: TermSize, history: usize, max_lines: usize) -> String {
+    let config = Config { scrolling_history: history, ..Config::default() };
+    let mut term = Term::new(config, &size, alacritty_terminal::event::VoidListener);
+    let mut processor: Processor = Processor::new();
+    processor.advance(&mut term, bytes);
+    serialize::serialize_lines(&term, max_lines, true)
+}
+
 /// Grid size in cells, with the cell size in pixels for programs that ask.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TermSize {
@@ -1461,6 +1473,20 @@ pub struct Snapshot {
 mod tests {
     use super::*;
     use futures::StreamExt;
+
+    /// What herdr-core sends first on a watch-only stream: cursor moves and
+    /// mode resets around the screen, colours as indexed ones. The replay
+    /// keeps the colours, as the named ones they show as, drops the rest,
+    /// and counts lines from the bottom.
+    #[test]
+    fn replay_keeps_colours_and_takes_the_last_lines() {
+        let paint = "\x1b[?2026l\x1b[H\x1b[2J\x1b[38;5;1mred 1\x1b[0m plain\r\n\
+                     \x1b[1;32mbold 2\x1b[0m\r\nthree\x1b[3;1H\x1b[0m";
+        let text = replay(paint.as_bytes(), TermSize::new(20, 5), 100, 100);
+        assert_eq!(text, "\x1b[0;31mred 1\x1b[0m plain\r\n\x1b[0;1;32mbold 2\x1b[0m\r\nthree");
+        let last = replay(paint.as_bytes(), TermSize::new(20, 5), 100, 1);
+        assert_eq!(last, "three");
+    }
 
     /// A program that prints and ends at once keeps what it printed for a
     /// reader that is slow to start: macOS throws unread output away about

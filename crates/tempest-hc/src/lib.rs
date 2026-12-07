@@ -1061,6 +1061,38 @@ impl HcClient {
         Ok((attachment, bound))
     }
 
+    /// Watch a terminal's stream without ever typing into it or resizing
+    /// it. The sink first receives a repaint of the screen, at the
+    /// terminal's own size, with up to `history` lines above it, then the
+    /// live output; nothing marks where the one ends. Returns the terminal
+    /// as the core bound it, with its size.
+    pub fn observe(
+        &self,
+        terminal: &str,
+        history: u32,
+        sink: Box<dyn AttachSink>,
+    ) -> Result<(Attachment, HcTerminal), HcError> {
+        // The size is the viewer's, which a watcher never imposes.
+        let params = json!({
+            "terminal": terminal, "cols": 80, "rows": 24, "history": history, "observe": true,
+        });
+        let result = self.start_call(
+            "terminal.attach",
+            params,
+            |reply| Pending::Attach(reply, sink),
+            CALL_TIMEOUT,
+        )?;
+        let channel = result["channel"].as_u64().ok_or(HcError::Disconnected)? as u32;
+        let attachment =
+            Attachment { inner: self.inner.clone(), channel, detached: AtomicBool::new(false) };
+        let bound = result
+            .get("terminal")
+            .cloned()
+            .ok_or(HcError::Disconnected)
+            .and_then(Self::terminal)?;
+        Ok((attachment, bound))
+    }
+
     /// Hear about every change to terminals carrying all of `labels`.
     /// Returns the terminals as they are now. One subscription per client.
     pub fn subscribe(

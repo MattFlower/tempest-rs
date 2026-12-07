@@ -9,9 +9,17 @@ use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::vte::ansi::{Color, NamedColor};
 
 /// The SGR parameters that select a colour, for foreground or background.
-fn color_params(color: Color, foreground: bool) -> Option<String> {
+/// `low_indexed_as_named` writes the first sixteen indexed colours as the
+/// named ones they show as.
+fn color_params(color: Color, foreground: bool, low_indexed_as_named: bool) -> Option<String> {
     let (base, bright_base, extended) = if foreground { (30, 90, 38) } else { (40, 100, 48) };
     match color {
+        Color::Indexed(index @ 0..=7) if low_indexed_as_named => {
+            Some((base + usize::from(index)).to_string())
+        }
+        Color::Indexed(index @ 8..=15) if low_indexed_as_named => {
+            Some((bright_base + usize::from(index) - 8).to_string())
+        }
         Color::Named(NamedColor::Foreground | NamedColor::Background) => None,
         Color::Named(name) => {
             let index = name as usize;
@@ -28,7 +36,7 @@ fn color_params(color: Color, foreground: bool) -> Option<String> {
 }
 
 /// The escape sequence that sets a cell's whole style from a clean slate.
-fn style_sequence(cell: &Cell) -> String {
+fn style_sequence(cell: &Cell, low_indexed_as_named: bool) -> String {
     let mut params: Vec<String> = vec!["0".into()];
     let flags = [
         (Flags::BOLD, "1"),
@@ -44,8 +52,8 @@ fn style_sequence(cell: &Cell) -> String {
             params.push(param.into());
         }
     }
-    params.extend(color_params(cell.fg, true));
-    params.extend(color_params(cell.bg, false));
+    params.extend(color_params(cell.fg, true, low_indexed_as_named));
+    params.extend(color_params(cell.bg, false, low_indexed_as_named));
     format!("\x1b[{}m", params.join(";"))
 }
 
@@ -58,9 +66,29 @@ fn is_blank(cell: &Cell) -> bool {
 /// The last `max_lines` lines of history and screen as replayable text.
 /// Trailing blank lines are left out.
 pub fn serialize<T: EventListener>(term: &Term<T>, max_lines: usize) -> String {
+    serialize_lines(term, max_lines, false)
+}
+
+/// As [`serialize`], for a terminal that has had herdr-core's paint of
+/// another played into it when `from_paint`. The paint writes every colour
+/// of the sixteen as indexed (`38;5;2` for `32`), so those are written back
+/// as the named ones programs mostly use; and blank rows at the top of the
+/// history are left out, as a fresh terminal told to clear its screen
+/// pushes one there.
+pub fn serialize_lines<T: EventListener>(
+    term: &Term<T>,
+    max_lines: usize,
+    from_paint: bool,
+) -> String {
     let grid = term.grid();
     let columns = term.columns();
-    let top = -(term.history_size() as i32);
+    let mut top = -(term.history_size() as i32);
+    while from_paint
+        && top < 0
+        && (0..columns).all(|column| is_blank(&grid[Line(top)][Column(column)]))
+    {
+        top += 1;
+    }
     let mut bottom = term.screen_lines() as i32 - 1;
     while bottom >= top && (0..columns).all(|column| is_blank(&grid[Line(bottom)][Column(column)]))
     {
@@ -89,7 +117,7 @@ pub fn serialize<T: EventListener>(term: &Term<T>, max_lines: usize) -> String {
             if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
                 continue;
             }
-            let style = style_sequence(cell);
+            let style = style_sequence(cell, from_paint);
             if style != current_style {
                 out.push_str(&style);
                 current_style = style;

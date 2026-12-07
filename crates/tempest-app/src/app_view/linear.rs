@@ -549,8 +549,11 @@ fn auto_pickup_field(view: &WeakEntity<AppView>, cx: &App) -> AnyElement {
         };
         let done =
             if cfg.should_move_to_done() { cfg.effective_done_status() } else { "unchanged" };
-        let has_repo_instructions =
-            cfg.extra_prompt.as_deref().is_some_and(|s| !s.trim().is_empty());
+        let has_repo_instructions = cfg
+            .extra_prompt
+            .as_deref()
+            .and_then(tempest_core::issue::sanitize_instructions)
+            .is_some();
         let summary = if has_repo_instructions {
             format!("{team} · {avail} → {in_prog} → {done} · Custom instructions")
         } else {

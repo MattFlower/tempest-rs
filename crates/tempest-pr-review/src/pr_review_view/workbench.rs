@@ -13,6 +13,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Instant;
 
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, App, Context, SharedString, Task, Window, div, px};
@@ -28,6 +29,7 @@ use tempest_core::pr::understanding::{
     ReviewAgentKind, ReviewGuideV1,
 };
 use tempest_core::pr::unified_diff::{DiffFile, parse_unified_diff_raw};
+use tempest_core::review_stats;
 use tempest_core::secrets::{MacKeychain, SecretStore};
 use tempest_core::time::now_ms;
 use tempest_core::types::PaneTabKind;
@@ -414,6 +416,7 @@ impl PrReviewView {
             _ => HashSet::new(),
         };
         let agent = self.workbench.agent();
+        let build_started = Instant::now();
         self.workbench.building_guide = true;
         self.workbench.guide_request += 1;
         let request = self.workbench.guide_request;
@@ -474,10 +477,46 @@ impl PrReviewView {
                 this.workbench.building_guide = false;
                 match built {
                     Ok(guide) => {
+                        if let Some(pr) = this.current_pr_slug() {
+                            this.record_telemetry(
+                                ReviewTelemetryEvent::GuideBuilt {
+                                    pr,
+                                    head_oid: guide.head_oid.clone(),
+                                    agent: guide.agent_used.clone(),
+                                    chapters: guide.chapters.len(),
+                                    grounded: guide.verification.grounded_claims,
+                                    ungrounded: guide.verification.ungrounded_claims,
+                                    duration_ms: Some(build_started.elapsed().as_millis() as u64),
+                                    incremental: true,
+                                    unplaced_hunks: guide.verification.unplaced_hunks_added,
+                                    rejected_quotes: guide.verification.rejected_quotes,
+                                    unexplained_files: guide.intent_map.unexplained_files.len(),
+                                    has_diagram: guide.diagram.is_some(),
+                                    critique_count: guide.post_pass.critique.len(),
+                                    quiz_count: guide.post_pass.quiz.len(),
+                                    ts_ms: now_ms(),
+                                },
+                                cx,
+                            );
+                        }
                         this.set_guide(guide, true, cx);
                         this.show_toast("Guide updated for new commits", false, cx);
                     }
-                    Err(error) => this.show_toast(error, true, cx),
+                    Err(error) => {
+                        if let Some(pr) = this.current_pr_slug() {
+                            this.record_telemetry(
+                                ReviewTelemetryEvent::GuideFailed {
+                                    pr,
+                                    agent: agent.display_name().to_owned(),
+                                    duration_ms: build_started.elapsed().as_millis() as u64,
+                                    error_kind: review_stats::classify_error(&error),
+                                    ts_ms: now_ms(),
+                                },
+                                cx,
+                            );
+                        }
+                        this.show_toast(error, true, cx);
+                    }
                 }
                 cx.notify();
             });
@@ -727,6 +766,7 @@ impl PrReviewView {
             _ => None,
         };
         let agent = self.workbench.agent();
+        let build_started = Instant::now();
         self.workbench.building_guide = true;
         self.workbench.guide_request += 1;
         let request = self.workbench.guide_request;
@@ -789,6 +829,14 @@ impl PrReviewView {
                                     chapters: guide.chapters.len(),
                                     grounded: guide.verification.grounded_claims,
                                     ungrounded: guide.verification.ungrounded_claims,
+                                    duration_ms: Some(build_started.elapsed().as_millis() as u64),
+                                    incremental: guide.interdiff_update.is_some(),
+                                    unplaced_hunks: guide.verification.unplaced_hunks_added,
+                                    rejected_quotes: guide.verification.rejected_quotes,
+                                    unexplained_files: guide.intent_map.unexplained_files.len(),
+                                    has_diagram: guide.diagram.is_some(),
+                                    critique_count: guide.post_pass.critique.len(),
+                                    quiz_count: guide.post_pass.quiz.len(),
                                     ts_ms: now_ms(),
                                 },
                                 cx,
@@ -800,6 +848,18 @@ impl PrReviewView {
                         this.show_toast("Guide built", false, cx);
                     }
                     Err(error) => {
+                        if let Some(pr) = this.current_pr_slug() {
+                            this.record_telemetry(
+                                ReviewTelemetryEvent::GuideFailed {
+                                    pr,
+                                    agent: agent.display_name().to_owned(),
+                                    duration_ms: build_started.elapsed().as_millis() as u64,
+                                    error_kind: review_stats::classify_error(&error),
+                                    ts_ms: now_ms(),
+                                },
+                                cx,
+                            );
+                        }
                         if this.workbench.loaded_guide().is_some() {
                             this.show_toast(error, true, cx);
                         } else {
@@ -962,6 +1022,7 @@ impl PrReviewView {
 
     pub(super) fn toggle_notes(&mut self, cx: &mut Context<Self>) {
         self.workbench.show_notes = !self.workbench.show_notes;
+        self.record_diff_option("notes", if self.workbench.show_notes { "on" } else { "off" }, cx);
         self.workbench.notes_gen += 1;
         self.thread_cache = None;
         self.reset_diff_list();
@@ -1231,7 +1292,9 @@ impl PrReviewView {
             snippet: target.snippet.clone(),
             question: question.clone(),
         };
-        if let Some(pr) = self.current_pr_slug() {
+        let ask_path = target.file_path.clone();
+        let ask_pr = self.current_pr_slug();
+        if let Some(pr) = ask_pr.clone() {
             self.record_telemetry(
                 ReviewTelemetryEvent::InlineAsk { pr, path: target.file_path, ts_ms: now_ms() },
                 cx,
@@ -1242,6 +1305,7 @@ impl PrReviewView {
         self.workbench.ask_last_question = question;
         self.workbench.ask_status = AskStatus::Thinking;
         let agent = self.workbench.agent();
+        let ask_started = Instant::now();
         let (config, runner, cwd) =
             (self.config.clone(), self.agent_runner.clone(), self.agent_cwd());
         cx.spawn(async move |this, cx| {
@@ -1262,6 +1326,25 @@ impl PrReviewView {
             let _ = this.update(cx, |this, cx| {
                 if this.workbench.ask_request != asked {
                     return;
+                }
+                if let Some(pr) = ask_pr {
+                    let (succeeded, citations, error_kind) = match &answer {
+                        Ok(ans) => (true, ans.citations.len(), None),
+                        Err(err) => (false, 0, Some(review_stats::classify_error(err))),
+                    };
+                    this.record_telemetry(
+                        ReviewTelemetryEvent::InlineAskFinished {
+                            pr,
+                            path: ask_path,
+                            agent: agent.display_name().to_owned(),
+                            duration_ms: ask_started.elapsed().as_millis() as u64,
+                            succeeded,
+                            citations,
+                            error_kind,
+                            ts_ms: now_ms(),
+                        },
+                        cx,
+                    );
                 }
                 this.workbench.ask_status = match answer {
                     Ok(answer) => AskStatus::Answered(answer),
@@ -1295,6 +1378,16 @@ impl PrReviewView {
             now_ms(),
         );
         self.persist_review_state(cx);
+        if let Some(pr) = self.current_pr_slug() {
+            self.record_telemetry(
+                ReviewTelemetryEvent::AskAction {
+                    pr,
+                    action: "pinned".to_owned(),
+                    ts_ms: now_ms(),
+                },
+                cx,
+            );
+        }
         self.show_toast("Pinned to hunk", false, cx);
     }
 
@@ -1321,6 +1414,16 @@ impl PrReviewView {
         };
         let side = self.workbench.ask_side;
         self.open_comment_draft(&target.file_path, side, line, body, window, cx);
+        if let Some(pr) = self.current_pr_slug() {
+            self.record_telemetry(
+                ReviewTelemetryEvent::AskAction {
+                    pr,
+                    action: "drafted_comment".to_owned(),
+                    ts_ms: now_ms(),
+                },
+                cx,
+            );
+        }
     }
 
     /// Open the inline comment box on a line of the diff with `body` in it.
@@ -1464,6 +1567,18 @@ impl PrReviewView {
         match target {
             Ok((side, line)) => {
                 let path = finding.path.clone();
+                if let Some(pr) = self.current_pr_slug() {
+                    self.record_telemetry(
+                        ReviewTelemetryEvent::CritiqueAddedToReview {
+                            pr,
+                            severity: finding.severity.as_str().to_owned(),
+                            grounded: finding.grounded,
+                            destination: "inline".to_owned(),
+                            ts_ms: now_ms(),
+                        },
+                        cx,
+                    );
+                }
                 self.open_comment_draft(
                     &path,
                     side,
@@ -1490,6 +1605,18 @@ impl PrReviewView {
         let summary = self.comment.read(cx).value().trim_end().to_string();
         let already = !finding_body.trim().is_empty() && summary.contains(finding_body.trim());
         if !already {
+            if let Some(pr) = self.current_pr_slug() {
+                self.record_telemetry(
+                    ReviewTelemetryEvent::CritiqueAddedToReview {
+                        pr,
+                        severity: finding.severity.as_str().to_owned(),
+                        grounded: finding.grounded,
+                        destination: "summary".to_owned(),
+                        ts_ms: now_ms(),
+                    },
+                    cx,
+                );
+            }
             let place = finding.place();
             let note = match (&why, place) {
                 (SummaryReason::OlderCommit(head), Some(place)) => {
@@ -1618,6 +1745,11 @@ impl PrReviewView {
 
     pub(super) fn toggle_blast(&mut self, cx: &mut Context<Self>) {
         self.workbench.blast_expanded = !self.workbench.blast_expanded;
+        self.record_diff_option(
+            "blast_radius",
+            if self.workbench.blast_expanded { "on" } else { "off" },
+            cx,
+        );
         self.upgrade_blast_with_lsp(cx);
         cx.notify();
     }
@@ -1905,15 +2037,39 @@ impl PrReviewView {
                 .gap_0p5()
                 .child(pill("review-sidebar-guided", "Guided", guided).on_click(cx.listener(
                     |this, _, _, cx| {
+                        let changed = this.workbench.sidebar_mode != SidebarMode::Guided;
                         this.workbench.sidebar_mode = SidebarMode::Guided;
                         this.workbench.sidebar_settled = true;
+                        if changed && let Some(pr) = this.current_pr_slug() {
+                            this.record_telemetry(
+                                ReviewTelemetryEvent::SidebarModeChanged {
+                                    pr,
+                                    mode: "guided".to_owned(),
+                                    had_guide: this.workbench.loaded_guide().is_some(),
+                                    ts_ms: now_ms(),
+                                },
+                                cx,
+                            );
+                        }
                         this.open_first_chapter_file(cx);
                     },
                 )))
                 .child(pill("review-sidebar-all", "All Files", !guided).on_click(cx.listener(
                     |this, _, _, cx| {
+                        let changed = this.workbench.sidebar_mode != SidebarMode::AllFiles;
                         this.workbench.sidebar_mode = SidebarMode::AllFiles;
                         this.workbench.sidebar_settled = true;
+                        if changed && let Some(pr) = this.current_pr_slug() {
+                            this.record_telemetry(
+                                ReviewTelemetryEvent::SidebarModeChanged {
+                                    pr,
+                                    mode: "all_files".to_owned(),
+                                    had_guide: this.workbench.loaded_guide().is_some(),
+                                    ts_ms: now_ms(),
+                                },
+                                cx,
+                            );
+                        }
                         cx.notify();
                     },
                 )))

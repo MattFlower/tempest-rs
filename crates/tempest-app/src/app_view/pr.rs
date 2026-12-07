@@ -825,6 +825,16 @@ impl AppView {
                                 core.save_config(cx);
                             });
                         }
+                        PrReviewEvent::SetReviewTelemetryEnabled(enabled) => {
+                            let enabled = *enabled;
+                            this.change_config(
+                                |config| config.set_review_telemetry_enabled(enabled),
+                                cx,
+                            );
+                        }
+                        PrReviewEvent::ExportReviewStats => {
+                            this.export_review_stats(cx);
+                        }
                         PrReviewEvent::SetListScope { ignored_repos, recent_only } => {
                             this.core.update(cx, |core, cx| {
                                 core.config.pr_review_ignored_repos =
@@ -1119,6 +1129,7 @@ impl AppView {
                             stay_in_review.then(|| format!("Checked out pull request #{number}."))
                         });
                         core.worktrees.insert(repo_id, worktrees);
+                        core.refresh_sidebar_info(cx);
                         // Do NOT store the reviewed PR as a pushable OpenPrState:
                         // review checkouts sit on synthetic `tempest/pr-N` branches
                         // (and may be fork PRs), so offering Push PR would push to
@@ -2564,6 +2575,7 @@ esac
                         session: Some("sess-7".to_owned()),
                         instance: None,
                         created_ms: 1,
+                        notify_on_complete: true,
                     },
                 );
                 core.review_sessions.link(
@@ -3282,6 +3294,7 @@ echo '{{"title":"PR Twelve","headRefName":"pr-12","headRefOid":"{pr_oid}","url":
                         session: None,
                         instance: Some("inst-1".into()),
                         created_ms: 1000,
+                        notify_on_complete: true,
                     },
                 );
                 // Put the agent tab behind the active shell tab in the worktree's pane.
@@ -3514,6 +3527,7 @@ echo '{{"title":"PR Twelve","headRefName":"pr-12","headRefOid":"{pr_oid}","url":
                         session: None,
                         instance: Some("inst-1".into()),
                         created_ms: 1000,
+                        notify_on_complete: true,
                     },
                 );
             });
@@ -3628,6 +3642,7 @@ echo '{{"title":"PR Twelve","headRefName":"pr-12","headRefOid":"{pr_oid}","url":
                         session: None,
                         instance: Some("inst-1".into()),
                         created_ms: 1000,
+                        notify_on_complete: true,
                     },
                 );
                 let w = core.pr_watch.entry(&pr_key);
@@ -3836,6 +3851,7 @@ echo '{{"title":"PR Twelve","headRefName":"pr-12","headRefOid":"{pr_oid}","url":
                         session: None,
                         instance: Some("inst-1".into()),
                         created_ms: 1000,
+                        notify_on_complete: true,
                     },
                 );
                 if let Some(tree) = core.trees.get(&worktree).cloned()
@@ -4000,6 +4016,7 @@ echo '{{"title":"PR Twelve","headRefName":"pr-12","headRefOid":"{pr_oid}","url":
                         session: None,
                         instance: Some("inst-1".into()),
                         created_ms: 1000,
+                        notify_on_complete: true,
                     },
                 );
                 if let Some(tree) = core.trees.get(&worktree).cloned()

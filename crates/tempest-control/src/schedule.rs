@@ -1251,6 +1251,7 @@ pub fn run_schedule_with_hooks(
         permission_mode: Some(schedule.permission_mode),
         label: Some(schedule.name.clone()),
         focus: false,
+        notify_on_complete: None,
         from_agent_id: None,
         no_header: true,
         schedule_id: Some(schedule.id.clone()),
@@ -1317,6 +1318,11 @@ pub fn run_schedule_with_hooks(
                             parent_agent_id: None,
                             activity_capabilities: ActivityCapabilities::of(kind, None, None),
                             header_attached: false,
+                            notify_on_complete: found
+                                .labels
+                                .get(labels::NOTIFY_ON_COMPLETE)
+                                .map(String::as_str)
+                                != Some("0"),
                         }
                     } else if error.status < 500 {
                         // Authoritative pre-submission or client-side rejection (4xx)

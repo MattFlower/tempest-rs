@@ -20,7 +20,7 @@ use tempest_core::config::{Paths, home_dir};
 use tempest_core::pr::review::{CheckState, Detail, DetailState, Mergeable};
 use tempest_core::pr::watch::Watch;
 use tempest_core::time::{now_ms, parse_iso8601};
-use tempest_history::insights::service::{AgentKind, Insights, Request, Service};
+use tempest_history::insights::service::{AgentKind, ContextUsage, Insights, Request, Service};
 use tempest_history::insights::{ArtifactKind, ContextKey, SourceKind};
 
 use tempest_ui::ai_context_view::History;
@@ -90,7 +90,7 @@ pub struct Target {
 }
 
 pub struct SessionPanel {
-    /// The lists folded away, by their headings.
+    /// The sections folded away, by their headings.
     folded: std::collections::HashSet<&'static str>,
     history: History,
     service: Arc<Mutex<Service>>,
@@ -128,6 +128,14 @@ fn session_prs(insights: &Insights) -> Vec<String> {
 }
 
 impl EventEmitter<SessionPanelEvent> for SessionPanel {}
+
+/// How full a context window is, as a rounded whole-number percentage
+/// (halves rounded up).
+fn context_percent(context: &ContextUsage) -> u128 {
+    let window = u128::from(context.window_tokens.max(1));
+    let used = u128::from(context.used_tokens);
+    (used * 100 + window / 2) / window
+}
 
 /// A token count in few characters: `950`, `1.5k`, `42k`, `1.2M`.
 fn format_tokens(count: u64) -> String {
@@ -217,8 +225,9 @@ impl SessionPanel {
         })
         .detach();
         Self {
-            // Files starts folded so the panel keeps the Changes summary + PR look until opened.
-            folded: std::collections::HashSet::from(["Files"]),
+            // Environment, Context, and Files start folded so the panel keeps
+            // the Changes summary + PR look until opened.
+            folded: std::collections::HashSet::from(["Environment", "Context", "Files"]),
             history,
             service,
             paths,
@@ -320,25 +329,28 @@ impl SessionPanel {
 
     // --- Rendering ---
 
-    fn section(title: &str, count: Option<usize>) -> gpui_kit::Div {
-        let title = match count {
-            Some(count) => format!("{}  {count}", title.to_uppercase()),
-            None => title.to_uppercase(),
-        };
-        div().px_3().pt_3().pb_1().text_size(px(11.)).text_color(theme::overlay()).child(title)
+    fn section(title: &str) -> gpui_kit::Div {
+        div()
+            .px_3()
+            .pt_3()
+            .pb_1()
+            .text_size(px(11.))
+            .text_color(theme::overlay())
+            .child(title.to_uppercase())
     }
 
-    /// The heading of a list that can be folded away: click it to fold or
-    /// unfold. The count stays in view either way.
+    /// The heading of a section that can be folded away: click it to fold or
+    /// unfold. An optional summary (such as a count or percentage) sits beside
+    /// the title.
     fn folding_section(
         &self,
         title: &'static str,
-        count: usize,
+        summary: Option<String>,
         cx: &mut Context<Self>,
     ) -> gpui_kit::Stateful<gpui_kit::Div> {
         use gpui_kit::component::{Icon, IconName, Sizable as _};
         let folded = self.folded.contains(title);
-        div()
+        let mut heading = div()
             .id(SharedString::from(format!("panel-section-{title}")))
             .debug_selector(move || format!("panel-section-{title}"))
             .px_3()
@@ -361,7 +373,16 @@ impl SessionPanel {
                 Icon::new(if folded { IconName::ChevronRight } else { IconName::ChevronDown })
                     .with_size(px(11.)),
             )
-            .child(format!("{}  {count}", title.to_uppercase()))
+            .child(title.to_uppercase());
+        if let Some(summary) = summary {
+            heading = heading.child(
+                div()
+                    .debug_selector(move || format!("panel-section-{title}-summary"))
+                    .pl_1()
+                    .child(summary),
+            );
+        }
+        heading
     }
 
     fn key_value(label: &'static str, value: String) -> gpui_kit::Div {
@@ -395,18 +416,66 @@ impl SessionPanel {
         div().px_3().py_1().text_size(px(12.)).text_color(theme::overlay()).child(text)
     }
 
-    fn render_context(insights: &Insights) -> gpui_kit::Div {
-        let Some(context) = &insights.context else {
-            return div().child(Self::section("Context", None)).child(Self::empty(
-                if insights.session_id.is_some() {
-                    "No usage reported yet"
-                } else {
-                    "No session yet"
-                },
+    fn render_environment(
+        &self,
+        insights: &Insights,
+        home: &str,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::Div {
+        let section = div().child(self.folding_section("Environment", None, cx));
+        if self.folded.contains("Environment") {
+            return section;
+        }
+        let mut details = div()
+            .debug_selector(|| "panel-environment-body".to_owned())
+            .child(Self::key_value(
+                "Machine",
+                format!("{}@{}", insights.machine.user, insights.machine.hostname),
+            ))
+            .child(Self::key_value("Folder", display_path(&insights.cwd, "", home)));
+        if let Some(branch) = &insights.git_branch {
+            let worktree = if insights.is_worktree == Some(true) { " (worktree)" } else { "" };
+            details = details.child(Self::key_value("Branch", format!("{branch}{worktree}")));
+        }
+        if let Some(model) = &insights.model {
+            details = details.child(Self::key_value("Model", model.clone()));
+        }
+        for dir in &insights.additional_directories {
+            details = details.child(Self::key_value("Added dir", display_path(dir, "", home)));
+        }
+        if insights.turns > 0 || insights.tool_calls > 0 {
+            details = details.child(Self::key_value(
+                "Activity",
+                format!("{} turns · {} tool calls", insights.turns, insights.tool_calls),
             ));
+        }
+        section.child(details)
+    }
+
+    fn render_context(&self, insights: &Insights, cx: &mut Context<Self>) -> gpui_kit::Div {
+        let folded = self.folded.contains("Context");
+        let collapsed_summary = folded
+            .then(|| {
+                insights.context.as_ref().map(|context| format!("{}%", context_percent(context)))
+            })
+            .flatten();
+        let heading = self.folding_section("Context", collapsed_summary, cx);
+        if folded {
+            return div().child(heading);
+        }
+        let Some(context) = &insights.context else {
+            return div().child(heading).child(
+                div().debug_selector(|| "panel-context-body".to_owned()).child(Self::empty(
+                    if insights.session_id.is_some() {
+                        "No usage reported yet"
+                    } else {
+                        "No session yet"
+                    },
+                )),
+            );
         };
         let window = context.window_tokens.max(1) as f32;
-        let percent = (context.used_tokens as f32 / window * 100.).round();
+        let percent = context_percent(context);
         let mut bar =
             div().mx_3().h(px(8.)).flex().rounded_sm().overflow_hidden().bg(theme::surface0());
         let mut legend = div().pt_1();
@@ -442,11 +511,13 @@ impl SessionPanel {
         if context.compactions > 0 {
             summary.push_str(&format!(" · compacted {}×", context.compactions));
         }
-        div()
-            .child(Self::section("Context", None))
-            .child(div().px_3().pb_1().text_size(px(12.)).child(summary))
-            .child(bar)
-            .child(legend)
+        div().child(heading).child(
+            div()
+                .debug_selector(|| "panel-context-body".to_owned())
+                .child(div().px_3().pb_1().text_size(px(12.)).child(summary))
+                .child(bar)
+                .child(legend),
+        )
     }
 
     /// The pull requests listed: the worktree's own, then those the
@@ -478,7 +549,7 @@ impl SessionPanel {
         let Some(target) = &self.target else {
             return div().into_any_element();
         };
-        let mut section = div().child(Self::section("Changes", None));
+        let mut section = div().child(Self::section("Changes"));
         let view = cx.entity().downgrade();
         // Whether the worktree's own pull request is one more can be pushed to.
         let open_pr = target.pr_url.as_ref().is_some_and(|url| {
@@ -1126,42 +1197,21 @@ impl SessionPanel {
         }
 
         // Environment
-        let mut environment = div()
-            .child(Self::section("Environment", None))
-            .child(Self::key_value(
-                "Machine",
-                format!("{}@{}", insights.machine.user, insights.machine.hostname),
-            ))
-            .child(Self::key_value("Folder", display_path(&insights.cwd, "", &home)));
-        if let Some(branch) = &insights.git_branch {
-            let worktree = if insights.is_worktree == Some(true) { " (worktree)" } else { "" };
-            environment =
-                environment.child(Self::key_value("Branch", format!("{branch}{worktree}")));
-        }
-        if let Some(model) = &insights.model {
-            environment = environment.child(Self::key_value("Model", model.clone()));
-        }
-        for dir in &insights.additional_directories {
-            environment =
-                environment.child(Self::key_value("Added dir", display_path(dir, "", &home)));
-        }
-        if insights.turns > 0 || insights.tool_calls > 0 {
-            environment = environment.child(Self::key_value(
-                "Activity",
-                format!("{} turns · {} tool calls", insights.turns, insights.tool_calls),
-            ));
-        }
-        body = body.child(environment);
+        body = body.child(self.render_environment(insights, &home, cx));
         // The context window is an agent's.
         if insights.agent_kind.is_some() {
-            body = body.child(Self::render_context(insights));
+            body = body.child(self.render_context(insights, cx));
         }
         body = body.child(self.render_changes(insights, cx));
         let folded = |title: &str| self.folded.contains(title);
 
         // Files edited by this session: click opens with session changes marked.
         if insights.agent_kind.is_some() && !insights.files.is_empty() {
-            body = body.child(self.folding_section("Files", insights.files.len(), cx));
+            body = body.child(self.folding_section(
+                "Files",
+                Some(insights.files.len().to_string()),
+                cx,
+            ));
             let request =
                 self.target.as_ref().map(|target| target.request.clone()).unwrap_or_else(|| {
                     Request {
@@ -1223,7 +1273,11 @@ impl SessionPanel {
 
         // Artifacts
         if !insights.artifacts.is_empty() {
-            body = body.child(self.folding_section("Artifacts", insights.artifacts.len(), cx));
+            body = body.child(self.folding_section(
+                "Artifacts",
+                Some(insights.artifacts.len().to_string()),
+                cx,
+            ));
         }
         let artifacts = insights.artifacts.iter().enumerate().filter(|_| !folded("Artifacts"));
         for (index, artifact) in artifacts {
@@ -1285,7 +1339,7 @@ impl SessionPanel {
             self.target.as_ref().map(|target| target.browser_urls.clone()).unwrap_or_default();
         let source_count = insights.sources.len() + browser_urls.len();
         if source_count > 0 {
-            body = body.child(self.folding_section("Sources", source_count, cx));
+            body = body.child(self.folding_section("Sources", Some(source_count.to_string()), cx));
         }
         let sources = insights.sources.iter().enumerate().filter(|_| !folded("Sources"));
         for (index, source) in sources {
@@ -1872,6 +1926,7 @@ mod tests {
                 evidence: String::new(),
                 rule: String::new(),
                 security: false,
+                focused: false,
                 reviewers: vec!["Claude".to_owned()],
                 corroborated: false,
                 grounded: false,
@@ -1895,5 +1950,118 @@ mod tests {
         cx.simulate_click(summary_at, Modifiers::default());
         assert_eq!(opened.borrow().len(), 2);
         assert_eq!(opened.borrow()[1].1.as_deref(), Some("cr-panel-live"));
+    }
+
+    #[test]
+    fn context_percent_rounds_and_handles_zero_window() {
+        let usage = |used_tokens, window_tokens| ContextUsage {
+            used_tokens,
+            window_tokens,
+            categories: Vec::new(),
+            compactions: 0,
+        };
+        assert_eq!(context_percent(&usage(0, 200_000)), 0);
+        assert_eq!(context_percent(&usage(1_000, 200_000)), 1);
+        assert_eq!(context_percent(&usage(29_000, 200_000)), 15);
+        assert_eq!(context_percent(&usage(84_000, 200_000)), 42);
+        assert_eq!(context_percent(&usage(1, 3)), 33);
+        assert_eq!(context_percent(&usage(2, 3)), 67);
+        assert_eq!(context_percent(&usage(200_000, 200_000)), 100);
+        assert_eq!(context_percent(&usage(0, 0)), 0);
+        assert_eq!(context_percent(&usage(288_230_376_151_711_744, 1)), 28_823_037_615_171_174_400);
+    }
+
+    #[gpui_kit::test]
+    fn environment_and_context_start_collapsed_and_toggle(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::Modifiers;
+        use tempest_history::insights::service::ContextCategory;
+
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let service = Service::new(
+            dir.path().join("claude"),
+            dir.path().join("codex"),
+            dir.path().join("brain"),
+        );
+        let (panel, cx) = cx.add_window_view(|_, cx| {
+            SessionPanel::new(
+                History::default(),
+                Arc::new(Mutex::new(service)),
+                Paths::new(dir.path().join("data")),
+                cx,
+            )
+        });
+        let target = Target {
+            request: Request {
+                workspace_path: dir.path().to_string_lossy().into_owned(),
+                agent_kind: Some(AgentKind::Claude),
+                session_id: Some("sess-1".into()),
+            },
+            label: "Claude".into(),
+            pr_url: None,
+            issue: None,
+            branch: Some("main".into()),
+            diff: None,
+            statuses: Default::default(),
+            watches: Default::default(),
+            browser_urls: Vec::new(),
+        };
+        panel.update(cx, |panel, cx| panel.set_target(Some(target), cx));
+        cx.run_until_parked();
+
+        // Before usage is reported: both sections start collapsed, and Context
+        // has no percentage summary yet.
+        assert!(cx.debug_bounds("panel-section-Environment").is_some());
+        assert!(cx.debug_bounds("panel-environment-body").is_none());
+        assert!(cx.debug_bounds("panel-section-Context").is_some());
+        assert!(cx.debug_bounds("panel-section-Context-summary").is_none());
+        assert!(cx.debug_bounds("panel-context-body").is_none());
+
+        // Once context usage is available, collapsed Context shows the percent
+        // summary beside its heading while keeping the full breakdown hidden.
+        panel.update(cx, |panel, cx| {
+            panel.insights.as_mut().expect("insights loaded").context = Some(ContextUsage {
+                used_tokens: 84_000,
+                window_tokens: 200_000,
+                categories: vec![ContextCategory {
+                    key: ContextKey::User,
+                    label: ContextKey::User.label(),
+                    tokens: 84_000,
+                }],
+                compactions: 1,
+            });
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        assert!(cx.debug_bounds("panel-section-Context-summary").is_some());
+        assert!(cx.debug_bounds("panel-context-body").is_none());
+
+        // Clicking Environment unfolds its details, and clicking again folds them back.
+        let env_heading = cx
+            .debug_bounds("panel-section-Environment")
+            .expect("Environment heading is drawn")
+            .center();
+        cx.simulate_click(env_heading, Modifiers::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("panel-environment-body").is_some());
+
+        cx.simulate_click(env_heading, Modifiers::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("panel-environment-body").is_none());
+
+        // Clicking Context unfolds the full breakdown and hides the collapsed percent
+        // summary in the heading; clicking again restores the collapsed view.
+        let ctx_heading =
+            cx.debug_bounds("panel-section-Context").expect("Context heading is drawn").center();
+        cx.simulate_click(ctx_heading, Modifiers::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("panel-context-body").is_some());
+        assert!(cx.debug_bounds("panel-section-Context-summary").is_none());
+
+        cx.simulate_click(ctx_heading, Modifiers::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("panel-context-body").is_none());
+        assert!(cx.debug_bounds("panel-section-Context-summary").is_some());
     }
 }

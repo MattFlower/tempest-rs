@@ -647,6 +647,7 @@ fn snapshot_respects_clean_filters_strict_text_and_non_withheld_augmentation() {
         evidence: String::new(),
         rule: String::new(),
         security: false,
+        focused: false,
         reviewers: vec!["Claude".to_owned()],
         corroborated: false,
         grounded: false,
@@ -668,6 +669,7 @@ fn snapshot_respects_clean_filters_strict_text_and_non_withheld_augmentation() {
         evidence: String::new(),
         rule: String::new(),
         security: false,
+        focused: false,
         reviewers: vec!["Claude".to_owned()],
         corroborated: false,
         grounded: true,
@@ -885,4 +887,81 @@ fn active_progress_tracks_stages_filters_by_worktree_and_reaps_dead_pids() {
     assert_eq!(all[0].id, "cr-live-a");
     assert_eq!(progress::list_active_reviews(&paths, Some(&wt_a.to_string_lossy())).len(), 1);
     assert!(progress::list_active_reviews(&paths, Some(&wt_b.to_string_lossy())).is_empty());
+}
+
+#[test]
+fn change_review_telemetry_is_strictly_opt_in_and_records_completion_and_failure() {
+    let mut agents = Agents::new();
+    let found = review(json!([
+        finding("Number lost", 20, "wrong_result", "normal_use"),
+        finding("Odd spacing", 20, "style", "normal_use"),
+    ]));
+    agents.install("claude", &found, &json!({ "pairs": [{ "a": "A1", "b": "B1" }] }), 0);
+    agents.checks(
+        "claude",
+        &json!({ "findings": [{ "key": "F1", "holds": "yes", "cause": "change", "intent": "none", "why": "Drops digit." }] }),
+    );
+    agents.readings("claude", &json!({ "findings": [{ "key": "F1", "reading": "one" }] }));
+
+    let repo = repository();
+    let paths = Paths::new(agents.dir.path().join("data"));
+
+    // Opt-in is off by default: running a review writes no telemetry.
+    assert!(!agents.config.review_telemetry_enabled());
+    let _ = agents
+        .review(repo.path(), &ReviewRequest { source: ReviewSource::Cli, ..Default::default() })
+        .unwrap();
+    assert!(
+        !paths.review_telemetry_file().exists(),
+        "telemetry file must not be created when opt-in is off"
+    );
+
+    // Enable opt-in: completed and failed reviews are recorded with structured counts.
+    agents.config.set_review_telemetry_enabled(true);
+    let report = agents
+        .review(
+            repo.path(),
+            &ReviewRequest {
+                request: Some("Keep numbers intact."),
+                source: ReviewSource::Mcp,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let _ = agents
+        .review(
+            repo.path(),
+            &ReviewRequest {
+                base: Some("no-such-ref"),
+                source: ReviewSource::App,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+
+    let events = crate::review_stats::read_events(&paths.review_telemetry_file());
+    assert_eq!(events.len(), 2, "{events:#?}");
+    match &events[0] {
+        ReviewTelemetryEvent::ChangeReviewCompleted(completed) => {
+            assert_eq!(completed.review_id, report.id);
+            assert_eq!(completed.source, ReviewSource::Mcp);
+            assert!(completed.has_request);
+            assert_eq!(completed.fix_count, 1);
+            assert_eq!(completed.ask_count, 0);
+            assert_eq!(completed.withheld_count, 2);
+            assert_eq!(completed.fix_corroborated, 1);
+            assert_eq!(completed.pairing_mode, "model");
+            assert_eq!(completed.pairs_found, 1);
+            assert_eq!(completed.checker_agent.as_deref(), Some("Claude"));
+            assert_eq!(completed.reviewers.len(), 2);
+        }
+        other => panic!("expected ChangeReviewCompleted, got {other:?}"),
+    }
+    match &events[1] {
+        ReviewTelemetryEvent::ChangeReviewFailed { source, error_kind, .. } => {
+            assert_eq!(*source, ReviewSource::App);
+            assert!(!error_kind.is_empty());
+        }
+        other => panic!("expected ChangeReviewFailed, got {other:?}"),
+    }
 }

@@ -1463,6 +1463,7 @@ mod tests {
             session: None,
             instance: None,
             created_ms: 1,
+            notify_on_complete: true,
         }
     }
 

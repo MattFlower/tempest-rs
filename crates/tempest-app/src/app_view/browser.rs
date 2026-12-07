@@ -3507,6 +3507,7 @@ mod tests {
             session: None,
             instance: None,
             created_ms: 0,
+            notify_on_complete: true,
         }
     }
 
@@ -4857,6 +4858,7 @@ mod tests {
                         session: None,
                         instance: None,
                         created_ms: 0,
+                        notify_on_complete: true,
                     },
                 );
                 core.mint_browser_token(
@@ -5109,6 +5111,7 @@ mod tests {
                         session: None,
                         instance: None,
                         created_ms: 0,
+                        notify_on_complete: true,
                     },
                 );
                 core.mint_browser_token(

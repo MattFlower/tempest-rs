@@ -261,6 +261,183 @@ pub fn list_worktrees(
         .map(|text| parse_worktree_list(&text))
 }
 
+/// Batched script that prints `<index>\t<created_ms>\t<last_modified_ms>` for
+/// each worktree directory passed as a positional argument (`"$@"`). Uses
+/// `python3` when available (bounded 256 KiB `git status` prefix, up to 256
+/// dirty paths, rename parent directories, and sub-second timestamps) and falls
+/// back to POSIX `stat` + `git log` otherwise.
+const WORKTREE_TIMESTAMPS_SCRIPT: &str = r#"if command -v python3 >/dev/null 2>&1; then
+exec python3 - "$@" <<'PY'
+import os, subprocess, sys
+
+MAX_BYTES = 256 * 1024
+MAX_ENTRIES = 256
+
+def lstat_ms(p):
+    try:
+        return os.lstat(p).st_mtime_ns // 1_000_000
+    except OSError:
+        return None
+
+def stat_ms(p):
+    try:
+        return os.stat(p).st_mtime_ns // 1_000_000
+    except OSError:
+        return None
+
+def created_ms(d):
+    try:
+        st = os.stat(d)
+        bt = getattr(st, "st_birthtime", None)
+        if bt is not None and bt > 0:
+            return int(bt * 1000)
+    except OSError:
+        return None
+    try:
+        r = subprocess.run(["stat", "-c", "%W", "--", d], capture_output=True, text=True, timeout=5)
+        if r.returncode == 0:
+            s = r.stdout.strip()
+            if s.isdigit() and int(s) > 0:
+                return int(s) * 1000
+    except Exception:
+        pass
+    return None
+
+def max_opt(a, b):
+    if a is None:
+        return b
+    if b is None:
+        return a
+    return a if a >= b else b
+
+for idx, d in enumerate(sys.argv[1:]):
+    if not os.path.isdir(d):
+        continue
+    c = created_ms(d)
+    m = stat_ms(d)
+    try:
+        r = subprocess.run(
+            ["git", "-c", "color.ui=never", "-C", d, "log", "-1", "--no-show-signature", "--format=%ct", "HEAD"],
+            capture_output=True, text=True, timeout=5,
+        )
+        if r.returncode == 0:
+            s = r.stdout.strip()
+            if s and (s.isdigit() or (s[0] == "-" and s[1:].isdigit())):
+                m = max_opt(m, int(s) * 1000)
+    except Exception:
+        pass
+    try:
+        proc = subprocess.Popen(
+            ["git", "-c", "color.ui=never", "--no-optional-locks", "-C", d, "status", "--porcelain=v1", "-z", "--untracked-files=all"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        )
+        raw = proc.stdout.read(MAX_BYTES + 1) if proc.stdout else b""
+        truncated = len(raw) > MAX_BYTES
+        if truncated:
+            proc.kill()
+            raw = raw[:MAX_BYTES]
+            end = raw.rfind(b"\0")
+            raw = raw[:end + 1] if end >= 0 else b""
+        proc.wait(timeout=5)
+        if truncated or proc.returncode == 0:
+            parts = raw.split(b"\0")
+            i = 0
+            checked = 0
+            n = len(parts)
+            while i < n and checked < MAX_ENTRIES:
+                entry = parts[i]
+                i += 1
+                if len(entry) < 4 or entry[2:3] != b" ":
+                    continue
+                x, y = entry[0:1], entry[1:2]
+                rel = entry[3:]
+                is_rc = x in (b"R", b"C") or y in (b"R", b"C")
+                orig = None
+                if is_rc and i < n:
+                    orig = parts[i]
+                    i += 1
+                if not rel:
+                    continue
+                checked += 1
+                full = os.path.join(os.fsencode(d), rel)
+                t = lstat_ms(full)
+                if t is None:
+                    t = stat_ms(os.path.dirname(full))
+                m = max_opt(m, t)
+                if is_rc:
+                    m = max_opt(m, stat_ms(os.path.dirname(full)))
+                    if orig:
+                        m = max_opt(m, stat_ms(os.path.dirname(os.path.join(os.fsencode(d), orig))))
+    except Exception:
+        pass
+    print(f"{idx}\t{'' if c is None else c}\t{'' if m is None else m}")
+PY
+fi
+idx=0
+for d in "$@"; do
+    if [ -d "$d" ]; then
+        c=""
+        bt=$(stat -c '%W' -- "$d" 2>/dev/null || stat -f '%B' -- "$d" 2>/dev/null || true)
+        case "$bt" in
+            ''|0|*[!0-9]*) ;;
+            *) c="${bt}000" ;;
+        esac
+        m=""
+        dm=$(stat -c '%Y' -- "$d" 2>/dev/null || stat -f '%m' -- "$d" 2>/dev/null || true)
+        case "$dm" in
+            ''|*[!0-9]*) dm="" ;;
+        esac
+        ct=$(git -c color.ui=never -C "$d" log -1 --no-show-signature --format=%ct HEAD 2>/dev/null || true)
+        case "$ct" in
+            ''|*[!0-9]*) ct="" ;;
+        esac
+        if [ -n "$dm" ] && [ -n "$ct" ]; then
+            if [ "$dm" -ge "$ct" ]; then m="${dm}000"; else m="${ct}000"; fi
+        elif [ -n "$dm" ]; then
+            m="${dm}000"
+        elif [ -n "$ct" ]; then
+            m="${ct}000"
+        fi
+        printf '%s\t%s\t%s\n' "$idx" "$c" "$m"
+    fi
+    idx=$((idx + 1))
+done"#;
+
+/// Fetch `(dir, created_at_ms, last_modified_at_ms)` for a batch of worktree
+/// directories on a host in a single round-trip. Unreachable or unreadable
+/// directories are omitted cleanly.
+pub fn worktree_timestamps(
+    runner: &dyn HostRunner,
+    dirs: &[&str],
+) -> Vec<(String, Option<i64>, Option<i64>)> {
+    if dirs.is_empty() {
+        return Vec::new();
+    }
+    let mut argv: Vec<&str> = Vec::with_capacity(dirs.len() + 3);
+    argv.extend(["sh", "-c", WORKTREE_TIMESTAMPS_SCRIPT, "tempest-timestamps"]);
+    argv.extend_from_slice(dirs);
+    let Ok(out) = runner.run(&argv, None, QUICK) else {
+        return Vec::new();
+    };
+    if !out.succeeded() {
+        return Vec::new();
+    }
+    let mut results = Vec::new();
+    for line in out.stdout.lines() {
+        let mut fields = line.split('\t');
+        let Some(idx) = fields.next().and_then(|s| s.trim().parse::<usize>().ok()) else {
+            continue;
+        };
+        let Some(&dir) = dirs.get(idx) else {
+            continue;
+        };
+        let created = fields.next().and_then(|s| s.trim().parse::<i64>().ok());
+        let modified = fields.next().and_then(|s| s.trim().parse::<i64>().ok());
+        results.push((dir.to_owned(), created, modified));
+    }
+    results
+}
+
 /// The account's home directory on the machine.
 pub fn home_dir(runner: &dyn HostRunner) -> Result<String, String> {
     let out = runner.run(&["/bin/sh", "-c", "printf %s \"$HOME\""], None, QUICK)?;
@@ -1231,6 +1408,80 @@ mod tests {
         )
         .unwrap();
         assert_eq!(again.cloned, Some(Cloned::Found));
+        drop(dir);
+    }
+
+    #[test]
+    fn worktree_timestamps_reads_creation_and_last_modified_including_nested_edits_and_renames() {
+        let (dir, runner, _remote) = fixture();
+        let home = runner.home.clone();
+        let repo = format!("{home}/seed");
+        let wt_a = format!("{home}/wt-a");
+        let wt_b = format!("{home}/wt-b");
+        assert!(
+            runner
+                .run(&["git", "worktree", "add", "-q", "-b", "a", &wt_a], Some(&repo), QUICK)
+                .unwrap()
+                .succeeded()
+        );
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(
+            runner
+                .run(&["git", "worktree", "add", "-q", "-b", "b", &wt_b], Some(&repo), QUICK)
+                .unwrap()
+                .succeeded()
+        );
+
+        let initial = worktree_timestamps(&runner, &[wt_a.as_str(), wt_b.as_str()]);
+        assert_eq!(initial.len(), 2);
+        let (_, c_a, m_a0) = &initial[0];
+        let (_, c_b, m_b0) = &initial[1];
+        assert!(m_a0.is_some() && m_b0.is_some());
+        if let (Some(ca), Some(cb)) = (c_a, c_b) {
+            assert!(cb >= ca, "newer worktree should have creation time >= older ({cb} >= {ca})");
+        }
+
+        // Editing an existing file inside an untracked directory in wt_a advances its mtime.
+        std::fs::create_dir_all(format!("{wt_a}/drafts")).unwrap();
+        std::fs::write(format!("{wt_a}/drafts/note.txt"), "v1\n").unwrap();
+        let mid = worktree_timestamps(&runner, &[wt_a.as_str()])[0].2.unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        std::fs::write(format!("{wt_a}/drafts/note.txt"), "v2 edited\n").unwrap();
+        let after_edit = worktree_timestamps(&runner, &[wt_a.as_str()])[0].2.unwrap();
+        assert!(after_edit > mid, "untracked dir in-place edit should advance mtime");
+
+        // Pure staged rename between nested directories also advances mtime.
+        std::fs::remove_dir_all(format!("{wt_a}/drafts")).unwrap();
+        std::fs::create_dir_all(format!("{wt_a}/src")).unwrap();
+        std::fs::create_dir_all(format!("{wt_a}/docs")).unwrap();
+        std::fs::write(format!("{wt_a}/src/old.txt"), "same\n").unwrap();
+        std::fs::write(format!("{wt_a}/docs/keep.txt"), "keep\n").unwrap();
+        assert!(
+            runner
+                .run(&["git", "add", "src/old.txt", "docs/keep.txt"], Some(&wt_a), QUICK)
+                .unwrap()
+                .succeeded()
+        );
+        assert!(
+            runner
+                .run(&["git", "commit", "-q", "-m", "nested"], Some(&wt_a), QUICK)
+                .unwrap()
+                .succeeded()
+        );
+        let before_mv = worktree_timestamps(&runner, &[wt_a.as_str()])[0].2.unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(
+            runner
+                .run(&["git", "mv", "src/old.txt", "docs/new.txt"], Some(&wt_a), QUICK)
+                .unwrap()
+                .succeeded()
+        );
+        let after_mv = worktree_timestamps(&runner, &[wt_a.as_str()])[0].2.unwrap();
+        assert!(
+            after_mv > before_mv,
+            "staged rename should advance mtime ({after_mv} > {before_mv})"
+        );
+
         drop(dir);
     }
 }

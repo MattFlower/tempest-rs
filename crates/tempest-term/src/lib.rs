@@ -724,11 +724,15 @@ impl Feeder {
         }
         let deadline = {
             let mut processor = self.processor.lock();
-            processor.advance(&mut *self.term.lock(), bytes);
+            let mut term = self.term.lock();
+            processor.advance(&mut *term, bytes);
+            // Set under `term`'s lock so a snapshot that observes these bytes
+            // is guaranteed to observe `output_since_input == true`.
+            self.shared.output_since_input.store(true, Ordering::Release);
+            drop(term);
             processor.sync_timeout().sync_timeout()
         };
         self.shared.bytes_read.fetch_add(bytes.len() as u64, Ordering::Relaxed);
-        self.shared.output_since_input.store(true, Ordering::Release);
         self.shared.wake();
         if let Some(deadline) = deadline {
             watch_synchronized_update(
@@ -1255,9 +1259,9 @@ impl Terminal {
     /// output raises a new wake-up.
     pub fn snapshot(&self) -> Snapshot {
         self.shared.dirty.store(false, Ordering::Release);
-        let echo = self.shared.output_since_input.load(Ordering::Acquire);
 
         let term = self.term.lock();
+        let echo = self.shared.output_since_input.load(Ordering::Acquire);
         let content = term.renderable_content();
         let cols = term.columns();
         let rows = term.screen_lines();

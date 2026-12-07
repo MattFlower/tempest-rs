@@ -15,6 +15,8 @@ use gpui_kit::prelude::*;
 use gpui_kit::{Context, Window};
 use tempest_core::change_review::{ReviewReport, Tier, page, scope};
 use tempest_core::config::Paths;
+use tempest_core::review_stats::{self, ReviewSource, ReviewTelemetryEvent};
+use tempest_core::time::now_ms;
 
 use super::AppView;
 use crate::change_review_view::{ChangeReviewView, ChangeReviewViewEvent};
@@ -411,7 +413,7 @@ impl AppView {
                 .spawn(async move {
                     let ask = tempest_control::review::Ask {
                         worktree: path,
-                        invoked_by: Some("app".to_owned()),
+                        source: ReviewSource::App,
                         ..Default::default()
                     };
                     tempest_control::review::run(&run_paths, &ask)
@@ -456,6 +458,7 @@ impl AppView {
                 if self.selected.as_deref() == Some(worktree) && self.change_reviews.is_none() =>
             {
                 self.open_in_viewer(&file.to_string_lossy(), window, cx);
+                self.record_change_review_page_opened(worktree, &report.id, "finished", cx);
             }
             Ok(_) => notice.push_str(" Show Last Change Review opens it from that worktree."),
             Err(error) => notice = format!("{notice} {error}"),
@@ -503,34 +506,45 @@ impl AppView {
                 .background_executor()
                 .spawn(async move {
                     let report = page::latest_report(&lookup.0, &lookup.1)?;
+                    let id = report.id.clone();
                     if from_overlay {
                         let reg = candidates.into_iter().find(|cand| {
                             tempest_core::change_review::progress::same_worktree(cand, &lookup.1)
                         });
                         match reg {
-                            Some(reg) => Some(page::save_page(&lookup.0, &report).map(|f| (Some(reg), f))),
-                            None => Some(Err(format!(
-                                "Cannot open Markdown tab: worktree {} is no longer registered in Tempest.",
-                                Self::worktree_name(&lookup.1)
-                            ))),
+                            Some(reg) => {
+                                Some((id, page::save_page(&lookup.0, &report).map(|f| (Some(reg), f))))
+                            }
+                            None => Some((
+                                id,
+                                Err(format!(
+                                    "Cannot open Markdown tab: worktree {} is no longer registered in Tempest.",
+                                    Self::worktree_name(&lookup.1)
+                                )),
+                            )),
                         }
                     } else {
-                        Some(page::save_page(&lookup.0, &report).map(|f| (None, f)))
+                        Some((id, page::save_page(&lookup.0, &report).map(|f| (None, f))))
                     }
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| match found {
-                Some(Ok((Some(reg), file))) => {
+                Some((id, Ok((Some(reg), file)))) => {
                     let file_str = file.to_string_lossy().into_owned();
+                    let wt_for_stats = reg.clone();
                     this.run_in_worktree_window(reg, window, cx, move |app, window, cx| {
                         app.open_in_viewer(&file_str, window, cx);
+                        app.record_change_review_page_opened(&wt_for_stats, &id, "show_last", cx);
                     });
                 }
-                Some(Ok((None, file))) if this.selected.as_deref() == Some(worktree.as_str()) => {
+                Some((id, Ok((None, file))))
+                    if this.selected.as_deref() == Some(worktree.as_str()) =>
+                {
                     this.open_in_viewer(&file.to_string_lossy(), window, cx);
+                    this.record_change_review_page_opened(&worktree, &id, "show_last", cx);
                 }
-                Some(Ok(_)) => {}
-                Some(Err(error)) => this.say(error, cx),
+                Some((_, Ok(_))) => {}
+                Some((_, Err(error))) => this.say(error, cx),
                 None => this.say(
                     format!(
                         "{} has not had a change review. Review Changes starts one.",
@@ -541,6 +555,31 @@ impl AppView {
             });
         })
         .detach();
+    }
+
+    fn record_change_review_page_opened(
+        &self,
+        worktree: &str,
+        review_id: &str,
+        source: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        let core = self.core.read(cx);
+        if !core.config.review_telemetry_enabled() {
+            return;
+        }
+        let paths = core.paths.clone();
+        let event = ReviewTelemetryEvent::ChangeReviewPageOpened {
+            worktree: worktree.to_owned(),
+            review_id: review_id.to_owned(),
+            source: source.to_owned(),
+            ts_ms: now_ms(),
+        };
+        cx.background_executor()
+            .spawn(async move {
+                let _ = review_stats::append_telemetry(&paths, &event);
+            })
+            .detach();
     }
 }
 

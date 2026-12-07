@@ -9,13 +9,13 @@ Usage:
       [--title <text>] [--from-pr <n|owner/repo#n|url>] [--from-issue <n|owner/repo#n|url|TEM-9>]
       [--place <auto|here|host>] [--agent <claude|codex|pi|antigravity>] [--prompt <text>] [--prompt-file <path|->]
       [--model <model>] [--effort <level>] [--plan-mode] [--label <name>]
-      [--from <id>] [--no-header] [--focus] [--json]
+      [--from <id>] [--no-header] [--focus] [--no-notify] [--json]
   tempest worktree title <title> | --clear [--worktree <id|name|path>] [--json]
 
   tempest agent launch <claude|codex|pi|antigravity> [prompt]
       [--prompt <text>] [--prompt-file <path|->] [--worktree <id|name|path>]
       [--model <model>] [--effort <level>] [--plan-mode] [--label <name>]
-      [--from <id>] [--no-header] [--focus] [--json]
+      [--from <id>] [--no-header] [--focus] [--no-notify] [--json]
   tempest agent list [--worktree <id|name|path>] [--all] [--json]
   tempest agent send <id> [message] [--from <id>] [--no-header] [--raw] [--now] [--no-enter] [--stdin] [--json]
   tempest agent reply [message] [--from <id>] [--no-header] [--now] [--stdin] [--json]
@@ -27,6 +27,10 @@ Usage:
   tempest review [--base <ref>] [--worktree <path>] [--request <text> | --request-file <path|->]
       [--agent <claude|codex|antigravity>]... [--all] [--json]
   tempest review show <review-id> [--all] [--json]
+  tempest review stats [--unredacted] [--json]
+  tempest review stats status [--json]
+  tempest review stats export [path] [--unredacted] [--json]
+  tempest review stats clear [--json]
 
   tempest run fan-out --prompt <text> --agent <agent[:model[:effort]]> --agent <...>
       [--prompt-file <path|->] [--base <trunk|head|branch>] [--name <name>]
@@ -122,7 +126,7 @@ targets your current worktree and attaches your agent ID automatically.
 ### Repositories & Worktrees
 - `tempest repo list [--json]`
 - `tempest worktree list [--repo <id|name>] [--json]`
-- `tempest worktree create [name] [--repo <id|name>] [--branch <branch>] [--use-existing-branch] [--title <text>] [--from-pr <n|url>] [--from-issue <n|url|TEM-9>] [--place <auto|here|host>] [--agent <claude|codex|pi|antigravity>] [--prompt <text>] [--model <model>] [--effort <level>] [--plan-mode] [--focus] [--json]`
+- `tempest worktree create [name] [--repo <id|name>] [--branch <branch>] [--use-existing-branch] [--title <text>] [--from-pr <n|url>] [--from-issue <n|url|TEM-9>] [--place <auto|here|host>] [--agent <claude|codex|pi|antigravity>] [--prompt <text>] [--model <model>] [--effort <level>] [--plan-mode] [--focus] [--no-notify] [--json]`
   - `--repo` defaults to your current worktree's repository (or the sole repo).
   - `--title` is what the sidebar calls it, in place of the name: a few words saying what it is for.
   - `--from-pr` checks out a GitHub pull request into `tempest/pr-<n>` (name optional; skips the repository prepare script for safety).
@@ -134,9 +138,10 @@ targets your current worktree and attaches your agent ID automatically.
   - Give your worktree one once you know what the work is. From an agent's tab, a title the user chose themselves is kept.
 
 ### Agents
-- `tempest agent launch <claude|codex|pi|antigravity> [prompt] [--prompt <text>] [--prompt-file <path|->] [--worktree <id|name|path>] [--model <model>] [--effort <level>] [--plan-mode] [--label <name>] [--from <id>] [--no-header] [--focus] [--json]`
+- `tempest agent launch <claude|codex|pi|antigravity> [prompt] [--prompt <text>] [--prompt-file <path|->] [--worktree <id|name|path>] [--model <model>] [--effort <level>] [--plan-mode] [--label <name>] [--from <id>] [--no-header] [--focus] [--no-notify] [--json]`
   - Launches the agent in a new tab using Tempest's normal per-invocation hooks and keychain env vars.
   - Runs in a background tab without stealing UI focus unless `--focus` is set.
+  - Pass `--no-notify` to suppress turn-completion notifications (and Dock/Attention badge counts on completion) — useful for delegated helper sessions such as code reviews whose results you handle yourself. Permission prompts that need user input still notify.
   - `--model` and `--effort` map to each CLI's native flags (Claude `--model/--effort`, Codex `--model/-c model_reasoning_effort`, Pi `--model/--thinking`, Antigravity `--model/--effort`).
   - `--plan-mode` is Claude-only.
 - `tempest agent list [--worktree <id|name|path>] [--all] [--json]`
@@ -170,6 +175,12 @@ targets your current worktree and attaches your agent ID automatically.
   - Run a review when the user asks for one, or when Tempest's MCP instructions tell you to before a pull request. Do not run one unasked otherwise: whether agents review before pull requests is the user's setting (Settings → Agents → Change Review, `changeReview` in `config.json`). Where that setting offers them, the MCP tools `start_change_review` and `wait_for_change_review` run the same review without blocking for all of it.
 - `tempest review show <review-id> [--all] [--json]`
   - Shows an earlier review again; `--all` lists what it withheld.
+- `tempest review stats [--unredacted] [--json]`
+  - Summarizes local opt-in PR Review and Change Review statistics (redacted by default; opt in under Settings → Diagnostics → Review statistics).
+- `tempest review stats export [path] [--unredacted] [--json]`
+  - Writes a redacted JSON bundle and companion Markdown debrief you can share manually or inspect in a Tempest session to improve PR Review and Change Review.
+- `tempest review stats status [--json]` / `tempest review stats clear [--json]`
+  - Reports opt-in status and event counts, or clears the local statistics log.
 
 ### Multi-Agent Fan-Out Runs
 - `tempest run fan-out --prompt <text> --agent <agent[:model[:effort]]> --agent <...> [--prompt-file <path|->] [--base <trunk|head|branch>] [--name <name>] [--repo <id|name>] [--place <auto|here|host>] [--from <id>] [--no-header] [--json]`

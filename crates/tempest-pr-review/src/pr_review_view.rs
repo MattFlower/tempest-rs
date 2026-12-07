@@ -146,6 +146,10 @@ pub enum PrReviewEvent {
     OpenMermaid { title: String, diagram: String },
     /// Persist the opt-in background guide pre-build setting in `config.json`.
     SetGuidePrebuild(bool),
+    /// Persist the opt-in PR Review and Change Review statistics setting in `config.json`.
+    SetReviewTelemetryEnabled(bool),
+    /// Export a redacted PR Review & Change Review statistics bundle and reveal it.
+    ExportReviewStats,
     /// Which repositories are ignored and whether only recent pull
     /// requests are listed changed in the sidebar; to be saved.
     SetListScope { ignored_repos: Vec<String>, recent_only: bool },
@@ -374,8 +378,8 @@ pub struct PrReviewView {
     /// Local agent transcript history for this PR's worktree (collapsed by default).
     ai: AiContext,
     show_ai_context: bool,
-    /// Active `(pr_slug, file_path, started_at)` for local-only dwell telemetry.
-    dwell: Option<(String, String, Instant)>,
+    /// Active `(pr_slug, file_path, file_category, started_at)` for local-only dwell telemetry.
+    dwell: Option<(String, String, Option<String>, Instant)>,
     /// Pending `(file, line, side)` to scroll to once a target file finishes
     /// preparing (e.g. from move jump). With no side, the new side's line is
     /// preferred.
@@ -1028,16 +1032,23 @@ impl PrReviewView {
     }
 
     fn toggle_diff_scope(&mut self, cx: &mut Context<Self>) {
-        self.diff_scope = if self.diff_scope == Some(FileCategory::Implementation) {
+        let next = if self.diff_scope == Some(FileCategory::Implementation) {
             None
         } else {
             Some(FileCategory::Implementation)
         };
-        cx.notify();
+        self.set_diff_scope(next, cx);
     }
 
     fn set_diff_scope(&mut self, scope: Option<FileCategory>, cx: &mut Context<Self>) {
-        self.diff_scope = scope;
+        if self.diff_scope != scope {
+            self.diff_scope = scope;
+            let value = match scope {
+                Some(cat) => cat.label().to_ascii_lowercase(),
+                None => "all".to_owned(),
+            };
+            self.record_diff_option("scope", value, cx);
+        }
         cx.notify();
     }
 
@@ -1158,7 +1169,14 @@ impl PrReviewView {
         detail.local.as_ref().and_then(|l| l.worktree_path.clone())
     }
 
-    fn record_telemetry(&self, event: ReviewTelemetryEvent, cx: &mut Context<Self>) {
+    pub(super) fn review_telemetry_enabled(&self) -> bool {
+        self.config.review_telemetry_enabled()
+    }
+
+    pub(super) fn record_telemetry(&self, event: ReviewTelemetryEvent, cx: &mut Context<Self>) {
+        if !self.review_telemetry_enabled() {
+            return;
+        }
         let Some(paths) = self.paths.clone() else {
             return;
         };
@@ -1169,8 +1187,27 @@ impl PrReviewView {
             .detach();
     }
 
+    pub(super) fn record_diff_option(
+        &self,
+        option: &'static str,
+        value: impl Into<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(pr) = self.current_pr_slug() {
+            self.record_telemetry(
+                ReviewTelemetryEvent::DiffOptionToggled {
+                    pr,
+                    option: option.to_owned(),
+                    value: value.into(),
+                    ts_ms: now_ms(),
+                },
+                cx,
+            );
+        }
+    }
+
     fn flush_dwell(&mut self, cx: &mut Context<Self>) {
-        let Some((pr, path, started)) = self.dwell.take() else {
+        let Some((pr, path, file_category, started)) = self.dwell.take() else {
             return;
         };
         let elapsed = started.elapsed();
@@ -1182,6 +1219,7 @@ impl PrReviewView {
                 pr,
                 path,
                 duration_ms: elapsed.as_millis() as u64,
+                file_category,
                 ts_ms: now_ms(),
             },
             cx,
@@ -1201,7 +1239,12 @@ impl PrReviewView {
         let Some(file) = shown.files.get(shown.selected) else {
             return;
         };
-        self.dwell = Some((pr, file.path.clone(), Instant::now()));
+        let category = if self.signals.is_mechanical(shown.selected) {
+            Some("mechanical".to_owned())
+        } else {
+            self.signals.categories.get(shown.selected).map(|c| c.label().to_ascii_lowercase())
+        };
+        self.dwell = Some((pr, file.path.clone(), category, Instant::now()));
     }
 
     fn is_full_file_active(&self, selected: usize) -> bool {
@@ -1667,6 +1710,7 @@ impl PrReviewView {
         let top = self.diff_list.logical_scroll_top();
         let anchor = self.item_line_anchor(top.item_ix);
         self.side_by_side = !self.side_by_side;
+        self.record_diff_option("layout", if self.side_by_side { "split" } else { "unified" }, cx);
         self.thread_cache = None;
         self.ensure_thread_cache();
         self.reset_diff_list();
@@ -1694,7 +1738,9 @@ impl PrReviewView {
         let (owner, repo, number) = wanted.clone();
         let tools = self.tools.clone();
         let paths = self.paths.clone();
+        let telemetry_enabled = self.review_telemetry_enabled();
         let is_light = theme::is_light();
+        let diff_started = Instant::now();
         let need_load_state = !self.review_state_loaded
             || self
                 .review_state
@@ -1738,7 +1784,11 @@ impl PrReviewView {
                         raw_files.iter().map(review_state::digest_file).collect();
                     let signals = signals::analyze_diff(&raw_files);
                     let now = now_ms();
-                    if let Some(p) = &paths {
+                    if telemetry_enabled && let Some(p) = &paths {
+                        let mechanical_files =
+                            signals.mechanical.iter().filter(|m| m.is_some()).count();
+                        let pure_move_files =
+                            signals.moved_spans.iter().filter(|s| !s.is_empty()).count();
                         let _ = review_state::append_telemetry(
                             p,
                             &ReviewTelemetryEvent::PrOpened {
@@ -1747,6 +1797,10 @@ impl PrReviewView {
                                 file_count: raw_files.len(),
                                 logic_lines: signals.stats.logic_lines_to_read,
                                 total_lines: signals.stats.total_changed_lines,
+                                mechanical_files,
+                                pure_move_files,
+                                diff_load_ms: Some(diff_started.elapsed().as_millis() as u64),
+                                cached_guide_hit: Some(cached_guide.is_some()),
                                 ts_ms: now,
                             },
                         );
@@ -1971,6 +2025,7 @@ impl PrReviewView {
 
     fn toggle_ai_context(&mut self, cx: &mut Context<Self>) {
         self.show_ai_context = !self.show_ai_context;
+        self.record_diff_option("ai_context", if self.show_ai_context { "on" } else { "off" }, cx);
         if self.show_ai_context {
             self.load_selected_ai_context(cx);
         }
@@ -2065,6 +2120,7 @@ impl PrReviewView {
 
     fn toggle_fold_moves(&mut self, cx: &mut Context<Self>) {
         self.fold_moves = !self.fold_moves;
+        self.record_diff_option("fold_moves", if self.fold_moves { "on" } else { "off" }, cx);
         self.thread_cache = None;
         self.reset_diff_list();
         cx.notify();
@@ -2073,6 +2129,11 @@ impl PrReviewView {
     /// Show Markdown files rendered, or as text again.
     fn toggle_rendered_markdown(&mut self, cx: &mut Context<Self>) {
         self.rendered_markdown = !self.rendered_markdown;
+        self.record_diff_option(
+            "rendered_markdown",
+            if self.rendered_markdown { "on" } else { "off" },
+            cx,
+        );
         self.ensure_markdown_diff(cx);
         cx.notify();
     }
@@ -2438,9 +2499,11 @@ impl PrReviewView {
             && existing.prepared.is_light == theme::is_light()
         {
             let next_full = !existing.full_file;
+            self.record_diff_option("full_context", if next_full { "on" } else { "off" }, cx);
             self.rebuild_file_context(selected, next_full, None, cx);
             return;
         }
+        self.record_diff_option("full_context", "on", cx);
         self.ensure_file_context(selected, true, true, cx);
     }
 
@@ -2710,7 +2773,16 @@ impl PrReviewView {
             return;
         }
         let pr = self.current_pr_slug().unwrap_or_else(|| "general".to_owned());
-        self.record_telemetry(ReviewTelemetryEvent::FeedbackNote { pr, note, ts_ms: now_ms() }, cx);
+        // Manual notes are written deliberately by the user even if automatic
+        // statistics gathering is off.
+        if let Some(paths) = self.paths.clone() {
+            let event = ReviewTelemetryEvent::FeedbackNote { pr, note, ts_ms: now_ms() };
+            cx.background_executor()
+                .spawn(async move {
+                    let _ = review_state::append_telemetry(&paths, &event);
+                })
+                .detach();
+        }
         let input = self.feedback_note.clone();
         let _ = self.window.update(cx, |_, window, cx| {
             input.update(cx, |state, cx| state.set_value("", window, cx));
@@ -3133,8 +3205,21 @@ impl PrReviewView {
 
     fn toggle_resolved(&mut self, thread_id: String, item: usize, cx: &mut Context<Self>) {
         let expanded = Rc::make_mut(&mut self.expanded_resolved);
-        if !expanded.remove(&thread_id) {
+        let now_expanded = if !expanded.remove(&thread_id) {
             expanded.insert(thread_id);
+            true
+        } else {
+            false
+        };
+        if let Some(pr) = self.current_pr_slug() {
+            self.record_telemetry(
+                ReviewTelemetryEvent::ThreadResolvedToggled {
+                    pr,
+                    resolved: !now_expanded,
+                    ts_ms: now_ms(),
+                },
+                cx,
+            );
         }
         self.remeasure_diff_item(item);
         cx.notify();
@@ -3221,18 +3306,19 @@ impl PrReviewView {
         let submitted_body = body.clone();
         let (owner, repo, number) = wanted.clone();
         let tools = self.tools.clone();
-        let (label, done, post) = match target {
+        let (label, done, comment_kind, post) = match target {
             InlineComposer::NewLine { path, side, line, commit_id } => {
                 if !review::is_commit_oid(&commit_id) {
                     return self.show_toast("Missing the commit to comment on.", true, cx);
                 }
                 let comment = NewLineComment { commit_id, path, line, side, body };
-                ("Posting comment…", "Comment posted", Post::Line(comment))
+                ("Posting comment…", "Comment posted", "inline", Post::Line(comment))
             }
             InlineComposer::Reply { comment_id, .. } => {
-                ("Posting reply…", "Reply posted", Post::Reply { comment_id, body })
+                ("Posting reply…", "Reply posted", "reply", Post::Reply { comment_id, body })
             }
         };
+        let pr_slug = format!("{owner}/{repo}#{number}");
         self.busy = Some(label);
         cx.spawn(async move |this, cx| {
             let outcome = cx
@@ -3251,6 +3337,15 @@ impl PrReviewView {
             let _ = this.update(cx, |this, cx| {
                 this.busy = None;
                 let still_selected = this.selected.as_ref() == Some(&wanted);
+                this.record_telemetry(
+                    ReviewTelemetryEvent::CommentPosted {
+                        pr: pr_slug,
+                        comment_kind: comment_kind.to_owned(),
+                        succeeded: outcome.is_ok(),
+                        ts_ms: now_ms(),
+                    },
+                    cx,
+                );
                 match outcome {
                     Ok(()) => {
                         if still_selected {
@@ -3440,12 +3535,37 @@ impl PrReviewView {
             return;
         }
         let head_oid = self.current_head_oid();
+        let pending_count = pending.len();
+        let has_body = !body.trim().is_empty();
+        let event_name = match event {
+            ReviewEvent::Approve => "approve",
+            ReviewEvent::RequestChanges => "request_changes",
+            ReviewEvent::Comment => "comment",
+        };
+        let telemetry_enabled = self.review_telemetry_enabled();
+        let telemetry_paths = self.paths.clone();
         let pending_ids: HashSet<String> = pending.iter().map(|c| c.id.clone()).collect();
         let clear = Some(ClearWhenDone::Review { body: body.clone(), pending_ids });
         self.act("Submitting the review…", done, clear, cx, move |tools, owner, repo, number| {
-            review::submit_batched_review(
+            let started = Instant::now();
+            let result = review::submit_batched_review(
                 tools, owner, repo, number, &head_oid, event, &body, &pending,
-            )
+            );
+            if telemetry_enabled && let Some(paths) = &telemetry_paths {
+                let _ = review_state::append_telemetry(
+                    paths,
+                    &ReviewTelemetryEvent::ReviewSubmitted {
+                        pr: format!("{owner}/{repo}#{number}"),
+                        event: event_name.to_owned(),
+                        pending_comments: pending_count,
+                        has_body,
+                        duration_ms: started.elapsed().as_millis() as u64,
+                        succeeded: result.is_ok(),
+                        ts_ms: now_ms(),
+                    },
+                );
+            }
+            result
         });
     }
 
@@ -5639,6 +5759,7 @@ impl PrReviewView {
                 )
                 .child(self.render_review_actions(detail, "review-bar", true, cx))
         });
+        let stats_enabled = self.review_telemetry_enabled();
         let feedback_bar = self.feedback_open.then(|| {
             div()
                 .flex_none()
@@ -5650,6 +5771,37 @@ impl PrReviewView {
                 .flex()
                 .items_center()
                 .gap_2()
+                .when(!stats_enabled, |bar| {
+                    bar.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .px_2()
+                            .py_0p5()
+                            .rounded_sm()
+                            .bg(theme::surface0())
+                            .text_size(px(11.))
+                            .text_color(theme::subtext())
+                            .child("Automatic stats off (opt-in)")
+                            .child(
+                                Button::new("review-beta-opt-in")
+                                    .xsmall()
+                                    .primary()
+                                    .label("Enable")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.config.set_review_telemetry_enabled(true);
+                                        cx.emit(PrReviewEvent::SetReviewTelemetryEnabled(true));
+                                        this.show_toast(
+                                            "Review statistics enabled locally (opt-in)",
+                                            false,
+                                            cx,
+                                        );
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                })
                 .child(
                     div()
                         .flex_1()
@@ -5670,9 +5822,20 @@ impl PrReviewView {
                         "review-beta-copy",
                         IconName::Copy,
                         Some("Copy Redacted Debrief"),
-                        "Copy a debrief of this review with names and paths removed",
+                        "Copy a debrief of PR Review and Change Review stats with names and paths removed",
                     )
                     .on_click(cx.listener(|this, _, _, cx| this.copy_beta_debrief(true, cx))),
+                )
+                .child(
+                    chrome::tool_button(
+                        "review-beta-export",
+                        IconName::FolderOpen,
+                        Some("Export Stats"),
+                        "Save a redacted JSON + Markdown statistics bundle to share or use in a Tempest session",
+                    )
+                    .on_click(cx.listener(|_, _, _, cx| {
+                        cx.emit(PrReviewEvent::ExportReviewStats);
+                    })),
                 )
         });
         let checks_summary = review::summarize_checks(&detail.checks);

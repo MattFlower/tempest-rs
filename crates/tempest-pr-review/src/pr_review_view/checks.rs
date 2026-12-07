@@ -20,7 +20,8 @@ use gpui_kit::{
     AnyElement, Context, Entity, Focusable, Hsla, PromptLevel, SharedString, Task, Window, div, px,
 };
 use tempest_core::pr::checks::{self, CheckLog, safe_http_url};
-use tempest_core::pr::review::{Check, CheckState, Detail};
+use tempest_core::pr::review::{self, Check, CheckState, Detail};
+use tempest_core::pr::review_state::ReviewTelemetryEvent;
 use tempest_core::pr::watch::Watch;
 use tempest_core::time::now_ms;
 use tempest_core::types::PaneTabKind;
@@ -498,6 +499,19 @@ impl PrReviewView {
         self.checks_bar_open = true;
         cx.emit(PrReviewEvent::SyncCheckContext);
         if let Some(Ok(detail)) = &self.detail {
+            let summary = review::summarize_checks(&detail.checks);
+            let pr = format!("{}/{}#{}", detail.owner, detail.repo, detail.number);
+            self.record_telemetry(
+                ReviewTelemetryEvent::ChecksPanelOpened {
+                    pr,
+                    total: summary.total,
+                    failing: summary.failing,
+                    pending: summary.pending,
+                    passing: summary.passing,
+                    ts_ms: now_ms(),
+                },
+                cx,
+            );
             // If a failing check was already selected and its load was cancelled on
             // close (`Idle`), restart fetching it automatically on reopen.
             if let Some(sel_key) = self.checks.selected_key.clone() {
@@ -855,6 +869,26 @@ impl PrReviewView {
         if let Some(c) = &mut self.checks.composer {
             c.submitting = true;
         }
+        let check_count = check_run_keys.len();
+        let mode = match &composer.scope {
+            CheckSendScope::Single { .. } => "single",
+            CheckSendScope::AllFailed { .. } => "all_failed",
+        };
+        let target_kind = match &composer.target {
+            CheckAgentTarget::Running(_) => "existing_agent",
+            CheckAgentTarget::New(_) => "new_agent",
+        };
+        let pr_slug = format!("{}/{}#{}", detail.owner, detail.repo, detail.number);
+        self.record_telemetry(
+            ReviewTelemetryEvent::CheckFixSent {
+                pr: pr_slug,
+                check_count,
+                mode: mode.to_owned(),
+                target_kind: target_kind.to_owned(),
+                ts_ms: now_ms(),
+            },
+            cx,
+        );
         // Keep the composer open until `AppView` confirms delivery for this exact
         // `(submission_id, draft_rev)` so edits are never lost on failure and a
         // delayed completion never clears a newer draft.
@@ -923,6 +957,15 @@ impl PrReviewView {
                     .filter(|c| c.state == CheckState::Failure)
                     .cloned()
                     .collect();
+                let pr_slug = format!("{owner}/{repo}#{number}");
+                this.record_telemetry(
+                    ReviewTelemetryEvent::ChecksRerunRequested {
+                        pr: pr_slug,
+                        run_count: run_ids.len(),
+                        ts_ms: now_ms(),
+                    },
+                    cx,
+                );
                 cx.emit(PrReviewEvent::RerunFailedChecks {
                     owner,
                     repo,

@@ -2858,6 +2858,7 @@ mod tests {
                         seen_turn: 0,
                         instance: None,
                         created_ms: 1,
+                        notify_on_complete: true,
                     },
                 );
                 core.hosted.insert(
@@ -2874,6 +2875,7 @@ mod tests {
                         seen_turn: 0,
                         instance: None,
                         created_ms: 2,
+                        notify_on_complete: true,
                     },
                 );
                 (wt_a, wt_b)

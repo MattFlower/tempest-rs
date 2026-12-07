@@ -2324,6 +2324,7 @@ mod tests {
                         instance: None,
                         created_ms: 0,
                         pid: None,
+                        notify_on_complete: true,
                     },
                 );
                 core.hosted.insert(
@@ -2340,6 +2341,7 @@ mod tests {
                         instance: None,
                         created_ms: 0,
                         pid: None,
+                        notify_on_complete: true,
                     },
                 );
                 cx.notify();
@@ -2474,6 +2476,7 @@ mod tests {
                         instance: None,
                         created_ms: 0,
                         pid: None,
+                        notify_on_complete: true,
                     },
                 );
             });
@@ -2557,6 +2560,7 @@ mod tests {
                         instance: None,
                         created_ms: 0,
                         pid: None,
+                        notify_on_complete: true,
                     },
                 );
                 // Running there is reason enough not to delete it.
@@ -2642,6 +2646,7 @@ mod tests {
                         instance: None,
                         created_ms: 0,
                         pid: None,
+                        notify_on_complete: true,
                     },
                 );
             });
@@ -2701,6 +2706,7 @@ mod tests {
                         instance: None,
                         created_ms: 0,
                         pid: None,
+                        notify_on_complete: true,
                     },
                 );
             });
@@ -3288,6 +3294,7 @@ mod tests {
                         instance: None,
                         created_ms: 0,
                         pid: None,
+                        notify_on_complete: true,
                     },
                 );
             });

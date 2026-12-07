@@ -61,7 +61,9 @@ use std::time::Duration;
 use tempest_core::agents::terminal_context_env;
 
 use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::InputEvent;
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::{
     AnyElement, AnyWindowHandle, App, Bounds, Context, CursorStyle, DisplayId, DragMoveEvent,
@@ -70,7 +72,7 @@ use gpui_kit::{
     WindowOptions, anchored, canvas, deferred, div, point, prelude::*, px, relative, size,
 };
 use tempest_core::commands::{CHORD_TIMEOUT_MS, KeyOutcome};
-use tempest_core::config::{PathResolver, Paths};
+use tempest_core::config::{PathResolver, Paths, WorktreeOrder};
 use tempest_core::pane::{EditorType, Pane, PaneNode, PaneTab, default_worktree_tab};
 use tempest_core::scrollback_store::{ScrollbackRecord, ScrollbackStore};
 use tempest_core::session_state::{SessionStateStore, WindowFrameState};
@@ -158,6 +160,7 @@ pub(crate) const AVAILABLE_COMMANDS: &[&str] = &[
     "run-script",
     "palette.recent-files",
     "open-settings",
+    "review-stats.export",
     "run-pane.toggle",
     "find-in-files",
     "replace-in-files",
@@ -2119,6 +2122,7 @@ impl AppView {
             "change-review.open" => self.toggle_change_reviews(window, cx),
             "change-review.run" => self.review_changes(window, cx),
             "change-review.show-last" => self.show_last_change_review(window, cx),
+            "review-stats.export" => self.export_review_stats(cx),
             "session-manager" => self.toggle_session_manager(window, cx),
             "scheduled-work" => self.toggle_scheduled_work(window, cx),
             "claude-cloud" => self.toggle_claude_cloud(window, cx),
@@ -3640,6 +3644,7 @@ impl AppView {
                             core.repos.push(repo.clone());
                         }
                         core.worktrees.insert(repo.id, worktrees);
+                        core.refresh_sidebar_info(cx);
                         cx.notify();
                     });
                     cx.notify();
@@ -4012,10 +4017,56 @@ impl AppView {
             .flex()
             .flex_col()
             .gap_0p5();
-        let (loaded, repos, worktrees_map) = {
+        let (loaded, repos, worktrees_map, worktree_order) = {
             let core = self.core.read(cx);
-            (core.manager.is_some(), core.repos.clone(), core.worktrees.clone())
+            (
+                core.manager.is_some(),
+                core.repos.clone(),
+                core.worktrees.clone(),
+                core.worktree_order(),
+            )
         };
+        let manual_order = worktree_order == WorktreeOrder::Manual;
+        let view = cx.entity().downgrade();
+        list = list.child(
+            div()
+                .px_2()
+                .h(px(22.))
+                .flex()
+                .items_center()
+                .text_size(px(10.))
+                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                .text_color(theme::overlay())
+                .child(div().flex_1().child("WORKTREES"))
+                .child(
+                    div().debug_selector(|| "sidebar-worktree-order".to_owned()).child(
+                        Button::new("sidebar-worktree-order")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::ArrowUpDown)
+                            .label(worktree_order.label())
+                            .tooltip(format!("Order worktrees: {}", worktree_order.label()))
+                            .dropdown_menu(move |mut menu, _, _| {
+                                for choice in WorktreeOrder::ALL {
+                                    let view = view.clone();
+                                    menu = menu.item(
+                                        PopupMenuItem::new(choice.label())
+                                            .checked(choice == worktree_order)
+                                            .on_click(move |_, window, cx| {
+                                                let view = view.clone();
+                                                window.defer(cx, move |_, cx| {
+                                                    let _ = view.update(cx, |this, cx| {
+                                                        this.set_worktree_order(choice, cx);
+                                                    });
+                                                });
+                                            }),
+                                    );
+                                }
+                                menu
+                            }),
+                    ),
+                ),
+        );
         if !loaded {
             list = list.child(div().p_2().text_color(theme::overlay()).child("Loading…"));
         } else if repos.is_empty() {
@@ -4141,14 +4192,11 @@ impl AppView {
             if !repo.is_expanded {
                 continue;
             }
-            // Those put out of the way are under a line of their own,
-            // which opens to show them.
-            let (hidden, shown): (Vec<&Worktree>, Vec<&Worktree>) =
+            // Partition local worktrees into visible and hidden, then order the
+            // visible local worktrees together with linked SSH host worktrees
+            // under the same repository heading.
+            let (local_hidden, local_shown): (Vec<&Worktree>, Vec<&Worktree>) =
                 worktrees.iter().partition(|worktree| self.is_worktree_hidden(&worktree.path, cx));
-            for worktree in shown {
-                list = list.child(self.render_worktree_row(worktree, cx));
-            }
-            // The same project's worktrees on other machines, with its own.
             let on_hosts: Vec<_> = {
                 let kept = &self.core.read(cx).host_folders;
                 kept.repos_linked_to(&repo.path)
@@ -4156,9 +4204,51 @@ impl AppView {
                     .cloned()
                     .collect()
             };
-            for folder in &on_hosts {
-                list = list.child(self.render_host_folder(folder, true, px(26.), cx));
+            let mut visible_items: Vec<(String, SidebarWorktreeItem)> =
+                Vec::with_capacity(local_shown.len() + on_hosts.len());
+            for worktree in local_shown {
+                visible_items
+                    .push((worktree.path.clone(), SidebarWorktreeItem::Local(worktree.clone())));
             }
+            for folder in on_hosts {
+                visible_items.push((folder.worktree_path(), SidebarWorktreeItem::Host(folder)));
+            }
+            let ordered_visible: Vec<SidebarWorktreeItem> = {
+                let core = self.core.read(cx);
+                core.ordered_worktree_items_for(&repo.path, &visible_items, |(path, _)| {
+                    path.as_str()
+                })
+                .into_iter()
+                .map(|(_, item)| item.clone())
+                .collect()
+            };
+            for item in &ordered_visible {
+                match item {
+                    SidebarWorktreeItem::Local(worktree) => {
+                        list = list.child(self.render_worktree_row(
+                            worktree,
+                            &repo.path,
+                            manual_order,
+                            cx,
+                        ));
+                    }
+                    SidebarWorktreeItem::Host(folder) => {
+                        list = list.child(self.render_host_folder(
+                            folder,
+                            true,
+                            px(26.),
+                            Some(&repo.path),
+                            manual_order,
+                            cx,
+                        ));
+                    }
+                }
+            }
+            let hidden: Vec<Worktree> = {
+                let raw_hidden: Vec<Worktree> = local_hidden.into_iter().cloned().collect();
+                let core = self.core.read(cx);
+                core.ordered_worktrees_for(&repo.path, &raw_hidden).into_iter().cloned().collect()
+            };
             if hidden.is_empty() {
                 continue;
             }
@@ -4195,9 +4285,13 @@ impl AppView {
                     .child(format!("Hidden  {}", hidden.len())),
             );
             if open {
-                for worktree in hidden {
-                    list = list
-                        .child(div().opacity(0.6).child(self.render_worktree_row(worktree, cx)));
+                for worktree in &hidden {
+                    list = list.child(div().opacity(0.6).child(self.render_worktree_row(
+                        worktree,
+                        &repo.path,
+                        manual_order,
+                        cx,
+                    )));
                 }
             }
         }
@@ -4223,10 +4317,100 @@ impl AppView {
         cx.notify();
     }
 
+    /// Change how worktrees under each repository are ordered in the sidebar.
+    pub(super) fn set_worktree_order(&mut self, order: WorktreeOrder, cx: &mut Context<Self>) {
+        self.change_config(|config| config.worktree_order = Some(order), cx);
+    }
+
+    /// Reorder a dragged worktree (local or SSH host) inside its repository
+    /// group when manual ordering is active.
+    pub(super) fn reorder_worktree(
+        &mut self,
+        group_key: &str,
+        dragged_path: &str,
+        target_path: &str,
+        place_after: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let moved = self.core.update(cx, |core, cx| {
+            core.reorder_worktree(group_key, dragged_path, target_path, place_after, cx)
+        });
+        if moved {
+            cx.notify();
+        }
+        moved
+    }
+
+    /// Top or bottom half of a worktree row while a worktree drag is active:
+    /// accepts only another worktree from the same repository group and
+    /// visibility section, and draws an insertion bar along the edge where it
+    /// will land.
+    pub(super) fn worktree_drop_zone(
+        &self,
+        selector_key: &str,
+        group_key: &str,
+        worktree_path: &str,
+        place_after: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::Div {
+        let selector_id = selector_key.to_owned();
+        let can_core = self.core.clone();
+        let can_group = group_key.to_owned();
+        let can_path = worktree_path.to_owned();
+        let drop_group = group_key.to_owned();
+        let drop_path = worktree_path.to_owned();
+        div()
+            .debug_selector(move || {
+                format!(
+                    "worktree-drop-{}-{selector_id}",
+                    if place_after { "after" } else { "before" }
+                )
+            })
+            .absolute()
+            .left_0()
+            .right_0()
+            .h(relative(0.5))
+            .map(|zone| if place_after { zone.bottom_0() } else { zone.top_0() })
+            .can_drop(move |dragged, _, cx| {
+                dragged.downcast_ref::<DraggedWorktree>().is_some_and(|d| {
+                    if d.group_key != can_group || d.worktree_path == can_path {
+                        return false;
+                    }
+                    let core = can_core.read(cx);
+                    core.is_worktree_hidden(&d.worktree_path) == core.is_worktree_hidden(&can_path)
+                })
+            })
+            .drag_over::<DraggedWorktree>(move |style, _, _, _| {
+                if place_after {
+                    style.border_b_2().border_color(theme::blue())
+                } else {
+                    style.border_t_2().border_color(theme::blue())
+                }
+            })
+            .on_drop(cx.listener(move |this, dragged: &DraggedWorktree, _, cx| {
+                cx.stop_propagation();
+                if dragged.group_key == drop_group {
+                    this.reorder_worktree(
+                        &dragged.group_key,
+                        &dragged.worktree_path,
+                        &drop_path,
+                        place_after,
+                        cx,
+                    );
+                }
+            }))
+    }
+
     /// A worktree under its repository: a dot for how its agents are
     /// doing, its title (or failing one its name) and what has changed, and
     /// under them its branch.
-    fn render_worktree_row(&self, worktree: &Worktree, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_worktree_row(
+        &self,
+        worktree: &Worktree,
+        group_key: &str,
+        manual_order: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let selected = self.selected.as_deref() == Some(worktree.path.as_str());
         let (info, activity, linked_issue, open_in_other_window, moved_to_host) = {
             let core = self.core.read(cx);
@@ -4306,6 +4490,33 @@ impl AppView {
                         worktree: worktree.clone(),
                     });
                     cx.notify();
+                })
+            })
+            .when(manual_order, |row| {
+                let dragged = DraggedWorktree {
+                    group_key: group_key.to_owned(),
+                    worktree_path: worktree.path.clone(),
+                    label: worktree.label().to_owned(),
+                };
+                row.on_drag(dragged, |dragged, _, _, cx| {
+                    let label = dragged.label.clone();
+                    cx.new(|_| crate::terminal_view::DraggedFileLabel(label))
+                })
+                .when(cx.has_active_drag(), |row| {
+                    row.child(self.worktree_drop_zone(
+                        &worktree.id,
+                        group_key,
+                        &worktree.path,
+                        false,
+                        cx,
+                    ))
+                    .child(self.worktree_drop_zone(
+                        &worktree.id,
+                        group_key,
+                        &worktree.path,
+                        true,
+                        cx,
+                    ))
                 })
             })
             .child(dot)
@@ -5197,6 +5408,23 @@ struct DraggedTab {
     label: String,
 }
 
+/// A worktree row (local or SSH host) being dragged to reorder it inside its
+/// repository group.
+#[derive(Clone, Debug)]
+pub(super) struct DraggedWorktree {
+    pub(super) group_key: String,
+    pub(super) worktree_path: String,
+    pub(super) label: String,
+}
+
+/// One visible worktree row under a local repository heading: either a local
+/// checkout or a linked SSH host worktree.
+#[derive(Clone)]
+enum SidebarWorktreeItem {
+    Local(Worktree),
+    Host(tempest_core::hosts::HostFolder),
+}
+
 /// An edge that can be dragged to resize what it bounds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Edge {
@@ -5757,5 +5985,628 @@ mod tests {
             app.split_with_tab(&dragged, &first, false, window, cx)
         });
         assert_eq!(layout(cx), [vec![Shell, KeymapHelp], vec![HistoryViewer]]);
+    }
+
+    #[gpui_kit::test]
+    fn worktrees_can_be_ordered_by_creation_date_last_modified_or_manual(cx: &mut TestAppContext) {
+        use super::test_support::{add_second_worktree, app_on_repo, eventually};
+        let (scratch, view, cx) = app_on_repo(cx);
+        let default_wt = scratch.worktree.clone();
+        std::thread::sleep(Duration::from_millis(25));
+        let alpha = add_second_worktree(&scratch, "alpha", &view, cx);
+        std::thread::sleep(Duration::from_millis(25));
+        let beta = add_second_worktree(&scratch, "beta", &view, cx);
+
+        let id_of = |path: &str, cx: &mut gpui_kit::VisualTestContext| -> String {
+            view.read_with(cx, |app, cx| {
+                app.core
+                    .read(cx)
+                    .worktrees
+                    .values()
+                    .flatten()
+                    .find(|w| w.path == path)
+                    .expect("worktree listed")
+                    .id
+                    .clone()
+            })
+        };
+        let visual_order = |paths: &[&str], cx: &mut gpui_kit::VisualTestContext| -> Vec<String> {
+            let mut entries: Vec<(f32, String)> = paths
+                .iter()
+                .map(|path| {
+                    let id = id_of(path, cx);
+                    let selector: &'static str = format!("worktree-{id}").leak();
+                    let y =
+                        f32::from(cx.debug_bounds(selector).expect("worktree row drawn").origin.y);
+                    (y, (*path).to_owned())
+                })
+                .collect();
+            entries.sort_by(|a, b| a.0.total_cmp(&b.0));
+            entries.into_iter().map(|(_, path)| path).collect()
+        };
+
+        // Wait until all three worktrees have timestamps populated off the main thread.
+        eventually(cx, "sidebar timestamps populated", |cx| {
+            view.read_with(cx, |app, cx| {
+                let info = &app.core.read(cx).sidebar_info;
+                [&default_wt, &alpha, &beta].iter().all(|p| {
+                    info.get(*p).is_some_and(|i| {
+                        i.created_at_ms.is_some() && i.last_modified_at_ms.is_some()
+                    })
+                })
+            })
+        });
+
+        // Order by creation date: newest created first (beta -> alpha -> default).
+        view.update(cx, |app, cx| app.set_worktree_order(WorktreeOrder::Created, cx));
+        cx.run_until_parked();
+        assert_eq!(
+            visual_order(&[&default_wt, &alpha, &beta], cx),
+            vec![beta.clone(), alpha.clone(), default_wt.clone()]
+        );
+
+        // Wait briefly, edit a file inside alpha, then switch to Last modified.
+        std::thread::sleep(Duration::from_millis(30));
+        std::fs::write(std::path::Path::new(&alpha).join("notes.txt"), "edited in alpha\n")
+            .unwrap();
+        let before_beta_mtime = view.read_with(cx, |app, cx| {
+            app.core.read(cx).sidebar_info.get(&beta).and_then(|i| i.last_modified_at_ms).unwrap()
+        });
+        view.update(cx, |app, cx| app.set_worktree_order(WorktreeOrder::LastModified, cx));
+        eventually(cx, "alpha last_modified_at_ms updated after file edit", |cx| {
+            view.read_with(cx, |app, cx| {
+                app.core
+                    .read(cx)
+                    .sidebar_info
+                    .get(&alpha)
+                    .and_then(|i| i.last_modified_at_ms)
+                    .is_some_and(|t| t > before_beta_mtime)
+            })
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            visual_order(&[&default_wt, &alpha, &beta], cx)[0],
+            alpha,
+            "editing a file in alpha should move it to the top in Last modified order"
+        );
+
+        // Verify config.json persists worktreeOrder.
+        eventually(cx, "worktreeOrder persisted to config.json", |_| {
+            tempest_core::config::AppConfig::load(&Paths::new(&scratch.config)).worktree_order
+                == Some(WorktreeOrder::LastModified)
+        });
+    }
+
+    #[gpui_kit::test]
+    fn manual_order_supports_drag_drop_reordering_and_disables_it_in_auto_modes(
+        cx: &mut TestAppContext,
+    ) {
+        use super::test_support::{add_second_worktree, app_on_repo, eventually};
+        let (scratch, view, cx) = app_on_repo(cx);
+        let default_wt = scratch.worktree.clone();
+        let alpha = add_second_worktree(&scratch, "alpha", &view, cx);
+        let beta = add_second_worktree(&scratch, "beta", &view, cx);
+        cx.run_until_parked();
+
+        let id_of = |path: &str, cx: &mut gpui_kit::VisualTestContext| -> String {
+            view.read_with(cx, |app, cx| {
+                app.core
+                    .read(cx)
+                    .worktrees
+                    .values()
+                    .flatten()
+                    .find(|w| w.path == path)
+                    .expect("worktree listed")
+                    .id
+                    .clone()
+            })
+        };
+        let row_bounds = |path: &str, cx: &mut gpui_kit::VisualTestContext| -> Bounds<Pixels> {
+            let id = id_of(path, cx);
+            let selector: &'static str = format!("worktree-{id}").leak();
+            cx.debug_bounds(selector).expect("worktree row drawn")
+        };
+        let visual_order = |cx: &mut gpui_kit::VisualTestContext| -> Vec<String> {
+            let mut entries: Vec<(f32, String)> = [&default_wt, &alpha, &beta]
+                .iter()
+                .map(|path| (f32::from(row_bounds(path, cx).origin.y), (*path).clone()))
+                .collect();
+            entries.sort_by(|a, b| a.0.total_cmp(&b.0));
+            entries.into_iter().map(|(_, path)| path).collect()
+        };
+
+        // Default mode is Manual; drop zones are not mounted while idle.
+        view.read_with(cx, |app, cx| {
+            assert_eq!(app.core.read(cx).worktree_order(), WorktreeOrder::Manual);
+        });
+        assert_eq!(visual_order(cx), vec![default_wt.clone(), alpha.clone(), beta.clone()]);
+        let default_id = id_of(&default_wt, cx);
+        let before_default_sel: &'static str = format!("worktree-drop-before-{default_id}").leak();
+        assert!(cx.debug_bounds(before_default_sel).is_none());
+
+        // Drag beta onto the top half of default -> [beta, default, alpha].
+        let beta_center = row_bounds(&beta, cx).center();
+        let default_box = row_bounds(&default_wt, cx);
+        let default_top = point(
+            default_box.origin.x + default_box.size.width * 0.5,
+            default_box.origin.y + default_box.size.height * 0.25,
+        );
+        cx.simulate_mouse_down(beta_center, MouseButton::Left, gpui_kit::Modifiers::default());
+        cx.simulate_mouse_move(
+            default_top,
+            Some(MouseButton::Left),
+            gpui_kit::Modifiers::default(),
+        );
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds(before_default_sel).is_some(),
+            "drop zones appear during manual drag"
+        );
+        cx.simulate_mouse_up(default_top, MouseButton::Left, gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds(before_default_sel).is_none());
+        assert_eq!(visual_order(cx), vec![beta.clone(), default_wt.clone(), alpha.clone()]);
+
+        // Drag beta onto the bottom half of alpha -> [default, alpha, beta].
+        let beta_center = row_bounds(&beta, cx).center();
+        let alpha_box = row_bounds(&alpha, cx);
+        let alpha_bottom = point(
+            alpha_box.origin.x + alpha_box.size.width * 0.5,
+            alpha_box.origin.y + alpha_box.size.height * 0.75,
+        );
+        cx.simulate_mouse_down(beta_center, MouseButton::Left, gpui_kit::Modifiers::default());
+        cx.simulate_mouse_move(
+            alpha_bottom,
+            Some(MouseButton::Left),
+            gpui_kit::Modifiers::default(),
+        );
+        cx.run_until_parked();
+        cx.simulate_mouse_up(alpha_bottom, MouseButton::Left, gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(visual_order(cx), vec![default_wt.clone(), alpha.clone(), beta.clone()]);
+
+        // Drag alpha before default -> [alpha, default, beta], and verify persistence.
+        let alpha_center = row_bounds(&alpha, cx).center();
+        let default_box = row_bounds(&default_wt, cx);
+        let default_top = point(
+            default_box.origin.x + default_box.size.width * 0.5,
+            default_box.origin.y + default_box.size.height * 0.25,
+        );
+        cx.simulate_mouse_down(alpha_center, MouseButton::Left, gpui_kit::Modifiers::default());
+        cx.simulate_mouse_move(
+            default_top,
+            Some(MouseButton::Left),
+            gpui_kit::Modifiers::default(),
+        );
+        cx.run_until_parked();
+        cx.simulate_mouse_up(default_top, MouseButton::Left, gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(visual_order(cx), vec![alpha.clone(), default_wt.clone(), beta.clone()]);
+
+        // Advance past the save debounce and verify manual order persists in session-state.json.
+        cx.executor().advance_clock(SAVE_DELAY + Duration::from_millis(50));
+        eventually(cx, "manual worktree order saved to session-state.json", |_| {
+            let mut store = SessionStateStore::new(&Paths::new(&scratch.config));
+            store.load();
+            store.worktree_order(&default_wt) == [alpha.clone(), default_wt.clone(), beta.clone()]
+        });
+
+        // Switch to Created: drag-and-drop is disabled (no drop zones, dragging does nothing).
+        view.update(cx, |app, cx| app.set_worktree_order(WorktreeOrder::Created, cx));
+        cx.run_until_parked();
+        let order_in_created = visual_order(cx);
+        let first_center = row_bounds(&order_in_created[0], cx).center();
+        let last_box = row_bounds(&order_in_created[2], cx);
+        let last_bottom = point(
+            last_box.origin.x + last_box.size.width * 0.5,
+            last_box.origin.y + last_box.size.height * 0.75,
+        );
+        cx.simulate_mouse_down(first_center, MouseButton::Left, gpui_kit::Modifiers::default());
+        cx.simulate_mouse_move(
+            last_bottom,
+            Some(MouseButton::Left),
+            gpui_kit::Modifiers::default(),
+        );
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds(before_default_sel).is_none(),
+            "drop zones must not appear outside Manual mode"
+        );
+        cx.simulate_mouse_up(last_bottom, MouseButton::Left, gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(visual_order(cx), order_in_created);
+
+        // Switching back to Manual restores the saved manual order untouched.
+        view.update(cx, |app, cx| app.set_worktree_order(WorktreeOrder::Manual, cx));
+        cx.run_until_parked();
+        assert_eq!(visual_order(cx), vec![alpha.clone(), default_wt.clone(), beta.clone()]);
+
+        // Cross-repo / mismatched-repo reorder calls are rejected.
+        let moved = view
+            .update(cx, |app, cx| app.reorder_worktree("/other/repo", &alpha, &beta, false, cx));
+        assert!(!moved);
+        let moved_wrong_mode = view.update(cx, |app, cx| {
+            app.set_worktree_order(WorktreeOrder::LastModified, cx);
+            app.reorder_worktree(&default_wt, &beta, &alpha, false, cx)
+        });
+        assert!(!moved_wrong_mode);
+    }
+
+    #[gpui_kit::test]
+    fn worktree_ordering_and_manual_order_sync_across_windows(cx: &mut TestAppContext) {
+        use super::test_support::{add_second_worktree, app_on_repo, eventually};
+        let (scratch, win1, cx1) = app_on_repo(cx);
+        let default_wt = scratch.worktree.clone();
+        let alpha = add_second_worktree(&scratch, "alpha", &win1, cx1);
+        let beta = add_second_worktree(&scratch, "beta", &win1, cx1);
+        cx1.run_until_parked();
+
+        // Open a second window sharing the same AppCore.
+        let core = win1.read_with(cx1, |app, _| app.core.clone());
+        let repo_id = core.read_with(cx1, |core, _| core.repos[0].id.clone());
+        win1.update_in(cx1, |app, window, cx| app.run_command("window.new", window, cx));
+        eventually(cx1, "second window opens", |cx| {
+            core.read_with(cx, |core, _| core.windows.len() == 2)
+        });
+        let (handle2, win2) = core.read_with(cx1, |core, _| {
+            let w = &core.windows[1];
+            (w.handle, w.view.upgrade().expect("second window view"))
+        });
+
+        // Reorder in window 1 and verify both windows immediately observe beta -> default -> alpha.
+        win1.update(cx1, |app, cx| {
+            assert!(app.reorder_worktree(&default_wt, &beta, &default_wt, false, cx));
+        });
+        cx1.run_until_parked();
+
+        let expected = vec![beta.clone(), default_wt.clone(), alpha.clone()];
+        let ordered_in = |view: &Entity<AppView>, cx: &mut gpui_kit::VisualTestContext| {
+            view.read_with(cx, |app, cx| {
+                let core = app.core.read(cx);
+                let list = core.worktrees.get(&repo_id).unwrap();
+                core.ordered_worktrees_for(&default_wt, list)
+                    .into_iter()
+                    .map(|w| w.path.clone())
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(ordered_in(&win1, cx1), expected);
+        assert_eq!(ordered_in(&win2, cx1), expected);
+
+        // Verify window 2's painted sidebar reflects the new vertical order too.
+        let (beta_id, default_id, alpha_id) = core.read_with(cx1, |core, _| {
+            let find = |p: &str| {
+                core.worktrees.values().flatten().find(|w| w.path == p).unwrap().id.clone()
+            };
+            (find(&beta), find(&default_wt), find(&alpha))
+        });
+        let mut cx2 = gpui_kit::VisualTestContext::from_window(handle2, cx);
+        cx2.run_until_parked();
+        let y_of = |id: &str, cx: &mut gpui_kit::VisualTestContext| -> f32 {
+            let selector: &'static str = format!("worktree-{id}").leak();
+            f32::from(cx.debug_bounds(selector).expect("row drawn in window 2").origin.y)
+        };
+        let y_beta = y_of(&beta_id, &mut cx2);
+        let y_default = y_of(&default_id, &mut cx2);
+        let y_alpha = y_of(&alpha_id, &mut cx2);
+        assert!(
+            y_beta < y_default && y_default < y_alpha,
+            "window 2 should render beta ({y_beta}) < default ({y_default}) < alpha ({y_alpha})"
+        );
+
+        // Switching order mode in window 1 updates window 2 as well.
+        win1.update(&mut cx2, |app, cx| app.set_worktree_order(WorktreeOrder::LastModified, cx));
+        cx2.run_until_parked();
+        win2.read_with(&cx2, |app, cx| {
+            assert_eq!(app.core.read(cx).worktree_order(), WorktreeOrder::LastModified);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn sidebar_scan_generations_monotonic_mtime_and_mid_drag_hide_guard(cx: &mut TestAppContext) {
+        use super::test_support::{add_second_worktree, app_on_repo};
+        let (scratch, view, cx) = app_on_repo(cx);
+        let default_wt = scratch.worktree.clone();
+        let alpha = add_second_worktree(&scratch, "alpha", &view, cx);
+        let beta = add_second_worktree(&scratch, "beta", &view, cx);
+        cx.run_until_parked();
+
+        let core = view.read_with(cx, |app, _| app.core.clone());
+
+        // 1. Stale sidebar scan (lower generation) must not overwrite newer scan results,
+        //    and a newer scan with a lower last_modified_at_ms (e.g. reverted tracked file)
+        //    must keep the previously observed maximum modification time.
+        core.update(cx, |core, _| {
+            let base_ms =
+                core.sidebar_info.get(&alpha).and_then(|i| i.last_modified_at_ms).unwrap_or(0)
+                    + 10_000;
+            let older_gen = core.next_sidebar_info_gen();
+            let newer_gen = core.next_sidebar_info_gen();
+            let newer_info = tempest_core::worktree::SidebarInfo {
+                bookmark_name: Some("alpha-new".into()),
+                created_at_ms: Some(1_000),
+                last_modified_at_ms: Some(base_ms + 5_000),
+                ..Default::default()
+            };
+            let stale_info = tempest_core::worktree::SidebarInfo {
+                bookmark_name: Some("alpha-stale".into()),
+                created_at_ms: Some(1_000),
+                last_modified_at_ms: Some(base_ms + 2_000),
+                ..Default::default()
+            };
+            core.apply_sidebar_infos(
+                newer_gen,
+                vec![(alpha.clone(), super::core::SidebarInfoUpdate::Full(newer_info))],
+            );
+            core.apply_sidebar_infos(
+                older_gen,
+                vec![(alpha.clone(), super::core::SidebarInfoUpdate::Full(stale_info))],
+            );
+            let stored = core.sidebar_info.get(&alpha).unwrap();
+            assert_eq!(stored.bookmark_name.as_deref(), Some("alpha-new"));
+            assert_eq!(stored.last_modified_at_ms, Some(base_ms + 5_000));
+
+            // Subsequent scan after reverting a tracked file back to HEAD (older mtime) keeps max.
+            let after_revert_gen = core.next_sidebar_info_gen();
+            let reverted_info = tempest_core::worktree::SidebarInfo {
+                bookmark_name: Some("alpha-new".into()),
+                created_at_ms: Some(1_000),
+                last_modified_at_ms: Some(base_ms + 2_000),
+                ..Default::default()
+            };
+            core.apply_sidebar_infos(
+                after_revert_gen,
+                vec![(alpha.clone(), super::core::SidebarInfoUpdate::Full(reverted_info))],
+            );
+            assert_eq!(
+                core.sidebar_info.get(&alpha).and_then(|i| i.last_modified_at_ms),
+                Some(base_ms + 5_000)
+            );
+        });
+
+        // 2. Hiding a worktree mid-drag prevents reordering across the visible/hidden boundary.
+        view.update(cx, |app, cx| {
+            app.set_worktree_hidden(&alpha, true, cx);
+            assert!(
+                !app.reorder_worktree(&default_wt, &alpha, &beta, true, cx),
+                "reordering a hidden worktree onto a visible one must be rejected"
+            );
+            assert!(
+                !app.reorder_worktree(&default_wt, &beta, &alpha, false, cx),
+                "reordering a visible worktree onto a hidden one must be rejected"
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn ssh_host_worktrees_support_all_three_ordering_modes_and_drag_drop(cx: &mut TestAppContext) {
+        use super::test_support::{add_second_worktree, app_on_repo, eventually};
+        use tempest_core::hosts::{HostFolder, HostRepo};
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let default_wt = scratch.worktree.clone();
+        std::thread::sleep(Duration::from_millis(40));
+        let alpha = add_second_worktree(&scratch, "alpha", &view, cx);
+        cx.run_until_parked();
+
+        eventually(cx, "local timestamps populated", |cx| {
+            view.read_with(cx, |app, cx| {
+                let info = &app.core.read(cx).sidebar_info;
+                [&default_wt, &alpha].iter().all(|p| {
+                    info.get(*p).is_some_and(|i| {
+                        i.created_at_ms.is_some() && i.last_modified_at_ms.is_some()
+                    })
+                })
+            })
+        });
+        let (default_created, alpha_created, alpha_modified) = view.read_with(cx, |app, cx| {
+            let info = &app.core.read(cx).sidebar_info;
+            (
+                info[&default_wt].created_at_ms.unwrap(),
+                info[&alpha].created_at_ms.unwrap(),
+                info[&alpha].last_modified_at_ms.unwrap(),
+            )
+        });
+        assert!(alpha_created > default_created);
+
+        // Add a linked SSH host repo (with two worktrees) and an unlinked SSH host repo (with two worktrees).
+        let remote_one = "ssh://box/srv/wt/remote-one".to_owned();
+        let remote_two = "ssh://box/srv/wt/remote-two".to_owned();
+        let unlinked_group = "ssh://box/srv/other".to_owned();
+        let unlinked_main = "ssh://box/srv/other".to_owned();
+        let unlinked_feat = "ssh://box/srv/other-feat".to_owned();
+
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        core.update(cx, |core, cx| {
+            core.host_folders.add_repo(HostRepo {
+                machine: "box".into(),
+                path: "/srv/app".into(),
+                name: "app".into(),
+                local_repo: Some(default_wt.clone()),
+                origin: None,
+                managed: false,
+            });
+            for (path, name, branch) in [
+                ("/srv/wt/remote-one", "remote-one", "feat/one"),
+                ("/srv/wt/remote-two", "remote-two", "feat/two"),
+            ] {
+                core.host_folders.folders.push(HostFolder {
+                    machine: "box".into(),
+                    path: path.into(),
+                    name: name.into(),
+                    repo: Some("/srv/app".into()),
+                    branch: Some(branch.into()),
+                });
+            }
+            core.host_folders.add_repo(HostRepo {
+                machine: "box".into(),
+                path: "/srv/other".into(),
+                name: "other".into(),
+                local_repo: None,
+                origin: None,
+                managed: false,
+            });
+            for (path, name, branch) in
+                [("/srv/other", "other", "main"), ("/srv/other-feat", "other-feat", "feat")]
+            {
+                core.host_folders.folders.push(HostFolder {
+                    machine: "box".into(),
+                    path: path.into(),
+                    name: name.into(),
+                    repo: Some("/srv/other".into()),
+                    branch: Some(branch.into()),
+                });
+            }
+            // Place SSH worktree timestamps relative to the real local worktree timestamps:
+            // - remote_one created strictly between default and alpha, modified newest overall
+            // - remote_two created newest overall, modified second-newest
+            let mid_created = default_created + (alpha_created - default_created) / 2;
+            let scan_gen = core.next_sidebar_info_gen();
+            let ts = |created: i64, modified: i64| super::core::SidebarInfoUpdate::TimestampsOnly {
+                created_at_ms: Some(created),
+                last_modified_at_ms: Some(modified),
+            };
+            core.apply_sidebar_infos(
+                scan_gen,
+                vec![
+                    (remote_one.clone(), ts(mid_created, alpha_modified + 10_000)),
+                    (remote_two.clone(), ts(alpha_created + 10_000, alpha_modified + 5_000)),
+                    // Unlinked group: Created = unlinked_feat > unlinked_main
+                    //                 LastModified = unlinked_main > unlinked_feat
+                    (unlinked_main.clone(), ts(1_000, 5_000)),
+                    (unlinked_feat.clone(), ts(2_000, 4_000)),
+                ],
+            );
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        let id_of = |path: &str, cx: &mut gpui_kit::VisualTestContext| -> String {
+            view.read_with(cx, |app, cx| {
+                app.core
+                    .read(cx)
+                    .worktrees
+                    .values()
+                    .flatten()
+                    .find(|w| w.path == path)
+                    .expect("local worktree listed")
+                    .id
+                    .clone()
+            })
+        };
+        let row_bounds = |path: &str, cx: &mut gpui_kit::VisualTestContext| -> Bounds<Pixels> {
+            let selector: &'static str = if tempest_core::hosts::is_host_path(path) {
+                format!("host-folder-{path}").leak()
+            } else {
+                let id = id_of(path, cx);
+                format!("worktree-{id}").leak()
+            };
+            cx.debug_bounds(selector).expect("worktree row drawn")
+        };
+        let visual_order = |paths: &[&str], cx: &mut gpui_kit::VisualTestContext| -> Vec<String> {
+            let mut entries: Vec<(f32, String)> = paths
+                .iter()
+                .map(|path| (f32::from(row_bounds(path, cx).origin.y), (*path).to_owned()))
+                .collect();
+            entries.sort_by(|a, b| a.0.total_cmp(&b.0));
+            entries.into_iter().map(|(_, path)| path).collect()
+        };
+
+        // 1. Creation date interleaves linked SSH worktrees with local ones, and sorts unlinked host repos.
+        view.update(cx, |app, cx| app.set_worktree_order(WorktreeOrder::Created, cx));
+        cx.run_until_parked();
+        assert_eq!(
+            visual_order(&[&default_wt, &alpha, &remote_one, &remote_two], cx),
+            vec![remote_two.clone(), alpha.clone(), remote_one.clone(), default_wt.clone()]
+        );
+        assert_eq!(
+            visual_order(&[&unlinked_main, &unlinked_feat], cx),
+            vec![unlinked_feat.clone(), unlinked_main.clone()]
+        );
+
+        // 2. Last modified reorders both linked and unlinked SSH worktrees.
+        view.update(cx, |app, cx| app.set_worktree_order(WorktreeOrder::LastModified, cx));
+        cx.run_until_parked();
+        assert_eq!(
+            visual_order(&[&default_wt, &alpha, &remote_one, &remote_two], cx),
+            vec![remote_one.clone(), remote_two.clone(), alpha.clone(), default_wt.clone()]
+        );
+        assert_eq!(
+            visual_order(&[&unlinked_main, &unlinked_feat], cx),
+            vec![unlinked_main.clone(), unlinked_feat.clone()]
+        );
+
+        // 3. Manual mode supports dragging a linked SSH worktree above a local worktree via mouse.
+        view.update(cx, |app, cx| app.set_worktree_order(WorktreeOrder::Manual, cx));
+        cx.run_until_parked();
+        assert_eq!(
+            visual_order(&[&default_wt, &alpha, &remote_one, &remote_two], cx),
+            vec![default_wt.clone(), alpha.clone(), remote_one.clone(), remote_two.clone()]
+        );
+
+        let remote_two_center = row_bounds(&remote_two, cx).center();
+        let default_box = row_bounds(&default_wt, cx);
+        let default_top = point(
+            default_box.origin.x + default_box.size.width * 0.5,
+            default_box.origin.y + default_box.size.height * 0.25,
+        );
+        let drop_before_remote_sel: &'static str =
+            format!("worktree-drop-before-{remote_one}").leak();
+        cx.simulate_mouse_down(
+            remote_two_center,
+            MouseButton::Left,
+            gpui_kit::Modifiers::default(),
+        );
+        cx.simulate_mouse_move(
+            default_top,
+            Some(MouseButton::Left),
+            gpui_kit::Modifiers::default(),
+        );
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds(drop_before_remote_sel).is_some(),
+            "SSH worktree rows mount drop zones during manual drag"
+        );
+        cx.simulate_mouse_up(default_top, MouseButton::Left, gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(
+            visual_order(&[&default_wt, &alpha, &remote_one, &remote_two], cx),
+            vec![remote_two.clone(), default_wt.clone(), alpha.clone(), remote_one.clone()]
+        );
+
+        // 4. Dragging inside an unlinked SSH host repo reorders its worktrees, and cross-group fails.
+        let feat_center = row_bounds(&unlinked_feat, cx).center();
+        let main_box = row_bounds(&unlinked_main, cx);
+        let main_top = point(
+            main_box.origin.x + main_box.size.width * 0.5,
+            main_box.origin.y + main_box.size.height * 0.25,
+        );
+        cx.simulate_mouse_down(feat_center, MouseButton::Left, gpui_kit::Modifiers::default());
+        cx.simulate_mouse_move(main_top, Some(MouseButton::Left), gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+        cx.simulate_mouse_up(main_top, MouseButton::Left, gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(
+            visual_order(&[&unlinked_main, &unlinked_feat], cx),
+            vec![unlinked_feat.clone(), unlinked_main.clone()]
+        );
+        let cross_group = view.update(cx, |app, cx| {
+            app.reorder_worktree(&default_wt, &unlinked_feat, &default_wt, false, cx)
+        });
+        assert!(
+            !cross_group,
+            "cannot reorder a worktree from an unlinked host repo into a local repo"
+        );
+
+        // 5. Persist mixed local + SSH manual order and unlinked host repo order in session-state.json.
+        cx.executor().advance_clock(SAVE_DELAY + Duration::from_millis(50));
+        eventually(cx, "mixed local and SSH manual order saved to session-state.json", |_| {
+            let mut store = SessionStateStore::new(&Paths::new(&scratch.config));
+            store.load();
+            store.worktree_order(&default_wt)
+                == [remote_two.clone(), default_wt.clone(), alpha.clone(), remote_one.clone()]
+                && store.worktree_order(&unlinked_group)
+                    == [unlinked_feat.clone(), unlinked_main.clone()]
+        });
     }
 }

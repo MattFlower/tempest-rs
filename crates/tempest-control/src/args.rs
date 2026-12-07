@@ -13,6 +13,15 @@ use tempest_core::schedule::{
 
 use crate::types::{AgentKind, BaseSpec, ContestantSpec, WaitTarget};
 
+/// What `tempest review stats` does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReviewStatsAction {
+    Summary { redact: bool },
+    Status,
+    Export { output: Option<String>, redact: bool },
+    Clear,
+}
+
 /// What the user asked for.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
@@ -100,6 +109,10 @@ pub enum Command {
     ReviewShow {
         id: String,
         all: bool,
+    },
+    /// Inspect, export, or clear opt-in PR Review & Change Review statistics.
+    ReviewStats {
+        action: ReviewStatsAction,
     },
     RunFanOut {
         prompt: Option<String>,
@@ -315,6 +328,8 @@ pub struct Launch {
     pub from: Option<String>,
     pub no_header: bool,
     pub focus: bool,
+    /// `Some(false)` when `--no-notify` is passed, `Some(true)` for `--no-notify=false`.
+    pub notify_on_complete: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -458,7 +473,7 @@ fn parse_flags(args: &[String], spec: &[Flag]) -> Result<Flags, ArgError> {
 const ONE_PROMPT: &str =
     "Provide the prompt either positionally, via --prompt, or via --prompt-file (not multiple)";
 
-const LAUNCH_FLAGS: [Flag; 9] = [
+const LAUNCH_FLAGS: [Flag; 10] = [
     Flag("prompt", Some('p'), true),
     Flag("prompt-file", None, true),
     Flag("model", Some('m'), true),
@@ -468,6 +483,7 @@ const LAUNCH_FLAGS: [Flag; 9] = [
     Flag("from", None, true),
     Flag("no-header", None, false),
     Flag("focus", None, false),
+    Flag("no-notify", None, false),
 ];
 
 fn launch_options(flags: &mut Flags, json: bool) -> Result<Launch, ArgError> {
@@ -482,6 +498,7 @@ fn launch_options(flags: &mut Flags, json: bool) -> Result<Launch, ArgError> {
         from: flags.take("from"),
         no_header: flags.has("no-header"),
         focus: flags.has("focus"),
+        notify_on_complete: flags.take("no-notify").map(|value| value != "true"),
     };
     if launch.prompt.is_some() && launch.prompt_file.is_some() {
         return Err(ArgError { message: ONE_PROMPT.to_owned(), json });
@@ -703,10 +720,11 @@ pub fn parse(args: &[String]) -> Result<Parsed, ArgError> {
                 || options.model.is_some()
                 || options.effort.is_some()
                 || options.plan_mode
-                || options.label.is_some();
+                || options.label.is_some()
+                || options.notify_on_complete.is_some();
             if agent.is_none() && wants_agent {
                 return Err(ArgError {
-                    message: "--prompt, --prompt-file, --model, --effort, --plan-mode and --label require --agent".into(),
+                    message: "--prompt, --prompt-file, --model, --effort, --plan-mode, --label and --no-notify require --agent".into(),
                     json,
                 });
             }
@@ -971,6 +989,52 @@ pub fn parse(args: &[String]) -> Result<Parsed, ArgError> {
             };
             no_extra(&flags.positionals[1..], json)?;
             done(Command::ReviewShow { id, all: flags.has("all") }, json)
+        }
+        ("review", Some("stats")) => {
+            let sub = rest.first().map(String::as_str);
+            match sub {
+                Some("status") => {
+                    let mut flags = parse_flags(&rest[1..], &[JSON])?;
+                    let json = flags.has("json");
+                    no_extra(&flags.positionals, json)?;
+                    done(Command::ReviewStats { action: ReviewStatsAction::Status }, json)
+                }
+                Some("clear") => {
+                    let mut flags = parse_flags(&rest[1..], &[JSON])?;
+                    let json = flags.has("json");
+                    no_extra(&flags.positionals, json)?;
+                    done(Command::ReviewStats { action: ReviewStatsAction::Clear }, json)
+                }
+                Some("export") => {
+                    let mut flags =
+                        parse_flags(&rest[1..], &[Flag("unredacted", None, false), JSON])?;
+                    let json = flags.has("json");
+                    let output = flags.positionals.first().cloned();
+                    if flags.positionals.len() > 1 {
+                        no_extra(&flags.positionals[1..], json)?;
+                    }
+                    done(
+                        Command::ReviewStats {
+                            action: ReviewStatsAction::Export {
+                                output,
+                                redact: !flags.has("unredacted"),
+                            },
+                        },
+                        json,
+                    )
+                }
+                _ => {
+                    let mut flags = parse_flags(rest, &[Flag("unredacted", None, false), JSON])?;
+                    let json = flags.has("json");
+                    no_extra(&flags.positionals, json)?;
+                    done(
+                        Command::ReviewStats {
+                            action: ReviewStatsAction::Summary { redact: !flags.has("unredacted") },
+                        },
+                        json,
+                    )
+                }
+            }
         }
         ("review", _) => {
             let spec = [
@@ -2241,7 +2305,29 @@ mod tests {
             (Some("opus"), Some("high"))
         );
         assert!(launch.plan_mode && launch.no_header && !launch.focus);
+        assert_eq!(launch.notify_on_complete, None);
         assert_eq!(launch.label.as_deref(), Some("Reviewer"));
+
+        let Command::AgentLaunch { launch, .. } = command("agent launch codex review --no-notify")
+        else {
+            panic!("expected a launch");
+        };
+        assert_eq!(launch.notify_on_complete, Some(false));
+
+        let Command::AgentLaunch { launch, .. } =
+            command("agent launch codex review --no-notify=false")
+        else {
+            panic!("expected a launch");
+        };
+        assert_eq!(launch.notify_on_complete, Some(true));
+
+        let Command::WorktreeCreate { launch: Some(launch), .. } =
+            command("worktree create rev --agent codex --no-notify")
+        else {
+            panic!("expected worktree create with launch");
+        };
+        assert_eq!(launch.notify_on_complete, Some(false));
+        assert!(error("worktree create x --no-notify").ends_with("require --agent"));
 
         let Command::AgentLaunch { launch, .. } = command("agent launch pi -") else { panic!() };
         assert_eq!(launch.prompt_file.as_deref(), Some("-"));
@@ -2407,12 +2493,45 @@ mod tests {
             command("review show cr-1 --all"),
             Command::ReviewShow { id: "cr-1".into(), all: true }
         );
+        assert_eq!(
+            command("review stats"),
+            Command::ReviewStats { action: ReviewStatsAction::Summary { redact: true } }
+        );
+        assert_eq!(
+            command("review stats --unredacted --json"),
+            Command::ReviewStats { action: ReviewStatsAction::Summary { redact: false } }
+        );
+        assert_eq!(
+            command("review stats status --json"),
+            Command::ReviewStats { action: ReviewStatsAction::Status }
+        );
+        assert_eq!(
+            command("review stats export /tmp/out.json"),
+            Command::ReviewStats {
+                action: ReviewStatsAction::Export {
+                    output: Some("/tmp/out.json".into()),
+                    redact: true,
+                }
+            }
+        );
+        assert_eq!(
+            command("review stats export --unredacted"),
+            Command::ReviewStats {
+                action: ReviewStatsAction::Export { output: None, redact: false }
+            }
+        );
+        assert_eq!(
+            command("review stats clear"),
+            Command::ReviewStats { action: ReviewStatsAction::Clear }
+        );
         for bad in [
             "review --agent pi",
             "review -a claude -a codex -a claude",
             "review --request a --request-file b",
             "review everything",
             "review show",
+            "review stats export a.json b.json",
+            "review stats status extra",
         ] {
             assert!(run(bad).is_err(), "{bad}");
         }

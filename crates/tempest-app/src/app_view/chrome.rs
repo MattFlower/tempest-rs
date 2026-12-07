@@ -408,13 +408,8 @@ impl AppView {
         let run =
             !covered && self.selected.as_ref().is_some_and(|path| core.run_pane_visible(path));
         // Who is waiting: the badge is red when someone needs an answer.
-        let waiting: Vec<Activity> = core
-            .attention
-            .active()
-            .into_iter()
-            .map(|agent| agent.state)
-            .filter(|state| matches!(state, Activity::NeedsInput | Activity::DoneUnseen))
-            .collect();
+        let waiting: Vec<Activity> =
+            core.attention.waiting().into_iter().map(|agent| agent.state).collect();
         let badge = (!waiting.is_empty()).then(|| {
             let urgent = waiting.contains(&Activity::NeedsInput);
             div()

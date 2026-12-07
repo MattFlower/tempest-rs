@@ -25,6 +25,7 @@ use tempest_core::diff_comments::{
 };
 use tempest_core::file_tree::{self, DirEntry, FsError};
 use tempest_core::files::MAX_FILES;
+use tempest_core::find_in_files::{self, SearchResult};
 use tempest_core::hosts::{
     self, CONTAINED_CHMOD_PYTHON, CONTAINED_DELETE_SCRIPT, CONTAINED_READ_PYTHON,
     CONTAINED_READ_WITH_MODE_PYTHON, CREATE_DIR_SCRIPT, CREATE_EXCLUSIVE_PYTHON,
@@ -85,6 +86,8 @@ pub fn agent_env(machine: &str) -> BTreeMap<String, String> {
 
 /// Timeout for quick filesystem operations (stat, list, mkdir, touch, rm).
 const FS_TIMEOUT: Duration = Duration::from_secs(20);
+/// Timeout for Find in Files on a host.
+const SEARCH_TIMEOUT: Duration = Duration::from_secs(30);
 /// Timeout for Git commands (push, pull, fetch may talk to a remote).
 const GIT_TIMEOUT: Duration = Duration::from_secs(60);
 /// Maximum wire line size for `RESTORE:<b64_meta>:<b64_body>\n` (8 MiB raw -> ~10.7 MiB base64).
@@ -1655,6 +1658,56 @@ impl HostFs {
             return Vec::new();
         }
         hosts::parse_remote_file_list(&out.stdout, MAX_FILES)
+    }
+
+    /// Find in Files under `remote_worktree`, run whole on the host. Match
+    /// paths are host paths (`ssh://<machine>/<absolute>`). Blocks; run it
+    /// off the main thread.
+    pub fn search(&self, remote_worktree: &str, query: &find_in_files::Query) -> SearchResult {
+        if query.text.trim().is_empty() {
+            return SearchResult::default();
+        }
+        let Some(root) = hosts::host_path(&self.machine, remote_worktree) else {
+            return SearchResult {
+                error: Some("Not a folder on a host".into()),
+                ..Default::default()
+            };
+        };
+        let script = find_in_files::host_search_script();
+        let mut argv = vec!["/bin/sh", "-c", script.as_str(), "_"];
+        argv.extend(find_in_files::host_search_args(query));
+        let out = match self.client().exec_argv(
+            Some(&self.machine),
+            &argv,
+            Some(remote_worktree),
+            &BTreeMap::new(),
+            None,
+            SEARCH_TIMEOUT,
+        ) {
+            Ok(out) => out,
+            Err(error) => {
+                return SearchResult {
+                    error: Some(hc_error(&self.machine, error)),
+                    ..Default::default()
+                };
+            }
+        };
+        let mut result = find_in_files::parse_host_search(&out.stdout, &out.stderr, query);
+        if out.timed_out {
+            if result.matches.is_empty() {
+                result.error = Some("The search took too long on the host.".into());
+            }
+            result.truncated = true;
+        }
+        result.truncated |= out.truncated;
+        if result.matches.is_empty() && result.truncated && result.error.is_none() {
+            result.error =
+                Some("The search was cut short before any match came back; narrow it.".into());
+        }
+        for found in &mut result.matches {
+            found.file_path = hosts::join_host_path(&root, &found.file_path);
+        }
+        result
     }
 
     /// Capture the live immutable identity (`id` and `target`) of this host on
@@ -4244,6 +4297,39 @@ mod tests {
     fn git(dir: &std::path::Path, args: &[&str]) {
         let done = std::process::Command::new("git").args(args).current_dir(dir).output().unwrap();
         assert!(done.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&done.stderr));
+    }
+
+    #[test]
+    fn find_in_files_runs_on_a_scratch_host() {
+        let Some(host) = test_support::ScratchHost::start("hostfind") else {
+            eprintln!("skipped: hc is not installed");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(folder.join("src")).unwrap();
+        std::fs::write(folder.join("src/lib.rs"), "pub fn f() {}\n// find Me\n").unwrap();
+        std::fs::write(folder.join("notes.txt"), "nothing\n").unwrap();
+        let there = folder.to_string_lossy().into_owned();
+        let fs = HostFs::new(host.client.clone(), &host.machine);
+        let query = |text: &str| find_in_files::Query { text: text.into(), ..Default::default() };
+
+        let found = fs.search(&there, &query("find me"));
+        assert_eq!(found.error, None);
+        assert_eq!(found.matches.len(), 1, "{found:?}");
+        let hit = &found.matches[0];
+        assert_eq!(hit.file_path, format!("ssh://box{there}/src/lib.rs"));
+        assert_eq!((hit.line_number, hit.line_text.as_str()), (2, "// find Me"));
+        assert_eq!(hit.submatches, [(3, 10)]);
+        assert_eq!(fs.search(&there, &query("absent")), SearchResult::default());
+
+        // Out of reach: said, not an empty list.
+        host.reachable(false);
+        host.cut();
+        let failed = fs.search(&there, &query("find me"));
+        assert!(failed.matches.is_empty());
+        assert!(failed.error.is_some(), "{failed:?}");
+        host.reachable(true);
     }
 
     #[test]

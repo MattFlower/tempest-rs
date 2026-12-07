@@ -126,6 +126,7 @@ pub(super) fn keeps_fan_out_view(command_id: &str) -> bool {
             | "palette.files"
             | "palette.recent-files"
             | "find-in-files"
+            | "replace-in-files"
             | "open-settings"
             | "notifications.toggle-silence"
             | "add-repo"

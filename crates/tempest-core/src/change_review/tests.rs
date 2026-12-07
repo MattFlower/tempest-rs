@@ -524,6 +524,372 @@ fn replies_are_read_leniently() {
 }
 
 #[test]
+fn review_saves_point_in_time_file_snapshots_and_cleans_up_live_progress() {
+    let agents = Agents::new();
+    let found = review(json!([finding("Number lost", 3, "wrong_result", "normal_use")]));
+    agents.install("claude", &found, &json!({ "pairs": [{ "a": "A1", "b": "B1" }] }), 0);
+
+    let repo = repository();
+    let paths = Paths::new(agents.dir.path().join("data"));
+    let request = ReviewRequest {
+        request: Some("Spell out numbers."),
+        invoked_by: Some("mcp"),
+        ..Default::default()
+    };
+    let report = agents.review(repo.path(), &request).unwrap();
+
+    // Live progress file is cleaned up on completion.
+    assert!(progress::list_active_reviews(&paths, None).is_empty());
+    assert_eq!(report.invoked_by.as_deref(), Some("mcp"));
+    assert_eq!(report.request.as_deref(), Some("Spell out numbers."));
+
+    // Snapshot file exists with 0600 permissions and is excluded from list_reports.
+    let snap_path =
+        agents.dir.path().join("data/change-reviews").join(format!("{}.snapshot.json", report.id));
+    assert!(snap_path.is_file());
+    assert_eq!(std::fs::metadata(&snap_path).unwrap().permissions().mode() & 0o777, 0o600);
+    let listed = progress::list_reports(&paths, Some(&report.worktree));
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, report.id);
+
+    // Overwrite src/lib.rs on disk after the review ran: the snapshot still
+    // shows the exact uncommitted working-tree state (`line three`) from review time.
+    std::fs::write(repo.path().join("src/lib.rs"), "completely rewritten later\n").unwrap();
+    let resolved = snapshot::load_file_at_review(&paths, &report, "src/lib.rs").unwrap();
+    assert_eq!(resolved.origin, snapshot::FileSnapshotOrigin::ReviewSnapshot);
+    assert!(resolved.content.contains("line three"), "{}", resolved.content);
+    assert!(!resolved.content.contains("completely rewritten later"));
+    assert!(resolved.diff.is_some());
+
+    // Without a snapshot (older report), fallback reads from git commit `report.head`.
+    std::fs::remove_file(&snap_path).unwrap();
+    let fallback = snapshot::load_file_at_review(&paths, &report, "src/lib.rs").unwrap();
+    assert!(matches!(fallback.origin, snapshot::FileSnapshotOrigin::GitCommit(_)));
+    assert!(fallback.content.contains("line twenty"), "{}", fallback.content);
+    assert!(!fallback.content.contains("completely rewritten later"));
+
+    // Source location parser accepts file:line, `file (symbol)`, files with spaces,
+    // and filenames starting with `request`, while ignoring request citations or escaping paths.
+    assert_eq!(
+        snapshot::parse_source_location(repo.path(), "src/lib.rs:20-25"),
+        Some(("src/lib.rs".to_owned(), Some(20)))
+    );
+    assert_eq!(
+        snapshot::parse_source_location(repo.path(), "src/lib.rs (some_function)"),
+        Some(("src/lib.rs".to_owned(), None))
+    );
+    assert_eq!(
+        snapshot::parse_source_location(repo.path(), "docs/Design Notes.md:12"),
+        Some(("docs/Design Notes.md".to_owned(), Some(12)))
+    );
+    assert_eq!(
+        snapshot::parse_source_location(repo.path(), "docs/Design Notes.md:12 (overview)"),
+        Some(("docs/Design Notes.md".to_owned(), Some(12)))
+    );
+    assert_eq!(
+        snapshot::parse_source_location(repo.path(), "request.rs:12"),
+        Some(("request.rs".to_owned(), Some(12)))
+    );
+    assert_eq!(
+        snapshot::parse_source_location(repo.path(), "requests/client.py:20"),
+        Some(("requests/client.py".to_owned(), Some(20)))
+    );
+    assert_eq!(snapshot::parse_source_location(repo.path(), "request"), None);
+    assert_eq!(snapshot::parse_source_location(repo.path(), "request (paragraph 2)"), None);
+    assert_eq!(snapshot::parse_source_location(repo.path(), "Request: section 1"), None);
+    assert_eq!(snapshot::parse_source_location(repo.path(), "../secrets:1"), None);
+}
+
+#[test]
+fn snapshot_respects_clean_filters_strict_text_and_non_withheld_augmentation() {
+    use std::collections::BTreeMap;
+
+    let repo = repository();
+    // Configure a .gitattributes clean filter on secrets.cfg, plus a file with a NUL byte past 8 KiB
+    // and an invalid-UTF-8 file, plus a gitignored .env.local.
+    std::fs::write(repo.path().join(".gitattributes"), "secrets.cfg filter=redact\n").unwrap();
+    std::fs::write(repo.path().join(".gitignore"), ".env.local\n").unwrap();
+    std::fs::write(repo.path().join("secrets.cfg"), "token=raw-plaintext\n").unwrap();
+    std::fs::write(repo.path().join(".env.local"), "API_KEY=do-not-archive\n").unwrap();
+    let mut late_nul = vec![b'a'; 9000];
+    late_nul.push(0);
+    std::fs::write(repo.path().join("late_nul.txt"), &late_nul).unwrap();
+    std::fs::write(repo.path().join("bad_utf8.txt"), [0x61, 0xff, 0xfe, 0x0a]).unwrap();
+    // An unchanged tracked policy file to test review-start augmentation via HEAD.
+    std::fs::write(repo.path().join("policy.md"), "Retries are forbidden.\n").unwrap();
+    super::scope::tests::sh(
+        repo.path(),
+        "git add .gitattributes .gitignore secrets.cfg late_nul.txt bad_utf8.txt policy.md && git commit -q -m 'attrs and binary'",
+    );
+    // Modify secrets.cfg in working copy so it's in the diff.
+    std::fs::write(repo.path().join("secrets.cfg"), "token=edited-plaintext\n").unwrap();
+
+    let scope = super::scope::tests::scope(repo.path());
+    let mut snap = snapshot::capture_initial_snapshot("cr-strict-1", &scope);
+    // Clean-filtered file, NUL-past-8KiB file, and invalid-UTF-8 file must all be excluded.
+    assert!(!snap.files.contains_key("secrets.cfg"), "clean-filtered file must not be archived");
+    assert!(!snap.files.contains_key("late_nul.txt"), "NUL byte past 8 KiB must be rejected");
+    assert!(!snap.files.contains_key("bad_utf8.txt"), "invalid UTF-8 must be rejected");
+
+    // Edit policy.md mid-review (after HEAD) — augmentation must read HEAD's review-start bytes!
+    std::fs::write(repo.path().join("policy.md"), "Retries are required.\n").unwrap();
+    let withheld_env = Finding {
+        id: "F1".to_owned(),
+        tier: Tier::Withheld,
+        severity: Severity::Minor,
+        title: "Out of scope".to_owned(),
+        file: ".env.local".to_owned(),
+        line: 1,
+        failure_scenario: String::new(),
+        consequence: Consequence::Unclear,
+        trigger: Trigger::Unclear,
+        origin: Origin::PreExisting,
+        evidence: String::new(),
+        rule: String::new(),
+        security: false,
+        focused: false,
+        reviewers: vec!["Claude".to_owned()],
+        corroborated: false,
+        grounded: false,
+        why: String::new(),
+        withheld_as: Some(WithheldAs::OutOfScope),
+        check: None,
+    };
+    let ask_policy = Finding {
+        id: "F2".to_owned(),
+        tier: Tier::Ask,
+        severity: Severity::Major,
+        title: "Retries".to_owned(),
+        file: "src/lib.rs".to_owned(),
+        line: 1,
+        failure_scenario: String::new(),
+        consequence: Consequence::WrongResult,
+        trigger: Trigger::NormalUse,
+        origin: Origin::Introduced,
+        evidence: String::new(),
+        rule: String::new(),
+        security: false,
+        focused: false,
+        reviewers: vec!["Claude".to_owned()],
+        corroborated: false,
+        grounded: true,
+        why: String::new(),
+        withheld_as: None,
+        check: Some(Check {
+            holds: Holds::Yes,
+            cause: Cause::Change,
+            intent: Intent::Stated,
+            quote: "Retries are forbidden.".to_owned(),
+            source: "policy.md:1".to_owned(),
+            quote_found: true,
+            ..Default::default()
+        }),
+    };
+    snap.files.remove("policy.md");
+    snapshot::augment_snapshot_for_findings(repo.path(), &[withheld_env, ask_policy], &mut snap);
+    // Withheld finding's ignored file must NOT be archived.
+    assert!(!snap.files.contains_key(".env.local"));
+    // Non-withheld checker citation captures HEAD (review-start) content, not mid-review edit!
+    let policy = snap.files.get("policy.md").expect("policy.md augmented from HEAD");
+    assert_eq!(policy.content, "Retries are forbidden.\n");
+    let _ = BTreeMap::<String, String>::new();
+}
+
+#[test]
+fn snapshot_rejects_symlinks_and_binary_git_fallback_and_preserves_deleted_diff() {
+    use std::collections::BTreeMap;
+
+    let repo = repository();
+    let outside = tempfile::tempdir().unwrap();
+    let secret = outside.path().join("secret.txt");
+    std::fs::write(&secret, "TOP SECRET\n").unwrap();
+
+    // Add a symlink pointing outside the worktree, a binary file, and delete a tracked file.
+    std::os::unix::fs::symlink(&secret, repo.path().join("leak.txt")).unwrap();
+    std::fs::write(repo.path().join("data.bin"), b"\x00\x01\x02binary").unwrap();
+    super::scope::tests::sh(
+        repo.path(),
+        "git add leak.txt data.bin && git rm -q src/new.rs && git commit -q -m 'link bin del'",
+    );
+
+    let scope = super::scope::tests::scope(repo.path());
+    let snap = snapshot::capture_initial_snapshot("cr-sec-1", &scope);
+    // Symlink target must NEVER be archived into the snapshot, nor the binary file.
+    assert!(!snap.files.contains_key("leak.txt"), "symlink should be skipped");
+    assert!(!snap.files.contains_key("data.bin"), "binary file should be skipped");
+
+    let paths = Paths::new(outside.path().join("data"));
+    let report = ReviewReport {
+        schema_version: REPORT_SCHEMA_VERSION,
+        id: "cr-sec-1".to_owned(),
+        worktree: scope.worktree.to_string_lossy().into_owned(),
+        base_name: scope.base_name.clone(),
+        base: scope.base.clone(),
+        head: scope.head.clone(),
+        created_at_ms: 1,
+        files_changed: scope.files.len(),
+        additions: scope.additions(),
+        deletions: scope.deletions(),
+        reviewers: Vec::new(),
+        focused: None,
+        checker: None,
+        request: None,
+        invoked_by: None,
+        findings: Vec::new(),
+        notes: Vec::new(),
+    };
+    snapshot::save_snapshot(&paths, &snap).unwrap();
+
+    // Binary file is also rejected by the git show fallback.
+    let bin_err = snapshot::load_file_at_review(&paths, &report, "data.bin").unwrap_err();
+    assert!(bin_err.contains("binary"), "{bin_err}");
+
+    // Deleted file retains its saved deletion diff instead of failing.
+    let deleted_snap = snapshot::ReviewSnapshot {
+        review_id: "cr-del-1".to_owned(),
+        worktree: report.worktree.clone(),
+        base: report.base.clone(),
+        head: report.head.clone(),
+        diff_text: "diff --git a/removed.rs b/removed.rs\ndeleted file mode 100644\n--- a/removed.rs\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-fn gone() {}\n-fn also_gone() {}\n".to_owned(),
+        diff_truncated: true,
+        files: BTreeMap::new(),
+    };
+    snapshot::save_snapshot(&paths, &deleted_snap).unwrap();
+    let del_report = ReviewReport { id: "cr-del-1".to_owned(), ..report };
+    let resolved = snapshot::load_file_at_review(&paths, &del_report, "removed.rs").unwrap();
+    assert_eq!(resolved.origin, snapshot::FileSnapshotOrigin::DeletedInReview);
+    assert!(resolved.file_missing);
+    assert!(resolved.diff_truncated);
+    assert!(resolved.diff.is_some());
+
+    // An uncommitted deletion (file still exists in HEAD!) shows DeletedInReview instead of HEAD.
+    let uncomm_del_snap = snapshot::ReviewSnapshot {
+        review_id: "cr-uncomm-del".to_owned(),
+        worktree: del_report.worktree.clone(),
+        base: del_report.base.clone(),
+        head: del_report.head.clone(),
+        diff_text: "diff --git a/src/lib.rs b/src/lib.rs\ndeleted file mode 100644\n--- a/src/lib.rs\n+++ /dev/null\n@@ -1,1 +0,0 @@\n-line 1\n".to_owned(),
+        diff_truncated: false,
+        files: BTreeMap::new(),
+    };
+    snapshot::save_snapshot(&paths, &uncomm_del_snap).unwrap();
+    let uncomm_report = ReviewReport { id: "cr-uncomm-del".to_owned(), ..del_report.clone() };
+    let resolved = snapshot::load_file_at_review(&paths, &uncomm_report, "src/lib.rs").unwrap();
+    assert_eq!(resolved.origin, snapshot::FileSnapshotOrigin::DeletedInReview);
+    assert!(resolved.file_missing);
+
+    // A modified file without a file body (e.g. archived worktree + over budget) is DiffOnly, not DeletedInReview.
+    let diff_only_snap = snapshot::ReviewSnapshot {
+        review_id: "cr-diff-only".to_owned(),
+        worktree: "/nonexistent/archived-wt".to_owned(),
+        base: "a".to_owned(),
+        head: "b".to_owned(),
+        diff_text: "diff --git a/first.rs b/first.rs\n--- a/first.rs\n+++ b/first.rs\n@@ -1,1 +1,1 @@\n-a\n+b\ndiff --git a/second.rs b/second.rs\n--- a/second.rs\n+++ b/second.rs\n@@ -1,1 +1,1 @@\n-c\n+d\n".to_owned(),
+        diff_truncated: true,
+        files: BTreeMap::new(),
+    };
+    snapshot::save_snapshot(&paths, &diff_only_snap).unwrap();
+    let diff_only_report = ReviewReport {
+        id: "cr-diff-only".to_owned(),
+        worktree: "/nonexistent/archived-wt".to_owned(),
+        ..del_report
+    };
+    let first = snapshot::load_file_at_review(&paths, &diff_only_report, "first.rs").unwrap();
+    assert_eq!(first.origin, snapshot::FileSnapshotOrigin::DiffOnly);
+    // Earlier file in a truncated combined diff is complete -> diff_truncated is false!
+    assert!(!first.diff_truncated);
+    let second = snapshot::load_file_at_review(&paths, &diff_only_report, "second.rs").unwrap();
+    assert_eq!(second.origin, snapshot::FileSnapshotOrigin::DiffOnly);
+    // Last file in a truncated combined diff was cut -> diff_truncated is true!
+    assert!(second.diff_truncated);
+}
+
+#[test]
+fn active_progress_tracks_stages_filters_by_worktree_and_reaps_dead_pids() {
+    use progress::{ReviewProgress, ReviewStage, ReviewerTaskProgress, TaskState};
+
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::new(dir.path().join("data"));
+    let wt_a = dir.path().join("wt-a");
+    let wt_b = dir.path().join("wt-b");
+    std::fs::create_dir_all(&wt_a).unwrap();
+    std::fs::create_dir_all(&wt_b).unwrap();
+
+    let now = crate::time::now_ms();
+    let mut live = ReviewProgress {
+        id: "cr-live-a".to_owned(),
+        worktree: wt_a.to_string_lossy().into_owned(),
+        pid: std::process::id(),
+        started_at_ms: now.saturating_sub(15_000),
+        updated_at_ms: now,
+        stage: ReviewStage::Collecting,
+        invoked_by: Some("mcp".to_owned()),
+        base_name: Some("main".to_owned()),
+        files_changed: 3,
+        additions: 40,
+        deletions: 5,
+        reviewers: vec![
+            ReviewerTaskProgress {
+                label: "Claude".to_owned(),
+                state: TaskState::Running,
+                reported: 0,
+                error: None,
+            },
+            ReviewerTaskProgress {
+                label: "Codex".to_owned(),
+                state: TaskState::Running,
+                reported: 0,
+                error: None,
+            },
+        ],
+        check_total: 0,
+        check_completed: 0,
+        findings_so_far: 0,
+        detail: None,
+    };
+    let frac_collect = live.progress_fraction();
+    live.stage = ReviewStage::Reviewing;
+    let frac_rev_0 = live.progress_fraction();
+    live.reviewers[0].state = TaskState::Done;
+    live.reviewers[0].reported = 2;
+    let frac_rev_1 = live.progress_fraction();
+    live.stage = ReviewStage::Pairing;
+    let frac_pair = live.progress_fraction();
+    live.stage = ReviewStage::Checking;
+    live.check_total = 2;
+    live.check_completed = 1;
+    let frac_check = live.progress_fraction();
+    live.stage = ReviewStage::Saving;
+    let frac_save = live.progress_fraction();
+    assert!(frac_collect < frac_rev_0);
+    assert!(frac_rev_0 < frac_rev_1);
+    assert!(frac_rev_1 < frac_pair);
+    assert!(frac_pair < frac_check);
+    assert!(frac_check < frac_save);
+
+    progress::save_progress(&paths, &live).unwrap();
+    // Spawn a short-lived process to get a guaranteed-dead PID.
+    let mut dead_child =
+        std::process::Command::new("/bin/sh").arg("-c").arg("exit 0").spawn().unwrap();
+    let dead_pid = dead_child.id();
+    let _ = dead_child.wait();
+    let stale = ReviewProgress {
+        id: "cr-dead-b".to_owned(),
+        worktree: wt_b.to_string_lossy().into_owned(),
+        pid: dead_pid,
+        ..live.clone()
+    };
+    progress::save_progress(&paths, &stale).unwrap();
+
+    // Dead process entry is reaped automatically; live entry is returned and filtered accurately.
+    let all = progress::list_active_reviews(&paths, None);
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].id, "cr-live-a");
+    assert_eq!(progress::list_active_reviews(&paths, Some(&wt_a.to_string_lossy())).len(), 1);
+    assert!(progress::list_active_reviews(&paths, Some(&wt_b.to_string_lossy())).is_empty());
+}
+
+#[test]
 fn change_review_telemetry_is_strictly_opt_in_and_records_completion_and_failure() {
     let mut agents = Agents::new();
     let found = review(json!([

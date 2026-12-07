@@ -15,8 +15,8 @@ pub(crate) use tempest_browser::{browser_server, browser_view};
 pub(crate) use tempest_editor::editor_view;
 pub(crate) use tempest_host_fs as host_fs;
 pub(crate) use tempest_panels::{
-    fan_out_view, palette, scheduled_work_view, session_manager_view, session_panel,
-    worktree_manager_view,
+    change_review_view, fan_out_view, palette, scheduled_work_view, session_manager_view,
+    session_panel, worktree_manager_view,
 };
 pub(crate) use tempest_pr_review::pr_review_view;
 pub(crate) use tempest_ui::{

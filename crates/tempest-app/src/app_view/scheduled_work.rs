@@ -75,6 +75,7 @@ impl AppView {
         self.managing = None;
         self.fan_out_view = None;
         self.claude_cloud = None;
+        self.change_reviews = None;
 
         let (paths, live, repos, worktrees) = {
             let core = self.core.read(cx);

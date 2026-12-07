@@ -210,11 +210,11 @@ impl AppView {
         let panel = match &self.session_panel {
             Some(panel) => panel.clone(),
             None => {
-                let (history, service) = {
+                let (history, service, paths) = {
                     let core = self.core.read(cx);
-                    (core.history.clone(), core.insights_service.clone())
+                    (core.history.clone(), core.insights_service.clone(), core.paths.clone())
                 };
-                let panel = cx.new(|cx| SessionPanel::new(history, service, cx));
+                let panel = cx.new(|cx| SessionPanel::new(history, service, paths, cx));
                 cx.subscribe_in(
                     &panel,
                     window,
@@ -255,6 +255,14 @@ impl AppView {
                             this.core.update(cx, |core, _| {
                                 core.panel_prs.insert(worktree_path.clone(), urls.clone());
                             });
+                        }
+                        SessionPanelEvent::OpenChangeReviews { worktree_path, review_id } => {
+                            this.open_change_reviews(
+                                Some(worktree_path.clone()),
+                                review_id.clone(),
+                                window,
+                                cx,
+                            );
                         }
                     },
                 )

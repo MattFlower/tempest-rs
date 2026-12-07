@@ -13,6 +13,8 @@ here. `PORTING.md` has the full account of what was carried over and how.
 
 ### Added
 
+- The **HOSTS** heading in the sidebar has a **+** button that opens **Add SSH Host…**. Before, adding another host meant going through the **…** menu beside **Add repository**.
+
 ### Fixed
 
 ### Changed

@@ -1632,7 +1632,19 @@ impl AppView {
                 .text_size(px(10.))
                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                 .text_color(theme::overlay())
-                .child("HOSTS")
+                .child(div().flex_1().child("HOSTS"))
+                .child(
+                    div().debug_selector(|| "hosts-add-host".to_owned()).child(
+                        Button::new("hosts-add-host")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Plus)
+                            .tooltip("Add SSH Host…")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.run_command("add-host", window, cx)
+                            })),
+                    ),
+                )
                 .into_any_element(),
         );
         for name in names {
@@ -3465,6 +3477,24 @@ mod tests {
         assert!(!install);
         assert!(said.contains("Connection refused"), "{said}");
         assert!(!add_failure(&refused("already_added"), "vps").1);
+    }
+
+    #[gpui_kit::test]
+    fn the_hosts_heading_has_a_button_that_adds_a_host(cx: &mut gpui_kit::TestAppContext) {
+        use super::super::test_support::app_on_repo;
+        let (_scratch, view, cx) = app_on_repo(cx);
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| core.host_folders.add("box", "/srv/app").unwrap());
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let bounds = cx.debug_bounds("hosts-add-host").expect("the heading has a + button");
+        cx.simulate_click(bounds.center(), gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+        // Without herdr-core, Add SSH Host says it is needed.
+        view.read_with(cx, |app, _| {
+            assert!(app.notice.as_deref().is_some_and(|notice| notice.contains("herdr-core")));
+        });
     }
 
     #[gpui_kit::test]

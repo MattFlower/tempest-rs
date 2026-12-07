@@ -2333,6 +2333,8 @@ mod tests {
             labels: vec![],
             identifier: Some("TEM-9".into()),
             branch_name: Some("matt/tem-9-new-session-from-linear-ticket".into()),
+            comments: Vec::new(),
+            comments_truncated: false,
         };
         let created = manager.create_worktree_from_issue(&repo.id, None, None, &detail).unwrap();
         assert_eq!(created.worktree.name, "tem-9-new-session-from-linear-ticket");
@@ -2365,6 +2367,8 @@ mod tests {
             labels: vec![],
             identifier: None,
             branch_name: None,
+            comments: Vec::new(),
+            comments_truncated: false,
         };
         let created = manager.create_worktree_from_issue(&repo.id, None, None, &detail).unwrap();
         assert_eq!(created.worktree.name, "issue-42-fix-login-timeout");
@@ -2444,6 +2448,8 @@ mod tests {
             labels: vec![],
             identifier: None,
             branch_name: None,
+            comments: Vec::new(),
+            comments_truncated: false,
         };
         let created = manager.create_worktree_from_issue(&repo.id, None, None, &detail).unwrap();
         assert!(created.warnings.is_empty(), "unexpected warnings: {:?}", created.warnings);

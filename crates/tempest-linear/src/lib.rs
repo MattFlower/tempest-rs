@@ -26,8 +26,8 @@ pub mod provider;
 pub mod fake;
 
 pub use api::{
-    CLAIM_ATTACHMENT_URL, ClaimOutcome, DEFAULT_CLAIM_VERIFY_DELAY, DoneTransition, IssueQuery,
-    LinearClient, Mine, StateTransition, TeamWithStates, WorkflowState,
+    CLAIM_ATTACHMENT_URL, ClaimOutcome, Comment, DEFAULT_CLAIM_VERIFY_DELAY, DoneTransition,
+    IssueQuery, LinearClient, Mine, StateTransition, TeamWithStates, WorkflowState,
 };
 pub use credentials::{Account, Auth, Connection, Credentials};
 pub use http::Endpoints;

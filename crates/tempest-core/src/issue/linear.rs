@@ -123,6 +123,8 @@ mod tests {
             labels: Vec::new(),
             identifier: Some("TEM-9".into()),
             branch_name: Some(branch.into()),
+            comments: Vec::new(),
+            comments_truncated: false,
         };
         assert_eq!(detail("me/tem-9-fix-it").branch_name(), "me/tem-9-fix-it");
         for bad in ["", "-x", "a/../b", "a//b", "a/.b", "a b", "a.lock", "a/", "x;rm"] {

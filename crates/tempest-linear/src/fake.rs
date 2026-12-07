@@ -30,6 +30,8 @@ struct State {
     team_states: HashMap<String, Vec<Value>>,
     /// Attachments per issue ID (`id-TEM-9` → attachments array).
     attachments: HashMap<String, Vec<Value>>,
+    /// Comments per issue ID (`id-TEM-9` → comments array).
+    comments: HashMap<String, Vec<Value>>,
     next_attachment_id: u64,
     /// One-shot simulated competing writer: `(uppercase_identifier -> (other_instance, other_claim))`.
     /// Immediately after `attachmentCreate` writes a claim for that issue, the
@@ -56,6 +58,8 @@ struct State {
     attachment_read_error: Option<String>,
     /// Make `attachmentDelete` mutations fail with this error message.
     attachment_delete_error: Option<String>,
+    /// Make comment reads (`comments(...)`) fail with this error message.
+    comments_error: Option<String>,
     requests: Vec<Recorded>,
 }
 
@@ -78,6 +82,20 @@ pub fn default_team_states(team_key: &str) -> Vec<Value> {
         json!({ "id": format!("state-{key}-done"), "name": "Done", "type": "completed", "position": 4.0 }),
         json!({ "id": format!("state-{key}-canceled"), "name": "Canceled", "type": "canceled", "position": 5.0 }),
     ]
+}
+
+/// A comment as Linear's API returns it.
+pub fn comment_json(id: &str, author: &str, body: &str, created_at: &str) -> Value {
+    json!({
+        "id": id,
+        "body": body,
+        "createdAt": created_at,
+        "resolvedAt": null,
+        "user": { "name": author },
+        "externalUser": null,
+        "botActor": null,
+        "parent": null
+    })
 }
 
 /// A full issue as Linear's API returns it.
@@ -144,6 +162,27 @@ impl FakeLinear {
                 .or_insert_with(|| default_team_states(team_key));
         }
         state.issues.push(issue);
+    }
+
+    /// Add a comment to an issue identified by its identifier (`TEM-9`) or ID.
+    pub fn add_comment(&self, identifier: &str, comment: Value) {
+        let mut state = self.state.lock().unwrap();
+        let wanted = identifier.to_ascii_uppercase();
+        let issue_id = state
+            .issues
+            .iter()
+            .find(|i| {
+                i["identifier"].as_str().is_some_and(|id| id.eq_ignore_ascii_case(&wanted))
+                    || i["id"].as_str().is_some_and(|id| id.eq_ignore_ascii_case(&wanted))
+            })
+            .and_then(|i| i["id"].as_str().map(str::to_owned))
+            .unwrap_or_else(|| format!("id-{wanted}"));
+        state.comments.entry(issue_id).or_default().push(comment);
+    }
+
+    /// Force comment reads (`comments(...)`) to fail with `message` (or clear with `None`).
+    pub fn set_comments_error(&self, message: Option<&str>) {
+        self.state.lock().unwrap().comments_error = message.map(str::to_owned);
     }
 
     /// Replace the workflow states for `team_key`.
@@ -623,6 +662,31 @@ fn graphql(state: &mut State, authorization: Option<&str>, body: &str) -> (u16, 
                     let issue_id = issue["id"].as_str().unwrap_or_default();
                     let nodes = state.attachments.get(issue_id).cloned().unwrap_or_default();
                     issue["attachments"] = json!({ "nodes": nodes });
+                }
+                if query.contains("comments(") {
+                    if let Some(error) = &state.comments_error {
+                        return (200, json!({ "errors": [{ "message": error }] }));
+                    }
+                    let issue_id = issue["id"].as_str().unwrap_or_default();
+                    let mut all = state.comments.get(issue_id).cloned().unwrap_or_default();
+                    // Linear's `comments(orderBy: createdAt)` returns newest first.
+                    all.sort_by(|a, b| {
+                        b["createdAt"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .cmp(a["createdAt"].as_str().unwrap_or_default())
+                    });
+                    let first = request["variables"]["first"].as_u64().unwrap_or(50) as usize;
+                    let start: usize = request["variables"]["after"]
+                        .as_str()
+                        .and_then(|a| a.parse().ok())
+                        .unwrap_or(0);
+                    let end = (start + first).min(all.len());
+                    let more = end < all.len();
+                    issue["comments"] = json!({
+                        "nodes": all[start.min(end)..end],
+                        "pageInfo": { "hasNextPage": more, "endCursor": more.then(|| end.to_string()) }
+                    });
                 }
                 (200, json!({ "data": { "issue": issue } }))
             }

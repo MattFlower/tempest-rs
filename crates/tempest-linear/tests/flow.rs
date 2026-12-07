@@ -8,7 +8,7 @@ use std::time::Duration;
 use tempest_core::config::{LinearRepoConfig, LinearTicketScope};
 use tempest_core::issue::{IssueProvider, IssueSource};
 use tempest_linear::credentials::MemoryStore;
-use tempest_linear::fake::{FakeLinear, browser_get, issue_json};
+use tempest_linear::fake::{FakeLinear, browser_get, comment_json, issue_json};
 use tempest_linear::oauth::{CLIENT_ID, SignIn};
 use tempest_linear::{
     Auth, ClaimOutcome, Connection, Credentials, Error, LinearClient, LinearIssueProvider,
@@ -300,10 +300,16 @@ fn lists_teams_finds_available_tickets_and_transitions_states() {
         )
         .unwrap();
     match claimed {
-        ClaimOutcome::Claimed { issue, previous_state_id, claim_attachment_id } => {
+        ClaimOutcome::Claimed {
+            issue,
+            previous_state_id,
+            claim_attachment_id,
+            comments_warning,
+        } => {
             assert_eq!(issue.summary.state.name, "In Progress");
             assert_eq!(previous_state_id.as_deref(), Some("state-tem-todo"));
             assert!(claim_attachment_id.is_some());
+            assert!(comments_warning.is_none());
         }
         other => panic!("expected Claimed, got {other:?}"),
     }
@@ -500,4 +506,136 @@ fn available_query_is_case_insensitive_pages_past_300_and_teams_query_is_flat() 
     let team_req = fake.requests().into_iter().find(|r| r.body.contains("teams(")).unwrap();
     assert!(!team_req.body.contains("states("), "teams query must stay flat: {}", team_req.body);
     assert!(fake.requests().iter().any(|r| r.body.contains("workflowStates(")));
+}
+
+#[test]
+fn fetches_paginated_comments_on_issue_and_claim_and_handles_comment_errors() {
+    let fake = FakeLinear::start();
+    fake.accept_api_key("k");
+    fake.add_issue(issue_json("TEM-70", "Ticket with comments", "Main body", "me/tem-70"));
+    fake.add_comment(
+        "TEM-70",
+        comment_json("c-1", "Alice", "First clarification", "2026-12-01T10:00:00Z"),
+    );
+    let mut reply = comment_json("c-2", "", "Bot reply", "2026-12-01T10:05:00Z");
+    reply["user"] = serde_json::Value::Null;
+    reply["botActor"] = serde_json::json!({ "name": "LinearBot" });
+    reply["parent"] = serde_json::json!({ "id": "c-1" });
+    fake.add_comment("TEM-70", reply);
+    let mut ext = comment_json("c-3", "", "From Slack", "2026-12-01T10:10:00Z");
+    ext["user"] = serde_json::Value::Null;
+    ext["externalUser"] = serde_json::json!({ "name": "Slack User" });
+    ext["resolvedAt"] = serde_json::json!("2026-12-01T11:00:00Z");
+    fake.add_comment("TEM-70", ext);
+
+    let auth = Auth::new(Arc::new(MemoryStore::default()), fake.endpoints.clone());
+    auth.save(Credentials::ApiKey { key: "k".into() }, None).unwrap();
+    let client = LinearClient::new(auth);
+    let provider = LinearIssueProvider::new(client.clone());
+
+    // Direct fetch via IssueProvider populates comments and author fallbacks.
+    let reference = tempest_core::issue::linear::parse_linear_target("TEM-70").unwrap();
+    let detail = provider.fetch_issue(Path::new("/"), &reference).unwrap();
+    assert_eq!(detail.comments.len(), 3);
+    assert!(!detail.comments_truncated);
+    let by_id = |id: &str| detail.comments.iter().find(|c| c.id == id).unwrap();
+    assert_eq!(by_id("c-1").author, "Alice");
+    assert_eq!(by_id("c-2").author, "LinearBot");
+    assert_eq!(by_id("c-2").parent_id.as_deref(), Some("c-1"));
+    assert_eq!(by_id("c-3").author, "Slack User");
+    assert!(by_id("c-3").resolved);
+
+    // Claiming without moving to In Progress also includes comments.
+    let claimed_no_move = client
+        .claim_issue_for_worktree("TEM-70", "Todo", None, "inst-1", "c-0", Duration::ZERO)
+        .unwrap();
+    match claimed_no_move {
+        ClaimOutcome::Claimed { issue, comments_warning, .. } => {
+            assert_eq!(issue.comments.len(), 3);
+            assert!(comments_warning.is_none());
+        }
+        other => panic!("expected Claimed, got {other:?}"),
+    }
+
+    // Claiming with state transition includes comments too.
+    let claimed = client
+        .claim_issue_for_worktree(
+            "TEM-70",
+            "Todo",
+            Some("In Progress"),
+            "inst-1",
+            "c-1",
+            Duration::ZERO,
+        )
+        .unwrap();
+    match claimed {
+        ClaimOutcome::Claimed { issue, comments_warning, .. } => {
+            assert_eq!(issue.summary.state.name, "In Progress");
+            assert_eq!(issue.comments.len(), 3);
+            assert!(comments_warning.is_none());
+        }
+        other => panic!("expected Claimed, got {other:?}"),
+    }
+
+    // Comment fetch failure after claim surfaces a non-fatal warning without losing the claim.
+    fake.add_issue(issue_json("TEM-71", "Comment failure", "Body", "me/tem-71"));
+    fake.set_comments_error(Some("comments query timed out"));
+    let claimed_warn = client
+        .claim_issue_for_worktree(
+            "TEM-71",
+            "Todo",
+            Some("In Progress"),
+            "inst-1",
+            "c-2",
+            Duration::ZERO,
+        )
+        .unwrap();
+    match claimed_warn {
+        ClaimOutcome::Claimed { issue, comments_warning, .. } => {
+            assert_eq!(issue.summary.state.name, "In Progress");
+            assert!(issue.comments.is_empty());
+            assert!(
+                comments_warning.as_deref().is_some_and(|w| w.contains("comments query timed out")),
+                "expected comments warning, got {comments_warning:?}"
+            );
+        }
+        other => panic!("expected Claimed, got {other:?}"),
+    }
+    fake.set_comments_error(None);
+
+    // Pagination beyond 50 comments fetches all pages up to 200 and flags truncation past 200.
+    fake.add_issue(issue_json("TEM-72", "Many comments", "Body", "me/tem-72"));
+    for n in 1..=65 {
+        fake.add_comment(
+            "TEM-72",
+            comment_json(
+                &format!("m-{n}"),
+                "Matt",
+                &format!("Comment #{n}"),
+                &format!("2026-12-01T10:{:02}:{:02}Z", n / 60, n % 60),
+            ),
+        );
+    }
+    let issue_65 = client.issue("TEM-72").unwrap().unwrap();
+    assert_eq!(issue_65.comments.len(), 65);
+    assert!(!issue_65.comments_truncated);
+
+    fake.add_issue(issue_json("TEM-73", "Huge thread", "Body", "me/tem-73"));
+    for n in 1..=205 {
+        fake.add_comment(
+            "TEM-73",
+            comment_json(
+                &format!("h-{n}"),
+                "Matt",
+                &format!("Entry #{n}"),
+                &format!("2026-12-01T{:02}:{:02}:00Z", n / 60, n % 60),
+            ),
+        );
+    }
+    let issue_205 = client.issue("TEM-73").unwrap().unwrap();
+    assert_eq!(issue_205.comments.len(), 200);
+    assert!(issue_205.comments_truncated);
+    // Because Linear returns newest first, the 200 fetched comments include #205 and drop #1..#5.
+    assert!(issue_205.comments.iter().any(|c| c.body == "Entry #205"));
+    assert!(!issue_205.comments.iter().any(|c| c.body == "Entry #1"));
 }

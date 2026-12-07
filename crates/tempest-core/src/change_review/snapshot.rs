@@ -5,7 +5,7 @@
 //! saving the diff and file contents as they stood when the review ran lets
 //! the Change Reviews screen open file links at their exact review-time state.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::Read as _;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use super::scope::{ChangeScope, relative_path};
-use super::{Finding, REVIEWS_DIR, ReviewReport, reviews_dir, valid_id};
+use super::{Finding, REVIEWS_DIR, ReviewReport, Tier, reviews_dir, valid_id};
 use crate::config::{Paths, write_atomic_private_under};
 use crate::pr::unified_diff::{DiffFile, parse_unified_diff_raw};
 use crate::process::run_with_timeout;
@@ -64,7 +64,7 @@ pub enum FileSnapshotOrigin {
     CurrentWorktree,
     /// The file was deleted in the reviewed change; only its review-time diff is available.
     DeletedInReview,
-    /// Full file text is unavailable (e.g. exceeded snapshot budget on an archived worktree),
+    /// Full file text is unavailable (e.g. exceeded snapshot budget or clean-filtered),
     /// but the file's review-time diff is available.
     DiffOnly,
 }
@@ -104,9 +104,61 @@ fn truncate_utf8(text: &str, max_bytes: usize) -> (&str, bool) {
     (&text[..end], true)
 }
 
-fn is_binary_prefix(bytes: &[u8]) -> bool {
-    let probe_len = bytes.len().min(8192);
-    bytes[..probe_len].contains(&0)
+/// Validate `bytes` as strict text matching `tempest_core::files::is_text`
+/// (no NUL byte anywhere in `bytes` and valid UTF-8). When `hit_cap` is true,
+/// an incomplete multi-byte UTF-8 sequence split right at the truncation
+/// boundary is trimmed cleanly rather than rejected.
+fn decode_strict_text(bytes: &[u8], hit_cap: bool) -> Option<String> {
+    if bytes.contains(&0) {
+        return None;
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(text) => Some(text.to_owned()),
+        Err(err) if hit_cap && err.error_len().is_none() => {
+            std::str::from_utf8(&bytes[..err.valid_up_to()]).ok().map(str::to_owned)
+        }
+        Err(_) => None,
+    }
+}
+
+/// Return the subset of `paths` that have a Git `filter` attribute set in
+/// `.gitattributes` (clean/smudge filters). Working-copy bytes of filtered
+/// files are never archived directly because Git's clean filter may redact
+/// secrets that exist in the raw working copy.
+fn clean_filtered_paths(worktree: &Path, paths: &[String]) -> HashSet<String> {
+    if paths.is_empty() || !worktree.is_dir() {
+        return HashSet::new();
+    }
+    let mut out_set = HashSet::new();
+    // Batch in chunks so command lines never hit OS argument limits.
+    for chunk in paths.chunks(200) {
+        let Ok(output) = Command::new("git")
+            .args(["check-attr", "-z", "filter", "--"])
+            .args(chunk)
+            .current_dir(worktree)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        else {
+            continue;
+        };
+        if !output.status.success() {
+            continue;
+        }
+        let mut parts = output.stdout.split(|&b| b == 0);
+        let _ = parts.next_back();
+        while let (Some(path_b), Some(attr_b), Some(val_b)) =
+            (parts.next(), parts.next(), parts.next())
+        {
+            let Ok(path_s) = std::str::from_utf8(path_b) else { continue };
+            let Ok(attr_s) = std::str::from_utf8(attr_b) else { continue };
+            let Ok(val_s) = std::str::from_utf8(val_b) else { continue };
+            if attr_s == "filter" && !matches!(val_s, "unspecified" | "unset") {
+                out_set.insert(path_s.to_owned());
+            }
+        }
+    }
+    out_set
 }
 
 /// Open a plain (non-symlink, non-FIFO) file at relative path `rel` inside
@@ -191,10 +243,10 @@ fn open_plain_file_pinned(worktree: &Path, rel: &str) -> Option<std::fs::File> {
     std::fs::File::open(&cur).ok()
 }
 
-/// Read up to `max_bytes` of a plain (non-symlink, non-FIFO) text file inside
-/// `worktree` at relative path `rel`. Rejects symlinks anywhere along `rel`,
-/// non-regular files (such as pipes or devices), and binary files, and bounds
-/// the final UTF-8 string to at most `max_bytes` bytes even after lossy decoding.
+/// Read up to `max_bytes` of a plain (non-symlink, non-FIFO) strict UTF-8 text
+/// file inside `worktree` at relative path `rel`. Rejects symlinks anywhere
+/// along `rel`, non-regular files (pipes/devices), NUL bytes anywhere in the
+/// read buffer, and invalid UTF-8.
 fn read_text_bounded_in_worktree(
     worktree: &Path,
     rel: &str,
@@ -204,71 +256,87 @@ fn read_text_bounded_in_worktree(
         return None;
     }
     let file = open_plain_file_pinned(worktree, rel)?;
-    // Read at most `max_bytes + 1` bytes so we never pull a huge file into
-    // memory just to discard or truncate it.
     let mut buf = Vec::new();
     let limit = (max_bytes as u64).saturating_add(1);
     file.take(limit).read_to_end(&mut buf).ok()?;
-    if is_binary_prefix(&buf) {
-        return None;
-    }
     let read_truncated = buf.len() > max_bytes;
     if read_truncated {
         buf.truncate(max_bytes);
     }
-    let decoded = String::from_utf8_lossy(&buf);
-    // Lossy decoding replaces invalid bytes with 3-byte U+FFFD; enforce the
-    // byte cap on the resulting UTF-8 text as well.
-    let (bounded, utf8_truncated) = truncate_utf8(&decoded, max_bytes);
-    Some(SnapshotFile { content: bounded.to_owned(), truncated: read_truncated || utf8_truncated })
+    let content = decode_strict_text(&buf, read_truncated)?;
+    Some(SnapshotFile { content, truncated: read_truncated })
 }
 
-/// Parse a `path:line` (or `path:line-end`, or `path (symbol)`) reference such
-/// as a checker's `source` or `passage_source`, matching `decide::Sources::has_quote`.
+fn is_request_citation(trimmed: &str) -> bool {
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "request" {
+        return true;
+    }
+    if let Some(rest) = lower.strip_prefix("request") {
+        // Treat `"request (paragraph 2)"`, `"request: ..."`, `"request, ..."` as
+        // request citations, but NOT filenames like `"request.rs"` or `"requests/client.py"`.
+        return rest.chars().next().is_some_and(|ch| {
+            ch.is_whitespace() || matches!(ch, '(' | ':' | ',' | ';' | '-' | '–')
+        });
+    }
+    false
+}
+
+/// Parse a `path:line` (or `path:line-end`, `path (symbol)`, or `docs/Design Notes.md:12`)
+/// reference such as a checker's `source` or `passage_source`.
 /// Returns `None` for request citations or invalid/escaping paths.
 pub fn parse_source_location(worktree: &Path, raw: &str) -> Option<(String, Option<usize>)> {
     let trimmed = raw.trim().trim_matches('`').trim();
-    if trimmed.is_empty() || trimmed.to_ascii_lowercase().starts_with("request") {
+    if trimmed.is_empty() || is_request_citation(trimmed) {
         return None;
     }
-    // Match `decide.rs`: take the first whitespace-separated token so annotations
-    // like `src/a.rs (some_function)` or `src/a.rs:12-14 (note)` resolve to `src/a.rs`.
-    let token = trimmed
-        .split_whitespace()
-        .next()
-        .unwrap_or_default()
-        .trim_matches(|c: char| matches!(c, '`' | ',' | ';' | '(' | ')'));
-    if token.is_empty() || token.to_ascii_lowercase().starts_with("request") {
+    // Strip a trailing parenthetical annotation such as `src/a.rs (some_function)`
+    // or `docs/Design Notes.md:12 (section 2)` while keeping spaces inside filenames.
+    let without_note = if trimmed.ends_with(')') {
+        match trimmed.rfind(" (") {
+            Some(at) => trimmed[..at].trim(),
+            None => trimmed,
+        }
+    } else {
+        trimmed
+    };
+    let clean = without_note.trim_matches(|c: char| matches!(c, '`' | ',' | ';')).trim();
+    if clean.is_empty() || is_request_citation(clean) {
         return None;
     }
     // Split off a trailing `:line` or `:line-end` if present.
-    let (path_part, line) = match token.rsplit_once(':') {
+    let (path_part, line) = match clean.rsplit_once(':') {
         Some((prefix, suffix)) => {
             let line_str = suffix.split(['-', '–']).next().unwrap_or(suffix).trim();
             if let Ok(n) = line_str.parse::<usize>()
                 && n > 0
             {
-                (prefix, Some(n))
+                (prefix.trim(), Some(n))
             } else {
-                (token, None)
+                (clean, None)
             }
         }
-        None => (token, None),
+        None => (clean, None),
     };
     let rel = relative_path(worktree, path_part)?;
     Some((rel, line))
 }
 
 /// Capture the diff and changed files from `worktree` at the start of a review,
-/// before any edits can happen while the reviewers run.
+/// before any edits can happen while the reviewers run. Clean-filtered files
+/// are skipped so unredacted working-copy secrets are never archived.
 pub fn capture_initial_snapshot(review_id: &str, scope: &ChangeScope) -> ReviewSnapshot {
     let (diff_slice, diff_truncated) = truncate_utf8(&scope.diff_text, MAX_DIFF_BYTES);
+    let candidate_paths: Vec<String> =
+        scope.files.iter().filter_map(|f| relative_path(&scope.worktree, &f.path)).collect();
+    let filtered = clean_filtered_paths(&scope.worktree, &candidate_paths);
+
     let mut files = BTreeMap::new();
     let mut total_bytes = 0usize;
-    for diff_file in &scope.files {
-        let Some(rel) = relative_path(&scope.worktree, &diff_file.path) else {
+    for rel in candidate_paths {
+        if filtered.contains(&rel) {
             continue;
-        };
+        }
         if total_bytes >= MAX_TOTAL_FILE_BYTES {
             break;
         }
@@ -289,16 +357,24 @@ pub fn capture_initial_snapshot(review_id: &str, scope: &ChangeScope) -> ReviewS
     }
 }
 
-/// Ensure every file referenced by any finding or checker citation is present
-/// in `snapshot.files` (when still under the budget).
+/// Ensure files referenced by non-withheld findings or their checker citations
+/// are present in `snapshot.files` (within budget). Because every changed file
+/// was already captured at review start by [`capture_initial_snapshot`], any
+/// remaining cited file is unchanged since `snapshot.head` and is read directly
+/// from `git show <head>:<rel>`, which preserves exact review-start contents
+/// (immune to mid-review edits), respects Git clean filters, and never archives
+/// untracked or gitignored files.
 pub fn augment_snapshot_for_findings(
     worktree: &Path,
     findings: &[Finding],
     snapshot: &mut ReviewSnapshot,
 ) {
+    if snapshot.head.is_empty() {
+        return;
+    }
     let mut total_bytes: usize = snapshot.files.values().map(|f| f.content.len()).sum();
     let mut needed = Vec::new();
-    for finding in findings {
+    for finding in findings.iter().filter(|f| f.tier != Tier::Withheld) {
         if let Some(rel) = relative_path(worktree, &finding.file) {
             needed.push(rel);
         }
@@ -319,7 +395,9 @@ pub fn augment_snapshot_for_findings(
             break;
         }
         let remaining = (MAX_TOTAL_FILE_BYTES - total_bytes).min(MAX_FILE_BYTES);
-        if let Some(snap) = read_text_bounded_in_worktree(worktree, &rel, remaining) {
+        if let GitShowResult::Text(snap) =
+            run_git_show_bounded(worktree, &format!("{}:{rel}", snapshot.head), remaining)
+        {
             total_bytes += snap.content.len();
             snapshot.files.insert(rel, snap);
         }
@@ -375,7 +453,7 @@ enum GitShowResult {
 /// Stream at most `max_bytes + 1` bytes from `git show <spec>` so a huge blob
 /// in git history is never buffered in full just to truncate it.
 fn run_git_show_bounded(worktree: &Path, spec: &str, max_bytes: usize) -> GitShowResult {
-    if !worktree.is_dir() {
+    if max_bytes == 0 || !worktree.is_dir() {
         return GitShowResult::Unavailable;
     }
     let Ok(mut child) = Command::new("git")
@@ -397,7 +475,6 @@ fn run_git_show_bounded(worktree: &Path, spec: &str, max_bytes: usize) -> GitSho
     let mut buf = Vec::new();
     let read_ok = stdout.take(limit).read_to_end(&mut buf).is_ok();
     let hit_cap = buf.len() > max_bytes;
-    // If we hit the byte cap, stop git early rather than letting it write the rest.
     if hit_cap {
         let _ = child.kill();
         let _ = child.wait();
@@ -422,18 +499,13 @@ fn run_git_show_bounded(worktree: &Path, spec: &str, max_bytes: usize) -> GitSho
     if !read_ok {
         return GitShowResult::Unavailable;
     }
-    if is_binary_prefix(&buf) {
-        return GitShowResult::Binary;
-    }
     if hit_cap {
         buf.truncate(max_bytes);
     }
-    let decoded = String::from_utf8_lossy(&buf);
-    let (bounded, utf8_truncated) = truncate_utf8(&decoded, max_bytes);
-    GitShowResult::Text(SnapshotFile {
-        content: bounded.to_owned(),
-        truncated: hit_cap || utf8_truncated,
-    })
+    match decode_strict_text(&buf, hit_cap) {
+        Some(content) => GitShowResult::Text(SnapshotFile { content, truncated: hit_cap }),
+        None => GitShowResult::Binary,
+    }
 }
 
 /// Find `rel_path` in `diff_text` and accurately determine whether *this*
@@ -488,8 +560,9 @@ fn git_diff_for_file(worktree: &Path, base: &str, head: &str, rel: &str) -> Opti
 /// Load a file as it stood when `report` ran, preferring:
 /// 1. The saved review snapshot (`<id>.snapshot.json`), which includes uncommitted edits
 ///    (and detects uncommitted deletions from the saved deletion diff before consulting HEAD).
-/// 2. `git show <report.head>:<rel_path>` (bounded stream fallback for older reports).
-/// 3. The live plain file in `report.worktree` on disk.
+/// 2. `git show <report.head>:<rel_path>` (bounded stream fallback for older reports
+///    and clean-filtered files).
+/// 3. The live plain file in `report.worktree` on disk (skipping clean-filtered files).
 /// 4. If file contents are absent but a diff is available, returns that diff
 ///    with `DeletedInReview` (when status is Deleted) or `DiffOnly`.
 pub fn load_file_at_review(
@@ -534,11 +607,13 @@ pub fn load_file_at_review(
         });
     }
 
-    // Fallback 1: git commit recorded as `report.head` (bounded stream).
+    // Fallback 1: git commit recorded as `report.head` (bounded stream, already clean-filtered).
     if !report.head.is_empty() {
         match run_git_show_bounded(worktree, &format!("{}:{rel}", report.head), MAX_FILE_BYTES) {
             GitShowResult::Binary => {
-                return Err(format!("'{rel}' is a binary file and cannot be previewed as text."));
+                return Err(format!(
+                    "'{rel}' is binary or not valid UTF-8 and cannot be previewed as text."
+                ));
             }
             GitShowResult::Text(snap_file) => {
                 if diff.is_none() {
@@ -559,8 +634,12 @@ pub fn load_file_at_review(
         }
     }
 
-    // Fallback 2: current plain file on disk in the worktree (never following symlinks).
-    if let Some(snap_file) = read_text_bounded_in_worktree(worktree, &rel, MAX_FILE_BYTES) {
+    // Fallback 2: current plain file on disk (never following symlinks, and never
+    // reading raw working-copy bytes for files with a Git clean filter).
+    let is_clean_filtered = !clean_filtered_paths(worktree, std::slice::from_ref(&rel)).is_empty();
+    if !is_clean_filtered
+        && let Some(snap_file) = read_text_bounded_in_worktree(worktree, &rel, MAX_FILE_BYTES)
+    {
         return Ok(ResolvedReviewFile {
             path: rel,
             content: snap_file.content,

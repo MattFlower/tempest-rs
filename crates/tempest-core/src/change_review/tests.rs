@@ -568,7 +568,8 @@ fn review_saves_point_in_time_file_snapshots_and_cleans_up_live_progress() {
     assert!(fallback.content.contains("line twenty"), "{}", fallback.content);
     assert!(!fallback.content.contains("completely rewritten later"));
 
-    // Source location parser accepts file:line, `file (symbol)`, and ignores request or escaping paths.
+    // Source location parser accepts file:line, `file (symbol)`, files with spaces,
+    // and filenames starting with `request`, while ignoring request citations or escaping paths.
     assert_eq!(
         snapshot::parse_source_location(repo.path(), "src/lib.rs:20-25"),
         Some(("src/lib.rs".to_owned(), Some(20)))
@@ -577,9 +578,119 @@ fn review_saves_point_in_time_file_snapshots_and_cleans_up_live_progress() {
         snapshot::parse_source_location(repo.path(), "src/lib.rs (some_function)"),
         Some(("src/lib.rs".to_owned(), None))
     );
+    assert_eq!(
+        snapshot::parse_source_location(repo.path(), "docs/Design Notes.md:12"),
+        Some(("docs/Design Notes.md".to_owned(), Some(12)))
+    );
+    assert_eq!(
+        snapshot::parse_source_location(repo.path(), "docs/Design Notes.md:12 (overview)"),
+        Some(("docs/Design Notes.md".to_owned(), Some(12)))
+    );
+    assert_eq!(
+        snapshot::parse_source_location(repo.path(), "request.rs:12"),
+        Some(("request.rs".to_owned(), Some(12)))
+    );
+    assert_eq!(
+        snapshot::parse_source_location(repo.path(), "requests/client.py:20"),
+        Some(("requests/client.py".to_owned(), Some(20)))
+    );
     assert_eq!(snapshot::parse_source_location(repo.path(), "request"), None);
     assert_eq!(snapshot::parse_source_location(repo.path(), "request (paragraph 2)"), None);
+    assert_eq!(snapshot::parse_source_location(repo.path(), "Request: section 1"), None);
     assert_eq!(snapshot::parse_source_location(repo.path(), "../secrets:1"), None);
+}
+
+#[test]
+fn snapshot_respects_clean_filters_strict_text_and_non_withheld_augmentation() {
+    use std::collections::BTreeMap;
+
+    let repo = repository();
+    // Configure a .gitattributes clean filter on secrets.cfg, plus a file with a NUL byte past 8 KiB
+    // and an invalid-UTF-8 file, plus a gitignored .env.local.
+    std::fs::write(repo.path().join(".gitattributes"), "secrets.cfg filter=redact\n").unwrap();
+    std::fs::write(repo.path().join(".gitignore"), ".env.local\n").unwrap();
+    std::fs::write(repo.path().join("secrets.cfg"), "token=raw-plaintext\n").unwrap();
+    std::fs::write(repo.path().join(".env.local"), "API_KEY=do-not-archive\n").unwrap();
+    let mut late_nul = vec![b'a'; 9000];
+    late_nul.push(0);
+    std::fs::write(repo.path().join("late_nul.txt"), &late_nul).unwrap();
+    std::fs::write(repo.path().join("bad_utf8.txt"), [0x61, 0xff, 0xfe, 0x0a]).unwrap();
+    // An unchanged tracked policy file to test review-start augmentation via HEAD.
+    std::fs::write(repo.path().join("policy.md"), "Retries are forbidden.\n").unwrap();
+    super::scope::tests::sh(
+        repo.path(),
+        "git add .gitattributes .gitignore secrets.cfg late_nul.txt bad_utf8.txt policy.md && git commit -q -m 'attrs and binary'",
+    );
+    // Modify secrets.cfg in working copy so it's in the diff.
+    std::fs::write(repo.path().join("secrets.cfg"), "token=edited-plaintext\n").unwrap();
+
+    let scope = super::scope::tests::scope(repo.path());
+    let mut snap = snapshot::capture_initial_snapshot("cr-strict-1", &scope);
+    // Clean-filtered file, NUL-past-8KiB file, and invalid-UTF-8 file must all be excluded.
+    assert!(!snap.files.contains_key("secrets.cfg"), "clean-filtered file must not be archived");
+    assert!(!snap.files.contains_key("late_nul.txt"), "NUL byte past 8 KiB must be rejected");
+    assert!(!snap.files.contains_key("bad_utf8.txt"), "invalid UTF-8 must be rejected");
+
+    // Edit policy.md mid-review (after HEAD) — augmentation must read HEAD's review-start bytes!
+    std::fs::write(repo.path().join("policy.md"), "Retries are required.\n").unwrap();
+    let withheld_env = Finding {
+        id: "F1".to_owned(),
+        tier: Tier::Withheld,
+        severity: Severity::Minor,
+        title: "Out of scope".to_owned(),
+        file: ".env.local".to_owned(),
+        line: 1,
+        failure_scenario: String::new(),
+        consequence: Consequence::Unclear,
+        trigger: Trigger::Unclear,
+        origin: Origin::PreExisting,
+        evidence: String::new(),
+        rule: String::new(),
+        security: false,
+        reviewers: vec!["Claude".to_owned()],
+        corroborated: false,
+        grounded: false,
+        why: String::new(),
+        withheld_as: Some(WithheldAs::OutOfScope),
+        check: None,
+    };
+    let ask_policy = Finding {
+        id: "F2".to_owned(),
+        tier: Tier::Ask,
+        severity: Severity::Major,
+        title: "Retries".to_owned(),
+        file: "src/lib.rs".to_owned(),
+        line: 1,
+        failure_scenario: String::new(),
+        consequence: Consequence::WrongResult,
+        trigger: Trigger::NormalUse,
+        origin: Origin::Introduced,
+        evidence: String::new(),
+        rule: String::new(),
+        security: false,
+        reviewers: vec!["Claude".to_owned()],
+        corroborated: false,
+        grounded: true,
+        why: String::new(),
+        withheld_as: None,
+        check: Some(Check {
+            holds: Holds::Yes,
+            cause: Cause::Change,
+            intent: Intent::Stated,
+            quote: "Retries are forbidden.".to_owned(),
+            source: "policy.md:1".to_owned(),
+            quote_found: true,
+            ..Default::default()
+        }),
+    };
+    snap.files.remove("policy.md");
+    snapshot::augment_snapshot_for_findings(repo.path(), &[withheld_env, ask_policy], &mut snap);
+    // Withheld finding's ignored file must NOT be archived.
+    assert!(!snap.files.contains_key(".env.local"));
+    // Non-withheld checker citation captures HEAD (review-start) content, not mid-review edit!
+    let policy = snap.files.get("policy.md").expect("policy.md augmented from HEAD");
+    assert_eq!(policy.content, "Retries are forbidden.\n");
+    let _ = BTreeMap::<String, String>::new();
 }
 
 #[test]

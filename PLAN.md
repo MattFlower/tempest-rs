@@ -182,7 +182,7 @@ The heart of the product. Port `session-manager.ts`, `hooks/`, `attention/`, `mc
   - An agent's id is its terminal id (the `tempest.terminal` label, which is also `TEMPEST_AGENT_ID`). Kind, workspace, tab label, parent, last sender and whether hooks are active are labels on the terminal, so they survive the app.
   - `agent launch` builds the command with `tempest-core::agents` and calls `terminal.run`; the app sees the `created` event and gives the terminal a tab (label `tempest.focus=1` asks it to show the tab).
   - `agent send` is `terminal.send` (`--now` is `force`; `--raw` uses `terminal.keys`/attach input). Each message is also appended to the target's inbox file under the data directory (`inbox/<agent>.jsonl`, last 50), which `agent inbox` reads and from which `agent wait` takes the body of a message that woke it.
-  - `agent wait` is `terminal.wait` in slices, mapped to tempest2's statuses and exit codes; `agent read` is `terminal.read`.
+  - `agent wait` is `terminal.wait` in slices, mapped to tempest2's statuses and exit codes; `agent read` is `terminal.read`; `agent read --raw` watches the terminal (`terminal.attach` with `observe`), plays herdr-core's first paint into a scratch emulator of the terminal's size and serializes it with its colours, as tempest2 serializes its xterm.
   - `workspace create` uses `tempest-core`'s workspace manager in the CLI process; the app notices new workspaces on its periodic check.
   - It works while the app is closed. `crates/tempest-control` keeps the shared types and text handling.
   - Two exceptions, each argued in its own document; anything else that seems to need a port, a socket or a resident process is refused by default:

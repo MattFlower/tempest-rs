@@ -239,8 +239,8 @@ fn execute(
             let sent = connect()?.reply(message, from, no_header, now)?;
             io.show(json, &sent, format::sent(&sent));
         }
-        Command::AgentRead { target, lines, raw: _ } => {
-            let output = connect()?.read(&target, lines)?;
+        Command::AgentRead { target, lines, raw } => {
+            let output = connect()?.read(&target, lines, raw)?;
             io.show(json, &output, output.text.clone());
         }
         Command::AgentInbox { target, limit, pending } => {

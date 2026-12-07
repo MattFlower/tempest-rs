@@ -138,8 +138,8 @@ targets your current worktree and attaches your agent ID automatically.
   - Replies to `lastSenderAgentId ?? parentAgentId` with your agent ID header attached.
 - `tempest agent inbox [id] [--limit <N>] [--pending] [--json]` (alias: `messages`)
   - Reads verbatim the messages agents sent you (or another agent, when `id` is given), newest last. Use it when a message scrolled past or arrived while you were busy.
-- `tempest agent read <id> [--lines <N>] [--json]`
-  - Reads the last `N` lines (default `100`) of rendered terminal output.
+- `tempest agent read <id> [--lines <N>] [--raw] [--json]`
+  - Reads the last `N` lines (default `100`) of rendered terminal output (`--raw` keeps ANSI escapes).
 - `tempest agent wait <id> [--timeout <sec>] [--for <any|idle|needs-input|exit|message>] [--json]`
   - Waits until the agent finishes its turn, needs input, sends you a message, or exits (default `--for any`, `--timeout 300`, `0` = no timeout). Use `--for message` or `--for exit` on Pi or hookless agents.
 - `tempest agent whoami [--json]`

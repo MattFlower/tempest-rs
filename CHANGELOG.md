@@ -21,6 +21,7 @@ here. `PORTING.md` has the full account of what was carried over and how.
 
 ### Fixed
 
+- `tempest agent read --raw` keeps the colours and styles of an agent's terminal output as ANSI escape sequences, as it did in Tempest 2, and the `read_agent_output` MCP tool takes `raw: true` to do the same. Before, `--raw` was accepted but the output was always plain text.
 - A fan-out run on a busy Mac never used an SSH host whose clone of the repository has its only remote under a name other than `origin` (such as `upstream`) when the run's base commit had to be fetched there first. The host now fetches from that remote.
 
 ### Changed

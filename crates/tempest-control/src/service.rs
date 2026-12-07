@@ -12,6 +12,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -816,6 +817,28 @@ fn bracketed_paste_setting(bytes: &[u8]) -> Option<bool> {
     }
     setting
 }
+
+/// Hands a watched stream to `read_raw`, and lets it know when the stream
+/// ends by letting go of the sender.
+struct RawSink(Option<mpsc::Sender<Vec<u8>>>);
+
+impl AttachSink for RawSink {
+    fn data(&mut self, bytes: &[u8]) {
+        if let Some(sender) = &self.0 {
+            let _ = sender.send(bytes.to_vec());
+        }
+    }
+    fn closed(&mut self, _reason: Value) {
+        self.0 = None;
+    }
+}
+
+/// How long `agent read --raw` waits for the first piece of a terminal's
+/// paint, how long a pause after one means the paint is over, and how long
+/// after the first piece it listens at most.
+const RAW_READ_FIRST: Duration = Duration::from_secs(5);
+const RAW_READ_QUIET: Duration = Duration::from_millis(150);
+const RAW_READ_LIMIT: Duration = Duration::from_secs(2);
 
 struct Discard;
 
@@ -3826,12 +3849,22 @@ impl Control {
         })
     }
 
-    /// The last `lines` lines of an agent's terminal, as plain text.
-    pub fn read(&mut self, target: &str, lines: usize) -> Result<ReadOutputResult, ControlError> {
+    /// The last `lines` lines of an agent's terminal, as plain text, or
+    /// with `raw` keeping the escape sequences of its colours and styles.
+    pub fn read(
+        &mut self,
+        target: &str,
+        lines: usize,
+        raw: bool,
+    ) -> Result<ReadOutputResult, ControlError> {
         self.ensure_host_agent_control_enabled()?;
         let agent = self.agent(target)?;
         let lines = lines.clamp(1, 10_000);
-        let text = self.hc.read(&agent.terminal.address, lines as u32).map_err(hc_error)?;
+        let text = if raw {
+            self.read_raw(&agent.terminal.address, lines)?
+        } else {
+            self.hc.read(&agent.terminal.address, lines as u32).map_err(hc_error)?
+        };
         let lines = tail_lines(&text, lines);
         Ok(ReadOutputResult {
             id: agent.id,
@@ -3841,6 +3874,44 @@ impl Control {
             text: lines.join("\n"),
             lines,
         })
+    }
+
+    /// A terminal's screen and `lines` lines of history with their escape
+    /// sequences. herdr-core's plain read drops them, so watch the
+    /// terminal's stream and play its first paint (and any output that
+    /// comes while it does) into a terminal of the same size, then write
+    /// that out, as tempest2 serializes its xterm.
+    fn read_raw(&self, address: &str, lines: usize) -> Result<String, ControlError> {
+        let (sender, receiver) = mpsc::channel();
+        let (attachment, terminal) = self
+            .hc
+            .observe(address, lines as u32, Box::new(RawSink(Some(sender))))
+            .map_err(hc_error)?;
+        let size = tempest_term::TermSize::new(terminal.cols, terminal.rows);
+        let mut replay = tempest_term::Replay::new(size, lines);
+        // The paint comes in pieces with nothing to mark its end: take what
+        // comes until the stream goes quiet, or for a while at most when the
+        // program never stops printing. Each piece is played as it comes,
+        // so nothing piles up.
+        let first = receiver.recv_timeout(RAW_READ_FIRST);
+        let Ok(first) = first else {
+            attachment.detach();
+            return Err(ControlError::new(
+                503,
+                "herdr_core_unavailable",
+                "herdr-core sent nothing for the terminal's screen; try again",
+            ));
+        };
+        replay.feed(&first);
+        let deadline = Instant::now() + RAW_READ_LIMIT;
+        while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+            match receiver.recv_timeout(RAW_READ_QUIET.min(left)) {
+                Ok(piece) => replay.feed(&piece),
+                Err(_) => break,
+            }
+        }
+        attachment.detach();
+        Ok(replay.finish(lines + usize::from(size.rows)))
     }
 
     // --- Waiting ---

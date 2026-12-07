@@ -7805,6 +7805,7 @@ dependencies = [
  "tempest-core",
  "tempest-hc",
  "tempest-linear",
+ "tempest-term",
  "tempfile",
  "thiserror 2.0.21",
  "uuid",

@@ -242,6 +242,7 @@ pub fn tools(config: Option<&McpToolConfig>) -> Vec<Value> {
             json!({
                 "target_id": text("Target coding-agent ID."),
                 "lines": { "type": "integer", "minimum": 1, "maximum": 10000, "description": "Number of trailing lines to return (default 100, range 1-10000)." },
+                "raw": flag("When true, preserve raw ANSI escape sequences."),
             }),
             &["target_id"],
         ),
@@ -948,7 +949,8 @@ fn call_tool(
         "read_agent_output" => {
             let target = args.text("target_id")?.unwrap_or_default();
             let lines = args.integer("lines")?.unwrap_or(100);
-            done(serde_json::to_value(connect()?.read(&target, lines)?).unwrap_or_default())
+            let raw = args.flag("raw")?;
+            done(serde_json::to_value(connect()?.read(&target, lines, raw)?).unwrap_or_default())
         }
         "wait_for_agent" => {
             let target = args.text("target_id")?.unwrap_or_default();

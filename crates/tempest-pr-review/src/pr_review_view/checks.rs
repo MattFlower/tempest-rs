@@ -1211,7 +1211,9 @@ impl PrReviewView {
                     .tooltip("Open on GitHub")
                     .on_click(cx.listener(move |_, event: &ClickEvent, _, cx| {
                         cx.stop_propagation();
-                        cx.emit(Self::open_url_event(url.clone(), event));
+                        if let Some(ev) = Self::open_url_event(&url, event) {
+                            cx.emit(ev);
+                        }
                     })),
             );
         }
@@ -1289,7 +1291,9 @@ impl PrReviewView {
                     "Open check on GitHub",
                 )
                 .on_click(cx.listener(move |_, event: &ClickEvent, _, cx| {
-                    cx.emit(Self::open_url_event(url.clone(), event))
+                    if let Some(ev) = Self::open_url_event(&url, event) {
+                        cx.emit(ev);
+                    }
                 })),
             );
         }

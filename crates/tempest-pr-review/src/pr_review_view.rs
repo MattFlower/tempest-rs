@@ -547,12 +547,13 @@ enum ClearWhenDone {
 }
 
 impl PrReviewView {
-    fn open_url_event(url: String, event: &ClickEvent) -> PrReviewEvent {
-        if tempest_ui::keys::command_held(&event.modifiers()) {
-            PrReviewEvent::OpenExternally(url)
+    fn open_url_event(url: &str, event: &ClickEvent) -> Option<PrReviewEvent> {
+        let safe = safe_http_url(url)?.to_owned();
+        Some(if tempest_ui::keys::command_held(&event.modifiers()) {
+            PrReviewEvent::OpenExternally(safe)
         } else {
-            PrReviewEvent::OpenUrl(url)
-        }
+            PrReviewEvent::OpenUrl(safe)
+        })
     }
 
     pub fn new(
@@ -4209,7 +4210,9 @@ impl PrReviewView {
                             .tooltip("Open on GitHub")
                             .on_click(cx.listener(move |_, event: &ClickEvent, _, cx| {
                                 cx.stop_propagation();
-                                cx.emit(Self::open_url_event(url.clone(), event));
+                                if let Some(ev) = Self::open_url_event(&url, event) {
+                                    cx.emit(ev);
+                                }
                             })),
                     );
                 }
@@ -6118,7 +6121,9 @@ impl PrReviewView {
             .child(
                 chrome::tool_button("review-open", IconName::ExternalLink, None, "Open in browser")
                     .on_click(cx.listener(move |_, event: &ClickEvent, _, cx| {
-                        cx.emit(Self::open_url_event(url.clone(), event))
+                        if let Some(ev) = Self::open_url_event(&url, event) {
+                            cx.emit(ev);
+                        }
                     })),
             )
             .children(self.render_merge_button(detail, cx))

@@ -84,23 +84,27 @@ Commits that port a tempest2 change carry a `Tempest2-Sync: <sha>` trailer.
 
 ## Changelog
 
-Every change a user could notice adds an entry to the `## Unreleased` section
-of `CHANGELOG.md`, in the same commit or pull request as the change. Releases
-take their notes from it (the `/release` skill), so a change without an entry
-ships unannounced.
+Every change a user could notice adds a new fragment file under `changelog.d/`
+(for example `changelog.d/tem-42-fix-terminal-resize.md` or
+`changelog.d/worktree-order.md`), in the same commit or pull request as the
+change. Do not edit `CHANGELOG.md` directly in pull requests — keeping each
+entry in its own file prevents merge conflicts across parallel pull requests.
+Releases fold the fragments into `CHANGELOG.md` (via `scripts/changelog.py` in
+the `/release` skill), so a change without a fragment ships unannounced.
 
-- Put it under `### Added` (something new), `### Fixed` (something that was
-  wrong), `### Changed` (something that now behaves differently) or
-  `### Removed`. Leave the empty headings in place.
+- Put entries under `### Added` (something new), `### Fixed` (something that
+  was wrong), `### Changed` (something that now behaves differently) or
+  `### Removed`, using `- ` bullets. Include only the headings your fragment
+  uses (no empty headings); one fragment may include multiple headings.
 - Write for the person using Tempest, not for the reviewer: what they see and
   can do now, named as the app names it (menu items, buttons, settings pages,
   shortcuts). Say what was wrong before for a fix. No crate, type or function
   names, except a config key, file, command or variable the user deals with.
 - A larger change starts with a bold sentence that sums it up, then the
-  details in plain sentences (see the entries already there).
-- If an unreleased entry already covers the feature you are changing, edit
-  that entry rather than adding a second one.
+  details in plain sentences (see the entries already in `CHANGELOG.md`).
+- If a fragment in `changelog.d/` already covers the unreleased feature you
+  are changing, edit that fragment rather than adding a second one.
 - Leave out what users cannot notice: refactors, tests, CI, docs in
   `AI_DOCS/`, the website.
-- Before opening a pull request, check that `git diff main -- CHANGELOG.md`
-  shows your entry.
+- Before opening a pull request, run `scripts/changelog.py check` and verify
+  that `git diff main -- changelog.d/` shows your entry.

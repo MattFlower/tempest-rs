@@ -11,13 +11,7 @@ here. `PORTING.md` has the full account of what was carried over and how.
 
 ## Unreleased
 
-### Added
-
-### Fixed
-
-### Changed
-
-### Removed
+Unreleased entries live as individual files in [`changelog.d/`](changelog.d/) so parallel pull requests do not conflict. They are folded into this file when cutting a release.
 
 ## [0.40.0] - 2026-12-07
 

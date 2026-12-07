@@ -1,6 +1,6 @@
 ---
 name: release
-description: Cut a release of Tempest. Reads CHANGELOG.md, suggests a version, updates the changelog and Cargo.toml, tags, pushes, and verifies the GitHub release. Use when the user says "cut a release", "make a release", "release", or "tag a release".
+description: Cut a release of Tempest. Folds changelog.d/ fragments into CHANGELOG.md, suggests a version, updates Cargo.toml, tags, pushes, and verifies the GitHub release. Use when the user says "cut a release", "make a release", "release", or "tag a release".
 allowed-tools: Bash, Read, Edit, AskUserQuestion
 ---
 
@@ -19,8 +19,8 @@ pushed until the user has confirmed the version in Step 1.
    - **in progress or queued**: tell the user, watch it with `gh run watch RUN_ID --repo REPO --exit-status`, and go on only if it succeeds.
    - **failure or cancelled**: stop and report it (`gh run view RUN_ID --repo REPO --log-failed`). Do not release a commit whose CI is red.
    - **no run for the commit**: tell the user, and ask whether to run `cargo test --workspace` here instead. Go on only if they agree and it passes.
-5. Read `CHANGELOG.md` and review the items under the `## Unreleased` section.
-6. If the Unreleased section has no meaningful entries (only empty headings), stop and tell the user there is nothing to release.
+5. Run `scripts/changelog.py check` and `scripts/changelog.py preview --require-entries` to review the unreleased fragments in `changelog.d/`.
+6. If `changelog.d/` has no fragment files (`preview --require-entries` exits non-zero), stop and tell the user there is nothing to release.
 7. Based on the scope of changes, suggest a version number following semver. Show the user the summary and your suggested version.
 8. Ask the user to confirm or provide a different version number. Do not proceed until confirmed.
 
@@ -30,36 +30,27 @@ Run `date +%Y-%m-%d`. Do not guess or hardcode the date.
 
 ## Step 3: Update CHANGELOG.md
 
-1. Replace `## Unreleased` with `## [VERSION] - YYYY-MM-DD`. Under that heading, delete any `###` subsection that has no entries.
-2. Above the new version heading, add a fresh Unreleased section with empty subsections, so `## Unreleased` stays at the top:
+1. Fold the fragments in `changelog.d/` into `CHANGELOG.md` and remove the consumed fragment files:
 
 ```
-## Unreleased
-
-### Added
-
-### Fixed
-
-### Changed
-
-### Removed
+scripts/changelog.py release VERSION --date YYYY-MM-DD
 ```
 
-3. Read the first 25 lines of `CHANGELOG.md` to check the edit. The release workflow takes its notes from the `## [VERSION]` section, so the heading must have exactly that form.
+2. Read the first 30 lines of `CHANGELOG.md` to check the edit, and run `scripts/changelog.py check`. The release workflow takes its notes from the `## [VERSION]` section, so the heading must have exactly that form (`## [VERSION] - YYYY-MM-DD`), empty subsections are omitted, and `## Unreleased` stays at the top pointing to `changelog.d/`.
 
 ## Step 4: Update the version
 
 The version is in one place: `version` under `[workspace.package]` in the root `Cargo.toml`. Every crate, the bundle's `Info.plist` (`scripts/bundle.sh` reads it from there) and `TERM_PROGRAM_VERSION` follow it.
 
 1. Change it with the Edit tool.
-2. Run `cargo update --workspace` so that `Cargo.lock` takes the new version (it rewrites only the workspace crates' entries and compiles nothing). Check with `git diff --stat` that only `CHANGELOG.md`, `Cargo.toml` and `Cargo.lock` changed, and that the `Cargo.lock` diff is only the workspace crates' version lines.
+2. Run `cargo update --workspace` so that `Cargo.lock` takes the new version (it rewrites only the workspace crates' entries and compiles nothing). Check with `git status --short` and `git diff --stat` that only `CHANGELOG.md`, `Cargo.toml`, `Cargo.lock`, and the removed fragments in `changelog.d/` changed, and that the `Cargo.lock` diff is only the workspace crates' version lines.
 
 No local build or test run: Step 1 checked that CI passed on this commit, and the release workflow runs `cargo test --workspace` again and publishes nothing unless it passes.
 
 ## Step 5: Commit
 
 ```
-git add CHANGELOG.md Cargo.toml Cargo.lock
+git add CHANGELOG.md Cargo.toml Cargo.lock changelog.d
 git commit -m "Release VERSION"
 git push
 ```

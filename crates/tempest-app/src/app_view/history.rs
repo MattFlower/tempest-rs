@@ -210,11 +210,11 @@ impl AppView {
         let panel = match &self.session_panel {
             Some(panel) => panel.clone(),
             None => {
-                let (history, service) = {
+                let (history, service, paths) = {
                     let core = self.core.read(cx);
-                    (core.history.clone(), core.insights_service.clone())
+                    (core.history.clone(), core.insights_service.clone(), core.paths.clone())
                 };
-                let panel = cx.new(|cx| SessionPanel::new(history, service, cx));
+                let panel = cx.new(|cx| SessionPanel::new(history, service, paths, cx));
                 cx.subscribe_in(
                     &panel,
                     window,
@@ -222,6 +222,16 @@ impl AppView {
                         SessionPanelEvent::OpenChangedFile { path, request } => {
                             this.open_changed_file(&path.clone(), request.clone(), window, cx)
                         }
+                        SessionPanelEvent::OpenPlanFile(path) => {
+                            this.open_file(&path.clone(), None, None, window, cx)
+                        }
+                        SessionPanelEvent::OpenPlanInEditor(path) => this.open_file(
+                            &path.clone(),
+                            None,
+                            Some(tempest_core::pane::EditorType::BuiltIn),
+                            window,
+                            cx,
+                        ),
                         SessionPanelEvent::OpenUrl(url) => {
                             this.open_in_browser_tab(&url.clone(), window, cx)
                         }
@@ -245,6 +255,14 @@ impl AppView {
                             this.core.update(cx, |core, _| {
                                 core.panel_prs.insert(worktree_path.clone(), urls.clone());
                             });
+                        }
+                        SessionPanelEvent::OpenChangeReviews { worktree_path, review_id } => {
+                            this.open_change_reviews(
+                                Some(worktree_path.clone()),
+                                review_id.clone(),
+                                window,
+                                cx,
+                            );
                         }
                     },
                 )
@@ -473,6 +491,98 @@ mod tests {
                     && ed.is_dirty()
                     && ed.change_summary() == (1, 1)
             })
+        });
+    }
+
+    #[gpui_kit::test]
+    fn session_panel_instructions_shows_linear_issue_and_opens_plan_file_in_viewer(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::Modifiers;
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let session_id = "bbbbbbbb-1111-2222-3333-cccccccccccc";
+        let claude = scratch._dir.path().join("claude");
+        let plans_dir = claude.join("plans");
+        std::fs::create_dir_all(&plans_dir).unwrap();
+        let plan_path = plans_dir.join("quiet-river.md");
+        std::fs::write(&plan_path, "# TEM-17 Plan\n\nMove issue into Instructions.\n").unwrap();
+        let project_dir = claude.join("projects").join(claude_project_dir_name(&scratch.worktree));
+        std::fs::create_dir_all(&project_dir).unwrap();
+        std::fs::write(
+            project_dir.join(format!("{session_id}.jsonl")),
+            format!(
+                "{}\n",
+                json!({
+                    "type": "user",
+                    "slug": "quiet-river",
+                    "cwd": scratch.worktree,
+                    "message": {"content": "Write a plan"}
+                })
+            ),
+        )
+        .unwrap();
+
+        let scratch_service = Service::new(
+            claude,
+            scratch._dir.path().join("codex"),
+            scratch._dir.path().join("brain"),
+        );
+        let linear_issue = tempest_core::issue::LinkedIssue {
+            source: tempest_core::issue::IssueSource::Linear,
+            number: 17,
+            title: "Linear issue in \"Changes\" section".into(),
+            url: "https://linear.app/tempest-rs/issue/TEM-17".into(),
+            repo_slug: None,
+            identifier: Some("TEM-17".into()),
+        };
+        view.update_in(cx, |app, window, cx| {
+            app.core.update(cx, |core, _| {
+                core.insights_service =
+                    std::sync::Arc::new(parking_lot::Mutex::new(scratch_service));
+                core.issue_links.insert(scratch.worktree.clone(), linear_issue);
+            });
+            let pane_id = app.current_pane(cx).unwrap().id.clone();
+            let mut tab = PaneTab::new(PaneTabKind::Claude, "Claude");
+            tab.session_id = Some(session_id.to_owned());
+            app.add_tab(&pane_id, tab, window, cx);
+            app.session_panel_visible = true;
+            app.sync_session_panel(window, cx);
+            cx.notify();
+        });
+
+        eventually(
+            cx,
+            "Session panel renders Instructions above Changes with issue and plan",
+            |cx| {
+                cx.debug_bounds("panel-instructions-section").is_some()
+                    && cx.debug_bounds("panel-linked-issue").is_some()
+                    && cx.debug_bounds("panel-plan-0").is_some()
+                    && cx.debug_bounds("panel-changes-section").is_some()
+            },
+        );
+
+        let instructions = cx.debug_bounds("panel-instructions-section").unwrap();
+        let changes = cx.debug_bounds("panel-changes-section").unwrap();
+        let issue = cx.debug_bounds("panel-linked-issue").unwrap();
+        let plan = cx.debug_bounds("panel-plan-0").unwrap();
+        let changes_summary = cx.debug_bounds("panel-changes-summary").unwrap();
+        assert!(instructions.bottom() <= changes.origin.y);
+        assert!(issue.origin.y < changes_summary.origin.y);
+        assert!(plan.origin.y < changes_summary.origin.y);
+
+        // Clicking the plan link opens it in the Markdown viewer.
+        cx.simulate_click(plan.center(), Modifiers::default());
+        cx.run_until_parked();
+
+        let expected_path = plan_path.to_string_lossy().into_owned();
+        view.read_with(cx, |app, cx| {
+            let (_, tree) = app.current_tree(cx).unwrap();
+            let found = tree.all_panes().into_iter().flat_map(|pane| pane.tabs.iter()).any(|tab| {
+                tab.kind == PaneTabKind::MarkdownViewer
+                    && tab.markdown_file_path.as_deref() == Some(expected_path.as_str())
+            });
+            assert!(found, "expected a MarkdownViewer tab for {expected_path}");
         });
     }
 }

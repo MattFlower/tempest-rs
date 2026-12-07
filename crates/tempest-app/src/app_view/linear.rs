@@ -306,6 +306,8 @@ pub(super) fn linear_page(view: &WeakEntity<AppView>) -> SettingPage {
                             "tickets",
                             "status",
                             "workflow",
+                            "pr",
+                            "pull request",
                         ]),
                 )
                 .item(
@@ -557,11 +559,13 @@ fn auto_pickup_field(view: &WeakEntity<AppView>, cx: &App) -> AnyElement {
             .as_deref()
             .and_then(tempest_core::issue::sanitize_instructions)
             .is_some();
-        let summary = if has_repo_instructions {
-            format!("{team} · {avail} → {in_prog} → {done} · Custom instructions")
-        } else {
-            format!("{team} · {avail} → {in_prog} → {done}")
-        };
+        let mut summary = format!("{team} · {avail} → {in_prog} → {done}");
+        if cfg.should_request_pr() {
+            summary.push_str(" · Requests PR");
+        }
+        if has_repo_instructions {
+            summary.push_str(" · Custom instructions");
+        }
         let error = status.as_ref().and_then(|s| s.last_error.clone());
         let waiting = status.as_ref().and_then(|s| s.waiting.clone());
         let repo_for_settings = repo.clone();

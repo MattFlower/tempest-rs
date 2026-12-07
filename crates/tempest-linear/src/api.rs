@@ -6,6 +6,7 @@
 //! me, open, in these teams, with these labels…) and becomes Linear's
 //! `IssueFilter`; [`LinearClient::search_issues`] pages through the result.
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -62,6 +63,52 @@ impl Viewer {
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct Named {
     pub name: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct OptionalName {
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct CommentParent {
+    pub id: String,
+}
+
+/// A comment on a Linear issue.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Comment {
+    pub id: String,
+    pub body: String,
+    /// Highlighted passage referenced by an inline comment, if any.
+    #[serde(default)]
+    pub quoted_text: Option<String>,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub resolved_at: Option<String>,
+    #[serde(default)]
+    pub user: Option<OptionalName>,
+    #[serde(default)]
+    pub external_user: Option<OptionalName>,
+    #[serde(default)]
+    pub bot_actor: Option<OptionalName>,
+    #[serde(default)]
+    pub parent: Option<CommentParent>,
+}
+
+impl Comment {
+    /// Display name of whoever wrote this comment (workspace user, external
+    /// synced user, or bot actor), if Linear reported one with visible text.
+    pub fn author_name(&self) -> Option<&str> {
+        [&self.user, &self.external_user, &self.bot_actor]
+            .into_iter()
+            .flatten()
+            .filter_map(|actor| actor.name.as_deref().map(str::trim))
+            .find(|name| !tempest_core::markdown::sanitize_terminal_text(name).trim().is_empty())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -159,6 +206,8 @@ pub enum ClaimOutcome {
         /// The Tempest claim attachment ID, set when a claim attachment was
         /// written so the caller can remove it on rollback.
         claim_attachment_id: Option<String>,
+        /// Non-fatal error if fetching issue comments failed after claiming.
+        comments_warning: Option<String>,
     },
     /// The issue is no longer in the configured "Available" status.
     NoLongerAvailable { current_state: String },
@@ -206,6 +255,13 @@ pub struct Issue {
     pub description: Option<String>,
     /// The branch name Linear suggests (`me/tem-9-title`).
     pub branch_name: String,
+    /// Comments on the issue (populated by [`LinearClient::issue`] and
+    /// [`LinearClient::claim_issue_for_worktree`]).
+    #[serde(skip)]
+    pub comments: Vec<Comment>,
+    /// True when the issue had more comments than Tempest fetched.
+    #[serde(skip)]
+    pub comments_truncated: bool,
 }
 
 /// One page of a search.
@@ -305,9 +361,18 @@ impl IssueQuery {
     }
 }
 
+/// Maximum number of comments fetched per issue (Linear returns newest first,
+/// so this keeps the most recent comments).
+const MAX_ISSUE_COMMENTS: usize = 200;
+/// Comments asked for per GraphQL page.
+const COMMENTS_PAGE_SIZE: u32 = 50;
+
 const SUMMARY_FIELDS: &str = "id identifier number title url updatedAt priority \
      state { id name type } team { id key name } assignee { name } creator { name } \
      labels { nodes { name } }";
+
+const COMMENT_FIELDS: &str = "id body quotedText createdAt resolvedAt \
+     user { name } externalUser { name } botActor { name } parent { id }";
 
 const VIEWER_QUERY: &str = "query Viewer { viewer { id name email organization { name urlKey } } }";
 
@@ -324,6 +389,18 @@ const WORKFLOW_STATES_QUERY: &str = "query WorkflowStates($first: Int!, $after: 
 fn issue_query() -> String {
     format!(
         "query Issue($id: String!) {{ issue(id: $id) {{ {SUMMARY_FIELDS} description branchName }} }}"
+    )
+}
+
+fn issue_comments_query() -> String {
+    format!(
+        "query IssueComments($id: String!, $first: Int!, $after: String) {{ \
+           issue(id: $id) {{ \
+             comments(first: $first, after: $after, orderBy: createdAt) {{ \
+               nodes {{ {COMMENT_FIELDS} }} \
+               pageInfo {{ hasNextPage endCursor }} \
+             }} \
+           }} }}"
     )
 }
 
@@ -373,6 +450,16 @@ struct ViewerData {
 #[derive(Deserialize)]
 struct IssueData {
     issue: Option<Issue>,
+}
+
+#[derive(Deserialize)]
+struct IssueCommentsNode {
+    comments: Connection<Comment>,
+}
+
+#[derive(Deserialize)]
+struct IssueCommentsData {
+    issue: Option<IssueCommentsNode>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -596,16 +683,131 @@ impl LinearClient {
         }
     }
 
-    /// One issue by identifier (`TEM-9`) or ID; `None` if there is none the
-    /// signed-in person can see.
+    /// One issue by identifier (`TEM-9`) or ID, including its comments loaded
+    /// best-effort; `None` if there is none the signed-in person can see.
+    ///
+    /// Comments are fetched in a separate query so a comment error or timeout
+    /// never disguises an existing issue as missing or blocks worktree creation.
     pub fn issue(&self, id: &str) -> Result<Option<Issue>> {
         match self.query::<IssueData>(&issue_query(), json!({ "id": id })) {
-            Ok(data) => Ok(data.issue),
+            Ok(data) => match data.issue {
+                Some(mut issue) => {
+                    let (comments, comments_truncated, _warning) = self
+                        .load_comments_best_effort(&issue.summary.id, &issue.summary.identifier);
+                    issue.comments = comments;
+                    issue.comments_truncated = comments_truncated;
+                    Ok(Some(issue))
+                }
+                None => Ok(None),
+            },
             // Linear answers an unknown issue with an error, not null.
             Err(Error::Api(message)) if message.to_ascii_lowercase().contains("not found") => {
                 Ok(None)
             }
             Err(error) => Err(error),
+        }
+    }
+
+    /// Fetch comments for one issue by identifier or ID (up to
+    /// [`MAX_ISSUE_COMMENTS`], newest pages first as Linear orders them).
+    /// Returns `(comments, truncated)`.
+    pub fn issue_comments(&self, id: &str) -> Result<(Vec<Comment>, bool)> {
+        let mut comments = Vec::new();
+        let truncated = self.fetch_comments_from(id, None, &mut comments)?;
+        Ok((comments, truncated))
+    }
+
+    fn fetch_comments_from(
+        &self,
+        id: &str,
+        mut after: Option<String>,
+        comments: &mut Vec<Comment>,
+    ) -> Result<bool> {
+        let mut seen_cursors: HashSet<String> = HashSet::new();
+        if let Some(cursor) = &after {
+            seen_cursors.insert(cursor.clone());
+        }
+        let mut seen_ids: HashSet<String> = comments
+            .iter()
+            .filter_map(|c| {
+                let cid = c.id.trim();
+                (!cid.is_empty()).then(|| cid.to_owned())
+            })
+            .collect();
+
+        loop {
+            let remaining = MAX_ISSUE_COMMENTS.saturating_sub(comments.len());
+            if remaining == 0 {
+                return Ok(true);
+            }
+            let page_size = (remaining as u32).min(COMMENTS_PAGE_SIZE);
+            let data: IssueCommentsData = self.query(
+                &issue_comments_query(),
+                json!({ "id": id, "first": page_size, "after": after }),
+            )?;
+            let Some(conn) = data.issue.map(|i| i.comments) else {
+                return Err(Error::Api(format!(
+                    "Linear did not return issue {id} while loading comments."
+                )));
+            };
+
+            let mut added = 0usize;
+            let mut overflowed = false;
+            for node in conn.nodes {
+                let cid = node.id.trim();
+                if !cid.is_empty() && !seen_ids.insert(cid.to_owned()) {
+                    continue;
+                }
+                if comments.len() >= MAX_ISSUE_COMMENTS {
+                    overflowed = true;
+                    break;
+                }
+                comments.push(node);
+                added += 1;
+            }
+            if overflowed {
+                return Ok(true);
+            }
+            if !conn.page_info.has_next_page {
+                return Ok(false);
+            }
+            if comments.len() >= MAX_ISSUE_COMMENTS || added == 0 {
+                return Ok(true);
+            }
+            match conn.page_info.end_cursor {
+                Some(cursor) if seen_cursors.insert(cursor.clone()) => after = Some(cursor),
+                _ => return Ok(true),
+            }
+        }
+    }
+
+    fn load_comments_best_effort(
+        &self,
+        issue_id: &str,
+        identifier: &str,
+    ) -> (Vec<Comment>, bool, Option<String>) {
+        let mut comments = Vec::new();
+        match self.fetch_comments_from(issue_id, None, &mut comments) {
+            Ok(truncated) => (comments, truncated, None),
+            Err(err) => {
+                if comments.is_empty() {
+                    (
+                        comments,
+                        false,
+                        Some(format!(
+                            "Could not fetch comments for Linear issue {identifier}: {err}"
+                        )),
+                    )
+                } else {
+                    (
+                        comments,
+                        true,
+                        Some(format!(
+                            "Could not fetch all comments for Linear issue {identifier}: {err}"
+                        )),
+                    )
+                }
+            }
         }
     }
 
@@ -866,10 +1068,18 @@ impl LinearClient {
             });
         }
         let Some(target_name) = target_in_progress_status else {
+            let (comments, comments_truncated, comments_warning) = self.load_comments_best_effort(
+                &found.issue.summary.id,
+                &found.issue.summary.identifier,
+            );
+            let mut issue = found.issue;
+            issue.comments = comments;
+            issue.comments_truncated = comments_truncated;
             return Ok(ClaimOutcome::Claimed {
-                issue: Box::new(found.issue),
+                issue: Box::new(issue),
                 previous_state_id: None,
                 claim_attachment_id: None,
+                comments_warning,
             });
         };
         let target = resolve_team_state(&found.team, target_name)?;
@@ -937,10 +1147,17 @@ impl LinearClient {
             return Ok(ClaimOutcome::ClaimedByAnother { winner_instance });
         }
 
+        let (comments, comments_truncated, comments_warning) =
+            self.load_comments_best_effort(&updated.summary.id, &updated.summary.identifier);
+        let mut updated = updated;
+        updated.comments = comments;
+        updated.comments_truncated = comments_truncated;
+
         Ok(ClaimOutcome::Claimed {
             issue: Box::new(updated),
             previous_state_id,
             claim_attachment_id: Some(attachment_id),
+            comments_warning,
         })
     }
 

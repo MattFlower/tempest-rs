@@ -3,7 +3,9 @@
 
 use std::path::Path;
 
-use tempest_core::issue::{IssueDetail, IssueProvider, IssueRef, IssueSource, IssueSummary};
+use tempest_core::issue::{
+    IssueComment, IssueDetail, IssueProvider, IssueRef, IssueSource, IssueSummary,
+};
 
 use crate::api::{self, IssueQuery, LinearClient};
 
@@ -49,6 +51,18 @@ fn summary(issue: &api::IssueSummary) -> IssueSummary {
     }
 }
 
+fn comment(comment: &api::Comment) -> IssueComment {
+    IssueComment {
+        id: comment.id.clone(),
+        author: comment.author_name().unwrap_or_default().to_owned(),
+        body: comment.body.clone(),
+        quoted_text: comment.quoted_text.clone(),
+        created_at: comment.created_at.clone(),
+        parent_id: comment.parent.as_ref().map(|p| p.id.clone()),
+        resolved: comment.resolved_at.is_some(),
+    }
+}
+
 /// The issue as Tempest's worktree code takes it.
 pub fn detail(issue: &api::Issue) -> IssueDetail {
     let s = &issue.summary;
@@ -64,6 +78,8 @@ pub fn detail(issue: &api::Issue) -> IssueDetail {
         labels: s.labels.nodes.iter().map(|l| l.name.clone()).collect(),
         identifier: Some(s.identifier.clone()),
         branch_name: Some(issue.branch_name.clone()).filter(|b| !b.is_empty()),
+        comments: issue.comments.iter().map(comment).collect(),
+        comments_truncated: issue.comments_truncated,
     }
 }
 

@@ -57,6 +57,14 @@ pub struct ChangedFile {
     pub last_at: Option<String>,
 }
 
+/// A plan file written for this session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlanFile {
+    pub path: String,
+    pub title: String,
+    pub last_at: Option<String>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ArtifactKind {
     /// Tempest's `show_webpage`, `show_markdown` and `show_mermaid_diagram`.
@@ -178,7 +186,11 @@ pub struct Accumulator {
     pub turns: u32,
     pub tool_calls: u32,
     pub additional_dirs: Vec<String>,
+    pub slugs: Vec<String>,
     pub files: IndexMap<String, ChangedFile>,
+    /// Additional plan file paths observed outside `files` (shell redirections
+    /// and `apply_patch` move destinations), mapped to their latest timestamp.
+    pub plan_candidates: IndexMap<String, Option<String>>,
     pub artifacts: IndexMap<String, Artifact>,
     pub pull_requests: IndexMap<String, PullRequest>,
     pub sources: IndexMap<String, Source>,
@@ -224,6 +236,18 @@ impl Accumulator {
         self.additional_dirs.push(dir.to_owned());
     }
 
+    pub fn add_slug(&mut self, slug: &str) {
+        let slug = slug.trim();
+        if slug.is_empty()
+            || slug.contains(['/', '\\', '\0'])
+            || slug.starts_with('.')
+            || self.slugs.iter().any(|existing| existing == slug)
+        {
+            return;
+        }
+        self.slugs.push(slug.to_owned());
+    }
+
     /// A tool was called. `input` is its arguments: an object, or text.
     pub fn tool_call(
         &mut self,
@@ -238,6 +262,11 @@ impl Accumulator {
         let command = command_text(input);
         let text = command.clone().or_else(|| input.as_str().map(str::to_owned));
         let write_op = self.record_file_edits(&lower, object.as_ref(), text.as_deref(), timestamp);
+        if let Some(command) = command.as_deref() {
+            for target in extract_shell_markdown_targets(command) {
+                self.record_plan_candidate(&target, timestamp);
+            }
+        }
         self.record_sources(name, &lower, input, object.as_ref(), timestamp);
         let artifact_key = self.record_artifact(&lower, object.as_ref(), id, timestamp);
         let creates_pr = lower.contains("create_pull_request")
@@ -375,6 +404,18 @@ impl Accumulator {
         (path, ops.len() - 1)
     }
 
+    fn record_plan_candidate(&mut self, path: &str, timestamp: Option<&str>) {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let resolved = self.resolve_path(trimmed);
+        let entry = self.plan_candidates.entry(resolved).or_insert(None);
+        if let Some(timestamp) = timestamp {
+            *entry = Some(timestamp.to_owned());
+        }
+    }
+
     /// Note a backup Claude made of a file; the oldest is the one kept.
     pub fn record_file_backup(
         &mut self,
@@ -466,6 +507,7 @@ impl Accumulator {
     fn record_patch(&mut self, patch: &str, timestamp: Option<&str>) {
         struct Section {
             path: String,
+            move_to: Option<String>,
             action: String,
             added: u32,
             removed: u32,
@@ -497,6 +539,9 @@ impl Accumulator {
                 _ => FileEditOp::Replace(section.hunks),
             };
             this.touch_file(&section.path, section.added, section.removed, timestamp, op);
+            if let Some(dest) = &section.move_to {
+                this.record_plan_candidate(dest, timestamp);
+            }
         };
         let mut current: Option<Section> = None;
         for line in patch.split('\n') {
@@ -505,6 +550,7 @@ impl Accumulator {
                 current = Some(Section {
                     action: header[1].to_owned(),
                     path: header[2].to_owned(),
+                    move_to: None,
                     added: 0,
                     removed: 0,
                     hunks: Vec::new(),
@@ -521,8 +567,12 @@ impl Accumulator {
             }
             if line.starts_with("*** ") {
                 // A moved file's hunks no longer describe this path.
-                if line.starts_with("*** Move to:") {
+                if let Some(dest) = line.strip_prefix("*** Move to:") {
                     section.hunks.clear();
+                    let dest = dest.trim();
+                    if !dest.is_empty() {
+                        section.move_to = Some(dest.to_owned());
+                    }
                 }
                 continue;
             }
@@ -810,4 +860,224 @@ pub(crate) fn flatten_text(value: &Value) -> String {
 /// were tuned on.
 pub(crate) fn length(text: &str) -> usize {
     text.encode_utf16().count()
+}
+
+/// Extract literal `.md`/`.markdown` output paths written by shell redirections
+/// (`>`, `>>`, `>|`, `1>`, `&>`) or `tee`, skipping heredoc bodies.
+fn extract_shell_markdown_targets(command: &str) -> Vec<String> {
+    let mut targets = Vec::new();
+    let mut heredoc_end: Option<(String, bool)> = None;
+
+    for raw_line in command.lines() {
+        if let Some((ref delimiter, strip_tabs)) = heredoc_end {
+            let candidate = if strip_tabs { raw_line.trim_start_matches('\t') } else { raw_line };
+            if candidate == delimiter {
+                heredoc_end = None;
+            }
+            continue;
+        }
+        let tokens = tokenize_shell_line(raw_line);
+        let mut idx = 0;
+        let mut expecting_redir_target = false;
+        let mut in_tee = false;
+        let mut tee_after_double_dash = false;
+        while idx < tokens.len() {
+            let token = &tokens[idx];
+            idx += 1;
+            if token == "|" || token == "||" || token == "&&" || token == ";" || token == "&" {
+                expecting_redir_target = false;
+                in_tee = false;
+                tee_after_double_dash = false;
+                continue;
+            }
+            if expecting_redir_target {
+                expecting_redir_target = false;
+                if is_literal_markdown_target(token) {
+                    targets.push(token.clone());
+                }
+                continue;
+            }
+            if let Some(delim) = parse_heredoc_token(token, tokens.get(idx).map(String::as_str)) {
+                if token == "<<" || token == "<<-" {
+                    idx += 1;
+                }
+                if heredoc_end.is_none() {
+                    heredoc_end = Some(delim);
+                }
+                continue;
+            }
+            if is_output_redir_operator(token) {
+                expecting_redir_target = true;
+                continue;
+            }
+            if let Some(attached) = strip_output_redir_prefix(token) {
+                if is_literal_markdown_target(attached) {
+                    targets.push(attached.to_owned());
+                }
+                continue;
+            }
+            if in_tee {
+                if !tee_after_double_dash && token == "--" {
+                    tee_after_double_dash = true;
+                } else if !tee_after_double_dash && token.starts_with('-') {
+                    continue;
+                } else if is_literal_markdown_target(token) {
+                    targets.push(token.clone());
+                }
+                continue;
+            }
+            if token == "tee" || token.ends_with("/tee") {
+                in_tee = true;
+                tee_after_double_dash = false;
+            }
+        }
+    }
+    targets
+}
+
+fn tokenize_shell_line(line: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut chars = line.chars().peekable();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut has_token = false;
+
+    let flush = |tokens: &mut Vec<String>, current: &mut String, has_token: &mut bool| {
+        if *has_token {
+            tokens.push(std::mem::take(current));
+            *has_token = false;
+        }
+    };
+
+    while let Some(c) = chars.next() {
+        if in_single {
+            if c == '\'' {
+                in_single = false;
+            } else {
+                current.push(c);
+            }
+            continue;
+        }
+        if in_double {
+            if c == '"' {
+                in_double = false;
+            } else if c == '\\' {
+                if let Some(next) = chars.next() {
+                    current.push(next);
+                }
+            } else {
+                current.push(c);
+            }
+            continue;
+        }
+        match c {
+            '#' if !has_token => break,
+            ' ' | '\t' => flush(&mut tokens, &mut current, &mut has_token),
+            '\'' => {
+                in_single = true;
+                has_token = true;
+            }
+            '"' => {
+                in_double = true;
+                has_token = true;
+            }
+            '\\' => {
+                if let Some(next) = chars.next() {
+                    current.push(next);
+                    has_token = true;
+                }
+            }
+            '|' | ';' => {
+                flush(&mut tokens, &mut current, &mut has_token);
+                if c == '|' && chars.peek() == Some(&'|') {
+                    chars.next();
+                    tokens.push("||".to_owned());
+                } else {
+                    tokens.push(c.to_string());
+                }
+            }
+            '&' => {
+                flush(&mut tokens, &mut current, &mut has_token);
+                if chars.peek() == Some(&'&') {
+                    chars.next();
+                    tokens.push("&&".to_owned());
+                } else if chars.peek() == Some(&'>') {
+                    chars.next();
+                    current.push_str("&>");
+                    if chars.peek() == Some(&'>') {
+                        chars.next();
+                        current.push('>');
+                    }
+                    has_token = true;
+                } else {
+                    tokens.push("&".to_owned());
+                }
+            }
+            '>' => {
+                // Keep `1>` / `2>` attached to the redirection operator, but
+                // flush any preceding command/argument word first.
+                if has_token && !matches!(current.as_str(), "1" | "2") {
+                    flush(&mut tokens, &mut current, &mut has_token);
+                }
+                current.push('>');
+                if matches!(chars.peek(), Some('>' | '|')) {
+                    current.push(chars.next().unwrap());
+                }
+                has_token = true;
+            }
+            _ => {
+                current.push(c);
+                has_token = true;
+            }
+        }
+    }
+    flush(&mut tokens, &mut current, &mut has_token);
+    tokens
+}
+
+fn parse_heredoc_token(token: &str, next: Option<&str>) -> Option<(String, bool)> {
+    let (strip_tabs, rest) = if let Some(rest) = token.strip_prefix("<<-") {
+        (true, rest)
+    } else {
+        let rest = token.strip_prefix("<<")?;
+        // Ignore `<<<` here-strings.
+        if rest.starts_with('<') {
+            return None;
+        }
+        (false, rest)
+    };
+    let delim = if rest.is_empty() { next? } else { rest };
+    let clean = delim.trim_matches(|c| c == '\'' || c == '"' || c == '\\');
+    (!clean.is_empty()).then(|| (clean.to_owned(), strip_tabs))
+}
+
+fn is_output_redir_operator(token: &str) -> bool {
+    matches!(token, ">" | ">>" | ">|" | "1>" | "1>>" | "1>|" | "&>" | "&>>")
+}
+
+fn strip_output_redir_prefix(token: &str) -> Option<&str> {
+    for prefix in ["1>>", "1>|", "1>", "&>>", "&>", ">>", ">|", ">"] {
+        if let Some(rest) = token.strip_prefix(prefix) {
+            if !rest.is_empty() && !rest.starts_with('&') {
+                return Some(rest);
+            }
+            return None;
+        }
+    }
+    None
+}
+
+fn is_literal_markdown_target(token: &str) -> bool {
+    if token.is_empty()
+        || token.starts_with('-')
+        || token.contains(['$', '`', '*', '?', '\0'])
+        || token == "/dev/null"
+    {
+        return false;
+    }
+    Path::new(token)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown"))
 }

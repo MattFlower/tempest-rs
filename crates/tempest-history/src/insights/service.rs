@@ -7,14 +7,15 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+use indexmap::IndexMap;
 use serde_json::Value;
 use tempest_core::agents::claude_project_dir_name;
-use tempest_core::config::{AppConfig, PathResolver};
+use tempest_core::config::{AppConfig, PathResolver, home_dir};
 
 use super::baseline::undo_edits;
 use super::{
-    Accumulator, Artifact, ArtifactKind, ChangedFile, ContextKey, PullRequest, Source, as_object,
-    claude, codex, length,
+    Accumulator, Artifact, ArtifactKind, ChangedFile, ContextKey, PlanFile, PullRequest, Source,
+    as_object, claude, codex, length,
 };
 use crate::antigravity::transcript_paths_for;
 use crate::claude_cache::file_stamp;
@@ -83,6 +84,8 @@ pub struct Insights {
     pub context: Option<ContextUsage>,
     /// Most recently changed first, as are artifacts and sources.
     pub files: Vec<ChangedFile>,
+    /// Plan files written for this session, most recently updated first.
+    pub plans: Vec<PlanFile>,
     pub artifacts: Vec<Artifact>,
     pub pull_requests: Vec<PullRequest>,
     pub sources: Vec<Source>,
@@ -172,7 +175,9 @@ impl Service {
         let path = transcript.as_ref().map(|(_, path)| path.clone());
         let parsed = transcript.and_then(|(kind, path)| self.parse(aggregator, kind, &path));
         let acc = parsed.as_ref().and_then(|path| self.cache.get(path)).map(|entry| &entry.acc);
-        build(request, path, acc, self.artifact_file.as_ref())
+        let plans =
+            plan_files(&self.claude_dir, &self.codex_dir, &self.antigravity_brain, request, acc);
+        build(request, path, acc, plans, self.artifact_file.as_ref())
     }
 
     /// A file as it was before the session touched it: from Claude's own
@@ -589,10 +594,363 @@ pub fn context_usage(kind: Option<AgentKind>, acc: &Accumulator) -> Option<Conte
     })
 }
 
+const MAX_PLAN_TITLE_BYTES: usize = 4096;
+
+/// Plan files written for this session: session-edited plan markdown files,
+/// Claude's `<claude_dir>/plans/<slug>.md`, and Antigravity's conversation
+/// plan artifacts.
+fn plan_files(
+    claude_dir: &Path,
+    codex_dir: &Path,
+    antigravity_brain: &Path,
+    request: &Request,
+    acc: Option<&Accumulator>,
+) -> Vec<PlanFile> {
+    let claude_plans = resolve_dir_for_match(&claude_dir.join("plans"));
+    let codex_plans = resolve_dir_for_match(&codex_dir.join("plans"));
+    let mut found: IndexMap<PathBuf, (String, Option<String>)> = IndexMap::new();
+    let mut record = |path: PathBuf, last_at: Option<String>, check_plan: bool| {
+        if !path.is_file() {
+            return;
+        }
+        let display = normalize_path(&path);
+        let key = std::fs::canonicalize(&path).unwrap_or_else(|_| display.clone());
+        if check_plan && !is_session_plan_file(&claude_plans, &codex_plans, &key) {
+            return;
+        }
+        found.entry(key).or_insert_with(|| (display.to_string_lossy().into_owned(), last_at));
+    };
+
+    if let Some(acc) = acc {
+        let base_cwd =
+            acc.cwd.as_deref().filter(|cwd| !cwd.is_empty()).unwrap_or(&request.workspace_path);
+        let resolve = |raw: &str| {
+            let mut path = expand_home(raw);
+            if !path.is_absolute() && !base_cwd.is_empty() {
+                path = Path::new(base_cwd).join(path);
+            }
+            path
+        };
+        for file in acc.files.values() {
+            record(resolve(&file.path), file.last_at.clone(), true);
+        }
+        for (raw, last_at) in &acc.plan_candidates {
+            record(resolve(raw), last_at.clone(), true);
+        }
+        if request.agent_kind == Some(AgentKind::Claude) {
+            for slug in &acc.slugs {
+                if !slug.is_empty() && !slug.contains(['/', '\\', '\0']) && !slug.starts_with('.') {
+                    record(claude_dir.join("plans").join(format!("{slug}.md")), None, false);
+                }
+            }
+        }
+    }
+
+    if request.agent_kind == Some(AgentKind::Antigravity)
+        && let Some(session_id) = request.session_id.as_deref()
+        && crate::antigravity::is_conversation_id(session_id)
+    {
+        let brain_dir = antigravity_brain.join(session_id);
+        if let Ok(entries) = std::fs::read_dir(&brain_dir) {
+            let mut paths: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+            paths.sort();
+            for path in paths {
+                let is_plan = is_markdown_path(&path)
+                    && path.file_stem().and_then(|stem| stem.to_str()).is_some_and(is_plan_stem);
+                if is_plan {
+                    record(path, None, false);
+                }
+            }
+        }
+    }
+
+    let mut plans: Vec<PlanFile> = found
+        .into_values()
+        .map(|(path, last_at)| {
+            let title = read_plan_title(Path::new(&path));
+            PlanFile { path, title, last_at }
+        })
+        .collect();
+    plans.sort_by(|a, b| b.last_at.cmp(&a.last_at));
+    plans
+}
+
+fn resolve_dir_for_match(dir: &Path) -> PathBuf {
+    std::fs::canonicalize(dir).unwrap_or_else(|_| normalize_path(dir))
+}
+
+fn normalize_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !out.has_root() {
+                    out.push(component);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn is_session_plan_file(claude_plans: &Path, codex_plans: &Path, path: &Path) -> bool {
+    if !is_markdown_path(path) {
+        return false;
+    }
+    if path.starts_with(claude_plans) || path.starts_with(codex_plans) {
+        return true;
+    }
+    let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+        return false;
+    };
+    if is_plan_stem(stem) {
+        return true;
+    }
+    is_in_plans_dir(path) && !is_generic_doc_stem(stem)
+}
+
+fn expand_home(path: &str) -> PathBuf {
+    match path.strip_prefix("~/") {
+        Some(rest) => home_dir().join(rest),
+        None => PathBuf::from(path),
+    }
+}
+
+fn is_markdown_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown"))
+}
+
+fn is_plan_stem(stem: &str) -> bool {
+    stem.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| word.eq_ignore_ascii_case("plan"))
+}
+
+fn is_generic_doc_stem(stem: &str) -> bool {
+    matches!(
+        stem.to_ascii_lowercase().as_str(),
+        "readme" | "changelog" | "agents" | "claude" | "license" | "contributing"
+    )
+}
+
+fn is_in_plans_dir(path: &Path) -> bool {
+    path.parent().is_some_and(|parent| {
+        parent.components().any(|component| {
+            component.as_os_str().to_str().is_some_and(|s| s.eq_ignore_ascii_case("plans"))
+        })
+    })
+}
+
+fn strip_up_to_3_spaces(line: &str) -> Option<&str> {
+    if line.starts_with('\t') {
+        return None;
+    }
+    let spaces = line.bytes().take_while(|&b| b == b' ').count();
+    (spaces <= 3).then(|| &line[spaces..])
+}
+
+fn parse_opening_fence(line: &str) -> Option<(u8, usize)> {
+    let rest = strip_up_to_3_spaces(line)?;
+    let marker = *rest.as_bytes().first()?;
+    if !matches!(marker, b'`' | b'~') {
+        return None;
+    }
+    let len = rest.bytes().take_while(|&b| b == marker).count();
+    if len < 3 {
+        return None;
+    }
+    if marker == b'`' && rest[len..].contains('`') {
+        return None;
+    }
+    Some((marker, len))
+}
+
+fn is_closing_fence(line: &str, marker: u8, open_len: usize) -> bool {
+    let Some(rest) = strip_up_to_3_spaces(line) else {
+        return false;
+    };
+    let len = rest.bytes().take_while(|&b| b == marker).count();
+    len >= open_len && rest[len..].trim().is_empty()
+}
+
+fn parse_atx_heading(line: &str) -> Option<(u8, String)> {
+    let rest = strip_up_to_3_spaces(line)?;
+    let hashes = rest.bytes().take_while(|&b| b == b'#').count();
+    if hashes == 0 || hashes > 6 {
+        return None;
+    }
+    let after = &rest[hashes..];
+    if !after.starts_with([' ', '\t']) {
+        return None;
+    }
+    let trimmed_after = after.trim();
+    let stripped = trimmed_after.trim_end_matches('#');
+    let heading = if stripped.len() < trimmed_after.len()
+        && (stripped.is_empty() || stripped.ends_with([' ', '\t']))
+    {
+        stripped.trim()
+    } else {
+        trimmed_after
+    };
+    (!heading.is_empty()).then(|| (hashes as u8, heading.to_owned()))
+}
+
+fn parse_setext_underline(line: &str) -> Option<u8> {
+    let rest = strip_up_to_3_spaces(line)?.trim_end();
+    if rest.is_empty() {
+        return None;
+    }
+    if rest.bytes().all(|b| b == b'=') {
+        Some(1)
+    } else if rest.bytes().all(|b| b == b'-') {
+        Some(2)
+    } else {
+        None
+    }
+}
+
+fn is_thematic_break(line: &str) -> bool {
+    let Some(rest) = strip_up_to_3_spaces(line) else {
+        return false;
+    };
+    let Some(marker) = rest.bytes().find(|b| !matches!(b, b' ' | b'\t')) else {
+        return false;
+    };
+    if !matches!(marker, b'-' | b'*' | b'_') {
+        return false;
+    }
+    let mut count = 0usize;
+    for b in rest.bytes() {
+        if b == marker {
+            count += 1;
+        } else if !matches!(b, b' ' | b'\t') {
+            return false;
+        }
+    }
+    count >= 3
+}
+
+/// Extract a readable title from the start of a plan Markdown file (bounded to
+/// 4 KiB): the first H1 heading (ATX or Setext), else the first heading of any
+/// level, else top-level YAML frontmatter `title:`, else the file name.
+fn read_plan_title(path: &Path) -> String {
+    let fallback = path.file_name().and_then(|name| name.to_str()).unwrap_or("Plan").to_owned();
+    let Ok(file) = std::fs::File::open(path) else {
+        return fallback;
+    };
+    let mut bytes = Vec::new();
+    if file.take((MAX_PLAN_TITLE_BYTES + 1) as u64).read_to_end(&mut bytes).is_err() {
+        return fallback;
+    }
+    if bytes.len() > MAX_PLAN_TITLE_BYTES {
+        bytes.truncate(MAX_PLAN_TITLE_BYTES);
+        match bytes.iter().rposition(|&b| b == b'\n') {
+            Some(last_nl) => bytes.truncate(last_nl),
+            None => return fallback,
+        }
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let lines: Vec<&str> = text.lines().collect();
+
+    let mut idx = 0;
+    while idx < lines.len() && lines[idx].trim().is_empty() {
+        idx += 1;
+    }
+
+    let mut frontmatter_title: Option<String> = None;
+    if idx < lines.len() && lines[idx].trim() == "---" {
+        if let Some(rel_end) =
+            lines[idx + 1..].iter().position(|line| matches!(line.trim(), "---" | "..."))
+        {
+            let block = &lines[idx + 1..idx + 1 + rel_end];
+            let looks_like_yaml = block.iter().any(|line| {
+                !line.starts_with([' ', '\t', '#']) && !line.trim().is_empty() && line.contains(':')
+            });
+            if looks_like_yaml {
+                for &line in block {
+                    if frontmatter_title.is_none()
+                        && !line.starts_with([' ', '\t'])
+                        && let Some(rest) =
+                            line.strip_prefix("title:").or_else(|| line.strip_prefix("Title:"))
+                    {
+                        let value = rest.trim().trim_matches(|c| c == '"' || c == '\'').trim();
+                        if !value.is_empty() {
+                            frontmatter_title = Some(value.to_owned());
+                        }
+                    }
+                }
+                idx = idx + 1 + rel_end + 1;
+            } else {
+                idx += 1;
+            }
+        } else {
+            idx += 1;
+        }
+    }
+
+    let mut fence: Option<(u8, usize)> = None;
+    let mut first_heading: Option<String> = None;
+    let mut prev_paragraph: Option<String> = None;
+    for &line in &lines[idx..] {
+        if let Some((marker, open_len)) = fence {
+            if is_closing_fence(line, marker, open_len) {
+                fence = None;
+            }
+            prev_paragraph = None;
+            continue;
+        }
+        if let Some(opened) = parse_opening_fence(line) {
+            fence = Some(opened);
+            prev_paragraph = None;
+            continue;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() || strip_up_to_3_spaces(line).is_none() {
+            prev_paragraph = None;
+            continue;
+        }
+        if let Some(prev) = prev_paragraph.as_deref()
+            && let Some(level) = parse_setext_underline(line)
+        {
+            if level == 1 {
+                return prev.to_owned();
+            }
+            if first_heading.is_none() {
+                first_heading = Some(prev.to_owned());
+            }
+            prev_paragraph = None;
+            continue;
+        }
+        if let Some((level, heading)) = parse_atx_heading(line) {
+            if level == 1 {
+                return heading;
+            }
+            if first_heading.is_none() {
+                first_heading = Some(heading);
+            }
+            prev_paragraph = None;
+            continue;
+        }
+        if is_thematic_break(line) {
+            prev_paragraph = None;
+            continue;
+        }
+        prev_paragraph = Some(trimmed.to_owned());
+    }
+    first_heading.or(frontmatter_title).unwrap_or(fallback)
+}
+
 fn build(
     request: &Request,
     transcript_path: Option<String>,
     acc: Option<&Accumulator>,
+    plans: Vec<PlanFile>,
     artifact_file: Option<&ArtifactFile>,
 ) -> Insights {
     fn recent_first<T>(items: &mut [T], last_at: impl Fn(&T) -> &Option<String>) {
@@ -640,6 +998,7 @@ fn build(
         model: acc.and_then(|acc| acc.model.clone()),
         context: acc.and_then(|acc| context_usage(request.agent_kind, acc)),
         files,
+        plans,
         artifacts,
         pull_requests: acc
             .map(|acc| acc.pull_requests.values().cloned().collect())
@@ -1280,5 +1639,219 @@ mod tests {
             }
         }
         assert_eq!((offset, after), (size, vec!["next".to_owned()]));
+    }
+
+    #[test]
+    fn plan_files_are_found_across_claude_antigravity_and_session_edits() {
+        let fixture = Fixture::new();
+        let ws = fixture.dir.path().join("ws");
+        std::fs::create_dir_all(ws.join("docs/plans")).unwrap();
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        let claude_plans = fixture.dir.path().join("claude/plans");
+        std::fs::create_dir_all(&claude_plans).unwrap();
+
+        let slug_plan = claude_plans.join("quiet-river.md");
+        std::fs::write(&slug_plan, "# Move Linear Issue\n\nDetails.\n").unwrap();
+        let doc_plan = ws.join("docs/plans/tem-17.md");
+        std::fs::write(
+            &doc_plan,
+            "---\ntitle: \"Frontmatter Title\"\n---\n\n## Implementation Steps ##\n",
+        )
+        .unwrap();
+        let named_plan = ws.join("implementation_plan.md");
+        std::fs::write(&named_plan, "Plain notes without a heading.\n").unwrap();
+        let readme = ws.join("README.md");
+        std::fs::write(&readme, "# Repo\n").unwrap();
+        let explanation = ws.join("docs/explanation.md");
+        std::fs::write(&explanation, "# Explanation\n").unwrap();
+        let plans_readme = ws.join("docs/plans/README.md");
+        std::fs::write(&plans_readme, "# Plans index\n").unwrap();
+        let code_file = ws.join("src/plan.rs");
+        std::fs::write(&code_file, "fn main() {}\n").unwrap();
+
+        let ws_str = ws.to_string_lossy().into_owned();
+        let project = claude_project_dir_name(&ws_str);
+        fixture.claude_session(
+            &project,
+            "sess-plans",
+            &[
+                json!({"type": "user", "slug": "quiet-river", "cwd": ws_str, "message": {"content": "plan"}}),
+                json!({
+                    "type": "assistant",
+                    "timestamp": "2026-12-07T10:00:00Z",
+                    "message": {
+                        "model": "claude-opus-4-6",
+                        "content": [
+                            tool_use("w1", "Write", json!({"file_path": slug_plan.to_string_lossy(), "content": "# Move Linear Issue\n"})),
+                            tool_use("w2", "Write", json!({"file_path": readme.to_string_lossy(), "content": "# Repo\n"})),
+                            tool_use("w3", "Write", json!({"file_path": explanation.to_string_lossy(), "content": "# Explanation\n"})),
+                            tool_use("w4", "Write", json!({"file_path": plans_readme.to_string_lossy(), "content": "# Plans index\n"})),
+                            tool_use("w5", "Write", json!({"file_path": code_file.to_string_lossy(), "content": "fn main() {}\n"})),
+                        ]
+                    }
+                }),
+                json!({
+                    "type": "assistant",
+                    "timestamp": "2026-12-07T10:05:00Z",
+                    "message": {
+                        "model": "claude-opus-4-6",
+                        "content": [
+                            tool_use("w6", "Write", json!({"file_path": doc_plan.to_string_lossy(), "content": "## Implementation Steps ##\n"})),
+                            tool_use("w7", "Write", json!({"file_path": named_plan.to_string_lossy(), "content": "Plain notes\n"})),
+                        ]
+                    }
+                }),
+            ],
+        );
+
+        let (mut service, aggregator) = (fixture.service(), Aggregator::default());
+        let insights =
+            service.insights(&aggregator, &request(AgentKind::Claude, Some("sess-plans"), &ws_str));
+
+        // Slug plan is deduplicated with the Write edit, and non-plan files are left out.
+        assert_eq!(insights.plans.len(), 3);
+        assert_eq!(insights.plans[0].path, doc_plan.to_string_lossy());
+        assert_eq!(insights.plans[0].title, "Implementation Steps");
+        assert_eq!(insights.plans[1].path, named_plan.to_string_lossy());
+        assert_eq!(insights.plans[1].title, "implementation_plan.md");
+        assert_eq!(insights.plans[2].path, slug_plan.to_string_lossy());
+        assert_eq!(insights.plans[2].title, "Move Linear Issue");
+        assert_eq!(insights.plans[2].last_at.as_deref(), Some("2026-12-07T10:00:00Z"));
+
+        // Claude plan discovered from slug alone (no Write tool call recorded).
+        let slug_only_plan = claude_plans.join("calm-brook.md");
+        std::fs::write(&slug_only_plan, "---\ntitle: 'Calm Brook Plan'\n---\n\nBody.\n").unwrap();
+        fixture.claude_session(
+            &project,
+            "sess-slug-only",
+            &[json!({"type": "user", "slug": "calm-brook", "cwd": ws_str, "message": {"content": "go"}})],
+        );
+        let slug_only = service
+            .insights(&aggregator, &request(AgentKind::Claude, Some("sess-slug-only"), &ws_str));
+        assert_eq!(slug_only.plans.len(), 1);
+        assert_eq!(slug_only.plans[0].path, slug_only_plan.to_string_lossy());
+        assert_eq!(slug_only.plans[0].title, "Calm Brook Plan");
+
+        // Antigravity plan discovered in its brain directory (task.md excluded).
+        let conv_id = "0199aabb-ccdd-7eef-8011-223344556677";
+        let brain = fixture.dir.path().join("brain").join(conv_id);
+        std::fs::create_dir_all(&brain).unwrap();
+        let agy_plan = brain.join("implementation_plan.md");
+        std::fs::write(&agy_plan, "# Antigravity Plan\n").unwrap();
+        std::fs::write(brain.join("task.md"), "# Tasks\n").unwrap();
+        let agy =
+            service.insights(&aggregator, &request(AgentKind::Antigravity, Some(conv_id), &ws_str));
+        assert_eq!(agy.plans.len(), 1);
+        assert_eq!(agy.plans[0].path, agy_plan.to_string_lossy());
+        assert_eq!(agy.plans[0].title, "Antigravity Plan");
+
+        // Deleting the file removes it from the reported plans.
+        std::fs::remove_file(&agy_plan).unwrap();
+        let agy_after =
+            service.insights(&aggregator, &request(AgentKind::Antigravity, Some(conv_id), &ws_str));
+        assert!(agy_after.plans.is_empty());
+    }
+
+    #[test]
+    fn plan_discovery_handles_shell_writes_patch_renames_name_separators_and_dotdot() {
+        let fixture = Fixture::new();
+        let ws = fixture.dir.path().join("ws");
+        std::fs::create_dir_all(ws.join("docs/plans")).unwrap();
+        std::fs::create_dir_all(ws.join("plans")).unwrap();
+
+        let shell_plan = ws.join("docs/plans/migration.md");
+        std::fs::write(&shell_plan, "# Migration Plan\n").unwrap();
+        let tee_plan = ws.join("docs/plans/rollout.md");
+        std::fs::write(&tee_plan, "# Rollout Plan\n").unwrap();
+        let moved_plan = ws.join("docs/plans/final.md");
+        std::fs::write(&moved_plan, "# Final Plan\n").unwrap();
+        let spaced_plan = ws.join("docs/Implementation Plan.md");
+        std::fs::write(&spaced_plan, "# Spaced Plan\n").unwrap();
+        let dotted_plan = ws.join("docs/migration.plan.md");
+        std::fs::write(&dotted_plan, "# Dotted Plan\n").unwrap();
+        let escaped_notes = ws.join("notes.md");
+        std::fs::write(&escaped_notes, "# Ordinary Notes\n").unwrap();
+
+        let ws_str = ws.to_string_lossy().into_owned();
+        let project = claude_project_dir_name(&ws_str);
+        let dotdot_notes = format!("{ws_str}/plans/../notes.md");
+        fixture.claude_session(
+            &project,
+            "sess-edge",
+            &[
+                json!({"type": "user", "cwd": ws_str, "message": {"content": "work"}}),
+                json!({
+                    "type": "assistant",
+                    "timestamp": "2026-12-07T11:00:00Z",
+                    "message": {
+                        "model": "claude-opus-4-6",
+                        "content": [
+                            tool_use("b1", "Bash", json!({"command": "cat <<'EOF' > docs/plans/migration.md\n# Migration Plan\n> docs/plans/fake-in-heredoc.md\nEOF"})),
+                            tool_use("b2", "Bash", json!({"command": "printf '# Rollout Plan\\n' | tee -a docs/plans/rollout.md"})),
+                            tool_use("p1", "apply_patch", json!({"input": "*** Begin Patch\n*** Update File: docs/plans/draft.md\n*** Move to: docs/plans/final.md\n@@\n-old\n+new\n*** End Patch"})),
+                            tool_use("w1", "Write", json!({"file_path": spaced_plan.to_string_lossy(), "content": "# Spaced Plan\n"})),
+                            tool_use("w2", "Write", json!({"file_path": dotted_plan.to_string_lossy(), "content": "# Dotted Plan\n"})),
+                            tool_use("w3", "Write", json!({"file_path": dotdot_notes, "content": "# Ordinary Notes\n"})),
+                        ]
+                    }
+                }),
+            ],
+        );
+
+        let (mut service, aggregator) = (fixture.service(), Aggregator::default());
+        let insights =
+            service.insights(&aggregator, &request(AgentKind::Claude, Some("sess-edge"), &ws_str));
+        let titles: Vec<&str> = insights.plans.iter().map(|p| p.title.as_str()).collect();
+        assert!(titles.contains(&"Migration Plan"), "{titles:?}");
+        assert!(titles.contains(&"Rollout Plan"), "{titles:?}");
+        assert!(titles.contains(&"Final Plan"), "{titles:?}");
+        assert!(titles.contains(&"Spaced Plan"), "{titles:?}");
+        assert!(titles.contains(&"Dotted Plan"), "{titles:?}");
+        // `/ws/plans/../notes.md` resolves to `/ws/notes.md` and is NOT a plan.
+        assert!(!titles.contains(&"Ordinary Notes"), "{titles:?}");
+        assert_eq!(titles.len(), 5, "{titles:?}");
+    }
+
+    #[test]
+    fn read_plan_title_handles_boundaries_rules_frontmatter_fences_and_setext() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, content: &str| {
+            let p = dir.path().join(name);
+            std::fs::write(&p, content).unwrap();
+            p
+        };
+
+        // Multi-byte UTF-8 emoji cut across the 4 KiB boundary must not yield U+FFFD.
+        let mut boundary = "x".repeat(4092);
+        boundary.push_str("\n# \u{1f604} rollout\n");
+        let p = write("boundary.md", &boundary);
+        assert_eq!(read_plan_title(&p), "boundary.md");
+
+        // Leading horizontal rule (without or with a second rule) does not hide H1.
+        let p = write("rule.md", "---\n\n# Deployment plan\n\nRoll out in stages.\n");
+        assert_eq!(read_plan_title(&p), "Deployment plan");
+        let p = write("two-rules.md", "---\n\n# Deployment plan\n\n---\n");
+        assert_eq!(read_plan_title(&p), "Deployment plan");
+
+        // Nested YAML metadata does not override top-level title.
+        let p = write(
+            "nested-fm.md",
+            "---\nowner:\n  title: Team lead\ntitle: Deployment plan\n---\nBody without headings.\n",
+        );
+        assert_eq!(read_plan_title(&p), "Deployment plan");
+
+        // Backticks inside tilde fence and 4-space indented code lines are skipped.
+        let p = write("fences.md", "~~~~markdown\n```\n# Example only\n~~~~\n# Deployment plan\n");
+        assert_eq!(read_plan_title(&p), "Deployment plan");
+        let p = write("indented.md", "    # Example only\n\n# Deployment plan\n");
+        assert_eq!(read_plan_title(&p), "Deployment plan");
+
+        // Setext underlined H1 beats a later ATX H2.
+        let p = write("setext.md", "Deployment plan\n===============\n\n## Rollback\n");
+        assert_eq!(read_plan_title(&p), "Deployment plan");
+
+        // Trailing `#` without preceding whitespace is kept (e.g. `C#`).
+        let p = write("csharp.md", "# C#\n");
+        assert_eq!(read_plan_title(&p), "C#");
     }
 }

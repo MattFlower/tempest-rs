@@ -1,12 +1,16 @@
 //! Git: worktrees are worktrees.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+use super::diff_filter::{
+    LinguistAttrOverride, encode_nul_byte_paths, parse_linguist_check_attr_z_bytes,
+    parse_numstat_z_bytes, should_include_bytes_in_diff_stats,
+};
 use super::{
     BaseSpec, BranchHealth, BranchOption, DIRTY_WORKTREE_ERROR, DiffStats, ResolvedBase, Tool,
-    VcsError, VcsProvider, WorktreeEntry, is_commit_id, max_timestamp, parse_diff_stat_summary,
-    path_modified_ms, symlink_modified_ms,
+    VcsError, VcsProvider, WorktreeEntry, is_commit_id, max_timestamp, path_modified_ms,
+    symlink_modified_ms,
 };
 use crate::types::VcsType;
 
@@ -37,12 +41,408 @@ impl GitProvider {
             .map_err(|error| VcsError(error.0.replacen("git -c color.ui=never ", "git ", 1)))
     }
 
-    /// `main` if it exists, otherwise `master`.
-    fn base_branch(&self, cwd: &Path) -> &'static str {
-        match self.run(&["rev-parse", "--verify", "main"], cwd) {
-            Ok(_) => "main",
-            Err(_) => "master",
+    fn run_raw_with_stdin(
+        &self,
+        args: &[&str],
+        cwd: &Path,
+        input: &[u8],
+    ) -> Result<(i32, Vec<u8>, String), VcsError> {
+        let mut full = vec!["-c", "color.ui=never"];
+        full.extend_from_slice(args);
+        self.git
+            .output_raw_with_stdin(&full, cwd, input)
+            .map_err(|error| VcsError(error.0.replacen("git -c color.ui=never ", "git ", 1)))
+    }
+
+    /// Resolve the repository's trunk branch label and existing commit OIDs
+    /// (remote `origin/<branch>` and/or local `<branch>`, deduplicated).
+    ///
+    /// Priority:
+    /// 1. Valid `refs/remotes/origin/HEAD` symbolic target (plus matching `refs/heads/<branch>`).
+    /// 2. First of `main`, `master`, `trunk`, `develop` that exists under
+    ///    `refs/remotes/origin/` or `refs/heads/` (never tags).
+    /// 3. The branch checked out in the main repository root (`self.repo_path`).
+    fn trunk_commits(&self) -> Result<(String, Vec<String>), VcsError> {
+        const CANDIDATES: [&str; 4] = ["main", "master", "trunk", "develop"];
+        let out = self.run(
+            &[
+                "for-each-ref",
+                "--format=%(refname)\t%(objectname)\t%(symref)",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/main",
+                "refs/heads/main",
+                "refs/remotes/origin/master",
+                "refs/heads/master",
+                "refs/remotes/origin/trunk",
+                "refs/heads/trunk",
+                "refs/remotes/origin/develop",
+                "refs/heads/develop",
+            ],
+            &self.repo_path,
+        )?;
+        let mut refs: HashMap<String, String> = HashMap::new();
+        let mut origin_head: Option<(String, String)> = None;
+        for line in out.lines() {
+            let mut parts = line.splitn(3, '\t');
+            let (Some(refname), Some(oid), symref) =
+                (parts.next(), parts.next(), parts.next().unwrap_or(""))
+            else {
+                continue;
+            };
+            if !is_commit_id(oid) {
+                continue;
+            }
+            if refname == "refs/remotes/origin/HEAD" {
+                if let Some(branch) = strip_trailing_newline(symref)
+                    .strip_prefix("refs/remotes/origin/")
+                    .filter(|b| !b.is_empty())
+                {
+                    origin_head = Some((branch.to_owned(), oid.to_owned()));
+                }
+            } else {
+                refs.insert(refname.to_owned(), oid.to_owned());
+            }
         }
+
+        let push_unique = |vec: &mut Vec<String>, oid: &str| {
+            if is_commit_id(oid) && !vec.iter().any(|existing| existing == oid) {
+                vec.push(oid.to_owned());
+            }
+        };
+
+        if let Some((branch, remote_oid)) = origin_head {
+            let mut commits = Vec::new();
+            push_unique(&mut commits, &remote_oid);
+            let local_ref = format!("refs/heads/{branch}");
+            if let Some(local_oid) = refs.get(&local_ref) {
+                push_unique(&mut commits, local_oid);
+            } else if let Ok((0, raw, _)) = self.run_raw(
+                &[
+                    "rev-parse",
+                    "--verify",
+                    "--quiet",
+                    "--end-of-options",
+                    &format!("{local_ref}^{{commit}}"),
+                ],
+                &self.repo_path,
+            ) && let Ok(text) = std::str::from_utf8(&raw)
+            {
+                push_unique(&mut commits, text.trim());
+            }
+            return Ok((branch, commits));
+        }
+
+        for candidate in CANDIDATES {
+            let remote_ref = format!("refs/remotes/origin/{candidate}");
+            let local_ref = format!("refs/heads/{candidate}");
+            let mut commits = Vec::new();
+            if let Some(oid) = refs.get(&remote_ref) {
+                push_unique(&mut commits, oid);
+            }
+            if let Some(oid) = refs.get(&local_ref) {
+                push_unique(&mut commits, oid);
+            }
+            if !commits.is_empty() {
+                return Ok((candidate.to_owned(), commits));
+            }
+        }
+
+        if let Some(branch) = self.exact_head_branch(&self.repo_path)? {
+            let mut commits = Vec::new();
+            for full_ref in
+                [format!("refs/remotes/origin/{branch}"), format!("refs/heads/{branch}")]
+            {
+                if let Ok((0, raw, _)) = self.run_raw(
+                    &[
+                        "rev-parse",
+                        "--verify",
+                        "--quiet",
+                        "--end-of-options",
+                        &format!("{full_ref}^{{commit}}"),
+                    ],
+                    &self.repo_path,
+                ) && let Ok(text) = std::str::from_utf8(&raw)
+                {
+                    push_unique(&mut commits, text.trim());
+                }
+            }
+            if !commits.is_empty() {
+                return Ok((branch, commits));
+            }
+        }
+
+        Ok(("main".to_owned(), Vec::new()))
+    }
+
+    fn is_ancestor(&self, ancestor: &str, descendant: &str, cwd: &Path) -> bool {
+        matches!(
+            self.run_raw(&["merge-base", "--is-ancestor", ancestor, descendant], cwd),
+            Ok((0, _, _))
+        )
+    }
+
+    /// Resolve `(toplevel, head_oid)` for `worktree_path` from raw bytes so
+    /// neither trailing newlines nor non-UTF-8 Unix path bytes are altered.
+    fn worktree_toplevel_and_head(
+        &self,
+        worktree_path: &Path,
+    ) -> Result<(PathBuf, String), VcsError> {
+        let (code, stdout, stderr) =
+            self.run_raw(&["rev-parse", "--show-toplevel", "HEAD^{commit}"], worktree_path)?;
+        if code != 0 {
+            return Err(VcsError::new(format!(
+                "git rev-parse --show-toplevel HEAD^{{commit}} failed (exit {code}): {}",
+                stderr.trim()
+            )));
+        }
+        let without_end = stdout.strip_suffix(b"\n").unwrap_or(&stdout);
+        let Some(sep) = without_end.iter().rposition(|&b| b == b'\n') else {
+            return Err(VcsError::new("Unexpected git rev-parse output"));
+        };
+        let top_bytes = &without_end[..sep];
+        let head = std::str::from_utf8(&without_end[sep + 1..]).unwrap_or("").trim();
+        if top_bytes.is_empty() || !is_commit_id(head) {
+            return Err(VcsError::new("Could not resolve worktree HEAD"));
+        }
+        Ok((rel_path_from_bytes(top_bytes), head.to_owned()))
+    }
+
+    fn worktree_toplevel(&self, worktree_path: &Path) -> Result<PathBuf, VcsError> {
+        let (code, stdout, stderr) =
+            self.run_raw(&["rev-parse", "--show-toplevel"], worktree_path)?;
+        if code != 0 {
+            return Err(VcsError::new(format!(
+                "git rev-parse --show-toplevel failed (exit {code}): {}",
+                stderr.trim()
+            )));
+        }
+        let top_bytes = stdout.strip_suffix(b"\n").unwrap_or(&stdout);
+        if top_bytes.is_empty() {
+            return Err(VcsError::new("Could not resolve worktree root"));
+        }
+        Ok(rel_path_from_bytes(top_bytes))
+    }
+
+    /// Find the fork point where `head` diverged from trunk. When both
+    /// `origin/<default>` and local `<default>` exist and yield distinct
+    /// merge-bases (e.g. stale local `main` behind `origin/main`, or unpushed
+    /// local commits on `main`), chooses the ancestor closest to `head`.
+    /// On an orphan branch that shares no history with trunk, falls back to
+    /// `head` so two unrelated trees are never diffed against each other.
+    fn trunk_merge_base(&self, toplevel: &Path, head: &str) -> Result<String, VcsError> {
+        let (_, trunk_oids) = self.trunk_commits()?;
+        let mut bases: Vec<String> = Vec::new();
+        for trunk_oid in trunk_oids {
+            let mb = if trunk_oid == head {
+                head.to_owned()
+            } else {
+                let (code, stdout, stderr) =
+                    self.run_raw(&["merge-base", head, &trunk_oid], toplevel)?;
+                match code {
+                    0 => {
+                        let Ok(text) = std::str::from_utf8(&stdout) else {
+                            continue;
+                        };
+                        text.trim().to_owned()
+                    }
+                    // Exit 1 means no common ancestor (orphan branch).
+                    1 => continue,
+                    _ => {
+                        return Err(VcsError::new(format!(
+                            "git merge-base failed (exit {code}): {}",
+                            stderr.trim()
+                        )));
+                    }
+                }
+            };
+            if is_commit_id(&mb) && !bases.iter().any(|existing| existing == &mb) {
+                bases.push(mb);
+            }
+        }
+
+        match bases.len() {
+            0 => Ok(head.to_owned()),
+            1 => Ok(bases.into_iter().next().unwrap()),
+            _ => {
+                let mut best = bases[0].clone();
+                for candidate in bases.into_iter().skip(1) {
+                    if self.is_ancestor(&best, &candidate, toplevel) {
+                        best = candidate;
+                    } else if !self.is_ancestor(&candidate, &best, toplevel) {
+                        // Criss-cross merge: pick the base with fewer commits to `head`.
+                        let count_of = |base: &str| -> Option<u64> {
+                            let range = format!("{base}..{head}");
+                            self.run(&["rev-list", "--count", &range], toplevel)
+                                .ok()?
+                                .trim()
+                                .parse()
+                                .ok()
+                        };
+                        if let (Some(c_best), Some(c_cand)) =
+                            (count_of(&best), count_of(&candidate))
+                            && c_cand < c_best
+                        {
+                            best = candidate;
+                        }
+                    }
+                }
+                Ok(best)
+            }
+        }
+    }
+
+    /// Query `.gitattributes` (`linguist-generated` / `linguist-vendored`) on
+    /// raw path bytes, falling back to `base_commit`'s `.gitattributes` for
+    /// deleted files so retiring a generated file together with its attribute
+    /// rule still excludes the deleted generated lines.
+    fn linguist_overrides_bytes(
+        &self,
+        toplevel: &Path,
+        base_commit: &str,
+        paths: &[&[u8]],
+    ) -> Option<HashMap<Vec<u8>, LinguistAttrOverride>> {
+        if paths.is_empty() {
+            return None;
+        }
+        let stdin = encode_nul_byte_paths(paths.iter().copied());
+        let (code, stdout, _) = self
+            .run_raw_with_stdin(
+                &["check-attr", "--stdin", "-z", "linguist-generated", "linguist-vendored"],
+                toplevel,
+                &stdin,
+            )
+            .ok()?;
+        if code != 0 {
+            return None;
+        }
+        let mut map = parse_linguist_check_attr_z_bytes(&stdout);
+
+        let missing_unspecified: Vec<&[u8]> = paths
+            .iter()
+            .copied()
+            .filter(|p| {
+                matches!(map.get(*p), None | Some(LinguistAttrOverride::Unspecified))
+                    && std::fs::symlink_metadata(toplevel.join(rel_path_from_bytes(p))).is_err()
+            })
+            .collect();
+        if !missing_unspecified.is_empty() {
+            let base_stdin = encode_nul_byte_paths(missing_unspecified);
+            if let Ok((0, base_out, _)) = self.run_raw_with_stdin(
+                &[
+                    "check-attr",
+                    "--source",
+                    base_commit,
+                    "--stdin",
+                    "-z",
+                    "linguist-generated",
+                    "linguist-vendored",
+                ],
+                toplevel,
+                &base_stdin,
+            ) {
+                for (path_b, val) in parse_linguist_check_attr_z_bytes(&base_out) {
+                    map.entry(path_b).or_insert(val);
+                }
+            }
+        }
+        Some(map)
+    }
+
+    /// Compute filtered [`DiffStats`] in `toplevel` relative to `base_commit`,
+    /// excluding package directories (`node_modules`, `vendor`, etc.),
+    /// compilation outputs (`target`, `dist`, `build`, `.next`, bundles,
+    /// sourcemaps), lockfiles, and `.gitattributes` `linguist-generated` /
+    /// `linguist-vendored` paths.
+    ///
+    /// Runs rename-aware `--numstat -z -M` before path filtering so pure moves
+    /// into or out of excluded directories pair cleanly regardless of diff size,
+    /// and non-UTF-8 tracked filenames still honour `.gitattributes` and totals.
+    fn diff_stats_against(
+        &self,
+        toplevel: &Path,
+        base_commit: &str,
+        include_untracked: bool,
+    ) -> Result<DiffStats, VcsError> {
+        let (code, raw_numstat, stderr) = self.run_raw(
+            &[
+                "diff",
+                "--numstat",
+                "-z",
+                "--no-ext-diff",
+                "--no-relative",
+                "--submodule=short",
+                "-M",
+                base_commit,
+            ],
+            toplevel,
+        )?;
+        if code != 0 {
+            return Err(VcsError::new(format!(
+                "git diff --numstat failed (exit {code}): {}",
+                stderr.trim()
+            )));
+        }
+
+        let mut tracked_raw: Vec<Vec<u8>> = Vec::new();
+        let _ = parse_numstat_z_bytes(&raw_numstat, |path_b| {
+            tracked_raw.push(path_b.to_vec());
+            false
+        });
+
+        let untracked_raw: Vec<Vec<u8>> = if include_untracked
+            && let Ok((0, raw_untracked, _)) =
+                self.run_raw(&["ls-files", "--others", "--exclude-standard", "-z"], toplevel)
+        {
+            raw_untracked.split(|&b| b == 0).filter(|s| !s.is_empty()).map(<[u8]>::to_vec).collect()
+        } else {
+            Vec::new()
+        };
+
+        if raw_numstat.is_empty() && untracked_raw.is_empty() {
+            return Ok(DiffStats::default());
+        }
+
+        let all_candidates: Vec<&[u8]> =
+            tracked_raw.iter().chain(&untracked_raw).map(Vec::as_slice).collect();
+        let overrides = self.linguist_overrides_bytes(toplevel, base_commit, &all_candidates);
+
+        let mut kept_tracked: HashSet<Vec<u8>> = HashSet::new();
+        let mut stats = parse_numstat_z_bytes(&raw_numstat, |path_b| {
+            let keep = should_include_bytes_in_diff_stats(path_b, overrides.as_ref());
+            if keep {
+                kept_tracked.insert(path_b.to_vec());
+            }
+            keep
+        });
+
+        if include_untracked && !untracked_raw.is_empty() {
+            const MAX_UNTRACKED_COUNT_BYTES: usize = 512 * 1024;
+            for raw_rel in &untracked_raw {
+                if !should_include_bytes_in_diff_stats(raw_rel, overrides.as_ref()) {
+                    continue;
+                }
+                // A staged deletion plus an untracked replacement at the same path
+                // already incremented `files_changed` once in `parse_numstat_z_bytes`,
+                // while its replacement lines still count toward `additions`.
+                if !kept_tracked.contains(raw_rel.as_slice()) {
+                    stats.files_changed = stats.files_changed.saturating_add(1);
+                }
+                if let Ok(rel) = std::str::from_utf8(raw_rel)
+                    && let Ok(Some(bytes)) = crate::fan_out::read_worktree_bytes_nofollow(
+                        toplevel,
+                        rel,
+                        MAX_UNTRACKED_COUNT_BYTES,
+                    )
+                    && !bytes.contains(&0)
+                {
+                    let lines = bytes.iter().filter(|&&b| b == b'\n').count()
+                        + usize::from(!bytes.is_empty() && *bytes.last().unwrap() != b'\n');
+                    stats.additions = stats.additions.saturating_add(lines as u32);
+                }
+            }
+        }
+
+        Ok(stats)
     }
 
     /// Whether a full ref (e.g. `refs/heads/main`) exists in this repository.
@@ -106,7 +506,7 @@ impl GitProvider {
                 )));
             }
         }
-        if self.ref_exists("refs/heads/main")? {
+        if self.ref_exists("refs/heads/main")? || self.ref_exists("refs/remotes/origin/main")? {
             Ok("main".to_owned())
         } else {
             Ok("master".to_owned())
@@ -274,32 +674,8 @@ impl VcsProvider for GitProvider {
         if !is_commit_id(base_commit) {
             return Err(VcsError::new(format!("Invalid base commit: {base_commit}")));
         }
-        let out = self.run(&["diff", "--stat", base_commit], worktree_path)?;
-        let mut stats = parse_diff_stat_summary(&out);
-        // Include untracked non-ignored files so agents' new files show up
-        // before they stage or commit them.
-        if let Ok((0, raw, _)) =
-            self.run_raw(&["ls-files", "--others", "--exclude-standard", "-z"], worktree_path)
-        {
-            const MAX_UNTRACKED_COUNT_BYTES: usize = 512 * 1024;
-            for entry in raw.split(|&b| b == 0).filter(|s| !s.is_empty()) {
-                let Ok(rel) = std::str::from_utf8(entry) else {
-                    continue;
-                };
-                stats.files_changed = stats.files_changed.saturating_add(1);
-                if let Ok(Some(bytes)) = crate::fan_out::read_worktree_bytes_nofollow(
-                    worktree_path,
-                    rel,
-                    MAX_UNTRACKED_COUNT_BYTES,
-                ) && !bytes.contains(&0)
-                {
-                    let lines = bytes.iter().filter(|&&b| b == b'\n').count()
-                        + usize::from(!bytes.is_empty() && *bytes.last().unwrap() != b'\n');
-                    stats.additions = stats.additions.saturating_add(lines as u32);
-                }
-            }
-        }
-        Ok(stats)
+        let toplevel = self.worktree_toplevel(worktree_path)?;
+        self.diff_stats_against(&toplevel, base_commit, true)
     }
 
     fn changed_files_from(
@@ -546,8 +922,9 @@ impl VcsProvider for GitProvider {
     }
 
     fn diff_stats(&self, worktree_path: &Path) -> Result<DiffStats, VcsError> {
-        let base = self.base_branch(worktree_path);
-        self.run(&["diff", "--stat", base], worktree_path).map(|out| parse_diff_stat_summary(&out))
+        let (toplevel, head) = self.worktree_toplevel_and_head(worktree_path)?;
+        let merge_base = self.trunk_merge_base(&toplevel, &head)?;
+        self.diff_stats_against(&toplevel, &merge_base, false)
     }
 
     fn branch_health(&self, worktree_path: &Path) -> Option<BranchHealth> {
@@ -555,12 +932,21 @@ impl VcsProvider for GitProvider {
         if !unmerged.trim().is_empty() {
             return Some(BranchHealth::HasConflicts);
         }
-        let base = self.base_branch(worktree_path);
-        // Exit 1 means the base is not an ancestor of HEAD.
-        Some(match self.run(&["merge-base", "--is-ancestor", base, "HEAD"], worktree_path) {
-            Ok(_) => BranchHealth::Ok,
-            Err(_) => BranchHealth::NeedsRebase,
-        })
+        let (default, trunk_oids) = self.trunk_commits().ok()?;
+        if trunk_oids.is_empty() {
+            return None;
+        }
+        // A checkout of the trunk branch itself only pulls, never rebases onto itself.
+        if self.exact_head_branch(worktree_path).ok().flatten().as_deref() == Some(default.as_str())
+        {
+            return Some(BranchHealth::Ok);
+        }
+        for trunk_oid in trunk_oids {
+            if !self.is_ancestor(&trunk_oid, "HEAD", worktree_path) {
+                return Some(BranchHealth::NeedsRebase);
+            }
+        }
+        Some(BranchHealth::Ok)
     }
 
     fn list_branch_options(&self) -> Result<Vec<BranchOption>, VcsError> {
@@ -965,5 +1351,234 @@ mod tests {
         sh(&repo, "git symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/gone");
         assert_eq!(git.deletable_branch(&on_master), None);
         assert!(git.delete_branch("master").is_err());
+    }
+
+    #[test]
+    fn diff_stats_uses_closest_trunk_merge_base_when_local_main_is_stale_and_origin_advances() {
+        let (_guard, root) = scratch();
+        let upstream = git_repo(&root, "upstream");
+        sh(&upstream, "git branch -m main develop");
+        sh(&root, "git clone -q upstream clone");
+        let repo = root.join("clone");
+        let git = GitProvider::new(&repo, tool("git"));
+        let worktrees = root.join("worktrees");
+        std::fs::create_dir_all(&worktrees).unwrap();
+
+        // Simulate 500 lines landing on upstream `develop` while local `develop` stays stale!
+        let big_trunk: String = (0..500).map(|i| format!("trunk line {i}\n")).collect();
+        std::fs::write(upstream.join("trunk_growth.txt"), &big_trunk).unwrap();
+        sh(&upstream, "git add . && git commit -q -m 'trunk moved far ahead'");
+        sh(&repo, "git fetch -q origin");
+
+        // Create a worktree from `origin/develop` (like a checked-out PR or new worktree).
+        let pr_wt = worktrees.join("pr-1");
+        sh(&repo, &format!("git worktree add -q -b pr-1 {} origin/develop", pr_wt.display()));
+        std::fs::write(pr_wt.join("feature.rs"), "pub fn run() {}\npub fn stop() {}\n").unwrap();
+        sh(&pr_wt, "git add feature.rs && git commit -q -m 'add feature'");
+
+        // Advance `origin/develop` AGAIN by another 400 lines after `pr-1` branched!
+        let later_trunk: String = (0..400).map(|i| format!("later trunk {i}\n")).collect();
+        std::fs::write(upstream.join("later_trunk.txt"), &later_trunk).unwrap();
+        sh(&upstream, "git add . && git commit -q -m 'more commits on trunk'");
+        sh(&repo, "git fetch -q origin");
+
+        // Neither the 500 lines since stale local `develop` nor the 400 lines
+        // merged to `origin/develop` after `pr-1` forked may be counted!
+        assert_eq!(
+            git.diff_stats(&pr_wt).unwrap(),
+            DiffStats { additions: 2, deletions: 0, files_changed: 1 }
+        );
+        // `pr-1` is behind `origin/develop` even though stale local `develop` is an ancestor,
+        // while the `develop` checkout itself reports `Ok`.
+        assert_eq!(git.branch_health(&pr_wt), Some(BranchHealth::NeedsRebase));
+        assert_eq!(git.branch_health(&repo), Some(BranchHealth::Ok));
+        // Meanwhile, the clean stale local `develop` checkout itself shows 0 changes.
+        assert_eq!(git.diff_stats(&repo).unwrap(), DiffStats::default());
+
+        // An orphan worktree (e.g. `gh-pages`) sharing no history with trunk
+        // must not diff the two unrelated root trees against each other.
+        let orphan = worktrees.join("gh-pages");
+        sh(&repo, &format!("git worktree add -q --detach {}", orphan.display()));
+        sh(
+            &orphan,
+            "git checkout -q --orphan gh-pages && git rm -rfq . && echo site > index.html && git add index.html && git commit -q -m pages",
+        );
+        assert_eq!(git.diff_stats(&orphan).unwrap(), DiffStats::default());
+        std::fs::write(orphan.join("index.html"), "site\nupdated\n").unwrap();
+        assert_eq!(
+            git.diff_stats(&orphan).unwrap(),
+            DiffStats { additions: 1, deletions: 0, files_changed: 1 }
+        );
+    }
+
+    #[test]
+    fn diff_stats_and_diff_stats_from_exclude_packages_build_outputs_lockfiles_and_linguist_generated()
+     {
+        let (_guard, root) = scratch();
+        let repo = git_repo(&root, "app");
+        let git = GitProvider::new(&repo, tool("git"));
+        let worktrees = root.join("worktrees");
+        std::fs::create_dir_all(&worktrees).unwrap();
+
+        std::fs::write(
+            repo.join(".gitattributes"),
+            "src/api/schema.ts linguist-generated=true\nthird_party/** linguist-vendored\nstatic/manual.min.js -linguist-generated\n",
+        )
+        .unwrap();
+        sh(&repo, "git add .gitattributes && git commit -q -m 'add gitattributes'");
+        let base = git.resolve_base(&BaseSpec::Trunk, None).unwrap();
+
+        let wt = worktrees.join("feat");
+        git.create_worktree_at("feat", &wt, "feat", &base.commit).unwrap();
+
+        // Real hand-written changes (+4 lines across 3 files: src/lib.rs, build.rs, static/manual.min.js)
+        std::fs::create_dir_all(wt.join("src/api")).unwrap();
+        std::fs::write(wt.join("src/lib.rs"), "pub fn a() {}\npub fn b() {}\n").unwrap();
+        std::fs::write(wt.join("build.rs"), "fn main() {}\n").unwrap();
+        std::fs::create_dir_all(wt.join("static")).unwrap();
+        std::fs::write(wt.join("static/manual.min.js"), "const ok = 1;\n").unwrap();
+
+        // Noise that used to inflate diff counts by tens of thousands of lines:
+        let huge = "x\n".repeat(5_000);
+        std::fs::create_dir_all(wt.join("node_modules/pkg")).unwrap();
+        std::fs::write(wt.join("node_modules/pkg/index.js"), &huge).unwrap();
+        std::fs::create_dir_all(wt.join("dist")).unwrap();
+        std::fs::write(wt.join("dist/app.js"), &huge).unwrap();
+        std::fs::create_dir_all(wt.join("target/debug")).unwrap();
+        std::fs::write(wt.join("target/debug/out.rs"), &huge).unwrap();
+        std::fs::create_dir_all(wt.join("build")).unwrap();
+        std::fs::write(wt.join("build/bundle.js"), &huge).unwrap();
+        std::fs::write(wt.join("package-lock.json"), &huge).unwrap();
+        std::fs::write(wt.join("Cargo.lock"), &huge).unwrap();
+        std::fs::write(wt.join("static/app.min.js"), &huge).unwrap();
+        std::fs::write(wt.join("static/app.js.map"), &huge).unwrap();
+        std::fs::write(wt.join("src/api/schema.ts"), &huge).unwrap();
+        std::fs::create_dir_all(wt.join("third_party/c")).unwrap();
+        std::fs::write(wt.join("third_party/c/lib.c"), &huge).unwrap();
+
+        // Before staging: `diff_stats_from` counts untracked non-excluded files only,
+        // while `changed_files_from` still exposes all changed files for inspection.
+        assert_eq!(
+            git.diff_stats_from(&wt, &base.commit).unwrap(),
+            DiffStats { additions: 4, deletions: 0, files_changed: 3 }
+        );
+        assert!(git.changed_files_from(&wt, &base.commit).unwrap().contains(&"Cargo.lock".into()));
+
+        // Even if everything is staged and committed, `diff_stats` and `diff_stats_from`
+        // count only the 3 real files (+4 -0), ignoring all 50,000+ lines of noise.
+        sh(&wt, "git add -f . && git commit -q -m 'commit everything'");
+        assert_eq!(
+            git.diff_stats(&wt).unwrap(),
+            DiffStats { additions: 4, deletions: 0, files_changed: 3 }
+        );
+        assert_eq!(
+            git.diff_stats_from(&wt, &base.commit).unwrap(),
+            DiffStats { additions: 4, deletions: 0, files_changed: 3 }
+        );
+
+        // Moving an unchanged tracked file into `dist/` (or back into `src/`)
+        // pairs as a pure rename rather than inflating additions or deletions.
+        let move_wt = worktrees.join("pure-move");
+        std::fs::write(repo.join("movable.rs"), "fn line() {}\n".repeat(500)).unwrap();
+        sh(&repo, "git add movable.rs && git commit -q -m 'add movable'");
+        let move_base = git.resolve_base(&BaseSpec::Trunk, None).unwrap();
+        git.create_worktree_at("pure-move", &move_wt, "pure-move", &move_base.commit).unwrap();
+        std::fs::create_dir_all(move_wt.join("dist")).unwrap();
+        sh(&move_wt, "git mv movable.rs dist/movable.rs");
+        assert_eq!(git.diff_stats(&move_wt).unwrap(), DiffStats::default());
+        assert_eq!(git.diff_stats_from(&move_wt, &move_base.commit).unwrap(), DiffStats::default());
+    }
+
+    #[test]
+    fn diff_stats_handles_retired_gitattributes_staged_deletion_replacements_and_non_utf8_paths() {
+        let (_guard, root) = scratch();
+        let repo = git_repo(&root, "app");
+        let git = GitProvider::new(&repo, tool("git"));
+        let worktrees = root.join("worktrees");
+        std::fs::create_dir_all(&worktrees).unwrap();
+
+        std::fs::write(repo.join(".gitattributes"), "legacy_gen.ts linguist-generated\n").unwrap();
+        std::fs::write(repo.join("legacy_gen.ts"), "x\n".repeat(2_000)).unwrap();
+        std::fs::write(repo.join("replaced.txt"), "old1\nold2\n").unwrap();
+        sh(&repo, "git add . && git commit -q -m 'seed generated and replaced'");
+        let base = git.resolve_base(&BaseSpec::Trunk, None).unwrap();
+
+        // 1. Retiring a generated file AND removing its `.gitattributes` rule in the same
+        // branch must still exclude the deleted generated file via `--source <base>`.
+        let retire_wt = worktrees.join("retire");
+        git.create_worktree_at("retire", &retire_wt, "retire", &base.commit).unwrap();
+        sh(&retire_wt, "git rm -q legacy_gen.ts .gitattributes && git commit -q -m 'retire'");
+        assert_eq!(
+            git.diff_stats(&retire_wt).unwrap(),
+            DiffStats { additions: 0, deletions: 1, files_changed: 1 }
+        );
+        assert_eq!(
+            git.diff_stats_from(&retire_wt, &base.commit).unwrap(),
+            DiffStats { additions: 0, deletions: 1, files_changed: 1 }
+        );
+
+        // 2. Staged deletion (`git rm replaced.txt`) plus a brand-new untracked file at
+        // the exact same path must count both the old deletions and the new untracked
+        // lines while deduplicating `files_changed` to 1.
+        let replace_wt = worktrees.join("replace");
+        git.create_worktree_at("replace", &replace_wt, "replace", &base.commit).unwrap();
+        sh(&replace_wt, "git rm -q replaced.txt");
+        std::fs::write(replace_wt.join("replaced.txt"), "new1\nnew2\nnew3\n").unwrap();
+        assert_eq!(
+            git.diff_stats_from(&replace_wt, &base.commit).unwrap(),
+            DiffStats { additions: 3, deletions: 2, files_changed: 1 }
+        );
+
+        // 3. Non-UTF-8 tracked paths in Git trees (built via `mktree -z` so APFS on
+        // macOS never rejects invalid UTF-8 on disk) both honor `.gitattributes` via
+        // raw-byte `check-attr` and count normally when not excluded.
+        let raw_repo = git_repo(&root, "raw-repo");
+        let raw_git = GitProvider::new(&raw_repo, tool("git"));
+        std::fs::write(raw_repo.join(".gitattributes"), "*.gen.ts linguist-generated\n").unwrap();
+        sh(&raw_repo, "git add .gitattributes && git commit -q -m 'attrs'");
+        let g_tool = tool("git");
+        let gen_blob = String::from_utf8(
+            g_tool
+                .output_raw_with_stdin(
+                    &["hash-object", "-w", "--stdin"],
+                    &raw_repo,
+                    "g\n".repeat(1_000).as_bytes(),
+                )
+                .unwrap()
+                .1,
+        )
+        .unwrap();
+        let gen_blob = gen_blob.trim();
+        let src_blob = String::from_utf8(
+            g_tool
+                .output_raw_with_stdin(
+                    &["hash-object", "-w", "--stdin"],
+                    &raw_repo,
+                    b"int main(void) { return 0; }\n",
+                )
+                .unwrap()
+                .1,
+        )
+        .unwrap();
+        let src_blob = src_blob.trim();
+        let mut tree_input = raw_git.run_raw(&["ls-tree", "-z", "HEAD"], &raw_repo).unwrap().1;
+        tree_input.extend_from_slice(format!("100644 blob {gen_blob}\t").as_bytes());
+        tree_input.extend_from_slice(b"schema_\xff.gen.ts\0");
+        tree_input.extend_from_slice(format!("100644 blob {src_blob}\t").as_bytes());
+        tree_input.extend_from_slice(b"hand_\xff.c\0");
+        let tree_oid = String::from_utf8(
+            g_tool.output_raw_with_stdin(&["mktree", "-z"], &raw_repo, &tree_input).unwrap().1,
+        )
+        .unwrap();
+        let non_utf8_base = g_tool
+            .run(&["commit-tree", tree_oid.trim(), "-p", "HEAD", "-m", "non-utf8"], &raw_repo)
+            .unwrap();
+        // Diffing from `non_utf8_base` sees both non-UTF-8 files deleted:
+        // `schema_\xff.gen.ts` (-1,000 lines) is excluded by `.gitattributes`, while
+        // `hand_\xff.c` (-1 line) is counted.
+        assert_eq!(
+            raw_git.diff_stats_from(&raw_repo, non_utf8_base.trim()).unwrap(),
+            DiffStats { additions: 0, deletions: 1, files_changed: 1 }
+        );
     }
 }

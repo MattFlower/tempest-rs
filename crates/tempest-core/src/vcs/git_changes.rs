@@ -1439,16 +1439,145 @@ impl<'a> GitChanges<'a> {
         Ok((commits, branch.trim().to_owned()))
     }
 
-    /// `main` if there is such a branch, else `master`.
-    fn base_branch(&self) -> &'static str {
-        match self.output(&["rev-parse", "--verify", "main"]) {
-            Ok(output) if output.code == 0 => "main",
-            _ => "master",
+    /// Resolve `(merge_base_sha, trunk_label)` for `DiffScope::SinceTrunk`,
+    /// preferring `refs/remotes/origin/HEAD`, then `main`/`master`/`trunk`/`develop`
+    /// across `refs/remotes/origin/` and `refs/heads/`, and choosing the trunk
+    /// merge-base closest to `HEAD` so stale local `main` never inflates the range.
+    pub fn trunk_merge_base(&self) -> Result<(String, String), VcsError> {
+        const CANDIDATES: [&str; 4] = ["main", "master", "trunk", "develop"];
+        let out = self.run(&[
+            "for-each-ref",
+            "--format=%(refname)\t%(objectname)\t%(symref)",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+            "refs/heads/main",
+            "refs/remotes/origin/master",
+            "refs/heads/master",
+            "refs/remotes/origin/trunk",
+            "refs/heads/trunk",
+            "refs/remotes/origin/develop",
+            "refs/heads/develop",
+        ])?;
+        let mut refs: BTreeMap<String, String> = BTreeMap::new();
+        let mut origin_head: Option<(String, String)> = None;
+        for line in out.lines() {
+            let mut parts = line.splitn(3, '\t');
+            let (Some(refname), Some(oid), symref) =
+                (parts.next(), parts.next(), parts.next().unwrap_or(""))
+            else {
+                continue;
+            };
+            if !super::is_commit_id(oid) {
+                continue;
+            }
+            if refname == "refs/remotes/origin/HEAD" {
+                let clean_symref = symref
+                    .strip_suffix('\n')
+                    .map(|s| s.strip_suffix('\r').unwrap_or(s))
+                    .unwrap_or(symref);
+                if let Some(branch) =
+                    clean_symref.strip_prefix("refs/remotes/origin/").filter(|b| !b.is_empty())
+                {
+                    origin_head = Some((branch.to_owned(), oid.to_owned()));
+                }
+            } else {
+                refs.insert(refname.to_owned(), oid.to_owned());
+            }
         }
-    }
 
-    fn merge_base(&self, base: &str) -> Result<String, VcsError> {
-        self.run(&["merge-base", "HEAD", base]).map(|out| out.trim().to_owned())
+        let push_unique = |vec: &mut Vec<String>, oid: &str| {
+            if super::is_commit_id(oid) && !vec.iter().any(|existing| existing == oid) {
+                vec.push(oid.to_owned());
+            }
+        };
+
+        let (label, trunk_oids) = if let Some((branch, remote_oid)) = origin_head {
+            let mut commits = Vec::new();
+            push_unique(&mut commits, &remote_oid);
+            let local_ref = format!("refs/heads/{branch}");
+            if let Some(local_oid) = refs.get(&local_ref) {
+                push_unique(&mut commits, local_oid);
+            } else if let Ok(output) = self.output(&[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                "--end-of-options",
+                &format!("{local_ref}^{{commit}}"),
+            ]) && output.code == 0
+            {
+                push_unique(&mut commits, output.stdout.trim());
+            }
+            (branch, commits)
+        } else {
+            let mut found = None;
+            for candidate in CANDIDATES {
+                let mut commits = Vec::new();
+                if let Some(oid) = refs.get(&format!("refs/remotes/origin/{candidate}")) {
+                    push_unique(&mut commits, oid);
+                }
+                if let Some(oid) = refs.get(&format!("refs/heads/{candidate}")) {
+                    push_unique(&mut commits, oid);
+                }
+                if !commits.is_empty() {
+                    found = Some((candidate.to_owned(), commits));
+                    break;
+                }
+            }
+            match found {
+                Some(pair) => pair,
+                None => {
+                    let mb = self.run(&["merge-base", "HEAD", "master"])?;
+                    return Ok((mb.trim().to_owned(), "master".to_owned()));
+                }
+            }
+        };
+
+        let mut bases: Vec<String> = Vec::new();
+        let mut last_err = None;
+        for oid in trunk_oids {
+            match self.output(&["merge-base", "HEAD", &oid]) {
+                Ok(output) if output.code == 0 => {
+                    let mb = output.stdout.trim();
+                    push_unique(&mut bases, mb);
+                }
+                Ok(output) => {
+                    last_err = Some(VcsError::new(format!(
+                        "git merge-base HEAD {label} failed (exit {}): {}",
+                        output.code,
+                        output.stderr.trim()
+                    )));
+                }
+                Err(err) => last_err = Some(err),
+            }
+        }
+        if bases.is_empty() {
+            return Err(last_err.unwrap_or_else(|| {
+                VcsError::new(format!("Could not find merge-base with {label}"))
+            }));
+        }
+        let mut best = bases[0].clone();
+        for candidate in bases.into_iter().skip(1) {
+            if self
+                .output(&["merge-base", "--is-ancestor", &best, &candidate])
+                .is_ok_and(|o| o.code == 0)
+            {
+                best = candidate;
+            } else if !self
+                .output(&["merge-base", "--is-ancestor", &candidate, &best])
+                .is_ok_and(|o| o.code == 0)
+            {
+                let count_of = |base: &str| -> Option<u64> {
+                    let range = format!("{base}..HEAD");
+                    self.run(&["rev-list", "--count", &range]).ok()?.trim().parse().ok()
+                };
+                if let (Some(c_best), Some(c_cand)) = (count_of(&best), count_of(&candidate))
+                    && c_cand < c_best
+                {
+                    best = candidate;
+                }
+            }
+        }
+        Ok((best, label))
     }
 
     /// The files changed in a scope, and a line describing it. The
@@ -1472,8 +1601,8 @@ impl<'a> GitChanges<'a> {
                 Ok((parse_name_status_z(&files), summary.trim().to_owned()))
             }
             (DiffScope::SinceTrunk, _) => {
-                let base = self.base_branch();
-                let range = format!("{}..HEAD", self.merge_base(base)?);
+                let (merge_base, base) = self.trunk_merge_base()?;
+                let range = format!("{merge_base}..HEAD");
                 let files = self.run(&["diff", "--name-status", "-z", &range])?;
                 let count: u32 =
                     self.run(&["rev-list", "--count", &range])?.trim().parse().unwrap_or(0);
@@ -1496,8 +1625,8 @@ impl<'a> GitChanges<'a> {
                 self.show(&format!("{commit}~1:{file_path}")),
                 self.show(&format!("{commit}:{file_path}")),
             ),
-            (DiffScope::SinceTrunk, _) => match self.merge_base(self.base_branch()) {
-                Ok(base) => (
+            (DiffScope::SinceTrunk, _) => match self.trunk_merge_base() {
+                Ok((base, _)) => (
                     self.show(&format!("{base}:{file_path}")),
                     self.show(&format!("HEAD:{file_path}")),
                 ),
@@ -1951,5 +2080,33 @@ u UU N... 100644 100644 100644 100644 aaa bbb ccc conflicted.rs\n\
         // A detached HEAD has no current branch.
         repo.git(&["checkout", "-q", "--detach"]);
         assert_eq!(changes.branches().unwrap().current, None);
+    }
+
+    #[test]
+    fn since_trunk_prefers_newer_origin_trunk_over_stale_local_branch() {
+        let origin = Repo::new();
+        origin.write("a.txt", "one\n");
+        origin.commit_all("initial");
+        origin.git(&["branch", "-m", "main", "develop"]);
+
+        let repo = Repo::new();
+        repo.git(&["remote", "add", "origin", &origin.dir.path().to_string_lossy()]);
+        repo.changes().fetch_all().unwrap();
+        repo.git(&["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/develop"]);
+        repo.git(&["checkout", "-q", "-b", "develop", "origin/develop"]);
+
+        // Origin `develop` advances while local `develop` stays stale.
+        origin.write("trunk.txt", "from trunk\n");
+        origin.commit_all("trunk commit");
+        repo.changes().fetch_all().unwrap();
+
+        repo.git(&["checkout", "-q", "-b", "feature", "origin/develop"]);
+        repo.write("feat.txt", "only feature\n");
+        repo.commit_all("feature commit");
+
+        let (files, summary) = repo.changes().scoped_files(DiffScope::SinceTrunk, None).unwrap();
+        assert_eq!(summary, "1 commit since develop");
+        let names: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(names, ["feat.txt"]);
     }
 }

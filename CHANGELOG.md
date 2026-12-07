@@ -13,6 +13,8 @@ here. `PORTING.md` has the full account of what was carried over and how.
 
 ### Added
 
+- The sidebar always shows a **HOSTS** heading, even before you add a host, with a **+** button that opens **Add SSH Host…**. Before, the heading appeared only once you had a host, and adding one meant going through the **…** menu beside **Add repository**.
+
 ### Fixed
 
 ### Changed

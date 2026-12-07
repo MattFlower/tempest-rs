@@ -1461,3 +1461,227 @@ fn interdiff_guide_update_continues_when_switching_away_and_back(cx: &mut TestAp
         assert!(updated.interdiff_update.as_ref().unwrap().headline.contains("Refreshed src/b.rs"));
     });
 }
+
+#[gpui_kit::test]
+fn stale_background_build_does_not_activate_guided_mode_or_overwrite_newer_guide(
+    cx: &mut TestAppContext,
+) {
+    let gh = FakeGh::new(false);
+    let data = tempfile::tempdir().unwrap();
+    let paths = Paths::new(data.path());
+    let runner = ScriptedAgent::new(vec![
+        Ok(guide_reply("Built for head A")),
+        Ok(guide_reply("Built for head A again")),
+    ]);
+    let (view, cx) = open_empty_view(cx, &gh, &paths, runner.clone());
+
+    let pr7 = ("o".to_owned(), "r".to_owned(), 7);
+    let pr12 = ("o".to_owned(), "r".to_owned(), 12);
+    let new_head = "fedcba9876543210fedc";
+
+    // Start building PR #7 at HEAD (commit A).
+    let (gate1_tx, gate1_rx) = futures::channel::oneshot::channel();
+    view.update(cx, |view, cx| {
+        view.workbench.push_guide_build_gate(&pr7, gate1_rx);
+        view.select(pr7.clone(), cx);
+    });
+    eventually(cx, "PR #7 loads at HEAD", |cx| {
+        view.read_with(cx, |view, _| {
+            matches!(view.detail, Some(Ok(_))) && matches!(view.diff, Some(Ok(_)))
+        })
+    });
+    click(cx, "review-build-guide");
+
+    // Switch away to PR #12 (also verifying FakeGh returns PR #12's URL).
+    view.update(cx, |view, cx| view.select(pr12.clone(), cx));
+    eventually(cx, "PR #12 loads with its own URL", |cx| {
+        view.read_with(cx, |view, _| {
+            matches!(&view.detail, Some(Ok(d)) if d.number == 12 && d.url.ends_with("/pull/12"))
+        })
+    });
+
+    // Author pushes commit B while we are away; return to PR #7 so B loads.
+    let detail_path = gh.dir.path().join("detail.json");
+    let detail_json = std::fs::read_to_string(&detail_path).unwrap().replace(HEAD, new_head);
+    std::fs::write(&detail_path, detail_json).unwrap();
+    view.update(cx, |view, cx| view.select(pr7.clone(), cx));
+    eventually(cx, "PR #7 reloads at new head B", |cx| {
+        view.read_with(cx, |view, _| view.current_head_oid() == new_head)
+    });
+
+    // Commit A's build finishes: it must NOT enter Guided mode against B's diff,
+    // and must show the stale banner instead.
+    gate1_tx.send(()).unwrap();
+    eventually(cx, "stale build finishes on PR #7", |cx| {
+        view.read_with(cx, |view, _| !view.workbench.is_building_guide(&pr7))
+    });
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.workbench.sidebar_mode, SidebarMode::AllFiles);
+        assert_eq!(view.workbench.loaded_guide().unwrap().head_oid, HEAD);
+    });
+    assert!(cx.debug_bounds("guide-update-interdiff").is_some());
+
+    // Now start another build at commit A, switch away, put a cached guide for B on disk,
+    // return to PR #7 at B, and let A finish: it must NOT replace B's guide.
+    let detail_json = std::fs::read_to_string(&detail_path).unwrap().replace(new_head, HEAD);
+    std::fs::write(&detail_path, detail_json).unwrap();
+    view.update(cx, |view, cx| view.select(pr12.clone(), cx));
+    cx.run_until_parked();
+    let (gate2_tx, gate2_rx) = futures::channel::oneshot::channel();
+    view.update(cx, |view, cx| {
+        view.workbench.push_guide_build_gate(&pr7, gate2_rx);
+        view.select(pr7.clone(), cx);
+    });
+    eventually(cx, "PR #7 reloads at HEAD", |cx| {
+        view.read_with(cx, |view, _| view.current_head_oid() == HEAD)
+    });
+    click(cx, "review-build-guide");
+
+    view.update(cx, |view, cx| view.select(pr12.clone(), cx));
+    cx.run_until_parked();
+    let detail_json = std::fs::read_to_string(&detail_path).unwrap().replace(HEAD, new_head);
+    std::fs::write(&detail_path, detail_json).unwrap();
+    let mut guide_b = guide();
+    guide_b.head_oid = new_head.into();
+    guide_b.generated_at_ms = u64::MAX - 1;
+    guide_b.orientation.one_liner = "Guide for head B".into();
+    understanding::save_cached_guide(&paths, &guide_b).unwrap();
+
+    view.update(cx, |view, cx| view.select(pr7.clone(), cx));
+    eventually(cx, "PR #7 reloads at head B with B's cached guide", |cx| {
+        view.read_with(cx, |view, _| {
+            view.current_head_oid() == new_head
+                && view
+                    .workbench
+                    .loaded_guide()
+                    .is_some_and(|g| g.orientation.one_liner == "Guide for head B")
+        })
+    });
+
+    gate2_tx.send(()).unwrap();
+    eventually(cx, "late build for A finishes without clobbering B", |cx| {
+        view.read_with(cx, |view, _| !view.workbench.is_building_guide(&pr7))
+    });
+    view.read_with(cx, |view, _| {
+        let shown = view.workbench.loaded_guide().unwrap();
+        assert_eq!(shown.head_oid, new_head);
+        assert_eq!(shown.orientation.one_liner, "Guide for head B");
+    });
+}
+
+#[gpui_kit::test]
+fn finishing_guide_build_preserves_open_inline_composer_draft(cx: &mut TestAppContext) {
+    let gh = FakeGh::new(false);
+    std::fs::write(gh.dir.path().join("pr.diff"), TWO_FILE_DIFF).unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let paths = Paths::new(data.path());
+    // Guide's first chapter points at src/a.rs while reviewer drafts a comment on src/b.rs.
+    let runner = ScriptedAgent::new(vec![Ok(guide_reply("Guide on src/a.rs"))]);
+    let (view, cx) = open_empty_view(cx, &gh, &paths, runner.clone());
+
+    let pr7 = ("o".to_owned(), "r".to_owned(), 7);
+    let pr12 = ("o".to_owned(), "r".to_owned(), 12);
+
+    let (gate_tx, gate_rx) = futures::channel::oneshot::channel();
+    view.update(cx, |view, cx| {
+        view.workbench.push_guide_build_gate(&pr7, gate_rx);
+        view.select(pr7.clone(), cx);
+    });
+    eventually(cx, "PR #7 loads", |cx| {
+        view.read_with(cx, |view, _| {
+            matches!(view.detail, Some(Ok(_))) && matches!(view.diff, Some(Ok(_)))
+        })
+    });
+    click(cx, "review-build-guide");
+
+    // Switch away and come back to Changes on src/b.rs, then open an inline comment draft.
+    view.update(cx, |view, cx| view.select(pr12.clone(), cx));
+    cx.run_until_parked();
+    view.update(cx, |view, cx| view.open_changes(pr7.clone(), cx));
+    eventually(cx, "PR #7 Changes reloads with two files", |cx| {
+        view.read_with(
+            cx,
+            |view, _| matches!(&view.diff, Some(Ok(shown)) if shown.files.len() == 2),
+        )
+    });
+    view.update(cx, |view, cx| view.select_diff_file(1, cx));
+    eventually(cx, "src/b.rs diff prepares", |cx| {
+        view.read_with(cx, |view, _| view.active_prepared(1).is_some())
+    });
+    click(cx, "review-add-3-RIGHT");
+    view.update_in(cx, |view, window, cx| {
+        view.inline_comment
+            .update(cx, |input, cx| input.set_value("Unsaved comment on b.rs", window, cx));
+    });
+
+    // Finish the guide build while the composer is open on src/b.rs.
+    gate_tx.send(()).unwrap();
+    eventually(cx, "guide build finishes on PR #7", |cx| {
+        view.read_with(cx, |view, _| view.workbench.loaded_guide().is_some())
+    });
+    view.read_with(cx, |view, cx| {
+        assert_eq!(view.diff.as_ref().unwrap().as_ref().unwrap().selected, 1);
+        assert_eq!(
+            view.composer,
+            Some(InlineComposer::NewLine {
+                path: "src/b.rs".into(),
+                side: DiffSide::Right,
+                line: 5,
+                commit_id: HEAD.into(),
+            })
+        );
+        assert_eq!(view.inline_comment.read(cx).value(), "Unsaved comment on b.rs");
+    });
+}
+
+#[gpui_kit::test]
+fn first_build_failure_on_changes_page_notifies_and_persists_across_switches(
+    cx: &mut TestAppContext,
+) {
+    let gh = FakeGh::new(false);
+    let data = tempfile::tempdir().unwrap();
+    let paths = Paths::new(data.path());
+    let runner = ScriptedAgent::new(vec![Err("network error".into())]);
+    let (view, cx) = open_empty_view(cx, &gh, &paths, runner.clone());
+
+    let pr7 = ("o".to_owned(), "r".to_owned(), 7);
+    let pr12 = ("o".to_owned(), "r".to_owned(), 12);
+
+    let (gate_tx, gate_rx) = futures::channel::oneshot::channel();
+    view.update(cx, |view, cx| {
+        view.workbench.push_guide_build_gate(&pr7, gate_rx);
+        view.select(pr7.clone(), cx);
+    });
+    eventually(cx, "PR #7 loads", |cx| {
+        view.read_with(cx, |view, _| {
+            matches!(view.detail, Some(Ok(_))) && matches!(view.diff, Some(Ok(_)))
+        })
+    });
+    click(cx, "review-build-guide");
+
+    // Switch away, then return to PR #7's Changes page before the build fails.
+    view.update(cx, |view, cx| view.select(pr12.clone(), cx));
+    cx.run_until_parked();
+    view.update(cx, |view, cx| view.open_changes(pr7.clone(), cx));
+    eventually(cx, "PR #7 Changes loads", |cx| {
+        view.read_with(cx, |view, _| view.page == Page::Changes && matches!(view.diff, Some(Ok(_))))
+    });
+
+    gate_tx.send(()).unwrap();
+    eventually(cx, "build failure finishes on Changes page", |cx| {
+        view.read_with(cx, |view, _| !view.workbench.is_building_guide(&pr7))
+    });
+    // Reviewer on Changes gets an error toast right away.
+    view.read_with(cx, |view, _| {
+        let (msg, is_error) = view.toast.clone().unwrap();
+        assert!(is_error && msg.contains("network error"), "{msg}");
+    });
+
+    // Switching away and returning later still shows the error card on Summary.
+    view.update(cx, |view, cx| view.select(pr12.clone(), cx));
+    cx.run_until_parked();
+    view.update(cx, |view, cx| view.select(pr7.clone(), cx));
+    eventually(cx, "PR #7 still shows the failure card after switching away and back", |cx| {
+        cx.debug_bounds("review-guide-error").is_some()
+    });
+}

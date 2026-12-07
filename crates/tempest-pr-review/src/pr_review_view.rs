@@ -1922,6 +1922,13 @@ impl PrReviewView {
                             if newer || (current && !this.workbench.sidebar_settled) {
                                 this.set_guide(guide, current, cx);
                             }
+                        } else if !this.workbench.sidebar_settled
+                            && let Some(shown) = this.workbench.loaded_guide()
+                            && shown.head_oid == current_head
+                            && !shown.chapters.is_empty()
+                        {
+                            this.workbench.sidebar_mode = workbench::SidebarMode::Guided;
+                            this.workbench.sidebar_settled = true;
                         }
                         this.load_familiarity(cx);
                         this.sync_ai_context_marks(cx);
@@ -7742,7 +7749,7 @@ mod tests {
                 "#!/bin/sh\n\
                  case \"$1 $2\" in\n\
                    'search prs') echo '[]' ;;\n\
-                   'pr view') sed \"s/\\\"number\\\":7/\\\"number\\\":$3/\" '{}' ;;\n\
+                   'pr view') sed -e \"s/\\\"number\\\":7/\\\"number\\\":$3/\" -e \"s|/pull/7\\\"|/pull/$3\\\"|\" '{}' ;;\n\
                    'pr diff') cat '{}' ;;\n\
                    'pr review') {pr_review_behavior} ;;\n\
                    'pr edit') {pr_review_behavior} ;;\n\

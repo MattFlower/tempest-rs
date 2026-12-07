@@ -513,16 +513,35 @@ impl PrReviewView {
                     cx,
                 );
                 if is_selected {
-                    if !incremental {
-                        self.workbench.selected_chapter = None;
+                    let current_head = self.current_head_oid();
+                    let matches_current_head =
+                        !current_head.is_empty() && guide.head_oid == current_head;
+                    let already_has_current_guide = !current_head.is_empty()
+                        && self
+                            .workbench
+                            .loaded_guide()
+                            .is_some_and(|shown| shown.head_oid == current_head);
+                    if !already_has_current_guide || matches_current_head {
+                        if !incremental && matches_current_head && self.composer.is_none() {
+                            self.workbench.selected_chapter = None;
+                        }
+                        self.set_guide(guide, matches_current_head, cx);
+                        if matches_current_head {
+                            if self.composer.is_some() {
+                                if let Some(path) = self.current_diff_file_path() {
+                                    self.sync_chapter_to_file(&path);
+                                }
+                            } else if !incremental {
+                                self.open_first_chapter_file(cx);
+                            }
+                        }
+                        let msg = if incremental {
+                            "Guide updated for new commits"
+                        } else {
+                            "Guide built"
+                        };
+                        self.show_toast(msg, false, cx);
                     }
-                    self.set_guide(guide, true, cx);
-                    if !incremental {
-                        self.open_first_chapter_file(cx);
-                    }
-                    let msg =
-                        if incremental { "Guide updated for new commits" } else { "Guide built" };
-                    self.show_toast(msg, false, cx);
                 } else {
                     let msg = if incremental {
                         format!("Guide updated for {pr_slug}")
@@ -547,6 +566,14 @@ impl PrReviewView {
                     if self.workbench.loaded_guide().is_some() {
                         self.show_toast(error, true, cx);
                     } else {
+                        self.workbench.guide_errors.insert(key, error.clone());
+                        if self.page != Page::Summary {
+                            self.show_toast(
+                                format!("The guide could not be built: {error}"),
+                                true,
+                                cx,
+                            );
+                        }
                         self.workbench.guide = Some(Err(error));
                     }
                 } else {
@@ -993,6 +1020,14 @@ impl PrReviewView {
         })
         .detach();
         cx.notify();
+    }
+
+    /// The path of the diff file currently shown, if any.
+    fn current_diff_file_path(&self) -> Option<String> {
+        let Some(Ok(shown)) = &self.diff else {
+            return None;
+        };
+        shown.files.get(shown.selected).map(|file| file.path.clone())
     }
 
     /// The index of a diff file by its path.

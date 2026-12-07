@@ -72,8 +72,17 @@ impl AppView {
 
     /// Ask, then install. Also what the palette's command does.
     pub(super) fn ask_core_install(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.core.read(cx).host.is_some() {
+        let (running, installing) = {
+            let core = self.core.read(cx);
+            (core.host.is_some(), core.core_installing)
+        };
+        if running {
             self.notice = Some("herdr-core is installed and running.".to_owned());
+            cx.notify();
+            return;
+        }
+        if installing {
+            self.notice = Some("Installing herdr-core…".to_owned());
             cx.notify();
             return;
         }
@@ -88,13 +97,28 @@ impl AppView {
             &["Install", "Not Now"],
             cx,
         );
+        let core_weak = self.core.downgrade();
         cx.spawn_in(window, async move |this, cx| {
             if answer.await != Ok(0) {
+                let _ = core_weak.update(cx, |core, cx| {
+                    core.core_install_declined = true;
+                    core.save_layout(cx);
+                });
+                return;
+            }
+            let started = core_weak
+                .update(cx, |core, _| {
+                    if core.core_installing {
+                        return false;
+                    }
+                    core.core_installing = true;
+                    true
+                })
+                .unwrap_or(false);
+            if !started {
                 let _ = this.update(cx, |this, cx| {
-                    this.core.update(cx, |core, cx| {
-                        core.core_install_declined = true;
-                        core.save_layout(cx);
-                    });
+                    this.notice = Some("Installing herdr-core…".to_owned());
+                    cx.notify();
                 });
                 return;
             }
@@ -103,15 +127,18 @@ impl AppView {
                 cx.notify();
             });
             let installed = cx.background_executor().spawn(async { install() }).await;
+            let _ = core_weak.update(cx, |core, cx| {
+                core.core_installing = false;
+                if installed.is_ok() {
+                    core.core_install_declined = false;
+                    core.save_layout(cx);
+                }
+            });
             let _ = this.update(cx, |this, cx| {
                 this.notice = Some(match installed {
                     // Terminals already open live in this process; the
                     // next launch starts them all in herdr-core.
                     Ok(()) => {
-                        this.core.update(cx, |core, cx| {
-                            core.core_install_declined = false;
-                            core.save_layout(cx);
-                        });
                         "herdr-core is installed. Quit and reopen Tempest to use it: terminals opened from then on keep running when Tempest quits."
                             .to_owned()
                     }
@@ -127,6 +154,7 @@ impl AppView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app_view::test_support::{app_on_repo, eventually};
 
     #[test]
     fn the_installer_is_fetched_whole_before_it_runs() {
@@ -138,5 +166,48 @@ mod tests {
         let ran = std::process::Command::new("/bin/sh").arg("-c").arg(&failing).output().unwrap();
         assert!(!ran.status.success());
         assert_eq!(shown_command(), "curl -fsSL https://releases.herdr.dev/core/install.sh | sh");
+    }
+
+    #[gpui_kit::test]
+    fn declining_install_records_choice_and_suppresses_repeat_prompt(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (_scratch, view, cx) = app_on_repo(cx);
+        view.update_in(cx, |app, window, cx| app.offer_core_install(window, cx));
+        eventually(cx, "install prompt is shown", |cx| cx.has_pending_prompt());
+        let (title, detail) = cx.pending_prompt().unwrap();
+        assert_eq!(title, "Install herdr-core?");
+        assert!(detail.contains(INSTALL_ADDRESS));
+
+        cx.simulate_prompt_answer("Not Now");
+        eventually(cx, "decline is recorded", |cx| {
+            view.read_with(cx, |app, cx| app.core.read(cx).core_install_declined)
+        });
+
+        // A second startup offer shows a notice rather than prompting again.
+        view.update_in(cx, |app, window, cx| app.offer_core_install(window, cx));
+        cx.run_until_parked();
+        assert!(!cx.has_pending_prompt());
+        view.read_with(cx, |app, _| {
+            assert!(
+                app.notice.as_deref().is_some_and(|n| n.contains("Install herdr-core…")),
+                "expected notice mentioning palette command, got {:?}",
+                app.notice
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn in_flight_install_does_not_open_a_second_prompt(cx: &mut gpui_kit::TestAppContext) {
+        let (_scratch, view, cx) = app_on_repo(cx);
+        view.update_in(cx, |app, window, cx| {
+            app.core.update(cx, |core, _| core.core_installing = true);
+            app.ask_core_install(window, cx);
+        });
+        cx.run_until_parked();
+        assert!(!cx.has_pending_prompt());
+        view.read_with(cx, |app, _| {
+            assert_eq!(app.notice.as_deref(), Some("Installing herdr-core…"));
+        });
     }
 }

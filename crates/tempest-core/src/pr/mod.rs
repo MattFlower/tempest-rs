@@ -4,13 +4,16 @@
 //! Everything here runs `git`, `jj` or `gh` and blocks.
 
 pub mod blast_radius;
+pub mod channel;
 pub mod checks;
 pub mod context;
 pub mod detail;
+pub mod monitor;
 pub mod review;
 pub mod review_sessions;
 pub mod review_state;
 pub mod signals;
+pub mod socket_server;
 pub mod understanding;
 pub mod unified_diff;
 pub mod watch;

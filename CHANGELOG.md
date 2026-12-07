@@ -13,6 +13,8 @@ here. `PORTING.md` has the full account of what was carried over and how.
 
 ### Added
 
+- **Monitor your pull requests for new review comments and approve agent-drafted replies.** In PR Review's Summary view for your own checked-out pull requests, turn on **Draft replies to reviews** to watch GitHub for new, unresolved review comments from other reviewers (with **Check now** to poll on demand). Claude tabs launched in a monitored worktree receive the `tempest-pr` channel server (`tempest pr-channel` over `pr-channel.sock`), which delivers incoming review comments and lets the agent submit draft replies via `submit_draft` without pushing or posting directly. Drafts appear under **Draft replies** where you can **Edit Reply**, **Approve** (or **Retry** on failure) to post the reply to GitHub, or **Dismiss**.
+
 ### Fixed
 
 ### Changed

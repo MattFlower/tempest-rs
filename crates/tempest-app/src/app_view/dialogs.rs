@@ -5934,6 +5934,7 @@ impl AppCore {
         }
         self.forget_run_pane(path, cx);
         self.on_worktree_forgotten_forwards(path, cx);
+        self.stop_pr_monitor(path, cx);
         self.sidebar_info.remove(path);
         self.issue_links.remove(path);
         if self.moved_worktrees.remove(path) {
@@ -5985,6 +5986,7 @@ impl AppCore {
         }
         self.forget_run_pane(path, cx);
         self.on_worktree_forgotten_forwards(path, cx);
+        self.stop_pr_monitor(path, cx);
         self.sidebar_info.remove(path);
         self.issue_links.remove(path);
         if self.moved_worktrees.remove(path) {

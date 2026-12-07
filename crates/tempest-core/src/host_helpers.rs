@@ -410,28 +410,44 @@ h_pair=$(printf '%s\n' "$h_ver" | awk '{print $1 " " $2}')
 had_tempest=0
 lock="${bin%/}/.install.lock"
 owns_lock=0
-tries=0
-while [ "$tries" -lt 50 ]; do
-  if mkdir "$lock" 2>/dev/null; then
-    owns_lock=1
-    break
-  fi
-  tries=$((tries + 1))
-  sleep 0.1 2>/dev/null || sleep 1
-done
-if [ "$owns_lock" -ne 1 ]; then
-  echo "another helper installation is in progress in $bin" >&2
-  exit 43
-fi
+interrupted=0
 release_lock() {
+  trap '' INT TERM
   if [ "$owns_lock" -eq 1 ]; then
     owns_lock=0
     rmdir "$lock" 2>/dev/null || true
   fi
 }
-trap 'release_lock' EXIT
+# Install EXIT/INT/TERM traps before acquiring the lock so a signal during the
+# wait loop cannot terminate the shell while an in-flight mkdir child is still
+# running (which would orphan mkdir to create a stale lock later), nor kill the
+# shell between mkdir succeeding and the EXIT trap being registered.
+trap 'trap "" INT TERM; release_lock' EXIT
+trap 'interrupted=130' INT
+trap 'interrupted=143' TERM
+tries=0
+while [ "$tries" -lt 50 ]; do
+  [ "$interrupted" -eq 0 ] || exit "$interrupted"
+  # Ignore INT/TERM inside the mkdir child so a process-group signal cannot
+  # kill mkdir between creating the directory and exiting 0, while the parent
+  # shell still catches the signal, waits for mkdir, records owns_lock=1 if it
+  # succeeded, and then lets the EXIT trap remove the lock cleanly.
+  if (trap '' INT TERM; exec mkdir "$lock") 2>/dev/null; then
+    owns_lock=1
+    break
+  fi
+  [ "$interrupted" -eq 0 ] || exit "$interrupted"
+  tries=$((tries + 1))
+  sleep 0.1 2>/dev/null || { [ "$interrupted" -eq 0 ] || exit "$interrupted"; sleep 1 2>/dev/null || true; }
+done
+if [ "$owns_lock" -ne 1 ]; then
+  [ "$interrupted" -eq 0 ] || exit "$interrupted"
+  echo "another helper installation is in progress in $bin" >&2
+  exit 43
+fi
 trap 'exit 130' INT
 trap 'exit 143' TERM
+[ "$interrupted" -eq 0 ] || exit "$interrupted"
 if [ -d "$bin/tempest" ]; then
   echo "cannot overwrite directory at $bin/tempest" >&2
   exit 1
@@ -1413,99 +1429,563 @@ mod tests {
         );
     }
 
+    fn stage_fake_helper_pair(
+        paths: &HostHelperPaths,
+        token: &str,
+        ver: &str,
+    ) -> (Vec<u8>, Vec<u8>) {
+        let t = format!("#!/bin/sh\necho 'tempest {ver}'\n").into_bytes();
+        let h = format!("#!/bin/sh\necho 'tempest-hook {ver}'\n").into_bytes();
+        assert!(
+            std::process::Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    HELPER_STAGE_INIT_SCRIPT,
+                    "_",
+                    &paths.data_dir(),
+                    &paths.bin_dir(),
+                    token,
+                ])
+                .stdout(std::process::Stdio::null())
+                .status()
+                .unwrap()
+                .success()
+        );
+        for (name, bytes) in [("tempest", &t), ("tempest-hook", &h)] {
+            let mut child = std::process::Command::new("/bin/sh")
+                .args(["-c", HELPER_STAGE_APPEND_SCRIPT, "_", &paths.bin_dir(), token, name])
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            use std::io::Write;
+            child.stdin.take().unwrap().write_all(bytes).unwrap();
+            assert!(child.wait().unwrap().success());
+        }
+        (t, h)
+    }
+
+    fn posix_shells_for_helper_lock_tests() -> Vec<&'static str> {
+        let mut shells = vec!["/bin/sh"];
+        if Path::new("/bin/dash").is_file() {
+            shells.push("/bin/dash");
+        }
+        shells
+    }
+
+    fn wait_for_file(path: &Path, timeout: Duration) -> String {
+        let deadline = std::time::Instant::now() + timeout;
+        while std::time::Instant::now() < deadline {
+            if let Ok(contents) = std::fs::read_to_string(path) {
+                return contents;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("timed out waiting for {}", path.display());
+    }
+
+    fn wait_child_with_timeout(
+        child: &mut std::process::Child,
+        timeout: Duration,
+    ) -> std::process::ExitStatus {
+        let deadline = std::time::Instant::now() + timeout;
+        while std::time::Instant::now() < deadline {
+            if let Some(status) = child.try_wait().unwrap() {
+                return status;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("timed out waiting for child process to exit");
+    }
+
     #[test]
     fn sigterm_during_helper_commit_never_releases_lock_while_publishing_or_resumes_unlocked() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().to_string_lossy().into_owned();
-        let paths = HostHelperPaths::from_home(&home).unwrap();
-        let sha = |b: &[u8]| -> String {
-            use sha2::{Digest, Sha256};
-            Sha256::digest(b).iter().map(|byte| format!("{byte:02x}")).collect()
-        };
-        let token_a = "cccccccc-cccc-cccc-cccc-cccccccccccc";
-        let token_b = "dddddddd-dddd-dddd-dddd-dddddddddddd";
-        let stage = |token: &str, ver: &str| {
-            let t = format!("#!/bin/sh\necho 'tempest {ver}'\n").into_bytes();
-            let h = format!("#!/bin/sh\necho 'tempest-hook {ver}'\n").into_bytes();
+        let orig_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_owned());
+
+        for shell in posix_shells_for_helper_lock_tests() {
+            // 1. Deterministic lock-wait race: deliver SIGTERM while an in-flight
+            // mkdir child has been forked but has not yet executed mkdir(2).
+            // The shell must wait for mkdir to finish (never orphaning it to
+            // recreate .install.lock after the holder releases it), exit 143,
+            // and leave the pre-held lock intact.
+            let dir = tempfile::tempdir().unwrap();
+            let home = dir.path().to_string_lossy().into_owned();
+            let paths = HostHelperPaths::from_home(&home).unwrap();
+            let token_a = "cccccccc-cccc-cccc-cccc-cccccccccccc";
+            let token_b = "dddddddd-dddd-dddd-dddd-dddddddddddd";
+            let (t_a, h_a) = stage_fake_helper_pair(&paths, token_a, "0.30.0");
+            let (t_b, h_b) = stage_fake_helper_pair(&paths, token_b, "0.31.0");
+
+            let lock_dir = PathBuf::from(paths.bin_dir()).join(".install.lock");
+            std::fs::create_dir(&lock_dir).unwrap();
+
+            let shim_dir = dir.path().join("shim");
+            std::fs::create_dir(&shim_dir).unwrap();
+            let entered = dir.path().join("entered");
+            let entered_tmp = dir.path().join("entered.tmp");
+            let release = dir.path().join("release");
+            let shim_mkdir = shim_dir.join("mkdir");
+            std::fs::write(
+                &shim_mkdir,
+                "#!/bin/sh\n\
+                 PATH=\"$TEST_ORIG_PATH\"\n\
+                 export PATH\n\
+                 if [ \"$1\" = \"$TEST_LOCK_DIR\" ]; then\n\
+                   printf '%s\\n' \"$$\" > \"$TEST_ENTERED_TMP\"\n\
+                   mv \"$TEST_ENTERED_TMP\" \"$TEST_ENTERED\"\n\
+                   i=0\n\
+                   while [ ! -f \"$TEST_RELEASE\" ] && [ \"$i\" -lt 1500 ]; do\n\
+                     sleep 0.02\n\
+                     i=$((i + 1))\n\
+                   done\n\
+                 fi\n\
+                 exec mkdir \"$@\"\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&shim_mkdir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            let mut child_a = std::process::Command::new(shell)
+                .args([
+                    "-c",
+                    HELPER_STAGE_COMMIT_SCRIPT,
+                    "_",
+                    &paths.bin_dir(),
+                    token_a,
+                    "0.30.0",
+                    &sha256_bytes(&t_a),
+                    &crate::hosts::posix_cksum(&t_a),
+                    &sha256_bytes(&h_a),
+                    &crate::hosts::posix_cksum(&h_a),
+                ])
+                .env("PATH", format!("{}:{orig_path}", shim_dir.display()))
+                .env("TEST_ORIG_PATH", &orig_path)
+                .env("TEST_LOCK_DIR", &lock_dir)
+                .env("TEST_ENTERED", &entered)
+                .env("TEST_ENTERED_TMP", &entered_tmp)
+                .env("TEST_RELEASE", &release)
+                .spawn()
+                .unwrap();
+
+            let _ = wait_for_file(&entered, Duration::from_secs(10));
+            unsafe {
+                libc::kill(child_a.id() as libc::pid_t, libc::SIGTERM);
+            }
+            // Give a buggy shell time to die early; with TERM trapped, the shell
+            // must wait for its in-flight mkdir child rather than orphaning it.
+            std::thread::sleep(Duration::from_millis(50));
+            let exited_early = child_a.try_wait().unwrap();
+            std::fs::write(&release, b"go").unwrap();
+            let status_a = match exited_early {
+                Some(status) => status,
+                None => wait_child_with_timeout(&mut child_a, Duration::from_secs(10)),
+            };
             assert!(
-                std::process::Command::new("/bin/sh")
+                exited_early.is_none(),
+                "{shell}: waiter exited early ({exited_early:?}) while mkdir was still in flight"
+            );
+            assert_eq!(status_a.code(), Some(143), "{shell}: expected clean TERM exit 143");
+            assert!(
+                lock_dir.is_dir(),
+                "{shell}: terminated waiter deleted another installer's lock!"
+            );
+            std::fs::remove_dir(&lock_dir).unwrap();
+            assert!(
+                !lock_dir.exists(),
+                "{shell}: orphaned mkdir recreated lock after holder released it"
+            );
+
+            // Now commit B succeeds cleanly (unshimmed) and installs matching 0.31.0 pair.
+            let out_b = std::process::Command::new(shell)
+                .args([
+                    "-c",
+                    HELPER_STAGE_COMMIT_SCRIPT,
+                    "_",
+                    &paths.bin_dir(),
+                    token_b,
+                    "0.31.0",
+                    &sha256_bytes(&t_b),
+                    &crate::hosts::posix_cksum(&t_b),
+                    &sha256_bytes(&h_b),
+                    &crate::hosts::posix_cksum(&h_b),
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                out_b.status.success(),
+                "{shell}: commit B failed: {}",
+                String::from_utf8_lossy(&out_b.stderr)
+            );
+            assert!(!lock_dir.exists());
+            let t_out =
+                std::process::Command::new(paths.tempest()).arg("--version").output().unwrap();
+            let h_out =
+                std::process::Command::new(paths.tempest_hook()).arg("--version").output().unwrap();
+            assert_eq!(String::from_utf8_lossy(&t_out.stdout).trim(), "tempest 0.31.0");
+            assert_eq!(String::from_utf8_lossy(&h_out.stdout).trim(), "tempest-hook 0.31.0");
+
+            // 2. Unshimmed lock-wait SIGTERM under real timing: verify the unmodified
+            // commit script never leaves an orphaned lock for a subsequent commit.
+            let dir2 = tempfile::tempdir().unwrap();
+            let home2 = dir2.path().to_string_lossy().into_owned();
+            let paths2 = HostHelperPaths::from_home(&home2).unwrap();
+            let (t_a2, h_a2) = stage_fake_helper_pair(&paths2, token_a, "0.30.0");
+            let (t_b2, h_b2) = stage_fake_helper_pair(&paths2, token_b, "0.31.0");
+            let lock_dir2 = PathBuf::from(paths2.bin_dir()).join(".install.lock");
+            std::fs::create_dir(&lock_dir2).unwrap();
+
+            let mut child_a2 = std::process::Command::new(shell)
+                .args([
+                    "-c",
+                    HELPER_STAGE_COMMIT_SCRIPT,
+                    "_",
+                    &paths2.bin_dir(),
+                    token_a,
+                    "0.30.0",
+                    &sha256_bytes(&t_a2),
+                    &crate::hosts::posix_cksum(&t_a2),
+                    &sha256_bytes(&h_a2),
+                    &crate::hosts::posix_cksum(&h_a2),
+                ])
+                .spawn()
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(150));
+            unsafe {
+                libc::kill(child_a2.id() as libc::pid_t, libc::SIGTERM);
+            }
+            let status_a2 = wait_child_with_timeout(&mut child_a2, Duration::from_secs(10));
+            assert!(!status_a2.success(), "{shell}: terminated waiter must not succeed");
+            assert!(
+                lock_dir2.is_dir(),
+                "{shell}: terminated waiter deleted another installer's lock!"
+            );
+            std::fs::remove_dir(&lock_dir2).unwrap();
+
+            let out_b2 = std::process::Command::new(shell)
+                .args([
+                    "-c",
+                    HELPER_STAGE_COMMIT_SCRIPT,
+                    "_",
+                    &paths2.bin_dir(),
+                    token_b,
+                    "0.31.0",
+                    &sha256_bytes(&t_b2),
+                    &crate::hosts::posix_cksum(&t_b2),
+                    &sha256_bytes(&h_b2),
+                    &crate::hosts::posix_cksum(&h_b2),
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                out_b2.status.success(),
+                "{shell}: unshimmed commit B failed: {}",
+                String::from_utf8_lossy(&out_b2.stderr)
+            );
+            assert!(!lock_dir2.exists());
+            let t_out2 =
+                std::process::Command::new(paths2.tempest()).arg("--version").output().unwrap();
+            let h_out2 = std::process::Command::new(paths2.tempest_hook())
+                .arg("--version")
+                .output()
+                .unwrap();
+            assert_eq!(String::from_utf8_lossy(&t_out2.stdout).trim(), "tempest 0.31.0");
+            assert_eq!(String::from_utf8_lossy(&h_out2.stdout).trim(), "tempest-hook 0.31.0");
+        }
+    }
+
+    #[test]
+    fn sigterm_during_helper_commit_lock_acquisition_releases_acquired_lock() {
+        let orig_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_owned());
+
+        for shell in posix_shells_for_helper_lock_tests() {
+            // Deliver SIGTERM to BOTH the commit shell and its mkdir child right
+            // after mkdir(2) has created .install.lock and before mkdir exits,
+            // and then deliver a second SIGTERM to both the shell and its rmdir
+            // child inside the EXIT trap. Because mkdir ignores INT/TERM in its
+            // subshell, the parent traps TERM before the loop, and the EXIT trap
+            // masks INT/TERM before running release_lock, both mkdir and rmdir
+            // finish cleanly so .install.lock is never leaked.
+            let dir = tempfile::tempdir().unwrap();
+            let home = dir.path().to_string_lossy().into_owned();
+            let paths = HostHelperPaths::from_home(&home).unwrap();
+            let token_a = "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee";
+            let token_b = "ffffffff-ffff-ffff-ffff-ffffffffffff";
+            let (t_a, h_a) = stage_fake_helper_pair(&paths, token_a, "0.30.0");
+            let (t_b, h_b) = stage_fake_helper_pair(&paths, token_b, "0.31.0");
+
+            let lock_dir = PathBuf::from(paths.bin_dir()).join(".install.lock");
+            let shim_dir = dir.path().join("shim");
+            std::fs::create_dir(&shim_dir).unwrap();
+            let acquired = dir.path().join("acquired");
+            let acquired_tmp = dir.path().join("acquired.tmp");
+            let release = dir.path().join("release");
+            let rmdir_entered = dir.path().join("rmdir-entered");
+            let rmdir_entered_tmp = dir.path().join("rmdir-entered.tmp");
+            let rmdir_release = dir.path().join("rmdir-release");
+            let shim_mkdir = shim_dir.join("mkdir");
+            std::fs::write(
+                &shim_mkdir,
+                "#!/bin/sh\n\
+                 PATH=\"$TEST_ORIG_PATH\"\n\
+                 export PATH\n\
+                 mkdir \"$@\"\n\
+                 rc=$?\n\
+                 if [ \"$1\" = \"$TEST_LOCK_DIR\" ]; then\n\
+                   printf '%s\\n' \"$$\" > \"$TEST_ACQUIRED_TMP\"\n\
+                   mv \"$TEST_ACQUIRED_TMP\" \"$TEST_ACQUIRED\"\n\
+                   i=0\n\
+                   while [ ! -f \"$TEST_RELEASE\" ] && [ \"$i\" -lt 1500 ]; do\n\
+                     sleep 0.02\n\
+                     i=$((i + 1))\n\
+                   done\n\
+                 fi\n\
+                 exit \"$rc\"\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&shim_mkdir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let shim_rmdir = shim_dir.join("rmdir");
+            std::fs::write(
+                &shim_rmdir,
+                "#!/bin/sh\n\
+                 PATH=\"$TEST_ORIG_PATH\"\n\
+                 export PATH\n\
+                 if [ \"$1\" = \"$TEST_LOCK_DIR\" ]; then\n\
+                   printf '%s\\n' \"$$\" > \"$TEST_RMDIR_ENTERED_TMP\"\n\
+                   mv \"$TEST_RMDIR_ENTERED_TMP\" \"$TEST_RMDIR_ENTERED\"\n\
+                   i=0\n\
+                   while [ ! -f \"$TEST_RMDIR_RELEASE\" ] && [ \"$i\" -lt 1500 ]; do\n\
+                     sleep 0.02\n\
+                     i=$((i + 1))\n\
+                   done\n\
+                 fi\n\
+                 exec rmdir \"$@\"\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&shim_rmdir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            let mut child_a = std::process::Command::new(shell)
+                .args([
+                    "-c",
+                    HELPER_STAGE_COMMIT_SCRIPT,
+                    "_",
+                    &paths.bin_dir(),
+                    token_a,
+                    "0.30.0",
+                    &sha256_bytes(&t_a),
+                    &crate::hosts::posix_cksum(&t_a),
+                    &sha256_bytes(&h_a),
+                    &crate::hosts::posix_cksum(&h_a),
+                ])
+                .env("PATH", format!("{}:{orig_path}", shim_dir.display()))
+                .env("TEST_ORIG_PATH", &orig_path)
+                .env("TEST_LOCK_DIR", &lock_dir)
+                .env("TEST_ACQUIRED", &acquired)
+                .env("TEST_ACQUIRED_TMP", &acquired_tmp)
+                .env("TEST_RELEASE", &release)
+                .env("TEST_RMDIR_ENTERED", &rmdir_entered)
+                .env("TEST_RMDIR_ENTERED_TMP", &rmdir_entered_tmp)
+                .env("TEST_RMDIR_RELEASE", &rmdir_release)
+                .spawn()
+                .unwrap();
+
+            let mkdir_pid: libc::pid_t =
+                wait_for_file(&acquired, Duration::from_secs(10)).trim().parse().unwrap();
+            assert!(mkdir_pid > 1, "{shell}: invalid mkdir shim pid {mkdir_pid}");
+            assert!(lock_dir.is_dir(), "{shell}: mkdir should have created the lock");
+
+            unsafe {
+                libc::kill(mkdir_pid, libc::SIGTERM);
+                libc::kill(child_a.id() as libc::pid_t, libc::SIGTERM);
+            }
+            std::fs::write(&release, b"go").unwrap();
+
+            // Wait for EXIT trap cleanup to enter rmdir, then send a second SIGTERM
+            // to both the shell and rmdir child to verify INT/TERM masking in EXIT.
+            let rmdir_pid: libc::pid_t =
+                wait_for_file(&rmdir_entered, Duration::from_secs(10)).trim().parse().unwrap();
+            assert!(rmdir_pid > 1, "{shell}: invalid rmdir shim pid {rmdir_pid}");
+            unsafe {
+                libc::kill(rmdir_pid, libc::SIGTERM);
+                libc::kill(child_a.id() as libc::pid_t, libc::SIGTERM);
+            }
+            std::fs::write(&rmdir_release, b"go").unwrap();
+
+            let status_a = wait_child_with_timeout(&mut child_a, Duration::from_secs(10));
+            assert_eq!(status_a.code(), Some(143), "{shell}: expected clean TERM exit 143");
+            assert!(
+                !lock_dir.exists(),
+                "{shell}: mid-acquisition or EXIT-cleanup SIGTERM leaked .install.lock behind!"
+            );
+            assert!(
+                !Path::new(&paths.tempest()).exists() && !Path::new(&paths.tempest_hook()).exists(),
+                "{shell}: interrupted commit must not publish helpers"
+            );
+
+            // Subsequent commit B acquires the lock cleanly and installs 0.31.0.
+            let out_b = std::process::Command::new(shell)
+                .args([
+                    "-c",
+                    HELPER_STAGE_COMMIT_SCRIPT,
+                    "_",
+                    &paths.bin_dir(),
+                    token_b,
+                    "0.31.0",
+                    &sha256_bytes(&t_b),
+                    &crate::hosts::posix_cksum(&t_b),
+                    &sha256_bytes(&h_b),
+                    &crate::hosts::posix_cksum(&h_b),
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                out_b.status.success(),
+                "{shell}: commit B failed after mid-acquisition SIGTERM: {}",
+                String::from_utf8_lossy(&out_b.stderr)
+            );
+            assert!(!lock_dir.exists());
+            let t_out =
+                std::process::Command::new(paths.tempest()).arg("--version").output().unwrap();
+            let h_out =
+                std::process::Command::new(paths.tempest_hook()).arg("--version").output().unwrap();
+            assert_eq!(String::from_utf8_lossy(&t_out.stdout).trim(), "tempest 0.31.0");
+            assert_eq!(String::from_utf8_lossy(&h_out.stdout).trim(), "tempest-hook 0.31.0");
+        }
+    }
+
+    #[test]
+    fn sigterm_during_helper_commit_publication_completes_swap_under_lock() {
+        let orig_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_owned());
+
+        for shell in posix_shells_for_helper_lock_tests() {
+            // Gate the first publication move (`mv -f -- "$stage/tempest" "$bin/tempest"`)
+            // and deliver SIGTERM to both commit A and its mv child while commit B
+            // contends for .install.lock. Because publication masks INT/TERM,
+            // commit A must keep holding the lock, finish publishing its matching
+            // pair, and only then release the lock for commit B to publish 0.31.0.
+            let dir = tempfile::tempdir().unwrap();
+            let home = dir.path().to_string_lossy().into_owned();
+            let paths = HostHelperPaths::from_home(&home).unwrap();
+            let token_a = "11111111-1111-1111-1111-111111111111";
+            let token_b = "22222222-2222-2222-2222-222222222222";
+            let (t_a, h_a) = stage_fake_helper_pair(&paths, token_a, "0.30.0");
+            let (t_b, h_b) = stage_fake_helper_pair(&paths, token_b, "0.31.0");
+
+            let lock_dir = PathBuf::from(paths.bin_dir()).join(".install.lock");
+            let shim_dir = dir.path().join("shim");
+            std::fs::create_dir(&shim_dir).unwrap();
+            let pub_entered = dir.path().join("pub-entered");
+            let pub_entered_tmp = dir.path().join("pub-entered.tmp");
+            let pub_release = dir.path().join("pub-release");
+            let shim_mv = shim_dir.join("mv");
+            std::fs::write(
+                &shim_mv,
+                "#!/bin/sh\n\
+                 PATH=\"$TEST_ORIG_PATH\"\n\
+                 export PATH\n\
+                 mv \"$@\"\n\
+                 rc=$?\n\
+                 last=''\n\
+                 for arg in \"$@\"; do last=$arg; done\n\
+                 if [ \"$last\" = \"$TEST_TEMPEST_BIN\" ]; then\n\
+                   printf '%s\\n' \"$$\" > \"$TEST_PUB_ENTERED_TMP\"\n\
+                   mv \"$TEST_PUB_ENTERED_TMP\" \"$TEST_PUB_ENTERED\"\n\
+                   i=0\n\
+                   while [ ! -f \"$TEST_PUB_RELEASE\" ] && [ \"$i\" -lt 1500 ]; do\n\
+                     sleep 0.02\n\
+                     i=$((i + 1))\n\
+                   done\n\
+                 fi\n\
+                 exit \"$rc\"\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&shim_mv, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            let mut child_a = std::process::Command::new(shell)
+                .args([
+                    "-c",
+                    HELPER_STAGE_COMMIT_SCRIPT,
+                    "_",
+                    &paths.bin_dir(),
+                    token_a,
+                    "0.30.0",
+                    &sha256_bytes(&t_a),
+                    &crate::hosts::posix_cksum(&t_a),
+                    &sha256_bytes(&h_a),
+                    &crate::hosts::posix_cksum(&h_a),
+                ])
+                .env("PATH", format!("{}:{orig_path}", shim_dir.display()))
+                .env("TEST_ORIG_PATH", &orig_path)
+                .env("TEST_TEMPEST_BIN", paths.tempest())
+                .env("TEST_PUB_ENTERED", &pub_entered)
+                .env("TEST_PUB_ENTERED_TMP", &pub_entered_tmp)
+                .env("TEST_PUB_RELEASE", &pub_release)
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+
+            let mv_pid: libc::pid_t =
+                wait_for_file(&pub_entered, Duration::from_secs(10)).trim().parse().unwrap();
+            assert!(mv_pid > 1, "{shell}: invalid mv shim pid {mv_pid}");
+            assert!(lock_dir.is_dir(), "{shell}: lock must be held during publication");
+
+            // Launch contending commit B while commit A is mid-publication.
+            let bin_b = paths.bin_dir();
+            let t_b_sha = sha256_bytes(&t_b);
+            let t_b_ck = crate::hosts::posix_cksum(&t_b);
+            let h_b_sha = sha256_bytes(&h_b);
+            let h_b_ck = crate::hosts::posix_cksum(&h_b);
+            let th_b = std::thread::spawn(move || {
+                std::process::Command::new(shell)
                     .args([
                         "-c",
-                        HELPER_STAGE_INIT_SCRIPT,
+                        HELPER_STAGE_COMMIT_SCRIPT,
                         "_",
-                        &paths.data_dir(),
-                        &paths.bin_dir(),
-                        token,
+                        &bin_b,
+                        token_b,
+                        "0.31.0",
+                        &t_b_sha,
+                        &t_b_ck,
+                        &h_b_sha,
+                        &h_b_ck,
                     ])
-                    .status()
+                    .output()
                     .unwrap()
-                    .success()
-            );
-            for (name, bytes) in [("tempest", &t), ("tempest-hook", &h)] {
-                let mut child = std::process::Command::new("/bin/sh")
-                    .args(["-c", HELPER_STAGE_APPEND_SCRIPT, "_", &paths.bin_dir(), token, name])
-                    .stdin(std::process::Stdio::piped())
-                    .spawn()
-                    .unwrap();
-                use std::io::Write;
-                child.stdin.take().unwrap().write_all(bytes).unwrap();
-                assert!(child.wait().unwrap().success());
-            }
-            (t, h)
-        };
-        let (t_a, h_a) = stage(token_a, "0.30.0");
-        let (t_b, h_b) = stage(token_b, "0.31.0");
-        // Pre-hold the lock, launch commit A so it waits for the lock, then
-        // send SIGTERM to commit A while commit B runs after releasing the lock.
-        let lock_dir = std::path::PathBuf::from(paths.bin_dir()).join(".install.lock");
-        std::fs::create_dir(&lock_dir).unwrap();
-        let mut child_a = std::process::Command::new("/bin/sh")
-            .args([
-                "-c",
-                HELPER_STAGE_COMMIT_SCRIPT,
-                "_",
-                &paths.bin_dir(),
-                token_a,
-                "0.30.0",
-                &sha(&t_a),
-                &crate::hosts::posix_cksum(&t_a),
-                &sha(&h_a),
-                &crate::hosts::posix_cksum(&h_a),
-            ])
-            .spawn()
-            .unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(150));
-        unsafe {
-            libc::kill(child_a.id() as libc::pid_t, libc::SIGTERM);
-        }
-        let status_a = child_a.wait().unwrap();
-        assert!(!status_a.success(), "terminated waiter must not succeed");
-        // Crucially, terminating commit A must NOT have deleted our lock!
-        assert!(lock_dir.is_dir(), "terminated waiter deleted another installer's lock!");
-        std::fs::remove_dir(&lock_dir).unwrap();
+            });
 
-        // Now commit B succeeds cleanly and installs matching 0.31.0 pair.
-        let out_b = std::process::Command::new("/bin/sh")
-            .args([
-                "-c",
-                HELPER_STAGE_COMMIT_SCRIPT,
-                "_",
-                &paths.bin_dir(),
-                token_b,
-                "0.31.0",
-                &sha(&t_b),
-                &crate::hosts::posix_cksum(&t_b),
-                &sha(&h_b),
-                &crate::hosts::posix_cksum(&h_b),
-            ])
-            .output()
-            .unwrap();
-        assert!(out_b.status.success(), "{}", String::from_utf8_lossy(&out_b.stderr));
-        assert!(!lock_dir.exists());
-        let t_out = std::process::Command::new(paths.tempest()).arg("--version").output().unwrap();
-        let h_out =
-            std::process::Command::new(paths.tempest_hook()).arg("--version").output().unwrap();
-        assert_eq!(String::from_utf8_lossy(&t_out.stdout).trim(), "tempest 0.31.0");
-        assert_eq!(String::from_utf8_lossy(&h_out.stdout).trim(), "tempest-hook 0.31.0");
+            // Deliver SIGTERM to both commit A and its publication child while B contends.
+            unsafe {
+                libc::kill(mv_pid, libc::SIGTERM);
+                libc::kill(child_a.id() as libc::pid_t, libc::SIGTERM);
+            }
+            std::thread::sleep(Duration::from_millis(80));
+            let exited_mid_pub = child_a.try_wait().unwrap();
+            let lock_still_held = lock_dir.is_dir();
+            std::fs::write(&pub_release, b"go").unwrap();
+
+            let status_a = match exited_mid_pub {
+                Some(status) => status,
+                None => wait_child_with_timeout(&mut child_a, Duration::from_secs(10)),
+            };
+            let out_b = th_b.join().unwrap();
+
+            assert!(
+                exited_mid_pub.is_none(),
+                "{shell}: commit A exited mid-publication ({exited_mid_pub:?}) on SIGTERM"
+            );
+            assert!(lock_still_held, "{shell}: SIGTERM released .install.lock mid-publication");
+            assert!(status_a.success(), "{shell}: commit A must finish publication atomically");
+            assert!(
+                out_b.status.success(),
+                "{shell}: contending commit B failed: {}",
+                String::from_utf8_lossy(&out_b.stderr)
+            );
+            assert!(!lock_dir.exists());
+            let t_out =
+                std::process::Command::new(paths.tempest()).arg("--version").output().unwrap();
+            let h_out =
+                std::process::Command::new(paths.tempest_hook()).arg("--version").output().unwrap();
+            assert_eq!(String::from_utf8_lossy(&t_out.stdout).trim(), "tempest 0.31.0");
+            assert_eq!(String::from_utf8_lossy(&h_out.stdout).trim(), "tempest-hook 0.31.0");
+        }
     }
 }

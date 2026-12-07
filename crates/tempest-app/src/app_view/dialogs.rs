@@ -3171,6 +3171,7 @@ impl AppView {
                     let move_in_progress = linear_cfg.should_move_to_in_progress();
                     let move_done = linear_cfg.should_move_to_done();
                     let auto_pickup = linear_cfg.is_auto_pickup_enabled();
+                    let request_pr = linear_cfg.should_request_pr();
                     let max_concurrent = linear_cfg.effective_max_concurrent();
                     let scope = linear_cfg.effective_scope();
                     let selected_agent = linear_cfg.agent;
@@ -3519,6 +3520,28 @@ impl AppView {
                                 .child(field(&linear.label))
                                 .child(label("Agent"))
                                 .child(agent_row)
+                                .child(
+                                    Checkbox::new("repo-linear-request-pr")
+                                        .debug_selector(|| "repo-linear-request-pr".to_owned())
+                                        .small()
+                                        .checked(request_pr)
+                                        .disabled(busy)
+                                        .label("Ask the agent to open a pull request when done")
+                                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                            if let Some(DialogState {
+                                                busy: false,
+                                                dialog: Dialog::RepoSettings { draft, .. },
+                                                ..
+                                            }) = &mut this.dialog
+                                            {
+                                                draft
+                                                    .linear
+                                                    .get_or_insert_with(Default::default)
+                                                    .request_pr = Some(*checked);
+                                                cx.notify();
+                                            }
+                                        })),
+                                )
                                 .child(label("Extra instructions (optional)"))
                                 .child(area(&linear.extra_prompt, 48.))
                                 .when(!move_in_progress, |s| {

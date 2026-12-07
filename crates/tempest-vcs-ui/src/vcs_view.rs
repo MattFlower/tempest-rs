@@ -68,6 +68,8 @@ const BACKUP_TOAST_TIME: Duration = Duration::from_secs(10);
 pub enum GitViewEvent {
     /// Open this file (an absolute path) in the editor.
     OpenFile(String),
+    /// Open a web URL or file link/path clicked in the AI Context chat panel.
+    OpenChatLink { link: tempest_core::file_links::ChatLink, builtin_only: bool },
     /// Open a local discard backup `.patch` file in the built-in editor
     /// (always local even when viewing an SSH host folder).
     OpenPatchFile(PathBuf),
@@ -3130,6 +3132,9 @@ impl Render for GitView {
                         cx,
                         |view| &mut view.ai,
                         |_, ratio, cx| cx.emit(GitViewEvent::AiPanelRatio(ratio)),
+                        |_, link, builtin_only, cx| {
+                            cx.emit(GitViewEvent::OpenChatLink { link, builtin_only })
+                        },
                     ))
                     .children(tray),
             )

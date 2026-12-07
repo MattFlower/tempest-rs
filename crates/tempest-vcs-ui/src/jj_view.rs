@@ -47,6 +47,8 @@ const RESTORE_LIST_WIDTH: f32 = 300.;
 pub enum JjViewEvent {
     /// Open this file (an absolute path) in the editor.
     OpenFile(String),
+    /// Open a web URL or file link/path clicked in the AI Context chat panel.
+    OpenChatLink { link: tempest_core::file_links::ChatLink, builtin_only: bool },
     /// The lists were dragged to this width, to be remembered.
     ListWidth(f32),
     /// The AI Context panel was dragged to this share of the height.
@@ -2682,6 +2684,9 @@ impl Render for JjView {
                         cx,
                         |view| &mut view.ai,
                         |_, ratio, cx| cx.emit(JjViewEvent::AiPanelRatio(ratio)),
+                        |_, link, builtin_only, cx| {
+                            cx.emit(JjViewEvent::OpenChatLink { link, builtin_only })
+                        },
                     ))
                     .children(tray),
             )

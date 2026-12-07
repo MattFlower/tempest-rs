@@ -5252,8 +5252,40 @@ impl PrReviewView {
             .children(ask_drawer)
             .into_any_element();
         let diff_area: AnyElement = if self.show_ai_context {
-            ai_context_view::column(body, &self.ai, cx, |view| &mut view.ai, |_, _, _| {})
-                .into_any_element()
+            ai_context_view::column(
+                body,
+                &self.ai,
+                cx,
+                |view| &mut view.ai,
+                |_, _, _| {},
+                |view, link, _, cx| match link {
+                    tempest_core::file_links::ChatLink::Web(url) => {
+                        if let Some(safe) = safe_http_url(&url) {
+                            cx.open_url(safe);
+                        }
+                    }
+                    tempest_core::file_links::ChatLink::File(file) => {
+                        let rel = view
+                            .local_worktree_path()
+                            .and_then(|wt| {
+                                tempest_core::change_review::scope::relative_path(
+                                    std::path::Path::new(&wt),
+                                    &file.path,
+                                )
+                            })
+                            .or_else(|| {
+                                (!file.path.starts_with('/')
+                                    && !file.path.starts_with('~')
+                                    && !file.path.split('/').any(|s| s == ".."))
+                                .then(|| file.path.clone())
+                            });
+                        if let Some(rel) = rel {
+                            view.open_place(&rel, file.line.unwrap_or(0) as usize, cx);
+                        }
+                    }
+                },
+            )
+            .into_any_element()
         } else {
             div()
                 .flex_1()

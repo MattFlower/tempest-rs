@@ -2678,6 +2678,18 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_file_in_pane(path, line, editor, None, window, cx);
+    }
+
+    pub(crate) fn open_file_in_pane(
+        &mut self,
+        path: &str,
+        line: Option<u32>,
+        editor: Option<EditorType>,
+        preferred_pane: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.core.read(cx).is_path_in_deleting_worktree(path)
             || self
                 .selected
@@ -2706,15 +2718,17 @@ impl AppView {
             });
         }
         let on_host = tempest_core::hosts::is_host_path(path);
-        // Markdown and images open in their viewers on local worktrees, unless
-        // an editor or a line was asked for. On a host, open in the editor.
+        // Images always open in their viewer on local worktrees; Markdown opens
+        // in its viewer unless an editor or a line was asked for.
+        if !on_host && tempest_core::files::is_image_file(path) {
+            return self.open_in_viewer_in_pane(path, preferred_pane.as_deref(), window, cx);
+        }
         if !on_host
             && editor.is_none()
             && line.is_none()
-            && (tempest_core::files::is_markdown_file(path)
-                || tempest_core::files::is_image_file(path))
+            && tempest_core::files::is_markdown_file(path)
         {
-            return self.open_in_viewer(path, window, cx);
+            return self.open_in_viewer_in_pane(path, preferred_pane.as_deref(), window, cx);
         }
         let builtin = {
             let core = self.core.read(cx);
@@ -2742,6 +2756,9 @@ impl AppView {
             })
         });
         if let Some((pane_id, tab_id)) = local_existing {
+            if self.maximized_panes.get(&worktree_path).is_some_and(|max| max != &pane_id) {
+                self.maximized_panes.remove(&worktree_path);
+            }
             self.select_tab(&pane_id, &tab_id, window, cx);
             // Already open: its editor goes to the line asked for.
             if let (Some(line), Some(editor)) =
@@ -2799,7 +2816,30 @@ impl AppView {
                 return;
             }
         }
-        let Some(pane_id) = self.current_pane(cx).map(|pane| pane.id.clone()) else {
+        // Also check if another open window on a DIFFERENT worktree already has
+        // an open editor tab for this exact file path (e.g. from an absolute
+        // `file://` link or Chat History's "All Projects" view).
+        let cross_worktree_owner =
+            self.core.read(cx).find_other_window_with_open_file(&self.window_id, path, builtin);
+        if let Some((handle, view, pane_id, tab_id)) = cross_worktree_owner {
+            let editor_entity = self.core.read(cx).editors.get(&tab_id).cloned();
+            let _ = handle.update(cx, |_, other_win, cx| {
+                other_win.activate_window();
+                let _ = view.update(cx, |app, cx| {
+                    app.select_tab(&pane_id, &tab_id, other_win, cx);
+                });
+                if let (Some(line), Some(editor)) = (line, editor_entity) {
+                    editor.update(cx, |editor, cx| editor.go_to_line(line, other_win, cx));
+                }
+            });
+            return;
+        }
+        let valid_preferred = preferred_pane.filter(|id| {
+            self.current_tree(cx).is_some_and(|(_, tree)| tree.find_pane(id).is_some())
+        });
+        let Some(pane_id) =
+            valid_preferred.or_else(|| self.current_pane(cx).map(|pane| pane.id.clone()))
+        else {
             return;
         };
         let name = path.rsplit('/').next().unwrap_or(path).to_owned();
@@ -2814,6 +2854,149 @@ impl AppView {
             tab.terminal_id = Some(uuid::Uuid::new_v4().to_string());
         }
         self.add_tab(&pane_id, tab, window, cx);
+    }
+
+    /// Resolve a file link or file path clicked in an agent chat (terminal,
+    /// Run pane, Chat History, AI Context, or Claude Cloud) off the main thread
+    /// and open it in the editor.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_clicked_file(
+        &mut self,
+        file: tempest_core::file_links::FileRef,
+        mut search_roots: Vec<String>,
+        remote_cwd: Option<String>,
+        source_tab_id: Option<String>,
+        from_terminal: bool,
+        leave_vcs: bool,
+        builtin_only: bool,
+        allow_sandbox_strip: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use tempest_core::file_links::{ResolvedFile, resolve_local_file};
+
+        // Determine host vs local context from the explicit link or primary
+        // search root BEFORE appending `self.selected`, so clicking a local
+        // session's file in Chat History while an SSH host folder is selected
+        // resolves locally instead of probing the SSH host.
+        let explicit_host = tempest_core::hosts::parse_host_path(&file.path)
+            .map(|(m, _)| (m.to_owned(), String::new()));
+        let primary_root_is_local = search_roots
+            .first()
+            .is_some_and(|r| !r.is_empty() && !tempest_core::hosts::is_host_path(r));
+
+        if let Some(selected) = self.selected.as_ref().filter(|s| !s.is_empty())
+            && !search_roots.contains(selected)
+            && !(primary_root_is_local && tempest_core::hosts::is_host_path(selected))
+        {
+            search_roots.push(selected.clone());
+        }
+
+        let host_context = explicit_host.or_else(|| {
+            if primary_root_is_local {
+                None
+            } else {
+                search_roots
+                    .first()
+                    .and_then(|r| tempest_core::hosts::parse_host_path(r))
+                    .map(|(m, wt)| (m.to_owned(), wt.to_owned()))
+            }
+        });
+
+        let host_client = host_context
+            .as_ref()
+            .and_then(|_| self.core.read(cx).host.as_ref().map(|h| h.client().clone()));
+        let line = file.line;
+
+        cx.spawn_in(window, async move |this, cx| {
+            let outcome: Result<ResolvedFile, String> = cx
+                .background_executor()
+                .spawn(async move {
+                    if let Some((machine, remote_wt)) = host_context {
+                        let Some(client) = host_client else {
+                            return Err(
+                                "Files on another machine need herdr-core (hc), which is not running here."
+                                    .to_owned(),
+                            );
+                        };
+                        let clean_cwd = remote_cwd.as_deref().map(|cwd| {
+                            tempest_core::hosts::parse_host_path(cwd)
+                                .map_or(cwd, |(_, p)| p)
+                        });
+                        return Ok(tempest_host_fs::HostFs::new(client, machine)
+                            .resolve_file_link(&file, clean_cwd, &remote_wt));
+                    }
+                    Ok(resolve_local_file(&file, &search_roots, allow_sandbox_strip))
+                })
+                .await;
+
+            let _ = this.update_in(cx, |app, window, cx| match outcome {
+                Err(message) => {
+                    app.notice = Some(message);
+                    cx.notify();
+                }
+                Ok(ResolvedFile::Found(full_path)) => {
+                    let editor = builtin_only.then_some(EditorType::BuiltIn);
+                    let target_is_host = tempest_core::hosts::is_host_path(&full_path);
+                    let needs_local_worktree = !target_is_host
+                        && app
+                            .selected
+                            .as_deref()
+                            .is_none_or(tempest_core::hosts::is_host_path);
+                    if needs_local_worktree
+                        && let Some(wt) = app.core.read(cx).local_worktree_for_path(&full_path)
+                    {
+                        let other_owner = app
+                            .core
+                            .read(cx)
+                            .primary_window_for(&wt)
+                            .filter(|w| w.id != app.window_id)
+                            .map(|w| (w.handle, w.view.clone()));
+                        if let Some((handle, view)) = other_owner {
+                            cx.defer(move |cx| {
+                                let _ = handle.update(cx, |_, other_win, cx| {
+                                    other_win.activate_window();
+                                    let _ = view.update(cx, |other_app, cx| {
+                                        other_app.vcs_mode.remove(&wt);
+                                        other_app.open_file(&full_path, line, editor, other_win, cx);
+                                    });
+                                });
+                            });
+                            return;
+                        }
+                        if !app.detached {
+                            app.select_worktree(&wt, window, cx);
+                        }
+                    }
+                    if leave_vcs
+                        && let Some(selected) = app.selected.clone()
+                    {
+                        app.vcs_mode.remove(&selected);
+                    }
+                    let preferred_pane = if from_terminal {
+                        app.preferred_pane_beside_tab(source_tab_id.as_deref(), cx)
+                    } else {
+                        None
+                    };
+                    app.open_file_in_pane(&full_path, line, editor, preferred_pane, window, cx);
+                }
+                Ok(ResolvedFile::Directory(dir_path)) => {
+                    app.notice = Some(format!("“{dir_path}” is a folder, not a file."));
+                    cx.notify();
+                }
+                Ok(ResolvedFile::Ambiguous { name, count }) => {
+                    app.notice = Some(format!(
+                        "“{name}” matches {count} files in this worktree; use Go to File (⌘P) to choose one."
+                    ));
+                    cx.notify();
+                }
+                Ok(ResolvedFile::NotFound(raw)) => {
+                    app.notice = Some(format!("File not found: {raw}"));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// Open a file a coding-agent session changed, always in the built-in editor

@@ -1661,6 +1661,88 @@ impl HostFs {
         hosts::parse_remote_file_list(&out.stdout, MAX_FILES)
     }
 
+    /// Resolve a clicked file link or file path on this SSH host in at most one
+    /// probe call (plus `list_files` only when a bare single-segment filename
+    /// was not found directly at `remote_cwd` or `remote_worktree`).
+    pub fn resolve_file_link(
+        &self,
+        file: &tempest_core::file_links::FileRef,
+        remote_cwd: Option<&str>,
+        remote_worktree: &str,
+    ) -> tempest_core::file_links::ResolvedFile {
+        use tempest_core::file_links::{ResolvedFile, remote_candidate_paths};
+
+        const PROBE_SCRIPT: &str = "\
+for p in \"$@\"; do
+  case \"$p\" in
+    \"~\") p=\"$HOME\" ;;
+    \"~/\"*) p=\"$HOME/${p#~/}\" ;;
+  esac
+  if [ -f \"$p\" ]; then
+    printf '%s' \"$p\"
+    exit 0
+  fi
+done
+for p in \"$@\"; do
+  case \"$p\" in
+    \"~\") p=\"$HOME\" ;;
+    \"~/\"*) p=\"$HOME/${p#~/}\" ;;
+  esac
+  if [ -d \"$p\" ]; then
+    printf '%s' \"$p\"
+    exit 21
+  fi
+done
+exit 2";
+
+        let candidates = remote_candidate_paths(file, remote_cwd, remote_worktree);
+        if !candidates.is_empty() {
+            let refs: Vec<&str> = candidates.iter().map(String::as_str).collect();
+            let cwd = (!remote_worktree.is_empty()).then_some(remote_worktree);
+            if let Ok(out) = self.exec_sh(PROBE_SCRIPT, &refs, cwd)
+                && !out.timed_out
+            {
+                let text = String::from_utf8_lossy(&out.stdout).into_owned();
+                match out.code {
+                    Some(0) if !text.is_empty() => {
+                        if let Some(hp) = hosts::host_path(&self.machine, &text) {
+                            return ResolvedFile::Found(hp);
+                        }
+                    }
+                    Some(21) if !text.is_empty() => {
+                        let hp = hosts::host_path(&self.machine, &text).unwrap_or(text);
+                        return ResolvedFile::Directory(hp);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let raw = file.path.trim();
+        if !raw.is_empty()
+            && !raw.contains('/')
+            && raw != "."
+            && raw != ".."
+            && !remote_worktree.is_empty()
+        {
+            let matches: Vec<String> = self
+                .list_files(remote_worktree)
+                .into_iter()
+                .filter(|rel| rel.rsplit('/').next().unwrap_or(rel) == raw)
+                .collect();
+            if matches.len() == 1 {
+                let full = hosts::join_remote_path(remote_worktree, &matches[0]);
+                if let Some(hp) = hosts::host_path(&self.machine, &full) {
+                    return ResolvedFile::Found(hp);
+                }
+            } else if matches.len() > 1 {
+                return ResolvedFile::Ambiguous { name: raw.to_owned(), count: matches.len() };
+            }
+        }
+
+        ResolvedFile::NotFound(file.path.clone())
+    }
+
     /// The build files scripts are found from, in a folder on the host: one
     /// call to learn which are there, then one read of each build file.
     pub fn build_files(&self, remote_worktree: &str) -> Result<BuildFiles, String> {

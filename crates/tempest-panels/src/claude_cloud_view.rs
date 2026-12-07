@@ -8,6 +8,7 @@
 //! All network and credential operations run off the main thread (CLAUDE.md
 //! rule 1).
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,7 +30,9 @@ use tempest_claude_cloud::{
     CreateManagedSessionRequest, ManagedAgentDef, ManagedRepoMount, SessionEvent, SessionEventKind,
     SessionSource, SessionStatus, pending_tool_approvals,
 };
+use tempest_core::file_links::{ChatLink, FileRef, linkify_markdown, parse_markdown_link};
 use tempest_ui::theme;
+use tempest_ui::widgets::interactive_chat_text;
 
 /// How often an actively followed Claude Code Cloud session refreshes events.
 const CLOUD_POLL_INTERVAL: Duration = Duration::from_secs(4);
@@ -42,8 +45,12 @@ pub struct WorktreeDefaults {
 }
 
 pub enum ClaudeCloudEvent {
-    /// Open `https://claude.ai/code/<id>` in a Tempest browser tab.
+    /// Open `https://claude.ai/code/<id>` or a clicked web link in a Tempest browser tab.
     OpenInBrowser(String),
+    /// Open a clicked web link in the system default browser (`⌥Click`).
+    OpenExternally(String),
+    /// Open a file link or file path clicked in a cloud session transcript.
+    OpenFile { file: FileRef, repo_url: Option<String>, builtin_only: bool },
     /// Launch a local Claude tab running `claude --teleport <session_id>`.
     Teleport { session_id: String, title: String, repo_url: Option<String>, branch: Option<String> },
     /// Launch a local terminal running `ant beta:sessions connect <session_id>`.
@@ -118,6 +125,9 @@ pub struct ClaudeCloudView {
     /// succeeded but sending the prompt failed).
     pending_drafts: HashMap<(SessionSource, String), String>,
     create_form: Option<CreateForm>,
+    /// Cached linkified Markdown per event index `(raw_text, linkified_markdown)`
+    /// so typing in the composer never re-parses unchanged transcript messages.
+    linkified_cache: RefCell<HashMap<usize, (String, SharedString)>>,
     sessions_scroll: ScrollHandle,
     events_scroll: ScrollHandle,
     form_scroll: ScrollHandle,
@@ -168,6 +178,7 @@ impl ClaudeCloudView {
             composers: HashMap::new(),
             pending_drafts: HashMap::new(),
             create_form: None,
+            linkified_cache: RefCell::new(HashMap::new()),
             sessions_scroll: ScrollHandle::new(),
             events_scroll: ScrollHandle::new(),
             form_scroll: ScrollHandle::new(),
@@ -1846,8 +1857,16 @@ impl ClaudeCloudView {
                 if self.loading_events { "Loading transcript…" } else { "No events yet." },
             ));
         } else {
+            let weak = cx.entity().downgrade();
+            let repo_url = session.repo_url.clone();
             for (idx, event) in self.events.iter().enumerate() {
-                timeline = timeline.child(render_event_card(idx, event));
+                timeline = timeline.child(render_event_card(
+                    idx,
+                    event,
+                    &self.linkified_cache,
+                    weak.clone(),
+                    repo_url.clone(),
+                ));
             }
         }
 
@@ -2115,7 +2134,34 @@ fn field_row(label: &'static str, control: AnyElement) -> AnyElement {
         .into_any_element()
 }
 
-fn render_event_card(idx: usize, event: &SessionEvent) -> AnyElement {
+fn emit_cloud_chat_link(
+    view: &gpui_kit::WeakEntity<ClaudeCloudView>,
+    link: ChatLink,
+    repo_url: Option<String>,
+    builtin_only: bool,
+    cx: &mut gpui_kit::App,
+) {
+    let _ = view.update(cx, |_, cx| match link {
+        ChatLink::Web(url) => {
+            if builtin_only {
+                cx.emit(ClaudeCloudEvent::OpenExternally(url));
+            } else {
+                cx.emit(ClaudeCloudEvent::OpenInBrowser(url));
+            }
+        }
+        ChatLink::File(file) => {
+            cx.emit(ClaudeCloudEvent::OpenFile { file, repo_url, builtin_only });
+        }
+    });
+}
+
+fn render_event_card(
+    idx: usize,
+    event: &SessionEvent,
+    linkified_cache: &RefCell<HashMap<usize, (String, SharedString)>>,
+    view: gpui_kit::WeakEntity<ClaudeCloudView>,
+    repo_url: Option<String>,
+) -> AnyElement {
     let (label, accent, bg) = match event.kind {
         SessionEventKind::UserMessage => {
             ("You".to_owned(), theme::blue(), theme::blue().opacity(0.08))
@@ -2139,6 +2185,44 @@ fn render_event_card(idx: usize, event: &SessionEvent) -> AnyElement {
             theme::overlay(),
             theme::base(),
         ),
+    };
+
+    let body: AnyElement = if event.kind == SessionEventKind::AgentMessage {
+        let linked = {
+            let mut cache = linkified_cache.borrow_mut();
+            if let Some((raw, md)) = cache.get(&idx)
+                && raw == &event.text
+            {
+                md.clone()
+            } else {
+                if cache.len() >= 256 {
+                    cache.clear();
+                }
+                let md = SharedString::from(linkify_markdown(&event.text));
+                cache.insert(idx, (event.text.clone(), md.clone()));
+                md
+            }
+        };
+        gpui_kit::component::text::TextView::markdown(
+            SharedString::from(format!("cloud-event-md-{idx}")),
+            linked,
+        )
+        .selectable(true)
+        .on_link_click(move |url, click, _, cx| {
+            if let Some(link) = parse_markdown_link(url.as_ref()) {
+                emit_cloud_chat_link(&view, link, repo_url.clone(), click.modifiers().alt, cx);
+            }
+        })
+        .into_any_element()
+    } else {
+        interactive_chat_text(
+            SharedString::from(format!("cloud-event-txt-{idx}")),
+            event.text.clone(),
+            Vec::new(),
+            move |link, builtin_only, _, cx| {
+                emit_cloud_chat_link(&view, link, repo_url.clone(), builtin_only, cx);
+            },
+        )
     };
 
     div()
@@ -2167,6 +2251,6 @@ fn render_event_card(idx: usize, event: &SessionEvent) -> AnyElement {
                     row.child(div().text_size(px(10.)).text_color(theme::overlay()).child(ts))
                 }),
         )
-        .child(div().text_size(px(12.)).text_color(theme::text()).child(event.text.clone()))
+        .child(div().text_size(px(12.)).text_color(theme::text()).child(body))
         .into_any_element()
 }

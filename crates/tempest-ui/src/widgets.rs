@@ -55,6 +55,47 @@ pub fn open_safe_markdown_link(url: &SharedString, _: &ClickEvent, _: &mut Windo
     }
 }
 
+/// Render plain (non-Markdown) chat text with clickable web URLs and file paths
+/// underlined in `theme::link()`, optionally merged with extra highlights such
+/// as search-match backgrounds.
+pub fn interactive_chat_text(
+    id: impl Into<gpui_kit::ElementId>,
+    text: String,
+    extra_highlights: Vec<(std::ops::Range<usize>, gpui_kit::HighlightStyle)>,
+    on_click: impl Fn(tempest_core::file_links::ChatLink, bool, &mut Window, &mut App) + 'static,
+) -> gpui_kit::AnyElement {
+    let links = tempest_core::file_links::find_text_links(&text);
+    if links.is_empty() {
+        let styled = gpui_kit::StyledText::new(text);
+        return if extra_highlights.is_empty() {
+            styled.into_any_element()
+        } else {
+            styled.with_highlights(extra_highlights).into_any_element()
+        };
+    }
+    let link_color = theme::link();
+    let link_style = gpui_kit::HighlightStyle {
+        color: Some(link_color),
+        underline: Some(gpui_kit::UnderlineStyle {
+            thickness: px(1.),
+            color: Some(link_color),
+            wavy: false,
+        }),
+        ..Default::default()
+    };
+    let link_highlights = links.iter().map(|(r, _)| (r.clone(), link_style));
+    let merged: Vec<_> = gpui_kit::combine_highlights(extra_highlights, link_highlights).collect();
+    let clickable_ranges: Vec<_> = links.iter().map(|(r, _)| r.clone()).collect();
+    let targets: Vec<_> = links.into_iter().map(|(_, link)| link).collect();
+    gpui_kit::InteractiveText::new(id, gpui_kit::StyledText::new(text).with_highlights(merged))
+        .on_click(clickable_ranges, move |ix, window, cx| {
+            if let Some(link) = targets.get(ix).cloned() {
+                on_click(link, window.modifiers().alt, window, cx);
+            }
+        })
+        .into_any_element()
+}
+
 pub fn change_mark(change: ChangeType) -> (&'static str, Hsla) {
     match change {
         ChangeType::Added => ("A", theme::green()),

@@ -799,12 +799,69 @@ impl AppView {
                             this.ask_about_pr(ask, window, cx);
                         }
                         PrReviewEvent::OpenFile { worktree, path, line } => {
-                            let full = PathBuf::from(worktree).join(path);
                             let worktree = worktree.clone();
+                            let raw_path = path.clone();
                             let line = line.map(|n| n as u32);
-                            this.set_pr_review_open(false, window, cx);
-                            this.select_worktree(&worktree, window, cx);
-                            this.open_file(&full.to_string_lossy(), line, None, window, cx);
+                            let file_ref = tempest_core::file_links::FileRef::new(raw_path.clone(), line);
+                            cx.spawn_in(window, async move |this, cx| {
+                                let resolved = cx
+                                    .background_executor()
+                                    .spawn({
+                                        let wt = worktree.clone();
+                                        async move {
+                                            use tempest_core::file_links::{ResolvedFile, resolve_local_file};
+                                            match resolve_local_file(&file_ref, std::slice::from_ref(&wt), false) {
+                                                ResolvedFile::Found(found) => {
+                                                    let contained = std::fs::canonicalize(&wt)
+                                                        .ok()
+                                                        .zip(std::fs::canonicalize(&found).ok())
+                                                        .is_some_and(|(canon_wt, canon_file)| {
+                                                            canon_file.starts_with(&canon_wt)
+                                                        });
+                                                    if contained {
+                                                        Ok(found)
+                                                    } else {
+                                                        Err("Refused to open file outside the checked-out worktree.".to_owned())
+                                                    }
+                                                }
+                                                ResolvedFile::Directory(dir) => {
+                                                    Err(format!("“{dir}” is a folder, not a file."))
+                                                }
+                                                ResolvedFile::Ambiguous { name, count } => Err(format!(
+                                                    "“{name}” matches {count} files in this worktree; use Go to File (⌘P) to choose one."
+                                                )),
+                                                ResolvedFile::NotFound(_) => {
+                                                    // Keep existing fallback when a newly referenced path does not exist yet
+                                                    // ONLY if it is a clean relative path inside `wt`.
+                                                    let joined = PathBuf::from(&wt).join(&raw_path);
+                                                    if tempest_core::change_review::scope::relative_path(
+                                                        std::path::Path::new(&wt),
+                                                        &joined.to_string_lossy(),
+                                                    )
+                                                    .is_some()
+                                                    {
+                                                        Ok(joined.to_string_lossy().into_owned())
+                                                    } else {
+                                                        Err(format!("File not found: {raw_path}"))
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    })
+                                    .await;
+                                let _ = this.update_in(cx, |this, window, cx| match resolved {
+                                    Ok(full_path) => {
+                                        this.set_pr_review_open(false, window, cx);
+                                        this.select_worktree(&worktree, window, cx);
+                                        this.open_file(&full_path, line, None, window, cx);
+                                    }
+                                    Err(msg) => {
+                                        this.notice = Some(msg);
+                                        cx.notify();
+                                    }
+                                });
+                            })
+                            .detach();
                         }
                         PrReviewEvent::OpenMermaid { title, diagram } => {
                             // Written off the main thread, then shown as

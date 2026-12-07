@@ -1164,9 +1164,25 @@ impl PrReviewView {
         let line = (line > 0).then_some(line);
         if self.file_index(path).is_some() {
             self.jump_to_path_line(path, line, cx);
-        } else {
-            self.open_outside_diff(path, line, cx);
+            return;
         }
+        // Bare single-segment filename: if it uniquely matches a file in the PR diff,
+        // jump directly to that diff file.
+        if !path.contains('/')
+            && let Some(Ok(shown)) = &self.diff
+        {
+            let matches: Vec<String> = shown
+                .files
+                .iter()
+                .filter(|f| f.path.rsplit('/').next() == Some(path))
+                .map(|f| f.path.clone())
+                .collect();
+            if matches.len() == 1 {
+                self.jump_to_path_line(&matches[0], line, cx);
+                return;
+            }
+        }
+        self.open_outside_diff(path, line, cx);
     }
 
     /// Show the place asked for before the diff had loaded.
@@ -2343,6 +2359,7 @@ impl PrReviewView {
             let notes = state.pinned_notes_for_file(file_path);
             let unpin_view = view.clone();
             let jump_view = view.clone();
+            let place_view = view.clone();
             if let Some(strip) = panels::render_pinned_notes(
                 &notes,
                 Rc::new(move |id, _, cx: &mut App| {
@@ -2355,6 +2372,9 @@ impl PrReviewView {
                             this.jump_to_file_line(selected, Some(line), cx);
                         }
                     });
+                }),
+                Arc::new(move |path, line, _, cx: &mut App| {
+                    let _ = place_view.update(cx, |this, cx| this.open_place(&path, line, cx));
                 }),
             ) {
                 above.push(
@@ -2391,7 +2411,7 @@ impl PrReviewView {
                 on_toggle: Rc::new(move |_, cx: &mut App| {
                     let _ = toggle_view.update(cx, |this, cx| this.toggle_blast(cx));
                 }),
-                on_open_hit: Rc::new(move |path, line, _, cx: &mut App| {
+                on_open_hit: Arc::new(move |path, line, _, cx: &mut App| {
                     let _ = open_view.update(cx, |this, cx| this.open_place(&path, line, cx));
                 }),
             },
@@ -2421,7 +2441,7 @@ impl PrReviewView {
             on_close: Rc::new(move |_, cx: &mut App| {
                 let _ = close.update(cx, |this, cx| this.close_ask(cx));
             }),
-            on_jump_citation: Rc::new(move |path, line, _, cx: &mut App| {
+            on_jump_citation: Arc::new(move |path, line, _, cx: &mut App| {
                 let _ = cite.update(cx, |this, cx| this.open_place(&path, line, cx));
             }),
             on_pin_answer: Rc::new(move |target, question, answer, _, cx: &mut App| {

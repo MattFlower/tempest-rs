@@ -5,6 +5,7 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 use tempest_core::attention::answers_a_prompt;
+use tempest_core::file_links::{ChatLink, FileRef, classify_osc8, classify_terminal_line};
 
 use crate::theme;
 use futures::StreamExt;
@@ -55,18 +56,18 @@ struct GridLayout {
     line_height: Pixels,
 }
 
-/// A left-click that landed on a web address, remembered until mouse-up.
+/// A left-click that landed on a web address or file reference, remembered until mouse-up.
 #[derive(Clone, Debug)]
 struct PendingLink {
     origin: Point<Pixels>,
-    url: String,
+    link: ChatLink,
 }
 
-/// An open right-click menu in the terminal, with any web address under it.
+/// An open right-click menu in the terminal, with any web address or file under it.
 #[derive(Clone, Debug)]
 struct TerminalMenu {
     position: Point<Pixels>,
-    link: Option<String>,
+    link: Option<ChatLink>,
 }
 
 /// Small pointer movement (in logical pixels) that still counts as a click
@@ -129,6 +130,12 @@ pub enum TerminalViewEvent {
     OpenUrl {
         url: String,
         in_pane: bool,
+    },
+    /// A file link or file path was clicked; `builtin_only` opens it directly
+    /// in Tempest's built-in editor (⌥-click).
+    OpenFile {
+        file: FileRef,
+        builtin_only: bool,
     },
     /// The user typed something that would answer a permission prompt.
     PromptAnswered,
@@ -347,46 +354,92 @@ impl TerminalView {
                 this.menu = None;
                 cx.notify();
             }));
-        if let Some(url) = &menu.link {
-            let open_tab_url = url.clone();
-            let open_default_url = url.clone();
-            let copy_url = url.clone();
-            list = list
-                .child(
-                    item("terminal-menu-open-link-tab", "Open Link in Browser Tab", "", true)
+        match &menu.link {
+            Some(ChatLink::Web(url)) => {
+                let open_tab_url = url.clone();
+                let open_default_url = url.clone();
+                let copy_url = url.clone();
+                list = list
+                    .child(
+                        item("terminal-menu-open-link-tab", "Open Link in Browser Tab", "", true)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.menu = None;
+                                cx.emit(TerminalViewEvent::OpenUrl {
+                                    url: open_tab_url.clone(),
+                                    in_pane: true,
+                                });
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        item(
+                            "terminal-menu-open-link-default",
+                            "Open Link in Default Browser",
+                            "⌥Click",
+                            true,
+                        )
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.menu = None;
                             cx.emit(TerminalViewEvent::OpenUrl {
-                                url: open_tab_url.clone(),
-                                in_pane: true,
+                                url: open_default_url.clone(),
+                                in_pane: false,
                             });
                             cx.notify();
                         })),
-                )
-                .child(
-                    item(
-                        "terminal-menu-open-link-default",
-                        "Open Link in Default Browser",
-                        "⌥Click",
-                        true,
                     )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.menu = None;
-                        cx.emit(TerminalViewEvent::OpenUrl {
-                            url: open_default_url.clone(),
-                            in_pane: false,
-                        });
-                        cx.notify();
-                    })),
-                )
-                .child(item("terminal-menu-copy-link", "Copy Link", "", true).on_click(
-                    cx.listener(move |this, _, _, cx| {
-                        this.menu = None;
-                        cx.write_to_clipboard(ClipboardItem::new_string(copy_url.clone()));
-                        cx.notify();
-                    }),
-                ))
-                .child(div().h(px(1.)).mx_2().my_1().bg(theme::surface1()));
+                    .child(item("terminal-menu-copy-link", "Copy Link", "", true).on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            this.menu = None;
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy_url.clone()));
+                            cx.notify();
+                        }),
+                    ))
+                    .child(div().h(px(1.)).mx_2().my_1().bg(theme::surface1()));
+            }
+            Some(ChatLink::File(file)) => {
+                let open_file = file.clone();
+                let open_builtin = file.clone();
+                let copy_path = match file.line {
+                    Some(line) => format!("{}:{line}", file.path),
+                    None => file.path.clone(),
+                };
+                list = list
+                    .child(item("terminal-menu-open-file", "Open File", "", true).on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            this.menu = None;
+                            cx.emit(TerminalViewEvent::OpenFile {
+                                file: open_file.clone(),
+                                builtin_only: false,
+                            });
+                            cx.notify();
+                        }),
+                    ))
+                    .child(
+                        item(
+                            "terminal-menu-open-file-builtin",
+                            "Open in Built-in Editor",
+                            "⌥Click",
+                            true,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.menu = None;
+                            cx.emit(TerminalViewEvent::OpenFile {
+                                file: open_builtin.clone(),
+                                builtin_only: true,
+                            });
+                            cx.notify();
+                        })),
+                    )
+                    .child(item("terminal-menu-copy-path", "Copy Path", "", true).on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            this.menu = None;
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy_path.clone()));
+                            cx.notify();
+                        }),
+                    ))
+                    .child(div().h(px(1.)).mx_2().my_1().bg(theme::surface1()));
+            }
+            None => {}
         }
         let list = list
             .child(
@@ -639,10 +692,21 @@ impl TerminalView {
         }
     }
 
-    fn link_url_at(&self, position: Point<Pixels>) -> Option<String> {
+    fn link_at(&self, position: Point<Pixels>) -> Option<ChatLink> {
         self.terminal
-            .link_at(self.cell_at(position))
-            .filter(|url| url.starts_with("http://") || url.starts_with("https://"))
+            .span_at(self.cell_at(position), classify_osc8, classify_terminal_line)
+            .map(|(link, _)| link)
+    }
+
+    fn emit_link_click(link: ChatLink, alt: bool, cx: &mut Context<Self>) {
+        match link {
+            ChatLink::Web(url) => {
+                cx.emit(TerminalViewEvent::OpenUrl { url, in_pane: !alt });
+            }
+            ChatLink::File(file) => {
+                cx.emit(TerminalViewEvent::OpenFile { file, builtin_only: alt });
+            }
+        }
     }
 
     fn report(&self, kind: MouseKind, position: Point<Pixels>, modifiers: Modifiers) -> bool {
@@ -662,15 +726,15 @@ impl TerminalView {
         let Some(button) = button(event.button) else {
             return;
         };
-        // A left-click on a web address opens it even when the program
-        // tracks the mouse (as full-screen TUIs and coding agents do).
+        // A left-click on a web address or file reference opens it even when
+        // the program tracks the mouse (as full-screen TUIs and coding agents do).
         if button == Button::Left
             && event.click_count <= 1
             && !event.modifiers.shift
             && self.terminal.wants_mouse()
-            && let Some(url) = self.link_url_at(event.position)
+            && let Some(link) = self.link_at(event.position)
         {
-            self.pending_link = Some(PendingLink { origin: event.position, url });
+            self.pending_link = Some(PendingLink { origin: event.position, link });
             return;
         }
         if self.report(MouseKind::Press(button), event.position, event.modifiers) {
@@ -679,7 +743,7 @@ impl TerminalView {
         }
         // A right-click the program did not want opens the menu.
         if button == Button::Right {
-            let link = self.link_url_at(event.position);
+            let link = self.link_at(event.position);
             self.menu = Some(TerminalMenu { position: event.position, link });
             cx.notify();
             return;
@@ -700,8 +764,8 @@ impl TerminalView {
             if kind == SelectionKind::Cells {
                 self.drag_origin = Some(event.position);
                 self.pending_link = self
-                    .link_url_at(event.position)
-                    .map(|url| PendingLink { origin: event.position, url });
+                    .link_at(event.position)
+                    .map(|link| PendingLink { origin: event.position, link });
             }
         }
         self.selecting = true;
@@ -739,13 +803,12 @@ impl TerminalView {
         let cell = self.cell_at(event.position);
         if self.last_reported_cell != Some((cell.row, cell.col)) {
             self.last_reported_cell = Some((cell.row, cell.col));
-            // The pointer shows that an address can be clicked.
-            // And the address is underlined, where it is.
+            // The pointer shows that an address or file can be clicked.
+            // And it is underlined, where it is.
             let link = self
                 .terminal
-                .link_span_at(cell)
-                .filter(|link| link.url.starts_with("http://") || link.url.starts_with("https://"))
-                .map(|link| link.cells);
+                .span_at(cell, classify_osc8, classify_terminal_line)
+                .map(|(_, cells)| cells);
             if link != self.link_under_pointer {
                 self.over_link = link.is_some();
                 self.link_under_pointer = link;
@@ -776,10 +839,7 @@ impl TerminalView {
                 if let Some(pending) = pending_link
                     && within_click_slop(pending.origin, event.position)
                 {
-                    cx.emit(TerminalViewEvent::OpenUrl {
-                        url: pending.url,
-                        in_pane: !event.modifiers.alt,
-                    });
+                    Self::emit_link_click(pending.link, event.modifiers.alt, cx);
                 }
             }
             cx.notify();
@@ -788,7 +848,7 @@ impl TerminalView {
         if let Some(pending) = pending_link
             && within_click_slop(pending.origin, event.position)
         {
-            cx.emit(TerminalViewEvent::OpenUrl { url: pending.url, in_pane: !event.modifiers.alt });
+            Self::emit_link_click(pending.link, event.modifiers.alt, cx);
         }
     }
 
@@ -1682,7 +1742,84 @@ mod tests {
 
         view.read_with(cx, |view, _| {
             let menu = view.menu.as_ref().expect("menu opened");
-            assert_eq!(menu.link.as_deref(), Some("https://example.com/menu"));
+            assert_eq!(menu.link, Some(ChatLink::Web("https://example.com/menu".into())));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn clicking_file_paths_file_urls_and_osc8_file_links_emits_open_file(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (terminal, view, cx, _windows) = cat_terminal(cx);
+        let opened: Rc<RefCell<Vec<(FileRef, bool)>>> = Rc::default();
+        let seen = opened.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&view, move |_, event: &TerminalViewEvent, _| {
+                if let TerminalViewEvent::OpenFile { file, builtin_only } = event {
+                    seen.borrow_mut().push((file.clone(), *builtin_only));
+                }
+            })
+            .detach();
+        });
+
+        // Turn on SGR mouse tracking as full-screen coding agent TUIs do.
+        terminal.print("\x1b[?1000h\x1b[?1006h");
+        terminal.print("Updated crates/tempest-app/src/terminal_view.rs:642:5:\r\n");
+        terminal.print("See [notes.md](file:///tmp/project/notes.md#L15-L20)\r\n");
+        terminal.print("OSC \x1b]8;;file:///tmp/project/osc.rs#L9\x07osc.rs\x1b]8;;\x07 end\r\n");
+        cx.run_until_parked();
+
+        // 1. Plain click on `crates/...:642:5:` emits OpenFile with line 642.
+        let path_pos = cell_center(&view, cx, 1, 14);
+        cx.simulate_click(path_pos, Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(
+            *opened.borrow(),
+            vec![(FileRef::new("crates/tempest-app/src/terminal_view.rs", Some(642)), false,)]
+        );
+        opened.borrow_mut().clear();
+
+        // 2. Option-click sets `builtin_only: true`.
+        cx.simulate_click(path_pos, Modifiers { alt: true, ..Modifiers::default() });
+        cx.run_until_parked();
+        assert_eq!(
+            *opened.borrow(),
+            vec![(FileRef::new("crates/tempest-app/src/terminal_view.rs", Some(642)), true,)]
+        );
+        opened.borrow_mut().clear();
+
+        // 3. Clicking the label of `[notes.md](file:///tmp/project/notes.md#L15-L20)`
+        //    opens `/tmp/project/notes.md` at line 15.
+        let md_label_pos = cell_center(&view, cx, 2, 7);
+        cx.simulate_click(md_label_pos, Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(
+            *opened.borrow(),
+            vec![(FileRef::new("/tmp/project/notes.md", Some(15)), false)]
+        );
+        opened.borrow_mut().clear();
+
+        // 4. Clicking an OSC 8 `file://` hyperlink opens its decoded target and line.
+        let osc_pos = cell_center(&view, cx, 3, 5);
+        cx.simulate_click(osc_pos, Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(*opened.borrow(), vec![(FileRef::new("/tmp/project/osc.rs", Some(9)), false)]);
+
+        // Turn off mouse reporting and verify right-clicking a file path opens
+        // the terminal menu with the file reference captured.
+        terminal.print("\x1b[?1000l\x1b[?1006l");
+        cx.run_until_parked();
+        cx.simulate_mouse_down(path_pos, MouseButton::Right, Modifiers::default());
+        cx.simulate_mouse_up(path_pos, MouseButton::Right, Modifiers::default());
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            let menu = view.menu.as_ref().expect("file menu opened");
+            assert_eq!(
+                menu.link,
+                Some(ChatLink::File(FileRef::new(
+                    "crates/tempest-app/src/terminal_view.rs",
+                    Some(642),
+                )))
+            );
         });
     }
 }

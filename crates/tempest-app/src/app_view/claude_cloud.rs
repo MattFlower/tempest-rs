@@ -248,6 +248,20 @@ impl AppView {
                     this.close_claude_cloud(window, cx);
                     this.open_in_browser_tab(url, window, cx);
                 }
+                ClaudeCloudEvent::OpenExternally(url) => {
+                    if let Some(safe) = tempest_core::pr::checks::safe_http_url(url) {
+                        cx.open_url(safe);
+                    }
+                }
+                ClaudeCloudEvent::OpenFile { file, repo_url, builtin_only } => {
+                    this.open_cloud_session_file(
+                        file.clone(),
+                        repo_url.clone(),
+                        *builtin_only,
+                        window,
+                        cx,
+                    );
+                }
                 ClaudeCloudEvent::Teleport { session_id, title, repo_url, branch } => {
                     this.teleport_cloud_session(
                         session_id.clone(),
@@ -319,6 +333,155 @@ impl AppView {
             .map(|w| w.repo_path.clone())?;
         let branch = core.sidebar_info.get(path).and_then(|info| info.bookmark_name.clone());
         Some((repo_path, branch))
+    }
+
+    /// Resolve a file clicked in a Claude Cloud or Managed Agents transcript
+    /// against the matching local repository worktree (or active local worktree),
+    /// strictly confining resolution to regular files inside that worktree.
+    pub(super) fn open_cloud_session_file(
+        &mut self,
+        file: tempest_core::file_links::FileRef,
+        repo_url: Option<String>,
+        builtin_only: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use std::path::Path;
+        use tempest_core::file_links::{ResolvedFile, resolve_local_file};
+        use tempest_core::pane::EditorType;
+
+        let wanted_repo = repo_url.as_deref().and_then(normalize_github_https_url);
+        let selected_local =
+            self.selected.clone().filter(|p| !tempest_core::hosts::is_host_path(p));
+        let (selected_repo_path, repo_candidates) = {
+            let core = self.core.read(cx);
+            let sel_repo = selected_local.as_deref().and_then(|path| {
+                core.worktrees
+                    .values()
+                    .flatten()
+                    .find(|w| w.path == path)
+                    .map(|w| w.repo_path.clone())
+            });
+            let mut candidates: Vec<(String, String)> = Vec::new();
+            for repo in &core.repos {
+                if tempest_core::hosts::is_host_path(&repo.path) {
+                    continue;
+                }
+                if let Some(wt_path) = core.worktrees.get(&repo.id).and_then(|wts| {
+                    wts.iter()
+                        .find(|w| !tempest_core::hosts::is_host_path(&w.path))
+                        .map(|w| w.path.clone())
+                }) {
+                    candidates.push((repo.path.clone(), wt_path));
+                }
+            }
+            (sel_repo, candidates)
+        };
+
+        let line = file.line;
+        cx.spawn_in(window, async move |this, cx| {
+            let resolved: Result<(String, ResolvedFile), String> = cx
+                .background_executor()
+                .spawn(async move {
+                    let target_wt = if let Some(wanted) = wanted_repo.as_deref() {
+                        if let (Some(sel_wt), Some(sel_repo)) =
+                            (selected_local.as_ref(), selected_repo_path.as_deref())
+                            && git_origin_github_url(sel_repo)
+                                .is_some_and(|u| u.eq_ignore_ascii_case(wanted))
+                        {
+                            Some(sel_wt.clone())
+                        } else {
+                            repo_candidates
+                                .into_iter()
+                                .find(|(repo_path, _)| {
+                                    git_origin_github_url(repo_path)
+                                        .is_some_and(|u| u.eq_ignore_ascii_case(wanted))
+                                })
+                                .map(|(_, wt)| wt)
+                                .or(selected_local)
+                        }
+                    } else {
+                        selected_local
+                    };
+                    let Some(wt) = target_wt else {
+                        return Err(
+                            "Open or add a local repository first to open files from a cloud session."
+                                .to_owned(),
+                        );
+                    };
+                    let outcome = resolve_local_file(&file, std::slice::from_ref(&wt), true);
+                    if let ResolvedFile::Found(ref found) = outcome {
+                        let contained = tempest_core::change_review::scope::relative_path(
+                            Path::new(&wt),
+                            found,
+                        )
+                        .is_some()
+                            && std::fs::canonicalize(&wt)
+                                .ok()
+                                .zip(std::fs::canonicalize(found).ok())
+                                .is_some_and(|(canon_wt, canon_file)| {
+                                    canon_file.starts_with(&canon_wt)
+                                });
+                        if !contained {
+                            return Err(
+                                "Refused to open a file outside the local repository worktree."
+                                    .to_owned(),
+                            );
+                        }
+                    }
+                    Ok((wt, outcome))
+                })
+                .await;
+
+            let _ = this.update_in(cx, |this, window, cx| match resolved {
+                Err(msg) => {
+                    this.notice = Some(msg);
+                    cx.notify();
+                }
+                Ok((wt, ResolvedFile::Found(found))) => {
+                    this.close_claude_cloud(window, cx);
+                    let editor = builtin_only.then_some(EditorType::BuiltIn);
+                    let other_owner = this
+                        .core
+                        .read(cx)
+                        .primary_window_for(&wt)
+                        .filter(|w| w.id != this.window_id)
+                        .map(|w| (w.handle, w.view.clone()));
+                    if let Some((handle, view)) = other_owner {
+                        cx.defer(move |cx| {
+                            let _ = handle.update(cx, |_, other_win, cx| {
+                                other_win.activate_window();
+                                let _ = view.update(cx, |app, cx| {
+                                    app.vcs_mode.remove(&wt);
+                                    app.open_file(&found, line, editor, other_win, cx);
+                                });
+                            });
+                        });
+                    } else {
+                        if this.selected.as_deref() != Some(wt.as_str()) {
+                            this.select_worktree(&wt, window, cx);
+                        }
+                        this.vcs_mode.remove(&wt);
+                        this.open_file(&found, line, editor, window, cx);
+                    }
+                }
+                Ok((_, ResolvedFile::Directory(dir))) => {
+                    this.notice = Some(format!("“{dir}” is a folder, not a file."));
+                    cx.notify();
+                }
+                Ok((_, ResolvedFile::Ambiguous { name, count })) => {
+                    this.notice = Some(format!(
+                        "“{name}” matches {count} files in this worktree; use Go to File (⌘P) to choose one."
+                    ));
+                    cx.notify();
+                }
+                Ok((_, ResolvedFile::NotFound(raw))) => {
+                    this.notice = Some(format!("File not found: {raw}"));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// Launch a local Claude terminal tab running `claude --teleport <session_id>`.

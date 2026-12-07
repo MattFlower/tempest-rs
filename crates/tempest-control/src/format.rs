@@ -460,6 +460,9 @@ fn review_finding(lines: &mut Vec<String>, finding: &Finding) {
             lines.push(format!("     \"{quote}\""));
         }
         lines.push(format!("     {}", page::written_at(check)));
+        if let Some(serious) = page::serious_if_left(check) {
+            lines.push(format!("     {serious}"));
+        }
     }
 }
 

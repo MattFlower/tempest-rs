@@ -797,12 +797,22 @@ pub(crate) mod test_support {
         std::fs::create_dir_all(dst).unwrap();
         for entry in std::fs::read_dir(src).unwrap() {
             let entry = entry.unwrap();
-            let kind = entry.file_type().unwrap();
+            // A lock file git made and removed while this ran is not part
+            // of the repository: skip what is gone by the time it is read.
+            let kind = match entry.file_type() {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                kind => kind.unwrap(),
+            };
             let target = dst.join(entry.file_name());
             if kind.is_dir() {
                 copy_dir_all(&entry.path(), &target);
             } else {
-                std::fs::copy(entry.path(), target).unwrap();
+                match std::fs::copy(entry.path(), target) {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    copied => {
+                        copied.unwrap();
+                    }
+                }
             }
         }
     }
@@ -817,7 +827,7 @@ pub(crate) mod test_support {
                 let dir = tempfile::tempdir().unwrap();
                 sh(
                     dir.path(),
-                    "git init -q -b main && git config user.name Tester && git config user.email t@example.com && git config commit.gpgsign false && git config core.autocrlf false",
+                    "git init -q -b main && git config gc.auto 0 && git config maintenance.auto false && git config user.name Tester && git config user.email t@example.com && git config commit.gpgsign false && git config core.autocrlf false",
                 );
                 dir
             })
@@ -833,7 +843,7 @@ pub(crate) mod test_support {
                 let dir = tempfile::tempdir().unwrap();
                 sh(
                     dir.path(),
-                    "git init -q -b main && echo one > file.txt && git add . && git commit -q -m first",
+                    "git init -q -b main && git config gc.auto 0 && git config maintenance.auto false && echo one > file.txt && git add . && git commit -q -m first",
                 );
                 dir
             })

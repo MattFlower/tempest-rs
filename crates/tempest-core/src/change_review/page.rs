@@ -5,7 +5,7 @@
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
-use super::{Cause, Check, Finding, Intent, REVIEWS_DIR, ReviewReport, Tier, reviews_dir};
+use super::{Cause, Check, Finding, Harm, Intent, REVIEWS_DIR, ReviewReport, Tier, reviews_dir};
 use crate::config::{Paths, write_atomic_private_under};
 
 /// Reviewers' words on one line, with nothing in them read as markup.
@@ -55,7 +55,17 @@ fn finding(page: &mut String, finding: &Finding) {
             let _ = writeln!(page, "> {}\n", inline(quote));
         }
         let _ = writeln!(page, "{}\n", inline(&written_at(check)));
+        if let Some(serious) = serious_if_left(check) {
+            let _ = writeln!(page, "{}\n", inline(&serious));
+        }
     }
+}
+
+/// The line that says leaving a finding under Ask first would be serious.
+pub fn serious_if_left(check: &Check) -> Option<String> {
+    (check.harm == Harm::Serious).then(|| {
+        format!("Serious if left: {}", check.harm_why.trim()).trim_end_matches(": ").to_owned()
+    })
 }
 
 /// Who found it and what the check made of it, in a sentence or two.
@@ -118,7 +128,7 @@ pub fn reviewers_line(report: &ReviewReport, reviewers: &[String]) -> String {
 
 /// What the two lists are, as both the page and the command line say it.
 pub const FIX: &str = "Each of these holds, comes from this change, and nothing written says the behaviour is meant. Fix what each describes and no more.";
-pub const ASK: &str = "Each of these holds, but something written says the behaviour is meant, or it is a defect only under one reading of what was asked for, or the code that is wrong is older than this change, which only adds a new way to reach it. Whether to change it is the author's decision, not one to make while fixing.";
+pub const ASK: &str = "Each of these holds, but something written says the behaviour is meant, or it is a defect only under one reading of what was asked for, or the code that is wrong is older than this change, which only adds a new way to reach it. Whether to change it is the author's decision, not one to make while fixing. Those that would be serious to leave come first and say so.";
 
 /// The report as Markdown. What it withheld is counted, not listed.
 pub fn report_markdown(report: &ReviewReport) -> String {

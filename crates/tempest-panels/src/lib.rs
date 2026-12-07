@@ -1,5 +1,6 @@
 //! Standalone panel and modal views for Tempest.
 
+pub mod change_review_view;
 pub mod claude_cloud_view;
 pub mod fan_out_view;
 pub mod palette;

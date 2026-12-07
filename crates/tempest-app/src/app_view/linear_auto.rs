@@ -603,6 +603,7 @@ impl AppCore {
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let paused_flag = self.linear_auto.paused_flag.clone();
         let max_concurrent_agents = self.config.max_concurrent_agents;
+        let global_extra_prompt = self.config.linear_auto_pickup_instructions.clone();
 
         self.linear_auto.in_flight_repos.insert(repo.path.clone());
         self.linear_auto.in_flight_slots.insert(repo.path.clone(), slots);
@@ -1088,6 +1089,7 @@ impl AppCore {
                         let prompt = auto_pickup_agent_prompt(
                             &detail,
                             request_pr,
+                            global_extra_prompt.as_deref(),
                             extra_prompt.as_deref(),
                         );
 
@@ -1536,6 +1538,14 @@ mod tests {
 
         let repo = view.read_with(cx, |app, cx| app.core.read(cx).repos[0].clone());
 
+        // Configure global Linear instructions as well as repository-specific ones.
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.config.linear_auto_pickup_instructions =
+                    Some("Always open a draft PR.".into());
+            });
+        });
+
         // Configure Linear statuses & automatic pickup through Repository Settings.
         view.update_in(cx, |app, window, cx| {
             app.open_repo_settings(repo.clone(), window, cx);
@@ -1607,7 +1617,13 @@ mod tests {
             assert!(prompt.contains("Linear issue TEM-2"), "{prompt}");
             assert!(prompt.contains("picked up automatically"), "{prompt}");
             assert!(!prompt.contains("open a pull request"), "{prompt}");
-            assert!(prompt.contains("Run cargo test."), "{prompt}");
+            let global_pos = prompt
+                .find("Additional instructions:\nAlways open a draft PR.")
+                .expect("global instructions included");
+            let repo_pos = prompt
+                .find("Repository instructions:\nRun cargo test.")
+                .expect("repository instructions included");
+            assert!(global_pos < repo_pos, "{prompt}");
             wt
         });
 

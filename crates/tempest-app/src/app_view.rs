@@ -554,6 +554,8 @@ pub struct AppView {
     env_inputs: Option<settings::EnvInputs>,
     /// Where a personal Linear API key is pasted (Settings → Linear).
     linear_key_input: Option<Entity<gpui_kit::component::input::InputState>>,
+    /// Global additional instructions for automatic Linear ticket pickup (Settings → Linear).
+    linear_instructions_input: Option<Entity<gpui_kit::component::input::TextareaState>>,
     /// Where an Anthropic Managed Agents API key is pasted (Settings → Claude Cloud).
     claude_cloud_key_input: Option<Entity<gpui_kit::component::input::InputState>>,
     /// Where each agent's extra arguments are typed.
@@ -788,6 +790,7 @@ impl AppView {
             settings_state: None,
             env_inputs: None,
             linear_key_input: None,
+            linear_instructions_input: None,
             claude_cloud_key_input: None,
             argument_inputs: None,
             recording_key: None,
@@ -1431,8 +1434,9 @@ impl AppView {
     }
 
     fn focus_current_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // Nor behind PR Review or Scheduled Work, which have inputs of their own.
-        if self.palette.is_some()
+        // Nor behind Settings, PR Review, Scheduled Work, or Claude Cloud, which have inputs of their own.
+        if self.settings_open
+            || self.palette.is_some()
             || self.pr_review_open
             || self.scheduled_work.is_some()
             || self.claude_cloud.is_some()
@@ -2074,7 +2078,24 @@ impl AppView {
                             Some(settings::ArgumentInputs::new(&config, window, cx));
                         self.env_inputs = Some(settings::EnvInputs::new(window, cx));
                         self.linear_key_input = Some(linear::key_input(window, cx));
+                        self.linear_instructions_input =
+                            Some(linear::instructions_input(&config, window, cx));
                         self.claude_cloud_key_input = Some(claude_cloud::api_key_input(window, cx));
+                    } else if let Some(input) = self.linear_instructions_input.clone() {
+                        let expected = self
+                            .core
+                            .read(cx)
+                            .config
+                            .linear_auto_pickup_instructions
+                            .as_deref()
+                            .and_then(tempest_core::issue::sanitize_instructions)
+                            .unwrap_or_default();
+                        let current =
+                            tempest_core::issue::sanitize_instructions(&input.read(cx).value())
+                                .unwrap_or_default();
+                        if current != expected {
+                            input.update(cx, |input, cx| input.set_value(expected, window, cx));
+                        }
                     }
                     // Each time Settings opens: the sign-in may have changed
                     // (the command line, a Keychain unlocked since).

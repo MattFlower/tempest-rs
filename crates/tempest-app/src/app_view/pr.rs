@@ -60,12 +60,20 @@ impl AppCore {
         })
     }
 
+    pub(super) fn worktree_pr_state(&self, worktree_path: &str) -> Option<&OpenPrState> {
+        self.session
+            .as_ref()
+            .and_then(|session| session.pr_state(worktree_path))
+            .or_else(|| self.discovered_pr_states.get(worktree_path))
+    }
+
     pub(super) fn remember_pr(
         &mut self,
         worktree_path: &str,
         pr: OpenPrState,
         cx: &mut Context<Self>,
     ) {
+        self.discovered_pr_states.insert(worktree_path.to_owned(), pr.clone());
         if let Some(session) = &mut self.session {
             session.save_pr_state(worktree_path, Some(pr));
         }
@@ -179,10 +187,12 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         let pr = OpenPrState { bookmark_name: None, pr_url: url.clone() };
+        let key = super::pr_watch::pr_key(&url);
         self.core.update(cx, |core, cx| {
             core.remember_pr(worktree_path, pr, cx);
             // What was known was about another pull request, or none.
             core.pr_details.remove(worktree_path);
+            core.poll_pr_or_queue(key, cx);
         });
         self.open_in_browser_tab(&url, window, cx);
     }
@@ -232,9 +242,7 @@ impl AppView {
         let (known, tools, place) = {
             let core = self.core.read(cx);
             let known = core
-                .session
-                .as_ref()
-                .and_then(|session| session.pr_state(&worktree.path))
+                .worktree_pr_state(&worktree.path)
                 .filter(|known| !core.pr_is_done(&known.pr_url))
                 .cloned();
             (known, core.pr_tools(), core.pr_place(&worktree.path))
@@ -442,7 +450,7 @@ impl AppView {
                         core.remember_pr(&worktree.path, OpenPrState { bookmark_name, pr_url }, cx);
                         // Asked about now, so that what Settings has new pull
                         // requests watched for starts at once.
-                        core.poll_pr(url, cx);
+                        core.poll_pr_or_queue(url, cx);
                     });
                 }
                 Err(error) => this.fail_dialog(error, cx),
@@ -505,17 +513,23 @@ impl AppView {
                 // A pull request found this way is the worktree's from now
                 // on, so that Update PR pushes to it.
                 let known = core
-                    .session
-                    .as_ref()
-                    .and_then(|s| s.pr_state(&worktree.path))
-                    .map(|known| known.pr_url.clone());
-                if let Some((detail, head)) = &detail
-                    && known.as_deref() != Some(detail.url.as_str())
-                    && known.as_deref().is_none_or(|url| core.pr_is_done(url))
-                {
-                    let bookmark_name = (vcs == VcsType::Jj).then(|| head.clone());
-                    let pr = OpenPrState { bookmark_name, pr_url: detail.url.clone() };
-                    core.remember_pr(&worktree.path, pr, cx);
+                    .worktree_pr_state(&worktree.path)
+                    .map(|known| super::pr_watch::pr_key(&known.pr_url));
+                if let Some((detail, head)) = &detail {
+                    let key = super::pr_watch::pr_key(&detail.url);
+                    if known.as_deref() != Some(key.as_str())
+                        && known.as_deref().is_none_or(|url| core.pr_is_done(url))
+                    {
+                        let bookmark_name = (vcs == VcsType::Jj).then(|| head.clone());
+                        let pr = OpenPrState { bookmark_name, pr_url: detail.url.clone() };
+                        core.remember_pr(&worktree.path, pr, cx);
+                    }
+                    if !core.pr_watch.get(&key).dismissed
+                        && !core.pr_statuses.contains_key(&key)
+                        && !core.pr_work.is_polling(&key)
+                    {
+                        core.poll_pr_or_queue(key, cx);
+                    }
                 }
                 let detail = detail.map(|(detail, _)| detail);
                 core.pr_details.insert(worktree.path.clone(), (std::time::Instant::now(), detail));
@@ -531,13 +545,8 @@ impl AppView {
         let Some((worktree, vcs)) = self.pr_worktree(cx) else {
             return;
         };
-        let known_url = self
-            .core
-            .read(cx)
-            .session
-            .as_ref()
-            .and_then(|session| session.pr_state(&worktree.path))
-            .map(|known| known.pr_url.clone());
+        let known_url =
+            self.core.read(cx).worktree_pr_state(&worktree.path).map(|known| known.pr_url.clone());
         if let Some(url) = known_url {
             self.open_in_browser_tab(&url, window, cx);
             return;
@@ -563,8 +572,12 @@ impl AppView {
             let _ = this.update_in(cx, |this, window, cx| match found {
                 Ok((pr_url, bookmark_name)) => {
                     this.open_in_browser_tab(&pr_url, window, cx);
+                    let key = super::pr_watch::pr_key(&pr_url);
                     this.core.update(cx, |core, cx| {
                         core.remember_pr(&worktree.path, OpenPrState { bookmark_name, pr_url }, cx);
+                        if !core.pr_statuses.contains_key(&key) && !core.pr_work.is_polling(&key) {
+                            core.poll_pr_or_queue(key, cx);
+                        }
                     });
                 }
                 Err(error) => {

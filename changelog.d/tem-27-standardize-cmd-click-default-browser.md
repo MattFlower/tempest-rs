@@ -1,0 +1,3 @@
+### Changed
+
+- **⌘-click (Ctrl+click on Linux) now consistently opens links in your default OS browser.** Anywhere a plain click opens a link in a Tempest browser tab — terminals, the Session panel (artifacts, linked issues, pull requests, and sources), the **Open in browser** and check **Open on GitHub** buttons in PR Review, and **Open in Browser** in Claude Cloud Sessions — holding ⌘ (Ctrl on Linux) now opens it in your system default browser instead. Terminals previously used Option-click (`⌥Click`), and the terminal right-click menu now shows `⌘Click` (`Ctrl+Click` on Linux) beside **Open Link in Default Browser**.

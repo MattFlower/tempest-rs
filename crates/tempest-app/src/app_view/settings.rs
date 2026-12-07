@@ -301,6 +301,7 @@ impl AppView {
         if !self.settings_open {
             return;
         }
+        self.save_linear_instructions(cx);
         self.settings_open = false;
         let handle = self.window_handle;
         self.core.update(cx, |core, _| {

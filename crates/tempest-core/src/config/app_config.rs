@@ -630,6 +630,10 @@ pub struct AppConfig {
     /// goes to an SSH host that takes work.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub placement: Option<crate::placement::PlacementConfig>,
+    /// Additional custom instructions appended to the initial agent prompt for
+    /// automatically picked-up Linear tickets across all repositories.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub linear_auto_pickup_instructions: Option<String>,
     /// Top-level keys this version does not interpret, written back as read.
     #[serde(flatten)]
     pub unknown: Map<String, Value>,
@@ -680,6 +684,7 @@ impl Default for AppConfig {
             pr_defaults: None,
             change_review: None,
             placement: None,
+            linear_auto_pickup_instructions: None,
             unknown: Map::new(),
         }
     }
@@ -740,6 +745,7 @@ const KNOWN_KEYS: &[&str] = &[
     "prDefaults",
     "changeReview",
     "placement",
+    "linearAutoPickupInstructions",
 ];
 
 fn string(object: &Map<String, Value>, key: &str) -> Option<String> {
@@ -1012,6 +1018,9 @@ pub fn normalize_config(raw: &Value) -> AppConfig {
         raw.get("changeReview").and_then(Value::as_str).and_then(ChangeReviewMode::from_key);
     config.placement =
         raw.get("placement").and_then(|value| serde_json::from_value(value.clone()).ok());
+    config.linear_auto_pickup_instructions = string(raw, "linearAutoPickupInstructions")
+        .as_deref()
+        .and_then(crate::issue::sanitize_instructions);
 
     config.unknown = raw
         .iter()
@@ -1583,5 +1592,58 @@ mod tests {
         let on_disk = read_json(&paths.config_file()).unwrap();
         assert_eq!(on_disk["worktreeOrder"], "lastModified");
         assert_eq!(AppConfig::load(&paths).worktree_order, Some(WorktreeOrder::LastModified));
+    }
+
+    #[test]
+    fn linear_auto_pickup_instructions_round_trip_and_trim_empty() {
+        assert_eq!(normalize_config(&json!({})).linear_auto_pickup_instructions, None);
+        assert_eq!(
+            normalize_config(&json!({ "linearAutoPickupInstructions": "   \n\t  " }))
+                .linear_auto_pickup_instructions,
+            None
+        );
+        assert_eq!(
+            normalize_config(&json!({ "linearAutoPickupInstructions": "\u{0007}" }))
+                .linear_auto_pickup_instructions,
+            None
+        );
+        assert_eq!(
+            normalize_config(&json!({
+                "linearAutoPickupInstructions": "Read \u{001b}]8;;https://example.test/runbook?token=secret\u{0007}the runbook\u{001b}]8;;\u{0007}."
+            }))
+            .linear_auto_pickup_instructions
+            .as_deref(),
+            Some("Read the runbook.")
+        );
+        assert_eq!(
+            normalize_config(&json!({ "linearAutoPickupInstructions": 123 }))
+                .linear_auto_pickup_instructions,
+            None
+        );
+        assert_eq!(
+            normalize_config(&json!({
+                "linearAutoPickupInstructions": "  Run cargo test.\nOpen a draft PR.  "
+            }))
+            .linear_auto_pickup_instructions
+            .as_deref(),
+            Some("Run cargo test.\nOpen a draft PR.")
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path());
+        let config = AppConfig {
+            linear_auto_pickup_instructions: Some("Run tempest review before committing.".into()),
+            ..AppConfig::default()
+        };
+        config.save(&paths).unwrap();
+        let on_disk = read_json(&paths.config_file()).unwrap();
+        assert_eq!(
+            on_disk["linearAutoPickupInstructions"],
+            "Run tempest review before committing."
+        );
+        assert_eq!(
+            AppConfig::load(&paths).linear_auto_pickup_instructions.as_deref(),
+            Some("Run tempest review before committing.")
+        );
     }
 }

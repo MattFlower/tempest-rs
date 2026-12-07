@@ -3868,7 +3868,7 @@ impl AppView {
                 let (running, cap) = {
                     let core = self.core.read(cx);
                     (
-                        core.live_agent_count(),
+                        core.active_agent_count(),
                         effective_agent_cap(core.config.max_concurrent_agents),
                     )
                 };
@@ -3902,7 +3902,7 @@ impl AppView {
                             .text_size(px(11.))
                             .text_color(if over_cap { theme::red() } else { theme::subtext1() })
                             .child(format!(
-                                "Starting {count} agents spends model quota {count}× over. Limit: {MIN_CONTESTANTS}–{MAX_CONTESTANTS} contestants (global concurrent cap: {cap}, {running} running now)."
+                                "Starting {count} agents spends model quota {count}× over. Limit: {MIN_CONTESTANTS}–{MAX_CONTESTANTS} contestants (global concurrent cap: {cap}, {running} active now)."
                             )),
                     );
 

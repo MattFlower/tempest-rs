@@ -24,7 +24,11 @@ here. `PORTING.md` has the full account of what was carried over and how.
 
 ### Fixed
 
+- Automatic Linear ticket pickup no longer stops without saying why when Tempest's limit on concurrent agents is reached. **Settings → Linear** now shows, under each repository, that pickup is waiting for a free agent slot, how many agents are active, and the limit (`maxConcurrentAgents` in `config.json`, 8 unless set).
+
 ### Changed
+
+- The limit on concurrent agents (`maxConcurrentAgents`, 8 unless set) now counts only agents that are working, waiting for your input, or just starting. Idle and finished agent tabs left open no longer use up a slot, so they don't stop a fan-out run or automatic Linear ticket pickup from starting new agents.
 
 ### Removed
 

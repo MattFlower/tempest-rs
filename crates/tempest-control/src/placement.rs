@@ -203,6 +203,14 @@ impl ContestantWorktree {
     }
 }
 
+/// Why a fan-out run cannot go to the host it asked for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlaceRefusal {
+    pub status: u16,
+    pub code: &'static str,
+    pub message: String,
+}
+
 /// Places the contestants of one fan-out run one by one, each counting
 /// the ones before it: on this Mac until it is busy, then on the host
 /// with the most room that keeps a clone of the repository and has the
@@ -250,35 +258,81 @@ impl<'a> ContestantPlacer<'a> {
         self
     }
 
-    /// Whether the machine asked for can take the run's contestants: a
-    /// named host must keep a clone of the repository that has, or can
-    /// fetch, the base commit. Call it before making anything.
-    pub fn check(&self) -> Result<(), String> {
-        match &self.want {
-            Want::Host(machine) if self.clone_on(machine).is_none() => Err(format!(
-                "{machine} keeps no clone of the repository that has or can fetch the base commit {}. Make one worktree of it there from New Worktree in Tempest first (it clones the repository there).",
-                short_commit(&self.base_commit)
-            )),
-            _ => Ok(()),
-        }
+    /// The clone on `machine` that can take a contestant, if any. A host
+    /// that cannot be asked is taken as having none.
+    fn clone_on(&self, machine: &str) -> Option<hosts::HostRepo> {
+        self.clone_on_checked(machine).unwrap_or_else(|_| {
+            self.asked.borrow_mut().insert(machine.to_owned(), None);
+            None
+        })
     }
 
-    /// The clone on `machine` that can take a contestant, if any.
-    fn clone_on(&self, machine: &str) -> Option<hosts::HostRepo> {
+    /// The clone on `machine` that can take a contestant, if any, or why
+    /// the host could not be asked (which is not remembered).
+    fn clone_on_checked(&self, machine: &str) -> Result<Option<hosts::HostRepo>, String> {
         if let Some(known) = self.asked.borrow().get(machine) {
-            return known.clone();
+            return Ok(known.clone());
         }
-        let found = self
+        let found = match self
             .host_folders
             .repo_for(machine, &self.repo_path, self.origin.as_deref())
             .cloned()
-            .filter(|repo| {
+        {
+            Some(repo) => {
                 let runner = HcRunner { client: self.client.clone(), machine: machine.to_owned() };
-                tempest_core::host_worktrees::ensure_commit(&runner, &repo.path, &self.base_commit)
-                    .unwrap_or(false)
-            });
+                tempest_core::host_worktrees::ensure_commit(&runner, &repo.path, &self.base_commit)?
+                    .then_some(repo)
+            }
+            None => None,
+        };
         self.asked.borrow_mut().insert(machine.to_owned(), found.clone());
-        found
+        Ok(found)
+    }
+
+    /// Whether the machine asked for can take the run's contestants: a
+    /// named host must keep a clone of the repository that has, or can
+    /// fetch, the base commit. Call it before making anything.
+    pub fn check(&self) -> Result<(), PlaceRefusal> {
+        let Want::Host(machine) = &self.want else {
+            return Ok(());
+        };
+        match self.clone_on_checked(machine) {
+            Ok(Some(_)) => Ok(()),
+            Ok(None) => Err(PlaceRefusal {
+                status: 400,
+                code: "host_repo_missing",
+                message: format!(
+                    "{machine} keeps no clone of the repository that has or can fetch the base commit {}. Make one worktree of it there from New Worktree in Tempest first (it clones the repository there), and push the base commit if only this Mac has it.",
+                    short_commit(&self.base_commit)
+                ),
+            }),
+            Err(error) => Err(PlaceRefusal {
+                status: 503,
+                code: "host_unreachable",
+                message: format!("{machine} could not be asked about its clone: {error}"),
+            }),
+        }
+    }
+
+    /// With a host asked for, the worktree names and branches already
+    /// taken in its clone, for the run's names to avoid. None otherwise:
+    /// where automatic placement sends each contestant is not known yet.
+    pub fn taken_names(
+        &self,
+    ) -> Result<Option<tempest_core::host_worktrees::TakenNames>, PlaceRefusal> {
+        let Want::Host(machine) = &self.want else {
+            return Ok(None);
+        };
+        self.check()?;
+        let repo = self.clone_on(machine).expect("checked above");
+        let runner = HcRunner { client: self.client.clone(), machine: machine.clone() };
+        tempest_core::host_worktrees::taken_names(&runner, &repo.path).map(Some).map_err(|error| {
+            PlaceRefusal {
+                status: 503,
+                code: "host_unreachable",
+                message: format!("{machine} could not list its worktrees: {error}"),
+            }
+        })
     }
 
     /// Make one contestant's worktree: `make_here` makes it on this Mac,
@@ -290,7 +344,7 @@ impl<'a> ContestantPlacer<'a> {
         prepare_script: &str,
         make_here: impl FnOnce() -> Result<tempest_core::worktree::CreatedWorktree, String>,
     ) -> Result<ContestantWorktree, String> {
-        self.check()?;
+        self.check().map_err(|refusal| refusal.message)?;
         let placed = place_new_worktree(
             self.client,
             self.paths,

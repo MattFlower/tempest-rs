@@ -381,6 +381,16 @@ fn a_fan_out_run_goes_where_it_is_asked_whatever_the_load() {
         assert!(Path::new(path).starts_with(&scratch.far_home), "{path}");
     }
 
+    // The same run again: the names taken on the host (not on this Mac)
+    // are avoided rather than failing halfway.
+    let again = scratch.control().fan_out(fan_out("far", "box")).unwrap();
+    assert_eq!(again.contestants.len(), 2);
+    for (first, second) in there.contestants.iter().zip(&again.contestants) {
+        assert_ne!(first.worktree_name, second.worktree_name);
+        assert_ne!(first.branch_name, second.branch_name);
+        assert!(second.worktree_path.starts_with("ssh://box"), "{}", second.worktree_path);
+    }
+
     // 2. This Mac is busy, but it was asked for: every contestant stays.
     scratch.busy_here();
     let here = scratch.control().fan_out(fan_out("near", "here")).unwrap();
@@ -393,5 +403,5 @@ fn a_fan_out_run_goes_where_it_is_asked_whatever_the_load() {
     // 3. A host there is no such thing as is refused before anything is made.
     let refused = scratch.control().fan_out(fan_out("lost", "nowhere")).unwrap_err();
     assert_eq!(refused.code, "host_not_found");
-    assert_eq!(scratch.control().fan_out_runs(None).unwrap().len(), 2);
+    assert_eq!(scratch.control().fan_out_runs(None).unwrap().len(), 3);
 }

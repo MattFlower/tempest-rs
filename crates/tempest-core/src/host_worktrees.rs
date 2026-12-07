@@ -195,17 +195,8 @@ pub fn probe_repo(runner: &dyn HostRunner, dir: &str) -> Result<Option<RepoProbe
     let Some(main) = common.strip_suffix("/.git").filter(|main| main.starts_with('/')) else {
         return Ok(None);
     };
-    let remotes = git(runner, dir, &["remote"], QUICK)?;
-    let names: Vec<&str> =
-        remotes.stdout.lines().map(str::trim).filter(|n| !n.is_empty()).collect();
-    let remote = if names.contains(&"origin") {
-        Some("origin")
-    } else if names.len() == 1 {
-        Some(names[0])
-    } else {
-        None
-    };
-    let origin = match remote {
+    let remote = tracked_remote(runner, dir)?;
+    let origin = match remote.as_deref() {
         // As configured, not as `insteadOf` rewrites it: the address the
         // repository is known by, which another machine's will match.
         Some(remote) => {
@@ -219,6 +210,21 @@ pub fn probe_repo(runner: &dyn HostRunner, dir: &str) -> Result<Option<RepoProbe
         None => None,
     };
     Ok(Some(RepoProbe { main: main.to_owned(), toplevel: toplevel.to_owned(), origin }))
+}
+
+/// The remote a repository on a machine is known by: `origin`, or the
+/// only remote it has. None when it has none, or several and no `origin`.
+fn tracked_remote(runner: &dyn HostRunner, dir: &str) -> Result<Option<String>, String> {
+    let remotes = git(runner, dir, &["remote"], QUICK)?;
+    let names: Vec<&str> =
+        remotes.stdout.lines().map(str::trim).filter(|n| !n.is_empty()).collect();
+    Ok(if names.contains(&"origin") {
+        Some("origin".to_owned())
+    } else if let [only] = names.as_slice() {
+        Some((*only).to_owned())
+    } else {
+        None
+    })
 }
 
 /// Read `git worktree list --porcelain`: each working copy and the branch
@@ -490,13 +496,51 @@ pub fn ensure_commit(runner: &dyn HostRunner, repo: &str, commit: &str) -> Resul
     if has(runner)? {
         return Ok(true);
     }
-    let has_remote = !git(runner, repo, &["remote"], QUICK)?.stdout.trim().is_empty();
-    if !has_remote {
+    // From the remote the repository is matched by (`origin`, or its only
+    // remote), as it was when it was linked to this Mac's.
+    let Some(remote) = tracked_remote(runner, repo)? else {
         return Ok(false);
-    }
+    };
     // A fetch that fails leaves the answer at what is there already.
-    let _ = git(runner, repo, &["fetch", "--quiet", "origin"], NETWORK)?;
+    let _ = git(runner, repo, &["fetch", "--quiet", "--end-of-options", &remote], NETWORK)?;
     has(runner)
+}
+
+/// What a new worktree on a machine may not be called, or be on.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TakenNames {
+    /// What is in the directory new worktrees are made in.
+    pub worktrees: Vec<String>,
+    /// The repository's local branches.
+    pub branches: Vec<String>,
+}
+
+/// The worktree names and branches already taken in the repository whose
+/// main checkout is `repo`: what is in the directory its new worktrees
+/// are made in ([`worktree_dest`]), and its local branches. A new
+/// worktree of one of those names, or on one of those branches, would
+/// not be made.
+pub fn taken_names(runner: &dyn HostRunner, repo: &str) -> Result<TakenNames, String> {
+    let home = home_dir(runner)?;
+    let dest = worktree_dest(&home, repo, "x");
+    let parent = dest.rsplit_once('/').map_or("/", |(parent, _)| parent);
+    let listed = runner.run(
+        &["/bin/sh", "-c", "[ -d \"$1\" ] || exit 0; ls -A -- \"$1\"", "_", parent],
+        None,
+        QUICK,
+    )?;
+    if !listed.succeeded() {
+        return Err(listed.reason());
+    }
+    listed.require_complete_utf8("ls")?;
+    let worktrees = listed.stdout.lines().filter(|n| !n.is_empty()).map(str::to_owned).collect();
+    let branches =
+        git_ok(runner, repo, &["for-each-ref", "--format=%(refname:short)", "refs/heads"], QUICK)?
+            .lines()
+            .filter(|b| !b.is_empty())
+            .map(str::to_owned)
+            .collect();
+    Ok(TakenNames { worktrees, branches })
 }
 
 /// Make a worktree of `repo` on a machine at exactly `commit`, on a new
@@ -824,6 +868,18 @@ mod tests {
             .to_owned();
         assert_eq!(ensure_commit(&runner, &clone, &local_only), Ok(false));
         assert!(ensure_commit(&runner, &clone, "--upload-pack=evil").is_err());
+
+        // The name and branch of that worktree are taken now.
+        let taken = taken_names(&runner, &clone).unwrap();
+        assert_eq!(taken.worktrees, vec!["c1".to_owned()]);
+        assert!(taken.branches.contains(&"run-c1".to_owned()), "{:?}", taken.branches);
+
+        // A clone whose only remote is not called origin fetches from it.
+        sh(&runner, &home, &format!("git clone -q -o upstream {remote} other"));
+        let other = format!("{home}/other");
+        assert_eq!(taken_names(&runner, &other).unwrap().worktrees, Vec::<String>::new());
+        sh(&runner, &format!("{home}/seed"), &format!("git push -q {remote} main"));
+        assert_eq!(ensure_commit(&runner, &other, &local_only), Ok(true));
 
         // What the worktree changed since its base: an edit, and a new file.
         assert_eq!(changes_since(&runner, &made.path, &pushed).unwrap(), ChangesSince::default());

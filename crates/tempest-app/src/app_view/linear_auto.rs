@@ -619,6 +619,7 @@ impl AppCore {
                     let move_to_in_progress = linear_cfg.should_move_to_in_progress();
                     let available_status = linear_cfg.effective_available_status().to_owned();
                     let in_progress_status = linear_cfg.effective_in_progress_status().to_owned();
+                    let request_pr = linear_cfg.should_request_pr();
                     let extra_prompt = linear_cfg.extra_prompt.clone();
                     let mcp_binary = hook_binary
                         .as_deref()
@@ -1076,8 +1077,11 @@ impl AppCore {
                             }
                         };
 
-                        let prompt =
-                            auto_pickup_agent_prompt(&detail, extra_prompt.as_deref());
+                        let prompt = auto_pickup_agent_prompt(
+                            &detail,
+                            request_pr,
+                            extra_prompt.as_deref(),
+                        );
 
                         let (tab, first_prompt, launch_warning) = if let Some(session_host) = &host
                         {
@@ -1593,6 +1597,7 @@ mod tests {
                 .expect("TEM-2 agent prompt seeded");
             assert!(prompt.contains("Linear issue TEM-2"), "{prompt}");
             assert!(prompt.contains("picked up automatically"), "{prompt}");
+            assert!(!prompt.contains("open a pull request"), "{prompt}");
             assert!(prompt.contains("Run cargo test."), "{prompt}");
             wt
         });
@@ -2136,6 +2141,129 @@ mod tests {
                     && super::load_pending_launches(&core.paths).is_empty()
                     && core.first_prompts.values().any(|p| p.contains("RECOVERED_PROMPT_FOR_OPS_7"))
             })
+        });
+    }
+
+    #[gpui_kit::test]
+    fn auto_pickup_requests_pr_when_enabled_in_repo_settings(cx: &mut TestAppContext) {
+        let (_scratch, view, cx) = app_on_repo_in_root(cx);
+        let fake = FakeLinear::start();
+        fake.add_issue(issue_json("TEM-18", "Request PR toggle", "Add PR toggle", "me/tem-18"));
+        connect_fake_linear(&fake, &view, cx);
+
+        let repo = view.read_with(cx, |app, cx| app.core.read(cx).repos[0].clone());
+
+        // Turn on auto-pickup and request_pr through Repository Settings.
+        view.update_in(cx, |app, window, cx| {
+            app.open_repo_settings(repo.clone(), window, cx);
+        });
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("repo-linear-request-pr").is_none(),
+            "PR toggle is hidden while automatic pickup is disabled"
+        );
+        view.update_in(cx, |app, window, cx| {
+            let Some(DialogState { dialog: Dialog::RepoSettings { draft, scroll, .. }, .. }) =
+                &mut app.dialog
+            else {
+                panic!("Repository Settings dialog expected");
+            };
+            draft.linear.get_or_insert_with(Default::default).auto_pickup = Some(true);
+            // Scroll the Repository Settings body down so the Linear auto-pickup
+            // controls are inside the visible viewport for a real UI click.
+            scroll.set_offset(gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(-10_000.)));
+            cx.notify();
+            let _ = window;
+        });
+        cx.run_until_parked();
+        let pr_toggle = cx
+            .debug_bounds("repo-linear-request-pr")
+            .expect("PR toggle is shown once automatic pickup is enabled")
+            .center();
+        cx.simulate_click(pr_toggle, gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+        view.update_in(cx, |app, window, cx| {
+            app.submit_dialog(window, cx);
+        });
+
+        eventually(cx, "TEM-18 picked up with PR request", |cx| {
+            view.read_with(cx, |app, cx| {
+                let core = app.core.read(cx);
+                !core.linear_auto.in_flight_repos.contains(&repo.path)
+                    && core.active_linear_identifiers(&repo.id).contains("TEM-18")
+            })
+        });
+
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            let saved = core.manager.as_ref().unwrap().lock().repo_settings(&repo.path);
+            assert!(saved.linear.as_ref().is_some_and(LinearRepoConfig::should_request_pr));
+
+            let wt = core.worktrees[&repo.id]
+                .iter()
+                .find(|wt| {
+                    core.issue_links.get(&wt.path).and_then(|l| l.identifier.as_deref())
+                        == Some("TEM-18")
+                })
+                .expect("TEM-18 worktree exists");
+            let prompt = core
+                .first_prompts
+                .iter()
+                .find(|((path, _), _)| path == &wt.path)
+                .map(|(_, p)| p.as_str())
+                .expect("TEM-18 prompt seeded");
+            assert!(prompt.contains("open a pull request"), "{prompt}");
+            assert!(prompt.contains("Closes TEM-18"), "{prompt}");
+        });
+
+        // Turn request_pr back off in Repository Settings and confirm the next ticket omits it.
+        fake.add_issue(issue_json("TEM-19", "No PR toggle", "Leave committed", "me/tem-19"));
+        view.update_in(cx, |app, window, cx| {
+            app.open_repo_settings(repo.clone(), window, cx);
+        });
+        view.update_in(cx, |app, window, cx| {
+            let Some(DialogState { dialog: Dialog::RepoSettings { draft, .. }, .. }) =
+                &mut app.dialog
+            else {
+                panic!("Repository Settings dialog expected");
+            };
+            let cfg = draft.linear.get_or_insert_with(Default::default);
+            assert!(cfg.should_request_pr(), "existing request_pr value loaded into dialog");
+            cfg.max_concurrent = Some(2);
+            cfg.request_pr = Some(false);
+            app.submit_dialog(window, cx);
+        });
+
+        eventually(cx, "TEM-19 picked up without PR request", |cx| {
+            view.read_with(cx, |app, cx| {
+                let core = app.core.read(cx);
+                !core.linear_auto.in_flight_repos.contains(&repo.path)
+                    && core.active_linear_identifiers(&repo.id).contains("TEM-19")
+            })
+        });
+
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            let saved = core.manager.as_ref().unwrap().lock().repo_settings(&repo.path);
+            let saved_linear = saved.linear.as_ref().expect("linear config persisted");
+            assert_eq!(saved_linear.request_pr, None, "false normalized to None on disk");
+            assert!(!saved_linear.should_request_pr());
+
+            let wt = core.worktrees[&repo.id]
+                .iter()
+                .find(|wt| {
+                    core.issue_links.get(&wt.path).and_then(|l| l.identifier.as_deref())
+                        == Some("TEM-19")
+                })
+                .expect("TEM-19 worktree exists");
+            let prompt = core
+                .first_prompts
+                .iter()
+                .find(|((path, _), _)| path == &wt.path)
+                .map(|(_, p)| p.as_str())
+                .expect("TEM-19 prompt seeded");
+            assert!(!prompt.contains("open a pull request"), "{prompt}");
+            assert!(prompt.contains("leave your work cleanly committed."), "{prompt}");
         });
     }
 }

@@ -444,15 +444,29 @@ pub fn issue_agent_prompt(issue: &IssueDetail) -> String {
 
 /// Build an initial agent prompt for a ticket picked up automatically, keeping
 /// the untrusted issue content quoted while instructing the agent to work on
-/// the ticket through to completion (plus any repository-configured extra
-/// instructions).
-pub fn auto_pickup_agent_prompt(issue: &IssueDetail, extra_instructions: Option<&str>) -> String {
+/// the ticket through to completion (optionally asking it to open a pull
+/// request, plus any repository-configured extra instructions).
+pub fn auto_pickup_agent_prompt(
+    issue: &IssueDetail,
+    request_pr: bool,
+    extra_instructions: Option<&str>,
+) -> String {
     let mut prompt = issue_agent_prompt(issue);
-    prompt.push_str(
-        "\n\nThis ticket was picked up automatically. Work on it until completion: \
-         implement the changes, verify them with the relevant tests and checks, and \
-         leave your work cleanly committed.",
-    );
+    if request_pr {
+        let label = sanitize_issue_text(&issue.label()).replace('\n', " ");
+        prompt.push_str(&format!(
+            "\n\nThis ticket was picked up automatically. Work on it until completion: \
+             implement the changes, verify them with the relevant tests and checks, \
+             leave your work cleanly committed, push your branch, and open a pull \
+             request (include `Closes {label}` in the pull request description)."
+        ));
+    } else {
+        prompt.push_str(
+            "\n\nThis ticket was picked up automatically. Work on it until completion: \
+             implement the changes, verify them with the relevant tests and checks, and \
+             leave your work cleanly committed.",
+        );
+    }
     if let Some(extra) = extra_instructions.map(str::trim).filter(|s| !s.is_empty()) {
         prompt.push_str("\n\nRepository instructions:\n");
         prompt.push_str(&sanitize_issue_text(extra));
@@ -1139,6 +1153,29 @@ mod tests {
         assert_eq!(old.identifier, None);
         assert_eq!(old.label(), "#4");
         assert!(!serde_json::to_string(&old).unwrap().contains("identifier"));
+    }
+
+    #[test]
+    fn auto_pickup_agent_prompt_optionally_requests_pull_request() {
+        let issue = linear_detail();
+
+        let without_pr = auto_pickup_agent_prompt(&issue, false, Some("Run cargo test."));
+        assert!(without_pr.contains("picked up automatically"), "{without_pr}");
+        assert!(without_pr.contains("leave your work cleanly committed."), "{without_pr}");
+        assert!(!without_pr.contains("open a pull request"), "{without_pr}");
+        assert!(without_pr.contains("Repository instructions:\nRun cargo test."), "{without_pr}");
+
+        let with_pr = auto_pickup_agent_prompt(&issue, true, Some("Run cargo test."));
+        assert!(with_pr.contains("picked up automatically"), "{with_pr}");
+        assert!(with_pr.contains("push your branch, and open a pull request"), "{with_pr}");
+        assert!(with_pr.contains("Closes TEM-9"), "{with_pr}");
+        assert!(with_pr.contains("Repository instructions:\nRun cargo test."), "{with_pr}");
+
+        // Control characters and newlines in an issue identifier are sanitized.
+        let dirty = IssueDetail { identifier: Some("TEM-9\x1b[31m\nfoo".into()), ..issue };
+        let sanitized = auto_pickup_agent_prompt(&dirty, true, None);
+        assert!(!sanitized.contains('\x1b'), "{sanitized}");
+        assert!(sanitized.contains("Closes TEM-9[31m foo"), "{sanitized}");
     }
 
     #[test]

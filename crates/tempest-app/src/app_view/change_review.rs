@@ -11,11 +11,35 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex};
 
+use gpui_kit::prelude::*;
 use gpui_kit::{Context, Window};
 use tempest_core::change_review::{ReviewReport, Tier, page};
 use tempest_core::config::Paths;
 
 use super::AppView;
+use crate::change_review_view::{ChangeReviewView, ChangeReviewViewEvent};
+
+/// Commands that leave Change Reviews open: those that do not show anything it
+/// covers (the worktree, sidebar, Session panel, or Run pane).
+pub(super) fn keeps_change_reviews(command_id: &str) -> bool {
+    matches!(
+        command_id,
+        "change-review.open"
+            | "change-review.run"
+            | "palette.toggle"
+            | "palette.files"
+            | "palette.recent-files"
+            | "find-in-files"
+            | "replace-in-files"
+            | "open-settings"
+            | "notifications.toggle-silence"
+            | "add-repo"
+            | "clone-repo"
+            | "add-host"
+            | "install-herdr-core"
+            | "check-for-updates"
+    )
+}
 
 /// Worktrees with a review running. Shared by every window: a second review
 /// of the same change would only spend the agents' quota twice.
@@ -48,11 +72,140 @@ impl AppView {
         path.trim_end_matches('/').rsplit('/').next().unwrap_or(path).to_owned()
     }
 
+    /// Toggle the Change Reviews overlay screen.
+    pub(super) fn toggle_change_reviews(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.change_reviews.is_some() {
+            self.close_change_reviews(window, cx);
+        } else {
+            self.open_change_reviews(None, None, window, cx);
+        }
+    }
+
+    /// Open the Change Reviews screen, optionally focused on a specific worktree
+    /// and/or review id.
+    pub(super) fn open_change_reviews(
+        &mut self,
+        worktree_override: Option<String>,
+        review_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target_wt = worktree_override.or_else(|| {
+            self.selected.clone().filter(|path| !tempest_core::hosts::is_host_path(path))
+        });
+        if let Some(view) = self.change_reviews.clone() {
+            view.update(cx, |view, cx| view.focus_worktree(target_wt, review_id, cx));
+            self.focus.focus(window, cx);
+            cx.notify();
+            return;
+        }
+        self.set_pr_review_open(false, window, cx);
+        self.managing = None;
+        self.fan_out_view = None;
+        self.scheduled_work = None;
+        self.claude_cloud = None;
+
+        let (paths, repos, worktrees) = {
+            let core = self.core.read(cx);
+            (core.paths.clone(), core.repos.clone(), core.worktrees.clone())
+        };
+        let view = cx.new(|cx| {
+            let mut v = ChangeReviewView::new(paths, target_wt.clone(), &repos, &worktrees, cx);
+            if review_id.is_some() {
+                v.focus_worktree(target_wt, review_id, cx);
+            }
+            v
+        });
+        cx.subscribe_in(
+            &view,
+            window,
+            move |this, _, event: &ChangeReviewViewEvent, window, cx| match event {
+                ChangeReviewViewEvent::StartReview { worktree } => {
+                    this.review_changes_for(worktree.clone(), window, cx);
+                }
+                ChangeReviewViewEvent::OpenCurrentFile { worktree, path, line } => {
+                    this.close_change_reviews(window, cx);
+                    if this.selected.as_deref() != Some(worktree.as_str())
+                        && this
+                            .core
+                            .read(cx)
+                            .worktrees
+                            .values()
+                            .flatten()
+                            .any(|w| w.path == *worktree)
+                    {
+                        this.select_worktree(&worktree.clone(), window, cx);
+                    }
+                    let full = PathBuf::from(worktree).join(path);
+                    let full_str = full.to_string_lossy().into_owned();
+                    this.open_file(&full_str, *line, None, window, cx);
+                }
+                ChangeReviewViewEvent::OpenMarkdownReport { report } => {
+                    let paths = this.core.read(cx).paths.clone();
+                    let worktree = report.worktree.clone();
+                    this.close_change_reviews(window, cx);
+                    if this.selected.as_deref() != Some(worktree.as_str())
+                        && this
+                            .core
+                            .read(cx)
+                            .worktrees
+                            .values()
+                            .flatten()
+                            .any(|w| w.path == worktree)
+                    {
+                        this.select_worktree(&worktree, window, cx);
+                    }
+                    match page::save_page(&paths, report) {
+                        Ok(file) => this.open_in_viewer(&file.to_string_lossy(), window, cx),
+                        Err(err) => this.say(err, cx),
+                    }
+                }
+                ChangeReviewViewEvent::OpenWorktree(path) => {
+                    this.close_change_reviews(window, cx);
+                    this.select_worktree(&path.clone(), window, cx);
+                }
+                ChangeReviewViewEvent::Close => this.close_change_reviews(window, cx),
+            },
+        )
+        .detach();
+        self.change_reviews = Some(view);
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn close_change_reviews(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.change_reviews.take().is_some() {
+            self.focus_current_tab(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn sync_change_reviews(&mut self, cx: &mut Context<Self>) {
+        let Some(view) = self.change_reviews.clone() else {
+            return;
+        };
+        let (repos, worktrees) = {
+            let core = self.core.read(cx);
+            (core.repos.clone(), core.worktrees.clone())
+        };
+        view.update(cx, |view, cx| view.set_repos(&repos, &worktrees, cx));
+    }
+
     /// Start a review of the selected worktree's change.
     pub(super) fn review_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(worktree) = self.selected.clone() else {
             return self.say("Select a worktree to review its changes.".to_owned(), cx);
         };
+        self.review_changes_for(worktree, window, cx);
+    }
+
+    /// Start a review of a specific worktree's change.
+    pub(super) fn review_changes_for(
+        &mut self,
+        worktree: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let name = Self::worktree_name(&worktree);
         if !REVIEWING.lock().is_ok_and(|mut running| running.insert(worktree.clone())) {
             return self.say(format!("A change review of {name} is already running."), cx);
@@ -61,13 +214,23 @@ impl AppView {
             format!("Reviewing the changes in {name}. This takes a few minutes; the report opens when it is done."),
             cx,
         );
+        if let Some(panel) = self.session_panel.clone() {
+            panel.update(cx, |panel, cx| panel.refresh_now(cx));
+        }
+        if let Some(view) = self.change_reviews.clone() {
+            view.update(cx, |view, cx| view.refresh(cx));
+        }
         let paths = self.core.read(cx).paths.clone();
         cx.spawn_in(window, async move |this, cx| {
             let (run_paths, path) = (paths.clone(), PathBuf::from(&worktree));
             let reviewed = cx
                 .background_executor()
                 .spawn(async move {
-                    let ask = tempest_control::review::Ask { worktree: path, ..Default::default() };
+                    let ask = tempest_control::review::Ask {
+                        worktree: path,
+                        invoked_by: Some("app".to_owned()),
+                        ..Default::default()
+                    };
                     tempest_control::review::run(&run_paths, &ask)
                 })
                 .await;
@@ -91,6 +254,12 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(panel) = self.session_panel.clone() {
+            panel.update(cx, |panel, cx| panel.refresh_now(cx));
+        }
+        if let Some(view) = self.change_reviews.clone() {
+            view.update(cx, |view, cx| view.refresh(cx));
+        }
         let name = Self::worktree_name(worktree);
         let report = match reviewed {
             Ok(report) => report,
@@ -100,7 +269,9 @@ impl AppView {
         };
         let mut notice = outcome(&name, &report);
         match page::save_page(paths, &report) {
-            Ok(file) if self.selected.as_deref() == Some(worktree) => {
+            Ok(file)
+                if self.selected.as_deref() == Some(worktree) && self.change_reviews.is_none() =>
+            {
                 self.open_in_viewer(&file.to_string_lossy(), window, cx);
             }
             Ok(_) => notice.push_str(" Show Last Change Review opens it from that worktree."),
@@ -241,5 +412,173 @@ mod tests {
         // Its worktree is not the one in front, so nothing more is opened.
         assert!(notice.contains("Show Last Change Review"), "{notice}");
         assert_eq!(viewer_tabs(cx).len(), 1);
+    }
+
+    #[gpui_kit::test]
+    fn change_reviews_screen_shows_per_worktree_runs_and_at_review_time_snapshots(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::Modifiers;
+        use std::collections::BTreeMap;
+        use tempest_core::change_review::snapshot::{ReviewSnapshot, SnapshotFile, save_snapshot};
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let paths = view.read_with(cx, |app, cx| app.core.read(cx).paths.clone());
+
+        // Save two reviews for the scratch worktree (with an at-review-time snapshot
+        // that differs from the current file on disk) and one for another worktree.
+        let mut r1 = report("cr-vis-1", &scratch.worktree, &["fix", "ask", "withheld"]);
+        r1.created_at_ms = 100;
+        r1.invoked_by = Some("mcp".to_owned());
+        r1.request = Some("Add visualization.".to_owned());
+        save_report(&paths, &r1).unwrap();
+
+        let mut snap_files = BTreeMap::new();
+        snap_files.insert(
+            "notes.txt".to_owned(),
+            SnapshotFile {
+                content: "original line at review time\nsecond line\n".to_owned(),
+                truncated: false,
+            },
+        );
+        save_snapshot(
+            &paths,
+            &ReviewSnapshot {
+                review_id: "cr-vis-1".to_owned(),
+                worktree: scratch.worktree.clone(),
+                base: "b".to_owned(),
+                head: "h".to_owned(),
+                diff_text: String::new(),
+                diff_truncated: false,
+                files: snap_files,
+            },
+        )
+        .unwrap();
+        // Mutate the live file on disk after the review ran.
+        std::fs::write(scratch.repo.join("notes.txt"), "edited after review\n").unwrap();
+
+        let mut r2 = report("cr-vis-2", &scratch.worktree, &[]);
+        r2.created_at_ms = 50;
+        save_report(&paths, &r2).unwrap();
+
+        let mut other = report("cr-other-1", "/tmp/another-worktree", &["fix"]);
+        other.created_at_ms = 200;
+        save_report(&paths, &other).unwrap();
+
+        // Open the Change Reviews screen via command.
+        view.update_in(cx, |app, window, cx| {
+            app.run_command("change-review.open", window, cx);
+        });
+        eventually(cx, "change reviews screen loads worktree reports", |cx| {
+            view.read_with(cx, |app, cx| {
+                app.change_reviews.as_ref().is_some_and(|v| v.read(cx).report_count() == 2)
+            })
+        });
+        assert!(view.read_with(cx, |app, _| app.is_window_covered()));
+        // Defaults to the selected worktree and picks its newest report.
+        assert_eq!(
+            view.read_with(cx, |app, cx| {
+                app.change_reviews
+                    .as_ref()
+                    .and_then(|v| v.read(cx).selected_report_id().map(str::to_owned))
+            }),
+            Some("cr-vis-1".to_owned())
+        );
+
+        // Clicking the finding's file link opens the inline at-review-time snapshot viewer.
+        let link_at =
+            cx.debug_bounds("cr-finding-link-0").expect("finding file link is rendered").center();
+        cx.simulate_click(link_at, Modifiers::default());
+        eventually(cx, "at-review-time snapshot finishes loading", |cx| {
+            view.read_with(cx, |app, cx| {
+                app.change_reviews.as_ref().and_then(|v| v.read(cx).preview_summary()).is_some_and(
+                    |(path, line, origin)| {
+                        path == "notes.txt"
+                            && line == Some(1)
+                            && origin.as_deref() == Some("At review time")
+                    },
+                )
+            })
+        });
+        assert!(cx.debug_bounds("cr-file-preview").is_some());
+
+        // Clicking "Open Live" closes the overlay and opens the live file in the editor.
+        let live_at =
+            cx.debug_bounds("cr-preview-open-live").expect("Open Live button is rendered").center();
+        cx.simulate_click(live_at, Modifiers::default());
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |app, _| app.change_reviews.is_none()));
+        let editor_paths: Vec<String> = view.read_with(cx, |app, cx| {
+            let (_, tree) = app.current_tree(cx).unwrap();
+            tree.all_panes()
+                .into_iter()
+                .flat_map(|p| p.tabs.iter())
+                .filter(|t| t.kind == PaneTabKind::Editor)
+                .filter_map(|t| t.editor_file_path.clone())
+                .collect()
+        });
+        assert!(editor_paths.iter().any(|p| p.ends_with("notes.txt")), "{editor_paths:?}");
+    }
+
+    #[gpui_kit::test]
+    fn sidebar_active_change_review_opens_change_reviews_screen(cx: &mut TestAppContext) {
+        use gpui_kit::Modifiers;
+        use tempest_core::change_review::progress::{
+            ReviewProgress, ReviewStage, ReviewerTaskProgress, TaskState, save_progress,
+        };
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let paths = view.read_with(cx, |app, cx| app.core.read(cx).paths.clone());
+
+        let now = tempest_core::time::now_ms();
+        save_progress(
+            &paths,
+            &ReviewProgress {
+                id: "cr-sidebar-run".to_owned(),
+                worktree: scratch.worktree.clone(),
+                pid: std::process::id(),
+                started_at_ms: now.saturating_sub(10_000),
+                updated_at_ms: now,
+                stage: ReviewStage::Checking,
+                invoked_by: Some("mcp".to_owned()),
+                base_name: Some("main".to_owned()),
+                files_changed: 1,
+                additions: 10,
+                deletions: 2,
+                reviewers: vec![ReviewerTaskProgress {
+                    label: "Claude".to_owned(),
+                    state: TaskState::Done,
+                    reported: 3,
+                    error: None,
+                }],
+                check_total: 2,
+                check_completed: 1,
+                findings_so_far: 3,
+                detail: Some("Claude verifying 3 candidate findings".to_owned()),
+            },
+        )
+        .unwrap();
+
+        // Ensure right sidebar (Session panel) is visible and refresh it.
+        view.update_in(cx, |app, window, cx| {
+            if !app.session_panel_visible {
+                app.run_command("session-panel.toggle", window, cx);
+            }
+            app.sync_session_panel(window, cx);
+            if let Some(panel) = app.session_panel.clone() {
+                panel.update(cx, |panel, cx| panel.refresh_now(cx));
+            }
+        });
+        eventually(cx, "right sidebar displays active review card", |cx| {
+            cx.debug_bounds("panel-change-review-active").is_some()
+        });
+
+        let card_at = cx.debug_bounds("panel-change-review-active").unwrap().center();
+        cx.simulate_click(card_at, Modifiers::default());
+        eventually(cx, "clicking sidebar card opens Change Reviews screen on active run", |cx| {
+            view.read_with(cx, |app, cx| {
+                app.change_reviews.as_ref().is_some_and(|v| v.read(cx).active_count() == 1)
+            })
+        });
     }
 }

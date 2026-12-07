@@ -1746,6 +1746,7 @@ impl AppView {
         self.fan_out_view = None;
         self.scheduled_work = None;
         self.claude_cloud = None;
+        self.change_reviews = None;
         self.vcs_mode.remove(path);
         if self.maximized_panes.get(path).is_some_and(|maximized| maximized != pane_id) {
             self.maximized_panes.remove(path);
@@ -1871,6 +1872,7 @@ impl AppView {
                 self.fan_out_view = None;
                 self.scheduled_work = None;
                 self.claude_cloud = None;
+                self.change_reviews = None;
                 self.vcs_mode.remove(&path);
                 self.select_worktree(&path, window, cx);
             }

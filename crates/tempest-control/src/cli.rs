@@ -275,6 +275,7 @@ fn execute(
                 request,
                 agents,
                 id: None,
+                invoked_by: Some("cli".to_owned()),
             };
             let report = review::run(schedule_env.paths, &ask)
                 .map_err(|message| ControlError::new(422, "review_failed", message))?;

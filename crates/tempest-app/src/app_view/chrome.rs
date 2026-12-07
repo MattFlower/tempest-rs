@@ -391,12 +391,14 @@ impl AppView {
         // PR Review, the managers and Scheduled Work cover the sidebar,
         // the Git view and the Run pane: while one shows, theirs are not lit.
         let review = self.pr_review_open;
+        let change_reviews = self.change_reviews.is_some();
         let managing = self.worktree_manager_view().is_some();
         let sessions = self.session_manager_view().is_some();
         let comparing = self.fan_out_view.is_some();
         let scheduling = self.scheduled_work.is_some();
         let cloud = self.claude_cloud.is_some();
-        let covered = review || self.managing.is_some() || comparing || scheduling;
+        let covered =
+            review || change_reviews || self.managing.is_some() || comparing || scheduling || cloud;
         let showing =
             |mode: SidebarMode| !covered && self.sidebar_visible && self.sidebar_mode == mode;
         let has_worktree = self.selected.is_some();
@@ -495,6 +497,15 @@ impl AppView {
                 tempest_core::keystroke::shortcut_label("PR Review  ⌘4"),
                 "dashboard-view",
                 review,
+                true,
+                theme::blue(),
+                cx,
+            ))
+            .child(activity_button(
+                IconName::FileSearch,
+                "Change Reviews",
+                "change-review.open",
+                change_reviews,
                 true,
                 theme::blue(),
                 cx,

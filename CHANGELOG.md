@@ -13,6 +13,8 @@ here. `PORTING.md` has the full account of what was carried over and how.
 
 ### Added
 
+- **Browse past and in-progress Change Reviews per worktree, with point-in-time file previews and live progress in the Session panel.** Click the **Change Reviews** icon in the activity bar — or run **Change Reviews** from the command palette — to inspect every change review that ran for a worktree (whether started by an agent over MCP, `tempest review`, or **Review Changes** in the app). Each review shows who invoked it, the request given to the reviewers, reviewer outcomes, and all findings filterable across **Shown**, **Fix**, **Ask first**, **Withheld**, and **All**. Clicking any finding's file link (or a checker's file citation) opens an inline syntax-highlighted preview of that file as it existed at the exact time the review ran — including uncommitted working-tree edits captured when the review started, with a **File** / **Diff** toggle and an **Open Live** button to jump to the current file in the editor (older reviews fall back to the recorded commit). While a change review is running from any source, the right-hand **Session** panel shows a live progress card with elapsed time, pipeline stage indicator (**Diff**, **Review**, **Pair**, **Check**), progress bar, and per-reviewer status; clicking it opens the **Change Reviews** screen directly.
+
 ### Fixed
 
 ### Changed

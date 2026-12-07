@@ -166,6 +166,7 @@ pub const COMMANDS: &[Command] = &[
     command("fan-out.compare", "Compare Agent Runs", View, None, false),
     // Not in tempest2: two reviewers check the worktree's change before a
     // pull request, and only what needs doing is reported.
+    command("change-review.open", "Change Reviews", View, None, false),
     command("change-review.run", "Review Changes", Worktree, None, false),
     command("change-review.show-last", "Show Last Change Review", Worktree, None, false),
     // Not in tempest2: every terminal herdr-core keeps, and where each shows.

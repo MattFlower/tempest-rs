@@ -522,3 +522,142 @@ fn replies_are_read_leniently() {
     assert!(parse_review(r#"{"findings":[]}"#).unwrap().findings.is_empty());
     assert!(parse_review(r#"{"findings":[{"description":"It breaks."}]}"#).is_err());
 }
+
+#[test]
+fn review_saves_point_in_time_file_snapshots_and_cleans_up_live_progress() {
+    let agents = Agents::new();
+    let found = review(json!([finding("Number lost", 3, "wrong_result", "normal_use")]));
+    agents.install("claude", &found, &json!({ "pairs": [{ "a": "A1", "b": "B1" }] }), 0);
+
+    let repo = repository();
+    let paths = Paths::new(agents.dir.path().join("data"));
+    let request = ReviewRequest {
+        request: Some("Spell out numbers."),
+        invoked_by: Some("mcp"),
+        ..Default::default()
+    };
+    let report = agents.review(repo.path(), &request).unwrap();
+
+    // Live progress file is cleaned up on completion.
+    assert!(progress::list_active_reviews(&paths, None).is_empty());
+    assert_eq!(report.invoked_by.as_deref(), Some("mcp"));
+    assert_eq!(report.request.as_deref(), Some("Spell out numbers."));
+
+    // Snapshot file exists with 0600 permissions and is excluded from list_reports.
+    let snap_path =
+        agents.dir.path().join("data/change-reviews").join(format!("{}.snapshot.json", report.id));
+    assert!(snap_path.is_file());
+    assert_eq!(std::fs::metadata(&snap_path).unwrap().permissions().mode() & 0o777, 0o600);
+    let listed = progress::list_reports(&paths, Some(&report.worktree));
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, report.id);
+
+    // Overwrite src/lib.rs on disk after the review ran: the snapshot still
+    // shows the exact uncommitted working-tree state (`line three`) from review time.
+    std::fs::write(repo.path().join("src/lib.rs"), "completely rewritten later\n").unwrap();
+    let resolved = snapshot::load_file_at_review(&paths, &report, "src/lib.rs").unwrap();
+    assert_eq!(resolved.origin, snapshot::FileSnapshotOrigin::ReviewSnapshot);
+    assert!(resolved.content.contains("line three"), "{}", resolved.content);
+    assert!(!resolved.content.contains("completely rewritten later"));
+    assert!(resolved.diff.is_some());
+
+    // Without a snapshot (older report), fallback reads from git commit `report.head`.
+    std::fs::remove_file(&snap_path).unwrap();
+    let fallback = snapshot::load_file_at_review(&paths, &report, "src/lib.rs").unwrap();
+    assert!(matches!(fallback.origin, snapshot::FileSnapshotOrigin::GitCommit(_)));
+    assert!(fallback.content.contains("line twenty"), "{}", fallback.content);
+    assert!(!fallback.content.contains("completely rewritten later"));
+
+    // Source location parser accepts file:line and ignores request or escaping paths.
+    assert_eq!(
+        snapshot::parse_source_location(repo.path(), "src/lib.rs:20-25"),
+        Some(("src/lib.rs".to_owned(), Some(20)))
+    );
+    assert_eq!(snapshot::parse_source_location(repo.path(), "request"), None);
+    assert_eq!(snapshot::parse_source_location(repo.path(), "../secrets:1"), None);
+}
+
+#[test]
+fn active_progress_tracks_stages_filters_by_worktree_and_reaps_dead_pids() {
+    use progress::{ReviewProgress, ReviewStage, ReviewerTaskProgress, TaskState};
+
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::new(dir.path().join("data"));
+    let wt_a = dir.path().join("wt-a");
+    let wt_b = dir.path().join("wt-b");
+    std::fs::create_dir_all(&wt_a).unwrap();
+    std::fs::create_dir_all(&wt_b).unwrap();
+
+    let now = crate::time::now_ms();
+    let mut live = ReviewProgress {
+        id: "cr-live-a".to_owned(),
+        worktree: wt_a.to_string_lossy().into_owned(),
+        pid: std::process::id(),
+        started_at_ms: now.saturating_sub(15_000),
+        updated_at_ms: now,
+        stage: ReviewStage::Collecting,
+        invoked_by: Some("mcp".to_owned()),
+        base_name: Some("main".to_owned()),
+        files_changed: 3,
+        additions: 40,
+        deletions: 5,
+        reviewers: vec![
+            ReviewerTaskProgress {
+                label: "Claude".to_owned(),
+                state: TaskState::Running,
+                reported: 0,
+                error: None,
+            },
+            ReviewerTaskProgress {
+                label: "Codex".to_owned(),
+                state: TaskState::Running,
+                reported: 0,
+                error: None,
+            },
+        ],
+        check_total: 0,
+        check_completed: 0,
+        findings_so_far: 0,
+        detail: None,
+    };
+    let frac_collect = live.progress_fraction();
+    live.stage = ReviewStage::Reviewing;
+    let frac_rev_0 = live.progress_fraction();
+    live.reviewers[0].state = TaskState::Done;
+    live.reviewers[0].reported = 2;
+    let frac_rev_1 = live.progress_fraction();
+    live.stage = ReviewStage::Pairing;
+    let frac_pair = live.progress_fraction();
+    live.stage = ReviewStage::Checking;
+    live.check_total = 2;
+    live.check_completed = 1;
+    let frac_check = live.progress_fraction();
+    live.stage = ReviewStage::Saving;
+    let frac_save = live.progress_fraction();
+    assert!(frac_collect < frac_rev_0);
+    assert!(frac_rev_0 < frac_rev_1);
+    assert!(frac_rev_1 < frac_pair);
+    assert!(frac_pair < frac_check);
+    assert!(frac_check < frac_save);
+
+    progress::save_progress(&paths, &live).unwrap();
+    // Spawn a short-lived process to get a guaranteed-dead PID.
+    let mut dead_child =
+        std::process::Command::new("/bin/sh").arg("-c").arg("exit 0").spawn().unwrap();
+    let dead_pid = dead_child.id();
+    let _ = dead_child.wait();
+    let stale = ReviewProgress {
+        id: "cr-dead-b".to_owned(),
+        worktree: wt_b.to_string_lossy().into_owned(),
+        pid: dead_pid,
+        ..live.clone()
+    };
+    progress::save_progress(&paths, &stale).unwrap();
+
+    // Dead process entry is reaped automatically; live entry is returned and filtered accurately.
+    let all = progress::list_active_reviews(&paths, None);
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].id, "cr-live-a");
+    assert_eq!(progress::list_active_reviews(&paths, Some(&wt_a.to_string_lossy())).len(), 1);
+    assert!(progress::list_active_reviews(&paths, Some(&wt_b.to_string_lossy())).is_empty());
+}

@@ -19,8 +19,10 @@
 pub mod decide;
 pub mod eval;
 pub mod page;
+pub mod progress;
 pub mod prompt;
 pub mod scope;
+pub mod snapshot;
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -283,15 +285,18 @@ fn ask_checker<T: Send>(
     worktree: &Path,
     prompts: &[String],
     parse: fn(&str) -> Result<T, String>,
+    on_batch_done: &(dyn Fn() + Sync),
 ) -> Vec<Result<T, String>> {
     std::thread::scope(|threads| {
         let running: Vec<_> = prompts
             .iter()
             .map(|prompt| {
                 threads.spawn(move || {
-                    context
+                    let result = context
                         .run(agent, worktree, prompt, CHECK_TIMEOUT)
-                        .and_then(|printed| parse(&printed))
+                        .and_then(|printed| parse(&printed));
+                    on_batch_done();
+                    result
                 })
             })
             .collect();
@@ -631,6 +636,12 @@ pub struct ReviewReport {
     /// Who checked the findings, when anything was checked.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub checker: Option<String>,
+    /// What the change was requested to do, when supplied.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub request: Option<String>,
+    /// How the review was invoked (`mcp`, `cli`, `app`).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub invoked_by: Option<String>,
     /// To fix first, then to ask about, then what is withheld.
     pub findings: Vec<Finding>,
     /// What a reader should know about how far the review reached.
@@ -666,6 +677,8 @@ pub struct ReviewRequest<'a> {
     /// The id the report is saved under, from [`new_review_id`], for a
     /// caller that has to name the review before it is done.
     pub id: Option<&'a str>,
+    /// How this review was invoked (`mcp`, `cli`, `app`), for display in the UI.
+    pub invoked_by: Option<&'a str>,
 }
 
 /// Two reviewers: the ones named, else Claude and Codex if both are
@@ -742,16 +755,28 @@ pub fn run_review(
     worktree: &Path,
     request: &ReviewRequest<'_>,
 ) -> Result<ReviewReport, String> {
+    let review_id = request.id.filter(|id| valid_id(id)).map_or_else(new_review_id, str::to_owned);
+    let tracker =
+        progress::ProgressTracker::start(paths, review_id.clone(), worktree, request.invoked_by);
+
     let git = context
         .resolver
         .resolve("git", context.config.git_path.as_deref())
         .map_err(|e| format!("git is not available: {e}"))?;
     let scope = ChangeScope::collect(worktree, &git, request.base)?;
+    let mut review_snapshot = snapshot::capture_initial_snapshot(&review_id, &scope);
     let agents = choose_reviewers(context, &request.reviewers)?;
     let has_request = request.request.is_some_and(|text| !text.trim().is_empty());
     let prompt = prompt::review_prompt(&scope, request.request);
     // The repository's root, wherever in it the review was asked for.
     let worktree: &Path = &scope.worktree;
+
+    // One agent reviewing twice is still two reviewers, told apart by number.
+    let names: Vec<String> = if agents[0] == agents[1] {
+        (1..=2).map(|run| format!("{} {run}", agents[0].display_name())).collect()
+    } else {
+        agents.iter().map(|agent| agent.display_name().to_owned()).collect()
+    };
 
     // Both at once, each knowing nothing of the other.
     let invocations: Vec<Result<AgentInvocation, String>> = agents
@@ -767,21 +792,92 @@ pub fn run_review(
     // this finds most of them; Claude asked the same found none.
     let focused_for = agents.iter().rposition(|agent| *agent == ReviewAgentKind::Codex);
     let focused_prompt = focused_for.map(|_| prompt::focused_prompt(&scope));
+
+    let focused_task_index = focused_prompt.as_ref().map(|_| names.len());
+    tracker.update(|p| {
+        p.worktree = worktree.to_string_lossy().into_owned();
+        p.base_name = Some(scope.base_name.clone());
+        p.files_changed = scope.files.len();
+        p.additions = scope.additions();
+        p.deletions = scope.deletions();
+        p.stage = progress::ReviewStage::Reviewing;
+        p.reviewers = names
+            .iter()
+            .map(|name| progress::ReviewerTaskProgress {
+                label: name.clone(),
+                state: progress::TaskState::Running,
+                reported: 0,
+                error: None,
+            })
+            .collect();
+        if focused_prompt.is_some() {
+            p.reviewers.push(progress::ReviewerTaskProgress {
+                label: format!("{} (filter pass)", ReviewAgentKind::Codex.display_name()),
+                state: progress::TaskState::Running,
+                reported: 0,
+                error: None,
+            });
+        }
+        p.detail = Some(format!(
+            "{} files (+{} −{}) against {}",
+            scope.files.len(),
+            scope.additions(),
+            scope.deletions(),
+            scope.base_name,
+        ));
+    });
+
+    let tracker_ref = &tracker;
     let (replies, focused): (Vec<Result<RawReview, String>>, _) = std::thread::scope(|threads| {
         let focused = focused_prompt.as_deref().map(|prompt| {
             threads.spawn(move || {
-                context
+                let result = context
                     .run(ReviewAgentKind::Codex, worktree, prompt, REVIEW_TIMEOUT)
-                    .and_then(|printed| parse_focused(&printed))
+                    .and_then(|printed| parse_focused(&printed));
+                if let Some(idx) = focused_task_index {
+                    tracker_ref.update(|p| {
+                        if let Some(task) = p.reviewers.get_mut(idx) {
+                            match &result {
+                                Ok(found) => {
+                                    task.state = progress::TaskState::Done;
+                                    task.reported = found.len();
+                                }
+                                Err(err) => {
+                                    task.state = progress::TaskState::Failed;
+                                    task.error = Some(err.clone());
+                                }
+                            }
+                        }
+                    });
+                }
+                result
             })
         });
         let running: Vec<_> = invocations
             .iter()
-            .map(|invocation| {
+            .enumerate()
+            .map(|(idx, invocation)| {
                 threads.spawn(move || {
-                    let invocation = invocation.as_ref().map_err(Clone::clone)?;
-                    let printed = runner.run(invocation, worktree, REVIEW_TIMEOUT)?;
-                    parse_review(&printed)
+                    let result = invocation
+                        .as_ref()
+                        .map_err(Clone::clone)
+                        .and_then(|inv| runner.run(inv, worktree, REVIEW_TIMEOUT))
+                        .and_then(|printed| parse_review(&printed));
+                    tracker_ref.update(|p| {
+                        if let Some(task) = p.reviewers.get_mut(idx) {
+                            match &result {
+                                Ok(review) => {
+                                    task.state = progress::TaskState::Done;
+                                    task.reported = review.findings.len();
+                                }
+                                Err(err) => {
+                                    task.state = progress::TaskState::Failed;
+                                    task.error = Some(err.clone());
+                                }
+                            }
+                        }
+                    });
+                    result
                 })
             })
             .collect();
@@ -797,12 +893,6 @@ pub fn run_review(
         (replies, focused)
     });
 
-    // One agent reviewing twice is still two reviewers, told apart by number.
-    let names: Vec<String> = if agents[0] == agents[1] {
-        (1..=2).map(|run| format!("{} {run}", agents[0].display_name())).collect()
-    } else {
-        agents.iter().map(|agent| agent.display_name().to_owned()).collect()
-    };
     if let [Err(first), Err(second)] = replies.as_slice() {
         return Err(if first == second {
             format!("Neither reviewer finished: {first}")
@@ -863,6 +953,11 @@ pub fn run_review(
         ));
         pair_by_text(&raw[0], &raw[1])
     } else {
+        tracker.update(|p| {
+            p.stage = progress::ReviewStage::Pairing;
+            p.findings_so_far = raw[0].len() + raw[1].len();
+            p.detail = Some(format!("Comparing {} and {} findings", raw[0].len(), raw[1].len()));
+        });
         let asked = context
             .run(agents[0], worktree, &prompt::pairing_prompt(&raw[0], &raw[1]), PAIRING_TIMEOUT)
             .and_then(|printed| parse_pairs(&printed));
@@ -895,7 +990,20 @@ pub fn run_review(
             .chunks(CHECK_BATCH)
             .map(|batch| prompt::check_prompt(&scope, request.request, batch))
             .collect();
-        let answers = ask_checker(context, agent, worktree, &prompts, parse_checks);
+        tracker.update(|p| {
+            p.stage = progress::ReviewStage::Checking;
+            p.findings_so_far = to_check.len();
+            p.check_total = prompts.len();
+            p.check_completed = 0;
+            p.detail = Some(format!(
+                "{} verifying {} candidate {}",
+                agent.display_name(),
+                to_check.len(),
+                if to_check.len() == 1 { "finding" } else { "findings" }
+            ));
+        });
+        let bump_check = || tracker.update(|p| p.check_completed += 1);
+        let answers = ask_checker(context, agent, worktree, &prompts, parse_checks, &bump_check);
         for (id, mut check) in answers.into_iter().flatten().flatten() {
             check.quote_found = check.intent != Intent::None
                 && sources.has_quote(&check.source, &check.quote, request.request);
@@ -921,7 +1029,19 @@ pub fn run_review(
             .chunks(CHECK_BATCH)
             .map(|batch| prompt::reading_prompt(&scope, request.request, batch))
             .collect();
-        let answers = ask_checker(context, agent, worktree, &prompts, parse_readings);
+        if !prompts.is_empty() {
+            tracker.update(|p| {
+                p.stage = progress::ReviewStage::CheckingReading;
+                p.check_total = prompts.len();
+                p.check_completed = 0;
+                p.detail = Some(format!(
+                    "Checking {} {} against request readings",
+                    to_read.len(),
+                    if to_read.len() == 1 { "finding" } else { "findings" }
+                ));
+            });
+        }
+        let answers = ask_checker(context, agent, worktree, &prompts, parse_readings, &bump_check);
         let unread = answers.iter().filter(|answer| answer.is_err()).count();
         for answer in answers.into_iter().flatten().flatten() {
             let Some(check) = checks.get_mut(&answer.key.trim().to_uppercase()) else {
@@ -956,7 +1076,19 @@ pub fn run_review(
             .collect();
         let prompts: Vec<String> =
             to_weigh.chunks(CHECK_BATCH).map(|batch| prompt::harm_prompt(&scope, batch)).collect();
-        let answers = ask_checker(context, agent, worktree, &prompts, parse_harms);
+        if !prompts.is_empty() {
+            tracker.update(|p| {
+                p.stage = progress::ReviewStage::WeighingHarm;
+                p.check_total = prompts.len();
+                p.check_completed = 0;
+                p.detail = Some(format!(
+                    "Ordering {} Ask first {}",
+                    to_weigh.len(),
+                    if to_weigh.len() == 1 { "finding" } else { "findings" }
+                ));
+            });
+        }
+        let answers = ask_checker(context, agent, worktree, &prompts, parse_harms, &bump_check);
         for answer in answers.into_iter().flatten().flatten() {
             if let Some(check) = checks.get_mut(&answer.key.trim().to_uppercase()) {
                 check.harm = answer.harm;
@@ -985,9 +1117,23 @@ pub fn run_review(
         ));
     }
 
+    tracker.update(|p| {
+        p.stage = progress::ReviewStage::Saving;
+        p.detail = Some("Saving review report and file snapshots".to_owned());
+    });
+
+    snapshot::augment_snapshot_for_findings(worktree, &findings, &mut review_snapshot);
+    let _ = snapshot::save_snapshot(paths, &review_snapshot);
+
+    let saved_request = request
+        .request
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(|text| text.chars().take(prompt::MAX_REQUEST_CHARS).collect::<String>());
+
     let report = ReviewReport {
         schema_version: REPORT_SCHEMA_VERSION,
-        id: request.id.filter(|id| valid_id(id)).map_or_else(new_review_id, str::to_owned),
+        id: review_id,
         worktree: worktree.to_string_lossy().into_owned(),
         base_name: scope.base_name.clone(),
         base: scope.base.clone(),
@@ -999,10 +1145,13 @@ pub fn run_review(
         reviewers: runs,
         focused,
         checker,
+        request: saved_request,
+        invoked_by: request.invoked_by.map(str::to_owned),
         findings,
         notes,
     };
     save_report(paths, &report)?;
+    drop(tracker);
     Ok(report)
 }
 

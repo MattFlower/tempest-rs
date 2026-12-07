@@ -180,6 +180,7 @@ fn review(options: &Options, case: &EvalCase, repeat: usize) -> Result<ReviewRep
         request: Some(case.input.prompt.as_str()).filter(|prompt| !prompt.trim().is_empty()),
         reviewers: options.agents.clone(),
         id: None,
+        invoked_by: None,
     };
     let reviewed =
         change_review::run_review(&context, &Paths::new(options.out.join("data")), &dir, &request);

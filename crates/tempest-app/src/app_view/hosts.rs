@@ -131,14 +131,11 @@ const HOST_ITEMS: [(&str, PaneTabKind, bool); 11] = [
 ];
 
 /// The commands that are still local-only on a host folder.
-const LOCAL_ONLY: [&str; 13] = [
+const LOCAL_ONLY: [&str; 9] = [
     "change-review.run",
     "change-review.show-last",
     "session-panel.toggle",
-    "open-repo-in-browser",
-    "view-pr-in-browser",
-    "pr.create",
-    "pr.link",
+    // Checks the pull request out into a new worktree on this Mac.
     "pr.review",
     "replace-in-files",
     "open-plan",
@@ -3498,8 +3495,17 @@ mod tests {
             assert!(app.notice.as_deref().is_some_and(|notice| notice.contains("another machine")));
             assert!(app.find.is_none());
             app.notice = None;
+            app.run_command("pr.review", window, cx);
+            assert!(app.notice.as_deref().is_some_and(|notice| notice.contains("another machine")));
+            // Opening a pull request is not: its form opens.
+            app.notice = None;
             app.run_command("pr.create", window, cx);
-            assert!(app.notice.is_some());
+            assert!(app.notice.is_none());
+            assert!(matches!(
+                app.dialog.as_ref().map(|state| &state.dialog),
+                Some(Dialog::OpenPr { .. })
+            ));
+            app.dialog = None;
             // Scripts are not: they are found and run there. Without
             // herdr-core, running one says so.
             app.notice = None;

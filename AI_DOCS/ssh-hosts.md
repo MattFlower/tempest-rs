@@ -42,8 +42,8 @@ Host worktrees are not in `AppView::worktrees` and have no local repository
 (one may have a repository on its host: see the next section).
 Code that looks a worktree up there finds nothing, which is what keeps
 local-only features away from them; `refused_on_host` turns the commands
-that are still local-only (`LOCAL_ONLY`: pull requests, Replace
-in Files, the Session panel, workspace Claude settings) into a notice. If you
+that are still local-only (`LOCAL_ONLY`: Check Out Pull Request for
+Review, Change Review, fan-out, Replace in Files, the Session panel, workspace Claude settings) into a notice. If you
 add a command that reads local-only state for the worktree, add it to that
 list. The things that follow the selection by themselves are guarded where
 they start: the Session panel.
@@ -357,6 +357,63 @@ local worktree (`app_view/run.rs`):
 - The local worktree refresh that forgets Run panes of vanished worktrees
   leaves host paths alone. Test Run in Repository Settings runs in the
   selected host folder when Manage Scripts was opened from it.
+
+## Pull requests for a host folder
+
+Create Pull Request, Link Existing Pull Request, View PR in Browser,
+Open Repo in Browser and pushing more work to a pull request
+(`open_or_update_pr`) work in a host folder that is a Git checkout with
+a GitHub `origin` (`tempest-core::pr::host`, `app_view/pr.rs`). tempest2
+deferred pull requests for hosts, so this split is Tempest 3's own:
+
+| Operation | Where | Why |
+| --- | --- | --- |
+| The branch (`git rev-parse --abbrev-ref HEAD`), `origin`'s address (`git remote get-url origin`, parsed to `owner/repo` here), the last commit's subject and body, uncommitted files (`git status --porcelain=v1 -z`) | host | The work is there. |
+| `git push -u origin refs/heads/<branch>:refs/heads/<branch>` (Create, and pushing more) | host | From the host's clone with the host's own access, as placement's clones are made; with **Forward SSH agent**, this Mac's keys (`HcRunner` passes `host_fs::agent_env`). No commit is copied through this Mac. |
+| `gh repo view` (the default branch), `gh pr list --head --state=open` (an open pull request already there), `gh pr create --repo owner/repo --base <default> --head <branch>`, `gh pr view` (finding a branch's pull request, and checking a linked one before pushing to it), the PR detail and the PR watch's polls | this Mac | They need only `owner/repo` and a branch name, and `gh` is signed in here; the host needs no `gh` or token. `gh` runs in `std::env::temp_dir()` (`gh_cwd_here`), since the folder is not here and `--repo` names the repository. |
+
+- Every value goes to the host as an argument (`HostRunner`, argv through
+  `machine.exec`, no shell): the branch name, which may hold `;` or
+  `${IFS}`, is never in a command line; title and body only ever reach
+  `gh` here, as arguments too.
+- `PrPlace` is chosen per worktree path (`AppCore::pr_place`): `Here`, or
+  `Host { runner, folder }` for an `ssh://` path. Without herdr-core it is
+  an error in words. `pr_worktree` lets a host folder stand as a worktree
+  of itself (`repo_path` = its own path, Git), so the dialog and
+  `OpenPrState` (keyed by the `ssh://` path) are the local ones.
+- Checks before the push, so a refusal never leaves the remote changed:
+  `origin` is GitHub; none of its push addresses is another GitHub
+  repository (a fork as push address would publish the branch where the
+  pull request is not looked for; a non-GitHub push address is let be,
+  as for a local worktree); HEAD is on a branch; that branch is not the
+  default branch (the push would land on it); and it has no open pull
+  request yet (Create refuses and names it, rather than push and then
+  fail). The branch is pushed by name, not as HEAD, so a checkout made
+  between reading the branch and pushing cannot send another one.
+- Pushing more (`update_pr`) first asks GitHub about the linked pull
+  request: it must be in `origin`'s repository, not from a fork, and
+  from the branch the folder is on now; otherwise nothing is pushed.
+- With no Session panel in a host folder, **Create Pull Request…**
+  (`pr.create`) goes through `open_or_update_pr` there: it pushes to the
+  linked open pull request, or opens the form.
+- What git prints on the host must arrive whole and as UTF-8 (`git`
+  refuses otherwise), and only git's final newline is taken off, so the
+  branch named to `gh` is the one pushed. The form says when the host's
+  uncommitted files could not be counted, rather than show none.
+- A host out of reach, or no herdr-core, is said as such (also by Open
+  Repo in Browser), not as "no origin".
+- Jujutsu is not offered: a host folder is taken as Git.
+- Still local-only: **Check Out Pull Request for Review…** (`pr.review`;
+  it makes a worktree on this Mac), the Session panel (so the PR panel,
+  its watch options and the PR detail it asks for are not shown for a
+  host folder), PR Review's "checked out here" matching (`local_repos`
+  lists local worktrees only: PR Review reads files and runs language
+  servers on that checkout), so the review-comment monitor cannot be
+  turned on for a host folder, and with it the `tempest-pr` channel for
+  host Claude tabs: that needs `pr-channel.sock` reachable from the host
+  (an ssh `-R` stream-local forward, as `agent_forwards` keeps for the
+  SSH agent). Auto-archive of a merged pull request's worktree finds no
+  local worktree for a host folder and ends the watch without archiving.
 
 ## Host helpers: where they come from and where they go
 
@@ -690,7 +747,8 @@ loop --session tempest3-smoke-far`, write a `hosts.json` naming a folder on
 ## Not built
 
 From the design agreed for tempest2's `ssh-remotes` workspace (its
-`AI_DOCS/ssh-hosts.md`): jj view, pull requests for host folders, moving a session
+`AI_DOCS/ssh-hosts.md`): jj view, the pull-request pieces listed under
+"Pull requests for a host folder", moving a session
 host → Mac or host → host, detecting a dev server's port automatically from
 terminal output, history and AI Context for host sessions.
 
@@ -700,6 +758,8 @@ a host, and From Issue, From PR and Scheduled Work make worktrees on this
 Mac only; `.worktreeinclude`
 and archive scripts are not run on a host; titles, hiding and the Worktree
 Manager do not cover host worktrees; Jujutsu repositories are not placed.
-Fan-out contestants on hosts cannot open a pull request from Agent Runs,
+Fan-out contestants on hosts cannot open a pull request from Agent Runs
+(the worktree identity that guards it is checked on local paths only;
+selecting the host folder and using Create Pull Request works),
 are left out of the side-by-side file compare, and are not archived (no
 archive script, no archive lock) but deleted.

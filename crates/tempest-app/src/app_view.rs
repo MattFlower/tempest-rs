@@ -1868,6 +1868,11 @@ impl AppView {
             // Review rather than toggling it.
             "pr-dashboard" => self.set_pr_review_open(true, window, cx),
             "view-pr-in-browser" => self.view_pr_in_browser(window, cx),
+            // In a host folder there is no Session panel to push from, so
+            // Create pushes to the pull request it has, if it has one.
+            "pr.create" if self.selected_host().is_some() => {
+                self.open_or_update_pr(false, window, cx)
+            }
             "pr.create" => self.open_pr_dialog(false, window, cx),
             "pr.link" => self.open_link_pr(window, cx),
             "pr.review" => self.open_review_pr(window, cx),

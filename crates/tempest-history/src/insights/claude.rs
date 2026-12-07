@@ -39,6 +39,9 @@ pub fn ingest(acc: &mut Accumulator, record: &Value) {
     if let Some(branch) = text("gitBranch").filter(|branch| *branch != "HEAD") {
         acc.git_branch = Some(branch.to_owned());
     }
+    if let Some(slug) = text("slug") {
+        acc.add_slug(slug);
+    }
     let timestamp = text("timestamp");
     match text("type") {
         Some("custom-title") => {

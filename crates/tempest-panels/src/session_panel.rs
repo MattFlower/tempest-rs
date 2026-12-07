@@ -21,7 +21,7 @@ use tempest_core::pr::review::{CheckState, Detail, DetailState, Mergeable};
 use tempest_core::pr::watch::Watch;
 use tempest_core::time::{now_ms, parse_iso8601};
 use tempest_history::insights::service::{AgentKind, ContextUsage, Insights, Request, Service};
-use tempest_history::insights::{ArtifactKind, ContextKey, SourceKind};
+use tempest_history::insights::{ArtifactKind, ContextKey, PlanFile, SourceKind};
 
 use tempest_ui::ai_context_view::History;
 use tempest_ui::theme;
@@ -35,6 +35,10 @@ pub enum SessionPanelEvent {
     /// Open a file this session changed in the built-in editor with its
     /// session changes marked.
     OpenChangedFile { path: String, request: Request },
+    /// Open a plan file written for this session in the Markdown viewer.
+    OpenPlanFile(String),
+    /// Open a plan file written for this session in the built-in editor.
+    OpenPlanInEditor(String),
     /// Open this address in a browser tab.
     OpenUrl(String),
     /// Open this address in the system's browser.
@@ -549,7 +553,9 @@ impl SessionPanel {
         let Some(target) = &self.target else {
             return div().into_any_element();
         };
-        let mut section = div().child(Self::section("Changes"));
+        let mut section = div()
+            .debug_selector(|| "panel-changes-section".to_owned())
+            .child(Self::section("Changes"));
         let view = cx.entity().downgrade();
         // Whether the worktree's own pull request is one more can be pushed to.
         let open_pr = target.pr_url.as_ref().is_some_and(|url| {
@@ -629,13 +635,9 @@ impl SessionPanel {
                 .child(div().flex_none().child(split)),
         );
 
-        if let Some(issue) = &target.issue {
-            section = section.child(self.render_issue_row(issue, cx));
-        }
         if let Some(review_row) = self.render_change_review_summary(now_ms(), cx) {
             section = section.child(review_row);
         }
-
         let urls = self.listed_prs(insights);
         let shown = if self.show_all_prs { urls.len() } else { urls.len().min(PRS_SHOWN) };
         for (index, url) in urls.iter().take(shown).enumerate() {
@@ -661,6 +663,112 @@ impl SessionPanel {
             );
         }
         section.into_any_element()
+    }
+
+    /// The ticket and plan files guiding this session, shown above Changes.
+    fn render_instructions(
+        &self,
+        insights: &Insights,
+        home: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let issue = self.target.as_ref().and_then(|target| target.issue.as_ref());
+        if issue.is_none() && insights.plans.is_empty() {
+            return None;
+        }
+        let mut section = div()
+            .debug_selector(|| "panel-instructions-section".to_owned())
+            .child(Self::section("Instructions"));
+        if let Some(issue) = issue {
+            section = section.child(self.render_issue_row(issue, cx));
+        }
+        for (index, plan) in insights.plans.iter().enumerate() {
+            section = section.child(self.render_plan_row(index, plan, &insights.cwd, home, cx));
+        }
+        Some(section.into_any_element())
+    }
+
+    fn render_plan_row(
+        &self,
+        index: usize,
+        plan: &PlanFile,
+        cwd: &str,
+        home: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        use gpui_kit::assets::IconName;
+        use gpui_kit::component::button::{Button, ButtonVariants as _};
+        use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+        use gpui_kit::component::{Icon, Sizable as _};
+
+        let view = cx.entity().downgrade();
+        let menu_path = plan.path.clone();
+        let more = Button::new(SharedString::from(format!("plan-menu-{index}")))
+            .ghost()
+            .xsmall()
+            .icon(IconName::Ellipsis)
+            .dropdown_menu(move |menu, _, _| {
+                let open_editor = {
+                    let (view, path) = (view.clone(), menu_path.clone());
+                    PopupMenuItem::new("Open in editor").on_click(move |_, window, cx| {
+                        let (view, path) = (view.clone(), path.clone());
+                        window.defer(cx, move |_, cx| {
+                            let _ = view.update(cx, |_, cx| {
+                                cx.emit(SessionPanelEvent::OpenPlanInEditor(path))
+                            });
+                        });
+                    })
+                };
+                let copy = {
+                    let path = menu_path.clone();
+                    PopupMenuItem::new("Copy path").on_click(move |_, _, cx| {
+                        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(path.clone()))
+                    })
+                };
+                menu.item(open_editor).item(copy)
+            });
+
+        let shown_path = display_path(&plan.path, cwd, home);
+        let subtitle = if shown_path == plan.title { "Plan".to_owned() } else { shown_path };
+        let open_path = plan.path.clone();
+        div()
+            .id(SharedString::from(format!("panel-plan:{}", plan.path)))
+            .debug_selector(move || format!("panel-plan-{index}"))
+            .mx_1()
+            .px_2()
+            .py_1()
+            .flex()
+            .items_start()
+            .gap_2()
+            .rounded_sm()
+            .text_size(px(12.))
+            .cursor_pointer()
+            .hover(|style| style.bg(theme::surface0()))
+            .on_click(cx.listener(move |_, _, _, cx| {
+                cx.emit(SessionPanelEvent::OpenPlanFile(open_path.clone()))
+            }))
+            .child(
+                div().pt(px(2.)).flex_none().child(
+                    Icon::new(IconName::BookOpen).with_size(px(14.)).text_color(theme::blue()),
+                ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(div().truncate().child(plan.title.clone()))
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(11.))
+                            .text_color(theme::overlay())
+                            .child(subtitle),
+                    ),
+            )
+            .child(div().flex_none().child(more))
+            .into_any_element()
     }
 
     fn render_issue_row(
@@ -1201,6 +1309,9 @@ impl SessionPanel {
         // The context window is an agent's.
         if insights.agent_kind.is_some() {
             body = body.child(self.render_context(insights, cx));
+        }
+        if let Some(instructions) = self.render_instructions(insights, &home, cx) {
+            body = body.child(instructions);
         }
         body = body.child(self.render_changes(insights, cx));
         let folded = |title: &str| self.folded.contains(title);
@@ -2063,5 +2174,121 @@ mod tests {
         cx.run_until_parked();
         assert!(cx.debug_bounds("panel-context-body").is_none());
         assert!(cx.debug_bounds("panel-section-Context-summary").is_some());
+    }
+
+    #[gpui_kit::test]
+    fn instructions_section_shows_issue_and_plans_above_changes(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::Modifiers;
+
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let service = Service::new(
+            dir.path().join("claude"),
+            dir.path().join("codex"),
+            dir.path().join("brain"),
+        );
+        let (panel, cx) = cx.add_window_view(|_, cx| {
+            SessionPanel::new(
+                History::default(),
+                Arc::new(Mutex::new(service)),
+                Paths::new(dir.path().join("data")),
+                cx,
+            )
+        });
+        let base_target = Target {
+            request: Request {
+                workspace_path: dir.path().to_string_lossy().into_owned(),
+                agent_kind: Some(AgentKind::Claude),
+                session_id: Some("sess-inst".into()),
+            },
+            label: "Claude".into(),
+            pr_url: None,
+            issue: None,
+            branch: Some("mattflower/tem-17".into()),
+            diff: None,
+            statuses: Default::default(),
+            watches: Default::default(),
+            browser_urls: Vec::new(),
+        };
+        panel.update(cx, |panel, cx| panel.set_target(Some(base_target.clone()), cx));
+        cx.run_until_parked();
+
+        // With neither a ticket nor plan files, Instructions is hidden while Changes is shown.
+        assert!(cx.debug_bounds("panel-instructions-section").is_none());
+        assert!(cx.debug_bounds("panel-changes-section").is_some());
+
+        let linear_issue = tempest_core::issue::LinkedIssue {
+            source: tempest_core::issue::IssueSource::Linear,
+            number: 17,
+            title: "Linear issue in \"Changes\" section".into(),
+            url: "https://linear.app/tempest-rs/issue/TEM-17".into(),
+            repo_slug: None,
+            identifier: Some("TEM-17".into()),
+        };
+        let mut with_issue = base_target.clone();
+        with_issue.issue = Some(linear_issue.clone());
+        panel.update(cx, |panel, cx| panel.set_target(Some(with_issue), cx));
+        cx.run_until_parked();
+
+        let plan_a = dir.path().join("docs/plans/tem-17.md").to_string_lossy().into_owned();
+        let plan_b = dir.path().join("claude/plans/quiet-river.md").to_string_lossy().into_owned();
+        panel.update(cx, |panel, cx| {
+            panel.insights.as_mut().expect("insights loaded").plans = vec![
+                PlanFile {
+                    path: plan_a.clone(),
+                    title: "Instructions Section Plan".into(),
+                    last_at: Some("2026-12-07T12:00:00Z".into()),
+                },
+                PlanFile { path: plan_b.clone(), title: "quiet-river.md".into(), last_at: None },
+            ];
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        let instructions =
+            cx.debug_bounds("panel-instructions-section").expect("Instructions section is drawn");
+        let changes = cx.debug_bounds("panel-changes-section").expect("Changes section is drawn");
+        let changes_summary =
+            cx.debug_bounds("panel-changes-summary").expect("Changes summary is drawn");
+        let issue_bounds = cx.debug_bounds("panel-linked-issue").expect("issue row is drawn");
+        let plan0_bounds = cx.debug_bounds("panel-plan-0").expect("first plan row is drawn");
+        let plan1_bounds = cx.debug_bounds("panel-plan-1").expect("second plan row is drawn");
+
+        // Instructions sits above Changes, with the ticket and plan links above Changes' summary.
+        assert!(instructions.bottom() <= changes.origin.y);
+        assert!(issue_bounds.origin.y < changes_summary.origin.y);
+        assert!(plan0_bounds.origin.y < changes_summary.origin.y);
+        assert!(plan1_bounds.origin.y < changes_summary.origin.y);
+
+        let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = events.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&panel, move |_, event: &SessionPanelEvent, _| match event {
+                SessionPanelEvent::OpenUrl(url) => seen.borrow_mut().push(("url", url.clone())),
+                SessionPanelEvent::OpenPlanFile(path) => {
+                    seen.borrow_mut().push(("plan", path.clone()))
+                }
+                _ => {}
+            })
+            .detach();
+        });
+        cx.simulate_click(issue_bounds.center(), Modifiers::default());
+        cx.simulate_click(plan0_bounds.center(), Modifiers::default());
+        cx.simulate_click(plan1_bounds.center(), Modifiers::default());
+        assert_eq!(
+            *events.borrow(),
+            [("url", linear_issue.url), ("plan", plan_a), ("plan", plan_b)]
+        );
+
+        // With no ticket, plan files alone still show Instructions above Changes.
+        panel.update(cx, |panel, cx| panel.set_target(Some(base_target), cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("panel-linked-issue").is_none());
+        let instructions = cx
+            .debug_bounds("panel-instructions-section")
+            .expect("Instructions stays shown for plans");
+        let changes = cx.debug_bounds("panel-changes-section").expect("Changes is drawn");
+        assert!(instructions.bottom() <= changes.origin.y);
+        assert!(cx.debug_bounds("panel-plan-0").is_some());
     }
 }

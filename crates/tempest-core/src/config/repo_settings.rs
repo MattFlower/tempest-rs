@@ -73,6 +73,9 @@ pub struct LinearRepoConfig {
     /// Agent to launch for automatically picked-up tickets (`None` uses Tempest's default agent).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<AgentKind>,
+    /// Ask the agent to push its branch and open a pull request once its work is complete.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_pr: Option<bool>,
     /// Extra instructions appended to the prompt of automatically picked-up tickets.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra_prompt: Option<String>,
@@ -139,6 +142,10 @@ impl LinearRepoConfig {
         self.move_to_done != Some(false)
     }
 
+    pub fn should_request_pr(&self) -> bool {
+        self.request_pr == Some(true)
+    }
+
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
     }
@@ -156,6 +163,9 @@ impl LinearRepoConfig {
         self.max_concurrent = self.max_concurrent.map(|n| n.clamp(1, Self::MAX_CONCURRENT_CAP));
         if self.auto_pickup == Some(false) {
             self.auto_pickup = None;
+        }
+        if self.request_pr == Some(false) {
+            self.request_pr = None;
         }
         if self.move_to_in_progress == Some(true) {
             self.move_to_in_progress = None;
@@ -451,6 +461,7 @@ mod tests {
     fn linear_repo_config_round_trips_defaults_and_validation() {
         let defaults = LinearRepoConfig::default();
         assert!(!defaults.is_auto_pickup_enabled());
+        assert!(!defaults.should_request_pr());
         assert_eq!(defaults.effective_max_concurrent(), 1);
         assert_eq!(defaults.effective_available_status(), "Todo");
         assert_eq!(defaults.effective_in_progress_status(), "In Progress");
@@ -485,6 +496,7 @@ mod tests {
             move_to_done: Some(false),
             scope: Some(LinearTicketScope::UnassignedOrMine),
             agent: Some(AgentKind::Codex),
+            request_pr: Some(true),
             extra_prompt: Some(" Run tests ".into()),
         }
         .normalized()
@@ -494,6 +506,20 @@ mod tests {
         assert_eq!(normalized.max_concurrent, Some(LinearRepoConfig::MAX_CONCURRENT_CAP));
         assert_eq!(normalized.move_to_in_progress, None);
         assert_eq!(normalized.move_to_done, Some(false));
+        assert_eq!(normalized.request_pr, Some(true));
+        assert!(normalized.should_request_pr());
+        assert_eq!(serde_json::to_value(&normalized).unwrap()["requestPr"], true);
+
+        let pr_off = LinearRepoConfig {
+            auto_pickup: Some(true),
+            request_pr: Some(false),
+            ..Default::default()
+        }
+        .normalized()
+        .unwrap();
+        assert_eq!(pr_off.request_pr, None);
+        assert!(!pr_off.should_request_pr());
+        assert!(serde_json::to_value(&pr_off).unwrap().get("requestPr").is_none());
 
         let mut target = RepoSettings::default();
         let source = RepoSettings { linear: Some(normalized.clone()), ..Default::default() };

@@ -705,6 +705,17 @@ Found by experiment with hc 0.1.22, and pinned by tests in
 - Removing a machine ends its streams and listings here and leaves the
   programs running there.
 
+## Adding a folder
+
+Add a Folder (`open_add_host_folder`) fills in the host's `$HOME` and lists,
+under the field, the folders of the folder typed so far
+(`app_view/host_folder_picker.rs`): `hosts::folder_query` splits the field
+at its last `/`, and only a change of that folder asks the machine again
+(`LIST_FOLDERS_SCRIPT` over `exec_argv`; a reply for a folder no longer
+typed is dropped). `matching_folders` filters by what follows the `/`, and
+Tab in the field runs `complete_folder` (`dialog_key` asks it before the
+modal's Tab trap). Adding still checks `test -d` on submit.
+
 ## Adding a host
 
 `machine.add` dials and checks that hc answers. It is refused with

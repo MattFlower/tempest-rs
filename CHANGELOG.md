@@ -13,6 +13,13 @@ here. `PORTING.md` has the full account of what was carried over and how.
 
 ### Added
 
+- **Add a Folder on an SSH host now shows the folders there as you type.**
+  Under the path field is a list of the folders in the one you have typed,
+  asked of the host, narrowed to those starting with what follows the last
+  `/`. Click a folder to go into it, or `..` to go up, and press Tab to
+  complete the name you are typing, as a shell does. Hidden folders appear
+  once you type a `.`.
+
 ### Fixed
 
 ### Changed

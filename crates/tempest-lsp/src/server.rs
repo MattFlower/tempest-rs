@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
@@ -63,6 +63,58 @@ pub struct SpawnConfig {
     pub env: BTreeMap<String, String>,
     /// The `PATH` to give the server, so it finds the user's toolchains.
     pub search_path: Option<String>,
+    /// True when the server runs on another machine (e.g. over SSH via
+    /// `herdr-core`). Omits the Mac's local `processId` from `initialize` so
+    /// the remote server never monitors a non-existent or unrelated PID.
+    pub remote: bool,
+}
+
+/// Lifecycle handle for a spawned language server process (local or remote).
+pub trait TransportControl: Send + Sync + 'static {
+    /// The server's process id on the machine where it runs, while alive;
+    /// `None` once exited/reaped.
+    fn pid(&self) -> Option<u32>;
+    /// Non-blocking check for exit: `None` if still running, `Some(code)` once
+    /// exited (`code` is `None` when killed by signal or unknown).
+    fn try_wait(&self) -> Option<Option<i32>>;
+    /// Forcefully end the server process.
+    fn kill(&self);
+}
+
+/// Live stdio pipes and lifecycle control for a started language server.
+pub struct SpawnedTransport {
+    pub stdin: Box<dyn Write + Send>,
+    pub stdout: Box<dyn Read + Send>,
+    pub stderr: Option<Box<dyn Read + Send>>,
+    pub control: Arc<dyn TransportControl>,
+}
+
+struct LocalControl {
+    child: Mutex<Option<Child>>,
+}
+
+impl TransportControl for LocalControl {
+    fn pid(&self) -> Option<u32> {
+        self.child.lock().unwrap().as_ref().map(Child::id)
+    }
+
+    fn try_wait(&self) -> Option<Option<i32>> {
+        let mut child = self.child.lock().unwrap();
+        match child.as_mut().map(Child::try_wait) {
+            Some(Ok(None)) => None,
+            Some(Ok(Some(status))) => {
+                child.take();
+                Some(status.code())
+            }
+            Some(Err(_)) | None => Some(None),
+        }
+    }
+
+    fn kill(&self) {
+        if let Some(child) = self.child.lock().unwrap().as_mut() {
+            let _ = child.kill();
+        }
+    }
 }
 
 /// What a server tells its owner. Called on the server's reader threads,
@@ -118,7 +170,7 @@ struct Inner {
     /// Messages on their way to the server. A thread of their own writes
     /// them, so that a server that has stopped reading stalls no one.
     outbox: Mutex<Option<mpsc::SyncSender<Vec<u8>>>>,
-    child: Mutex<Option<Child>>,
+    control: Arc<dyn TransportControl>,
     next_id: AtomicI64,
     pending: Mutex<HashMap<i64, mpsc::Sender<Answer>>>,
     capabilities: Mutex<Option<Value>>,
@@ -197,9 +249,7 @@ impl Inner {
                     };
                     inner.append_log(&reason);
                     inner.set_status(Status::Error, Some(reason));
-                    if let Some(child) = inner.child.lock().unwrap().as_mut() {
-                        let _ = child.kill();
-                    }
+                    inner.control.kill();
                 });
                 Err(RequestError::NotRunning(why))
             }
@@ -346,14 +396,12 @@ pub fn kill_all() {
     let mut live = live().lock().unwrap();
     for inner in live.drain(..).filter_map(|inner| inner.upgrade()) {
         *inner.status.lock().unwrap() = Status::Stopped;
-        if let Some(child) = inner.child.lock().unwrap().as_mut() {
-            let _ = child.kill();
-        }
+        inner.control.kill();
     }
 }
 
 /// Write each message to the server as it comes, until either end goes.
-fn write_messages(mut pipe: ChildStdin, messages: mpsc::Receiver<Vec<u8>>) {
+fn write_messages(mut pipe: Box<dyn Write + Send>, messages: mpsc::Receiver<Vec<u8>>) {
     for message in messages {
         if pipe.write_all(&message).and_then(|()| pipe.flush()).is_err() {
             break;
@@ -362,8 +410,8 @@ fn write_messages(mut pipe: ChildStdin, messages: mpsc::Receiver<Vec<u8>>) {
 }
 
 impl ServerProcess {
-    /// Spawn the server and run the `initialize` handshake. Returns once the
-    /// server is ready for documents.
+    /// Spawn the server locally and run the `initialize` handshake. Returns
+    /// once the server is ready for documents.
     pub fn start(config: SpawnConfig, events: Box<dyn Events>) -> Result<ServerProcess, String> {
         let name = config.name.clone();
         let fail = |events: &dyn Events, message: String| {
@@ -389,18 +437,51 @@ impl ServerProcess {
             Ok(child) => child,
             Err(error) => return fail(events.as_ref(), format!("Failed to spawn {name}: {error}")),
         };
-        let (stdin, stdout, stderr) =
-            (child.stdin.take(), child.stdout.take(), child.stderr.take());
-        let outbox = stdin.map(|pipe| {
+        let (Some(stdin), Some(stdout), stderr) =
+            (child.stdin.take(), child.stdout.take(), child.stderr.take())
+        else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return fail(events.as_ref(), format!("Failed to spawn {name}: stdio not piped"));
+        };
+        let transport = SpawnedTransport {
+            stdin: Box::new(stdin),
+            stdout: Box::new(stdout),
+            stderr: stderr.map(|s| Box::new(s) as Box<dyn Read + Send>),
+            control: Arc::new(LocalControl { child: Mutex::new(Some(child)) }),
+        };
+        Self::start_with_transport_already_starting(config, transport, events)
+    }
+
+    /// Run the `initialize` handshake over an already-spawned transport (such
+    /// as a remote language server bridged over `herdr-core`). Returns once
+    /// the server is ready for documents.
+    pub fn start_with_transport(
+        config: SpawnConfig,
+        transport: SpawnedTransport,
+        events: Box<dyn Events>,
+    ) -> Result<ServerProcess, String> {
+        events.status(Status::Starting, None);
+        Self::start_with_transport_already_starting(config, transport, events)
+    }
+
+    fn start_with_transport_already_starting(
+        config: SpawnConfig,
+        transport: SpawnedTransport,
+        events: Box<dyn Events>,
+    ) -> Result<ServerProcess, String> {
+        let name = config.name.clone();
+        let SpawnedTransport { stdin, mut stdout, stderr, control } = transport;
+        let outbox = {
             let (outbox, messages) = mpsc::sync_channel::<Vec<u8>>(OUTBOX_LIMIT);
-            std::thread::spawn(move || write_messages(pipe, messages));
-            outbox
-        });
+            std::thread::spawn(move || write_messages(stdin, messages));
+            Some(outbox)
+        };
         let inner = Arc::new_cyclic(|this| Inner {
             name: name.clone(),
             events,
             outbox: Mutex::new(outbox),
-            child: Mutex::new(Some(child)),
+            control,
             next_id: AtomicI64::new(1),
             pending: Mutex::new(HashMap::new()),
             capabilities: Mutex::new(None),
@@ -423,7 +504,7 @@ impl ServerProcess {
                 }
             });
         }
-        if let Some(mut stdout) = stdout {
+        {
             let inner = inner.clone();
             std::thread::spawn(move || {
                 let mut decoder = Decoder::new();
@@ -446,17 +527,10 @@ impl ServerProcess {
                 // it where `kill` can reach it for as long as that takes: a
                 // server may close its output and stay.
                 let code = loop {
-                    let mut child = inner.child.lock().unwrap();
-                    match child.as_mut().map(Child::try_wait) {
-                        Some(Ok(None)) => {}
-                        Some(Ok(Some(status))) => {
-                            child.take();
-                            break status.code();
-                        }
-                        Some(Err(_)) | None => break None,
+                    match inner.control.try_wait() {
+                        Some(code) => break code,
+                        None => std::thread::sleep(Duration::from_millis(50)),
                     }
-                    drop(child);
-                    std::thread::sleep(Duration::from_millis(50));
                 };
                 live().lock().unwrap().retain(|other| {
                     other.upgrade().is_some_and(|other| !Arc::ptr_eq(&other, &inner))
@@ -466,8 +540,9 @@ impl ServerProcess {
         }
 
         let server = ServerProcess { inner };
+        let process_id = if config.remote { Value::Null } else { json!(std::process::id()) };
         let initialize = json!({
-            "processId": std::process::id(),
+            "processId": process_id,
             "clientInfo": { "name": "tempest", "version": "1.0" },
             "locale": "en",
             "rootUri": config.root_uri,
@@ -509,7 +584,7 @@ impl ServerProcess {
     /// The server's process id while its process is running: `None` once
     /// it has been reaped, when the number may already belong to another.
     pub fn pid(&self) -> Option<u32> {
-        self.inner.child.lock().unwrap().as_ref().map(Child::id)
+        self.inner.control.pid()
     }
 
     /// What the server said it can do, from its answer to `initialize`.
@@ -567,9 +642,7 @@ impl ServerProcess {
     }
 
     fn kill(&self) {
-        if let Some(child) = self.inner.child.lock().unwrap().as_mut() {
-            let _ = child.kill();
-        }
+        self.inner.control.kill();
     }
 
     /// Shut the server down as the protocol asks: `shutdown`, then `exit`.
@@ -587,10 +660,7 @@ impl ServerProcess {
         self.inner.set_status(Status::Stopped, None);
         let _ = self.call("shutdown", Value::Null, Duration::from_millis(1500));
         self.notify("exit", Value::Null);
-        let gone = || {
-            let mut child = self.inner.child.lock().unwrap();
-            !matches!(child.as_mut().map(Child::try_wait), Some(Ok(None)))
-        };
+        let gone = || self.inner.control.try_wait().is_some();
         for _ in 0..10 {
             if gone() {
                 return;

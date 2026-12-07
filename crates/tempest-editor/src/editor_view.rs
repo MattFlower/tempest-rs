@@ -311,7 +311,9 @@ impl FileStore {
     fn canonical(&self) -> Option<PathBuf> {
         match self {
             FileStore::Local(path) => canonicalize_or_ancestor(path),
-            FileStore::Remote { .. } => None,
+            FileStore::Remote { host, remote_path } => {
+                host.canonicalize_path(remote_path).map(PathBuf::from)
+            }
         }
     }
 
@@ -826,6 +828,7 @@ impl EditorView {
         remote_path: String,
         line: Option<u32>,
         view_state: Option<EditorViewState>,
+        lsp: Option<LspContext>,
         format: Option<FormatSettings>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -836,7 +839,7 @@ impl EditorView {
             store,
             line,
             view_state,
-            None,
+            lsp,
             format,
             None,
             window,
@@ -1228,13 +1231,25 @@ impl EditorView {
                 }
                 // A definition or import link in another file opens that file;
                 // one in this file is left to the editor, which jumps to it.
+                let remote_machine = self.store.remote_machine().map(str::to_owned);
                 lsp.show_document = Some(Rc::new(move |params, _, cx| {
                     let uri = params.uri.as_str();
                     if uri == own_uri {
                         return false;
                     }
-                    let Some(path) = uri_path(uri) else {
+                    let Some(raw_path) = uri_path(uri) else {
                         return false;
+                    };
+                    let path = match &remote_machine {
+                        Some(machine) => {
+                            let Some(host_path) =
+                                tempest_core::hosts::host_path(machine, &raw_path)
+                            else {
+                                return false;
+                            };
+                            host_path
+                        }
+                        None => raw_path,
                     };
                     let is_import = params.selection == Some(lsp_types::Range::default())
                         && show_import_uri.borrow().as_deref() == Some(uri);
@@ -1954,6 +1969,7 @@ impl EditorView {
     fn prepared(
         text: String,
         path: &Path,
+        store: &FileStore,
         settings: Option<&FormatSettings>,
         lsp: Option<&LspFormat>,
         on_save: bool,
@@ -1963,14 +1979,64 @@ impl EditorView {
         };
         let file = path.to_string_lossy();
         let language = infer_language(&file);
-        let worktree = Path::new(&settings.worktree_path);
-        let resolved = formatters::resolve_for_file(
-            &settings.config,
-            settings.repo.as_ref(),
-            language,
-            path,
-            Some(worktree),
-        );
+        let remote_env = match store {
+            FileStore::Remote { host, remote_path } => {
+                let remote_worktree = tempest_core::hosts::parse_host_path(&settings.worktree_path)
+                    .map(|(_, wt)| wt)
+                    .unwrap_or_else(|| {
+                        Path::new(remote_path).parent().and_then(Path::to_str).unwrap_or("/")
+                    });
+                match host.probe_format_env(remote_path, remote_worktree, language, None) {
+                    Ok(env) => Some((remote_path.as_str(), remote_worktree, env)),
+                    Err(error) => {
+                        if on_save {
+                            let resolved = formatters::resolve_formatting(
+                                &settings.config,
+                                settings.repo.as_ref(),
+                                language,
+                            );
+                            let tidied = formatters::tidy_whitespace(
+                                &text,
+                                resolved.trim_trailing_whitespace,
+                                resolved.insert_final_newline,
+                            );
+                            let hunks = if tidied != text {
+                                diff_hunks(&text, &tidied)
+                            } else {
+                                Vec::new()
+                            };
+                            let note = resolved.format_on_save.then_some(error);
+                            return (tidied, hunks, note);
+                        }
+                        return (text, Vec::new(), Some(error));
+                    }
+                }
+            }
+            FileStore::Local(_) => None,
+        };
+        let (resolved, style) = match &remote_env {
+            Some((remote_path, remote_worktree, env)) => {
+                let style = env.editorconfig(remote_path, remote_worktree);
+                let resolved = formatters::resolve_with_editorconfig(
+                    &settings.config,
+                    settings.repo.as_ref(),
+                    language,
+                    style,
+                );
+                (resolved, style)
+            }
+            None => {
+                let worktree = Path::new(&settings.worktree_path);
+                let style = editorconfig::resolve(path, Some(worktree));
+                let resolved = formatters::resolve_with_editorconfig(
+                    &settings.config,
+                    settings.repo.as_ref(),
+                    language,
+                    style,
+                );
+                (resolved, style)
+            }
+        };
         let before = text.clone();
         let mut text = text;
         if on_save {
@@ -1984,10 +2050,13 @@ impl EditorView {
                 return (text, hunks, None);
             }
         }
-        let style = editorconfig::resolve(path, Some(worktree));
+        let (ctx_file, ctx_worktree) = match &remote_env {
+            Some((remote_path, remote_worktree, _)) => (*remote_path, Some(*remote_worktree)),
+            None => (file.as_ref(), Some(settings.worktree_path.as_str())),
+        };
         let context = FormatContext {
-            file_path: &file,
-            worktree_path: Some(&settings.worktree_path),
+            file_path: ctx_file,
+            worktree_path: ctx_worktree,
             language_id: language,
             content: &text,
             tab_size: style.indent_size.or(style.tab_width).unwrap_or(4),
@@ -2037,12 +2106,22 @@ impl EditorView {
             }
             return by_server(text.clone());
         }
-        let search_path = PathResolver::default().search_path().to_owned();
-        let outcome = Formatters::new(search_path).format(
-            &context,
-            resolved.forced_provider.as_deref(),
-            timeout,
-        );
+        let outcome = match &remote_env {
+            Some((_, _, env)) => formatters::format_with_host(
+                env,
+                &context,
+                resolved.forced_provider.as_deref(),
+                timeout,
+            ),
+            None => {
+                let search_path = PathResolver::default().search_path().to_owned();
+                Formatters::new(search_path).format(
+                    &context,
+                    resolved.forced_provider.as_deref(),
+                    timeout,
+                )
+            }
+        };
         let fallback_hunks =
             |out: &str| if out != before { diff_hunks(&before, out) } else { Vec::new() };
         match outcome.result {
@@ -2140,26 +2219,14 @@ impl EditorView {
             let (text, note, written) = cx
                 .background_executor()
                 .spawn(async move {
-                    let (text, note) = if store.is_remote() {
-                        // On a host, apply in-memory whitespace save actions
-                        // only; local external formatters cannot run there.
-                        let text = match settings
-                            .as_ref()
-                            .and_then(|s| s.config.editor_save_actions.as_ref())
-                        {
-                            Some(actions) => formatters::tidy_whitespace(
-                                &original,
-                                actions.trim_trailing_whitespace == Some(true),
-                                actions.insert_final_newline == Some(true),
-                            ),
-                            None => original,
-                        };
-                        (text, None)
-                    } else {
-                        let (text, _, note) =
-                            Self::prepared(original, &path, settings.as_ref(), lsp.as_ref(), true);
-                        (text, note)
-                    };
+                    let (text, _, note) = Self::prepared(
+                        original,
+                        &path,
+                        &store,
+                        settings.as_ref(),
+                        lsp.as_ref(),
+                        true,
+                    );
                     // Resolve local worktree guards off-thread (canonicalizing
                     // `path` and any actively-deleting local worktree roots)
                     // so saves always wait for full guard resolution and hold
@@ -2307,18 +2374,13 @@ impl EditorView {
     /// Format the text with the project's formatter, without saving.
     /// Applied as one undoable step, preserving the live cursor/selection.
     pub fn format_document(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.store.is_remote() {
-            self.notice =
-                Some("Formatting is not available for files on another machine.".to_owned());
-            cx.notify();
-            return;
-        }
         let Content::Ready(state) = &self.content else {
             return;
         };
         let original = state.read(cx).value().to_string();
         let revision = self.current_revision();
         let path = self.path.clone();
+        let store = self.store.clone();
         let settings = self.format.clone();
         let lsp = self
             .sync
@@ -2329,7 +2391,7 @@ impl EditorView {
             let (text, hunks, note) = cx
                 .background_executor()
                 .spawn(async move {
-                    Self::prepared(original, &path, settings.as_ref(), lsp.as_ref(), false)
+                    Self::prepared(original, &path, &store, settings.as_ref(), lsp.as_ref(), false)
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
@@ -2355,20 +2417,45 @@ impl EditorView {
         text: String,
         ranges: &[Range<usize>],
         path: &Path,
+        store: &FileStore,
         settings: Option<&FormatSettings>,
         lsp: Option<&LspFormat>,
         quiet: bool,
     ) -> (String, Vec<Vec<EditHunk>>, Option<String>) {
         let file = path.to_string_lossy();
         let language = infer_language(&file);
-        let worktree = settings.map(|s| Path::new(&s.worktree_path));
+        let remote_env = match store {
+            FileStore::Remote { host, remote_path } => {
+                let remote_worktree = settings
+                    .and_then(|s| tempest_core::hosts::parse_host_path(&s.worktree_path))
+                    .map(|(_, wt)| wt)
+                    .unwrap_or_else(|| {
+                        Path::new(remote_path).parent().and_then(Path::to_str).unwrap_or("/")
+                    });
+                match host.probe_format_env(remote_path, remote_worktree, language, None) {
+                    Ok(env) => Some((remote_path.as_str(), remote_worktree, env)),
+                    Err(err) => {
+                        return (text, Vec::new(), (!quiet).then_some(err));
+                    }
+                }
+            }
+            FileStore::Local(_) => None,
+        };
+        let style = match &remote_env {
+            Some((remote_path, remote_worktree, env)) => {
+                env.editorconfig(remote_path, remote_worktree)
+            }
+            None => {
+                let worktree = settings.map(|s| Path::new(&s.worktree_path));
+                editorconfig::resolve(path, worktree)
+            }
+        };
         let resolved = match settings {
             Some(s) => {
-                formatters::resolve_for_file(&s.config, s.repo.as_ref(), language, path, worktree)
+                formatters::resolve_with_editorconfig(&s.config, s.repo.as_ref(), language, style)
             }
             None => formatters::ResolvedFormatting::default(),
         };
-        let style = editorconfig::resolve(path, worktree);
         let tab_size = style.indent_size.or(style.tab_width).unwrap_or(4);
         let insert_spaces = style.indent_style != Some(editorconfig::IndentStyle::Tab);
         let timeout = if quiet { resolved.timeout } else { FORMAT_TIMEOUT };
@@ -2418,16 +2505,28 @@ impl EditorView {
                 else {
                     return error(format!("Configured formatter '{id}' is not registered."));
                 };
+                let (ctx_file, ctx_worktree) = match &remote_env {
+                    Some((remote_path, remote_worktree, _)) => {
+                        (*remote_path, Some(*remote_worktree))
+                    }
+                    None => (file.as_ref(), settings.map(|s| s.worktree_path.as_str())),
+                };
                 let context = FormatContext {
-                    file_path: &file,
-                    worktree_path: settings.map(|s| s.worktree_path.as_str()),
+                    file_path: ctx_file,
+                    worktree_path: ctx_worktree,
                     language_id: language,
                     content: &text,
                     tab_size,
                     insert_spaces,
                 };
-                let search_path = PathResolver::default().search_path().to_owned();
-                if !Formatters::new(search_path).applies(provider, &context) {
+                let applies = match &remote_env {
+                    Some((_, _, env)) => formatters::applies_with_host(env, provider, &context),
+                    None => {
+                        let search_path = PathResolver::default().search_path().to_owned();
+                        Formatters::new(search_path).applies(provider, &context)
+                    }
+                };
+                if !applies {
                     return error(format!(
                         "{} doesn't apply to this {language} file. {}",
                         provider.display_name, provider.install_hint
@@ -2476,6 +2575,7 @@ impl EditorView {
         let original = state.read(cx).value().to_string();
         let revision = self.current_revision();
         let path = self.path.clone();
+        let store = self.store.clone();
         let settings = self.format.clone();
         let lsp = self
             .sync
@@ -2490,6 +2590,7 @@ impl EditorView {
                         original,
                         &ranges,
                         &path,
+                        &store,
                         settings.as_ref(),
                         lsp.as_ref(),
                         quiet,
@@ -2538,14 +2639,41 @@ impl EditorView {
             return;
         };
         let path = self.path.clone();
+        let store = self.store.clone();
         let settings = self.format.clone();
         cx.spawn_in(window, async move |this, cx| {
             let before = original.clone();
             let formatted = cx
                 .background_executor()
                 .spawn(async move {
-                    let worktree = settings.as_ref().map(|s| Path::new(&s.worktree_path));
-                    let style = editorconfig::resolve(&path, worktree);
+                    let style = match &store {
+                        FileStore::Remote { host, remote_path } => {
+                            let remote_worktree = settings
+                                .as_ref()
+                                .and_then(|s| {
+                                    tempest_core::hosts::parse_host_path(&s.worktree_path)
+                                })
+                                .map(|(_, wt)| wt)
+                                .unwrap_or_else(|| {
+                                    Path::new(remote_path)
+                                        .parent()
+                                        .and_then(Path::to_str)
+                                        .unwrap_or("/")
+                                });
+                            host.probe_format_env(
+                                remote_path,
+                                remote_worktree,
+                                infer_language(&path.to_string_lossy()),
+                                None,
+                            )
+                            .map(|env| env.editorconfig(remote_path, remote_worktree))
+                            .unwrap_or_default()
+                        }
+                        FileStore::Local(_) => {
+                            let worktree = settings.as_ref().map(|s| Path::new(&s.worktree_path));
+                            editorconfig::resolve(&path, worktree)
+                        }
+                    };
                     let tab_size = style.indent_size.or(style.tab_width).unwrap_or(4);
                     let insert_spaces = style.indent_style != Some(editorconfig::IndentStyle::Tab);
                     let timeout = settings
@@ -2732,7 +2860,9 @@ impl EditorView {
         if event.button != MouseButton::Left || !event.modifiers.platform || event.modifiers.alt {
             return;
         }
-        if !import_links::supports_import_links(&self.path.to_string_lossy()) {
+        if self.store.is_remote()
+            || !import_links::supports_import_links(&self.path.to_string_lossy())
+        {
             return;
         }
         let Content::Ready(state) = &self.content else {
@@ -2770,6 +2900,7 @@ impl EditorView {
             let Some(sync) = fallback_sync else {
                 return;
             };
+            let sync_for_path = sync.clone();
             let Ok(Some(task)) = this.update_in(cx, |this, window, cx| {
                 // Revalidate both click recency and document revision before
                 // asking LSP, so we never flush a stale buffer or jump on an old click.
@@ -2786,7 +2917,7 @@ impl EditorView {
             };
             if let Ok(links) = task.await
                 && let Some(link) = links.first()
-                && let Some(path) = uri_path(link.target_uri.as_str())
+                && let Some(path) = sync_for_path.to_app_path(link.target_uri.as_str())
             {
                 let line = link.target_selection_range.start.line + 1;
                 let _ = this.update(cx, |this, cx| {
@@ -3300,41 +3431,75 @@ mod tests {
             worktree_path: dir.path().to_string_lossy().into_owned(),
         };
 
+        let local_file = FileStore::Local(file.clone());
         // No settings: the text is written as it is.
-        let (text, _, note) = EditorView::prepared(untidy.clone(), &file, None, None, true);
+        let (text, _, note) =
+            EditorView::prepared(untidy.clone(), &file, &local_file, None, None, true);
         assert_eq!((text, note), (untidy.clone(), None));
         // Whitespace only.
-        let (text, _, note) =
-            EditorView::prepared(untidy.clone(), &file, Some(&settings(false)), None, true);
+        let (text, _, note) = EditorView::prepared(
+            untidy.clone(),
+            &file,
+            &local_file,
+            Some(&settings(false)),
+            None,
+            true,
+        );
         assert_eq!((text.as_str(), note), ("fn  a( ){ }\n", None));
         // Formatting too, where rustfmt is installed.
         let has_rustfmt = PathResolver::default().resolve("rustfmt", None).is_ok();
         if has_rustfmt {
-            let (text, _, note) =
-                EditorView::prepared(untidy.clone(), &file, Some(&settings(true)), None, true);
+            let (text, _, note) = EditorView::prepared(
+                untidy.clone(),
+                &file,
+                &local_file,
+                Some(&settings(true)),
+                None,
+                true,
+            );
             assert_eq!((text.as_str(), note), ("fn a() {}\n", None));
             // Asked for outright, a format ignores the save actions.
             let (text, _, _) = EditorView::prepared(
                 "fn  b( ){ }".into(),
                 &file,
+                &local_file,
                 Some(&settings(false)),
                 None,
                 false,
             );
             assert_eq!(text, "fn b() {}\n");
             // Code that does not parse is left alone, and the reason given.
-            let (text, _, note) =
-                EditorView::prepared("fn {".into(), &file, Some(&settings(true)), None, true);
+            let (text, _, note) = EditorView::prepared(
+                "fn {".into(),
+                &file,
+                &local_file,
+                Some(&settings(true)),
+                None,
+                true,
+            );
             assert_eq!(text, "fn {\n");
             assert!(note.unwrap().starts_with("rustfmt failed: "));
         }
         // A language with no formatter saves quietly, but says so when asked.
         let plain = dir.path().join("notes.txt");
-        let (text, _, note) =
-            EditorView::prepared("x".into(), &plain, Some(&settings(true)), None, true);
+        let local_plain = FileStore::Local(plain.clone());
+        let (text, _, note) = EditorView::prepared(
+            "x".into(),
+            &plain,
+            &local_plain,
+            Some(&settings(true)),
+            None,
+            true,
+        );
         assert_eq!((text, note), ("x\n".into(), None));
-        let (_, _, note) =
-            EditorView::prepared("x".into(), &plain, Some(&settings(true)), None, false);
+        let (_, _, note) = EditorView::prepared(
+            "x".into(),
+            &plain,
+            &local_plain,
+            Some(&settings(true)),
+            None,
+            false,
+        );
         assert_eq!(note.as_deref(), Some("No formatter available for plaintext."));
     }
 
@@ -3629,6 +3794,7 @@ mod tests {
 
         let span = 0..10;
         let spans = std::slice::from_ref(&span);
+        let local_file = FileStore::Local(file.clone());
 
         // Even with Prettier configured and installed, range formatting does
         // not fall back to whole-document Prettier.
@@ -3636,6 +3802,7 @@ mod tests {
             "const x=1;\n".into(),
             spans,
             &file,
+            &local_file,
             Some(&make_settings(None)),
             None,
             false,
@@ -3649,6 +3816,7 @@ mod tests {
             "const x=1;\n".into(),
             spans,
             &file,
+            &local_file,
             Some(&make_settings(None)),
             None,
             true,
@@ -3661,6 +3829,7 @@ mod tests {
             "const x=1;\n".into(),
             spans,
             &file,
+            &local_file,
             Some(&make_settings(Some("prettier"))),
             None,
             false,
@@ -3672,6 +3841,7 @@ mod tests {
             "const x=1;\n".into(),
             spans,
             &file,
+            &local_file,
             Some(&make_settings(Some("lsp"))),
             None,
             false,
@@ -3683,6 +3853,7 @@ mod tests {
             "const x=1;\n".into(),
             spans,
             &file,
+            &local_file,
             Some(&make_settings(Some("no-such-formatter"))),
             None,
             false,

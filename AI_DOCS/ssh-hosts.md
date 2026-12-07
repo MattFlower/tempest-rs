@@ -213,9 +213,22 @@ path form in the file tree, editor tabs, saved session state and layout
   same-second remote edits and external deletions trigger the conflict banner
   instead of clobbering or recreating the file. Failed remote loads offer a
   Retry button and re-bind cleanly if the local `herdr-core` daemon reconnects.
-  In-memory whitespace save actions run on save; local LSP, import links and
-  external formatters are skipped. Committed-content gutter change markers and
-  the baseline diff overlay fetch `HEAD:./<name>` via `git show` on the host.
+  Formatting (Format Document, Format Selection, format on save, `.editorconfig`
+  indentation and whitespace rules) probes `.editorconfig`, formatter config
+  files and candidate binaries on the host in one `machine.exec` call (`HostFs::probe_format_env`),
+  runs external formatters (`Prettier`, `Ruff`, `Black`, `clang-format`, `gofmt`,
+  `rustfmt`, `dart format`, `terraform fmt`, `shfmt`) on the host via `machine.exec`
+  with stdin piped, and falls back to the host's language server when no external
+  formatter applies. Language servers run on the host through `tempest-lsp::remote::HcRemoteHost`
+  using an ephemeral unlabeled `herdr-core` terminal running a Python 3 stdio
+  bridge (`REMOTE_LSP_BRIDGE_PYTHON`), speaking the host's own `file://` URIs
+  (never `ssh://`), omitting the Mac's local `processId`, and sampling resident
+  memory with `ps` on that host rather than locally. Managed auto-installers are
+  disabled on SSH hosts: servers are resolved from `<worktree>/node_modules/.bin`
+  (for npm recipes) and the host's login `PATH`, reporting a clear error when
+  missing. Local import links remain disabled on host folders. Committed-content
+  gutter change markers and the baseline diff overlay fetch `HEAD:./<name>` via
+  `git show` on the host.
   Terminal editors (`nvim`, `vim`, `hx`, etc.) run on the host through
   `hosts::remote_editor_command` (`login_line`); local GUI editors (`code`,
   `zed`) fall back to the built-in editor.
@@ -677,8 +690,7 @@ loop --session tempest3-smoke-far`, write a `hosts.json` naming a folder on
 ## Not built
 
 From the design agreed for tempest2's `ssh-remotes` workspace (its
-`AI_DOCS/ssh-hosts.md`): jj view, external formatters and LSP
-over the line, pull requests for host folders, moving a session
+`AI_DOCS/ssh-hosts.md`): jj view, pull requests for host folders, moving a session
 host → Mac or host → host, detecting a dev server's port automatically from
 terminal output, history and AI Context for host sessions.
 

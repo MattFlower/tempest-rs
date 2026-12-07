@@ -64,6 +64,65 @@ pub struct Provider {
     pub install_hint: &'static str,
 }
 
+impl Provider {
+    pub fn binary(&self) -> &'static str {
+        self.binary
+    }
+
+    pub fn prefer_project(&self) -> bool {
+        self.prefer_project
+    }
+}
+
+/// What a remote host probe needs to look up for a given `language_id`:
+/// - `exist_names`: config filenames whose mere existence matters
+/// - `read_names`: filenames whose head (up to 64 KiB) must be read
+/// - `binaries`: `(binary_name, prefer_project_node_modules)` candidates
+#[derive(Clone, Debug, Default)]
+pub struct HostProbeSpec {
+    pub exist_names: Vec<&'static str>,
+    pub read_names: Vec<&'static str>,
+    pub binaries: Vec<(&'static str, bool)>,
+}
+
+/// Files and binaries a remote host must probe for `language_id` (plus
+/// `.editorconfig`, always included in `read_names`).
+pub fn host_probe_spec(language_id: &str) -> HostProbeSpec {
+    let mut spec = HostProbeSpec::default();
+    spec.read_names.push(".editorconfig");
+    let push_unique = |list: &mut Vec<&'static str>, name: &'static str| {
+        if !list.contains(&name) {
+            list.push(name);
+        }
+    };
+    for provider in PROVIDERS.iter().filter(|p| p.languages.contains(&language_id)) {
+        if !spec.binaries.iter().any(|(b, _)| *b == provider.binary) {
+            spec.binaries.push((provider.binary, provider.prefer_project));
+        }
+        match provider.applies {
+            Applies::Installed => {}
+            Applies::ConfigFile(names) => {
+                for &name in names {
+                    push_unique(&mut spec.exist_names, name);
+                }
+            }
+            Applies::ConfigOrMarker(names, marked, _) => {
+                for &name in names {
+                    push_unique(&mut spec.exist_names, name);
+                }
+                push_unique(&mut spec.read_names, marked);
+            }
+            Applies::Prettier => {
+                for &name in PRETTIER_CONFIGS {
+                    push_unique(&mut spec.exist_names, name);
+                }
+                push_unique(&mut spec.read_names, "package.json");
+            }
+        }
+    }
+    spec
+}
+
 const PRETTIER_CONFIGS: &[&str] = &[
     ".prettierrc",
     ".prettierrc.json",
@@ -549,6 +608,212 @@ pub fn resolve_for_file(
     resolved
 }
 
+/// As [`resolve_for_file`], taking an already-resolved [`editorconfig::Settings`]
+/// (e.g. read from an SSH host).
+pub fn resolve_with_editorconfig(
+    config: &AppConfig,
+    repo: Option<&RepoSettings>,
+    language_id: &str,
+    from_file: editorconfig::Settings,
+) -> ResolvedFormatting {
+    let mut resolved = resolve_formatting(config, repo, language_id);
+    if let Some(flag) = from_file.trim_trailing_whitespace {
+        resolved.trim_trailing_whitespace = flag;
+    }
+    if let Some(flag) = from_file.insert_final_newline {
+        resolved.insert_final_newline = flag;
+    }
+    resolved
+}
+
+/// Result of running an external formatter process on a local or remote host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FormatterExecResult {
+    pub code: Option<i32>,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub timed_out: bool,
+    pub truncated: bool,
+}
+
+/// Host filesystem and execution backend for checking applicability and running
+/// external formatters without touching the local filesystem directly.
+pub trait FormatterHost {
+    fn find_binary(
+        &self,
+        binary: &str,
+        worktree: Option<&str>,
+        prefer_project: bool,
+    ) -> Option<String>;
+    fn is_file(&self, path: &Path) -> bool;
+    fn read_head(&self, path: &Path, max_bytes: usize) -> Option<Vec<u8>>;
+    fn run_formatter(
+        &self,
+        binary: &str,
+        args: &[String],
+        cwd: Option<&str>,
+        input: &[u8],
+        timeout: Duration,
+    ) -> Result<FormatterExecResult, String>;
+}
+
+fn find_up_with(
+    file: &Path,
+    names: &[&str],
+    worktree: Option<&Path>,
+    host: &dyn FormatterHost,
+) -> Option<PathBuf> {
+    let mut dir = file.parent();
+    while let Some(current) = dir {
+        if let Some(found) =
+            names.iter().map(|name| current.join(name)).find(|path| host.is_file(path))
+        {
+            return Some(found);
+        }
+        if worktree == Some(current) {
+            return None;
+        }
+        dir = current.parent();
+    }
+    None
+}
+
+fn find_up_with_marker_host(
+    file: &Path,
+    name: &str,
+    markers: &[&str],
+    worktree: Option<&Path>,
+    host: &dyn FormatterHost,
+) -> Option<PathBuf> {
+    let mut dir = file.parent();
+    while let Some(current) = dir {
+        let candidate = current.join(name);
+        if let Some(head) = host.read_head(&candidate, 64 * 1024) {
+            let text = String::from_utf8_lossy(&head);
+            if markers.iter().any(|marker| text.contains(marker)) {
+                return Some(candidate);
+            }
+        }
+        if worktree == Some(current) {
+            return None;
+        }
+        dir = current.parent();
+    }
+    None
+}
+
+/// Whether `provider` is installed on `host` and applies to `ctx`.
+pub fn applies_with_host(
+    host: &dyn FormatterHost,
+    provider: &Provider,
+    ctx: &FormatContext,
+) -> bool {
+    if !provider.languages.contains(&ctx.language_id)
+        || host.find_binary(provider.binary, ctx.worktree_path, provider.prefer_project).is_none()
+    {
+        return false;
+    }
+    let file = Path::new(ctx.file_path);
+    let worktree = ctx.worktree_path.map(Path::new);
+    match provider.applies {
+        Applies::Installed => true,
+        Applies::ConfigFile(names) => find_up_with(file, names, worktree, host).is_some(),
+        Applies::ConfigOrMarker(names, marked, markers) => {
+            find_up_with(file, names, worktree, host).is_some()
+                || find_up_with_marker_host(file, marked, markers, worktree, host).is_some()
+        }
+        Applies::Prettier => {
+            find_up_with(file, PRETTIER_CONFIGS, worktree, host).is_some()
+                || find_up_with(file, &["package.json"], worktree, host).is_some_and(|package| {
+                    host.read_head(&package, 64 * 1024)
+                        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                        .is_some_and(|package| package.get("prettier").is_some())
+                })
+        }
+    }
+}
+
+/// The first formatter on `host` that applies to `ctx`.
+pub fn pick_with_host(host: &dyn FormatterHost, ctx: &FormatContext) -> Option<&'static Provider> {
+    PROVIDERS.iter().find(|provider| applies_with_host(host, provider, ctx))
+}
+
+/// Run `provider` on `host` and turn its result into a [`FormatResult`].
+pub fn run_with_host(
+    host: &dyn FormatterHost,
+    provider: &Provider,
+    ctx: &FormatContext,
+    timeout: Duration,
+) -> FormatResult {
+    let name = provider.display_name;
+    let Some(binary) =
+        host.find_binary(provider.binary, ctx.worktree_path, provider.prefer_project)
+    else {
+        return FormatResult::Error(format!("{} not on PATH", provider.binary));
+    };
+    let args = Formatters::arguments(provider, ctx);
+    let result = match host.run_formatter(
+        &binary,
+        &args,
+        ctx.worktree_path,
+        ctx.content.as_bytes(),
+        timeout,
+    ) {
+        Ok(result) => result,
+        Err(error) => return FormatResult::Error(format!("{name} failed: {error}")),
+    };
+    if result.timed_out {
+        return FormatResult::Error(format!("{name} timed out"));
+    }
+    if result.truncated {
+        return FormatResult::Error(format!("{name} output exceeded the remote size limit"));
+    }
+    if result.code != Some(0) {
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        let detail = stderr.trim().lines().next().map(str::to_owned).unwrap_or_else(|| {
+            format!("exit {}", result.code.map_or("signal".to_owned(), |code| code.to_string()))
+        });
+        return FormatResult::Error(format!("{name} failed: {detail}"));
+    }
+    let Ok(stdout) = String::from_utf8(result.stdout) else {
+        return FormatResult::Error(format!("{name} returned non-UTF-8 output"));
+    };
+    if stdout == ctx.content { FormatResult::Noop } else { FormatResult::FullText(stdout) }
+}
+
+/// Format a file on `host` with the configured formatter, or the first that applies.
+pub fn format_with_host(
+    host: &dyn FormatterHost,
+    ctx: &FormatContext,
+    forced_provider: Option<&str>,
+    timeout: Duration,
+) -> Outcome {
+    let failed =
+        |message: String| Outcome { formatter: None, result: FormatResult::Error(message) };
+    let provider = match forced_provider {
+        Some(id) => {
+            let Some(provider) = PROVIDERS.iter().find(|provider| provider.id == id) else {
+                return failed(format!("Configured formatter '{id}' is not registered."));
+            };
+            if !applies_with_host(host, provider, ctx) {
+                return failed(format!(
+                    "{} doesn't apply to this {} file. {}",
+                    provider.display_name, ctx.language_id, provider.install_hint
+                ));
+            }
+            provider
+        }
+        None => match pick_with_host(host, ctx) {
+            Some(provider) => provider,
+            None => return failed(format!("No formatter available for {}.", ctx.language_id)),
+        },
+    };
+    Outcome {
+        formatter: Some(provider.display_name),
+        result: run_with_host(host, provider, ctx, timeout),
+    }
+}
+
 /// The whitespace tidying done on save: trailing spaces and tabs removed
 /// from each line, and exactly one newline at the end of a non-empty file.
 pub fn tidy_whitespace(text: &str, trim_trailing: bool, final_newline: bool) -> String {
@@ -650,7 +915,7 @@ impl Formatters {
             .collect()
     }
 
-    fn arguments(provider: &Provider, ctx: &FormatContext) -> Vec<String> {
+    pub fn arguments(provider: &Provider, ctx: &FormatContext) -> Vec<String> {
         let file = ctx.file_path;
         match provider.id {
             "prettier" => vec!["--stdin-filepath".into(), file.into()],

@@ -5,16 +5,19 @@
 //! happen on a thread of their own, and the documents opened meanwhile are
 //! replayed to it when it is ready, with whatever text they have by then.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use parking_lot::RwLock;
 use serde_json::{Value, json};
 
 use crate::documents::DocumentStore;
 use crate::install::Installer;
+use crate::memory::{self, Sample};
 use crate::recipes::{Installer as Spec, Recipe};
+use crate::remote::RemoteHost;
 use crate::server::{Events, RequestError, ServerProcess, SpawnConfig, Status};
 use crate::watched::FileChange;
 
@@ -60,6 +63,7 @@ struct Inner {
     recipes: &'static [Recipe],
     installer: Installer,
     search_path: String,
+    remote: RwLock<Option<Arc<dyn RemoteHost>>>,
     events: Box<dyn RegistryEvents>,
     servers: Mutex<BTreeMap<String, Entry>>,
     /// What was last announced for each server, so nothing is said twice.
@@ -93,9 +97,12 @@ fn state_of(id: &str, entry: &Entry) -> ServerState {
     }
 }
 
-fn first_status(recipe: &Recipe) -> Status {
-    // A server already on the machine has nothing to install.
-    if matches!(recipe.installer, Spec::System { .. }) {
+fn first_status(workspace_path: &str, recipe: &Recipe) -> Status {
+    // Servers on SSH hosts are never auto-installed, and local system servers
+    // have nothing to install either.
+    if crate::parse_host_path(workspace_path).is_some()
+        || matches!(recipe.installer, Spec::System { .. })
+    {
         Status::Starting
     } else {
         Status::Installing
@@ -192,33 +199,86 @@ impl Inner {
             });
         };
 
-        let binary = match self.installer.resolve(recipe, &|_| {}) {
-            Ok(binary) => binary,
-            Err(error) => return fail(error),
-        };
-        if !self.update(&id, generation, |entry| entry.status = Status::Starting) {
-            return;
-        }
-        let mut command = vec![binary.to_string_lossy().into_owned()];
-        command.extend(recipe.args.iter().map(|arg| arg.to_string()));
-        let folder = Path::new(&workspace_path)
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let config = SpawnConfig {
-            name: recipe.name.to_owned(),
-            command,
-            root_uri: crate::file_uri(&workspace_path),
-            workspace_folder_name: folder,
-            language_id,
-            env: BTreeMap::new(),
-            search_path: Some(self.search_path.clone()),
-        };
-        let forward = Forward { inner: self.clone(), id: id.clone(), generation };
-        let process = match ServerProcess::start(config, Box::new(forward)) {
-            Ok(process) => process,
-            Err(error) => return fail(error),
-        };
+        let process =
+            if let Some((machine, remote_workspace)) = crate::parse_host_path(&workspace_path) {
+                let Some(remote) = self.remote.read().clone() else {
+                    return fail(
+                    "Language servers on SSH hosts require herdr-core (hc), which is not running."
+                        .to_owned(),
+                );
+                };
+                let binary = match remote.resolve_binary(machine, remote_workspace, recipe) {
+                    Ok(binary) => binary,
+                    Err(error) => return fail(error),
+                };
+                if !self.update(&id, generation, |entry| entry.status = Status::Starting) {
+                    return;
+                }
+                let mut command = vec![binary];
+                command.extend(recipe.args.iter().map(|arg| arg.to_string()));
+                let folder = Path::new(remote_workspace)
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let config = SpawnConfig {
+                    name: recipe.name.to_owned(),
+                    command,
+                    root_uri: crate::file_uri(remote_workspace),
+                    workspace_folder_name: folder,
+                    language_id,
+                    env: BTreeMap::new(),
+                    search_path: None,
+                    remote: true,
+                };
+                let transport = match remote.spawn(machine, remote_workspace, &config) {
+                    Ok(transport) => transport,
+                    Err(error) => return fail(error),
+                };
+                let still_current = self
+                    .servers
+                    .lock()
+                    .unwrap()
+                    .get(&id)
+                    .is_some_and(|entry| entry.generation == generation);
+                if !still_current {
+                    transport.control.kill();
+                    return;
+                }
+                let forward = Forward { inner: self.clone(), id: id.clone(), generation };
+                match ServerProcess::start_with_transport(config, transport, Box::new(forward)) {
+                    Ok(process) => process,
+                    Err(error) => return fail(error),
+                }
+            } else {
+                let binary = match self.installer.resolve(recipe, &|_| {}) {
+                    Ok(binary) => binary,
+                    Err(error) => return fail(error),
+                };
+                if !self.update(&id, generation, |entry| entry.status = Status::Starting) {
+                    return;
+                }
+                let mut command = vec![binary.to_string_lossy().into_owned()];
+                command.extend(recipe.args.iter().map(|arg| arg.to_string()));
+                let folder = Path::new(&workspace_path)
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let config = SpawnConfig {
+                    name: recipe.name.to_owned(),
+                    command,
+                    root_uri: crate::file_uri(&workspace_path),
+                    workspace_folder_name: folder,
+                    language_id,
+                    env: BTreeMap::new(),
+                    search_path: Some(self.search_path.clone()),
+                    remote: false,
+                };
+                let forward = Forward { inner: self.clone(), id: id.clone(), generation };
+                match ServerProcess::start(config, Box::new(forward)) {
+                    Ok(process) => process,
+                    Err(error) => return fail(error),
+                }
+            };
 
         // Hand the process to the entry and tell it about every open
         // document, under one lock so no change slips between the two.
@@ -285,11 +345,24 @@ impl Registry {
             recipes,
             installer,
             search_path,
+            remote: RwLock::new(None),
             events,
             servers: Mutex::default(),
             announced: Mutex::default(),
         };
         Registry { inner: Arc::new(inner) }
+    }
+
+    /// Attach or replace the remote host backend used for `ssh://<machine>/…`
+    /// workspaces (e.g. when `herdr-core` connects or reconnects).
+    pub fn set_remote_host(&self, remote: Option<Arc<dyn RemoteHost>>) {
+        *self.inner.remote.write() = remote;
+    }
+
+    /// Builder form of [`Self::set_remote_host`].
+    pub fn with_remote_host(self, remote: Arc<dyn RemoteHost>) -> Self {
+        self.set_remote_host(Some(remote));
+        self
     }
 
     fn recipe(&self, language_id: &str) -> Option<&'static Recipe> {
@@ -351,7 +424,7 @@ impl Registry {
                     recipe,
                     process: None,
                     documents: DocumentStore::new(),
-                    status: first_status(recipe),
+                    status: first_status(workspace_path, recipe),
                     last_error: None,
                     restart_count: 0,
                     generation,
@@ -671,13 +744,60 @@ impl Registry {
         }
     }
 
-    /// The process ids of running servers, for the memory sampler.
+    /// The process ids of running local servers, for the local memory sampler.
+    /// Remote SSH host servers are excluded here so their PIDs are never
+    /// queried on the local Mac; use [`Self::sample_memory_matching`] to
+    /// sample both local and remote servers safely.
     pub fn live_pids(&self) -> Vec<(String, u32)> {
         let servers = self.inner.servers.lock().unwrap();
         servers
             .iter()
+            .filter(|(_, entry)| crate::parse_host_path(&entry.workspace_path).is_none())
             .filter_map(|(id, entry)| Some((id.clone(), entry.process.as_ref()?.pid()?)))
             .collect()
+    }
+
+    /// Running remote servers' process ids, grouped by host machine name.
+    pub fn live_remote_pids(&self) -> BTreeMap<String, Vec<(String, u32)>> {
+        let servers = self.inner.servers.lock().unwrap();
+        let mut by_machine: BTreeMap<String, Vec<(String, u32)>> = BTreeMap::new();
+        for (id, entry) in servers.iter() {
+            let Some((machine, _)) = crate::parse_host_path(&entry.workspace_path) else {
+                continue;
+            };
+            if let Some(pid) = entry.process.as_ref().and_then(ServerProcess::pid) {
+                by_machine.entry(machine.to_owned()).or_default().push((id.clone(), pid));
+            }
+        }
+        by_machine
+    }
+
+    /// Sample resident memory for all running servers whose id is in `wanted`,
+    /// querying local `ps` for local servers and each SSH host's `ps` for
+    /// remote servers.
+    pub fn sample_memory_matching(&self, wanted: &HashSet<String>) -> Vec<Sample> {
+        if wanted.is_empty() {
+            return Vec::new();
+        }
+        let local: Vec<(String, u32)> =
+            self.live_pids().into_iter().filter(|(id, _)| wanted.contains(id)).collect();
+        let mut samples = memory::sample_pids(&local);
+        let remote_groups = self.live_remote_pids();
+        if !remote_groups.is_empty() {
+            // Clone the Arc in its own statement so the RwLockReadGuard is
+            // dropped before making any blocking remote `ps` RPCs.
+            let remote = self.inner.remote.read().clone();
+            if let Some(remote) = remote {
+                for (machine, pids) in remote_groups {
+                    let matching: Vec<(String, u32)> =
+                        pids.into_iter().filter(|(id, _)| wanted.contains(id)).collect();
+                    if !matching.is_empty() {
+                        samples.extend(remote.sample_memory(&machine, &matching));
+                    }
+                }
+            }
+        }
+        samples
     }
 
     fn remove(&self, ids: Vec<String>) {
@@ -721,6 +841,54 @@ impl Registry {
         self.remove(ids);
     }
 
+    /// Stop every server running on SSH host `machine`, when the host is removed.
+    pub fn stop_machine(&self, machine: &str) {
+        let ids = self
+            .inner
+            .servers
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, entry)| {
+                crate::parse_host_path(&entry.workspace_path)
+                    .is_some_and(|(host, _)| host == machine)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        self.remove(ids);
+    }
+
+    /// Recover remote SSH host servers that entered `Status::Error` (for
+    /// example while `herdr-core` was disconnected): entries that still have
+    /// open documents are restarted so open tabs come back online, and entries
+    /// with no open documents are removed so the next `did_open` starts fresh.
+    pub fn restart_errored_remote(&self) {
+        let (to_restart, to_remove): (Vec<String>, Vec<String>) = {
+            let servers = self.inner.servers.lock().unwrap();
+            let mut restart = Vec::new();
+            let mut remove = Vec::new();
+            for (id, entry) in servers.iter() {
+                if crate::parse_host_path(&entry.workspace_path).is_none()
+                    || entry.status != Status::Error
+                {
+                    continue;
+                }
+                if entry.documents.is_empty() {
+                    remove.push(id.clone());
+                } else {
+                    restart.push(id.clone());
+                }
+            }
+            (restart, remove)
+        };
+        if !to_remove.is_empty() {
+            self.remove(to_remove);
+        }
+        for id in to_restart {
+            self.restart(&id);
+        }
+    }
+
     pub fn stop_all(&self) {
         let ids = self.inner.servers.lock().unwrap().keys().cloned().collect();
         self.remove(ids);
@@ -752,7 +920,7 @@ impl Registry {
             entry.generation = next_generation();
             entry.restart_count += 1;
             entry.last_error = None;
-            entry.status = first_status(entry.recipe);
+            entry.status = first_status(&entry.workspace_path, entry.recipe);
             (entry.process.take(), entry.generation, state_of(id, entry))
         };
         if let Some(process) = old {

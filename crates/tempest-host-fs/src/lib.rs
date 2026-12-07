@@ -1767,6 +1767,929 @@ impl HostFs {
         }
         result
     }
+
+    /// Capture the live immutable identity (`id` and `target`) of this host on
+    /// the current `HcClient`. Multi-step operations (format probe -> run, or
+    /// LSP workspace rename locate -> read -> apply -> restore) pin this once
+    /// and fail closed if the alias is disconnected, rebound, or replaced.
+    pub fn pin_identity(&self) -> Result<PinnedHostIdentity, String> {
+        let client = self.client();
+        let machines = client
+            .machines()
+            .map_err(|error| format!("Could not verify {}: {error}", self.machine))?;
+        let found = machines
+            .into_iter()
+            .find(|m| m.name == self.machine && m.is_connected() && !m.id.is_empty())
+            .ok_or_else(|| format!("Could not verify SSH host identity for {}", self.machine))?;
+        Ok(PinnedHostIdentity {
+            client,
+            machine: self.machine.clone(),
+            machine_id: found.id,
+            target: found.target,
+        })
+    }
+
+    /// Probe `.editorconfig`, formatter config files, and candidate formatter
+    /// binaries on this host in a single `machine.exec` call.
+    pub fn probe_format_env(
+        &self,
+        remote_file: &str,
+        remote_worktree: &str,
+        language_id: &str,
+        extra_path: Option<&str>,
+    ) -> Result<RemoteFormatEnv, String> {
+        let pinned = self.pin_identity()?;
+        let spec = tempest_core::formatters::host_probe_spec(language_id);
+        let exist_arg = spec.exist_names.join("\n");
+        let read_arg = spec.read_names.join("\n");
+        let bin_arg = spec
+            .binaries
+            .iter()
+            .map(|(bin, prefer)| format!("{bin}:{}", if *prefer { "1" } else { "0" }))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let extra = extra_path.unwrap_or_default();
+
+        let out = pinned
+            .exec_sh(
+                PROBE_FORMAT_ENV_SCRIPT,
+                &[remote_file, remote_worktree, extra, &exist_arg, &read_arg, &bin_arg],
+                Some(remote_worktree),
+            )
+            .map_err(|err| format!("Could not reach {} to format: {err}", self.machine))?;
+        pinned.verify()?;
+        if out.timed_out {
+            return Err(format!("Timed out checking formatters on {}", self.machine));
+        }
+        if out.truncated {
+            return Err(format!("Formatter probe output exceeded limit on {}", self.machine));
+        }
+        if !out.succeeded() {
+            let detail = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+            return Err(if detail.is_empty() {
+                format!("Could not check formatters on {}", self.machine)
+            } else {
+                format!("Could not check formatters on {}: {detail}", self.machine)
+            });
+        }
+        let mut env = RemoteFormatEnv {
+            pinned,
+            search_path: String::new(),
+            binaries: std::collections::HashMap::new(),
+            existing_files: HashSet::new(),
+            file_heads: std::collections::HashMap::new(),
+        };
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            let mut parts = line.split('\t');
+            match parts.next() {
+                Some("P") => {
+                    if let Some(b64) = parts.next()
+                        && let Some(bytes) = base64_decode(b64)
+                        && let Ok(path) = String::from_utf8(bytes)
+                    {
+                        env.search_path = path;
+                    }
+                }
+                Some("B") => {
+                    if let (Some(name_b64), Some(resolved_b64)) = (parts.next(), parts.next())
+                        && let Some(name_bytes) = base64_decode(name_b64)
+                        && let Ok(name) = String::from_utf8(name_bytes)
+                        && let Some(resolved_bytes) = base64_decode(resolved_b64)
+                        && let Ok(resolved) = String::from_utf8(resolved_bytes)
+                        && !name.is_empty()
+                        && !resolved.is_empty()
+                    {
+                        env.binaries.insert(name, resolved);
+                    }
+                }
+                Some("F") => {
+                    if let Some(b64) = parts.next()
+                        && let Some(bytes) = base64_decode(b64)
+                        && let Ok(path) = String::from_utf8(bytes)
+                    {
+                        env.existing_files.insert(std::path::PathBuf::from(path));
+                    }
+                }
+                Some("R") => {
+                    if let (Some(path_b64), Some(head_b64)) = (parts.next(), parts.next())
+                        && let Some(path_bytes) = base64_decode(path_b64)
+                        && let Ok(path) = String::from_utf8(path_bytes)
+                        && let Some(head) = base64_decode(head_b64)
+                    {
+                        let pb = std::path::PathBuf::from(path);
+                        env.existing_files.insert(pb.clone());
+                        env.file_heads.insert(pb, head);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(env)
+    }
+
+    /// Resolve a remote path's canonical realpath (or nearest canonical
+    /// ancestor + tail for a not-yet-created file) on this host.
+    pub fn canonicalize_path(&self, remote_path: &str) -> Option<String> {
+        let out = self.exec_sh(CANONICALIZE_ONE_SCRIPT, &[remote_path], None).ok()?;
+        if !out.succeeded() || out.truncated {
+            return None;
+        }
+        let text = out.text();
+        (!text.is_empty()).then_some(text)
+    }
+
+    /// Canonicalize `remote_worktree` and each existing path in `remote_paths`
+    /// in a single `machine.exec` call on this host (for workspace-edit
+    /// containment checks during LSP rename).
+    pub fn canonicalize_paths(
+        &self,
+        remote_worktree: &str,
+        remote_paths: &[String],
+    ) -> Result<(String, Vec<Option<String>>), String> {
+        self.pin_identity()?.canonicalize_paths(remote_worktree, remote_paths)
+    }
+}
+
+/// One file in a remote LSP workspace edit (rename / code action).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteWorkspaceEditFile {
+    /// Relative path inside the canonical remote worktree (no `..` or leading `/`).
+    pub rel_path: String,
+    /// Exact UTF-8 text read before the edit.
+    pub before: String,
+    /// Exact UTF-8 text to write.
+    pub after: String,
+}
+
+/// Failure from applying a remote workspace edit, with every relative path
+/// that was (or may have been) left modified on the remote host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteWorkspaceEditError {
+    pub why: String,
+    pub left_changed: Vec<String>,
+}
+
+/// Snapshot of a connected SSH machine's immutable identity (`id` + `target`)
+/// on a specific `HcClient`. Fails closed on every step if the alias is
+/// disconnected, rebound to a different machine, or replaced.
+#[derive(Clone)]
+pub struct PinnedHostIdentity {
+    client: HcClient,
+    machine: String,
+    machine_id: String,
+    target: String,
+}
+
+impl PinnedHostIdentity {
+    pub fn machine(&self) -> &str {
+        &self.machine
+    }
+
+    pub fn machine_id(&self) -> &str {
+        &self.machine_id
+    }
+
+    /// Confirm the alias on the pinned `HcClient` is still connected to the
+    /// exact same `machine_id` and `target`.
+    pub fn verify(&self) -> Result<(), String> {
+        let machines = self
+            .client
+            .machines()
+            .map_err(|error| format!("Could not verify {}: {error}", self.machine))?;
+        let still_same = machines.iter().any(|m| {
+            m.name == self.machine
+                && m.is_connected()
+                && m.id == self.machine_id
+                && m.target == self.target
+        });
+        if !still_same {
+            return Err(format!("SSH host {} changed or disconnected; aborted", self.machine));
+        }
+        Ok(())
+    }
+
+    fn exec_sh(
+        &self,
+        script: &str,
+        args: &[&str],
+        cwd: Option<&str>,
+    ) -> Result<tempest_hc::ExecOutput, HcError> {
+        let mut argv: Vec<&str> = Vec::with_capacity(4 + args.len());
+        argv.push("sh");
+        argv.push("-c");
+        argv.push(script);
+        argv.push("_tempest");
+        argv.extend_from_slice(args);
+        self.client.exec_argv(Some(&self.machine), &argv, cwd, &BTreeMap::new(), None, FS_TIMEOUT)
+    }
+
+    /// Canonicalize `remote_worktree` and each existing path in `remote_paths`
+    /// on the pinned host.
+    pub fn canonicalize_paths(
+        &self,
+        remote_worktree: &str,
+        remote_paths: &[String],
+    ) -> Result<(String, Vec<Option<String>>), String> {
+        self.verify()?;
+        let mut args: Vec<&str> = Vec::with_capacity(1 + remote_paths.len());
+        args.push(remote_worktree);
+        for p in remote_paths {
+            args.push(p.as_str());
+        }
+        let out = self
+            .exec_sh(CANONICALIZE_MANY_SCRIPT, &args, None)
+            .map_err(|err| format!("Could not verify remote paths on {}: {err}", self.machine))?;
+        self.verify()?;
+        if !out.succeeded() || out.truncated {
+            return Err("the remote worktree's folder is not there".to_owned());
+        }
+        let mut lines =
+            String::from_utf8_lossy(&out.stdout).lines().map(str::to_owned).collect::<Vec<_>>();
+        if lines.len() != 1 + remote_paths.len() {
+            return Err("Could not verify remote paths on the host".to_owned());
+        }
+        let decode_ok = |line: &str| -> Option<String> {
+            let b64 = line.strip_prefix("OK:")?;
+            let bytes = base64_decode(b64)?;
+            let text = String::from_utf8(bytes).ok()?;
+            (!text.is_empty()).then_some(text)
+        };
+        let root_line = lines.remove(0);
+        let root = decode_ok(&root_line)
+            .ok_or_else(|| "the remote worktree's folder is not there".to_owned())?;
+        let mut resolved = Vec::with_capacity(remote_paths.len());
+        for line in lines {
+            resolved.push(decode_ok(&line));
+        }
+        Ok((root, resolved))
+    }
+
+    /// Read a regular UTF-8 file strictly inside `canonical_root` on the pinned
+    /// host using `O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK`, refusing symlinks,
+    /// escapes, non-regular files, and non-UTF-8 files.
+    pub fn read_contained_text(
+        &self,
+        canonical_root: &str,
+        rel_path: &str,
+    ) -> Result<String, String> {
+        self.verify()?;
+        let cap_str = MAX_REMOTE_BYTES.to_string();
+        let argv = ["python3", "-c", CONTAINED_READ_PYTHON, canonical_root, rel_path, &cap_str];
+        let out = self
+            .client
+            .exec_argv(Some(&self.machine), &argv, None, &BTreeMap::new(), None, FS_TIMEOUT)
+            .map_err(|error| hc_error(&self.machine, error))?;
+        self.verify()?;
+        if out.timed_out {
+            return Err(format!("Timed out reading {rel_path} on {}.", self.machine));
+        }
+        match out.code {
+            Some(0) => {
+                if out.truncated || out.stdout.len() > MAX_REMOTE_BYTES {
+                    return Err(format!(
+                        "{rel_path} is too large (exceeds {} MB).",
+                        (MAX_REMOTE_BYTES / (1024 * 1024)).max(1)
+                    ));
+                }
+                String::from_utf8(out.stdout)
+                    .map_err(|_| format!("{rel_path} is not valid UTF-8 text."))
+            }
+            Some(2) => Err(format!("{rel_path} is not there.")),
+            Some(13) => Err(format!("Permission denied reading {rel_path} on {}.", self.machine)),
+            Some(18) => Err("Refusing to read through a symbolic link.".to_owned()),
+            Some(21) => Err("Cannot edit a non-regular file.".to_owned()),
+            Some(22) => Err("Path escapes the worktree.".to_owned()),
+            Some(27) => Err(format!(
+                "{rel_path} is too large (exceeds {} MB).",
+                (MAX_REMOTE_BYTES / (1024 * 1024)).max(1)
+            )),
+            Some(127) => {
+                Err(format!("python3 is required on {} for safe remote edits.", self.machine))
+            }
+            _ => {
+                let reason = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                Err(if reason.is_empty() {
+                    format!("Could not read {rel_path} on {}.", self.machine)
+                } else {
+                    reason
+                })
+            }
+        }
+    }
+
+    /// Atomically apply `files` strictly inside `canonical_root` in a single
+    /// descriptor-guarded (`O_DIRECTORY | O_NOFOLLOW`) RPC on the pinned host.
+    ///
+    /// Phase 1 validates every file is a regular, writable, non-symlink file
+    /// whose bytes match `before`. Phase 2 writes temp siblings in each held
+    /// parent `dir_fd`, preserves mode, `fsync`s, re-checks `before`, and
+    /// `os.replace`s; on any mid-batch failure it rolls back earlier writes
+    /// inside the same `root_fd`. If the RPC itself fails/times out after
+    /// dispatch, all target paths are conservatively reported in `left_changed`.
+    pub fn apply_workspace_edits(
+        &self,
+        canonical_root: &str,
+        files: &[RemoteWorkspaceEditFile],
+    ) -> Result<(), RemoteWorkspaceEditError> {
+        if files.is_empty() {
+            return Ok(());
+        }
+        if let Err(why) = self.verify() {
+            return Err(RemoteWorkspaceEditError { why, left_changed: Vec::new() });
+        }
+        let all_rels = || files.iter().map(|f| f.rel_path.clone()).collect::<Vec<_>>();
+        let payload = json!({
+            "mode": "apply",
+            "root": canonical_root,
+            "max_bytes": MAX_REMOTE_BYTES,
+            "files": files
+                .iter()
+                .map(|f| json!({
+                    "rel": f.rel_path,
+                    "expected_b64": base64_encode(f.before.as_bytes()),
+                    "target_b64": base64_encode(f.after.as_bytes()),
+                }))
+                .collect::<Vec<_>>(),
+        });
+        let stdin = serde_json::to_vec(&payload).map_err(|err| RemoteWorkspaceEditError {
+            why: format!("Could not encode remote edits: {err}"),
+            left_changed: Vec::new(),
+        })?;
+        let argv = ["python3", "-c", REMOTE_WORKSPACE_EDIT_PYTHON];
+        let out = match self.client.exec_argv(
+            Some(&self.machine),
+            &argv,
+            None,
+            &BTreeMap::new(),
+            Some(&stdin),
+            FS_TIMEOUT,
+        ) {
+            Ok(out) => out,
+            Err(err) => {
+                return Err(RemoteWorkspaceEditError {
+                    why: hc_error(&self.machine, err),
+                    left_changed: all_rels(),
+                });
+            }
+        };
+        if out.timed_out {
+            return Err(RemoteWorkspaceEditError {
+                why: format!("Timed out applying edits on {}", self.machine),
+                left_changed: all_rels(),
+            });
+        }
+        if out.code != Some(0) {
+            let detail = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+            let why = if out.code == Some(127) {
+                format!("python3 is required on {} for safe remote edits", self.machine)
+            } else if detail.is_empty() {
+                format!("Could not apply edits on {}", self.machine)
+            } else {
+                detail
+            };
+            return Err(RemoteWorkspaceEditError { why, left_changed: all_rels() });
+        }
+        let Ok(reply) = serde_json::from_slice::<Value>(&out.stdout) else {
+            return Err(RemoteWorkspaceEditError {
+                why: format!("Unexpected response applying edits on {}", self.machine),
+                left_changed: all_rels(),
+            });
+        };
+        if reply.get("ok").and_then(Value::as_bool) == Some(true) {
+            return Ok(());
+        }
+        let why = reply
+            .get("why")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("could not apply remote edits")
+            .to_owned();
+        let left_changed = reply
+            .get("left_changed")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(Value::as_str).map(str::to_owned).collect::<Vec<_>>())
+            .unwrap_or_else(all_rels);
+        Err(RemoteWorkspaceEditError { why, left_changed })
+    }
+
+    /// Descriptor-guarded rollback of previously applied remote workspace
+    /// edits (replaces each file whose bytes still match `after` back to
+    /// `before`). Returns every relative path that could not be confirmed
+    /// restored.
+    pub fn restore_workspace_edits(
+        &self,
+        canonical_root: &str,
+        files: &[RemoteWorkspaceEditFile],
+    ) -> Vec<String> {
+        if files.is_empty() {
+            return Vec::new();
+        }
+        let all_rels = || files.iter().map(|f| f.rel_path.clone()).collect::<Vec<_>>();
+        if self.verify().is_err() {
+            return all_rels();
+        }
+        let payload = json!({
+            "mode": "restore",
+            "root": canonical_root,
+            "max_bytes": MAX_REMOTE_BYTES,
+            "files": files
+                .iter()
+                .map(|f| json!({
+                    "rel": f.rel_path,
+                    "expected_b64": base64_encode(f.after.as_bytes()),
+                    "target_b64": base64_encode(f.before.as_bytes()),
+                }))
+                .collect::<Vec<_>>(),
+        });
+        let Ok(stdin) = serde_json::to_vec(&payload) else {
+            return all_rels();
+        };
+        let argv = ["python3", "-c", REMOTE_WORKSPACE_EDIT_PYTHON];
+        let Ok(out) = self.client.exec_argv(
+            Some(&self.machine),
+            &argv,
+            None,
+            &BTreeMap::new(),
+            Some(&stdin),
+            FS_TIMEOUT,
+        ) else {
+            return all_rels();
+        };
+        if out.timed_out || out.code != Some(0) {
+            return all_rels();
+        }
+        let Ok(reply) = serde_json::from_slice::<Value>(&out.stdout) else {
+            return all_rels();
+        };
+        if reply.get("ok").and_then(Value::as_bool) == Some(true) {
+            return Vec::new();
+        }
+        reply
+            .get("left_changed")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(Value::as_str).map(str::to_owned).collect::<Vec<_>>())
+            .unwrap_or_else(all_rels)
+    }
+}
+
+/// POSIX probe script that resolves the host's login `PATH`, checks candidate
+/// formatter binaries (`<worktree>/node_modules/.bin` first when requested),
+/// and walks from `dirname($1)` up to `$2` collecting config-file existence
+/// and 64 KiB heads (including `.editorconfig`, `package.json`, `pyproject.toml`).
+const PROBE_FORMAT_ENV_SCRIPT: &str = r#"
+file="$1"
+wt="${2%/}"
+[ -n "$wt" ] || wt="/"
+extra="$3"
+exist_names="$4"
+read_names="$5"
+bin_specs="$6"
+
+b64_str() {
+  printf '%s' "$1" | base64 | tr -d '\r\n'
+}
+
+cur="$PATH"
+login=$("${SHELL:-/bin/sh}" -l -c 'printf "__TEMPEST_FMT_PATH__=%s\n" "$PATH"' </dev/null 2>/dev/null | sed -n 's/^__TEMPEST_FMT_PATH__=//p' | tail -n 1)
+merged=""
+for seg in "$extra" "$login" "$cur"; do
+  [ -n "$seg" ] || continue
+  old_ifs="$IFS"
+  IFS=':'
+  for d in $seg; do
+    [ -n "$d" ] || continue
+    case ":$merged:" in
+      *":$d:"*) ;;
+      *) merged="${merged:+$merged:}$d" ;;
+    esac
+  done
+  IFS="$old_ifs"
+done
+printf 'P\t%s\n' "$(b64_str "$merged")"
+
+PATH="$merged"
+export PATH
+
+# Resolve candidate formatter binaries
+if [ -n "$bin_specs" ]; then
+  printf '%s\n' "$bin_specs" | while IFS=':' read -r bin proj; do
+    [ -n "$bin" ] || continue
+    found=""
+    if [ "$proj" = "1" ] && [ -n "$wt" ] && [ -f "$wt/node_modules/.bin/$bin" ] && [ -x "$wt/node_modules/.bin/$bin" ]; then
+      found="$wt/node_modules/.bin/$bin"
+    else
+      old_ifs="$IFS"
+      IFS=':'
+      for d in $PATH; do
+        [ -n "$d" ] || continue
+        if [ -f "$d/$bin" ] && [ -x "$d/$bin" ]; then
+          found="$d/$bin"
+          break
+        fi
+      done
+      IFS="$old_ifs"
+    fi
+    if [ -n "$found" ]; then
+      printf 'B\t%s\t%s\n' "$(b64_str "$bin")" "$(b64_str "$found")"
+    fi
+  done
+fi
+
+# Walk ancestor directories from dirname(file) up to wt (inclusive)
+dir=$(dirname -- "$file")
+while :; do
+  if [ -n "$exist_names" ]; then
+    printf '%s\n' "$exist_names" | while IFS= read -r name; do
+      [ -n "$name" ] || continue
+      cand="$dir/$name"
+      if [ -f "$cand" ]; then
+        printf 'F\t%s\n' "$(b64_str "$cand")"
+      fi
+    done
+  fi
+  if [ -n "$read_names" ]; then
+    printf '%s\n' "$read_names" | while IFS= read -r name; do
+      [ -n "$name" ] || continue
+      cand="$dir/$name"
+      if [ -f "$cand" ] && [ -r "$cand" ]; then
+        head_b64=$(dd if="$cand" bs=65536 count=1 2>/dev/null | base64 | tr -d '\r\n')
+        printf 'R\t%s\t%s\n' "$(b64_str "$cand")" "$head_b64"
+      fi
+    done
+  fi
+  if [ "$dir" = "$wt" ] || [ "$dir" = "/" ] || [ -z "$dir" ]; then
+    break
+  fi
+  parent=$(dirname -- "$dir")
+  if [ "$parent" = "$dir" ]; then
+    break
+  fi
+  dir="$parent"
+done
+"#;
+
+const CANONICALIZE_ONE_SCRIPT: &str = r#"
+target="$1"
+if command -v python3 >/dev/null 2>&1; then
+  exec python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$target"
+fi
+if [ -d "$target" ]; then
+  (cd -- "$target" 2>/dev/null && pwd -P) && exit 0
+fi
+dir=$(dirname -- "$target")
+base=$(basename -- "$target")
+if [ -d "$dir" ]; then
+  real_dir=$(cd -- "$dir" 2>/dev/null && pwd -P) || exit 1
+  if [ "$real_dir" = "/" ]; then
+    printf '/%s\n' "$base"
+  else
+    printf '%s/%s\n' "$real_dir" "$base"
+  fi
+  exit 0
+fi
+exit 1
+"#;
+
+const CANONICALIZE_MANY_SCRIPT: &str = r#"
+if command -v python3 >/dev/null 2>&1; then
+  exec python3 -c '
+import base64, os, sys
+for p in sys.argv[1:]:
+    if os.path.exists(p):
+        real = os.path.realpath(p).encode("utf-8")
+        print("OK:" + base64.b64encode(real).decode("ascii"))
+    else:
+        print("MISSING")
+' "$@"
+fi
+b64_str() {
+  printf '%s' "$1" | base64 | tr -d '\r\n'
+}
+for p in "$@"; do
+  if [ -d "$p" ]; then
+    real=$(cd -- "$p" 2>/dev/null && pwd -P) && printf 'OK:%s\n' "$(b64_str "$real")" || printf 'MISSING\n'
+  elif [ -e "$p" ]; then
+    dir=$(dirname -- "$p")
+    base=$(basename -- "$p")
+    real_dir=$(cd -- "$dir" 2>/dev/null && pwd -P) || { printf 'MISSING\n'; continue; }
+    if [ "$real_dir" = "/" ]; then
+      printf 'OK:%s\n' "$(b64_str "/$base")"
+    else
+      printf 'OK:%s\n' "$(b64_str "$real_dir/$base")"
+    fi
+  else
+    printf 'MISSING\n'
+  fi
+done
+"#;
+
+/// Single-RPC descriptor-guarded (`O_DIRECTORY | O_NOFOLLOW`) remote workspace
+/// edit applier and restorer. Reads a JSON request from stdin and writes a JSON
+/// result to stdout.
+const REMOTE_WORKSPACE_EDIT_PYTHON: &str = r#"
+import base64, errno, json, os, stat, sys, uuid
+
+O_DIR = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
+O_NOF = getattr(os, "O_NOFOLLOW", 0)
+O_NB = getattr(os, "O_NONBLOCK", 0)
+O_CLO = getattr(os, "O_CLOEXEC", 0)
+
+def reply(obj):
+    sys.stdout.write(json.dumps(obj))
+    sys.stdout.flush()
+    sys.exit(0)
+
+def leaf_name(rel):
+    return rel.rsplit("/", 1)[-1]
+
+def read_all(fd, max_bytes):
+    chunks = []
+    total = 0
+    while True:
+        chunk = os.read(fd, 65536)
+        if not chunk:
+            return b"".join(chunks)
+        total += len(chunk)
+        if total > max_bytes:
+            raise ValueError("too large")
+        chunks.append(chunk)
+
+def open_parent_dir(root_fd, rel):
+    if not rel or "\x00" in rel:
+        raise PermissionError("invalid path")
+    parts = rel.split("/")
+    if any(p in ("", ".", "..") for p in parts):
+        raise PermissionError("path escapes the worktree")
+    cur = os.dup(root_fd)
+    try:
+        for part in parts[:-1]:
+            try:
+                nxt = os.open(part, O_DIR | O_NOF, dir_fd=cur)
+            except OSError as e:
+                if e.errno == errno.ENOTDIR:
+                    try:
+                        if stat.S_ISLNK(os.lstat(part, dir_fd=cur).st_mode):
+                            raise OSError(errno.ELOOP, "symbolic link")
+                    except OSError as le:
+                        if le.errno == errno.ELOOP:
+                            raise
+                raise
+            os.close(cur)
+            cur = nxt
+        return cur, parts[-1]
+    except Exception:
+        os.close(cur)
+        raise
+
+def atomic_replace_checked(dir_fd, leaf, expected, target, mode, max_bytes):
+    tmp = f".tempest-edit-{os.getpid()}-{uuid.uuid4().hex[:12]}"
+    tfd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOF | O_CLO, 0o600, dir_fd=dir_fd)
+    try:
+        view = memoryview(target)
+        written = 0
+        while written < len(target):
+            n = os.write(tfd, view[written:])
+            if n <= 0:
+                raise OSError(errno.EIO, "short write")
+            written += n
+        os.fchmod(tfd, mode)
+        os.fsync(tfd)
+    except Exception:
+        try:
+            os.close(tfd)
+        except Exception:
+            pass
+        try:
+            os.unlink(tmp, dir_fd=dir_fd)
+        except Exception:
+            pass
+        raise
+    os.close(tfd)
+    try:
+        rfd = os.open(leaf, os.O_RDONLY | O_NOF | O_NB | O_CLO, dir_fd=dir_fd)
+        try:
+            st = os.fstat(rfd)
+            if not stat.S_ISREG(st.st_mode):
+                raise OSError(errno.EINVAL, "not a regular file")
+            current = read_all(rfd, max_bytes)
+        finally:
+            os.close(rfd)
+        if current != expected:
+            raise FileExistsError("changed on disk")
+        os.replace(tmp, leaf, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+    except Exception:
+        try:
+            os.unlink(tmp, dir_fd=dir_fd)
+        except Exception:
+            pass
+        raise
+
+def describe_err(rel, e):
+    name = leaf_name(rel)
+    if isinstance(e, FileExistsError):
+        return f"{name} was changed on disk meanwhile"
+    if isinstance(e, OSError):
+        if e.errno == errno.ENOENT:
+            return f"{name} is not there any more"
+        if e.errno in (errno.EACCES, errno.EPERM):
+            return f"{name} could not be written: Permission denied"
+        if e.errno == errno.ELOOP:
+            return f"{name} leads through a symbolic link"
+        return f"{name} could not be written: {e.strerror or e}"
+    return f"{name} could not be written: {e}"
+
+req = json.loads(sys.stdin.read())
+mode = req.get("mode")
+root = req.get("root") or ""
+max_bytes = int(req.get("max_bytes") or (8 * 1024 * 1024))
+files = req.get("files") or []
+
+try:
+    root_fd = os.open(root, O_DIR | O_NOF)
+except OSError as e:
+    if mode == "restore":
+        reply({"ok": False, "left_changed": [f["rel"] for f in files]})
+    reply({"ok": False, "why": f"the remote worktree's folder is not there: {e.strerror or e}", "left_changed": []})
+
+if mode == "restore":
+    left_changed = []
+    try:
+        for item in files:
+            rel = item["rel"]
+            expected = base64.b64decode(item["expected_b64"])
+            target = base64.b64decode(item["target_b64"])
+            dir_fd = None
+            try:
+                dir_fd, leaf = open_parent_dir(root_fd, rel)
+                rfd = os.open(leaf, os.O_RDONLY | O_NOF | O_NB | O_CLO, dir_fd=dir_fd)
+                try:
+                    st = os.fstat(rfd)
+                    if not stat.S_ISREG(st.st_mode):
+                        raise OSError(errno.EINVAL, "not a regular file")
+                    cur_mode = st.st_mode & 0o7777
+                    current = read_all(rfd, max_bytes)
+                finally:
+                    os.close(rfd)
+                if current != expected:
+                    raise FileExistsError("changed")
+                atomic_replace_checked(dir_fd, leaf, expected, target, cur_mode, max_bytes)
+            except Exception:
+                left_changed.append(rel)
+            finally:
+                if dir_fd is not None:
+                    os.close(dir_fd)
+    finally:
+        os.close(root_fd)
+    reply({"ok": len(left_changed) == 0, "left_changed": left_changed})
+
+# mode == "apply"
+dir_fds = {}
+prepared = []
+seen = set()
+try:
+    for item in files:
+        rel = item["rel"]
+        if rel in seen:
+            reply({"ok": False, "why": f"duplicate target {rel}", "left_changed": []})
+        seen.add(rel)
+        expected = base64.b64decode(item["expected_b64"])
+        target = base64.b64decode(item["target_b64"])
+        parent_key = rel.rsplit("/", 1)[0] if "/" in rel else ""
+        try:
+            if parent_key in dir_fds:
+                dir_fd = dir_fds[parent_key]
+                leaf = leaf_name(rel)
+            else:
+                dir_fd, leaf = open_parent_dir(root_fd, rel)
+                dir_fds[parent_key] = dir_fd
+            fd = os.open(leaf, os.O_RDWR | O_NOF | O_NB | O_CLO, dir_fd=dir_fd)
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    raise OSError(errno.EINVAL, "not a regular file")
+                if st.st_size > max_bytes:
+                    raise ValueError("too large")
+                current = read_all(fd, max_bytes)
+                cur_mode = st.st_mode & 0o7777
+            finally:
+                os.close(fd)
+            if current != expected:
+                raise FileExistsError("changed on disk")
+            prepared.append((rel, dir_fd, leaf, expected, target, cur_mode))
+        except Exception as e:
+            reply({"ok": False, "why": describe_err(rel, e), "left_changed": []})
+
+    written = []
+    for entry in prepared:
+        rel, dir_fd, leaf, expected, target, cur_mode = entry
+        try:
+            atomic_replace_checked(dir_fd, leaf, expected, target, cur_mode, max_bytes)
+            written.append(entry)
+        except Exception as e:
+            why = describe_err(rel, e)
+            left_changed = []
+            for w_rel, w_dir_fd, w_leaf, w_expected, w_target, w_mode in reversed(written):
+                try:
+                    atomic_replace_checked(w_dir_fd, w_leaf, w_target, w_expected, w_mode, max_bytes)
+                except Exception:
+                    left_changed.append(w_rel)
+            left_changed.reverse()
+            reply({"ok": False, "why": why, "left_changed": left_changed})
+
+    reply({"ok": True})
+finally:
+    for fd in dir_fds.values():
+        try:
+            os.close(fd)
+        except Exception:
+            pass
+    try:
+        os.close(root_fd)
+    except Exception:
+        pass
+"#;
+
+/// Pre-probed remote host formatting environment (`.editorconfig`, config
+/// files, resolved binaries, and login `PATH`). Implements
+/// [`tempest_core::formatters::FormatterHost`] so all applicability rules and
+/// arguments stay shared with local formatting.
+pub struct RemoteFormatEnv {
+    pinned: PinnedHostIdentity,
+    search_path: String,
+    binaries: std::collections::HashMap<String, String>,
+    existing_files: HashSet<std::path::PathBuf>,
+    file_heads: std::collections::HashMap<std::path::PathBuf, Vec<u8>>,
+}
+
+impl RemoteFormatEnv {
+    /// Resolve `.editorconfig` settings for `remote_file` using the probed
+    /// `.editorconfig` contents from the remote host.
+    pub fn editorconfig(
+        &self,
+        remote_file: &str,
+        remote_worktree: &str,
+    ) -> tempest_core::editorconfig::Settings {
+        tempest_core::editorconfig::resolve_with(
+            std::path::Path::new(remote_file),
+            Some(std::path::Path::new(remote_worktree)),
+            |candidate| {
+                self.file_heads
+                    .get(candidate)
+                    .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
+            },
+        )
+    }
+}
+
+impl tempest_core::formatters::FormatterHost for RemoteFormatEnv {
+    fn find_binary(
+        &self,
+        binary: &str,
+        _worktree: Option<&str>,
+        _prefer_project: bool,
+    ) -> Option<String> {
+        self.binaries.get(binary).cloned()
+    }
+
+    fn is_file(&self, path: &std::path::Path) -> bool {
+        self.existing_files.contains(path) || self.file_heads.contains_key(path)
+    }
+
+    fn read_head(&self, path: &std::path::Path, max_bytes: usize) -> Option<Vec<u8>> {
+        self.file_heads.get(path).map(|bytes| bytes[..bytes.len().min(max_bytes)].to_vec())
+    }
+
+    fn run_formatter(
+        &self,
+        binary: &str,
+        args: &[String],
+        cwd: Option<&str>,
+        input: &[u8],
+        timeout: Duration,
+    ) -> Result<tempest_core::formatters::FormatterExecResult, String> {
+        self.pinned.verify()?;
+        let mut argv: Vec<&str> = Vec::with_capacity(1 + args.len());
+        argv.push(binary);
+        for arg in args {
+            argv.push(arg.as_str());
+        }
+        let mut env = BTreeMap::new();
+        if !self.search_path.is_empty() {
+            env.insert("PATH".to_owned(), self.search_path.clone());
+        }
+        let output = self
+            .pinned
+            .client
+            .exec_argv(Some(&self.pinned.machine), &argv, cwd, &env, Some(input), timeout)
+            .map_err(|err| err.to_string())?;
+        Ok(tempest_core::formatters::FormatterExecResult {
+            code: output.code,
+            stdout: output.stdout,
+            stderr: output.stderr,
+            timed_out: output.timed_out,
+            truncated: output.truncated,
+        })
+    }
 }
 
 /// Runs Git commands and working-tree file access for a folder on an SSH host.
@@ -4747,5 +5670,300 @@ mod tests {
             failed_pin_err.0.contains("verify SSH host identity"),
             "failed machine-ID lookup must fail closed on preview: {failed_pin_err:?}"
         );
+    }
+
+    #[test]
+    fn remote_external_formatter_and_editorconfig_work_on_host() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use tempest_core::editorconfig::IndentStyle;
+        use tempest_core::formatters::{FormatContext, FormatResult, format_with_host};
+
+        let Some(host) = test_support::ScratchHost::start("fmt") else {
+            eprintln!("skipped: hc is not installed");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let wt = dir.path().canonicalize().unwrap();
+        let src = wt.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(wt.join("node_modules/.bin")).unwrap();
+
+        // Nested `.editorconfig` files on the host.
+        std::fs::write(
+            wt.join(".editorconfig"),
+            "root = true\n[*]\nindent_style = space\nindent_size = 2\ntrim_trailing_whitespace = true\ninsert_final_newline = true\n",
+        )
+        .unwrap();
+        std::fs::write(src.join(".editorconfig"), "[*.sh]\nindent_size = 3\n").unwrap();
+
+        // Prettier config + project-local stand-in prettier binary on the host.
+        std::fs::write(wt.join(".prettierrc"), "{}\n").unwrap();
+        let fake_prettier = wt.join("node_modules/.bin/prettier");
+        std::fs::write(
+            &fake_prettier,
+            "#!/bin/sh\n\
+             if [ \"$1\" != \"--stdin-filepath\" ] || [ -z \"$2\" ]; then\n\
+               echo \"bad args: $*\" >&2\n\
+               exit 2\n\
+             fi\n\
+             body=$(cat)\n\
+             if [ \"$body\" = \"BROKEN\" ]; then\n\
+               echo \"syntax error on line 1\" >&2\n\
+               exit 1\n\
+             fi\n\
+             printf '%s' \"$body\" | tr 'a-z' 'A-Z'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_prettier, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Stand-in `shfmt` in a separate host bin dir to test `extra_path` + `.editorconfig` indent.
+        let extra_bin = dir.path().canonicalize().unwrap().join("extra-bin");
+        std::fs::create_dir_all(&extra_bin).unwrap();
+        let fake_shfmt = extra_bin.join("shfmt");
+        std::fs::write(&fake_shfmt, "#!/bin/sh\nprintf '#args:%s\\n' \"$*\"\ncat\n").unwrap();
+        std::fs::set_permissions(&fake_shfmt, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let ts_file = src.join("app.ts");
+        let sh_file = src.join("run.sh");
+        std::fs::write(&ts_file, "const x = 1;\n").unwrap();
+        std::fs::write(&sh_file, "echo hi\n").unwrap();
+
+        let host_fs = HostFs::new(host.client.clone(), host.machine.clone());
+        let wt_str = wt.to_string_lossy().into_owned();
+        let ts_str = ts_file.to_string_lossy().into_owned();
+        let sh_str = sh_file.to_string_lossy().into_owned();
+
+        // 1. Prettier runs on the host via `node_modules/.bin/prettier`.
+        let env = host_fs.probe_format_env(&ts_str, &wt_str, "typescript", None).unwrap();
+        let style = env.editorconfig(&ts_str, &wt_str);
+        assert_eq!(style.indent_style, Some(IndentStyle::Space));
+        assert_eq!(style.indent_size, Some(2));
+        assert_eq!(style.trim_trailing_whitespace, Some(true));
+        assert_eq!(style.insert_final_newline, Some(true));
+
+        let ctx = FormatContext {
+            file_path: &ts_str,
+            worktree_path: Some(&wt_str),
+            language_id: "typescript",
+            content: "const x = 1;\n",
+            tab_size: 2,
+            insert_spaces: true,
+        };
+        let outcome = format_with_host(&env, &ctx, None, Duration::from_secs(5));
+        assert_eq!(outcome.formatter, Some("Prettier"));
+        assert_eq!(outcome.result, FormatResult::FullText("CONST X = 1;".to_owned()));
+
+        // Already-formatted text returns Noop.
+        let noop_ctx = FormatContext { content: "CONST X = 1;", ..ctx };
+        let noop = format_with_host(&env, &noop_ctx, None, Duration::from_secs(5));
+        assert_eq!(noop.result, FormatResult::Noop);
+
+        // Non-zero exit surfaces stderr first line.
+        let err_ctx = FormatContext { content: "BROKEN", ..ctx };
+        let err = format_with_host(&env, &err_ctx, None, Duration::from_secs(5));
+        assert_eq!(
+            err.result,
+            FormatResult::Error("Prettier failed: syntax error on line 1".into())
+        );
+
+        // 2. `shfmt` receives `-i 3` from the nested `src/.editorconfig`.
+        let sh_env = host_fs
+            .probe_format_env(&sh_str, &wt_str, "shell", Some(&extra_bin.to_string_lossy()))
+            .unwrap();
+        let sh_style = sh_env.editorconfig(&sh_str, &wt_str);
+        assert_eq!(sh_style.indent_size, Some(3));
+        let sh_ctx = FormatContext {
+            file_path: &sh_str,
+            worktree_path: Some(&wt_str),
+            language_id: "shell",
+            content: "echo hi\n",
+            tab_size: sh_style.indent_size.unwrap(),
+            insert_spaces: true,
+        };
+        let sh_out = format_with_host(&sh_env, &sh_ctx, Some("shfmt"), Duration::from_secs(5));
+        assert_eq!(sh_out.formatter, Some("shfmt"));
+        assert_eq!(sh_out.result, FormatResult::FullText("#args:-i 3\necho hi\n".to_owned()));
+
+        // 3. `canonicalize_paths` resolves existing files, symlinks, and missing files.
+        let link = wt.join("alias.ts");
+        std::os::unix::fs::symlink(&ts_file, &link).unwrap();
+        let (canon_root, resolved) = host_fs
+            .canonicalize_paths(
+                &wt_str,
+                &[
+                    ts_str.clone(),
+                    link.to_string_lossy().into_owned(),
+                    wt.join("missing.ts").to_string_lossy().into_owned(),
+                ],
+            )
+            .unwrap();
+        assert_eq!(canon_root, wt_str);
+        assert_eq!(resolved, vec![Some(ts_str.clone()), Some(ts_str), None]);
+    }
+
+    #[test]
+    fn remote_formatter_handles_tab_paths_and_blocks_alias_rebind() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use tempest_core::formatters::{FormatContext, FormatResult, format_with_host};
+
+        let Some(host) = test_support::ScratchHost::start("fmt-pin") else {
+            eprintln!("skipped: hc is not installed");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let wt = root.join("proj\tdir");
+        std::fs::create_dir_all(&wt).unwrap();
+        let extra_bin = root.join("bin\tdir");
+        std::fs::create_dir_all(&extra_bin).unwrap();
+        let fake_shfmt = extra_bin.join("shfmt");
+        std::fs::write(&fake_shfmt, "#!/bin/sh\ntr 'a-z' 'A-Z'\n").unwrap();
+        std::fs::set_permissions(&fake_shfmt, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let sh_file = wt.join("run.sh");
+        std::fs::write(&sh_file, "echo hi\n").unwrap();
+
+        let host_fs = HostFs::new(host.client.clone(), host.machine.clone());
+        let wt_str = wt.to_string_lossy().into_owned();
+        let sh_str = sh_file.to_string_lossy().into_owned();
+        let env = host_fs
+            .probe_format_env(&sh_str, &wt_str, "shell", Some(&extra_bin.to_string_lossy()))
+            .unwrap();
+
+        let ctx = FormatContext {
+            file_path: &sh_str,
+            worktree_path: Some(&wt_str),
+            language_id: "shell",
+            content: "echo hi\n",
+            tab_size: 2,
+            insert_spaces: true,
+        };
+        let ok = format_with_host(&env, &ctx, Some("shfmt"), Duration::from_secs(5));
+        assert_eq!(ok.result, FormatResult::FullText("ECHO HI\n".to_owned()));
+
+        // Removing/replacing the host alias after probing must abort before running.
+        host.client.remove_machine(&host.machine).unwrap();
+        let blocked = format_with_host(&env, &ctx, Some("shfmt"), Duration::from_secs(5));
+        match blocked.result {
+            FormatResult::Error(msg) => {
+                assert!(
+                    msg.contains("changed or disconnected"),
+                    "expected host-identity error, got: {msg}"
+                );
+            }
+            other => panic!("expected error after alias removal, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn remote_workspace_edits_enforce_containment_rollback_and_identity() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let Some(host) = test_support::ScratchHost::start("ws-edit") else {
+            eprintln!("skipped: hc is not installed");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let wt = root.join("wt");
+        let sub = wt.join("src");
+        let outside = root.join("outside.txt");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(&outside, "secret outside\n").unwrap();
+
+        let a = sub.join("a.rs");
+        let b = sub.join("b.rs");
+        std::fs::write(&a, "let old = 1;\n").unwrap();
+        std::fs::set_permissions(&a, std::fs::Permissions::from_mode(0o750)).unwrap();
+        std::fs::write(&b, "let old = 2;\n").unwrap();
+
+        // Symlink inside worktree pointing outside.
+        let escape_link = sub.join("escape.rs");
+        std::os::unix::fs::symlink(&outside, &escape_link).unwrap();
+
+        let host_fs = HostFs::new(host.client.clone(), host.machine.clone());
+        let pinned = host_fs.pin_identity().unwrap();
+        let wt_str = wt.to_string_lossy().into_owned();
+
+        // 1. Contained read refuses symlink escape.
+        assert_eq!(pinned.read_contained_text(&wt_str, "src/a.rs").unwrap(), "let old = 1;\n");
+        let sym_read_err = pinned.read_contained_text(&wt_str, "src/escape.rs").unwrap_err();
+        assert!(sym_read_err.contains("symbolic link"), "unexpected error: {sym_read_err}");
+
+        // 2. Apply refuses symlink escape without touching outside or earlier files.
+        let escape_err = pinned
+            .apply_workspace_edits(
+                &wt_str,
+                &[
+                    RemoteWorkspaceEditFile {
+                        rel_path: "src/a.rs".to_owned(),
+                        before: "let old = 1;\n".to_owned(),
+                        after: "let new = 1;\n".to_owned(),
+                    },
+                    RemoteWorkspaceEditFile {
+                        rel_path: "src/escape.rs".to_owned(),
+                        before: "secret outside\n".to_owned(),
+                        after: "pwned\n".to_owned(),
+                    },
+                ],
+            )
+            .unwrap_err();
+        assert!(escape_err.left_changed.is_empty(), "{escape_err:?}");
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "let old = 1;\n");
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "secret outside\n");
+
+        // 3. Apply refuses stale `before` on second file without mutating first file.
+        let stale_err = pinned
+            .apply_workspace_edits(
+                &wt_str,
+                &[
+                    RemoteWorkspaceEditFile {
+                        rel_path: "src/a.rs".to_owned(),
+                        before: "let old = 1;\n".to_owned(),
+                        after: "let new = 1;\n".to_owned(),
+                    },
+                    RemoteWorkspaceEditFile {
+                        rel_path: "src/b.rs".to_owned(),
+                        before: "wrong contents\n".to_owned(),
+                        after: "let new = 2;\n".to_owned(),
+                    },
+                ],
+            )
+            .unwrap_err();
+        assert!(stale_err.why.contains("changed on disk"), "{stale_err:?}");
+        assert!(stale_err.left_changed.is_empty(), "{stale_err:?}");
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "let old = 1;\n");
+
+        // 4. Atomic multi-file apply preserves file mode and restore reverts cleanly.
+        let edits = vec![
+            RemoteWorkspaceEditFile {
+                rel_path: "src/a.rs".to_owned(),
+                before: "let old = 1;\n".to_owned(),
+                after: "let new = 1;\n".to_owned(),
+            },
+            RemoteWorkspaceEditFile {
+                rel_path: "src/b.rs".to_owned(),
+                before: "let old = 2;\n".to_owned(),
+                after: "let new = 2;\n".to_owned(),
+            },
+        ];
+        pinned.apply_workspace_edits(&wt_str, &edits).unwrap();
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "let new = 1;\n");
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "let new = 2;\n");
+        assert_eq!(std::fs::metadata(&a).unwrap().permissions().mode() & 0o777, 0o750);
+
+        let un_restored = pinned.restore_workspace_edits(&wt_str, &edits);
+        assert!(un_restored.is_empty(), "expected clean restore: {un_restored:?}");
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "let old = 1;\n");
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "let old = 2;\n");
+
+        // 5. Removing host alias aborts apply with empty `left_changed` and marks
+        //    all paths in `left_changed` on restore.
+        host.client.remove_machine(&host.machine).unwrap();
+        let rebind_err = pinned.apply_workspace_edits(&wt_str, &edits).unwrap_err();
+        assert!(rebind_err.why.contains("changed or disconnected"), "{rebind_err:?}");
+        assert!(rebind_err.left_changed.is_empty());
+        let restore_left = pinned.restore_workspace_edits(&wt_str, &edits);
+        assert_eq!(restore_left, vec!["src/a.rs".to_owned(), "src/b.rs".to_owned()]);
     }
 }

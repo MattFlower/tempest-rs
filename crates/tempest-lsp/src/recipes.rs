@@ -82,6 +82,29 @@ impl Recipe {
             Installer::System { .. } => None,
         }
     }
+
+    /// The executable name to look for on an SSH host's `PATH` (or in the
+    /// project's `node_modules/.bin` for npm-based servers).
+    /// Managed installers do not run on SSH hosts, so servers must be
+    /// installed on the host itself.
+    pub fn host_binary(&self) -> &'static str {
+        match self.installer {
+            Installer::System { binary } | Installer::Npm { binary, .. } => binary,
+            Installer::Toolchain { binary, .. } => binary.rsplit('/').next().unwrap_or(binary),
+            Installer::Github { binary, .. } => {
+                let base = binary.rsplit('/').next().unwrap_or(binary);
+                // GitHub release assets on macOS may carry an OS suffix
+                // (`marksman-macos`), while on PATH the binary is `marksman`.
+                base.strip_suffix("-macos").unwrap_or(base)
+            }
+        }
+    }
+
+    /// Whether to check `<workspace>/node_modules/.bin/<binary>` before `PATH`
+    /// when resolving this server on an SSH host.
+    pub fn prefer_project_node_modules(&self) -> bool {
+        matches!(self.installer, Installer::Npm { .. })
+    }
 }
 
 const fn npm(

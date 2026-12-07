@@ -11,8 +11,33 @@ pub mod jsonrpc;
 pub mod memory;
 pub mod recipes;
 pub mod registry;
+pub mod remote;
 pub mod server;
 pub mod watched;
+
+/// Parse an SSH host path (`ssh://<machine>/<absolute path>`), matching
+/// `tempest_core::hosts::parse_host_path`.
+pub fn parse_host_path(path: &str) -> Option<(&str, &str)> {
+    let rest = path.strip_prefix("ssh://")?;
+    let slash = rest.find('/')?;
+    let machine = &rest[..slash];
+    let remote = &rest[slash..];
+    if machine.is_empty() || !remote.starts_with('/') {
+        return None;
+    }
+    Some((machine, remote))
+}
+
+/// The `file://` URI a language server expects for `path`.
+/// For a local path this is `file_uri(path)`; for a host path
+/// (`ssh://<machine>/<remote_abs_path>`) this is `file_uri(remote_abs_path)`,
+/// because the language server runs on that host and speaks its filesystem paths.
+pub fn document_uri(path: &str) -> String {
+    match parse_host_path(path) {
+        Some((_, remote)) => file_uri(remote),
+        None => file_uri(path),
+    }
+}
 
 /// A path as a `file://` URI, with whatever a URI cannot hold as it is
 /// (a space, `#`, `%`, anything not ASCII) percent-encoded.

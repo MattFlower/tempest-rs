@@ -542,6 +542,10 @@ pub(crate) struct AppCore {
     pub(super) pr_checks_rerunning: HashSet<u64>,
     pub(super) pr_statuses: HashMap<String, (Instant, Option<tempest_core::pr::review::Detail>)>,
     pub(super) panel_prs: HashMap<String, Vec<String>>,
+    /// In-memory PR states remembered for worktrees that do not yet have a
+    /// saved pane layout in `session-state.json` (flushed into `session` as
+    /// soon as `save_tree` persists that worktree's layout).
+    pub(super) discovered_pr_states: HashMap<String, tempest_core::session_state::OpenPrState>,
     pub(super) pr_viewer: Option<String>,
     pub(super) file_trees: HashMap<String, files::FileTree>,
     /// Active Find & Replace (or Undo) operations across all windows so two
@@ -861,6 +865,7 @@ impl AppCore {
             pr_checks_rerunning: HashSet::new(),
             pr_statuses: HashMap::new(),
             panel_prs: HashMap::new(),
+            discovered_pr_states: HashMap::new(),
             pr_viewer: None,
             file_trees: HashMap::new(),
             active_replaces: HashMap::new(),
@@ -2896,6 +2901,11 @@ impl AppCore {
     pub(super) fn save_tree(&mut self, worktree_path: &str, cx: &mut Context<Self>) {
         if let (Some(session), Some(tree)) = (&mut self.session, self.trees.get(worktree_path)) {
             session.save_pane_state(worktree_path, tree.to_state());
+            if session.pr_state(worktree_path).is_none()
+                && let Some(pr) = self.discovered_pr_states.get(worktree_path).cloned()
+            {
+                session.save_pr_state(worktree_path, Some(pr));
+            }
         }
         self.schedule_save(cx);
     }

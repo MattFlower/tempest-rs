@@ -764,6 +764,15 @@ pub fn issue_agent_prompt(issue: &IssueDetail) -> String {
     )
 }
 
+/// Sanitize user-configured instructions (normalize newlines, strip ANSI/OSC
+/// escape sequences and control characters other than `\n` and `\t`, trim
+/// surrounding whitespace), returning `None` if nothing remains.
+pub fn sanitize_instructions(text: &str) -> Option<String> {
+    let cleaned = crate::pr::checks::strip_ansi_and_control(text);
+    let trimmed = cleaned.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
 /// Validated closing target for a PR description (`TEM-9` for Linear, `#42` for
 /// GitHub), or `None` when the issue has no safe, well-formed closing reference.
 fn pr_closing_reference(issue: &IssueDetail) -> Option<String> {
@@ -781,11 +790,12 @@ fn pr_closing_reference(issue: &IssueDetail) -> Option<String> {
 /// Build an initial agent prompt for a ticket picked up automatically, keeping
 /// the untrusted issue content quoted while instructing the agent to work on
 /// the ticket through to completion (optionally asking it to open a pull
-/// request, plus any repository-configured extra instructions).
+/// request, plus any global and repository-configured additional instructions).
 pub fn auto_pickup_agent_prompt(
     issue: &IssueDetail,
     request_pr: bool,
-    extra_instructions: Option<&str>,
+    global_instructions: Option<&str>,
+    repo_instructions: Option<&str>,
 ) -> String {
     let mut prompt = issue_agent_prompt(issue);
     if request_pr {
@@ -813,9 +823,13 @@ pub fn auto_pickup_agent_prompt(
              leave your work cleanly committed.",
         );
     }
-    if let Some(extra) = extra_instructions.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(extra) = global_instructions.and_then(sanitize_instructions) {
+        prompt.push_str("\n\nAdditional instructions:\n");
+        prompt.push_str(&extra);
+    }
+    if let Some(extra) = repo_instructions.and_then(sanitize_instructions) {
         prompt.push_str("\n\nRepository instructions:\n");
-        prompt.push_str(&sanitize_issue_text(extra));
+        prompt.push_str(&extra);
     }
     prompt
 }
@@ -1509,16 +1523,70 @@ mod tests {
     }
 
     #[test]
+    fn auto_pickup_agent_prompt_combines_global_and_repository_instructions() {
+        let issue = linear_detail();
+
+        let plain = auto_pickup_agent_prompt(&issue, false, None, None);
+        assert!(plain.contains("This ticket was picked up automatically."));
+        assert!(!plain.contains("Additional instructions:"));
+        assert!(!plain.contains("Repository instructions:"));
+
+        let blank = auto_pickup_agent_prompt(&issue, false, Some("  \n\t "), Some("   "));
+        assert_eq!(blank, plain);
+
+        let control_only = auto_pickup_agent_prompt(
+            &issue,
+            false,
+            Some("\u{0007}\x1b[31m\x1b]8;;https://example.test\x07\x1b]8;;\x07"),
+            Some("\u{0007} \x1b"),
+        );
+        assert_eq!(control_only, plain);
+
+        let global_only = auto_pickup_agent_prompt(
+            &issue,
+            false,
+            Some(
+                "  Run\r\ntests\x1b[31m first.\nRead \x1b]8;;https://example.test/runbook?token=secret\x07the runbook\x1b]8;;\x07.  ",
+            ),
+            None,
+        );
+        assert!(
+            global_only
+                .contains("\n\nAdditional instructions:\nRun\ntests first.\nRead the runbook."),
+            "{global_only}"
+        );
+        assert!(!global_only.contains('\x1b'));
+        assert!(!global_only.contains("[31m"));
+        assert!(!global_only.contains("token=secret"));
+        assert!(!global_only.contains("]8;;"));
+        assert!(!global_only.contains("Repository instructions:"));
+
+        let repo_only = auto_pickup_agent_prompt(&issue, false, None, Some("Check CHANGELOG.md."));
+        assert!(!repo_only.contains("Additional instructions:"));
+        assert!(repo_only.contains("\n\nRepository instructions:\nCheck CHANGELOG.md."));
+
+        let both = auto_pickup_agent_prompt(
+            &issue,
+            false,
+            Some("Always open a draft PR."),
+            Some("Run cargo clippy."),
+        );
+        let global_pos = both.find("Additional instructions:\nAlways open a draft PR.").unwrap();
+        let repo_pos = both.find("Repository instructions:\nRun cargo clippy.").unwrap();
+        assert!(global_pos < repo_pos, "global instructions come before repository instructions");
+    }
+
+    #[test]
     fn auto_pickup_agent_prompt_optionally_requests_pull_request() {
         let issue = linear_detail();
 
-        let without_pr = auto_pickup_agent_prompt(&issue, false, Some("Run cargo test."));
+        let without_pr = auto_pickup_agent_prompt(&issue, false, None, Some("Run cargo test."));
         assert!(without_pr.contains("picked up automatically"), "{without_pr}");
         assert!(without_pr.contains("leave your work cleanly committed."), "{without_pr}");
         assert!(!without_pr.contains("open a pull request"), "{without_pr}");
         assert!(without_pr.contains("Repository instructions:\nRun cargo test."), "{without_pr}");
 
-        let with_pr = auto_pickup_agent_prompt(&issue, true, Some("Run cargo test."));
+        let with_pr = auto_pickup_agent_prompt(&issue, true, None, Some("Run cargo test."));
         assert!(with_pr.contains("picked up automatically"), "{with_pr}");
         assert!(with_pr.contains("push your branch, and open a pull request"), "{with_pr}");
         assert!(with_pr.contains("Closes TEM-9"), "{with_pr}");
@@ -1528,7 +1596,7 @@ mod tests {
         // (which would close an unrelated GitHub issue).
         for empty_id in [None, Some(String::new()), Some("   ".into())] {
             let empty = IssueDetail { identifier: empty_id, ..issue.clone() };
-            let prompt = auto_pickup_agent_prompt(&empty, true, None);
+            let prompt = auto_pickup_agent_prompt(&empty, true, None, None);
             assert!(prompt.contains("push your branch, and open a pull request."), "{prompt}");
             assert!(!prompt.contains("Closes "), "{prompt}");
         }
@@ -1541,7 +1609,7 @@ mod tests {
             "https://linear.app/acme/issue/TEM-9",
         ] {
             let malformed = IssueDetail { identifier: Some(bad_id.into()), ..issue.clone() };
-            let prompt = auto_pickup_agent_prompt(&malformed, true, None);
+            let prompt = auto_pickup_agent_prompt(&malformed, true, None, None);
             assert!(prompt.contains("push your branch, and open a pull request."), "{prompt}");
             assert!(!prompt.contains("Closes "), "{prompt}");
         }
@@ -1609,7 +1677,7 @@ mod tests {
             },
         ];
 
-        let prompt = auto_pickup_agent_prompt(&issue, false, Some("Run cargo test."));
+        let prompt = auto_pickup_agent_prompt(&issue, false, None, Some("Run cargo test."));
         assert!(prompt.contains("comments were written by their listed authors"), "{prompt}");
         assert!(prompt.contains("newer comments or updates"), "{prompt}");
         assert!(prompt.contains("Comments (quoted):"), "{prompt}");

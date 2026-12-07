@@ -17,6 +17,8 @@ here. `PORTING.md` has the full account of what was carried over and how.
 
 ### Changed
 
+- The **Environment** and **Context** sections in the Session panel now start collapsed, and **Context** shows only the percentage of context in use beside its heading until expanded.
+
 ### Removed
 
 ## [0.39.0] - 2026-12-07

@@ -675,6 +675,9 @@ impl PrReviewView {
             self.workbench.diagram_key = None;
             self.workbench.diagram_task = None;
             self.workbench.diagram_render = InlineDiagram::Loading;
+            self.workbench.diagram_zoom = DiagramZoom::default();
+            self.workbench.diagram_expanded = false;
+            self.workbench.diagram_scroll = ScrollHandle::new();
             return;
         };
         let is_light = theme::is_light();

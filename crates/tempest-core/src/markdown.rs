@@ -972,13 +972,28 @@ const RUN_MERMAID_PAGE: &str = r#"(async function() {
     var fitActive = false;
 
     function computeFitScale() {
-      var availW = Math.max(160, viewport.clientWidth - 64);
-      var availH = Math.max(160, viewport.clientHeight - 112);
-      return Math.max(MIN_SCALE, Math.min(MAX_SCALE, Math.min(availW / natW, availH / natH)));
+      var availW = Math.max(1, viewport.clientWidth - 64);
+      var availH = Math.max(1, viewport.clientHeight - 112);
+      var fit = Math.min(availW / natW, availH / natH);
+      return Math.max(0.01, Math.min(MAX_SCALE, fit));
+    }
+
+    function nextStep(dir) {
+      if (dir > 0) {
+        for (var i = 0; i < STEPS.length; i++) {
+          if (STEPS[i] > scale + 0.01) return STEPS[i];
+        }
+        return scale < MAX_SCALE - 0.001 ? MAX_SCALE : null;
+      }
+      for (var j = STEPS.length - 1; j >= 0; j--) {
+        if (STEPS[j] < scale - 0.01) return STEPS[j];
+      }
+      return scale > MIN_SCALE + 0.001 ? MIN_SCALE : null;
     }
 
     function applyScale(next, anchorX, anchorY, isFit) {
-      var clamped = Math.max(MIN_SCALE, Math.min(MAX_SCALE, next));
+      var minAllowed = isFit ? 0.01 : Math.min(MIN_SCALE, scale);
+      var clamped = Math.max(minAllowed, Math.min(MAX_SCALE, next));
       var prevRect = svg.getBoundingClientRect();
       var hasAnchor = prevRect.width > 0 && prevRect.height > 0 && anchorX !== null && anchorY !== null;
       var rx = hasAnchor ? (anchorX - prevRect.left) / prevRect.width : 0;
@@ -989,8 +1004,8 @@ const RUN_MERMAID_PAGE: &str = r#"(async function() {
       svg.removeAttribute('width');
       svg.removeAttribute('height');
       svg.style.maxWidth = 'none';
-      svg.style.width = Math.round(natW * scale) + 'px';
-      svg.style.height = Math.round(natH * scale) + 'px';
+      svg.style.width = Math.max(1, Math.round(natW * scale)) + 'px';
+      svg.style.height = Math.max(1, Math.round(natH * scale)) + 'px';
 
       if (hasAnchor) {
         var nextRect = svg.getBoundingClientRect();
@@ -1000,23 +1015,15 @@ const RUN_MERMAID_PAGE: &str = r#"(async function() {
 
       zoomResetBtn.textContent = Math.round(scale * 100) + '%';
       zoomFitBtn.classList.toggle('active', fitActive);
-      zoomOutBtn.disabled = scale <= MIN_SCALE + 0.001;
-      zoomInBtn.disabled = scale >= MAX_SCALE - 0.001;
+      zoomOutBtn.disabled = nextStep(-1) === null;
+      zoomInBtn.disabled = nextStep(1) === null;
     }
 
     function stepScale(dir) {
+      var target = nextStep(dir);
+      if (target === null) return;
       var cx = viewport.clientWidth / 2;
       var cy = viewport.clientHeight / 2;
-      var target = scale;
-      if (dir > 0) {
-        for (var i = 0; i < STEPS.length; i++) {
-          if (STEPS[i] > scale + 0.01) { target = STEPS[i]; break; }
-        }
-      } else {
-        for (var j = STEPS.length - 1; j >= 0; j--) {
-          if (STEPS[j] < scale - 0.01) { target = STEPS[j]; break; }
-        }
-      }
       applyScale(target, cx, cy, false);
     }
 
@@ -1044,6 +1051,23 @@ const RUN_MERMAID_PAGE: &str = r#"(async function() {
       e.preventDefault();
       var factor = Math.exp(-e.deltaY * 0.004);
       applyScale(scale * factor, e.clientX, e.clientY, false);
+    }, { passive: false });
+
+    var gestureStartScale = null;
+    viewport.addEventListener('gesturestart', function(e) {
+      e.preventDefault();
+      gestureStartScale = scale;
+    }, { passive: false });
+    viewport.addEventListener('gesturechange', function(e) {
+      if (gestureStartScale === null) return;
+      e.preventDefault();
+      var cx = Number.isFinite(e.clientX) ? e.clientX : viewport.clientWidth / 2;
+      var cy = Number.isFinite(e.clientY) ? e.clientY : viewport.clientHeight / 2;
+      applyScale(gestureStartScale * e.scale, cx, cy, false);
+    }, { passive: false });
+    viewport.addEventListener('gestureend', function(e) {
+      e.preventDefault();
+      gestureStartScale = null;
     }, { passive: false });
 
     var drag = null;
@@ -1163,7 +1187,15 @@ const RUN_MERMAID_INLINE: &str = r#"(async function() {
     svg.style.height = drawH + 'px';
     var width = Math.min(2400, Math.max(160, drawW + pad));
     var height = Math.min(2000, Math.max(80, drawH + pad));
-    post({ kind: 'measured', width: width, height: height });
+    var naturalWidth = fit < 1 ? Math.ceil(width / fit) : width;
+    var naturalHeight = fit < 1 ? Math.ceil(height / fit) : height;
+    post({
+      kind: 'measured',
+      width: width,
+      height: height,
+      naturalWidth: naturalWidth,
+      naturalHeight: naturalHeight
+    });
   } catch (err) {
     post({ kind: 'error', message: err && err.message ? err.message : String(err) });
   }
@@ -1440,12 +1472,19 @@ mod tests {
         assert!(popped.contains(".mermaid svg { display: block; max-width: none; }"));
         assert!(!popped.contains(".mermaid svg { max-width: 100%;"));
         assert!(popped.contains("Math.max(1.0, Math.min(1.5, computeFitScale()))"));
+        assert!(popped.contains("gesturestart"));
+        assert!(popped.contains("gesturechange"));
+        assert!(popped.contains("gestureend"));
+        assert!(popped.contains("zoomOutBtn.disabled = nextStep(-1) === null;"));
+        assert!(popped.contains("zoomInBtn.disabled = nextStep(1) === null;"));
 
         let inline = build_mermaid_inline_html("flowchart LR\n  A --> B", true);
         assert!(inline.contains("useMaxWidth: false"));
         assert!(inline.contains(".mermaid svg { display: block; max-width: none; }"));
         assert!(inline.contains("var maxW = 2400 - pad;"));
         assert!(inline.contains("var maxH = 2000 - pad;"));
+        assert!(inline.contains("naturalWidth: naturalWidth"));
+        assert!(inline.contains("naturalHeight: naturalHeight"));
         assert!(inline.contains("setAttribute('viewBox'"));
     }
 

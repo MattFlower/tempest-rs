@@ -159,7 +159,7 @@ const DIAGRAM_VIEWPORT_PADDING: f32 = 24.;
 fn diagram_content_height(natural_height: f32, zoom: DiagramZoom) -> f32 {
     match zoom {
         DiagramZoom::Fit => natural_height,
-        DiagramZoom::Scale(scale) => (natural_height * scale).max(80.),
+        DiagramZoom::Scale(scale) => (natural_height * scale).max(1.),
     }
 }
 
@@ -1004,8 +1004,8 @@ pub fn render_orientation_brief(
                         )
                         .into_any_element(),
                     DiagramZoom::Scale(scale) => {
-                        let scaled_w = (*width * scale).max(160.);
-                        let scaled_h = (*height * scale).max(80.);
+                        let scaled_w = (*width * scale).max(1.);
+                        let scaled_h = (*height * scale).max(1.);
                         let needs_y_scroll = scaled_h > viewport_h + 0.5;
                         div()
                             .id("guide-diagram-inline")

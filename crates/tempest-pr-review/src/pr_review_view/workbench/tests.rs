@@ -639,6 +639,38 @@ fn guide_diagram_zoom_controls_scale_fit_and_reset_inline(cx: &mut gpui_kit::Tes
     });
     let reset_canvas = cx.debug_bounds("guide-diagram-canvas").expect("reset canvas drawn");
     assert!((f32::from(reset_canvas.size.width) - 1400.).abs() < 2.);
+
+    // Small diagrams also shrink faithfully at 75% and 50%.
+    view.update(cx, |view, cx| {
+        view.workbench.diagram_render = InlineDiagram::Ready {
+            image: tempest_ui::assets::app_icon(),
+            width: 160.,
+            height: 80.,
+        };
+        cx.notify();
+    });
+    cx.run_until_parked();
+    click(cx, "guide-diagram-zoom-out");
+    let small_75 = cx.debug_bounds("guide-diagram-canvas").expect("75% small canvas");
+    assert!((f32::from(small_75.size.width) - 120.).abs() < 2.);
+    assert!((f32::from(small_75.size.height) - 60.).abs() < 2.);
+    click(cx, "guide-diagram-zoom-out");
+    let small_50 = cx.debug_bounds("guide-diagram-canvas").expect("50% small canvas");
+    assert!((f32::from(small_50.size.width) - 80.).abs() < 2.);
+    assert!((f32::from(small_50.size.height) - 40.).abs() < 2.);
+
+    // Replacing a guide with a diagram-free guide resets zoom and expansion so
+    // a subsequent diagram does not inherit stale state.
+    view.update(cx, |view, cx| {
+        view.workbench.diagram_zoom = DiagramZoom::Scale(3.0);
+        view.workbench.diagram_expanded = true;
+        let mut without_diagram = guide.clone();
+        without_diagram.diagram = None;
+        view.workbench.guide = Some(Ok(Rc::new(without_diagram)));
+        view.sync_diagram_render(cx);
+        assert_eq!(view.workbench.diagram_zoom, DiagramZoom::Scale(1.0));
+        assert!(!view.workbench.diagram_expanded);
+    });
 }
 
 #[gpui_kit::test]

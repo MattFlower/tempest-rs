@@ -30,6 +30,7 @@ mod hosts;
 mod language_tests;
 mod layout;
 mod linear;
+mod linear_auto;
 mod move_to_host;
 #[cfg(test)]
 mod multi_window_tests;
@@ -3933,6 +3934,25 @@ impl AppView {
         for (index, repo) in repos.iter().enumerate() {
             let repo_id = repo.id.clone();
             let worktrees = worktrees_map.get(&repo.id).map(Vec::as_slice).unwrap_or_default();
+            let linear_auto_badge = {
+                let core = self.core.read(cx);
+                core.repo_settings
+                    .get(&repo.path)
+                    .and_then(|s| s.linear.as_ref())
+                    .filter(|c| c.is_auto_pickup_enabled())
+                    .map(|cfg| {
+                        let active = core.active_linear_identifiers(&repo.id).len();
+                        let max = cfg.effective_max_concurrent();
+                        let has_err = core
+                            .linear_auto
+                            .status
+                            .get(&repo.path)
+                            .and_then(|s| s.last_error.as_ref())
+                            .is_some();
+                        let paused = core.linear_auto.paused;
+                        (active, max, has_err, paused)
+                    })
+            };
             let group = SharedString::from(format!("repo-row-{}", repo.id));
             // A repository heads its worktrees: smaller, heavier, quieter.
             list = list.child(
@@ -3985,6 +4005,27 @@ impl AppView {
                                 .child(worktrees.len().to_string()),
                         )
                     })
+                    .children(linear_auto_badge.map(|(active, max, has_err, paused)| {
+                        let color = if has_err {
+                            theme::red()
+                        } else if paused {
+                            theme::overlay()
+                        } else {
+                            theme::blue()
+                        };
+                        let text = if paused {
+                            "Auto (paused)".to_owned()
+                        } else {
+                            format!("Auto {active}/{max}")
+                        };
+                        div()
+                            .px_1()
+                            .rounded_sm()
+                            .bg(theme::surface0())
+                            .text_size(px(10.))
+                            .text_color(color)
+                            .child(text)
+                    }))
                     .child({
                         let repo_id = repo.id.clone();
                         div()

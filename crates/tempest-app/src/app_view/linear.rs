@@ -25,6 +25,9 @@ use crate::theme;
 pub(super) struct LinearSettings {
     /// How Tempest is connected; `None` until looked at.
     pub connection: Option<Result<Connection, String>>,
+    /// Whether the active sign-in can update issue statuses (false for older
+    /// read-only OAuth sign-ins).
+    pub has_write_scope: bool,
     /// Set from "Connect with Linear" until that attempt has ended, even
     /// when cancelled (it still holds the loopback port until then); the
     /// flag cancels it.
@@ -57,14 +60,19 @@ impl AppCore {
     pub(super) fn load_linear_connection(&mut self, cx: &mut Context<Self>) {
         let auth = self.linear_client().auth().clone();
         cx.spawn(async move |this, cx| {
-            let connection = cx
+            let loaded = cx
                 .background_executor()
-                .spawn(async move { auth.connection().map_err(|error| error.to_string()) })
+                .spawn(async move {
+                    let conn = auth.connection().map_err(|error| error.to_string());
+                    let writable = auth.has_write_scope().unwrap_or(false);
+                    (conn, writable)
+                })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 // A step under way says how it ended itself.
                 if this.linear_settings.idle() {
-                    this.linear_settings.connection = Some(connection);
+                    this.linear_settings.connection = Some(loaded.0);
+                    this.linear_settings.has_write_scope = loaded.1;
                     cx.notify();
                 }
             });
@@ -108,8 +116,9 @@ impl AppCore {
                                 if is_cancelled() {
                                     return Err(tempest_linear::oauth::cancelled_error());
                                 }
+                                let writable = credentials.has_write_scope();
                                 client.auth().save(credentials, Some(viewer.account()))?;
-                                client.auth().connection()
+                                Ok((client.auth().connection()?, writable))
                             })
                         })
                         .await
@@ -119,7 +128,11 @@ impl AppCore {
             let _ = this.update(cx, |this, cx| {
                 this.linear_settings.connecting = None;
                 match outcome {
-                    Ok(connection) => this.linear_settings.connection = Some(Ok(connection)),
+                    Ok((connection, writable)) => {
+                        this.linear_settings.connection = Some(Ok(connection));
+                        this.linear_settings.has_write_scope = writable;
+                        this.linear_auto.teams = None;
+                    }
                     // Cancelling says nothing more.
                     Err(tempest_linear::Error::SignIn(message))
                         if message.contains("cancelled") => {}
@@ -173,7 +186,11 @@ impl AppCore {
             let _ = this.update(cx, |this, cx| {
                 this.linear_settings.busy = false;
                 match outcome {
-                    Ok(connection) => this.linear_settings.connection = Some(Ok(connection)),
+                    Ok(connection) => {
+                        this.linear_settings.connection = Some(Ok(connection));
+                        this.linear_settings.has_write_scope = true;
+                        this.linear_auto.teams = None;
+                    }
                     Err(tempest_linear::Error::SignInExpired(_)) => {
                         this.linear_settings.error =
                             Some("Linear did not accept that key.".to_owned())
@@ -203,7 +220,11 @@ impl AppCore {
             let _ = this.update(cx, |this, cx| {
                 this.linear_settings.busy = false;
                 match outcome {
-                    Ok(connection) => this.linear_settings.connection = Some(Ok(connection)),
+                    Ok(connection) => {
+                        this.linear_settings.connection = Some(Ok(connection));
+                        this.linear_settings.has_write_scope = false;
+                        this.linear_auto.teams = None;
+                    }
                     Err(error) => this.linear_settings.error = Some(error.to_string()),
                 }
                 cx.notify();
@@ -219,11 +240,11 @@ pub(super) fn key_input(window: &mut Window, cx: &mut Context<AppView>) -> Entit
 }
 
 pub(super) fn linear_page(view: &WeakEntity<AppView>) -> SettingPage {
-    let (account_view, key_view) = (view.clone(), view.clone());
+    let (account_view, key_view, auto_view) = (view.clone(), view.clone(), view.clone());
     SettingPage::new("Linear")
         .icon(Icon::new(IconName::CircleDot))
         .description(
-            "Lets New Worktree start a worktree from a Linear issue (From Linear), as the tempest command line does with --from-issue TEM-9.",
+            "Lets New Worktree start a worktree from a Linear issue (From Linear), updates issue statuses when creating or archiving worktrees, and continually picks up available tickets per repository.",
         )
         .group(
             SettingGroup::new().title("Account").item(
@@ -240,6 +261,25 @@ pub(super) fn linear_page(view: &WeakEntity<AppView>) -> SettingPage {
                 .item(
                     SettingItem::render(move |_, _, cx| key_field(&key_view, cx))
                         .keywords(["linear", "api key", "token", "personal"]),
+                ),
+        )
+        .group(
+            SettingGroup::new()
+                .title("Automatic ticket pickup")
+                .description(
+                    "Configure status names, concurrency limits, and automatic pickup per repository in Repository Settings (right-click a repository in the sidebar).",
+                )
+                .item(
+                    SettingItem::render(move |_, _, cx| auto_pickup_field(&auto_view, cx))
+                        .keywords([
+                            "linear",
+                            "auto",
+                            "automatic",
+                            "pickup",
+                            "tickets",
+                            "status",
+                            "workflow",
+                        ]),
                 ),
         )
 }
@@ -353,9 +393,38 @@ fn account_field(view: &WeakEntity<AppView>, cx: &App) -> AnyElement {
                     );
                 }
                 body = body.child(row);
+                if matches!(connection, Connection::OAuth(_)) && !state.has_write_scope {
+                    let reconnect = core_entity.clone();
+                    body = body.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_size(px(12.))
+                                    .text_color(theme::yellow())
+                                    .child(
+                                        "This sign-in is read-only. Reconnect to let Tempest update issue statuses.",
+                                    ),
+                            )
+                            .child(
+                                Button::new("linear-reconnect-write")
+                                    .debug_selector(|| "linear-reconnect-write".to_owned())
+                                    .outline()
+                                    .xsmall()
+                                    .disabled(state.busy)
+                                    .label("Reconnect")
+                                    .on_click(move |_, _, cx| {
+                                        reconnect.update(cx, |core, cx| core.connect_linear(cx));
+                                    }),
+                            ),
+                    );
+                }
                 if !kept {
                     body = body.child(note(
-                        "Opens Linear in your browser to approve Tempest. Tempest asks only to read.",
+                        "Opens Linear in your browser to approve Tempest (read and write, so Tempest can update issue statuses).",
                     ));
                 }
             }
@@ -364,6 +433,130 @@ fn account_field(view: &WeakEntity<AppView>, cx: &App) -> AnyElement {
     if let Some(error) = &state.error {
         body = body.child(div().text_size(px(12.)).text_color(theme::red()).child(error.clone()));
     }
+    body.into_any_element()
+}
+
+fn auto_pickup_field(view: &WeakEntity<AppView>, cx: &App) -> AnyElement {
+    let Some(app) = view.upgrade() else {
+        return div().into_any_element();
+    };
+    let core_entity = app.read(cx).core.clone();
+    let core = core_entity.read(cx);
+    let paused = core.linear_auto.paused;
+
+    let enabled_repos: Vec<_> = core
+        .repos
+        .iter()
+        .filter_map(|repo| {
+            let cfg = core
+                .repo_settings
+                .get(&repo.path)
+                .and_then(|s| s.linear.as_ref())
+                .filter(|c| c.is_auto_pickup_enabled())?
+                .clone();
+            let active = core.active_linear_identifiers(&repo.id).len();
+            let status = core.linear_auto.status.get(&repo.path).cloned();
+            let in_flight = core.linear_auto.in_flight_repos.contains(&repo.path);
+            Some((repo.clone(), cfg, active, status, in_flight))
+        })
+        .collect();
+
+    if enabled_repos.is_empty() {
+        return note("No repositories have automatic Linear ticket pickup enabled yet.")
+            .into_any_element();
+    }
+
+    let toggle_pause = core_entity.clone();
+    let mut body = div().w_full().flex().flex_col().gap_2().child(
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(note(if paused {
+                "Automatic ticket pickup is paused."
+            } else {
+                "Checking enabled repositories every minute and whenever a worktree is archived."
+            }))
+            .child(
+                Button::new("linear-auto-pause-toggle")
+                    .debug_selector(|| "linear-auto-pause-toggle".to_owned())
+                    .outline()
+                    .xsmall()
+                    .label(if paused { "Resume" } else { "Pause" })
+                    .on_click(move |_, _, cx| {
+                        toggle_pause
+                            .update(cx, |core, cx| core.set_linear_auto_paused(!paused, cx));
+                    }),
+            ),
+    );
+
+    for (idx, (repo, cfg, active, status, in_flight)) in enabled_repos.into_iter().enumerate() {
+        let max = cfg.effective_max_concurrent();
+        let team = cfg.effective_team_key().unwrap_or("Any team");
+        let avail = cfg.effective_available_status();
+        let in_prog = if cfg.should_move_to_in_progress() {
+            cfg.effective_in_progress_status()
+        } else {
+            "unchanged"
+        };
+        let done =
+            if cfg.should_move_to_done() { cfg.effective_done_status() } else { "unchanged" };
+        let summary = format!("{team} · {avail} → {in_prog} → {done}");
+        let error = status.as_ref().and_then(|s| s.last_error.clone());
+        let repo_path = repo.path.clone();
+        let check_core = core_entity.clone();
+        body = body.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .p_2()
+                .rounded_md()
+                .bg(theme::mantle())
+                .border_1()
+                .border_color(theme::surface1())
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(12.))
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .truncate()
+                                .child(repo.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(theme::overlay())
+                                .child(format!("{active}/{max} active")),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!("linear-auto-check-{idx}")))
+                                .outline()
+                                .xsmall()
+                                .disabled(paused || in_flight)
+                                .label(if in_flight { "Checking…" } else { "Check Now" })
+                                .on_click(move |_, _, cx| {
+                                    let path = repo_path.clone();
+                                    check_core.update(cx, |core, cx| {
+                                        core.trigger_linear_pickup_for_repo(&path, true, cx);
+                                    });
+                                }),
+                        ),
+                )
+                .child(note(summary))
+                .children(
+                    error.map(|err| div().text_size(px(11.)).text_color(theme::red()).child(err)),
+                ),
+        );
+    }
+
     body.into_any_element()
 }
 

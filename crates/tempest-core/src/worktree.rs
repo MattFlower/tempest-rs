@@ -194,6 +194,8 @@ pub struct ArchivedWorktree {
     pub branch_delete_error: Option<String>,
     /// Updating `issue-links.json` failed. The worktree is archived all the same.
     pub issue_link_error: Option<String>,
+    /// The issue that was linked to this worktree before archiving, if any.
+    pub removed_issue_link: Option<crate::issue::LinkedIssue>,
 }
 
 enum ArchiveBranch {
@@ -1418,9 +1420,11 @@ impl WorktreeManager {
         };
         provider.archive_worktree_checked(&worktree.name, path, allow_dirty)?;
         let _ = std::fs::remove_dir_all(self.paths.webpage_previews_dir().join(&worktree.id));
+        let mut removed_issue_link = None;
         let issue_link_error =
             crate::issue::IssueLinkStore::update_if_changed(&self.paths, |links| {
-                links.remove(&worktree.path)
+                removed_issue_link = links.take(&worktree.path);
+                removed_issue_link.is_some()
             })
             .err()
             .map(|error| {
@@ -1444,7 +1448,7 @@ impl WorktreeManager {
             }),
             None => stale_notice,
         };
-        Ok(ArchivedWorktree { branch_delete_error, issue_link_error })
+        Ok(ArchivedWorktree { branch_delete_error, issue_link_error, removed_issue_link })
     }
 
     /// Ask the VCS again which worktrees a repository has.
@@ -1457,6 +1461,16 @@ impl WorktreeManager {
             self.repos[index].worktrees = worktrees;
         }
         self.repos[index].worktrees.clone()
+    }
+
+    /// Ask the VCS which worktrees a repository currently has on disk without
+    /// mutating the manager's cached list.
+    pub fn current_worktrees(&self, repo_id: &str) -> Vec<Worktree> {
+        let Some(entry) = self.repos.iter().find(|entry| entry.repo.id == repo_id) else {
+            return Vec::new();
+        };
+        self.list_worktrees(&entry.repo, entry.provider.as_ref())
+            .unwrap_or_else(|_| entry.worktrees.clone())
     }
 
     /// Refresh every repository and return the ones whose set of worktrees
@@ -1844,7 +1858,11 @@ mod tests {
         std::fs::remove_file(&keep).unwrap();
         assert_eq!(
             manager.archive_worktree(&renamed.worktree.id, false).unwrap(),
-            ArchivedWorktree { branch_delete_error: None, issue_link_error: None }
+            ArchivedWorktree {
+                branch_delete_error: None,
+                issue_link_error: None,
+                removed_issue_link: None,
+            }
         );
         assert!(!Path::new(&renamed.new_path).exists());
         assert!(!previews.join(&renamed.worktree.id).exists());

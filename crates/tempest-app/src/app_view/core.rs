@@ -367,6 +367,8 @@ pub(crate) struct AppCore {
     pub(super) linear: tempest_linear::LinearIssueProvider,
     /// What Settings → Linear shows.
     pub(super) linear_settings: super::linear::LinearSettings,
+    /// Automatic Linear ticket pickup loop state and cached teams/workflow states.
+    pub(super) linear_auto: super::linear_auto::LinearAutoState,
     /// Where Linear sends the browser back to; tests use 0 (any free port).
     pub(super) linear_redirect_port: u16,
     /// Stands in for the browser in tests: given Linear's approval page.
@@ -727,6 +729,7 @@ impl AppCore {
                 ),
             )),
             linear_settings: Default::default(),
+            linear_auto: Default::default(),
             linear_redirect_port: tempest_linear::oauth::REDIRECT_PORT,
             #[cfg(test)]
             linear_browser: None,
@@ -2564,6 +2567,7 @@ impl AppCore {
         self._tasks.push(autosave);
         self.watch_session_host(cx);
         self.start_pr_watch(cx);
+        self.start_linear_auto(cx);
 
         // ONE app-quit handler for the whole process.
         cx.on_app_quit(|this, cx| {

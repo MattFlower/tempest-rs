@@ -1582,7 +1582,7 @@ impl Control {
                 }
             }
             .map_err(|error| ControlError::new(400, "workspace_create_failed", error))?;
-            let created = manager
+            let mut created = manager
                 .create_worktree_from_issue(
                     &repo.id,
                     (!name.is_empty()).then_some(name.as_str()),
@@ -1590,6 +1590,18 @@ impl Control {
                     &detail,
                 )
                 .map_err(|error| ControlError::new(400, "workspace_create_failed", error.0))?;
+            let linear_cfg = manager.repo_settings(&repo.path).linear.unwrap_or_default();
+            if detail.source == tempest_core::issue::IssueSource::Linear
+                && linear_cfg.should_move_to_in_progress()
+                && let Some(identifier) = detail.identifier.as_deref()
+            {
+                let target = linear_cfg.effective_in_progress_status();
+                if let Err(error) = linear.client().update_issue_state_by_name(identifier, target) {
+                    created.warnings.push(format!(
+                        "Could not move Linear issue {identifier} to \"{target}\": {error}"
+                    ));
+                }
+            }
             default_issue_prompt = Some(tempest_core::issue::issue_agent_prompt(&detail));
             linked_issue = Some(detail.to_linked());
             created

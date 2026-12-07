@@ -5,11 +5,15 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use tempest_core::config::{LinearRepoConfig, LinearTicketScope};
 use tempest_core::issue::{IssueProvider, IssueSource};
 use tempest_linear::credentials::MemoryStore;
 use tempest_linear::fake::{FakeLinear, browser_get, issue_json};
 use tempest_linear::oauth::{CLIENT_ID, SignIn};
-use tempest_linear::{Auth, Connection, Credentials, Error, LinearClient, LinearIssueProvider};
+use tempest_linear::{
+    Auth, ClaimOutcome, Connection, Credentials, Error, LinearClient, LinearIssueProvider,
+    StateTransition,
+};
 
 fn signed_in(fake: &FakeLinear) -> (Auth, Credentials) {
     let sign_in = SignIn::start_with(&fake.endpoints, CLIENT_ID, 0).unwrap();
@@ -38,7 +42,8 @@ fn connect_with_linear_then_fetch_and_list_issues() {
         panic!("expected OAuth credentials, got {credentials:?}");
     };
     assert_eq!(access_token, &fake.access_token());
-    assert_eq!(scope, "read");
+    assert_eq!(scope, "read,write");
+    assert!(credentials.has_write_scope());
 
     let client = LinearClient::new(auth.clone());
     let viewer = client.viewer_for(&credentials).unwrap();
@@ -226,4 +231,273 @@ fn replacing_a_sign_in_revokes_the_one_before() {
     auth.save(Credentials::ApiKey { key: "lin_api_new".into() }, None).unwrap();
     assert_eq!(fake.revoked(), [refresh_token]);
     assert!(matches!(auth.connection().unwrap(), Connection::ApiKey(None)));
+}
+
+#[test]
+fn lists_teams_finds_available_tickets_and_transitions_states() {
+    let fake = FakeLinear::start();
+    fake.accept_api_key("lin_api_key");
+    let mut low = issue_json("TEM-10", "Low priority", "desc", "me/tem-10");
+    low["priority"] = serde_json::json!(4);
+    let mut urgent = issue_json("TEM-12", "Urgent bug", "desc", "me/tem-12");
+    urgent["priority"] = serde_json::json!(1);
+    let mut in_progress = issue_json("TEM-11", "Already started", "desc", "me/tem-11");
+    in_progress["state"] = serde_json::json!({ "id": "state-tem-in-progress", "name": "In Progress", "type": "started" });
+    let mut other_team = issue_json("OPS-1", "Other team", "desc", "me/ops-1");
+    other_team["priority"] = serde_json::json!(1);
+    let mut unassigned = issue_json("TEM-13", "Unassigned medium", "desc", "me/tem-13");
+    unassigned["priority"] = serde_json::json!(3);
+    unassigned["assignee"] = serde_json::Value::Null;
+    let mut teammate = issue_json("TEM-14", "Teammate ticket", "desc", "me/tem-14");
+    teammate["priority"] = serde_json::json!(2);
+    teammate["assignee"] = serde_json::json!({ "name": "Alice" });
+
+    for issue in [low, urgent, in_progress, other_team, unassigned, teammate] {
+        fake.add_issue(issue);
+    }
+
+    let auth = Auth::new(Arc::new(MemoryStore::default()), fake.endpoints.clone());
+    auth.save(Credentials::ApiKey { key: "lin_api_key".into() }, None).unwrap();
+    let client = LinearClient::new(auth);
+
+    let teams = client.list_teams().unwrap();
+    let team_keys: Vec<&str> = teams.iter().map(|t| t.key.as_str()).collect();
+    assert_eq!(team_keys, ["OPS", "TEM"]);
+    let tem_states: Vec<&str> =
+        teams[1].sorted_states().into_iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(tem_states, ["Backlog", "Todo", "In Progress", "In Review", "Done", "Canceled"]);
+
+    // Filter by team + default "Todo" available status + priority ordering.
+    let cfg = LinearRepoConfig {
+        auto_pickup: Some(true),
+        team_key: Some("TEM".into()),
+        ..Default::default()
+    };
+    let available = client.find_available_issues(&cfg).unwrap();
+    let ids: Vec<&str> = available.iter().map(|i| i.identifier.as_str()).collect();
+    assert_eq!(ids, ["TEM-12", "TEM-14", "TEM-13", "TEM-10"]);
+
+    // UnassignedOrMine excludes Alice's ticket.
+    let mine_cfg = LinearRepoConfig { scope: Some(LinearTicketScope::UnassignedOrMine), ..cfg };
+    let mine_ids: Vec<String> = client
+        .find_available_issues(&mine_cfg)
+        .unwrap()
+        .into_iter()
+        .map(|i| i.identifier)
+        .collect();
+    assert_eq!(mine_ids, ["TEM-12", "TEM-13", "TEM-10"]);
+
+    // Claiming transitions Todo -> In Progress, attaches the claim marker, and
+    // returns previous state ID.
+    let claimed = client
+        .claim_issue_for_worktree(
+            "TEM-12",
+            "Todo",
+            Some("In Progress"),
+            "inst-a",
+            "claim-1",
+            Duration::ZERO,
+        )
+        .unwrap();
+    match claimed {
+        ClaimOutcome::Claimed { issue, previous_state_id, claim_attachment_id } => {
+            assert_eq!(issue.summary.state.name, "In Progress");
+            assert_eq!(previous_state_id.as_deref(), Some("state-tem-todo"));
+            assert!(claim_attachment_id.is_some());
+        }
+        other => panic!("expected Claimed, got {other:?}"),
+    }
+    assert_eq!(fake.issue_state("TEM-12").as_deref(), Some("In Progress"));
+    assert_eq!(fake.attachment_claim_id("TEM-12").as_deref(), Some("claim-1"));
+
+    // Claiming the same ticket again reports NoLongerAvailable.
+    let second = client
+        .claim_issue_for_worktree(
+            "TEM-12",
+            "Todo",
+            Some("In Progress"),
+            "inst-b",
+            "claim-2",
+            Duration::ZERO,
+        )
+        .unwrap();
+    assert!(matches!(
+        second,
+        ClaimOutcome::NoLongerAvailable { current_state } if current_state == "In Progress"
+    ));
+
+    // If a competing instance overwrites the claim marker during the verify window,
+    // claim_issue_for_worktree yields with ClaimedByAnother.
+    fake.set_competing_claim("TEM-13", "inst-winner", "claim-winner");
+    let lost = client
+        .claim_issue_for_worktree(
+            "TEM-13",
+            "Todo",
+            Some("In Progress"),
+            "inst-loser",
+            "claim-loser",
+            Duration::ZERO,
+        )
+        .unwrap();
+    assert!(matches!(
+        lost,
+        ClaimOutcome::ClaimedByAnother { winner_instance: Some(ref w) } if w == "inst-winner"
+    ));
+
+    // Moving to Done via update_issue_state_to_done transitions In Progress -> Done
+    // and cleans up the Tempest claim attachment.
+    let done = client.update_issue_state_to_done("TEM-12", Some("acme"), "Done").unwrap();
+    assert!(done.cleanup_warning.is_none());
+    assert!(matches!(
+        done.transition,
+        StateTransition::Moved { ref previous_state, ref issue }
+            if previous_state == "In Progress" && issue.summary.state.name == "Done"
+    ));
+    assert_eq!(fake.issue_state("TEM-12").as_deref(), Some("Done"));
+    assert_eq!(fake.attachment_claim_id("TEM-12"), None, "claim attachment cleaned up on done");
+
+    // Repeating on a completed or canceled issue skips overwriting it (F17).
+    let repeat_done = client.update_issue_state_to_done("TEM-12", Some("acme"), "Done").unwrap();
+    assert!(matches!(repeat_done.transition, StateTransition::SkippedTerminal { .. }));
+    fake.set_issue_state("TEM-10", "Canceled");
+    let canceled = client.update_issue_state_to_done("TEM-10", Some("acme"), "Done").unwrap();
+    assert!(matches!(canceled.transition, StateTransition::SkippedTerminal { .. }));
+    assert_eq!(fake.issue_state("TEM-10").as_deref(), Some("Canceled"));
+
+    // Cross-workspace guard refuses to touch a ticket whose stored URL belongs
+    // to a different Linear workspace than the currently connected one (F2).
+    let wrong_ws =
+        client.update_issue_state_to_done("TEM-14", Some("other-workspace"), "Done").unwrap_err();
+    assert!(wrong_ws.to_string().contains("other-workspace"), "{wrong_ws}");
+    assert_eq!(fake.issue_state("TEM-14").as_deref(), Some("Todo"));
+
+    // Unknown status reports available statuses clearly.
+    let err = client.update_issue_state_by_name("TEM-12", "Shipped").unwrap_err();
+    assert!(err.to_string().contains("no status named \"Shipped\""), "{err}");
+    assert!(err.to_string().contains("Done"), "{err}");
+}
+
+#[test]
+fn claim_verify_error_rolls_back_done_surfaces_cleanup_warning_and_unicode_status_matches() {
+    let fake = FakeLinear::start();
+    fake.accept_api_key("k");
+    fake.set_team_states(
+        "UNI",
+        vec![
+            serde_json::json!({ "id": "s-uni-avail", "name": "À faire", "type": "unstarted", "position": 0.0 }),
+            serde_json::json!({ "id": "s-uni-prog", "name": "En cours", "type": "started", "position": 1.0 }),
+            serde_json::json!({ "id": "s-uni-done", "name": "Terminé", "type": "completed", "position": 2.0 }),
+        ],
+    );
+    let mut uni_issue = issue_json("UNI-1", "Unicode status", "desc", "me/uni-1");
+    uni_issue["state"] =
+        serde_json::json!({ "id": "s-uni-avail", "name": "À faire", "type": "unstarted" });
+    fake.add_issue(uni_issue);
+    let auth = Auth::new(Arc::new(MemoryStore::default()), fake.endpoints.clone());
+    auth.save(Credentials::ApiKey { key: "k".into() }, None).unwrap();
+    let client = LinearClient::new(auth);
+
+    // F11: Non-ASCII case folding ("à faire" matches "À faire").
+    let cfg = LinearRepoConfig {
+        auto_pickup: Some(true),
+        team_key: Some("UNI".into()),
+        available_status: Some("à faire".into()),
+        in_progress_status: Some("en cours".into()),
+        done_status: Some("terminé".into()),
+        ..Default::default()
+    };
+    let found = client.find_available_issues(&cfg).unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].identifier, "UNI-1");
+
+    // F1: Verification read failure rolls back both status and claim attachment.
+    fake.set_attachment_read_error(Some("verify read timeout"));
+    let err = client
+        .claim_issue_for_worktree(
+            "UNI-1",
+            "à faire",
+            Some("en cours"),
+            "inst-1",
+            "claim-1",
+            Duration::ZERO,
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("verify read timeout"), "{err}");
+    assert_eq!(fake.issue_state("UNI-1").as_deref(), Some("À faire"), "state rolled back");
+    assert_eq!(fake.attachment_claim_id("UNI-1"), None, "claim attachment rolled back");
+    fake.set_attachment_read_error(None);
+
+    // Claim succeeds once verification read works, then Done surfaces cleanup warning if
+    // deleting the claim attachment fails (F10).
+    let claimed = client
+        .claim_issue_for_worktree(
+            "UNI-1",
+            "à faire",
+            Some("en cours"),
+            "inst-1",
+            "claim-2",
+            Duration::ZERO,
+        )
+        .unwrap();
+    assert!(matches!(claimed, ClaimOutcome::Claimed { .. }));
+    fake.set_attachment_delete_error(Some("delete timed out"));
+    let done = client.update_issue_state_to_done("UNI-1", Some("acme"), "terminé").unwrap();
+    assert!(matches!(done.transition, StateTransition::Moved { .. }));
+    assert!(
+        done.cleanup_warning.as_deref().is_some_and(|w| w.contains("delete timed out")),
+        "expected cleanup warning, got {:?}",
+        done.cleanup_warning
+    );
+}
+
+#[test]
+fn read_only_oauth_token_reports_reconnect_guidance_on_write() {
+    let fake = FakeLinear::start();
+    fake.set_oauth_scope("read");
+    fake.add_issue(issue_json("TEM-9", "Ticket", "", "me/tem-9"));
+    let (auth, credentials) = signed_in(&fake);
+    assert!(!credentials.has_write_scope());
+    auth.save(credentials, None).unwrap();
+    assert!(!auth.has_write_scope().unwrap());
+
+    let client = LinearClient::new(auth);
+    let err = client.update_issue_state_by_name("TEM-9", "In Progress").unwrap_err();
+    assert!(err.to_string().contains("Settings → Linear"), "{err}");
+    assert_eq!(fake.issue_state("TEM-9").as_deref(), Some("Todo"));
+}
+
+#[test]
+fn available_query_is_case_insensitive_pages_past_300_and_teams_query_is_flat() {
+    let fake = FakeLinear::start();
+    fake.accept_api_key("k");
+    for n in 1..=305 {
+        let mut issue = issue_json(&format!("TEM-{n}"), &format!("Ticket {n}"), "", "");
+        issue["priority"] = serde_json::json!(if n == 305 { 1 } else { 4 });
+        fake.add_issue(issue);
+    }
+    let auth = Auth::new(Arc::new(MemoryStore::default()), fake.endpoints.clone());
+    auth.save(Credentials::ApiKey { key: "k".into() }, None).unwrap();
+    let client = LinearClient::new(auth);
+
+    // Lowercase available_status matches "Todo" via eqIgnoreCase and reads page 4.
+    let cfg = LinearRepoConfig {
+        auto_pickup: Some(true),
+        available_status: Some("todo".into()),
+        team_key: Some("TEM".into()),
+        ..Default::default()
+    };
+    let available = client.find_available_issues(&cfg).unwrap();
+    assert_eq!(available.len(), 305);
+    assert_eq!(available[0].identifier, "TEM-305", "urgent ticket on page 4 ranked first");
+    let search_req = fake.requests().into_iter().find(|r| r.body.contains("issues(")).unwrap();
+    assert!(search_req.body.contains("eqIgnoreCase"), "{}", search_req.body);
+
+    // list_teams uses separate flat teams + workflowStates queries (under complexity cap).
+    let teams = client.list_teams().unwrap();
+    assert_eq!(teams.len(), 1);
+    assert_eq!(teams[0].key, "TEM");
+    assert!(!teams[0].states.nodes.is_empty());
+    let team_req = fake.requests().into_iter().find(|r| r.body.contains("teams(")).unwrap();
+    assert!(!team_req.body.contains("states("), "teams query must stay flat: {}", team_req.body);
+    assert!(fake.requests().iter().any(|r| r.body.contains("workflowStates(")));
 }

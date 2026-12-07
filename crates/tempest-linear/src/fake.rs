@@ -26,10 +26,22 @@ pub struct Recorded {
 struct State {
     viewer: Value,
     issues: Vec<Value>,
+    /// Workflow states per team key (`TEM` → states array).
+    team_states: HashMap<String, Vec<Value>>,
+    /// Attachments per issue ID (`id-TEM-9` → attachments array).
+    attachments: HashMap<String, Vec<Value>>,
+    next_attachment_id: u64,
+    /// One-shot simulated competing writer: `(uppercase_identifier -> (other_instance, other_claim))`.
+    /// Immediately after `attachmentCreate` writes a claim for that issue, the
+    /// fake overwrites it with the competing writer's claim so tests can
+    /// deterministically exercise the write-then-verify loser path.
+    competing_claims: HashMap<String, (String, String)>,
     /// Accepted API keys.
     api_keys: Vec<String>,
     access_token: String,
     refresh_token: String,
+    /// Scope granted by OAuth token responses (default `"read,write"`).
+    oauth_scope: String,
     /// Seconds each access token is said to last.
     expires_in: u64,
     refreshes: u32,
@@ -38,6 +50,12 @@ struct State {
     revoked: Vec<String>,
     /// Answer revocations with a server error.
     revoke_fails: bool,
+    /// Make `issueUpdate` mutations fail with this error message.
+    update_error: Option<String>,
+    /// Make attachment verification reads (`issue(id) { attachments(...) }`) fail.
+    attachment_read_error: Option<String>,
+    /// Make `attachmentDelete` mutations fail with this error message.
+    attachment_delete_error: Option<String>,
     requests: Vec<Recorded>,
 }
 
@@ -49,10 +67,24 @@ pub struct FakeLinear {
     port: u16,
 }
 
+/// Default workflow states for a team in [`FakeLinear`].
+pub fn default_team_states(team_key: &str) -> Vec<Value> {
+    let key = team_key.to_ascii_lowercase();
+    vec![
+        json!({ "id": format!("state-{key}-backlog"), "name": "Backlog", "type": "backlog", "position": 0.0 }),
+        json!({ "id": format!("state-{key}-todo"), "name": "Todo", "type": "unstarted", "position": 1.0 }),
+        json!({ "id": format!("state-{key}-in-progress"), "name": "In Progress", "type": "started", "position": 2.0 }),
+        json!({ "id": format!("state-{key}-in-review"), "name": "In Review", "type": "started", "position": 3.0 }),
+        json!({ "id": format!("state-{key}-done"), "name": "Done", "type": "completed", "position": 4.0 }),
+        json!({ "id": format!("state-{key}-canceled"), "name": "Canceled", "type": "canceled", "position": 5.0 }),
+    ]
+}
+
 /// A full issue as Linear's API returns it.
 pub fn issue_json(identifier: &str, title: &str, description: &str, branch: &str) -> Value {
     let number: u64 = identifier.rsplit('-').next().and_then(|n| n.parse().ok()).unwrap_or(1);
     let team = identifier.split('-').next().unwrap_or("TEM");
+    let team_lower = team.to_ascii_lowercase();
     json!({
         "id": format!("id-{identifier}"),
         "identifier": identifier,
@@ -61,8 +93,8 @@ pub fn issue_json(identifier: &str, title: &str, description: &str, branch: &str
         "url": format!("https://linear.app/acme/issue/{identifier}/x"),
         "updatedAt": "2026-12-06T10:00:00.000Z",
         "priority": 0,
-        "state": { "name": "Todo", "type": "unstarted" },
-        "team": { "key": team, "name": "Tempest" },
+        "state": { "id": format!("state-{team_lower}-todo"), "name": "Todo", "type": "unstarted" },
+        "team": { "id": format!("team-{team_lower}"), "key": team, "name": "Tempest" },
         "assignee": { "name": "Matt" },
         "creator": { "name": "Matt" },
         "labels": { "nodes": [] },
@@ -82,6 +114,7 @@ impl FakeLinear {
             }),
             access_token: "at-0".into(),
             refresh_token: "rt-0".into(),
+            oauth_scope: "read,write".into(),
             expires_in: 86_399,
             ..State::default()
         }));
@@ -103,7 +136,113 @@ impl FakeLinear {
 
     /// Answer `issue` and list it in searches.
     pub fn add_issue(&self, issue: Value) {
-        self.state.lock().unwrap().issues.push(issue);
+        let mut state = self.state.lock().unwrap();
+        if let Some(team_key) = issue["team"]["key"].as_str() {
+            state
+                .team_states
+                .entry(team_key.to_owned())
+                .or_insert_with(|| default_team_states(team_key));
+        }
+        state.issues.push(issue);
+    }
+
+    /// Replace the workflow states for `team_key`.
+    pub fn set_team_states(&self, team_key: &str, states: Vec<Value>) {
+        self.state.lock().unwrap().team_states.insert(team_key.to_owned(), states);
+    }
+
+    /// Current status name of an issue in the fake, by identifier.
+    pub fn issue_state(&self, identifier: &str) -> Option<String> {
+        let wanted = identifier.to_ascii_uppercase();
+        self.state
+            .lock()
+            .unwrap()
+            .issues
+            .iter()
+            .find(|i| i["identifier"].as_str().is_some_and(|id| id.eq_ignore_ascii_case(&wanted)))
+            .and_then(|i| i["state"]["name"].as_str().map(str::to_owned))
+    }
+
+    /// Change an issue's status directly (e.g. simulating another user or machine).
+    pub fn set_issue_state(&self, identifier: &str, state_name: &str) {
+        let wanted = identifier.to_ascii_uppercase();
+        let mut state = self.state.lock().unwrap();
+        let team_key = state
+            .issues
+            .iter()
+            .find(|i| i["identifier"].as_str().is_some_and(|id| id.eq_ignore_ascii_case(&wanted)))
+            .and_then(|i| i["team"]["key"].as_str().map(str::to_owned));
+        let Some(team_key) = team_key else {
+            return;
+        };
+        let states = state
+            .team_states
+            .entry(team_key.clone())
+            .or_insert_with(|| default_team_states(&team_key))
+            .clone();
+        let found = states
+            .into_iter()
+            .find(|s| s["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(state_name)))
+            .unwrap_or_else(|| {
+                json!({
+                    "id": format!("state-{}-{}", team_key.to_ascii_lowercase(), state_name.to_ascii_lowercase().replace(' ', "-")),
+                    "name": state_name,
+                    "type": "started"
+                })
+            });
+        if let Some(issue) = state
+            .issues
+            .iter_mut()
+            .find(|i| i["identifier"].as_str().is_some_and(|id| id.eq_ignore_ascii_case(&wanted)))
+        {
+            issue["state"] = found;
+        }
+    }
+
+    /// Configure the OAuth scope granted by `/oauth/token` (default `"read,write"`).
+    pub fn set_oauth_scope(&self, scope: &str) {
+        self.state.lock().unwrap().oauth_scope = scope.to_owned();
+    }
+
+    /// Force `issueUpdate` mutations to fail with `message` (or clear with `None`).
+    pub fn set_update_error(&self, message: Option<&str>) {
+        self.state.lock().unwrap().update_error = message.map(str::to_owned);
+    }
+
+    /// Force claim-attachment verification reads (`attachments(...)`) to fail.
+    pub fn set_attachment_read_error(&self, message: Option<&str>) {
+        self.state.lock().unwrap().attachment_read_error = message.map(str::to_owned);
+    }
+
+    /// Force `attachmentDelete` mutations to fail with `message` (or clear with `None`).
+    pub fn set_attachment_delete_error(&self, message: Option<&str>) {
+        self.state.lock().unwrap().attachment_delete_error = message.map(str::to_owned);
+    }
+
+    /// Return the current Tempest claim ID attached to `identifier`, if any.
+    pub fn attachment_claim_id(&self, identifier: &str) -> Option<String> {
+        let wanted = identifier.to_ascii_uppercase();
+        let state = self.state.lock().unwrap();
+        let issue_id = state
+            .issues
+            .iter()
+            .find(|i| i["identifier"].as_str().is_some_and(|id| id.eq_ignore_ascii_case(&wanted)))
+            .and_then(|i| i["id"].as_str())?;
+        state
+            .attachments
+            .get(issue_id)?
+            .iter()
+            .find(|att| att["url"].as_str() == Some(crate::api::CLAIM_ATTACHMENT_URL))
+            .and_then(|att| att["metadata"]["claimId"].as_str().map(str::to_owned))
+    }
+
+    /// Simulate another Tempest instance overwriting the claim attachment for
+    /// `identifier` right after the next `attachmentCreate` on it.
+    pub fn set_competing_claim(&self, identifier: &str, other_instance: &str, other_claim: &str) {
+        self.state.lock().unwrap().competing_claims.insert(
+            identifier.to_ascii_uppercase(),
+            (other_instance.to_owned(), other_claim.to_owned()),
+        );
     }
 
     /// Accept this personal API key.
@@ -260,29 +399,365 @@ fn graphql(state: &mut State, authorization: Option<&str>, body: &str) -> (u16, 
     if query.contains("viewer") {
         return (200, json!({ "data": { "viewer": state.viewer } }));
     }
+    if query.contains("attachmentCreate(") {
+        let is_oauth = authorization.is_some_and(|v| v.starts_with("Bearer "));
+        if is_oauth
+            && !state
+                .oauth_scope
+                .split(|c: char| c.is_whitespace() || c == ',')
+                .any(|s| s == "write")
+        {
+            return (
+                403,
+                json!({ "errors": [{ "message": "Missing write scope", "extensions": { "code": "FORBIDDEN" } }] }),
+            );
+        }
+        let input = &request["variables"]["input"];
+        let wanted = input["issueId"].as_str().unwrap_or_default();
+        let Some((issue_id, identifier)) = state
+            .issues
+            .iter()
+            .find(|i| {
+                i["id"].as_str() == Some(wanted)
+                    || i["identifier"].as_str().is_some_and(|id| id.eq_ignore_ascii_case(wanted))
+            })
+            .and_then(|i| {
+                Some((i["id"].as_str()?.to_owned(), i["identifier"].as_str()?.to_ascii_uppercase()))
+            })
+        else {
+            return (200, json!({ "errors": [{ "message": "Entity not found: Issue" }] }));
+        };
+        let url = input["url"].as_str().unwrap_or_default().to_owned();
+        let title = input["title"].as_str().unwrap_or_default().to_owned();
+        let subtitle = input["subtitle"].as_str().unwrap_or_default().to_owned();
+        let metadata = input["metadata"].clone();
+        let next_id = {
+            state.next_attachment_id += 1;
+            format!("att-{}", state.next_attachment_id)
+        };
+        let list = state.attachments.entry(issue_id.clone()).or_default();
+        let saved = if let Some(existing) =
+            list.iter_mut().find(|att| att["url"].as_str() == Some(url.as_str()))
+        {
+            existing["title"] = json!(title);
+            existing["subtitle"] = json!(subtitle);
+            existing["metadata"] = metadata;
+            existing.clone()
+        } else {
+            let created = json!({
+                "id": next_id,
+                "url": url,
+                "title": title,
+                "subtitle": subtitle,
+                "metadata": metadata,
+            });
+            list.push(created.clone());
+            created
+        };
+        // If a test armed a competing writer on this issue, overwrite the
+        // stored attachment metadata immediately after returning our reply.
+        if let Some((other_instance, other_claim)) = state.competing_claims.remove(&identifier)
+            && let Some(list) = state.attachments.get_mut(&issue_id)
+            && let Some(att) = list
+                .iter_mut()
+                .find(|att| att["url"].as_str() == Some(crate::api::CLAIM_ATTACHMENT_URL))
+        {
+            att["metadata"] = json!({
+                "claimId": other_claim,
+                "instanceId": other_instance,
+            });
+        }
+        return (
+            200,
+            json!({ "data": { "attachmentCreate": { "success": true, "attachment": saved } } }),
+        );
+    }
+    if query.contains("attachmentDelete(") {
+        if let Some(error) = &state.attachment_delete_error {
+            return (200, json!({ "errors": [{ "message": error }] }));
+        }
+        let wanted = request["variables"]["id"].as_str().unwrap_or_default();
+        let mut removed = false;
+        for list in state.attachments.values_mut() {
+            let before = list.len();
+            list.retain(|att| att["id"].as_str() != Some(wanted));
+            if list.len() != before {
+                removed = true;
+            }
+        }
+        return (200, json!({ "data": { "attachmentDelete": { "success": removed } } }));
+    }
+    if query.contains("issueUpdate(") {
+        let is_oauth = authorization.is_some_and(|v| v.starts_with("Bearer "));
+        if is_oauth
+            && !state
+                .oauth_scope
+                .split(|c: char| c.is_whitespace() || c == ',')
+                .any(|s| s == "write")
+        {
+            return (
+                403,
+                json!({ "errors": [{ "message": "Missing write scope", "extensions": { "code": "FORBIDDEN" } }] }),
+            );
+        }
+        if let Some(error) = &state.update_error {
+            return (200, json!({ "errors": [{ "message": error }] }));
+        }
+        let wanted = request["variables"]["id"].as_str().unwrap_or_default();
+        let state_id = request["variables"]["stateId"].as_str().unwrap_or_default();
+        let Some(issue_idx) = state.issues.iter().position(|i| {
+            i["id"].as_str() == Some(wanted)
+                || i["identifier"].as_str().is_some_and(|id| id.eq_ignore_ascii_case(wanted))
+        }) else {
+            return (200, json!({ "errors": [{ "message": "Entity not found: Issue" }] }));
+        };
+        let team_key = state.issues[issue_idx]["team"]["key"].as_str().unwrap_or("TEM").to_owned();
+        let team_states = state
+            .team_states
+            .entry(team_key.clone())
+            .or_insert_with(|| default_team_states(&team_key))
+            .clone();
+        let Some(new_state) = team_states.into_iter().find(|s| s["id"].as_str() == Some(state_id))
+        else {
+            return (
+                200,
+                json!({ "errors": [{ "message": format!("Workflow state {state_id} not found for team {team_key}") }] }),
+            );
+        };
+        state.issues[issue_idx]["state"] = new_state;
+        let updated = state.issues[issue_idx].clone();
+        return (200, json!({ "data": { "issueUpdate": { "success": true, "issue": updated } } }));
+    }
+    if query.contains("workflowStates(") {
+        let mut keys: Vec<String> = state.team_states.keys().cloned().collect();
+        if keys.is_empty() {
+            keys.push("TEM".to_owned());
+        }
+        keys.sort();
+        let mut all_states: Vec<Value> = Vec::new();
+        for key in keys {
+            let team_id = format!("team-{}", key.to_ascii_lowercase());
+            let states =
+                state.team_states.get(&key).cloned().unwrap_or_else(|| default_team_states(&key));
+            for mut st in states {
+                st["team"] = json!({ "id": team_id });
+                all_states.push(st);
+            }
+        }
+        let first = request["variables"]["first"].as_u64().unwrap_or(100) as usize;
+        let start: usize =
+            request["variables"]["after"].as_str().and_then(|a| a.parse().ok()).unwrap_or(0);
+        let end = (start + first).min(all_states.len());
+        let more = end < all_states.len();
+        return (
+            200,
+            json!({ "data": { "workflowStates": {
+                "nodes": all_states[start.min(end)..end],
+                "pageInfo": { "hasNextPage": more, "endCursor": more.then(|| end.to_string()) }
+            } } }),
+        );
+    }
+    if query.contains("teams(") {
+        let mut keys: Vec<String> = state.team_states.keys().cloned().collect();
+        if keys.is_empty() {
+            keys.push("TEM".to_owned());
+        }
+        keys.sort();
+        let nodes: Vec<Value> = keys
+            .into_iter()
+            .map(|key| {
+                let states = state
+                    .team_states
+                    .get(&key)
+                    .cloned()
+                    .unwrap_or_else(|| default_team_states(&key));
+                let name = state
+                    .issues
+                    .iter()
+                    .find(|i| i["team"]["key"].as_str() == Some(key.as_str()))
+                    .and_then(|i| i["team"]["name"].as_str())
+                    .unwrap_or(&key)
+                    .to_owned();
+                json!({
+                    "id": format!("team-{}", key.to_ascii_lowercase()),
+                    "key": key,
+                    "name": name,
+                    "states": { "nodes": states }
+                })
+            })
+            .collect();
+        let first = request["variables"]["first"].as_u64().unwrap_or(50) as usize;
+        let start: usize =
+            request["variables"]["after"].as_str().and_then(|a| a.parse().ok()).unwrap_or(0);
+        let end = (start + first).min(nodes.len());
+        let more = end < nodes.len();
+        return (
+            200,
+            json!({ "data": { "teams": {
+                "nodes": nodes[start.min(end)..end],
+                "pageInfo": { "hasNextPage": more, "endCursor": more.then(|| end.to_string()) }
+            } } }),
+        );
+    }
     if query.contains("issue(id") {
         let wanted = request["variables"]["id"].as_str().unwrap_or_default().to_ascii_uppercase();
-        return match state.issues.iter().find(|i| i["identifier"] == wanted.as_str()) {
-            Some(issue) => (200, json!({ "data": { "issue": issue } })),
+        return match state.issues.iter().find(|i| {
+            i["identifier"].as_str().is_some_and(|id| id.eq_ignore_ascii_case(&wanted))
+                || i["id"].as_str().is_some_and(|id| id.eq_ignore_ascii_case(&wanted))
+        }) {
+            Some(issue) => {
+                let mut issue = issue.clone();
+                if query.contains("states(") {
+                    let team_key = issue["team"]["key"].as_str().unwrap_or("TEM").to_owned();
+                    let states = state
+                        .team_states
+                        .get(&team_key)
+                        .cloned()
+                        .unwrap_or_else(|| default_team_states(&team_key));
+                    issue["team"]["states"] = json!({ "nodes": states });
+                }
+                if query.contains("attachments(") {
+                    if let Some(error) = &state.attachment_read_error {
+                        return (200, json!({ "errors": [{ "message": error }] }));
+                    }
+                    let issue_id = issue["id"].as_str().unwrap_or_default();
+                    let nodes = state.attachments.get(issue_id).cloned().unwrap_or_default();
+                    issue["attachments"] = json!({ "nodes": nodes });
+                }
+                (200, json!({ "data": { "issue": issue } }))
+            }
             None => (200, json!({ "errors": [{ "message": "Entity not found: Issue" }] })),
         };
     }
     if query.contains("issues(") {
         // Cursors are offsets, as text.
+        let filter = &request["variables"]["filter"];
+        let viewer_name = state.viewer["name"].as_str().unwrap_or("Matt");
+        let filtered: Vec<Value> = state
+            .issues
+            .iter()
+            .filter(|issue| matches_filter(issue, filter, viewer_name))
+            .cloned()
+            .collect();
         let first = request["variables"]["first"].as_u64().unwrap_or(50) as usize;
         let start: usize =
             request["variables"]["after"].as_str().and_then(|a| a.parse().ok()).unwrap_or(0);
-        let end = (start + first).min(state.issues.len());
-        let more = end < state.issues.len();
+        let end = (start + first).min(filtered.len());
+        let more = end < filtered.len();
         return (
             200,
             json!({ "data": { "issues": {
-                "nodes": state.issues[start.min(end)..end],
+                "nodes": filtered[start.min(end)..end],
                 "pageInfo": { "hasNextPage": more, "endCursor": more.then(|| end.to_string()) }
             } } }),
         );
     }
     (200, json!({ "errors": [{ "message": "unknown query" }] }))
+}
+
+fn matches_filter(issue: &Value, filter: &Value, viewer_name: &str) -> bool {
+    let Some(obj) = filter.as_object() else {
+        return true;
+    };
+    if obj.is_empty() {
+        return true;
+    }
+    for (key, value) in obj {
+        let matched = match key.as_str() {
+            "and" => value
+                .as_array()
+                .is_none_or(|parts| parts.iter().all(|p| matches_filter(issue, p, viewer_name))),
+            "or" => value
+                .as_array()
+                .is_none_or(|parts| parts.iter().any(|p| matches_filter(issue, p, viewer_name))),
+            "assignee" => {
+                if value["null"].as_bool() == Some(true) {
+                    issue["assignee"].is_null()
+                } else if value["isMe"]["eq"].as_bool() == Some(true) {
+                    issue["assignee"]["name"].as_str() == Some(viewer_name)
+                } else {
+                    true
+                }
+            }
+            "creator" => {
+                if value["isMe"]["eq"].as_bool() == Some(true) {
+                    issue["creator"]["name"].as_str() == Some(viewer_name)
+                } else {
+                    true
+                }
+            }
+            "state" => {
+                let mut ok = true;
+                if let Some(nin) = value["type"]["nin"].as_array() {
+                    let kind = issue["state"]["type"].as_str().unwrap_or_default();
+                    ok &= !nin.iter().any(|v| v.as_str() == Some(kind));
+                }
+                if let Some(in_types) = value["type"]["in"].as_array() {
+                    let kind = issue["state"]["type"].as_str().unwrap_or_default();
+                    ok &= in_types.iter().any(|v| v.as_str() == Some(kind));
+                }
+                if let Some(in_names) = value["name"]["in"].as_array() {
+                    let name = issue["state"]["name"].as_str().unwrap_or_default();
+                    // Linear's `StringComparator.in` is case-sensitive.
+                    ok &= in_names.iter().any(|v| v.as_str() == Some(name));
+                }
+                if let Some(eq_ci) = value["name"]["eqIgnoreCase"].as_str() {
+                    let name = issue["state"]["name"].as_str().unwrap_or_default();
+                    ok &= name.to_lowercase() == eq_ci.to_lowercase();
+                }
+                ok
+            }
+            "team" => {
+                if let Some(keys) = value["key"]["in"].as_array() {
+                    let team_key = issue["team"]["key"].as_str().unwrap_or_default();
+                    keys.iter()
+                        .any(|v| v.as_str().is_some_and(|k| k.eq_ignore_ascii_case(team_key)))
+                } else {
+                    true
+                }
+            }
+            "labels" => {
+                if let Some(names) = value["some"]["name"]["in"].as_array() {
+                    let issue_labels = issue["labels"]["nodes"].as_array();
+                    issue_labels.is_some_and(|nodes| {
+                        nodes.iter().any(|node| {
+                            node["name"].as_str().is_some_and(|l| {
+                                names.iter().any(|want| {
+                                    want.as_str().is_some_and(|w| w.eq_ignore_ascii_case(l))
+                                })
+                            })
+                        })
+                    })
+                } else {
+                    true
+                }
+            }
+            "priority" => {
+                if let Some(priorities) = value["in"].as_array() {
+                    let p = issue["priority"].as_u64().unwrap_or(0);
+                    priorities.iter().any(|v| v.as_u64() == Some(p))
+                } else {
+                    true
+                }
+            }
+            "title" => {
+                if let Some(needle) = value["containsIgnoreCase"].as_str() {
+                    issue["title"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_ascii_lowercase()
+                        .contains(&needle.to_ascii_lowercase())
+                } else {
+                    true
+                }
+            }
+            _ => true,
+        };
+        if !matched {
+            return false;
+        }
+    }
+    true
 }
 
 fn token(state: &mut State, body: &str) -> (u16, Value) {
@@ -314,7 +789,7 @@ fn token(state: &mut State, body: &str) -> (u16, Value) {
             "access_token": state.access_token,
             "token_type": "Bearer",
             "expires_in": state.expires_in,
-            "scope": "read",
+            "scope": state.oauth_scope,
             "refresh_token": state.refresh_token
         }),
     )

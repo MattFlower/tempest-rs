@@ -442,6 +442,24 @@ pub fn issue_agent_prompt(issue: &IssueDetail) -> String {
     )
 }
 
+/// Build an initial agent prompt for a ticket picked up automatically, keeping
+/// the untrusted issue content quoted while instructing the agent to work on
+/// the ticket through to completion (plus any repository-configured extra
+/// instructions).
+pub fn auto_pickup_agent_prompt(issue: &IssueDetail, extra_instructions: Option<&str>) -> String {
+    let mut prompt = issue_agent_prompt(issue);
+    prompt.push_str(
+        "\n\nThis ticket was picked up automatically. Work on it until completion: \
+         implement the changes, verify them with the relevant tests and checks, and \
+         leave your work cleanly committed.",
+    );
+    if let Some(extra) = extra_instructions.map(str::trim).filter(|s| !s.is_empty()) {
+        prompt.push_str("\n\nRepository instructions:\n");
+        prompt.push_str(&sanitize_issue_text(extra));
+    }
+    prompt
+}
+
 /// Prefill a pull-request description with a closing line for the linked
 /// issue, unless `existing_body` already has a closing keyword for it.
 ///
@@ -905,6 +923,10 @@ impl IssueLinkStore {
 
     pub fn remove(&mut self, worktree_path: &str) -> bool {
         self.links.remove(worktree_path).is_some()
+    }
+
+    pub fn take(&mut self, worktree_path: &str) -> Option<LinkedIssue> {
+        self.links.remove(worktree_path)
     }
 
     pub fn migrate(&mut self, old_path: &str, new_path: &str) -> bool {

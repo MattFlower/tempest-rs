@@ -9,7 +9,182 @@ use super::{
     EditorSaveActionsConfig, FormattingConfig, Paths, normalize_editor_save_actions,
     normalize_formatting, read_json, to_pretty_json, write_atomic,
 };
-use crate::types::ScriptRunMode;
+use crate::types::{AgentKind, ScriptRunMode};
+
+/// Which Linear tickets automatic pickup considers for a repository.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LinearTicketScope {
+    /// Any ticket matching the repository's Linear filters.
+    #[default]
+    Any,
+    /// Unassigned tickets or tickets assigned to the signed-in person.
+    UnassignedOrMine,
+    /// Only tickets assigned to the signed-in person.
+    AssignedToMe,
+}
+
+impl LinearTicketScope {
+    pub const ALL: [Self; 3] = [Self::Any, Self::UnassignedOrMine, Self::AssignedToMe];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Any => "Any",
+            Self::UnassignedOrMine => "Unassigned or mine",
+            Self::AssignedToMe => "Assigned to me",
+        }
+    }
+}
+
+/// Per-repository Linear workflow status mapping and automatic ticket pickup.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinearRepoConfig {
+    /// Continually pick up "Available" Linear tickets up to `max_concurrent`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_pickup: Option<bool>,
+    /// Maximum number of active Linear ticket worktrees for this repository.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrent: Option<usize>,
+    /// Linear team key (e.g. `TEM`) to restrict automatic pickup to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_key: Option<String>,
+    /// Optional Linear label name required for automatic pickup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// Whose tickets automatic pickup considers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<LinearTicketScope>,
+    /// Workflow state name for tickets eligible for automatic pickup (default: `"Todo"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub available_status: Option<String>,
+    /// Workflow state name set when a worktree is created (default: `"In Progress"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_progress_status: Option<String>,
+    /// Workflow state name set when a worktree is archived (default: `"Done"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub done_status: Option<String>,
+    /// Transition the ticket to `in_progress_status` when a worktree is created (default: `true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub move_to_in_progress: Option<bool>,
+    /// Transition the ticket to `done_status` when its worktree is archived (default: `true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub move_to_done: Option<bool>,
+    /// Agent to launch for automatically picked-up tickets (`None` uses Tempest's default agent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<AgentKind>,
+    /// Extra instructions appended to the prompt of automatically picked-up tickets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_prompt: Option<String>,
+}
+
+impl LinearRepoConfig {
+    pub const DEFAULT_AVAILABLE_STATUS: &'static str = "Todo";
+    pub const DEFAULT_IN_PROGRESS_STATUS: &'static str = "In Progress";
+    pub const DEFAULT_DONE_STATUS: &'static str = "Done";
+    pub const DEFAULT_MAX_CONCURRENT: usize = 1;
+    pub const MAX_CONCURRENT_CAP: usize = 10;
+
+    pub fn is_auto_pickup_enabled(&self) -> bool {
+        self.auto_pickup == Some(true)
+    }
+
+    pub fn effective_max_concurrent(&self) -> usize {
+        self.max_concurrent
+            .unwrap_or(Self::DEFAULT_MAX_CONCURRENT)
+            .clamp(1, Self::MAX_CONCURRENT_CAP)
+    }
+
+    pub fn effective_team_key(&self) -> Option<&str> {
+        self.team_key.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    }
+
+    pub fn effective_label(&self) -> Option<&str> {
+        self.label.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    }
+
+    pub fn effective_scope(&self) -> LinearTicketScope {
+        self.scope.unwrap_or_default()
+    }
+
+    pub fn effective_available_status(&self) -> &str {
+        self.available_status
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(Self::DEFAULT_AVAILABLE_STATUS)
+    }
+
+    pub fn effective_in_progress_status(&self) -> &str {
+        self.in_progress_status
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(Self::DEFAULT_IN_PROGRESS_STATUS)
+    }
+
+    pub fn effective_done_status(&self) -> &str {
+        self.done_status
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(Self::DEFAULT_DONE_STATUS)
+    }
+
+    pub fn should_move_to_in_progress(&self) -> bool {
+        self.move_to_in_progress != Some(false)
+    }
+
+    pub fn should_move_to_done(&self) -> bool {
+        self.move_to_done != Some(false)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Normalize empty strings and default flags so `repo-settings.json` stays tidy.
+    pub fn normalized(mut self) -> Option<Self> {
+        let trim_opt =
+            |opt: Option<String>| opt.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+        self.team_key = trim_opt(self.team_key).map(|s| s.to_ascii_uppercase());
+        self.label = trim_opt(self.label);
+        self.available_status = trim_opt(self.available_status);
+        self.in_progress_status = trim_opt(self.in_progress_status);
+        self.done_status = trim_opt(self.done_status);
+        self.extra_prompt = trim_opt(self.extra_prompt);
+        self.max_concurrent = self.max_concurrent.map(|n| n.clamp(1, Self::MAX_CONCURRENT_CAP));
+        if self.auto_pickup == Some(false) {
+            self.auto_pickup = None;
+        }
+        if self.move_to_in_progress == Some(true) {
+            self.move_to_in_progress = None;
+        }
+        if self.move_to_done == Some(true) {
+            self.move_to_done = None;
+        }
+        if self.scope == Some(LinearTicketScope::Any) {
+            self.scope = None;
+        }
+        (!self.is_empty()).then_some(self)
+    }
+
+    /// Check for configuration contradictions before saving or polling.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.is_auto_pickup_enabled()
+            && self.should_move_to_in_progress()
+            && self
+                .effective_available_status()
+                .eq_ignore_ascii_case(self.effective_in_progress_status())
+        {
+            return Err(
+                "Available and In Progress statuses must be different when automatic pickup moves tickets to In Progress."
+                    .to_owned(),
+            );
+        }
+        Ok(())
+    }
+}
 
 /// A value a custom script asks for before it runs.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,6 +252,9 @@ pub struct RepoSettings {
     /// Do not copy `.worktreeinclude` files into new worktrees of this repository.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disable_worktree_include: Option<bool>,
+    /// Linear status transitions and automatic ticket pickup for this repository.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linear: Option<LinearRepoConfig>,
     /// Overrides merged over the global formatting settings.
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
     pub formatting: Option<FormattingConfig>,
@@ -111,6 +289,7 @@ impl RepoSettings {
         self.archive_script = from.archive_script.clone();
         self.disable_worktree_include = from.disable_worktree_include;
         self.disable_lsp = from.disable_lsp;
+        self.linear = from.linear.clone();
     }
 
     /// Read one repository's entry. An entry that cannot be read as a whole
@@ -256,5 +435,59 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = RepoSettingsStore::load(&Paths::new(dir.path()));
         assert_eq!(store, RepoSettingsStore::default());
+    }
+
+    #[test]
+    fn linear_repo_config_round_trips_defaults_and_validation() {
+        let defaults = LinearRepoConfig::default();
+        assert!(!defaults.is_auto_pickup_enabled());
+        assert_eq!(defaults.effective_max_concurrent(), 1);
+        assert_eq!(defaults.effective_available_status(), "Todo");
+        assert_eq!(defaults.effective_in_progress_status(), "In Progress");
+        assert_eq!(defaults.effective_done_status(), "Done");
+        assert!(defaults.should_move_to_in_progress());
+        assert!(defaults.should_move_to_done());
+        assert_eq!(defaults.effective_scope(), LinearTicketScope::Any);
+        assert!(defaults.validate().is_ok());
+
+        let same_status = LinearRepoConfig {
+            auto_pickup: Some(true),
+            available_status: Some("Todo".into()),
+            in_progress_status: Some("todo".into()),
+            ..Default::default()
+        };
+        assert!(same_status.validate().is_err());
+
+        // Same status is allowed when moving to In Progress is disabled.
+        let disabled_move =
+            LinearRepoConfig { move_to_in_progress: Some(false), ..same_status.clone() };
+        assert!(disabled_move.validate().is_ok());
+
+        let normalized = LinearRepoConfig {
+            auto_pickup: Some(true),
+            max_concurrent: Some(99),
+            team_key: Some(" tem ".into()),
+            label: Some("  ".into()),
+            available_status: Some(" Ready ".into()),
+            in_progress_status: Some(" Working ".into()),
+            done_status: Some(" Shipped ".into()),
+            move_to_in_progress: Some(true),
+            move_to_done: Some(false),
+            scope: Some(LinearTicketScope::UnassignedOrMine),
+            agent: Some(AgentKind::Codex),
+            extra_prompt: Some(" Run tests ".into()),
+        }
+        .normalized()
+        .unwrap();
+        assert_eq!(normalized.team_key.as_deref(), Some("TEM"));
+        assert_eq!(normalized.label, None);
+        assert_eq!(normalized.max_concurrent, Some(LinearRepoConfig::MAX_CONCURRENT_CAP));
+        assert_eq!(normalized.move_to_in_progress, None);
+        assert_eq!(normalized.move_to_done, Some(false));
+
+        let mut target = RepoSettings::default();
+        let source = RepoSettings { linear: Some(normalized.clone()), ..Default::default() };
+        target.take_general_from(&source);
+        assert_eq!(target.linear, Some(normalized));
     }
 }

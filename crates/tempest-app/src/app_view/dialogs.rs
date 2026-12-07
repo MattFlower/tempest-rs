@@ -1151,12 +1151,14 @@ impl AppView {
                                         }
                                     }
                                     let worktrees = manager.lock().worktrees(&repo_id);
-                                    Ok::<_, String>((created, worktrees, detail))
+                                    let initial_prompt = start_agent
+                                        .then(|| tempest_core::issue::issue_agent_prompt(&detail));
+                                    Ok::<_, String>((created, worktrees, detail, initial_prompt))
                                 })
                                 .await
                         };
                         let _ = this.update_in(cx, |this, window, cx| match made {
-                            Ok((created, worktrees, detail)) => {
+                            Ok((created, worktrees, detail, initial_prompt)) => {
                                 this.core.update(cx, |core, cx| {
                                     core.worktrees.insert(repo_id, worktrees);
                                     core.refresh_sidebar_info(cx);
@@ -1166,13 +1168,15 @@ impl AppView {
                                         let tab = tempest_core::pane::default_worktree_tab(Some(
                                             agent_kind,
                                         ));
-                                        if let Some(terminal_id) = &tab.terminal_id {
+                                        if let (Some(terminal_id), Some(prompt)) =
+                                            (&tab.terminal_id, initial_prompt)
+                                        {
                                             core.first_prompts.insert(
                                                 (
                                                     created.worktree.path.clone(),
                                                     terminal_id.clone(),
                                                 ),
-                                                tempest_core::issue::issue_agent_prompt(&detail),
+                                                prompt,
                                             );
                                         }
                                         core.trees.insert(

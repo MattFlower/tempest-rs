@@ -7,6 +7,10 @@ pub use tempest_core::fan_out::{ContestantSpec, FanOutContestant, FanOutRun};
 pub use tempest_core::types::AgentKind;
 pub use tempest_core::vcs::BaseSpec;
 
+fn default_true() -> bool {
+    true
+}
+
 /// What an agent is doing, as far as Tempest can tell.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -205,6 +209,9 @@ pub struct AgentInfo {
     pub user_typing: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at: Option<String>,
+    /// Whether Tempest notifies when this agent finishes a turn.
+    #[serde(default = "default_true")]
+    pub notify_on_complete: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -223,6 +230,11 @@ pub struct LaunchAgentParams {
     pub permission_mode: Option<PermissionMode>,
     pub label: Option<String>,
     pub focus: bool,
+    /// Whether Tempest notifies when this agent finishes a turn.
+    /// `None` (default) means yes; `Some(false)` suppresses completion
+    /// notifications while permission prompts still notify.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notify_on_complete: Option<bool>,
     /// The sending agent, for the header on the prompt.
     pub from_agent_id: Option<String>,
     pub no_header: bool,
@@ -251,6 +263,9 @@ pub struct LaunchAgentResult {
     pub parent_agent_id: Option<String>,
     pub activity_capabilities: ActivityCapabilities,
     pub header_attached: bool,
+    /// Whether Tempest will notify when this agent finishes a turn.
+    #[serde(default = "default_true")]
+    pub notify_on_complete: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -275,6 +290,11 @@ pub struct CreateWorktreeParams {
     pub plan_mode: bool,
     pub label: Option<String>,
     pub focus: bool,
+    /// Whether Tempest notifies when the launched agent finishes a turn.
+    /// `None` (default) means yes; `Some(false)` suppresses completion
+    /// notifications while permission prompts still notify.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notify_on_complete: Option<bool>,
     pub from_agent_id: Option<String>,
     pub no_header: bool,
     /// Where to make it: `auto` (or absent), `here`, or an SSH host's

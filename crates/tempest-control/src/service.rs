@@ -1308,6 +1308,7 @@ impl Control {
             queued_message_count: 0,
             user_typing: None,
             created_at: Some(iso8601(agent.terminal.created_ms)),
+            notify_on_complete: agent.label(labels::NOTIFY_ON_COMPLETE).as_deref() != Some("0"),
         }
     }
 
@@ -1656,6 +1657,7 @@ impl Control {
                 plan_mode: params.plan_mode,
                 label: params.label,
                 focus: params.focus,
+                notify_on_complete: params.notify_on_complete,
                 from_agent_id: params.from_agent_id,
                 no_header: params.no_header,
                 ..Default::default()
@@ -1806,6 +1808,7 @@ impl Control {
                 plan_mode: params.plan_mode,
                 label: params.label,
                 focus: params.focus,
+                notify_on_complete: params.notify_on_complete,
                 from_agent_id: params.from_agent_id,
                 no_header: params.no_header,
                 ..Default::default()
@@ -2614,10 +2617,12 @@ impl Control {
             (labels::LABEL.to_owned(), label.clone()),
             (labels::HOOKS.to_owned(), if hooks_active { "1" } else { "0" }.to_owned()),
         ]);
+        let notify_on_complete = params.notify_on_complete.unwrap_or(true);
         let optional = [
             (labels::HOOKS_REASON, command.hooks_disabled_reason.clone()),
             (labels::PARENT, parent.clone()),
             (labels::FOCUS, params.focus.then(|| "1".to_owned())),
+            (labels::NOTIFY_ON_COMPLETE, (!notify_on_complete).then(|| "0".to_owned())),
             (labels::SCHEDULE, params.schedule_id.clone()),
             (labels::SCHEDULE_RUN, params.schedule_run_id.clone()),
         ];
@@ -2655,6 +2660,7 @@ impl Control {
                 command.hooks_disabled_reason.as_deref(),
             ),
             header_attached: header.is_some(),
+            notify_on_complete,
         })
     }
 
@@ -2764,10 +2770,12 @@ impl Control {
             (labels::LABEL.to_owned(), label.clone()),
             (labels::HOOKS.to_owned(), if hooks_active { "1" } else { "0" }.to_owned()),
         ]);
+        let notify_on_complete = params.notify_on_complete.unwrap_or(true);
         let optional = [
             (labels::HOOKS_REASON, command.hooks_disabled_reason.clone()),
             (labels::PARENT, parent.clone()),
             (labels::FOCUS, params.focus.then(|| "1".to_owned())),
+            (labels::NOTIFY_ON_COMPLETE, (!notify_on_complete).then(|| "0".to_owned())),
             (labels::SCHEDULE, params.schedule_id.clone()),
             (labels::SCHEDULE_RUN, params.schedule_run_id.clone()),
         ];
@@ -2804,6 +2812,7 @@ impl Control {
                 command.hooks_disabled_reason.as_deref(),
             ),
             header_attached: header.is_some(),
+            notify_on_complete,
         })
     }
 
@@ -2939,10 +2948,12 @@ impl Control {
             (labels::LABEL.to_owned(), label.clone()),
             (labels::HOOKS.to_owned(), if hooks_active { "1" } else { "0" }.to_owned()),
         ]);
+        let notify_on_complete = params.notify_on_complete.unwrap_or(true);
         let optional = [
             (labels::HOOKS_REASON, command.hooks_disabled_reason.clone()),
             (labels::PARENT, parent.clone()),
             (labels::FOCUS, params.focus.then(|| "1".to_owned())),
+            (labels::NOTIFY_ON_COMPLETE, (!notify_on_complete).then(|| "0".to_owned())),
             (labels::SCHEDULE, params.schedule_id.clone()),
             (labels::SCHEDULE_RUN, params.schedule_run_id.clone()),
         ];
@@ -2980,6 +2991,7 @@ impl Control {
                 command.hooks_disabled_reason.as_deref(),
             ),
             header_attached: header.is_some(),
+            notify_on_complete,
         })
     }
 

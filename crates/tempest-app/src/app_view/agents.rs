@@ -112,6 +112,9 @@ pub(super) struct Hosted {
     pub instance: Option<String>,
     /// Terminal creation timestamp from herdr-core (`HcTerminal.created_ms`).
     pub created_ms: u64,
+    /// Whether Tempest notifies when this terminal's agent finishes a turn
+    /// (`tempest.notify-on-complete` != `"0"`).
+    pub notify_on_complete: bool,
 }
 
 /// A queued remote `tempest.show` fetch request.
@@ -231,6 +234,7 @@ impl Hosted {
             seen_turn: label(LABEL_SEEN).and_then(|seen| seen.parse().ok()).unwrap_or(0),
             instance: label(tempest_term::hosted::LABEL_INSTANCE),
             created_ms: terminal.created_ms,
+            notify_on_complete: label(labels::NOTIFY_ON_COMPLETE).as_deref() != Some("0"),
         };
         Some((label(LABEL_TERMINAL)?, hosted))
     }
@@ -539,6 +543,9 @@ impl AppCore {
                         }
                     });
                 hosted.session = session.clone().or(hosted.session.take());
+                if let Some(value) = event.data["labels"][labels::NOTIFY_ON_COMPLETE].as_str() {
+                    hosted.notify_on_complete = value != "0";
+                }
                 let worktree = hosted.worktree.clone();
                 let kind = hosted.kind.clone();
                 let address = hosted.address.clone();
@@ -929,6 +936,7 @@ impl AppCore {
             worktree_name,
             kind: hosted.kind.clone(),
             label: tab.map(|tab| tab.label.clone()),
+            notify_on_complete: hosted.notify_on_complete,
         }
     }
 
@@ -1062,6 +1070,7 @@ impl AppCore {
             // suppress OSC 9/99 as hook-covered.
             kind: "shell".to_owned(),
             label: Some(tab.label.clone()),
+            notify_on_complete: true,
         }
     }
 
@@ -3132,6 +3141,142 @@ mod tests {
             let deferred = core.pending_delivered_reconcile.as_ref().expect("deferred banners");
             assert_eq!(deferred.len(), 1);
             assert_eq!(deferred[0].identifier, "tempest-attention-agent-deferred");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn quiet_launched_agent_suppresses_completion_notifications_but_not_needs_input(
+        cx: &mut TestAppContext,
+    ) {
+        use tempest_core::attention::{Activity, Effect};
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let worktree = scratch.worktree.clone();
+
+        // Background window so notifications and badges would fire normally.
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| {
+                core.attention_visibility(false, &[], cx);
+                core.performed_effects.clear();
+            });
+        });
+
+        let mut terminal =
+            launched_terminal("t-review", "review-1", &worktree, "codex", "Code Review", false, 10);
+        terminal.labels.insert(labels::NOTIFY_ON_COMPLETE.to_owned(), "0".to_owned());
+
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| {
+                core.apply_hosted_event(created_event(&terminal), cx);
+                assert!(!core.hosted["review-1"].notify_on_complete);
+                core.apply_hosted_event(
+                    HcEvent {
+                        seq: 2,
+                        kind: "status".to_owned(),
+                        terminal: Some("t-review".to_owned()),
+                        data: json!({ "status": { "state": "working" } }),
+                    },
+                    cx,
+                );
+                core.performed_effects.clear();
+                // Finish a turn: no pending notification, no Dock badge, not in `waiting()`.
+                core.apply_hosted_event(
+                    HcEvent {
+                        seq: 3,
+                        kind: "turn".to_owned(),
+                        terminal: Some("t-review".to_owned()),
+                        data: json!({ "turn": 1 }),
+                    },
+                    cx,
+                );
+                core.apply_hosted_event(
+                    HcEvent {
+                        seq: 4,
+                        kind: "status".to_owned(),
+                        terminal: Some("t-review".to_owned()),
+                        data: json!({ "status": { "state": "done" } }),
+                    },
+                    cx,
+                );
+            });
+        });
+
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            assert_eq!(core.attention.state("review-1"), Some(Activity::DoneUnseen));
+            assert_eq!(core.attention.next_due(), None, "must not schedule a completion banner");
+            assert!(core.attention.waiting().is_empty(), "quiet completion must not enter waiting");
+            assert!(
+                !core
+                    .performed_effects
+                    .iter()
+                    .any(|e| matches!(e, Effect::Notify(_) | Effect::Badge(_))),
+                "must not notify or badge on completion, got {:?}",
+                core.performed_effects
+            );
+        });
+
+        // Permission prompt (`blocked`) STILL schedules a notification, badges the
+        // Dock, and enters `waiting()`.
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| {
+                core.performed_effects.clear();
+                core.apply_hosted_event(
+                    HcEvent {
+                        seq: 5,
+                        kind: "status".to_owned(),
+                        terminal: Some("t-review".to_owned()),
+                        data: json!({ "status": { "state": "blocked" } }),
+                    },
+                    cx,
+                );
+            });
+        });
+
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            assert_eq!(core.attention.state("review-1"), Some(Activity::NeedsInput));
+            assert!(core.attention.next_due().is_some(), "needs_input must still notify");
+            assert_eq!(core.attention.waiting().len(), 1);
+            assert_eq!(core.attention.waiting()[0].terminal_id, "review-1");
+            assert!(
+                core.performed_effects.contains(&Effect::Badge("1".into())),
+                "needs_input must still badge the Dock, got {:?}",
+                core.performed_effects
+            );
+        });
+
+        // Re-enabling completion notifications via a `labels` event restores
+        // `notify_on_complete` and counts an unseen finished turn again.
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| {
+                core.apply_hosted_event(
+                    HcEvent {
+                        seq: 6,
+                        kind: "status".to_owned(),
+                        terminal: Some("t-review".to_owned()),
+                        data: json!({ "status": { "state": "done" } }),
+                    },
+                    cx,
+                );
+                core.performed_effects.clear();
+                core.apply_hosted_event(
+                    HcEvent {
+                        seq: 7,
+                        kind: "labels".to_owned(),
+                        terminal: Some("t-review".to_owned()),
+                        data: json!({ "labels": { labels::NOTIFY_ON_COMPLETE: "1" } }),
+                    },
+                    cx,
+                );
+            });
+        });
+
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            assert!(core.hosted["review-1"].notify_on_complete);
+            assert_eq!(core.attention.waiting().len(), 1);
+            assert!(core.performed_effects.contains(&Effect::Badge("1".into())));
         });
     }
 }

@@ -22,6 +22,8 @@ here. `PORTING.md` has the full account of what was carried over and how.
 
 ### Fixed
 
+- Antigravity tabs now stay marked as working while background tasks, workflows, or subagents are still running after the main session yields to wait for them, and child subagent hook events no longer overwrite the main session or prematurely mark the tab done. Before, an Antigravity tab could switch to done and trigger completion notifications while its subprocesses were still working.
+
 ### Changed
 
 - **The Session panel now has an Instructions section above Changes for linked tickets and plan files.** Linear and GitHub issues linked to a worktree move out of **Changes** into **Instructions** directly above it, alongside links to any plan files written for the session (Claude plans under `~/.claude/plans`, Antigravity plan artifacts, and plan Markdown files edited in the session). Click a plan file to open it in the Markdown viewer, or use its **…** menu to **Open in editor** or **Copy path**.

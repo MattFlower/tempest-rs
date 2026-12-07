@@ -12,24 +12,33 @@ use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, Context, EventEmitter, Hsla, SharedString, Window, div, px, relative};
 use parking_lot::Mutex;
 use tempest_core::attention::elapsed;
-use tempest_core::config::home_dir;
+use tempest_core::change_review::progress::{
+    ReviewProgress, ReviewStage, TaskState, list_active_reviews, list_reports,
+};
+use tempest_core::change_review::{ReviewReport, Tier};
+use tempest_core::config::{Paths, home_dir};
 use tempest_core::pr::review::{CheckState, Detail, DetailState, Mergeable};
 use tempest_core::pr::watch::Watch;
 use tempest_core::time::{now_ms, parse_iso8601};
 use tempest_history::insights::service::{AgentKind, ContextUsage, Insights, Request, Service};
-use tempest_history::insights::{ArtifactKind, ContextKey, SourceKind};
+use tempest_history::insights::{ArtifactKind, ContextKey, PlanFile, SourceKind};
 
 use tempest_ui::ai_context_view::History;
 use tempest_ui::theme;
 
 pub const WIDTH: f32 = 300.;
 const POLL: Duration = Duration::from_secs(3);
+const POLL_ACTIVE_REVIEW: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Debug)]
 pub enum SessionPanelEvent {
     /// Open a file this session changed in the built-in editor with its
     /// session changes marked.
     OpenChangedFile { path: String, request: Request },
+    /// Open a plan file written for this session in the Markdown viewer.
+    OpenPlanFile(String),
+    /// Open a plan file written for this session in the built-in editor.
+    OpenPlanInEditor(String),
     /// Open this address in a browser tab.
     OpenUrl(String),
     /// Open this address in the system's browser.
@@ -51,6 +60,8 @@ pub enum SessionPanelEvent {
     /// The pull requests the session opened, newest first, so that the
     /// app keeps up with them.
     Listed { worktree_path: String, urls: Vec<String> },
+    /// Open the Change Reviews screen focused on this worktree (and optional review id).
+    OpenChangeReviews { worktree_path: String, review_id: Option<String> },
 }
 
 /// Which of a pull request's watch options a menu item is about.
@@ -87,8 +98,13 @@ pub struct SessionPanel {
     folded: std::collections::HashSet<&'static str>,
     history: History,
     service: Arc<Mutex<Service>>,
+    paths: Paths,
     target: Option<Target>,
     insights: Option<Insights>,
+    /// Active (in-flight) change review for the current worktree, if any.
+    active_review: Option<ReviewProgress>,
+    /// Saved change reviews for the current worktree, newest first.
+    recent_reviews: Vec<ReviewReport>,
     /// Counts requests, so an answer about another tab is ignored.
     request: u64,
     /// Every pull request is listed, not only the first few.
@@ -190,11 +206,22 @@ fn category_color(key: ContextKey) -> Hsla {
 }
 
 impl SessionPanel {
-    pub fn new(history: History, service: Arc<Mutex<Service>>, cx: &mut Context<Self>) -> Self {
-        // A running session keeps writing: read what is new.
+    pub fn new(
+        history: History,
+        service: Arc<Mutex<Service>>,
+        paths: Paths,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        // A running session keeps writing: read what is new. Poll faster while
+        // a change review is actively running so progress and elapsed time stay live.
         cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor().timer(POLL).await;
+                let delay = this
+                    .read_with(cx, |panel, _| {
+                        if panel.active_review.is_some() { POLL_ACTIVE_REVIEW } else { POLL }
+                    })
+                    .unwrap_or(POLL);
+                cx.background_executor().timer(delay).await;
                 if this.update(cx, |this, cx| this.refresh(cx)).is_err() {
                     break;
                 }
@@ -207,8 +234,11 @@ impl SessionPanel {
             folded: std::collections::HashSet::from(["Environment", "Context", "Files"]),
             history,
             service,
+            paths,
             target: None,
             insights: None,
+            active_review: None,
+            recent_reviews: Vec::new(),
             request: 0,
             show_all_prs: false,
         }
@@ -233,12 +263,33 @@ impl SessionPanel {
         // Another session: what is shown is no longer about it.
         let same_session =
             self.target.as_ref().map(|t| &t.request) == target.as_ref().map(|t| &t.request);
+        let same_worktree = self.target.as_ref().map(|t| t.request.workspace_path.as_str())
+            == target.as_ref().map(|t| t.request.workspace_path.as_str());
         self.target = target;
+        if !same_worktree {
+            self.active_review = None;
+            self.recent_reviews.clear();
+        }
         if !same_session {
             self.insights = None;
             self.refresh(cx);
         }
         cx.notify();
+    }
+
+    /// Trigger an immediate refresh (e.g. right after starting a review in the app).
+    pub fn refresh_now(&mut self, cx: &mut Context<Self>) {
+        self.refresh(cx);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn active_review(&self) -> Option<&ReviewProgress> {
+        self.active_review.as_ref()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn recent_review_count(&self) -> usize {
+        self.recent_reviews.len()
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
@@ -247,23 +298,43 @@ impl SessionPanel {
         let Some(target) = self.target.clone() else {
             return;
         };
-        let (history, service) = (self.history.clone(), self.service.clone());
+        let (history, service, paths) =
+            (self.history.clone(), self.service.clone(), self.paths.clone());
         let worktree_path = target.request.workspace_path.clone();
+        let review_wt = worktree_path.clone();
         cx.spawn(async move |this, cx| {
-            let insights = cx
+            let (insights, active_review, recent_reviews) = cx
                 .background_executor()
-                .spawn(
-                    async move { service.lock().insights(history.aggregator(), &target.request) },
-                )
+                .spawn(async move {
+                    let insights = service.lock().insights(history.aggregator(), &target.request);
+                    let active = list_active_reviews(&paths, Some(&review_wt)).into_iter().next();
+                    let recent = list_reports(&paths, Some(&review_wt));
+                    (insights, active, recent)
+                })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if this.request == request && this.insights.as_ref() != Some(&insights) {
+                if this.request != request {
+                    return;
+                }
+                let mut changed = false;
+                if this.insights.as_ref() != Some(&insights) {
                     let urls = session_prs(&insights);
                     let listed = this.insights.as_ref().map(session_prs);
                     this.insights = Some(insights);
                     if listed.as_ref() != Some(&urls) {
                         cx.emit(SessionPanelEvent::Listed { worktree_path, urls });
                     }
+                    changed = true;
+                }
+                if this.active_review != active_review {
+                    this.active_review = active_review;
+                    changed = true;
+                }
+                if this.recent_reviews != recent_reviews {
+                    this.recent_reviews = recent_reviews;
+                    changed = true;
+                }
+                if changed || this.active_review.is_some() {
                     cx.notify();
                 }
             });
@@ -493,7 +564,9 @@ impl SessionPanel {
         let Some(target) = &self.target else {
             return div().into_any_element();
         };
-        let mut section = div().child(Self::section("Changes"));
+        let mut section = div()
+            .debug_selector(|| "panel-changes-section".to_owned())
+            .child(Self::section("Changes"));
         let view = cx.entity().downgrade();
         // Whether the worktree's own pull request is one more can be pushed to.
         let open_pr = target.pr_url.as_ref().is_some_and(|url| {
@@ -573,10 +646,9 @@ impl SessionPanel {
                 .child(div().flex_none().child(split)),
         );
 
-        if let Some(issue) = &target.issue {
-            section = section.child(self.render_issue_row(issue, cx));
+        if let Some(review_row) = self.render_change_review_summary(now_ms(), cx) {
+            section = section.child(review_row);
         }
-
         let urls = self.listed_prs(insights);
         let shown = if self.show_all_prs { urls.len() } else { urls.len().min(PRS_SHOWN) };
         for (index, url) in urls.iter().take(shown).enumerate() {
@@ -602,6 +674,112 @@ impl SessionPanel {
             );
         }
         section.into_any_element()
+    }
+
+    /// The ticket and plan files guiding this session, shown above Changes.
+    fn render_instructions(
+        &self,
+        insights: &Insights,
+        home: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let issue = self.target.as_ref().and_then(|target| target.issue.as_ref());
+        if issue.is_none() && insights.plans.is_empty() {
+            return None;
+        }
+        let mut section = div()
+            .debug_selector(|| "panel-instructions-section".to_owned())
+            .child(Self::section("Instructions"));
+        if let Some(issue) = issue {
+            section = section.child(self.render_issue_row(issue, cx));
+        }
+        for (index, plan) in insights.plans.iter().enumerate() {
+            section = section.child(self.render_plan_row(index, plan, &insights.cwd, home, cx));
+        }
+        Some(section.into_any_element())
+    }
+
+    fn render_plan_row(
+        &self,
+        index: usize,
+        plan: &PlanFile,
+        cwd: &str,
+        home: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        use gpui_kit::assets::IconName;
+        use gpui_kit::component::button::{Button, ButtonVariants as _};
+        use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+        use gpui_kit::component::{Icon, Sizable as _};
+
+        let view = cx.entity().downgrade();
+        let menu_path = plan.path.clone();
+        let more = Button::new(SharedString::from(format!("plan-menu-{index}")))
+            .ghost()
+            .xsmall()
+            .icon(IconName::Ellipsis)
+            .dropdown_menu(move |menu, _, _| {
+                let open_editor = {
+                    let (view, path) = (view.clone(), menu_path.clone());
+                    PopupMenuItem::new("Open in editor").on_click(move |_, window, cx| {
+                        let (view, path) = (view.clone(), path.clone());
+                        window.defer(cx, move |_, cx| {
+                            let _ = view.update(cx, |_, cx| {
+                                cx.emit(SessionPanelEvent::OpenPlanInEditor(path))
+                            });
+                        });
+                    })
+                };
+                let copy = {
+                    let path = menu_path.clone();
+                    PopupMenuItem::new("Copy path").on_click(move |_, _, cx| {
+                        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(path.clone()))
+                    })
+                };
+                menu.item(open_editor).item(copy)
+            });
+
+        let shown_path = display_path(&plan.path, cwd, home);
+        let subtitle = if shown_path == plan.title { "Plan".to_owned() } else { shown_path };
+        let open_path = plan.path.clone();
+        div()
+            .id(SharedString::from(format!("panel-plan:{}", plan.path)))
+            .debug_selector(move || format!("panel-plan-{index}"))
+            .mx_1()
+            .px_2()
+            .py_1()
+            .flex()
+            .items_start()
+            .gap_2()
+            .rounded_sm()
+            .text_size(px(12.))
+            .cursor_pointer()
+            .hover(|style| style.bg(theme::surface0()))
+            .on_click(cx.listener(move |_, _, _, cx| {
+                cx.emit(SessionPanelEvent::OpenPlanFile(open_path.clone()))
+            }))
+            .child(
+                div().pt(px(2.)).flex_none().child(
+                    Icon::new(IconName::BookOpen).with_size(px(14.)).text_color(theme::blue()),
+                ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(div().truncate().child(plan.title.clone()))
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(11.))
+                            .text_color(theme::overlay())
+                            .child(subtitle),
+                    ),
+            )
+            .child(div().flex_none().child(more))
+            .into_any_element()
     }
 
     fn render_issue_row(
@@ -853,16 +1031,298 @@ impl SessionPanel {
             .into_any_element()
     }
 
+    fn render_active_change_review(
+        &self,
+        run: &ReviewProgress,
+        now: u64,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        use gpui_kit::assets::IconName;
+        use gpui_kit::component::{Icon, Sizable as _};
+
+        let secs = now.saturating_sub(run.started_at_ms) / 1000;
+        let elapsed_text = if secs < 60 {
+            format!("{secs}s")
+        } else {
+            format!("{}m {:02}s", secs / 60, secs % 60)
+        };
+        let current_phase = run.stage.phase_index();
+        let phases = ["Diff", "Review", "Pair", "Check"];
+
+        let mut stepper = div().flex().items_center().gap_1().pt_1();
+        for (idx, label) in phases.iter().enumerate() {
+            let done = idx < current_phase;
+            let active = idx == current_phase;
+            let color = if done {
+                theme::green()
+            } else if active {
+                theme::blue()
+            } else {
+                theme::overlay()
+            };
+            let bg = if done {
+                theme::green().opacity(0.14)
+            } else if active {
+                theme::blue().opacity(0.18)
+            } else {
+                theme::surface0()
+            };
+            let mut pill = div()
+                .flex_1()
+                .px_1()
+                .py_0p5()
+                .rounded_sm()
+                .bg(bg)
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap_0p5()
+                .text_size(px(10.))
+                .text_color(color);
+            if done {
+                pill = pill.child(Icon::new(IconName::Check).with_size(px(9.)));
+            }
+            pill = pill.child((*label).to_owned());
+            stepper = stepper.child(pill);
+        }
+
+        let mut header_right = div().flex().items_center().gap_1().flex_none();
+        if let Some(src) = run.source_label() {
+            header_right = header_right.child(
+                div()
+                    .px_1()
+                    .rounded_sm()
+                    .bg(theme::surface1())
+                    .text_size(px(9.5))
+                    .text_color(theme::subtext())
+                    .child(src.to_owned()),
+            );
+        }
+        header_right = header_right
+            .child(div().text_size(px(10.5)).text_color(theme::overlay()).child(elapsed_text));
+
+        let wt = run.worktree.clone();
+        let review_id = Some(run.id.clone());
+        let mut card = div()
+            .id("panel-change-review-active")
+            .debug_selector(|| "panel-change-review-active".to_owned())
+            .mx_2()
+            .mt_2()
+            .p_2p5()
+            .rounded_md()
+            .bg(theme::mantle())
+            .border_1()
+            .border_color(theme::blue().opacity(0.45))
+            .cursor_pointer()
+            .hover(|s| s.bg(theme::surface0()))
+            .on_click(cx.listener(move |_, _, _, cx| {
+                cx.emit(SessionPanelEvent::OpenChangeReviews {
+                    worktree_path: wt.clone(),
+                    review_id: review_id.clone(),
+                });
+            }))
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .min_w_0()
+                            .child(div().size(px(7.)).flex_none().rounded_full().bg(theme::blue()))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .truncate()
+                                    .child("Change Review"),
+                            ),
+                    )
+                    .child(header_right),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_size(px(11.))
+                    .child(div().text_color(theme::subtext()).truncate().child(run.stage.label()))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(theme::blue())
+                            .child(format!("{}%", run.percent())),
+                    ),
+            )
+            .child(
+                div()
+                    .h(px(5.))
+                    .w_full()
+                    .rounded_full()
+                    .overflow_hidden()
+                    .bg(theme::surface1())
+                    .child(div().h_full().w(relative(run.progress_fraction())).bg(theme::blue())),
+            )
+            .child(stepper);
+
+        // Per-reviewer breakdown while reviewing (or as compact summary during later stages)
+        if !run.reviewers.is_empty() {
+            let mut rows = div().pt_1().flex().flex_col().gap_0p5();
+            for task in &run.reviewers {
+                let (dot_color, status) = match task.state {
+                    TaskState::Pending => (theme::overlay(), "pending".to_owned()),
+                    TaskState::Running => (theme::blue(), "running…".to_owned()),
+                    TaskState::Done => (theme::green(), format!("{} found", task.reported)),
+                    TaskState::Failed => (theme::red(), "failed".to_owned()),
+                };
+                rows = rows.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_1()
+                        .text_size(px(10.5))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .min_w_0()
+                                .child(div().size(px(6.)).flex_none().rounded_full().bg(dot_color))
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_color(theme::subtext())
+                                        .child(task.label.clone()),
+                                ),
+                        )
+                        .child(div().flex_none().text_color(dot_color).child(status)),
+                );
+            }
+            card = card.child(rows);
+        }
+
+        if run.check_total > 0
+            && matches!(
+                run.stage,
+                ReviewStage::Checking | ReviewStage::CheckingReading | ReviewStage::WeighingHarm
+            )
+        {
+            card = card.child(
+                div().pt_0p5().text_size(px(10.5)).text_color(theme::overlay()).child(format!(
+                    "{}/{} check batches done",
+                    run.check_completed.min(run.check_total),
+                    run.check_total
+                )),
+            );
+        }
+
+        card.into_any_element()
+    }
+
+    fn render_change_review_summary(&self, now: u64, cx: &mut Context<Self>) -> Option<AnyElement> {
+        use gpui_kit::assets::IconName;
+        use gpui_kit::component::{Icon, Sizable as _};
+
+        let latest = self.recent_reviews.first()?;
+        let count = self.recent_reviews.len();
+        let fix = latest.in_tier(Tier::Fix).count();
+        let ask = latest.in_tier(Tier::Ask).count();
+        let partial = latest.reviewers.iter().any(|r| r.error.is_some());
+        let (icon_color, status_text) = if fix > 0 {
+            let suffix = if partial { " (partial)" } else { "" };
+            (theme::red(), format!("{fix} fix, {ask} ask{suffix}"))
+        } else if ask > 0 {
+            let suffix = if partial { " (partial)" } else { "" };
+            (theme::yellow(), format!("{ask} ask first{suffix}"))
+        } else if partial {
+            (theme::yellow(), "Partial (0 found)".to_owned())
+        } else {
+            (theme::green(), "Clean".to_owned())
+        };
+        let age = if now.saturating_sub(latest.created_at_ms) < 60_000 {
+            "now".to_owned()
+        } else {
+            elapsed(latest.created_at_ms, now)
+        };
+        let src = match latest.invoked_by.as_deref() {
+            Some("mcp") => " · MCP",
+            Some("cli") => " · CLI",
+            Some("app") => " · App",
+            _ => "",
+        };
+        let subtitle = format!(
+            "{status_text}{src} · {age} · {count} {}",
+            if count == 1 { "run" } else { "runs" }
+        );
+        let wt = latest.worktree.clone();
+        let latest_id = Some(latest.id.clone());
+        Some(
+            div()
+                .id("panel-change-review-summary")
+                .debug_selector(|| "panel-change-review-summary".to_owned())
+                .mx_1()
+                .px_2()
+                .py_1()
+                .flex()
+                .items_start()
+                .gap_2()
+                .rounded_sm()
+                .text_size(px(12.))
+                .cursor_pointer()
+                .hover(|style| style.bg(theme::surface0()))
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    cx.emit(SessionPanelEvent::OpenChangeReviews {
+                        worktree_path: wt.clone(),
+                        review_id: latest_id.clone(),
+                    });
+                }))
+                .child(div().pt(px(2.)).flex_none().child(
+                    Icon::new(IconName::FileSearch).with_size(px(14.)).text_color(icon_color),
+                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(div().truncate().child("Change Reviews"))
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(theme::overlay())
+                                .truncate()
+                                .child(subtitle),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
     fn render_body(&self, insights: &Insights, cx: &mut Context<Self>) -> AnyElement {
         let home = home_dir().to_string_lossy().into_owned();
         let now = now_ms();
         let mut body = div().id("session-panel-body").flex_1().overflow_y_scroll().pb_3();
+
+        if let Some(run) = &self.active_review {
+            body = body.child(self.render_active_change_review(run, now, cx));
+        }
 
         // Environment
         body = body.child(self.render_environment(insights, &home, cx));
         // The context window is an agent's.
         if insights.agent_kind.is_some() {
             body = body.child(self.render_context(insights, cx));
+        }
+        if let Some(instructions) = self.render_instructions(insights, &home, cx) {
+            body = body.child(instructions);
         }
         body = body.child(self.render_changes(insights, cx));
         let folded = |title: &str| self.folded.contains(title);
@@ -1187,8 +1647,14 @@ mod tests {
             dir.path().join("brain"),
         );
         let history = History::default();
-        let (panel, cx) = cx
-            .add_window_view(|_, cx| SessionPanel::new(history, Arc::new(Mutex::new(service)), cx));
+        let (panel, cx) = cx.add_window_view(|_, cx| {
+            SessionPanel::new(
+                history,
+                Arc::new(Mutex::new(service)),
+                Paths::new(dir.path().join("data")),
+                cx,
+            )
+        });
         let linked = "https://github.com/o/r/pull/12".to_owned();
         let linked_issue = tempest_core::issue::LinkedIssue {
             source: tempest_core::issue::IssueSource::Github,
@@ -1302,8 +1768,14 @@ mod tests {
             dir.path().join("brain"),
         );
         let history = History::default();
-        let (panel, cx) = cx
-            .add_window_view(|_, cx| SessionPanel::new(history, Arc::new(Mutex::new(service)), cx));
+        let (panel, cx) = cx.add_window_view(|_, cx| {
+            SessionPanel::new(
+                history,
+                Arc::new(Mutex::new(service)),
+                Paths::new(dir.path().join("data")),
+                cx,
+            )
+        });
         let request = Request {
             workspace_path: dir.path().to_string_lossy().into_owned(),
             agent_kind: Some(AgentKind::Claude),
@@ -1380,7 +1852,12 @@ mod tests {
             dir.path().join("brain"),
         );
         let (panel, cx) = cx.add_window_view(|_, cx| {
-            SessionPanel::new(History::default(), Arc::new(Mutex::new(service)), cx)
+            SessionPanel::new(
+                History::default(),
+                Arc::new(Mutex::new(service)),
+                Paths::new(dir.path().join("data")),
+                cx,
+            )
         });
         let target = Target {
             request: Request {
@@ -1432,6 +1909,171 @@ mod tests {
         assert_eq!(*opened.borrow(), [("tab", url.to_owned()), ("system", url.to_owned())]);
     }
 
+    #[gpui_kit::test]
+    fn live_change_review_progress_and_summary_appear_and_open_screen(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::Modifiers;
+        use tempest_core::change_review::progress::{
+            ReviewProgress, ReviewStage, ReviewerTaskProgress, TaskState, remove_progress,
+            save_progress,
+        };
+        use tempest_core::change_review::save_report;
+
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let data_paths = Paths::new(dir.path().join("data"));
+        let wt = dir.path().join("wt");
+        std::fs::create_dir_all(&wt).unwrap();
+        let wt_str = wt.to_string_lossy().into_owned();
+
+        let now = now_ms();
+        let live = ReviewProgress {
+            id: "cr-panel-live".to_owned(),
+            worktree: wt_str.clone(),
+            pid: std::process::id(),
+            started_at_ms: now.saturating_sub(25_000),
+            updated_at_ms: now,
+            stage: ReviewStage::Reviewing,
+            invoked_by: Some("mcp".to_owned()),
+            base_name: Some("main".to_owned()),
+            files_changed: 2,
+            additions: 15,
+            deletions: 3,
+            reviewers: vec![
+                ReviewerTaskProgress {
+                    label: "Claude".to_owned(),
+                    state: TaskState::Done,
+                    reported: 2,
+                    error: None,
+                },
+                ReviewerTaskProgress {
+                    label: "Codex".to_owned(),
+                    state: TaskState::Running,
+                    reported: 0,
+                    error: None,
+                },
+            ],
+            check_total: 0,
+            check_completed: 0,
+            findings_so_far: 0,
+            detail: Some("2 files (+15 −3) against main".to_owned()),
+        };
+        save_progress(&data_paths, &live).unwrap();
+
+        let service = Service::new(
+            dir.path().join("claude"),
+            dir.path().join("codex"),
+            dir.path().join("brain"),
+        );
+        let (panel, cx) = cx.add_window_view(|_, cx| {
+            SessionPanel::new(
+                History::default(),
+                Arc::new(Mutex::new(service)),
+                data_paths.clone(),
+                cx,
+            )
+        });
+        let target = Target {
+            request: Request {
+                workspace_path: wt_str.clone(),
+                agent_kind: Some(AgentKind::Claude),
+                session_id: None,
+            },
+            label: "Claude".into(),
+            pr_url: None,
+            issue: None,
+            branch: Some("feature".into()),
+            diff: None,
+            statuses: Default::default(),
+            watches: Default::default(),
+            browser_urls: Vec::new(),
+        };
+        panel.update(cx, |panel, cx| panel.set_target(Some(target), cx));
+        cx.run_until_parked();
+
+        assert!(panel.read_with(cx, |p, _| p.active_review().is_some()));
+        let opened = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = opened.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&panel, move |_, event: &SessionPanelEvent, _| {
+                if let SessionPanelEvent::OpenChangeReviews { worktree_path, review_id } = event {
+                    seen.borrow_mut().push((worktree_path.clone(), review_id.clone()));
+                }
+            })
+            .detach();
+        });
+        let at = cx
+            .debug_bounds("panel-change-review-active")
+            .expect("active change review card is rendered")
+            .center();
+        cx.simulate_click(at, Modifiers::default());
+        assert_eq!(opened.borrow().len(), 1);
+        assert_eq!(opened.borrow()[0].1.as_deref(), Some("cr-panel-live"));
+
+        // Once finished, the active card disappears and the summary row appears.
+        remove_progress(&data_paths, "cr-panel-live");
+        let report = ReviewReport {
+            schema_version: tempest_core::change_review::REPORT_SCHEMA_VERSION,
+            id: "cr-panel-live".to_owned(),
+            worktree: wt_str,
+            base_name: "main".to_owned(),
+            base: "aaaa1111".to_owned(),
+            head: "bbbb2222".to_owned(),
+            created_at_ms: now,
+            files_changed: 2,
+            additions: 15,
+            deletions: 3,
+            reviewers: vec![tempest_core::change_review::ReviewerRun {
+                agent: "Claude".to_owned(),
+                summary: String::new(),
+                reported: 1,
+                error: None,
+            }],
+            focused: None,
+            checker: None,
+            request: None,
+            invoked_by: Some("mcp".to_owned()),
+            findings: vec![tempest_core::change_review::Finding {
+                id: "F1".to_owned(),
+                tier: Tier::Fix,
+                severity: tempest_core::change_review::Severity::Major,
+                title: "Bug".to_owned(),
+                file: "src/lib.rs".to_owned(),
+                line: 4,
+                failure_scenario: "Fails.".to_owned(),
+                consequence: tempest_core::change_review::Consequence::Crash,
+                trigger: tempest_core::change_review::Trigger::NormalUse,
+                origin: tempest_core::change_review::Origin::Introduced,
+                evidence: String::new(),
+                rule: String::new(),
+                security: false,
+                focused: false,
+                reviewers: vec!["Claude".to_owned()],
+                corroborated: false,
+                grounded: false,
+                why: String::new(),
+                withheld_as: None,
+                check: None,
+            }],
+            notes: Vec::new(),
+        };
+        save_report(&data_paths, &report).unwrap();
+        panel.update(cx, |panel, cx| panel.refresh_now(cx));
+        cx.run_until_parked();
+
+        assert!(panel.read_with(cx, |p, _| p.active_review().is_none()));
+        assert_eq!(panel.read_with(cx, |p, _| p.recent_review_count()), 1);
+        assert!(cx.debug_bounds("panel-change-review-active").is_none());
+        let summary_at = cx
+            .debug_bounds("panel-change-review-summary")
+            .expect("completed change review summary row is rendered")
+            .center();
+        cx.simulate_click(summary_at, Modifiers::default());
+        assert_eq!(opened.borrow().len(), 2);
+        assert_eq!(opened.borrow()[1].1.as_deref(), Some("cr-panel-live"));
+    }
+
     #[test]
     fn context_percent_rounds_and_handles_zero_window() {
         let usage = |used_tokens, window_tokens| ContextUsage {
@@ -1464,7 +2106,12 @@ mod tests {
             dir.path().join("brain"),
         );
         let (panel, cx) = cx.add_window_view(|_, cx| {
-            SessionPanel::new(History::default(), Arc::new(Mutex::new(service)), cx)
+            SessionPanel::new(
+                History::default(),
+                Arc::new(Mutex::new(service)),
+                Paths::new(dir.path().join("data")),
+                cx,
+            )
         });
         let target = Target {
             request: Request {
@@ -1538,5 +2185,121 @@ mod tests {
         cx.run_until_parked();
         assert!(cx.debug_bounds("panel-context-body").is_none());
         assert!(cx.debug_bounds("panel-section-Context-summary").is_some());
+    }
+
+    #[gpui_kit::test]
+    fn instructions_section_shows_issue_and_plans_above_changes(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::Modifiers;
+
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let service = Service::new(
+            dir.path().join("claude"),
+            dir.path().join("codex"),
+            dir.path().join("brain"),
+        );
+        let (panel, cx) = cx.add_window_view(|_, cx| {
+            SessionPanel::new(
+                History::default(),
+                Arc::new(Mutex::new(service)),
+                Paths::new(dir.path().join("data")),
+                cx,
+            )
+        });
+        let base_target = Target {
+            request: Request {
+                workspace_path: dir.path().to_string_lossy().into_owned(),
+                agent_kind: Some(AgentKind::Claude),
+                session_id: Some("sess-inst".into()),
+            },
+            label: "Claude".into(),
+            pr_url: None,
+            issue: None,
+            branch: Some("mattflower/tem-17".into()),
+            diff: None,
+            statuses: Default::default(),
+            watches: Default::default(),
+            browser_urls: Vec::new(),
+        };
+        panel.update(cx, |panel, cx| panel.set_target(Some(base_target.clone()), cx));
+        cx.run_until_parked();
+
+        // With neither a ticket nor plan files, Instructions is hidden while Changes is shown.
+        assert!(cx.debug_bounds("panel-instructions-section").is_none());
+        assert!(cx.debug_bounds("panel-changes-section").is_some());
+
+        let linear_issue = tempest_core::issue::LinkedIssue {
+            source: tempest_core::issue::IssueSource::Linear,
+            number: 17,
+            title: "Linear issue in \"Changes\" section".into(),
+            url: "https://linear.app/tempest-rs/issue/TEM-17".into(),
+            repo_slug: None,
+            identifier: Some("TEM-17".into()),
+        };
+        let mut with_issue = base_target.clone();
+        with_issue.issue = Some(linear_issue.clone());
+        panel.update(cx, |panel, cx| panel.set_target(Some(with_issue), cx));
+        cx.run_until_parked();
+
+        let plan_a = dir.path().join("docs/plans/tem-17.md").to_string_lossy().into_owned();
+        let plan_b = dir.path().join("claude/plans/quiet-river.md").to_string_lossy().into_owned();
+        panel.update(cx, |panel, cx| {
+            panel.insights.as_mut().expect("insights loaded").plans = vec![
+                PlanFile {
+                    path: plan_a.clone(),
+                    title: "Instructions Section Plan".into(),
+                    last_at: Some("2026-12-07T12:00:00Z".into()),
+                },
+                PlanFile { path: plan_b.clone(), title: "quiet-river.md".into(), last_at: None },
+            ];
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        let instructions =
+            cx.debug_bounds("panel-instructions-section").expect("Instructions section is drawn");
+        let changes = cx.debug_bounds("panel-changes-section").expect("Changes section is drawn");
+        let changes_summary =
+            cx.debug_bounds("panel-changes-summary").expect("Changes summary is drawn");
+        let issue_bounds = cx.debug_bounds("panel-linked-issue").expect("issue row is drawn");
+        let plan0_bounds = cx.debug_bounds("panel-plan-0").expect("first plan row is drawn");
+        let plan1_bounds = cx.debug_bounds("panel-plan-1").expect("second plan row is drawn");
+
+        // Instructions sits above Changes, with the ticket and plan links above Changes' summary.
+        assert!(instructions.bottom() <= changes.origin.y);
+        assert!(issue_bounds.origin.y < changes_summary.origin.y);
+        assert!(plan0_bounds.origin.y < changes_summary.origin.y);
+        assert!(plan1_bounds.origin.y < changes_summary.origin.y);
+
+        let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = events.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&panel, move |_, event: &SessionPanelEvent, _| match event {
+                SessionPanelEvent::OpenUrl(url) => seen.borrow_mut().push(("url", url.clone())),
+                SessionPanelEvent::OpenPlanFile(path) => {
+                    seen.borrow_mut().push(("plan", path.clone()))
+                }
+                _ => {}
+            })
+            .detach();
+        });
+        cx.simulate_click(issue_bounds.center(), Modifiers::default());
+        cx.simulate_click(plan0_bounds.center(), Modifiers::default());
+        cx.simulate_click(plan1_bounds.center(), Modifiers::default());
+        assert_eq!(
+            *events.borrow(),
+            [("url", linear_issue.url), ("plan", plan_a), ("plan", plan_b)]
+        );
+
+        // With no ticket, plan files alone still show Instructions above Changes.
+        panel.update(cx, |panel, cx| panel.set_target(Some(base_target), cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("panel-linked-issue").is_none());
+        let instructions = cx
+            .debug_bounds("panel-instructions-section")
+            .expect("Instructions stays shown for plans");
+        let changes = cx.debug_bounds("panel-changes-section").expect("Changes is drawn");
+        assert!(instructions.bottom() <= changes.origin.y);
+        assert!(cx.debug_bounds("panel-plan-0").is_some());
     }
 }

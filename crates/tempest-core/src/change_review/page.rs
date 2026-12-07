@@ -5,7 +5,7 @@
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
-use super::{Cause, Check, Finding, Harm, Intent, REVIEWS_DIR, ReviewReport, Tier, reviews_dir};
+use super::{Cause, Check, Finding, Harm, Intent, REVIEWS_DIR, ReviewReport, Tier, progress};
 use crate::config::{Paths, write_atomic_private_under};
 
 /// Reviewers' words on one line, with nothing in them read as markup.
@@ -198,15 +198,5 @@ pub fn save_page(paths: &Paths, report: &ReviewReport) -> Result<PathBuf, String
 
 /// The newest saved review of a worktree, if it has had one.
 pub fn latest_report(paths: &Paths, worktree: &str) -> Option<ReviewReport> {
-    // A report names its worktree by the path git gives, links resolved.
-    let same = std::fs::canonicalize(worktree).ok().map(|path| path.to_string_lossy().into_owned());
-    std::fs::read_dir(reviews_dir(paths))
-        .ok()?
-        .flatten()
-        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
-        .filter_map(|entry| {
-            serde_json::from_slice::<ReviewReport>(&std::fs::read(entry.path()).ok()?).ok()
-        })
-        .filter(|report| report.worktree == worktree || same.as_deref() == Some(&report.worktree))
-        .max_by_key(|report| report.created_at_ms)
+    progress::list_reports(paths, Some(worktree)).into_iter().next()
 }

@@ -279,6 +279,8 @@ pub(super) fn linear_page(view: &WeakEntity<AppView>) -> SettingPage {
                             "tickets",
                             "status",
                             "workflow",
+                            "pr",
+                            "pull request",
                         ]),
                 ),
         )
@@ -502,7 +504,11 @@ fn auto_pickup_field(view: &WeakEntity<AppView>, cx: &App) -> AnyElement {
         };
         let done =
             if cfg.should_move_to_done() { cfg.effective_done_status() } else { "unchanged" };
-        let summary = format!("{team} · {avail} → {in_prog} → {done}");
+        let summary = if cfg.should_request_pr() {
+            format!("{team} · {avail} → {in_prog} → {done} · Requests PR")
+        } else {
+            format!("{team} · {avail} → {in_prog} → {done}")
+        };
         let error = status.as_ref().and_then(|s| s.last_error.clone());
         let waiting = status.as_ref().and_then(|s| s.waiting.clone());
         let repo_path = repo.path.clone();

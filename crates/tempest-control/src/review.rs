@@ -34,7 +34,7 @@ pub struct Ask {
     /// The id to save the report under, when the caller has to know it
     /// before the review is done.
     pub id: Option<String>,
-    /// Where the review was started from (CLI, MCP, app), for opt-in statistics.
+    /// Where the review was started from (CLI, MCP, app), for UI display and opt-in statistics.
     pub source: ReviewSource,
 }
 
@@ -56,6 +56,7 @@ pub fn run(paths: &Paths, ask: &Ask) -> Result<ReviewReport, String> {
         request: ask.request.as_deref(),
         reviewers: ask.agents.clone(),
         id: ask.id.as_deref(),
+        invoked_by: None,
         source: ask.source,
     };
     change_review::run_review(&context, paths, &ask.worktree, &request)

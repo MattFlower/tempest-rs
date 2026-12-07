@@ -533,8 +533,8 @@ pub struct AppConfig {
     /// week. Off unless `true`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pr_review_recent_only: Option<bool>,
-    /// Global cap on concurrently running agents when starting a multi-agent
-    /// fan-out run. Defaults to [`crate::fan_out::DEFAULT_MAX_CONCURRENT_AGENTS`].
+    /// Global cap on concurrently active (not idle) agents when starting a
+    /// multi-agent fan-out run or picking up a Linear ticket. Defaults to [`crate::fan_out::DEFAULT_MAX_CONCURRENT_AGENTS`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_concurrent_agents: Option<usize>,
     /// Turn off copying gitignored files matched by `.worktreeinclude` into

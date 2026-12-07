@@ -163,11 +163,7 @@ impl AppView {
                 Some(tab) => tab.label.clone(),
                 None => path.rsplit('/').next().unwrap_or(&path).to_owned(),
             },
-            pr_url: core
-                .session
-                .as_ref()
-                .and_then(|session| session.pr_state(&path))
-                .map(|pr| super::pr_watch::pr_key(&pr.pr_url)),
+            pr_url: core.worktree_pr_state(&path).map(|pr| super::pr_watch::pr_key(&pr.pr_url)),
             issue: core.issue_links.get(&path).cloned(),
             branch: core.sidebar_info.get(&path).and_then(|info| info.bookmark_name.clone()),
             diff: core.sidebar_info.get(&path).and_then(|info| info.diff_stats),
@@ -242,8 +238,19 @@ impl AppView {
                         }
                         SessionPanelEvent::Dismiss(url) => this.dismiss_pr(&url.clone(), cx),
                         SessionPanelEvent::Listed { worktree_path, urls } => {
-                            this.core.update(cx, |core, _| {
-                                core.panel_prs.insert(worktree_path.clone(), urls.clone());
+                            let origin_agent = (this.selected.as_deref()
+                                == Some(worktree_path.as_str()))
+                            .then(|| this.session_panel_agent_terminal(cx))
+                            .flatten();
+                            this.core.update(cx, |core, cx| {
+                                if core.record_panel_prs(
+                                    worktree_path,
+                                    urls,
+                                    origin_agent.as_deref(),
+                                    cx,
+                                ) {
+                                    cx.notify();
+                                }
                             });
                         }
                     },

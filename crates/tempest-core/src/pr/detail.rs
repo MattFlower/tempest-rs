@@ -200,6 +200,8 @@ pub struct BranchPr {
 
 /// How many of a repository's latest pull requests are asked for at once.
 const BRANCH_PR_LIMIT: &str = "500";
+/// How many open pull requests are asked for during background discovery.
+const OPEN_BRANCH_PR_LIMIT: &str = "100";
 
 /// The pull request of each branch, from one `gh pr list` over the
 /// repository's latest pull requests rather than one call per branch.
@@ -211,21 +213,55 @@ pub fn branch_prs(tools: &Tools, repo_path: &Path) -> Result<HashMap<String, Bra
         .map_err(|error| format!("No origin remote: {error}"))?;
     let owner_repo = parse_github_remote(&remote)
         .ok_or_else(|| "The origin remote is not on GitHub.".to_owned())?;
+    list_branch_prs(tools, &owner_repo, "all", BRANCH_PR_LIMIT, repo_path)
+}
+
+/// The open (including draft) pull request of each branch in `repo_path`,
+/// from one `gh pr list --state open` call. Used for background PR discovery
+/// across all worktrees of a repository without one `gh` call per worktree.
+pub fn open_branch_prs(
+    tools: &Tools,
+    repo_path: &Path,
+) -> Result<HashMap<String, BranchPr>, String> {
+    let remote = run(&tools.git, &["remote", "get-url", "origin"], repo_path)
+        .map_err(|error| format!("No origin remote: {error}"))?;
+    let owner_repo = parse_github_remote(&remote)
+        .ok_or_else(|| "The origin remote is not on GitHub.".to_owned())?;
+    open_branch_prs_in(tools, &owner_repo, repo_path)
+}
+
+/// Open (including draft) pull requests per branch for `owner_repo`, running
+/// `gh` in `cwd` (which need not be a local checkout).
+pub fn open_branch_prs_in(
+    tools: &Tools,
+    owner_repo: &str,
+    cwd: &Path,
+) -> Result<HashMap<String, BranchPr>, String> {
+    list_branch_prs(tools, owner_repo, "open", OPEN_BRANCH_PR_LIMIT, cwd)
+}
+
+fn list_branch_prs(
+    tools: &Tools,
+    owner_repo: &str,
+    state: &str,
+    limit: &str,
+    cwd: &Path,
+) -> Result<HashMap<String, BranchPr>, String> {
     let listed = run(
         &tools.gh,
         &[
             "pr",
             "list",
             "--repo",
-            &owner_repo,
+            owner_repo,
             "--state",
-            "all",
+            state,
             "--limit",
-            BRANCH_PR_LIMIT,
+            limit,
             "--json",
             "number,url,title,state,isDraft,headRefName,isCrossRepository",
         ],
-        repo_path,
+        cwd,
     )
     .map_err(|error| error.0)?;
     Ok(parse_branch_prs(&listed))
@@ -381,5 +417,51 @@ mod tests {
         assert!(cache.is_stale("/repo", "other"));
         cache.clear();
         assert!(cache.is_stale("/repo", "main"));
+    }
+
+    #[test]
+    fn open_branch_prs_queries_only_open_prs_for_github_origin() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let gh = dir.path().join("fake-gh");
+        let log = dir.path().join("gh.log");
+        std::fs::write(
+            &gh,
+            format!(
+                r#"#!/bin/sh
+printf '%s\n' "$*" >> '{}'
+cat <<'JSON'
+[
+  {{"number": 12, "url": "https://github.com/acme/demo/pull/12", "title": "Draft feat", "state": "OPEN", "isDraft": true, "headRefName": "feat/bg", "isCrossRepository": false}},
+  {{"number": 13, "url": "https://github.com/acme/demo/pull/13", "title": "Fork PR", "state": "OPEN", "isDraft": false, "headRefName": "main", "isCrossRepository": true}}
+]
+JSON
+"#,
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let tools = Tools {
+            git: crate::vcs::Tool::new("git", None, Default::default()),
+            jj: crate::vcs::Tool::new("jj", None, Default::default()),
+            gh: crate::vcs::Tool::new(
+                "gh",
+                Some(gh.to_string_lossy().into_owned()),
+                Default::default(),
+            ),
+        };
+        let prs = open_branch_prs_in(&tools, "acme/demo", &repo).unwrap();
+        assert_eq!(prs.len(), 1);
+        assert_eq!(prs["feat/bg"].number, 12);
+        assert_eq!(prs["feat/bg"].state, PrState::Draft);
+        assert!(!prs.contains_key("main"));
+
+        let called = std::fs::read_to_string(&log).unwrap();
+        assert!(called.contains("--repo acme/demo --state open"), "unexpected gh args: {called}");
     }
 }

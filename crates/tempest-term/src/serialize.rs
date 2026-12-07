@@ -72,9 +72,7 @@ pub fn serialize<T: EventListener>(term: &Term<T>, max_lines: usize) -> String {
 /// As [`serialize`], for a terminal that has had herdr-core's paint of
 /// another played into it when `from_paint`. The paint writes every colour
 /// of the sixteen as indexed (`38;5;2` for `32`), so those are written back
-/// as the named ones programs mostly use; and blank rows at the top of the
-/// history are left out, as a fresh terminal told to clear its screen
-/// pushes one there.
+/// as the named ones programs mostly use.
 pub fn serialize_lines<T: EventListener>(
     term: &Term<T>,
     max_lines: usize,
@@ -82,13 +80,7 @@ pub fn serialize_lines<T: EventListener>(
 ) -> String {
     let grid = term.grid();
     let columns = term.columns();
-    let mut top = -(term.history_size() as i32);
-    while from_paint
-        && top < 0
-        && (0..columns).all(|column| is_blank(&grid[Line(top)][Column(column)]))
-    {
-        top += 1;
-    }
+    let top = -(term.history_size() as i32);
     let mut bottom = term.screen_lines() as i32 - 1;
     while bottom >= top && (0..columns).all(|column| is_blank(&grid[Line(bottom)][Column(column)]))
     {
@@ -97,7 +89,8 @@ pub fn serialize_lines<T: EventListener>(
     if bottom < top {
         return String::new();
     }
-    let first = top.max(bottom - max_lines.saturating_sub(1) as i32);
+    let back = i32::try_from(max_lines.saturating_sub(1)).unwrap_or(i32::MAX);
+    let first = top.max(bottom.saturating_sub(back));
 
     let mut out = String::new();
     let mut current_style = String::from("\x1b[0m");

@@ -280,6 +280,9 @@ enum Pending {
     /// A subscription, whose event channel must be known before the reply
     /// is handed back, for the same reason.
     Subscribe(mpsc::Sender<Result<Value, HcError>>),
+    /// A call that gave up waiting. If its reply opens a stream after all,
+    /// nobody holds it, so it is closed at once.
+    Abandoned,
 }
 
 struct Inner {
@@ -307,6 +310,7 @@ impl Inner {
                 Pending::Attach(reply, _) | Pending::Subscribe(reply) => {
                     drop(reply.send(Err(HcError::Disconnected)))
                 }
+                Pending::Abandoned => {}
             }
         }
         for (_, mut sink) in self.streams.lock().drain() {
@@ -347,6 +351,12 @@ impl Inner {
                         self.events_channel.store(channel, Ordering::Release);
                     }
                     let _ = reply.send(result);
+                }
+                Pending::Abandoned => {
+                    if let Some(channel) = result.as_ref().ok().and_then(|r| r["channel"].as_u64())
+                    {
+                        let _ = self.send(&wire::frame(channel as u32, CLOSE, &[]));
+                    }
                 }
             }
             return;
@@ -879,7 +889,20 @@ impl HcClient {
         match wait.recv_timeout(timeout) {
             Ok(result) => result,
             Err(_) => {
-                self.inner.pending.lock().remove(&id);
+                let mut pending = self.inner.pending.lock();
+                if pending.remove(&id).is_some() {
+                    // The reply may still come, and open a stream.
+                    pending.insert(id, Pending::Abandoned);
+                } else if let Ok(Ok(late)) = wait.try_recv()
+                    && let Some(channel) = late["channel"].as_u64()
+                {
+                    // It came just now: a stream nobody will hold.
+                    drop(pending);
+                    if let Some(mut sink) = self.inner.streams.lock().remove(&(channel as u32)) {
+                        sink.closed(Value::Null);
+                    }
+                    let _ = self.inner.send(&wire::frame(channel as u32, CLOSE, &[]));
+                }
                 Err(HcError::Timeout(method.to_owned()))
             }
         }

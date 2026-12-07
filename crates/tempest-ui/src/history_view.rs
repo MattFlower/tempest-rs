@@ -1144,6 +1144,7 @@ fn message_row(
     query: &str,
     cx: &mut App,
 ) -> gpui_kit::Div {
+    let effective_cwd = message.cwd.as_deref().filter(|c| !c.is_empty()).or(session_cwd);
     let (who, color) = match message.kind.as_str() {
         "user" => ("You", theme::green()),
         "assistant" => ("Agent", theme::blue()),
@@ -1180,7 +1181,7 @@ fn message_row(
                             query,
                             markdown_states,
                             view,
-                            session_cwd,
+                            effective_cwd,
                             cx,
                         ))
                     } else {
@@ -1193,7 +1194,7 @@ fn message_row(
                         let search_highlights =
                             found.into_iter().map(|range| (range, style)).collect::<Vec<_>>();
                         let click_view = view.clone();
-                        let cwd = session_cwd.map(str::to_owned);
+                        let cwd = effective_cwd.map(str::to_owned);
                         bubble.child(interactive_chat_text(
                             SharedString::from(format!("history-user-msg-{index}")),
                             text,

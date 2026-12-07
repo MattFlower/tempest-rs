@@ -833,7 +833,9 @@ mod tests {
         //    file outside the local repository worktree.
         view.update_in(cx, |app, window, cx| {
             app.open_cloud_session_file(
-                FileRef::new("/workspace/src/nested/widget.rs", Some(2)),
+                FileRef::new("/workspace/repo/src/nested/widget.rs", Some(2)),
+                None,
+                None,
                 None,
                 true,
                 window,
@@ -863,7 +865,15 @@ mod tests {
 
         let outside_str = outside_secret.to_string_lossy().into_owned();
         view.update_in(cx, |app, window, cx| {
-            app.open_cloud_session_file(FileRef::new(&outside_str, None), None, true, window, cx);
+            app.open_cloud_session_file(
+                FileRef::new(&outside_str, None),
+                None,
+                None,
+                None,
+                true,
+                window,
+                cx,
+            );
         });
         eventually(cx, "Cloud session refuses file outside worktree", |cx| {
             view.read_with(cx, |app, cx| {
@@ -911,6 +921,53 @@ mod tests {
                     .and_then(|ed| ed.read(cx).state_entity())
                     .is_some_and(|st| st.read(cx).cursor_position().line == 3)
             })
+        });
+
+        // 7. History session from a DIFFERENT directory (`other_proj`) does NOT
+        //    silently substitute `scratch.worktree`'s file when missing in `other_proj` (F4).
+        let other_proj = scratch._dir.path().join("other-project");
+        std::fs::create_dir_all(&other_proj).unwrap();
+        history_entity.update(cx, |_, cx| {
+            cx.emit(HistoryViewEvent::OpenLink {
+                link: ChatLink::File(FileRef::new("src/nested/widget.rs", Some(1))),
+                session_cwd: Some(other_proj.to_string_lossy().into_owned()),
+                open_externally: false,
+                builtin_only: true,
+            });
+        });
+        eventually(
+            cx,
+            "HistoryView missing file in other project does not open selected project's copy",
+            |cx| {
+                view.read_with(cx, |app, _| {
+                    app.notice.as_deref() == Some("File not found: src/nested/widget.rs")
+                })
+            },
+        );
+
+        // 8. Non-local `file://host/...` authority refuses unconnected host instead of
+        //    opening a same-named local file (F8).
+        view.update_in(cx, |app, window, cx| {
+            app.open_clicked_file(
+                FileRef::with_host("unconnected-box.corp", &widget_str, Some(1)),
+                vec![scratch.worktree.clone()],
+                None,
+                None,
+                false,
+                false,
+                true,
+                false,
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |app, _| {
+            let notice = app.notice.as_deref().unwrap_or("");
+            assert!(
+                notice.contains("unconnected-box.corp") && notice.contains("not connected"),
+                "unexpected notice: {notice}"
+            );
         });
     }
 }

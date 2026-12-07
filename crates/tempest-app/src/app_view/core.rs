@@ -1101,7 +1101,7 @@ impl AppCore {
                 let _ = handle.update(cx, |_, other_win, cx| {
                     other_win.activate_window();
                     let _ = view.update(cx, |app, cx| {
-                        app.select_tab(&pane_id, &tab_id, other_win, cx);
+                        app.reveal_tab(&pane_id, &tab_id, other_win, cx);
                     });
                     if let Some(editor) = editor {
                         if let Some(line) = line {
@@ -1648,6 +1648,92 @@ impl AppCore {
                     .find(|w| !tempest_core::hosts::is_host_path(&w.path))
                     .map(|w| w.path.clone())
             })
+    }
+
+    /// Find the most specific registered SSH host worktree on the same machine
+    /// as `host_file_path` (`ssh://<machine>/...`), preferring one containing
+    /// `host_file_path`, then `preferred_wt` if on that machine, then the first
+    /// registered folder on that machine.
+    pub(super) fn host_worktree_for_path(
+        &self,
+        host_file_path: &str,
+        preferred_wt: Option<&str>,
+    ) -> Option<String> {
+        let (machine, _) = tempest_core::hosts::parse_host_path(host_file_path)?;
+        let on_same_machine =
+            |wt: &str| tempest_core::hosts::parse_host_path(wt).is_some_and(|(m, _)| m == machine);
+        self.worktrees
+            .values()
+            .flatten()
+            .filter(|w| on_same_machine(&w.path))
+            .filter(|w| tempest_core::hosts::host_relative_path(&w.path, host_file_path).is_some())
+            .max_by_key(|w| w.path.len())
+            .map(|w| w.path.clone())
+            .or_else(|| preferred_wt.filter(|wt| on_same_machine(wt)).map(str::to_owned))
+            .or_else(|| {
+                self.worktrees
+                    .values()
+                    .flatten()
+                    .find(|w| on_same_machine(&w.path))
+                    .map(|w| w.path.clone())
+            })
+    }
+
+    /// Match a non-local `file://<uri_host>/...` authority to a known Tempest
+    /// SSH machine name (checking `hint_machine` first, then `Machine::name`,
+    /// `Machine::host`, the hostname in `Machine::target`, and registered host
+    /// worktrees).
+    pub(super) fn resolve_uri_host_machine(
+        &self,
+        uri_host: &str,
+        hint_machine: Option<&str>,
+    ) -> Option<String> {
+        fn clean(s: &str) -> &str {
+            let t = s.trim().trim_end_matches('.');
+            if t.len() > 6 && t[t.len() - 6..].eq_ignore_ascii_case(".local") {
+                &t[..t.len() - 6]
+            } else {
+                t
+            }
+        }
+        let wanted = clean(uri_host);
+        if wanted.is_empty() {
+            return None;
+        }
+        fn target_host(target: &str) -> Option<&str> {
+            let t = target.trim();
+            if t.is_empty() || t.contains(char::is_whitespace) {
+                return None;
+            }
+            let after_at = t.rsplit_once('@').map_or(t, |(_, h)| h);
+            let before_port = after_at.split_once(':').map_or(after_at, |(h, _)| h);
+            (!before_port.is_empty()).then_some(before_port)
+        }
+        let machine_matches = |m: &tempest_hc::Machine| {
+            clean(&m.name).eq_ignore_ascii_case(wanted)
+                || (!m.host.is_empty() && clean(&m.host).eq_ignore_ascii_case(wanted))
+                || target_host(&m.target).is_some_and(|th| clean(th).eq_ignore_ascii_case(wanted))
+        };
+
+        if let Some(hint) = hint_machine {
+            if clean(hint).eq_ignore_ascii_case(wanted) {
+                return Some(hint.to_owned());
+            }
+            if let Some(m) = self.machines.iter().find(|m| m.name == hint)
+                && machine_matches(m)
+            {
+                return Some(m.name.clone());
+            }
+        }
+        if let Some(m) = self.machines.iter().find(|m| machine_matches(m)) {
+            return Some(m.name.clone());
+        }
+        self.worktrees
+            .values()
+            .flatten()
+            .filter_map(|w| tempest_core::hosts::parse_host_path(&w.path).map(|(m, _)| m))
+            .find(|m| clean(m).eq_ignore_ascii_case(wanted))
+            .map(str::to_owned)
     }
 
     pub(super) fn is_builtin_editor(&self, tab: &PaneTab) -> bool {

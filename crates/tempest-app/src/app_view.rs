@@ -1479,6 +1479,26 @@ impl AppView {
         }
     }
 
+    /// Select `(pane_id, tab_id)` and clear any covering full-window view
+    /// (PR Review, Git/jj VCS view, modals, or another maximized pane) so the
+    /// tab is immediately visible on screen.
+    pub(super) fn reveal_tab(
+        &mut self,
+        pane_id: &str,
+        tab_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_pr_review_open(false, window, cx);
+        if let Some(wt) = self.selected.clone() {
+            self.vcs_mode.remove(&wt);
+            if self.maximized_panes.get(&wt).is_some_and(|max| max != pane_id) {
+                self.maximized_panes.remove(&wt);
+            }
+        }
+        self.select_tab(pane_id, tab_id, window, cx);
+    }
+
     fn select_tab(
         &mut self,
         pane_id: &str,
@@ -2708,16 +2728,24 @@ impl AppView {
         self.scheduled_work = None;
         self.claude_cloud = None;
         self.change_reviews = None;
-        // Remembered for "Open Recent File".
-        if let Some(worktree) = self.selected.clone() {
-            self.core.update(cx, |core, cx| {
-                if let Some(session) = &mut core.session {
-                    session.record_recent_file(&worktree, path);
-                    core.schedule_save(cx);
-                }
-            });
+        let Some(worktree_path) = self.selected.clone() else {
+            return;
+        };
+        let file_machine = tempest_core::hosts::parse_host_path(path).map(|(m, _)| m);
+        let wt_machine = tempest_core::hosts::parse_host_path(&worktree_path).map(|(m, _)| m);
+        if file_machine != wt_machine {
+            self.notice = Some(format!("Cannot open “{path}” in the currently selected worktree."));
+            cx.notify();
+            return;
         }
-        let on_host = tempest_core::hosts::is_host_path(path);
+        // Remembered for "Open Recent File".
+        self.core.update(cx, |core, cx| {
+            if let Some(session) = &mut core.session {
+                session.record_recent_file(&worktree_path, path);
+                core.schedule_save(cx);
+            }
+        });
+        let on_host = file_machine.is_some();
         // Images always open in their viewer on local worktrees; Markdown opens
         // in its viewer unless an editor or a line was asked for.
         if !on_host && tempest_core::files::is_image_file(path) {
@@ -2741,9 +2769,6 @@ impl AppView {
                 }
             }
         };
-        let Some(worktree_path) = self.selected.clone() else {
-            return;
-        };
         // Check this window first.
         let local_existing = self.current_tree(cx).and_then(|(_, tree)| {
             tree.all_panes().into_iter().find_map(|pane| {
@@ -2756,10 +2781,7 @@ impl AppView {
             })
         });
         if let Some((pane_id, tab_id)) = local_existing {
-            if self.maximized_panes.get(&worktree_path).is_some_and(|max| max != &pane_id) {
-                self.maximized_panes.remove(&worktree_path);
-            }
-            self.select_tab(&pane_id, &tab_id, window, cx);
+            self.reveal_tab(&pane_id, &tab_id, window, cx);
             // Already open: its editor goes to the line asked for.
             if let (Some(line), Some(editor)) =
                 (line, self.core.read(cx).editors.get(&tab_id).cloned())
@@ -2794,7 +2816,7 @@ impl AppView {
                     let _ = handle.update(cx, |_, other_win, cx| {
                         other_win.activate_window();
                         let _ = view.update(cx, |app, cx| {
-                            app.select_tab(&pane_id, &tab_id, other_win, cx);
+                            app.reveal_tab(&pane_id, &tab_id, other_win, cx);
                         });
                         if let (Some(line), Some(editor)) = (line, editor_entity) {
                             editor.update(cx, |editor, cx| editor.go_to_line(line, other_win, cx));
@@ -2826,7 +2848,7 @@ impl AppView {
             let _ = handle.update(cx, |_, other_win, cx| {
                 other_win.activate_window();
                 let _ = view.update(cx, |app, cx| {
-                    app.select_tab(&pane_id, &tab_id, other_win, cx);
+                    app.reveal_tab(&pane_id, &tab_id, other_win, cx);
                 });
                 if let (Some(line), Some(editor)) = (line, editor_entity) {
                     editor.update(cx, |editor, cx| editor.go_to_line(line, other_win, cx));
@@ -2873,35 +2895,77 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        use tempest_core::file_links::{ResolvedFile, resolve_local_file};
+        use tempest_core::file_links::{ResolvedFile, is_local_hostname, resolve_local_file};
 
-        // Determine host vs local context from the explicit link or primary
-        // search root BEFORE appending `self.selected`, so clicking a local
-        // session's file in Chat History while an SSH host folder is selected
-        // resolves locally instead of probing the SSH host.
-        let explicit_host = tempest_core::hosts::parse_host_path(&file.path)
-            .map(|(m, _)| (m.to_owned(), String::new()));
-        let primary_root_is_local = search_roots
-            .first()
-            .is_some_and(|r| !r.is_empty() && !tempest_core::hosts::is_host_path(r));
-
-        if let Some(selected) = self.selected.as_ref().filter(|s| !s.is_empty())
-            && !search_roots.contains(selected)
-            && !(primary_root_is_local && tempest_core::hosts::is_host_path(selected))
+        let origin_selected = self.selected.clone().filter(|s| !s.is_empty());
+        search_roots.retain(|r| !r.is_empty());
+        // Only fall back to `origin_selected` when the caller supplied no roots
+        // of its own (e.g. a History transcript without a recorded `cwd`), so
+        // viewing another project's session in "All Projects" never silently
+        // substitutes the selected project's file for a missing session file.
+        if search_roots.is_empty()
+            && let Some(ref sel) = origin_selected
         {
-            search_roots.push(selected.clone());
+            search_roots.push(sel.clone());
         }
 
-        let host_context = explicit_host.or_else(|| {
-            if primary_root_is_local {
-                None
-            } else {
-                search_roots
-                    .first()
-                    .and_then(|r| tempest_core::hosts::parse_host_path(r))
-                    .map(|(m, wt)| (m.to_owned(), wt.to_owned()))
-            }
+        let explicit_host = tempest_core::hosts::parse_host_path(&file.path)
+            .map(|(m, _)| (m.to_owned(), String::new()));
+        let hint_machine = explicit_host.as_ref().map(|(m, _)| m.clone()).or_else(|| {
+            search_roots
+                .first()
+                .and_then(|r| tempest_core::hosts::parse_host_path(r))
+                .map(|(m, _)| m.to_owned())
         });
+
+        // Honour any non-local `file://<host>/...` authority: if it names this
+        // Mac, force local resolution; if it names a known Tempest SSH machine,
+        // probe that machine; otherwise refuse rather than opening a same-named
+        // local or wrong-host file.
+        let mut uri_forces_local = false;
+        let mut uri_host_context: Option<(String, String)> = None;
+        if let Some(uri_host) = file.host.as_deref() {
+            if is_local_hostname(uri_host) {
+                uri_forces_local = true;
+            } else if let Some(machine) =
+                self.core.read(cx).resolve_uri_host_machine(uri_host, hint_machine.as_deref())
+            {
+                let remote_wt = search_roots
+                    .iter()
+                    .filter_map(|r| tempest_core::hosts::parse_host_path(r))
+                    .find(|(m, _)| *m == machine)
+                    .map(|(_, wt)| wt.to_owned())
+                    .unwrap_or_default();
+                uri_host_context = Some((machine, remote_wt));
+            } else {
+                self.notice = Some(format!(
+                    "Cannot open “{}”: host “{uri_host}” is not connected in Tempest.",
+                    file.path
+                ));
+                cx.notify();
+                return;
+            }
+        }
+
+        let primary_root_is_local = uri_forces_local
+            || search_roots
+                .first()
+                .is_some_and(|r| !r.is_empty() && !tempest_core::hosts::is_host_path(r));
+
+        let host_context = if uri_forces_local {
+            None
+        } else {
+            uri_host_context.or(explicit_host).or_else(|| {
+                if primary_root_is_local {
+                    None
+                } else {
+                    search_roots
+                        .first()
+                        .and_then(|r| tempest_core::hosts::parse_host_path(r))
+                        .map(|(m, wt)| (m.to_owned(), wt.to_owned()))
+                }
+            })
+        };
 
         let host_client = host_context
             .as_ref()
@@ -2919,10 +2983,14 @@ impl AppView {
                                     .to_owned(),
                             );
                         };
-                        let clean_cwd = remote_cwd.as_deref().map(|cwd| {
-                            tempest_core::hosts::parse_host_path(cwd)
-                                .map_or(cwd, |(_, p)| p)
-                        });
+                        let clean_cwd = if file.host.is_some() {
+                            None
+                        } else {
+                            remote_cwd.as_deref().map(|cwd| {
+                                tempest_core::hosts::parse_host_path(cwd)
+                                    .map_or(cwd, |(_, p)| p)
+                            })
+                        };
                         return Ok(tempest_host_fs::HostFs::new(client, machine)
                             .resolve_file_link(&file, clean_cwd, &remote_wt));
                     }
@@ -2931,20 +2999,41 @@ impl AppView {
                 .await;
 
             let _ = this.update_in(cx, |app, window, cx| match outcome {
-                Err(message) => {
+                Err(message) | Ok(ResolvedFile::Error(message)) => {
                     app.notice = Some(message);
                     cx.notify();
                 }
                 Ok(ResolvedFile::Found(full_path)) => {
                     let editor = builtin_only.then_some(EditorType::BuiltIn);
+                    if leave_vcs
+                        && let Some(ref orig) = origin_selected
+                    {
+                        app.vcs_mode.remove(orig);
+                    }
                     let target_is_host = tempest_core::hosts::is_host_path(&full_path);
-                    let needs_local_worktree = !target_is_host
-                        && app
-                            .selected
-                            .as_deref()
-                            .is_none_or(tempest_core::hosts::is_host_path);
-                    if needs_local_worktree
-                        && let Some(wt) = app.core.read(cx).local_worktree_for_path(&full_path)
+                    let desired_wt = if target_is_host {
+                        let Some(wt) = app
+                            .core
+                            .read(cx)
+                            .host_worktree_for_path(&full_path, origin_selected.as_deref())
+                        else {
+                            app.notice = Some(format!(
+                                "Cannot open “{full_path}”: add a folder on that SSH host in Tempest first."
+                            ));
+                            cx.notify();
+                            return;
+                        };
+                        Some(wt)
+                    } else if let Some(orig) =
+                        origin_selected.as_ref().filter(|s| !tempest_core::hosts::is_host_path(s))
+                    {
+                        Some(orig.clone())
+                    } else {
+                        app.core.read(cx).local_worktree_for_path(&full_path)
+                    };
+
+                    if let Some(wt) = desired_wt
+                        && app.selected.as_deref() != Some(wt.as_str())
                     {
                         let other_owner = app
                             .core
@@ -2957,7 +3046,9 @@ impl AppView {
                                 let _ = handle.update(cx, |_, other_win, cx| {
                                     other_win.activate_window();
                                     let _ = view.update(cx, |other_app, cx| {
-                                        other_app.vcs_mode.remove(&wt);
+                                        if leave_vcs {
+                                            other_app.vcs_mode.remove(&wt);
+                                        }
                                         other_app.open_file(&full_path, line, editor, other_win, cx);
                                     });
                                 });
@@ -2968,16 +3059,12 @@ impl AppView {
                             app.select_worktree(&wt, window, cx);
                         }
                     }
-                    if leave_vcs
-                        && let Some(selected) = app.selected.clone()
-                    {
-                        app.vcs_mode.remove(&selected);
-                    }
-                    let preferred_pane = if from_terminal {
-                        app.preferred_pane_beside_tab(source_tab_id.as_deref(), cx)
-                    } else {
-                        None
-                    };
+                    let preferred_pane =
+                        if from_terminal && app.selected == origin_selected {
+                            app.preferred_pane_beside_tab(source_tab_id.as_deref(), cx)
+                        } else {
+                            None
+                        };
                     app.open_file_in_pane(&full_path, line, editor, preferred_pane, window, cx);
                 }
                 Ok(ResolvedFile::Directory(dir_path)) => {

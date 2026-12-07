@@ -1158,17 +1158,67 @@ impl PrReviewView {
                 }
                 self.jump_to_file_line(index, line, cx);
             }
-            None => self.open_outside_diff(path, line, cx),
+            None => self.open_outside_diff(path, line, false, cx),
         }
     }
 
-    fn open_outside_diff(&mut self, path: &str, line: Option<usize>, cx: &mut Context<Self>) {
+    fn open_outside_diff(
+        &mut self,
+        path: &str,
+        line: Option<usize>,
+        builtin_only: bool,
+        cx: &mut Context<Self>,
+    ) {
         match self.local_worktree_path() {
-            Some(worktree) => {
-                cx.emit(PrReviewEvent::OpenFile { worktree, path: path.to_owned(), line })
+            Some(worktree) => cx.emit(PrReviewEvent::OpenFile {
+                worktree,
+                path: path.to_owned(),
+                line,
+                builtin_only,
+            }),
+            None => {
+                let msg = if builtin_only {
+                    "Check out this pull request locally to open files in the built-in editor"
+                        .to_owned()
+                } else {
+                    format!("{path} is not in this pull request's diff")
+                };
+                self.show_toast(msg, true, cx);
             }
-            None => self.show_toast(format!("{path} is not in this pull request's diff"), true, cx),
         }
+    }
+
+    /// Open a file link clicked in an Ask answer, pinned note, or AI Context
+    /// message: when `builtin_only` (`⌥-click`) is true, open directly in
+    /// Tempest's built-in editor even for files in the PR diff; otherwise jump
+    /// to the PR diff if changed, or open in the configured editor.
+    pub(super) fn open_chat_file(
+        &mut self,
+        path: &str,
+        line: usize,
+        builtin_only: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !builtin_only {
+            self.open_place(path, line, cx);
+            return;
+        }
+        let opt_line = (line > 0).then_some(line);
+        let resolved_path = if !path.contains('/')
+            && self.file_index(path).is_none()
+            && let Some(Ok(shown)) = &self.diff
+        {
+            let matches: Vec<String> = shown
+                .files
+                .iter()
+                .filter(|f| f.path.rsplit('/').next() == Some(path))
+                .map(|f| f.path.clone())
+                .collect();
+            if matches.len() == 1 { matches.into_iter().next().unwrap() } else { path.to_owned() }
+        } else {
+            path.to_owned()
+        };
+        self.open_outside_diff(&resolved_path, opt_line, true, cx);
     }
 
     /// A blast-radius hit or a cited place: in the diff if it is there,
@@ -1195,7 +1245,7 @@ impl PrReviewView {
                 return;
             }
         }
-        self.open_outside_diff(path, line, cx);
+        self.open_outside_diff(path, line, false, cx);
     }
 
     /// Show the place asked for before the diff had loaded.
@@ -2399,8 +2449,9 @@ impl PrReviewView {
                         }
                     });
                 }),
-                Arc::new(move |path, line, _, cx: &mut App| {
-                    let _ = place_view.update(cx, |this, cx| this.open_place(&path, line, cx));
+                Arc::new(move |path, line, builtin_only, _, cx: &mut App| {
+                    let _ = place_view
+                        .update(cx, |this, cx| this.open_chat_file(&path, line, builtin_only, cx));
                 }),
             ) {
                 above.push(
@@ -2458,8 +2509,8 @@ impl PrReviewView {
     pub(super) fn render_ask_below_diff(&self, can_comment: bool) -> Option<AnyElement> {
         let target = self.workbench.ask_target.as_ref()?;
         let view = self.weak_self.clone();
-        let (submit, close, cite, pin, draft) =
-            (view.clone(), view.clone(), view.clone(), view.clone(), view);
+        let (submit, close, cite, chat_link, pin, draft) =
+            (view.clone(), view.clone(), view.clone(), view.clone(), view.clone(), view);
         let callbacks = AskCallbacks {
             on_submit: Rc::new(move |_, cx: &mut App| {
                 let _ = submit.update(cx, |this, cx| this.submit_ask(cx));
@@ -2469,6 +2520,10 @@ impl PrReviewView {
             }),
             on_jump_citation: Arc::new(move |path, line, _, cx: &mut App| {
                 let _ = cite.update(cx, |this, cx| this.open_place(&path, line, cx));
+            }),
+            on_open_chat_file: Arc::new(move |path, line, builtin_only, _, cx: &mut App| {
+                let _ = chat_link
+                    .update(cx, |this, cx| this.open_chat_file(&path, line, builtin_only, cx));
             }),
             on_pin_answer: Rc::new(move |target, question, answer, _, cx: &mut App| {
                 let _ = pin.update(cx, |this, cx| this.pin_answer(target, question, answer, cx));

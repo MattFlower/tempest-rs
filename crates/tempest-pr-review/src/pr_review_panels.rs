@@ -35,6 +35,9 @@ use tempest_ui::widgets::button;
 pub type Action = Rc<dyn Fn(&mut Window, &mut App)>;
 /// Show a place: repository-relative path, 1-based line.
 pub type OpenPlace = Arc<dyn Fn(String, usize, &mut Window, &mut App) + Send + Sync>;
+/// Open a file link clicked in an Ask or pinned answer: repository-relative
+/// path, 1-based line (0 when unspecified), and `builtin_only` (`⌥-click`).
+pub type OpenChatFile = Arc<dyn Fn(String, usize, bool, &mut Window, &mut App) + Send + Sync>;
 /// Pin an answer: target, question, answer markdown.
 pub type PinAnswer = Rc<dyn Fn(AskTarget, String, String, &mut Window, &mut App)>;
 /// Draft a review comment: target, body.
@@ -76,6 +79,8 @@ pub struct AskCallbacks {
     pub on_close: Action,
     /// Show a cited place: repository-relative path, 1-based line.
     pub on_jump_citation: OpenPlace,
+    /// Open a file link clicked in the answer Markdown (`builtin_only` on ⌥-click).
+    pub on_open_chat_file: OpenChatFile,
     /// Keep the answer beside the code: target, question, answer markdown.
     pub on_pin_answer: PinAnswer,
     /// Start a review comment on the target with this body.
@@ -181,7 +186,7 @@ pub fn render_ask_drawer(
                 .child(div().text_size(px(12.)).text_color(theme::red()).child(error.clone()));
         }
         AskStatus::Answered(answer) => {
-            let jump_for_links = callbacks.on_jump_citation.clone();
+            let jump_for_links = callbacks.on_open_chat_file.clone();
             drawer = drawer.child(question_line(last_question)).child(
                 div()
                     .id("ask-answer-scroll")
@@ -268,7 +273,7 @@ pub fn render_pinned_notes(
     notes: &[&PinnedNote],
     on_unpin: NoteAction,
     on_jump_line: JumpLine,
-    on_open_place: OpenPlace,
+    on_open_chat_file: OpenChatFile,
 ) -> Option<AnyElement> {
     if notes.is_empty() {
         return None;
@@ -313,7 +318,7 @@ pub fn render_pinned_notes(
                 .bg(theme::mantle())
                 .child(head)
                 .child(div().text_size(px(12.)).text_color(theme::subtext1()).child({
-                    let jump_for_links = on_open_place.clone();
+                    let jump_for_links = on_open_chat_file.clone();
                     gpui_kit::component::text::TextView::markdown(
                         SharedString::from(format!("pinned-answer-{}", note.id)),
                         linkify_markdown(note.answer.trim()),
@@ -546,8 +551,8 @@ fn disabled_button(label: &'static str) -> gpui_kit::Div {
 /// anyone could have written.
 fn open_ask_markdown_link(
     url: &SharedString,
-    _: &ClickEvent,
-    on_open_place: &OpenPlace,
+    click: &ClickEvent,
+    on_open_chat_file: &OpenChatFile,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -559,23 +564,37 @@ fn open_ask_markdown_link(
         }
         Some(ChatLink::File(file)) => {
             if let Some(rel) = sanitize_repo_relative_path(&file.path) {
-                on_open_place(rel, file.line.unwrap_or(0) as usize, window, cx);
+                on_open_chat_file(
+                    rel,
+                    file.line.unwrap_or(0) as usize,
+                    click.modifiers().alt,
+                    window,
+                    cx,
+                );
             }
         }
         None => {}
     }
 }
 
-fn sanitize_repo_relative_path(raw: &str) -> Option<String> {
+/// Validate a clean repository-relative path for untrusted PR surfaces,
+/// rejecting absolute/`~/`/URI paths, `..` traversal, and `.git`/`.jj` metadata
+/// directories (case-insensitively for macOS APFS).
+pub fn sanitize_repo_relative_path(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.starts_with('/') || trimmed.starts_with('~') {
+    if trimmed.is_empty()
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('~')
+        || trimmed.contains("://")
+    {
         return None;
     }
     let mut parts: Vec<&str> = Vec::new();
     for seg in trimmed.split('/') {
         match seg {
             "" | "." => {}
-            ".." | ".git" | ".jj" => return None,
+            ".." => return None,
+            s if s.eq_ignore_ascii_case(".git") || s.eq_ignore_ascii_case(".jj") => return None,
             other => parts.push(other),
         }
     }
@@ -993,5 +1012,28 @@ mod tests {
             ]
         );
         assert!(hits.iter().all(|hit| hit.provenance == HitProvenance::ExactLsp && !hit.in_diff));
+    }
+
+    #[test]
+    fn sanitize_repo_relative_path_blocks_case_aliased_vcs_metadata_and_escapes() {
+        assert_eq!(
+            sanitize_repo_relative_path("./crates/tempest-app/src/main.rs"),
+            Some("crates/tempest-app/src/main.rs".into())
+        );
+        for blocked in [
+            "",
+            "/etc/hosts",
+            "~/notes.md",
+            "../outside.rs",
+            "src/../../outside.rs",
+            ".git/config",
+            ".GIT/config",
+            "sub/.Git/hooks/pre-commit",
+            ".jj/repo/store",
+            ".JJ/repo/store",
+            "ssh://devbox/srv/repo/a.rs",
+        ] {
+            assert_eq!(sanitize_repo_relative_path(blocked), None, "must reject {blocked}");
+        }
     }
 }

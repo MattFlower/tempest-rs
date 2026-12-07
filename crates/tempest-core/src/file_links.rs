@@ -24,11 +24,24 @@ const MAX_PATH_BYTES: usize = 1024;
 pub struct FileRef {
     pub path: String,
     pub line: Option<u32>,
+    /// Non-local `file://<host>/...` authority when specified in a `file://` URI.
+    pub host: Option<String>,
 }
 
 impl FileRef {
     pub fn new(path: impl Into<String>, line: Option<u32>) -> Self {
-        Self { path: path.into(), line: line.filter(|n| *n > 0) }
+        Self { path: path.into(), line: line.filter(|n| *n > 0), host: None }
+    }
+
+    pub fn with_host(host: impl Into<String>, path: impl Into<String>, line: Option<u32>) -> Self {
+        let host_str = host.into();
+        let trimmed = host_str.trim();
+        let normalized_host = if trimmed.is_empty() || is_loopback_host(trimmed) {
+            None
+        } else {
+            Some(trimmed.to_owned())
+        };
+        Self { path: path.into(), line: line.filter(|n| *n > 0), host: normalized_host }
     }
 }
 
@@ -41,7 +54,7 @@ pub enum ChatLink {
     File(FileRef),
 }
 
-/// Outcome of resolving a [`FileRef`] against local directories on disk.
+/// Outcome of resolving a [`FileRef`] against local or remote directories.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ResolvedFile {
     /// Found an existing regular file at this absolute path.
@@ -52,6 +65,8 @@ pub enum ResolvedFile {
     Ambiguous { name: String, count: usize },
     /// No matching file was found on disk.
     NotFound(String),
+    /// Probing failed (e.g. disconnected SSH host, timeout, or unconnected URI host).
+    Error(String),
 }
 
 /// Classify an OSC 8 hyperlink URI into a web URL or a file reference.
@@ -183,14 +198,61 @@ pub fn linkify_markdown(markdown: &str) -> String {
 
 /// Encode a [`FileRef`] as a safe CommonMark link destination `(dest)`.
 pub fn encode_markdown_file_dest(file: &FileRef) -> String {
-    let mut out = String::with_capacity(file.path.len() + 12);
-    for b in file.path.bytes() {
-        match b {
-            b' ' | b'\t' | b'(' | b')' | b'<' | b'>' | b'"' | b'\'' | b'\\' | b'[' | b']'
-            | b'#' | b'?' | b'%' => {
+    let mut out = String::with_capacity(file.path.len() + 24);
+    if let Some(host) = file.host.as_deref() {
+        out.push_str("file://");
+        for ch in host.chars() {
+            if ch.is_control()
+                || matches!(
+                    ch,
+                    ' ' | '\t'
+                        | '('
+                        | ')'
+                        | '<'
+                        | '>'
+                        | '"'
+                        | '\''
+                        | '\\'
+                        | '['
+                        | ']'
+                        | '#'
+                        | '?'
+                        | '%'
+                        | '/'
+                )
+            {
+                for b in ch.to_string().bytes() {
+                    out.push_str(&format!("%{b:02X}"));
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+    }
+    for ch in file.path.chars() {
+        if ch.is_control()
+            || matches!(
+                ch,
+                ' ' | '\t'
+                    | '('
+                    | ')'
+                    | '<'
+                    | '>'
+                    | '"'
+                    | '\''
+                    | '\\'
+                    | '['
+                    | ']'
+                    | '#'
+                    | '?'
+                    | '%'
+            )
+        {
+            for b in ch.to_string().bytes() {
                 out.push_str(&format!("%{b:02X}"));
             }
-            _ => out.push(b as char),
+        } else {
+            out.push(ch);
         }
     }
     if let Some(line) = file.line {
@@ -203,12 +265,32 @@ pub fn encode_markdown_file_dest(file: &FileRef) -> String {
 /// highest-priority first, e.g. `[shell_cwd, worktree_root]`).
 ///
 /// Must be called off the main thread because it queries the filesystem and
-/// (for bare filenames not at a root) scans `files::list_files`.
+/// (for bare filenames not at a root) scans `files::find_files_by_basename`.
 pub fn resolve_local_file(
     file: &FileRef,
     search_roots: &[String],
     allow_sandbox_strip: bool,
 ) -> ResolvedFile {
+    resolve_local_file_with_mounts(file, search_roots, allow_sandbox_strip, &[])
+}
+
+/// Same as [`resolve_local_file`], additionally stripping any caller-known
+/// remote container mount prefixes (`extra_mounts`, e.g. a Managed Agents
+/// repository `mount_path`) when `allow_sandbox_strip` is enabled.
+pub fn resolve_local_file_with_mounts(
+    file: &FileRef,
+    search_roots: &[String],
+    allow_sandbox_strip: bool,
+    extra_mounts: &[String],
+) -> ResolvedFile {
+    if let Some(host) = file.host.as_deref()
+        && !is_local_hostname(host)
+    {
+        return ResolvedFile::Error(format!(
+            "Cannot open “{}”: file URI refers to remote host “{host}”.",
+            file.path
+        ));
+    }
     let raw = file.path.trim();
     if raw.is_empty() || has_control_chars(raw) {
         return ResolvedFile::NotFound(file.path.clone());
@@ -217,24 +299,37 @@ pub fn resolve_local_file(
     let expanded = expand_tilde(raw);
     let mut saw_directory: Option<PathBuf> = None;
 
+    // Probe the filesystem BEFORE collapsing `..` components so directory
+    // symlinks (such as `docs/../notes.md` when `docs` is a symlink) traverse
+    // the real symlink target rather than collapsing `docs/..` lexically.
     let mut check_path = |candidate: PathBuf| -> Option<String> {
-        let normalized = normalize_lexical_path(&candidate);
-        let normalized_str = normalized.to_string_lossy();
-        if is_device_path(&normalized_str) {
+        let has_parent_dir = candidate.components().any(|c| matches!(c, Component::ParentDir));
+        let cleaned = strip_curdir_components(&candidate);
+        if is_device_path(&cleaned.to_string_lossy()) {
             return None;
         }
-        match std::fs::metadata(&normalized) {
+        match std::fs::metadata(&cleaned) {
             Ok(meta) if meta.is_file() => {
-                if let Ok(canon) = std::fs::canonicalize(&normalized)
-                    && is_device_path(&canon.to_string_lossy())
+                let canon = std::fs::canonicalize(&cleaned).ok();
+                if let Some(ref c) = canon
+                    && is_device_path(&c.to_string_lossy())
                 {
                     return None;
                 }
-                Some(normalized_str.into_owned())
+                if has_parent_dir {
+                    Some(canon.unwrap_or(cleaned).to_string_lossy().into_owned())
+                } else {
+                    Some(cleaned.to_string_lossy().into_owned())
+                }
             }
             Ok(meta) if meta.is_dir() => {
                 if saw_directory.is_none() {
-                    saw_directory = Some(normalized);
+                    let dir = if has_parent_dir {
+                        std::fs::canonicalize(&cleaned).unwrap_or(cleaned)
+                    } else {
+                        cleaned
+                    };
+                    saw_directory = Some(dir);
                 }
                 None
             }
@@ -246,16 +341,18 @@ pub fn resolve_local_file(
         if let Some(found) = check_path(expanded.clone()) {
             return ResolvedFile::Found(found);
         }
-        // Cloud sessions often mount repositories at `/workspace/...` or `/repo/...`.
-        if allow_sandbox_strip
-            && let Some(rel) = strip_sandbox_mount_prefix(&expanded.to_string_lossy())
-        {
-            for root in search_roots {
-                if root.is_empty() || crate::hosts::is_host_path(root) {
-                    continue;
-                }
-                if let Some(found) = check_path(Path::new(root).join(rel)) {
-                    return ResolvedFile::Found(found);
+        // Cloud / Managed Agent sessions mount repositories at `/workspace/repo`,
+        // `/workspace/...`, `/repo/...`, or a custom `mount_path`.
+        if allow_sandbox_strip {
+            let expanded_str = expanded.to_string_lossy();
+            for rel in strip_sandbox_mount_candidates(&expanded_str, extra_mounts) {
+                for root in search_roots {
+                    if root.is_empty() || crate::hosts::is_host_path(root) {
+                        continue;
+                    }
+                    if let Some(found) = check_path(Path::new(root).join(&rel)) {
+                        return ResolvedFile::Found(found);
+                    }
                 }
             }
         }
@@ -293,8 +390,8 @@ pub fn resolve_local_file(
         return ResolvedFile::Directory(dir.to_string_lossy().into_owned());
     }
 
-    // Bare filename (single segment, no `/`): search the primary worktree root
-    // for a unique file with that exact basename.
+    // Bare filename (single segment, no `/`): search each root across the full
+    // worktree (not capped at `MAX_FILES`) for a unique file with that basename.
     if !raw.contains('/') && raw != "." && raw != ".." {
         let mut seen_roots = Vec::new();
         for root in &local_roots {
@@ -303,12 +400,11 @@ pub fn resolve_local_file(
             }
             seen_roots.push(*root);
             let root_path = Path::new(root);
-            let matches: Vec<String> = files::list_files(root_path)
-                .into_iter()
-                .filter(|rel| rel.rsplit('/').next().unwrap_or(rel) == raw)
-                .collect();
+            let Some(matches) = files::find_files_by_basename(root_path, raw) else {
+                continue;
+            };
             if matches.len() == 1 {
-                let candidate = normalize_lexical_path(&root_path.join(&matches[0]));
+                let candidate = strip_curdir_components(&root_path.join(&matches[0]));
                 if std::fs::metadata(&candidate).is_ok_and(|m| m.is_file()) {
                     return ResolvedFile::Found(candidate.to_string_lossy().into_owned());
                 }
@@ -322,7 +418,8 @@ pub fn resolve_local_file(
 }
 
 /// Candidate remote absolute paths to probe on an SSH host for `file` given an
-/// optional `remote_cwd` and `remote_worktree`.
+/// optional `remote_cwd` and `remote_worktree`. Preserves `..` segments so the
+/// remote kernel resolves directory symlinks accurately before `pwd -P`.
 pub fn remote_candidate_paths(
     file: &FileRef,
     remote_cwd: Option<&str>,
@@ -345,25 +442,23 @@ pub fn remote_candidate_paths(
     };
 
     if raw.starts_with('/') {
-        push_unique(normalize_posix_path(raw));
+        push_unique(clean_posix_curdir(raw));
         return out;
     }
     if let Some(rest) = raw.strip_prefix("~/") {
-        // We don't know `$HOME` synchronously here; caller can probe relative
-        // to worktree if needed, or `$HOME` expansion in POSIX probe script.
-        push_unique(format!("~/{rest}"));
+        push_unique(format!("~/{}", clean_posix_curdir(rest)));
         return out;
     }
 
     if let Some(cwd) = remote_cwd.filter(|c| !c.is_empty()) {
-        push_unique(normalize_posix_path(&crate::hosts::join_remote_path(cwd, raw)));
+        push_unique(clean_posix_curdir(&crate::hosts::join_remote_path(cwd, raw)));
     }
     if !remote_worktree.is_empty() {
-        push_unique(normalize_posix_path(&crate::hosts::join_remote_path(remote_worktree, raw)));
+        push_unique(clean_posix_curdir(&crate::hosts::join_remote_path(remote_worktree, raw)));
         if let Some(stripped) = raw.strip_prefix("a/").or_else(|| raw.strip_prefix("b/"))
             && !stripped.is_empty()
         {
-            push_unique(normalize_posix_path(&crate::hosts::join_remote_path(
+            push_unique(clean_posix_curdir(&crate::hosts::join_remote_path(
                 remote_worktree,
                 stripped,
             )));
@@ -675,9 +770,27 @@ fn scan_colon_line_prefix(s: &str) -> Option<usize> {
     let mut pos = d1;
     let tail = &s[pos..];
     if let Some(after) = tail.strip_prefix(':').or_else(|| tail.strip_prefix('-')) {
+        let is_colon = tail.starts_with(':');
         let d2 = after.bytes().take_while(|b| b.is_ascii_digit()).count();
         if d2 > 0 {
             pos += 1 + d2;
+            // Support `:line:col-endcol` and `:line:col-endline:endcol`.
+            if is_colon
+                && let Some(after_dash) =
+                    s[pos..].strip_prefix('-').or_else(|| s[pos..].strip_prefix('–'))
+            {
+                let dash_len = s[pos..].len() - after_dash.len();
+                let d3 = after_dash.bytes().take_while(|b| b.is_ascii_digit()).count();
+                if d3 > 0 {
+                    pos += dash_len + d3;
+                    if let Some(after_c2) = s[pos..].strip_prefix(':') {
+                        let d4 = after_c2.bytes().take_while(|b| b.is_ascii_digit()).count();
+                        if d4 > 0 {
+                            pos += 1 + d4;
+                        }
+                    }
+                }
+            }
         }
     }
     let next = s[pos..].chars().next();
@@ -930,7 +1043,7 @@ fn scan_unquoted_token(
 
 fn find_file_scheme_in_word(word: &str) -> Option<usize> {
     let lower = word.to_ascii_lowercase();
-    ["file://", "vscode://file/", "cursor://file/", "zed://file/"]
+    ["file://", "vscode://file/", "cursor://file/", "zed://file/", "ssh://"]
         .iter()
         .filter_map(|scheme| lower.find(scheme))
         .min()
@@ -996,14 +1109,39 @@ fn parse_spaced_or_plain_file_ref(trimmed: &str, in_inline_code: bool) -> Option
     }
     // Path with spaces inside quotes or backticks (e.g. `docs/Design Notes.md:12`):
     // require a `/` separator (or `~/` / `./` / `../`) and a recognizable file
-    // extension or line suffix so shell commands (`cargo test --workspace`) are
-    // never mistaken for spaced filenames.
-    if trimmed.contains(" --") || trimmed.starts_with('-') {
+    // extension or line suffix, while rejecting shell commands (`cat src/main.rs`,
+    // `cargo test --workspace`, `./scripts/run.py src/b.rs`).
+    if trimmed.starts_with('-')
+        || [" --", " -", " |", " &&", " ||", " ;", " >", " <"].iter().any(|op| trimmed.contains(op))
+    {
         return None;
     }
     let (path_part, line) = split_location_suffix(trimmed);
-    if !path_part.contains('/') {
+    let (first_seg, _) = path_part.split_once('/')?;
+    // Unless the path explicitly starts with `/`, `~/`, `./`, or `../`, the
+    // first directory segment must not contain whitespace (so `cat src/main.rs`
+    // is never mistaken for a directory named `cat src`).
+    let rooted_prefix = path_part.starts_with('/')
+        || path_part.starts_with("~/")
+        || path_part.starts_with("./")
+        || path_part.starts_with("../");
+    if !rooted_prefix && first_seg.contains(char::is_whitespace) {
         return None;
+    }
+    // Also reject multi-argument command lines where an earlier token before the
+    // end of the path already carries a file extension (e.g. `./run.py src/b.rs`,
+    // `cp a.rs src/b.rs`) or a subsequent token starts a new rooted/relative path
+    // (`/bin/cat /tmp/notes.md`, `./tool ./src/b.rs`).
+    let words: Vec<&str> = path_part.split_whitespace().collect();
+    if words.len() >= 2 {
+        let earlier_has_ext =
+            words[..words.len() - 1].iter().any(|w| has_known_file_extension(w, true));
+        let later_starts_path = words[1..].iter().any(|w| {
+            w.starts_with('/') || w.starts_with("~/") || w.starts_with("./") || w.starts_with("../")
+        });
+        if earlier_has_ext || later_starts_path {
+            return None;
+        }
     }
     let last_seg = path_part.rsplit('/').next().unwrap_or("");
     let looks_like_spaced_file =
@@ -1112,19 +1250,31 @@ fn extract_plain_path_in_word(word: &str, in_inline_code: bool) -> Option<(Range
 // ---- URI & Suffix Helpers ---------------------------------------------------
 
 fn parse_file_scheme_uri(raw: &str) -> Option<FileRef> {
+    if raw.len() > MAX_PATH_BYTES * 3 {
+        return None;
+    }
     let lower = raw.to_ascii_lowercase();
     if lower.starts_with("file://") {
         let after_scheme = &raw["file://".len()..];
         let (path_and_query, fragment) = split_once_opt(after_scheme, '#');
         let (authority_and_path, _) = split_once_opt(path_and_query, '?');
-        let encoded_path = if authority_and_path.starts_with('/') {
-            authority_and_path
+        let (authority, encoded_path) = if authority_and_path.starts_with('/') {
+            ("", authority_and_path)
         } else {
             let slash = authority_and_path.find('/')?;
-            &authority_and_path[slash..]
+            (&authority_and_path[..slash], &authority_and_path[slash..])
+        };
+        let decoded_authority = if authority.is_empty() {
+            String::new()
+        } else {
+            let a = percent_decode(authority)?;
+            if has_control_chars(&a) || a.len() > 255 {
+                return None;
+            }
+            a
         };
         let decoded = percent_decode(encoded_path)?;
-        if decoded.is_empty() || has_control_chars(&decoded) {
+        if decoded.is_empty() || decoded.len() > MAX_PATH_BYTES || has_control_chars(&decoded) {
             return None;
         }
         let frag_line = fragment.and_then(parse_fragment_line);
@@ -1133,10 +1283,42 @@ fn parse_file_scheme_uri(raw: &str) -> Option<FileRef> {
         } else {
             split_colon_line_suffix(&decoded)
         };
-        if clean_path.is_empty() || is_device_path(clean_path) {
+        if clean_path.is_empty() || clean_path.len() > MAX_PATH_BYTES || is_device_path(clean_path)
+        {
             return None;
         }
-        return Some(FileRef::new(clean_path, frag_line.or(colon_line)));
+        let line = frag_line.or(colon_line);
+        return Some(if decoded_authority.is_empty() {
+            FileRef::new(clean_path, line)
+        } else {
+            FileRef::with_host(decoded_authority, clean_path, line)
+        });
+    }
+
+    if lower.starts_with("ssh://") {
+        let (path_and_query, fragment) = split_once_opt(raw, '#');
+        let (encoded, _) = split_once_opt(path_and_query, '?');
+        let decoded = percent_decode(encoded)?;
+        if decoded.is_empty() || decoded.len() > MAX_PATH_BYTES || has_control_chars(&decoded) {
+            return None;
+        }
+        // Normalize lowercase `ssh://` scheme prefix if written in mixed case.
+        let normalized_scheme = format!("ssh://{}", &decoded["ssh://".len()..]);
+        let (machine, remote_path) = crate::hosts::parse_host_path(&normalized_scheme)?;
+        let frag_line = fragment.and_then(parse_fragment_line);
+        let (clean_remote, colon_line) = if frag_line.is_some() {
+            (remote_path, None)
+        } else {
+            split_colon_line_suffix(remote_path)
+        };
+        if clean_remote.len() <= 1 || is_device_path(clean_remote) {
+            return None;
+        }
+        let full_host_path = crate::hosts::host_path(machine, clean_remote)?;
+        if full_host_path.len() > MAX_PATH_BYTES {
+            return None;
+        }
+        return Some(FileRef::new(full_host_path, frag_line.or(colon_line)));
     }
 
     for scheme in ["vscode://file/", "cursor://file/", "zed://file/"] {
@@ -1146,7 +1328,7 @@ fn parse_file_scheme_uri(raw: &str) -> Option<FileRef> {
             let (path_and_query, fragment) = split_once_opt(with_slash, '#');
             let (encoded_path, _) = split_once_opt(path_and_query, '?');
             let decoded = percent_decode(encoded_path)?;
-            if decoded.is_empty() || has_control_chars(&decoded) {
+            if decoded.is_empty() || decoded.len() > MAX_PATH_BYTES || has_control_chars(&decoded) {
                 return None;
             }
             let frag_line = fragment.and_then(parse_fragment_line);
@@ -1155,7 +1337,10 @@ fn parse_file_scheme_uri(raw: &str) -> Option<FileRef> {
             } else {
                 split_colon_line_suffix(&decoded)
             };
-            if clean_path.is_empty() || is_device_path(clean_path) {
+            if clean_path.is_empty()
+                || clean_path.len() > MAX_PATH_BYTES
+                || is_device_path(clean_path)
+            {
                 return None;
             }
             return Some(FileRef::new(clean_path, frag_line.or(colon_line)));
@@ -1192,7 +1377,7 @@ fn parse_explicit_file_target(raw: &str) -> Option<FileRef> {
 fn has_non_file_uri_scheme(s: &str) -> bool {
     if let Some((scheme, _)) = s.split_once("://") {
         let lower = scheme.to_ascii_lowercase();
-        return !matches!(lower.as_str(), "file" | "vscode" | "cursor" | "zed");
+        return !matches!(lower.as_str(), "file" | "vscode" | "cursor" | "zed" | "ssh");
     }
     let Some((prefix, rest)) = s.split_once(':') else {
         return false;
@@ -1371,34 +1556,42 @@ fn is_pure_line_col_suffix(s: &str) -> bool {
 }
 
 fn split_colon_line_suffix(s: &str) -> (&str, Option<u32>) {
-    // Handles `path:42`, `path:42:10`, `path:42-50`, `path:42:10-45:2`.
+    // Handles `path:42`, `path:42:10`, `path:42-50`, `path:42:10-18`,
+    // and 4-part ranges `path:42:10-45:2`.
     let mut cur = s;
-    let mut numbers: Vec<u32> = Vec::new();
+    let mut parts: Vec<(u32, bool)> = Vec::new();
     while let Some((prefix, suffix)) = cur.rsplit_once(':') {
         if prefix.is_empty() {
             break;
         }
         let first_num = suffix.split(['-', '–']).next().unwrap_or(suffix);
-        let rest_ok = suffix[first_num.len()..]
+        let tail = &suffix[first_num.len()..];
+        let had_dash = tail.starts_with(['-', '–']);
+        let rest_ok = tail
             .strip_prefix(['-', '–'])
             .is_none_or(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit()));
-        if rest_ok
+        // A 3rd colon segment from the right is only part of a location suffix
+        // when the 2nd segment had a `-` range (`:line:col-endline:endcol`) and
+        // both the 1st and 3rd segments are pure positive integers.
+        let allow_third = parts.len() == 2 && !parts[0].1 && parts[1].1 && !had_dash;
+        if (parts.len() < 2 || allow_third)
+            && rest_ok
             && !first_num.is_empty()
             && first_num.bytes().all(|b| b.is_ascii_digit())
             && let Ok(n) = first_num.parse::<u32>()
         {
-            numbers.push(n);
+            parts.push((n, had_dash));
             cur = prefix;
-            if numbers.len() >= 2 {
+            if parts.len() >= 3 || (parts.len() == 2 && !(!parts[0].1 && parts[1].1)) {
                 break;
             }
         } else {
             break;
         }
     }
-    // `numbers` was pushed from right to left, so `numbers.last()` is the line.
-    match numbers.last().copied() {
-        Some(line) if line > 0 => (cur, Some(line)),
+    // `parts` was pushed from right to left, so `parts.last()` is the line.
+    match parts.last().copied() {
+        Some((line, _)) if line > 0 => (cur, Some(line)),
         _ => (s, None),
     }
 }
@@ -1850,6 +2043,57 @@ fn is_known_dotfile(name: &str) -> bool {
 
 // ---- Path Normalization Helpers ---------------------------------------------
 
+fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim();
+    trimmed.eq_ignore_ascii_case("localhost")
+        || trimmed == "127.0.0.1"
+        || trimmed == "::1"
+        || trimmed == "[::1]"
+}
+
+/// Whether `host` names this machine (`localhost`, loopback, or the local
+/// kernel hostname, with or without `.local`). Cached once in memory without
+/// disk or network I/O.
+pub fn is_local_hostname(host: &str) -> bool {
+    let trimmed = host.trim().trim_end_matches('.');
+    if trimmed.is_empty() || is_loopback_host(trimmed) {
+        return true;
+    }
+    let Some(local) = local_machine_hostname() else {
+        return false;
+    };
+    if trimmed.eq_ignore_ascii_case(local) {
+        return true;
+    }
+    fn strip_local(s: &str) -> &str {
+        if s.len() > 6 && s[s.len() - 6..].eq_ignore_ascii_case(".local") {
+            &s[..s.len() - 6]
+        } else {
+            s
+        }
+    }
+    strip_local(trimmed).eq_ignore_ascii_case(strip_local(local))
+}
+
+fn local_machine_hostname() -> Option<&'static str> {
+    static HOSTNAME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    HOSTNAME
+        .get_or_init(|| {
+            let mut buf = [0u8; 256];
+            // SAFETY: `buf` is a valid mutable 256-byte buffer passed with its length.
+            let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
+            if rc != 0 {
+                return None;
+            }
+            let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            std::str::from_utf8(&buf[..len])
+                .ok()
+                .map(|s| s.trim().trim_end_matches('.').to_owned())
+                .filter(|s| !s.is_empty())
+        })
+        .as_deref()
+}
+
 fn expand_tilde(raw: &str) -> PathBuf {
     if raw == "~" {
         return home_dir();
@@ -1860,34 +2104,59 @@ fn expand_tilde(raw: &str) -> PathBuf {
     PathBuf::from(raw)
 }
 
-fn strip_sandbox_mount_prefix(path: &str) -> Option<&str> {
-    for prefix in ["/workspace/", "/workspaces/", "/repo/"] {
-        if let Some(rest) = path.strip_prefix(prefix)
-            && !rest.is_empty()
+fn strip_sandbox_mount_candidates(path: &str, extra_mounts: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push_unique = |rel: &str| {
+        let clean = rel.trim_start_matches('/');
+        if !clean.is_empty() && !out.iter().any(|existing| existing == clean) {
+            out.push(clean.to_owned());
+        }
+    };
+
+    for mount in extra_mounts {
+        let m = mount.trim().trim_end_matches('/');
+        if m.starts_with('/')
+            && m.len() > 1
+            && let Some(rest) = path.strip_prefix(m).and_then(|r| r.strip_prefix('/'))
         {
-            return Some(rest);
+            push_unique(rest);
         }
     }
-    None
-}
 
-fn normalize_lexical_path(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                let can_pop = matches!(out.components().next_back(), Some(Component::Normal(_)));
-                if can_pop {
-                    out.pop();
-                } else if !out.is_absolute() {
-                    out.push("..");
-                }
-            }
-            other => out.push(other.as_os_str()),
+    // Managed Agents defaults its GitHub mount to `/workspace/repo`; try that
+    // ahead of `/workspace/` while keeping `/workspace/` too so repositories
+    // with a real top-level `repo/` directory still resolve either way.
+    for prefix in ["/workspace/repo/", "/workspace/", "/workspaces/", "/repo/"] {
+        if let Some(rest) = path.strip_prefix(prefix) {
+            push_unique(rest);
+        }
+    }
+    // Codespaces / CCR often mount under `/workspaces/<repo-slug>/<rel>` or
+    // `/workspace/<repo-slug>/<rel>`.
+    for root in ["/workspaces/", "/workspace/"] {
+        if let Some(after_root) = path.strip_prefix(root)
+            && let Some((_, rest)) = after_root.split_once('/')
+        {
+            push_unique(rest);
         }
     }
     out
+}
+
+fn strip_curdir_components(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        if !matches!(comp, Component::CurDir) {
+            out.push(comp.as_os_str());
+        }
+    }
+    out
+}
+
+fn clean_posix_curdir(path: &str) -> String {
+    let absolute = path.starts_with('/');
+    let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
+    if absolute { format!("/{}", parts.join("/")) } else { parts.join("/") }
 }
 
 pub fn normalize_posix_path(path: &str) -> String {
@@ -1924,8 +2193,20 @@ mod tests {
             Some(ChatLink::File(FileRef::new("/Users/mflower/code/tempest3/PLAN.md", Some(42))))
         );
         assert_eq!(
-            classify_osc8("file://Matthews-Mac.local/Users/mflower/My%20Docs/notes.md#L7"),
+            classify_osc8("file://localhost/Users/mflower/My%20Docs/notes.md#L7"),
             Some(ChatLink::File(FileRef::new("/Users/mflower/My Docs/notes.md", Some(7))))
+        );
+        assert_eq!(
+            classify_osc8("file://devbox.corp/Users/mflower/My%20Docs/notes.md#L7"),
+            Some(ChatLink::File(FileRef::with_host(
+                "devbox.corp",
+                "/Users/mflower/My Docs/notes.md",
+                Some(7),
+            )))
+        );
+        assert_eq!(
+            classify_osc8("ssh://devbox/srv/repo/src/main.rs:19"),
+            Some(ChatLink::File(FileRef::new("ssh://devbox/srv/repo/src/main.rs", Some(19))))
         );
         assert_eq!(
             classify_osc8("vscode://file/Users/mflower/src/main.rs:19:5"),
@@ -2215,5 +2496,128 @@ let x = \"PLAN.md\";
         let q_ref = FileRef::new("docs/What? Why.md", Some(12));
         let encoded = encode_markdown_file_dest(&q_ref);
         assert_eq!(parse_markdown_link(&encoded), Some(ChatLink::File(q_ref)));
+    }
+
+    #[test]
+    fn handles_unicode_mounts_shell_commands_symlinks_uri_limits_and_large_repos() {
+        // 1. Non-ASCII UTF-8 filenames survive Markdown linkification intact (F1 / F17).
+        let md = linkify_markdown("Updated `docs/café.md:14` and 日本語/ノート.md.");
+        assert_eq!(
+            md,
+            "Updated [`docs/café.md:14`](docs/café.md#L14) and [日本語/ノート.md](日本語/ノート.md)."
+        );
+        assert_eq!(
+            parse_markdown_link("docs/café.md#L14"),
+            Some(ChatLink::File(FileRef::new("docs/café.md", Some(14))))
+        );
+
+        // 2. Shell commands in inline code or terminal backticks are not turned into
+        //    a single spaced filename, while `src/main.rs` inside terminal backticks
+        //    remains clickable on its own (F7 / F20).
+        let shell_md = "Run `cat src/main.rs`, `cp a.rs src/b.rs`, or `./scripts/run.py src/b.rs`.";
+        assert_eq!(linkify_markdown(shell_md), shell_md);
+        let term_chars: Vec<char> = "Run `cat src/main.rs` now".chars().collect();
+        let src_idx = "Run `cat ".chars().count() + 2;
+        assert_eq!(
+            classify_terminal_line(&term_chars, src_idx).map(|(_, l)| l),
+            Some(ChatLink::File(FileRef::new("src/main.rs", None)))
+        );
+
+        // 3. Four-part diagnostic range `src/lib.rs:42:10-45:2` parses path + start line (F22).
+        let diag_links = find_text_links("error at src/lib.rs:42:10-45:2 and `src/a.rs`:12:3-15:8");
+        assert_eq!(
+            diag_links.iter().map(|(_, l)| l.clone()).collect::<Vec<_>>(),
+            vec![
+                ChatLink::File(FileRef::new("src/lib.rs", Some(42))),
+                ChatLink::File(FileRef::new("src/a.rs", Some(12))),
+            ]
+        );
+
+        // 4. Tempest `ssh://machine/path` links parse across OSC 8, Markdown, and prose (F9),
+        //    while non-Tempest `ssh://user@host/path` is rejected.
+        assert_eq!(
+            parse_markdown_link("ssh://devbox/srv/repo/src/lib.rs#L42"),
+            Some(ChatLink::File(FileRef::new("ssh://devbox/srv/repo/src/lib.rs", Some(42))))
+        );
+        assert_eq!(
+            find_text_links("Opened ssh://devbox/srv/repo/src/lib.rs:42."),
+            vec![(
+                7..42,
+                ChatLink::File(FileRef::new("ssh://devbox/srv/repo/src/lib.rs", Some(42))),
+            )]
+        );
+        assert_eq!(parse_markdown_link("ssh://git@github.com/org/repo.git"), None);
+
+        // 5. Explicit `file://` and editor URIs enforce `MAX_PATH_BYTES` (F21),
+        //    and non-local `file://host/...` authorities do not open local files (F8).
+        let overlong = format!("file:///tmp/{}", "a".repeat(MAX_PATH_BYTES + 1));
+        assert_eq!(classify_osc8(&overlong), None);
+        let overlong_vs = format!("vscode://file/tmp/{}", "a".repeat(MAX_PATH_BYTES + 1));
+        assert_eq!(classify_osc8(&overlong_vs), None);
+        let remote_uri = classify_osc8("file://unconnected-box.corp/etc/hosts");
+        let Some(ChatLink::File(remote_ref)) = remote_uri else {
+            panic!("expected FileRef with host");
+        };
+        assert_eq!(remote_ref.host.as_deref(), Some("unconnected-box.corp"));
+        assert!(matches!(resolve_local_file(&remote_ref, &[], false), ResolvedFile::Error(_)));
+
+        // 6. Managed Agents `/workspace/repo/...` default mount, custom `mount_path`,
+        //    directory symlink `docs/../notes.md` traversal (F10, F18), and > 5,000
+        //    file basename ambiguity/discovery (F6 / F19).
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        let shared = dir.path().join("shared");
+        std::fs::create_dir_all(project.join("src")).unwrap();
+        std::fs::create_dir_all(shared.join("manual")).unwrap();
+        let target_main = project.join("src/main.rs");
+        std::fs::write(&target_main, "fn main() {}\n").unwrap();
+        std::fs::write(project.join("notes.md"), "project notes\n").unwrap();
+        let shared_notes = shared.join("notes.md");
+        std::fs::write(&shared_notes, "shared notes\n").unwrap();
+        std::os::unix::fs::symlink(shared.join("manual"), project.join("docs")).unwrap();
+
+        let roots = vec![project.to_string_lossy().into_owned()];
+        assert_eq!(
+            resolve_local_file(&FileRef::new("/workspace/repo/src/main.rs", Some(1)), &roots, true,),
+            ResolvedFile::Found(target_main.to_string_lossy().into_owned())
+        );
+        assert_eq!(
+            resolve_local_file_with_mounts(
+                &FileRef::new("/opt/custom/checkout/src/main.rs", Some(1)),
+                &roots,
+                true,
+                &["/opt/custom/checkout".to_owned()],
+            ),
+            ResolvedFile::Found(target_main.to_string_lossy().into_owned())
+        );
+        assert_eq!(
+            resolve_local_file(&FileRef::new("docs/../notes.md", None), &roots, false),
+            ResolvedFile::Found(
+                shared_notes.canonicalize().unwrap().to_string_lossy().into_owned()
+            )
+        );
+
+        // Create > MAX_FILES (5,005) filler files in `b/`, plus `a/widget.rs` and `z/widget.rs`
+        // and a unique `z/only_after_limit.rs`.
+        let big = dir.path().join("big");
+        std::fs::create_dir_all(big.join("a")).unwrap();
+        std::fs::create_dir_all(big.join("b")).unwrap();
+        std::fs::create_dir_all(big.join("z")).unwrap();
+        std::fs::write(big.join("a/widget.rs"), "").unwrap();
+        for n in 0..5005 {
+            std::fs::write(big.join(format!("b/f{n:04}.txt")), "").unwrap();
+        }
+        std::fs::write(big.join("z/widget.rs"), "").unwrap();
+        let late_unique = big.join("z/only_after_limit.rs");
+        std::fs::write(&late_unique, "").unwrap();
+        let big_roots = vec![big.to_string_lossy().into_owned()];
+        assert_eq!(
+            resolve_local_file(&FileRef::new("widget.rs", None), &big_roots, false),
+            ResolvedFile::Ambiguous { name: "widget.rs".into(), count: 2 }
+        );
+        assert_eq!(
+            resolve_local_file(&FileRef::new("only_after_limit.rs", None), &big_roots, false),
+            ResolvedFile::Found(late_unique.to_string_lossy().into_owned())
+        );
     }
 }

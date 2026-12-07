@@ -253,10 +253,12 @@ impl AppView {
                         cx.open_url(safe);
                     }
                 }
-                ClaudeCloudEvent::OpenFile { file, repo_url, builtin_only } => {
+                ClaudeCloudEvent::OpenFile { file, repo_url, branch, mount_path, builtin_only } => {
                     this.open_cloud_session_file(
                         file.clone(),
                         repo_url.clone(),
+                        branch.clone(),
+                        mount_path.clone(),
                         *builtin_only,
                         window,
                         cx,
@@ -338,44 +340,46 @@ impl AppView {
     /// Resolve a file clicked in a Claude Cloud or Managed Agents transcript
     /// against the matching local repository worktree (or active local worktree),
     /// strictly confining resolution to regular files inside that worktree.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn open_cloud_session_file(
         &mut self,
         file: tempest_core::file_links::FileRef,
         repo_url: Option<String>,
+        branch: Option<String>,
+        mount_path: Option<String>,
         builtin_only: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         use std::path::Path;
-        use tempest_core::file_links::{ResolvedFile, resolve_local_file};
+        use tempest_core::file_links::{ResolvedFile, resolve_local_file_with_mounts};
         use tempest_core::pane::EditorType;
 
         let wanted_repo = repo_url.as_deref().and_then(normalize_github_https_url);
+        let wanted_branch =
+            branch.as_deref().map(str::trim).filter(|b| !b.is_empty()).map(str::to_owned);
+        let extra_mounts: Vec<String> =
+            mount_path.into_iter().map(|m| m.trim().to_owned()).filter(|m| !m.is_empty()).collect();
         let selected_local =
             self.selected.clone().filter(|p| !tempest_core::hosts::is_host_path(p));
-        let (selected_repo_path, repo_candidates) = {
+        let worktree_candidates: Vec<(String, String, Option<String>)> = {
             let core = self.core.read(cx);
-            let sel_repo = selected_local.as_deref().and_then(|path| {
-                core.worktrees
-                    .values()
-                    .flatten()
-                    .find(|w| w.path == path)
-                    .map(|w| w.repo_path.clone())
-            });
-            let mut candidates: Vec<(String, String)> = Vec::new();
+            let mut candidates = Vec::new();
             for repo in &core.repos {
                 if tempest_core::hosts::is_host_path(&repo.path) {
                     continue;
                 }
-                if let Some(wt_path) = core.worktrees.get(&repo.id).and_then(|wts| {
-                    wts.iter()
-                        .find(|w| !tempest_core::hosts::is_host_path(&w.path))
-                        .map(|w| w.path.clone())
-                }) {
-                    candidates.push((repo.path.clone(), wt_path));
+                if let Some(wts) = core.worktrees.get(&repo.id) {
+                    for w in wts.iter().filter(|w| !tempest_core::hosts::is_host_path(&w.path)) {
+                        let br = core
+                            .sidebar_info
+                            .get(&w.path)
+                            .and_then(|info| info.bookmark_name.clone());
+                        candidates.push((repo.path.clone(), w.path.clone(), br));
+                    }
                 }
             }
-            (sel_repo, candidates)
+            candidates
         };
 
         let line = file.line;
@@ -383,23 +387,56 @@ impl AppView {
             let resolved: Result<(String, ResolvedFile), String> = cx
                 .background_executor()
                 .spawn(async move {
-                    let target_wt = if let Some(wanted) = wanted_repo.as_deref() {
-                        if let (Some(sel_wt), Some(sel_repo)) =
-                            (selected_local.as_ref(), selected_repo_path.as_deref())
-                            && git_origin_github_url(sel_repo)
-                                .is_some_and(|u| u.eq_ignore_ascii_case(wanted))
-                        {
-                            Some(sel_wt.clone())
-                        } else {
-                            repo_candidates
+                    let matching_wts: Vec<(String, Option<String>)> =
+                        if let Some(wanted) = wanted_repo.as_deref() {
+                            worktree_candidates
                                 .into_iter()
-                                .find(|(repo_path, _)| {
+                                .filter(|(repo_path, _, _)| {
                                     git_origin_github_url(repo_path)
                                         .is_some_and(|u| u.eq_ignore_ascii_case(wanted))
                                 })
-                                .map(|(_, wt)| wt)
-                                .or(selected_local)
+                                .map(|(_, wt, br)| (wt, br))
+                                .collect()
+                        } else {
+                            worktree_candidates
+                                .into_iter()
+                                .map(|(_, wt, br)| (wt, br))
+                                .collect()
+                        };
+
+                    let branch_matches = |wt: &str, cached: Option<&str>, target_br: &str| {
+                        if let Some(c) = cached {
+                            return c == target_br;
                         }
+                        git_worktree_branch(wt).as_deref() == Some(target_br)
+                    };
+
+                    let target_wt = if !matching_wts.is_empty() {
+                        let by_branch = wanted_branch.as_deref().and_then(|target_br| {
+                            // If `selected_local` is in this repo AND already on `target_br`, keep it;
+                            // otherwise prefer any worktree of this repo checked out on `target_br`.
+                            if let Some(sel) = selected_local.as_deref()
+                                && let Some((_, br)) =
+                                    matching_wts.iter().find(|(wt, _)| wt == sel)
+                                && branch_matches(sel, br.as_deref(), target_br)
+                            {
+                                return Some(sel.to_owned());
+                            }
+                            matching_wts
+                                .iter()
+                                .find(|(wt, br)| branch_matches(wt, br.as_deref(), target_br))
+                                .map(|(wt, _)| wt.clone())
+                        });
+                        by_branch
+                            .or_else(|| {
+                                selected_local.as_deref().and_then(|sel| {
+                                    matching_wts
+                                        .iter()
+                                        .any(|(wt, _)| wt == sel)
+                                        .then(|| sel.to_owned())
+                                })
+                            })
+                            .or_else(|| matching_wts.into_iter().next().map(|(wt, _)| wt))
                     } else {
                         selected_local
                     };
@@ -409,7 +446,12 @@ impl AppView {
                                 .to_owned(),
                         );
                     };
-                    let outcome = resolve_local_file(&file, std::slice::from_ref(&wt), true);
+                    let outcome = resolve_local_file_with_mounts(
+                        &file,
+                        std::slice::from_ref(&wt),
+                        true,
+                        &extra_mounts,
+                    );
                     if let ResolvedFile::Found(ref found) = outcome {
                         let contained = tempest_core::change_review::scope::relative_path(
                             Path::new(&wt),
@@ -477,6 +519,10 @@ impl AppView {
                 }
                 Ok((_, ResolvedFile::NotFound(raw))) => {
                     this.notice = Some(format!("File not found: {raw}"));
+                    cx.notify();
+                }
+                Ok((_, ResolvedFile::Error(msg))) => {
+                    this.notice = Some(msg);
                     cx.notify();
                 }
             });
@@ -732,6 +778,40 @@ fn git_origin_github_url(repo_path: &str) -> Option<String> {
     }
     let raw = String::from_utf8_lossy(&out.stdout);
     normalize_github_https_url(&raw)
+}
+
+fn git_worktree_branch(wt_path: &str) -> Option<String> {
+    let dot_git = std::path::Path::new(wt_path).join(".git");
+    let head_path = if dot_git.is_dir() {
+        Some(dot_git.join("HEAD"))
+    } else if dot_git.is_file() {
+        std::fs::read_to_string(&dot_git).ok().and_then(|s| {
+            let gd = s.lines().next()?.strip_prefix("gitdir:")?.trim();
+            let p = std::path::Path::new(gd);
+            Some(if p.is_absolute() {
+                p.join("HEAD")
+            } else {
+                std::path::Path::new(wt_path).join(p).join("HEAD")
+            })
+        })
+    } else {
+        None
+    };
+    if let Some(hp) = head_path
+        && let Ok(head) = std::fs::read_to_string(hp)
+        && let Some(branch) = head.trim().strip_prefix("ref: refs/heads/")
+        && !branch.is_empty()
+    {
+        return Some(branch.to_owned());
+    }
+    let out = std::process::Command::new("git")
+        .args(["-C", wt_path, "symbolic-ref", "--quiet", "--short", "HEAD"])
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        .filter(|b| !b.is_empty())
 }
 
 /// Convert `git@github.com:owner/repo.git` or `https://github.com/owner/repo.git`

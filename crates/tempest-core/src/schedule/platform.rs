@@ -1,6 +1,6 @@
 //! Platform scheduler abstraction (PLAN.md decision 5): macOS `launchd`
-//! today, with a small trait so Linux (`systemd --user` timers) can plug in
-//! later without touching the schedule model, CLI, or UI.
+//! here, Linux `systemd --user` timers in [`super::systemd`], behind one small
+//! trait so neither touches the schedule model, CLI, or UI.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -55,7 +55,10 @@ pub trait SchedulerBackend: Send + Sync {
     fn list_installed(&self) -> Vec<String>;
 }
 
-/// Channel-scoped prefix for Scheduled Work launchd labels:
+/// The OS scheduler this build registers schedules with, as named to users.
+pub const SCHEDULER_NAME: &str = if cfg!(target_os = "linux") { "systemd" } else { "launchd" };
+
+/// Channel-scoped prefix for Scheduled Work launchd labels (and systemd unit names):
 /// - stable: `com.tempest.app.schedule.`
 /// - dev:    `com.tempest.app.dev.schedule.`
 pub fn channel_schedule_prefix() -> String {
@@ -69,7 +72,8 @@ pub fn hc_session_override_from_env() -> Option<String> {
     std::env::var("TEMPEST_HC_SESSION").ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty())
 }
 
-/// Build the environment map written into a LaunchAgent plist.
+/// Build the environment map written into a LaunchAgent plist (or a systemd
+/// service unit on Linux).
 ///
 /// Only non-secret routing overrides are included, and only when they differ
 /// from the channel's defaults (for example, a scratch data directory or
@@ -430,7 +434,7 @@ impl SchedulerBackend for LaunchdScheduler {
     }
 }
 
-/// No-op scheduler backend for non-macOS builds or UI harness tests (`live = false`).
+/// No-op scheduler backend for platforms without a scheduler or UI harness tests (`live = false`).
 #[derive(Clone, Debug)]
 pub struct NoopScheduler {
     label_prefix: String,
@@ -470,7 +474,11 @@ pub fn default_scheduler() -> Box<dyn SchedulerBackend> {
     {
         Box::new(LaunchdScheduler::for_channel())
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        Box::new(super::systemd::SystemdScheduler::for_channel())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         Box::new(NoopScheduler::default())
     }

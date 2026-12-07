@@ -170,14 +170,14 @@ targets your current worktree and attaches your agent ID automatically.
 - `tempest --skill` (alias: `tempest manual`)
   - Prints this manual.
 
-### Scheduled Work (macOS launchd, works with Tempest closed)
+### Scheduled Work (macOS launchd or Linux systemd user timers, works with Tempest closed)
 - `tempest schedule list [--repo <id|name>] [--enabled | --paused] [--json]`
-  - Lists configured schedules with next run time, last outcome, and LaunchAgent status.
+  - Lists configured schedules with next run time, last outcome, and LaunchAgent (or systemd timer) status.
 - `tempest schedule add <name> --agent <claude|codex|pi|antigravity> --prompt <text> (<cadence>) [options] [--json]`
   - Cadence (one of): `--hourly <0-59>`, `--daily <HH:MM>`, `--weekdays <HH:MM>`, `--weekly <sun..sat>@<HH:MM>`, or repeatable `--calendar month=M,day=D,weekday=W,hour=H,minute=M`.
   - Target: `--worktree <id|name|path>` (existing local worktree) or `--new-worktree <pattern> [--base-branch <branch>]` (`{date}`, `{time}`, `{datetime}`, `{timestamp}`, `{name}`). SSH hosts are not supported.
   - Permission mode: `--permission-mode default` (default; normal approval prompts), `plan` (Claude only), `auto-edit` (Claude/Codex), or `bypass` (Claude/Codex/Antigravity — unattended full access).
-  - Installs a per-user LaunchAgent plist in `~/Library/LaunchAgents` under this build's channel prefix (`com.tempest.app.schedule.<id>` or `com.tempest.app.dev.schedule.<id>`). Never stores Keychain values in plists.
+  - Installs a per-user LaunchAgent plist in `~/Library/LaunchAgents` under this build's channel prefix (`com.tempest.app.schedule.<id>` or `com.tempest.app.dev.schedule.<id>`); on Linux, a `.service` and `.timer` pair of that name in `~/.config/systemd/user`, enabled with `systemctl --user`. Never stores Keychain values in plists or unit files.
 - `tempest schedule edit <id|name> [--name <name>] [--repo ...] [--worktree ... | --new-worktree ...] [--agent ...] [--model ... | --clear-model] [--effort ... | --clear-effort] [--permission-mode ...] [--prompt ... | --prompt-file ...] [<cadence>] [--enabled | --paused] [--json]`
 - `tempest schedule enable <id|name> [--json]` / `tempest schedule disable <id|name> [--json]`
 - `tempest schedule remove <id|name> [--json]`

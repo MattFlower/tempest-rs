@@ -1,7 +1,7 @@
 //! What the `tempest` command line prints when `--json` is not given.
 
 use tempest_core::change_review::{Finding, ReviewReport, Tier, WithheldAs, page};
-use tempest_core::schedule::{RunRecord, ScheduleTarget};
+use tempest_core::schedule::{RunRecord, SCHEDULER_NAME, ScheduleTarget};
 
 use crate::schedule::{
     RemoveScheduleResult, RunScheduleResult, ScheduleMutationResult, ScheduleSummary,
@@ -604,7 +604,7 @@ pub fn schedule_mutation(verb: &str, result: &ScheduleMutationResult) -> String 
         format!("  state:      {state}"),
         format!("  agent:      {} (permissions: {})", s.agent, s.permission_mode.as_str()),
         format!("  when:       {}", s.cadence.describe()),
-        format!("  launchd:    {}", result.launchd_label),
+        format!("  {:<11} {}", format!("{SCHEDULER_NAME}:"), result.launchd_label),
     ];
     if let Some(next) = &result.next_run_at {
         lines.push(format!("  next run:   {next}"));
@@ -617,8 +617,11 @@ pub fn schedule_mutation(verb: &str, result: &ScheduleMutationResult) -> String 
 
 pub fn schedule_removed(result: &RemoveScheduleResult) -> String {
     format!(
-        "Removed schedule '{}' ({}) and unloaded {}.",
-        result.name, result.id, result.launchd_label
+        "Removed schedule '{}' ({}) and {} {}.",
+        result.name,
+        result.id,
+        if cfg!(target_os = "linux") { "removed the timer" } else { "unloaded" },
+        result.launchd_label
     )
 }
 

@@ -1,5 +1,5 @@
 //! Scheduled Work: run coding agents on a calendar schedule via macOS launchd
-//! (with Tempest closed).
+//! or Linux `systemd --user` timers (with Tempest closed).
 //!
 //! Data lives in Tempest 3's own files under the data directory (`schedules.json`
 //! and `schedules/history.jsonl`), read tolerant of unknown fields and never
@@ -9,6 +9,7 @@ pub mod calendar;
 pub mod history;
 pub mod locks;
 pub mod platform;
+pub mod systemd;
 
 use std::collections::HashSet;
 use std::fs::OpenOptions;
@@ -35,10 +36,11 @@ pub use locks::{
     ActiveRunLedger, ConcurrencyGateLock, ScheduleLock, SlotReservation, count_unique_active_runs,
 };
 pub use platform::{
-    LaunchctlOps, LaunchdScheduler, NoopScheduler, ScheduledJobSpec, ScheduledJobStatus,
-    SchedulerBackend, build_job_spec, channel_schedule_prefix, default_scheduler,
-    hc_session_override_from_env, plist_environment,
+    LaunchctlOps, LaunchdScheduler, NoopScheduler, SCHEDULER_NAME, ScheduledJobSpec,
+    ScheduledJobStatus, SchedulerBackend, build_job_spec, channel_schedule_prefix,
+    default_scheduler, hc_session_override_from_env, plist_environment,
 };
+pub use systemd::{SystemctlOps, SystemdScheduler};
 
 /// Default cap on simultaneously active scheduled agent runs.
 pub const DEFAULT_MAX_CONCURRENT_RUNS: usize = 2;

@@ -25,10 +25,11 @@ use tempest_core::config::{PathResolver, Paths};
 use tempest_core::hosts;
 use tempest_core::schedule::{
     ActiveRunLedger, CatchUpDecision, ConcurrencyGateLock, HistoryStore, LocalDateTime, RunOutcome,
-    RunRecord, RunTrigger, Schedule, ScheduleCadence, ScheduleLock, ScheduleStore, ScheduleTarget,
-    ScheduledAgent, SchedulerBackend, SlotReservation, build_job_spec, concurrency_cap_reached,
-    count_unique_active_runs, decide_catch_up, expand_worktree_pattern, new_schedule_id,
-    resolve_tempest_binary, terminal_counts_as_active, validate_schedule, validate_schedule_id,
+    RunRecord, RunTrigger, SCHEDULER_NAME, Schedule, ScheduleCadence, ScheduleLock, ScheduleStore,
+    ScheduleTarget, ScheduledAgent, SchedulerBackend, SlotReservation, build_job_spec,
+    concurrency_cap_reached, count_unique_active_runs, decide_catch_up, expand_worktree_pattern,
+    new_schedule_id, resolve_tempest_binary, terminal_counts_as_active, validate_schedule,
+    validate_schedule_id,
 };
 use tempest_core::worktree::WorktreeManager;
 use tempest_hc::labels;
@@ -50,8 +51,8 @@ pub trait FailureNotifier: Send + Sync {
     fn notify(&self, title: &str, body: &str);
 }
 
-/// Best-effort macOS notification via `osascript` (skipped if
-/// `TEMPEST_NO_NOTIFY=1` or on non-macOS).
+/// Best-effort desktop notification: `osascript` on macOS, `notify-send` on
+/// Linux (skipped if `TEMPEST_NO_NOTIFY=1`, or where neither is available).
 pub struct SystemFailureNotifier;
 
 impl FailureNotifier for SystemFailureNotifier {
@@ -76,6 +77,7 @@ impl FailureNotifier for SystemFailureNotifier {
         #[cfg(not(target_os = "macos"))]
         {
             // The desktop's notification service, if `notify-send` is there.
+            // `--` so a title starting with `-` is not read as an option.
             let _ = std::process::Command::new("notify-send")
                 .args(["--app-name=Tempest", "--", title, body])
                 .stdin(std::process::Stdio::null())
@@ -179,7 +181,7 @@ impl ScheduleEnv<'_> {
                 400,
                 "unsupported_on_host",
                 format!(
-                    "Scheduled Work ({action}) is not supported on SSH hosts: schedules run locally on your Mac via launchd."
+                    "Scheduled Work ({action}) is not supported on SSH hosts: schedules run locally on this computer via {SCHEDULER_NAME}."
                 ),
             ));
         }

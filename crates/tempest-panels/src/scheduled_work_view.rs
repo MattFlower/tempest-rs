@@ -3,9 +3,10 @@
 //! safety warnings; and run history with click-through to the worktree or
 //! agent tab.
 //!
-//! All disk and launchd operations run on the background executor (CLAUDE.md
-//! rule 1). When `live` is false (harness tests), a [`NoopScheduler`] is used
-//! so tests never touch `~/Library/LaunchAgents` or `launchctl`.
+//! All disk and launchd/systemd operations run on the background executor
+//! (CLAUDE.md rule 1). When `live` is false (harness tests), a
+//! [`NoopScheduler`] is used so tests never touch `~/Library/LaunchAgents`,
+//! `~/.config/systemd/user`, `launchctl` or `systemctl`.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -893,15 +894,13 @@ impl ScheduledWorkView {
     }
 
     fn render_header(&self, cx: &mut Context<Self>) -> AnyElement {
-        let subtitle = if cfg!(target_os = "macos") {
-            format!(
-                "Runs via macOS launchd with Tempest closed ({} channel).",
-                tempest_core::config::CHANNEL
-            )
+        let how = if cfg!(target_os = "linux") {
+            "Runs from systemd user timers"
         } else {
-            "Schedules are kept but do not run on this system yet: they need macOS launchd."
-                .to_owned()
+            "Runs via macOS launchd"
         };
+        let subtitle =
+            format!("{how} with Tempest closed ({} channel).", tempest_core::config::CHANNEL);
         div()
             .flex_none()
             .px_5()
@@ -1193,12 +1192,13 @@ impl ScheduledWorkView {
                     .items_center()
                     .justify_between()
                     .gap_2()
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(theme::red())
-                            .child("Delete this schedule and unload its LaunchAgent?"),
-                    )
+                    .child(div().text_size(px(11.)).text_color(theme::red()).child(
+                        if cfg!(target_os = "linux") {
+                            "Delete this schedule and remove its user timer?"
+                        } else {
+                            "Delete this schedule and unload its LaunchAgent?"
+                        },
+                    ))
                     .child(
                         div()
                             .flex()
@@ -1634,7 +1634,11 @@ impl ScheduledWorkView {
                 div().flex().items_center().gap_2().child(
                     Checkbox::new("editor-enabled")
                         .checked(editor.enabled)
-                        .label("Enabled (installs LaunchAgent immediately)")
+                        .label(if cfg!(target_os = "linux") {
+                            "Enabled (starts its user timer immediately)"
+                        } else {
+                            "Enabled (installs LaunchAgent immediately)"
+                        })
                         .on_click(cx.listener(|this, checked: &bool, _, cx| {
                             if let Some(ed) = &mut this.editor {
                                 ed.enabled = *checked;
@@ -1722,7 +1726,10 @@ impl Render for ScheduledWorkView {
                     div()
                         .text_size(px(12.))
                         .text_color(theme::overlay())
-                        .child("Create a schedule to run Claude, Codex, Pi or Antigravity via launchd even when Tempest is closed."),
+                        .child(format!(
+                            "Create a schedule to run Claude, Codex, Pi or Antigravity via {} even when Tempest is closed.",
+                            tempest_core::schedule::SCHEDULER_NAME
+                        )),
                 )
                 .child(
                     Button::new("scheduled-empty-new")

@@ -1425,8 +1425,9 @@ impl AppView {
     }
 
     fn focus_current_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // Nor behind PR Review or Scheduled Work, which have inputs of their own.
-        if self.palette.is_some()
+        // Nor behind Settings, PR Review, Scheduled Work, or Claude Cloud, which have inputs of their own.
+        if self.settings_open
+            || self.palette.is_some()
             || self.pr_review_open
             || self.scheduled_work.is_some()
             || self.claude_cloud.is_some()

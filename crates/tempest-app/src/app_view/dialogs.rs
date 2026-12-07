@@ -455,7 +455,11 @@ impl AppView {
             return;
         }
         if self.dialog.take().is_some() {
-            self.focus_current_tab(window, cx);
+            if self.settings_open {
+                self.focus.focus(window, cx);
+            } else {
+                self.focus_current_tab(window, cx);
+            }
             cx.notify();
         }
     }

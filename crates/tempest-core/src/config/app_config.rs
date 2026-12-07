@@ -1608,6 +1608,14 @@ mod tests {
             None
         );
         assert_eq!(
+            normalize_config(&json!({
+                "linearAutoPickupInstructions": "Read \u{001b}]8;;https://example.test/runbook?token=secret\u{0007}the runbook\u{001b}]8;;\u{0007}."
+            }))
+            .linear_auto_pickup_instructions
+            .as_deref(),
+            Some("Read the runbook.")
+        );
+        assert_eq!(
             normalize_config(&json!({ "linearAutoPickupInstructions": 123 }))
                 .linear_auto_pickup_instructions,
             None

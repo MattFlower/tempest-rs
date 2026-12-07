@@ -442,11 +442,11 @@ pub fn issue_agent_prompt(issue: &IssueDetail) -> String {
     )
 }
 
-/// Sanitize user-configured instructions (normalize newlines, strip control
-/// characters other than `\n` and `\t`, trim surrounding whitespace), returning
-/// `None` if nothing remains.
+/// Sanitize user-configured instructions (normalize newlines, strip ANSI/OSC
+/// escape sequences and control characters other than `\n` and `\t`, trim
+/// surrounding whitespace), returning `None` if nothing remains.
 pub fn sanitize_instructions(text: &str) -> Option<String> {
-    let cleaned = sanitize_issue_text(text);
+    let cleaned = crate::pr::checks::strip_ansi_and_control(text);
     let trimmed = cleaned.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
@@ -1170,14 +1170,29 @@ mod tests {
         let blank = auto_pickup_agent_prompt(&issue, Some("  \n\t "), Some("   "));
         assert_eq!(blank, plain);
 
-        let control_only =
-            auto_pickup_agent_prompt(&issue, Some("\u{0007}"), Some("\u{0007} \x1b"));
+        let control_only = auto_pickup_agent_prompt(
+            &issue,
+            Some("\u{0007}\x1b[31m\x1b]8;;https://example.test\x07\x1b]8;;\x07"),
+            Some("\u{0007} \x1b"),
+        );
         assert_eq!(control_only, plain);
 
-        let global_only =
-            auto_pickup_agent_prompt(&issue, Some("  Run\r\ntests\x1b[31m first.  "), None);
-        assert!(global_only.contains("\n\nAdditional instructions:\nRun\ntests[31m first."));
+        let global_only = auto_pickup_agent_prompt(
+            &issue,
+            Some(
+                "  Run\r\ntests\x1b[31m first.\nRead \x1b]8;;https://example.test/runbook?token=secret\x07the runbook\x1b]8;;\x07.  ",
+            ),
+            None,
+        );
+        assert!(
+            global_only
+                .contains("\n\nAdditional instructions:\nRun\ntests first.\nRead the runbook."),
+            "{global_only}"
+        );
         assert!(!global_only.contains('\x1b'));
+        assert!(!global_only.contains("[31m"));
+        assert!(!global_only.contains("token=secret"));
+        assert!(!global_only.contains("]8;;"));
         assert!(!global_only.contains("Repository instructions:"));
 
         let repo_only = auto_pickup_agent_prompt(&issue, None, Some("Check CHANGELOG.md."));

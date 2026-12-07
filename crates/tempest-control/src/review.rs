@@ -20,6 +20,7 @@ use serde_json::{Map, Value, json};
 use tempest_core::change_review::{self, ReviewReport, ReviewRequest, Tier};
 use tempest_core::config::{AppConfig, ChangeReviewMode, PathResolver, Paths};
 use tempest_core::pr::understanding::{AgentContext, ProcessRunner, ReviewAgentKind};
+use tempest_core::review_stats::ReviewSource;
 
 use crate::types::ControlError;
 
@@ -33,6 +34,8 @@ pub struct Ask {
     /// The id to save the report under, when the caller has to know it
     /// before the review is done.
     pub id: Option<String>,
+    /// Where the review was started from (CLI, MCP, app), for opt-in statistics.
+    pub source: ReviewSource,
 }
 
 /// Run a review with the agents installed here, as the user's settings and
@@ -53,6 +56,7 @@ pub fn run(paths: &Paths, ask: &Ask) -> Result<ReviewReport, String> {
         request: ask.request.as_deref(),
         reviewers: ask.agents.clone(),
         id: ask.id.as_deref(),
+        source: ask.source,
     };
     change_review::run_review(&context, paths, &ask.worktree, &request)
 }
@@ -259,6 +263,7 @@ impl Reviews {
             request: optional_text(args, "request")?,
             agents: Vec::new(),
             id: Some(id.clone()),
+            source: ReviewSource::Mcp,
         };
         let outcome: Outcome = Arc::default();
         let (runner, reported) = (self.runner.clone(), outcome.clone());

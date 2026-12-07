@@ -377,6 +377,7 @@ fn report_one(group: &[&Assessed], reviewer_names: &[String]) -> Finding {
         evidence: evidence.trim().to_owned(),
         rule: if lead.rule_verified { raw.rule.trim().to_owned() } else { String::new() },
         security: group.iter().any(|f| f.raw.security),
+        focused: group.iter().any(|f| f.raw.focused),
         reviewers,
         corroborated,
         grounded,

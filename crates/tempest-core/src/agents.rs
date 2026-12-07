@@ -209,6 +209,16 @@ pub fn claude_plan_path_in(
     plan.is_file().then_some(plan)
 }
 
+/// Validate a remote Claude Cloud or Managed Agents session identifier before
+/// passing it as a CLI flag value (`--teleport` / `ant beta:sessions connect`).
+pub fn is_safe_remote_session_id(id: &str) -> bool {
+    let trimmed = id.trim();
+    !trimmed.is_empty()
+        && !trimmed.starts_with('-')
+        && trimmed.len() <= 160
+        && trimmed.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':'))
+}
+
 /// Whether Claude still has a session, so `--resume` will not fail.
 pub fn claude_session_exists(session_id: &str, worktree_path: &str) -> bool {
     claude_session_exists_in(&home_dir().join(".claude/projects"), session_id, worktree_path)
@@ -1161,6 +1171,82 @@ impl<'a> AgentLauncher<'a> {
             mcp_active: mcp_config.is_some(),
             ..Default::default()
         })
+    }
+
+    /// Build a `claude --teleport <session_id>` command with Tempest's hooks,
+    /// MCP server, user args, and Keychain environment variables, pulling a
+    /// Claude Code Cloud session into a local terminal tab.
+    pub fn claude_teleport(
+        &self,
+        session_id: &str,
+        worktree_path: &str,
+    ) -> Result<AgentCommand, ResolveError> {
+        let id = session_id.trim();
+        if !is_safe_remote_session_id(id) {
+            return Err(ResolveError::NotFound(format!(
+                "valid Claude cloud session id (got {session_id:?})"
+            )));
+        }
+        let mut parts = vec![
+            self.binary("claude", &self.config.claude_path)?,
+            "--teleport".to_owned(),
+            id.to_owned(),
+        ];
+        let settings = self
+            .hook_binary
+            .and_then(|hook| write_settings_file(self.paths, &claude_hook_settings(hook)).ok());
+        if let Some(settings) = &settings {
+            parts.extend(["--settings".to_owned(), settings.to_string_lossy().into_owned()]);
+        }
+        let include_tempest = self.mcp().is_some();
+        let mcp_config = self.mcp_binary.filter(|_| include_tempest).and_then(|tempest| {
+            let text = claude_mcp_servers_json(tempest, true, None);
+            let path = self.paths.root().join(format!("mcp-{}.json", &short_hash(&text)[..12]));
+            (path.exists() || write_atomic(&path, text.as_bytes()).is_ok()).then_some(path)
+        });
+        if let Some(mcp_config) = &mcp_config {
+            parts.extend(["--mcp-config".to_owned(), mcp_config.to_string_lossy().into_owned()]);
+        }
+        let _ = worktree_path;
+        parts.extend(self.config.claude_args.iter().cloned());
+        Ok(AgentCommand {
+            command: self.wrap_command(&parts),
+            env: self.secret_env(&self.config.claude_env_var_names),
+            hooks_active: settings.is_some(),
+            mcp_active: mcp_config.is_some(),
+            ..Default::default()
+        })
+    }
+
+    /// Build an `ant beta:sessions connect <session_id>` command to attach an
+    /// interactive terminal to an Anthropic Managed Agents session.
+    ///
+    /// When `api_key` is provided (from Tempest's Managed Agents Keychain store),
+    /// it is passed via `ANTHROPIC_API_KEY` in the process environment — never
+    /// on the command line — so `ant` authenticates with the same credential
+    /// configured in Settings → Claude Cloud.
+    pub fn ant_connect(
+        &self,
+        session_id: &str,
+        api_key: Option<String>,
+    ) -> Result<AgentCommand, ResolveError> {
+        let id = session_id.trim();
+        if !is_safe_remote_session_id(id) {
+            return Err(ResolveError::NotFound(format!(
+                "valid Managed Agents session id (got {session_id:?})"
+            )));
+        }
+        let parts = vec![
+            self.binary("ant", &None)?,
+            "beta:sessions".to_owned(),
+            "connect".to_owned(),
+            id.to_owned(),
+        ];
+        let mut env = BTreeMap::new();
+        if let Some(key) = api_key.map(|k| k.trim().to_owned()).filter(|k| !k.is_empty()) {
+            env.insert("ANTHROPIC_API_KEY".to_owned(), key);
+        }
+        Ok(AgentCommand { command: self.wrap_command(&parts), env, ..Default::default() })
     }
 
     pub fn codex(&self, params: &LaunchParams) -> Result<AgentCommand, ResolveError> {
@@ -2330,5 +2416,43 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(only_cfg_path).unwrap()).unwrap();
         assert!(only_json["mcpServers"].get("tempest").is_none());
         assert_eq!(only_json["mcpServers"]["tempest-pr"]["env"]["TEMPEST_WORKSPACE"], "/repo/wt-b");
+    }
+
+    #[test]
+    fn claude_teleport_and_ant_connect_validate_ids_and_inject_hooks() {
+        let fixture = Fixture::new();
+        let hook = Path::new("/usr/local/bin/tempest-hook");
+        let mcp = Path::new("/usr/local/bin/tempest");
+        let launcher =
+            AgentLauncher { hook_binary: Some(hook), mcp_binary: Some(mcp), ..fixture.launcher() };
+
+        let cmd = launcher.claude_teleport("session_01AbC", "/repo/wt").unwrap();
+        assert!(cmd.hooks_active);
+        assert!(cmd.mcp_active);
+        let line = shell_line(&cmd);
+        assert!(line.contains("'--teleport' 'session_01AbC'"), "{line}");
+        assert!(line.contains("'--settings'"), "{line}");
+        assert!(line.contains("'--mcp-config'"), "{line}");
+
+        assert!(launcher.claude_teleport("--bad-flag", "/repo/wt").is_err());
+        assert!(launcher.claude_teleport("session;rm -rf /", "/repo/wt").is_err());
+
+        let ant_path = PathBuf::from(fixture.bin("ant"));
+        std::fs::write(&ant_path, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&ant_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let ant_cmd =
+            launcher.ant_connect("sesn_01managed", Some("sk-ant-test-key".into())).unwrap();
+        let ant_line = shell_line(&ant_cmd);
+        assert!(ant_line.contains("'beta:sessions' 'connect' 'sesn_01managed'"), "{ant_line}");
+        assert!(!ant_line.contains("sk-ant-test-key"), "key must travel in env, not argv");
+        assert_eq!(
+            ant_cmd.env.get("ANTHROPIC_API_KEY").map(String::as_str),
+            Some("sk-ant-test-key")
+        );
+        assert!(launcher.ant_connect("-evil", None).is_err());
     }
 }

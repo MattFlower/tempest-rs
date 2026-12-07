@@ -39,6 +39,7 @@ pub mod port_forward;
 pub mod pr;
 pub mod previous_sessions;
 pub mod process;
+pub mod review_stats;
 pub mod schedule;
 pub mod scripts;
 pub mod scrollback_store;

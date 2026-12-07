@@ -395,6 +395,7 @@ impl AppView {
         let sessions = self.session_manager_view().is_some();
         let comparing = self.fan_out_view.is_some();
         let scheduling = self.scheduled_work.is_some();
+        let cloud = self.claude_cloud.is_some();
         let covered = review || self.managing.is_some() || comparing || scheduling;
         let showing =
             |mode: SidebarMode| !covered && self.sidebar_visible && self.sidebar_mode == mode;
@@ -526,6 +527,15 @@ impl AppView {
                 "Scheduled Work",
                 "scheduled-work",
                 scheduling,
+                true,
+                theme::blue(),
+                cx,
+            ))
+            .child(activity_button(
+                IconName::Cloud,
+                "Claude Cloud Sessions",
+                "claude-cloud",
+                cloud,
                 true,
                 theme::blue(),
                 cx,

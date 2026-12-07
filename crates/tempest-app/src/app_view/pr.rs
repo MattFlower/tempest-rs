@@ -595,6 +595,7 @@ impl AppView {
             self.fan_out_view = None;
             self.managing = None;
             self.scheduled_work = None;
+            self.claude_cloud = None;
             // Out of the tab behind, which would go on taking the keys.
             self.focus.focus(window, cx);
         } else {
@@ -822,6 +823,16 @@ impl AppView {
                                 core.config.pr_guide_prebuild = Some(*enabled);
                                 core.save_config(cx);
                             });
+                        }
+                        PrReviewEvent::SetReviewTelemetryEnabled(enabled) => {
+                            let enabled = *enabled;
+                            this.change_config(
+                                |config| config.set_review_telemetry_enabled(enabled),
+                                cx,
+                            );
+                        }
+                        PrReviewEvent::ExportReviewStats => {
+                            this.export_review_stats(cx);
                         }
                         PrReviewEvent::SetListScope { ignored_repos, recent_only } => {
                             this.core.update(cx, |core, cx| {

@@ -110,6 +110,43 @@ pub enum ScriptRunMode {
     BottomPane,
 }
 
+/// How a script's Run pane behaves when it starts and completes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ScriptOutputBehavior {
+    /// Open the Run pane and leave the tab open after the script finishes.
+    #[default]
+    KeepOpen,
+    /// Open the Run pane while running, and close it when the script succeeds.
+    CloseOnComplete,
+    /// Run in the background without opening the Run pane, and show a notification on completion.
+    NotifyOnly,
+}
+
+impl ScriptOutputBehavior {
+    pub const ALL: [Self; 3] = [Self::KeepOpen, Self::CloseOnComplete, Self::NotifyOnly];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::KeepOpen => "Keep open",
+            Self::CloseOnComplete => "Close on complete",
+            Self::NotifyOnly => "Notify only",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::KeepOpen => "Open the Run pane and leave the tab open after the script finishes.",
+            Self::CloseOnComplete => {
+                "Open the Run pane while running, and close it when the script succeeds (stays open on failure)."
+            }
+            Self::NotifyOnly => {
+                "Run in the background without opening the Run pane, and show a notification when it finishes."
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -122,5 +159,14 @@ mod tests {
         assert_eq!(json(PaneTabKind::Claude), "\"claude\"");
         assert_eq!(serde_json::to_string(&VcsType::Jj).unwrap(), "\"jj\"");
         assert_eq!(serde_json::to_string(&ScriptRunMode::BottomPane).unwrap(), "\"bottomPane\"");
+        assert_eq!(serde_json::to_string(&ScriptOutputBehavior::KeepOpen).unwrap(), "\"keepOpen\"");
+        assert_eq!(
+            serde_json::to_string(&ScriptOutputBehavior::CloseOnComplete).unwrap(),
+            "\"closeOnComplete\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ScriptOutputBehavior::NotifyOnly).unwrap(),
+            "\"notifyOnly\""
+        );
     }
 }

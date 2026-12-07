@@ -14,6 +14,8 @@ use std::sync::{LazyLock, Mutex};
 use gpui_kit::{Context, Window};
 use tempest_core::change_review::{ReviewReport, Tier, page};
 use tempest_core::config::Paths;
+use tempest_core::review_stats::{self, ReviewSource, ReviewTelemetryEvent};
+use tempest_core::time::now_ms;
 
 use super::AppView;
 
@@ -67,7 +69,11 @@ impl AppView {
             let reviewed = cx
                 .background_executor()
                 .spawn(async move {
-                    let ask = tempest_control::review::Ask { worktree: path, ..Default::default() };
+                    let ask = tempest_control::review::Ask {
+                        worktree: path,
+                        source: ReviewSource::App,
+                        ..Default::default()
+                    };
                     tempest_control::review::run(&run_paths, &ask)
                 })
                 .await;
@@ -102,6 +108,7 @@ impl AppView {
         match page::save_page(paths, &report) {
             Ok(file) if self.selected.as_deref() == Some(worktree) => {
                 self.open_in_viewer(&file.to_string_lossy(), window, cx);
+                self.record_change_review_page_opened(worktree, &report.id, "finished", cx);
             }
             Ok(_) => notice.push_str(" Show Last Change Review opens it from that worktree."),
             Err(error) => notice = format!("{notice} {error}"),
@@ -121,15 +128,17 @@ impl AppView {
                 .background_executor()
                 .spawn(async move {
                     let report = page::latest_report(&lookup.0, &lookup.1)?;
-                    Some(page::save_page(&lookup.0, &report))
+                    let id = report.id.clone();
+                    Some((id, page::save_page(&lookup.0, &report)))
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| match found {
-                Some(Ok(file)) if this.selected.as_deref() == Some(worktree.as_str()) => {
+                Some((id, Ok(file))) if this.selected.as_deref() == Some(worktree.as_str()) => {
                     this.open_in_viewer(&file.to_string_lossy(), window, cx);
+                    this.record_change_review_page_opened(&worktree, &id, "show_last", cx);
                 }
-                Some(Ok(_)) => {}
-                Some(Err(error)) => this.say(error, cx),
+                Some((_, Ok(_))) => {}
+                Some((_, Err(error))) => this.say(error, cx),
                 None => this.say(
                     format!(
                         "{} has not had a change review. Review Changes starts one.",
@@ -140,6 +149,31 @@ impl AppView {
             });
         })
         .detach();
+    }
+
+    fn record_change_review_page_opened(
+        &self,
+        worktree: &str,
+        review_id: &str,
+        source: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        let core = self.core.read(cx);
+        if !core.config.review_telemetry_enabled() {
+            return;
+        }
+        let paths = core.paths.clone();
+        let event = ReviewTelemetryEvent::ChangeReviewPageOpened {
+            worktree: worktree.to_owned(),
+            review_id: review_id.to_owned(),
+            source: source.to_owned(),
+            ts_ms: now_ms(),
+        };
+        cx.background_executor()
+            .spawn(async move {
+                let _ = review_stats::append_telemetry(&paths, &event);
+            })
+            .detach();
     }
 }
 

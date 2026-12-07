@@ -17,6 +17,7 @@ parking_lot = "0.13.0"
 qrcode = { version = "0.15.0", default-features = false, features = ["std"] }
 serde_json = "1.0.154"
 tempest-browser = { path = "../tempest-browser" }
+tempest-claude-cloud = { path = "../tempest-claude-cloud" }
 tempest-control = { path = "../tempest-control" }
 tempest-core = { path = "../tempest-core" }
 tempest-linear = { path = "../tempest-linear" }
@@ -42,6 +43,7 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["std
 objc2-user-notifications = { version = "0.3", default-features = false, features = ["std", "block2", "UNNotification", "UNNotificationContent", "UNNotificationRequest", "UNUserNotificationCenter"] }
 
 [dev-dependencies]
+tempest-claude-cloud = { path = "../tempest-claude-cloud", features = ["test-support"] }
 tempest-linear = { path = "../tempest-linear", features = ["test-support"] }
 gpui-kit = { version = "=0.12.0", features = ["test-support"] }
 tempest-browser = { path = "../tempest-browser", features = ["test-support"] }

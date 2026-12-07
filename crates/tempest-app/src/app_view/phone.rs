@@ -1067,7 +1067,9 @@ mod tests {
         assert_eq!(page_index_for("phone"), Some(9));
         assert_eq!(page_index_for("9"), Some(9));
         assert_eq!(page_index_for("linear"), Some(10));
-        assert_eq!(page_index_for("11"), None);
+        assert_eq!(page_index_for("claude-cloud"), Some(11));
+        assert_eq!(page_index_for("11"), Some(11));
+        assert_eq!(page_index_for("12"), None);
 
         let (_scratch, view, cx) = app_on_repo(cx);
         view.update_in(cx, |app, window, cx| app.run_command("open-settings", window, cx));

@@ -13,6 +13,7 @@ mod agents;
 mod browser;
 mod change_review;
 mod chrome;
+mod claude_cloud;
 pub(crate) mod core;
 mod core_install;
 mod cutover;
@@ -111,6 +112,7 @@ const COVERED_COMMANDS: &[&str] = &[
     "fan-out.compare",
     "session-manager",
     "scheduled-work",
+    "claude-cloud",
     "help.keymap",
     "history",
     "new-browser",
@@ -155,6 +157,7 @@ pub(crate) const AVAILABLE_COMMANDS: &[&str] = &[
     "run-script",
     "palette.recent-files",
     "open-settings",
+    "review-stats.export",
     "run-pane.toggle",
     "find-in-files",
     "replace-in-files",
@@ -177,6 +180,7 @@ pub(crate) const AVAILABLE_COMMANDS: &[&str] = &[
     "fan-out.compare",
     "session-manager",
     "scheduled-work",
+    "claude-cloud",
     "open-with-neovim",
     "open-with-monaco",
     "attention.next",
@@ -476,6 +480,8 @@ pub struct AppView {
     keep_generation: u64,
     /// Scheduled Work, shown in place of the worktree's panes while open.
     scheduled_work: Option<Entity<crate::scheduled_work_view::ScheduledWorkView>>,
+    /// Claude Cloud & Managed Agents view, shown in place of the worktree's panes while open.
+    claude_cloud: Option<Entity<tempest_panels::claude_cloud_view::ClaudeCloudView>>,
     selected: Option<String>,
     /// The pane with keyboard focus, by worktree path.
     focused_panes: HashMap<String, String>,
@@ -540,6 +546,8 @@ pub struct AppView {
     env_inputs: Option<settings::EnvInputs>,
     /// Where a personal Linear API key is pasted (Settings → Linear).
     linear_key_input: Option<Entity<gpui_kit::component::input::InputState>>,
+    /// Where an Anthropic Managed Agents API key is pasted (Settings → Claude Cloud).
+    claude_cloud_key_input: Option<Entity<gpui_kit::component::input::InputState>>,
     /// Where each agent's extra arguments are typed.
     argument_inputs: Option<settings::ArgumentInputs>,
     /// The command whose shortcut the next key press sets.
@@ -732,6 +740,7 @@ impl AppView {
             fan_out_view: None,
             keep_generation: 0,
             scheduled_work: None,
+            claude_cloud: None,
             selected,
             focused_panes,
             chord_generation: 0,
@@ -770,6 +779,7 @@ impl AppView {
             settings_state: None,
             env_inputs: None,
             linear_key_input: None,
+            claude_cloud_key_input: None,
             argument_inputs: None,
             recording_key: None,
             session_panel_tabs: HashMap::new(),
@@ -1274,6 +1284,7 @@ impl AppView {
         self.managing = None;
         self.fan_out_view = None;
         self.scheduled_work = None;
+        self.claude_cloud = None;
         self.file_menu = None;
         self.tab_menu = None;
         self.ensure_worktree_tree(path, cx);
@@ -1366,7 +1377,8 @@ impl AppView {
             _ if self.pr_review_open
                 || self.managing.is_some()
                 || self.fan_out_view.is_some()
-                || self.scheduled_work.is_some() =>
+                || self.scheduled_work.is_some()
+                || self.claude_cloud.is_some() =>
             {
                 Vec::new()
             }
@@ -1409,7 +1421,11 @@ impl AppView {
 
     fn focus_current_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Nor behind PR Review or Scheduled Work, which have inputs of their own.
-        if self.palette.is_some() || self.pr_review_open || self.scheduled_work.is_some() {
+        if self.palette.is_some()
+            || self.pr_review_open
+            || self.scheduled_work.is_some()
+            || self.claude_cloud.is_some()
+        {
             return;
         }
         // Nothing behind a manager or Compare Agent Runs may take the keys.
@@ -1458,6 +1474,7 @@ impl AppView {
         self.managing = None;
         self.fan_out_view = None;
         self.scheduled_work = None;
+        self.claude_cloud = None;
         let Some((path, tree)) = self.current_tree(cx).map(|(p, t)| (p.to_owned(), t.clone()))
         else {
             return;
@@ -1781,6 +1798,7 @@ impl AppView {
             || self.managing.is_some()
             || self.fan_out_view.is_some()
             || self.scheduled_work.is_some()
+            || self.claude_cloud.is_some()
         {
             return None;
         }
@@ -1813,6 +1831,7 @@ impl AppView {
             || self.managing.is_some()
             || self.fan_out_view.is_some()
             || self.scheduled_work.is_some()
+            || self.claude_cloud.is_some()
         {
             return None;
         }
@@ -1887,13 +1906,27 @@ impl AppView {
                 _ => {}
             }
         }
+        if self.claude_cloud.is_some() {
+            match command_id {
+                "close-tab" => return self.close_claude_cloud(window, cx),
+                "vcs.refresh" => {
+                    if let Some(view) = self.claude_cloud.clone() {
+                        view.update(cx, |view, cx| view.refresh(cx));
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
         // What a command shows in the worktree's place would be hidden
-        // behind the Worktree or Session Manager, Compare Agent Runs, or Scheduled Work.
+        // behind the Worktree or Session Manager, Compare Agent Runs, Scheduled Work, or Claude Cloud.
         let was_managing = (!worktree_manager::keeps_worktree_manager(command_id)
             && self.managing.take().is_some())
             || (!fan_out::keeps_fan_out_view(command_id) && self.fan_out_view.take().is_some())
             || (!scheduled_work::keeps_scheduled_work(command_id)
-                && self.scheduled_work.take().is_some());
+                && self.scheduled_work.take().is_some())
+            || (!claude_cloud::keeps_claude_cloud(command_id)
+                && self.claude_cloud.take().is_some());
         if was_managing {
             self.focus_current_tab(window, cx);
             cx.notify();
@@ -1991,10 +2024,14 @@ impl AppView {
                             Some(settings::ArgumentInputs::new(&config, window, cx));
                         self.env_inputs = Some(settings::EnvInputs::new(window, cx));
                         self.linear_key_input = Some(linear::key_input(window, cx));
+                        self.claude_cloud_key_input = Some(claude_cloud::api_key_input(window, cx));
                     }
                     // Each time Settings opens: the sign-in may have changed
                     // (the command line, a Keychain unlocked since).
-                    self.core.update(cx, |core, cx| core.load_linear_connection(cx));
+                    self.core.update(cx, |core, cx| {
+                        core.load_linear_connection(cx);
+                        core.load_claude_cloud_status(cx);
+                    });
                     cx.notify();
                 }
             }
@@ -2034,8 +2071,10 @@ impl AppView {
             "fan-out.compare" => self.toggle_fan_out_view(window, cx),
             "change-review.run" => self.review_changes(window, cx),
             "change-review.show-last" => self.show_last_change_review(window, cx),
+            "review-stats.export" => self.export_review_stats(cx),
             "session-manager" => self.toggle_session_manager(window, cx),
             "scheduled-work" => self.toggle_scheduled_work(window, cx),
+            "claude-cloud" => self.toggle_claude_cloud(window, cx),
             "open-with-neovim" => self.open_file_palette(Some(EditorType::Neovim), window, cx),
             "open-with-monaco" => self.open_file_palette(Some(EditorType::BuiltIn), window, cx),
             "attention.next" => self.go_to_next_waiting(window, cx),
@@ -2583,6 +2622,7 @@ impl AppView {
         self.managing = None;
         self.fan_out_view = None;
         self.scheduled_work = None;
+        self.claude_cloud = None;
         // Remembered for "Open Recent File".
         if let Some(worktree) = self.selected.clone() {
             self.core.update(cx, |core, cx| {
@@ -2743,6 +2783,7 @@ impl AppView {
         self.managing = None;
         self.fan_out_view = None;
         self.scheduled_work = None;
+        self.claude_cloud = None;
         if let Some(worktree) = self.selected.clone() {
             self.core.update(cx, |core, cx| {
                 if let Some(session) = &mut core.session {
@@ -5237,7 +5278,8 @@ impl Render for AppView {
             .map(IntoElement::into_any_element)
             .or_else(|| self.managing.as_ref().map(worktree_manager::Managing::element))
             .or_else(|| self.fan_out_view.clone().map(IntoElement::into_any_element))
-            .or_else(|| self.scheduled_work.clone().map(IntoElement::into_any_element));
+            .or_else(|| self.scheduled_work.clone().map(IntoElement::into_any_element))
+            .or_else(|| self.claude_cloud.clone().map(IntoElement::into_any_element));
         let body = div().flex_1().min_h_0().w_full().flex().child(self.render_activity_bar(cx));
         let body = match covering {
             // PR Review and the Worktree Manager cover all but the

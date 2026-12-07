@@ -12,6 +12,7 @@ use regex::Regex;
 
 use crate::config::{CustomScript, ScriptParameter};
 use crate::secrets::is_valid_env_var_name;
+use crate::types::ScriptOutputBehavior;
 
 /// Something that can be run in the worktree.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -462,6 +463,7 @@ pub struct CustomScriptDraft<'a> {
     pub file_path: &'a str,
     /// `(display_name, env_var_name)` pairs as typed in the form.
     pub parameters: &'a [(String, String)],
+    pub output_behavior: ScriptOutputBehavior,
 }
 
 /// Whether the draft has a script or file path to run.
@@ -476,7 +478,10 @@ pub fn draft_has_script(draft: &CustomScriptDraft<'_>) -> bool {
 /// Whether the draft has anything filled in (used when deciding if an open
 /// new-script form should be validated on dialog Save).
 pub fn draft_is_empty(draft: &CustomScriptDraft<'_>) -> bool {
-    draft.name.trim().is_empty() && !draft_has_script(draft) && draft.parameters.is_empty()
+    draft.name.trim().is_empty()
+        && !draft_has_script(draft)
+        && draft.parameters.is_empty()
+        && draft.output_behavior == ScriptOutputBehavior::KeepOpen
 }
 
 /// Validate a script's parameters as `(display_name, env_var_name)` pairs.
@@ -535,6 +540,8 @@ pub fn build_custom_script(
         parameters: (!parameters.is_empty()).then_some(parameters),
         show_output: existing.and_then(|script| script.show_output),
         run_mode: existing.and_then(|script| script.run_mode),
+        output_behavior: (draft.output_behavior != ScriptOutputBehavior::KeepOpen)
+            .then_some(draft.output_behavior),
     })
 }
 
@@ -917,10 +924,15 @@ mod tests {
             command: "echo deploying\n./deploy.sh $TARGET_ENV",
             file_path: "",
             parameters: &params,
+            output_behavior: ScriptOutputBehavior::CloseOnComplete,
         };
         assert!(draft_has_script(&draft));
         assert!(!draft_is_empty(&draft));
         upsert_custom_script(&mut scripts, None, &draft, "id-1".to_owned(), home).unwrap();
+        assert_eq!(
+            scripts.as_ref().unwrap()[0].output_behavior,
+            Some(ScriptOutputBehavior::CloseOnComplete)
+        );
 
         // Add a second script so we can verify in-place replacement keeps order.
         let second = CustomScriptDraft {
@@ -929,8 +941,10 @@ mod tests {
             command: "npm run lint",
             file_path: "",
             parameters: &[],
+            output_behavior: ScriptOutputBehavior::KeepOpen,
         };
         upsert_custom_script(&mut scripts, None, &second, "id-2".to_owned(), home).unwrap();
+        assert_eq!(scripts.as_ref().unwrap()[1].output_behavior, None);
 
         // Simulate tempest2 metadata on the first script.
         scripts.as_mut().unwrap()[0].show_output = Some(true);
@@ -943,6 +957,7 @@ mod tests {
             command: "ignored inline",
             file_path: " ~/bin/deploy.sh ",
             parameters: &[],
+            output_behavior: ScriptOutputBehavior::NotifyOnly,
         };
         upsert_custom_script(&mut scripts, Some("id-1"), &edited, "unused".to_owned(), home)
             .unwrap();
@@ -956,7 +971,9 @@ mod tests {
         assert_eq!(list[0].parameters, None);
         assert_eq!(list[0].show_output, Some(true));
         assert_eq!(list[0].run_mode, Some(ScriptRunMode::BottomPane));
+        assert_eq!(list[0].output_behavior, Some(ScriptOutputBehavior::NotifyOnly));
         assert_eq!(list[1].id, "id-2");
+        assert_eq!(list[1].output_behavior, None);
 
         // Missing name or script is refused with a mode-specific message.
         let missing_cmd = CustomScriptDraft {
@@ -965,6 +982,7 @@ mod tests {
             command: "   \n ",
             file_path: "",
             parameters: &[],
+            output_behavior: ScriptOutputBehavior::KeepOpen,
         };
         assert!(!draft_has_script(&missing_cmd));
         assert_eq!(
@@ -978,6 +996,7 @@ mod tests {
             command: "echo ignored",
             file_path: "  ",
             parameters: &[],
+            output_behavior: ScriptOutputBehavior::KeepOpen,
         };
         assert!(!draft_has_script(&missing_file));
         assert_eq!(
@@ -991,7 +1010,12 @@ mod tests {
             command: " ",
             file_path: "",
             parameters: &[],
+            output_behavior: ScriptOutputBehavior::KeepOpen,
         };
         assert!(draft_is_empty(&blank));
+
+        let non_default_behavior =
+            CustomScriptDraft { output_behavior: ScriptOutputBehavior::CloseOnComplete, ..blank };
+        assert!(!draft_is_empty(&non_default_behavior));
     }
 }

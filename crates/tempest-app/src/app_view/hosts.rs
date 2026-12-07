@@ -3519,6 +3519,7 @@ mod tests {
                 script: Some("true".to_owned()),
                 script_path: None,
                 parameters: Vec::new(),
+                output_behavior: tempest_core::types::ScriptOutputBehavior::KeepOpen,
             };
             app.start_script(path.clone(), choice, BTreeMap::new(), cx);
             assert!(app.core.read(cx).notice.as_deref().is_some_and(|n| n.contains("herdr-core")));

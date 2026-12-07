@@ -779,10 +779,53 @@ impl Attention {
         self.sound(now, config, &mut effects);
         effects
     }
+
+    /// A background (`NotifyOnly`) script finished.
+    ///
+    /// When `keep_tab` is `true` (e.g. the script failed and its Run tab stays
+    /// open for inspection), the banner is tracked under `terminal_id` so
+    /// clicking it opens that tab and viewing or closing the tab withdraws it.
+    /// When `keep_tab` is `false` (the script succeeded and its tab closes at
+    /// once), a standalone identifier is used so closing the tab does not
+    /// withdraw the completion notification.
+    pub fn script_notification(
+        &mut self,
+        terminal_id: &str,
+        subject: &Subject,
+        body: &str,
+        keep_tab: bool,
+        now: u64,
+        config: &ResolvedNotificationsConfig,
+    ) -> Vec<Effect> {
+        if config.silenced || config.muted_worktree_paths.contains(&subject.worktree_path) {
+            return Vec::new();
+        }
+        let mut effects = Vec::new();
+        let (identifier, linked_terminal) = if keep_tab {
+            let identifier = self.terminal_notification_identifier(terminal_id, now);
+            if let Some(evicted) = self.record_osc_delivered(terminal_id, identifier.clone()) {
+                effects.push(evicted);
+            }
+            (identifier, Some(terminal_id.to_owned()))
+        } else {
+            self.osc_count += 1;
+            (format!("{SCRIPT_PREFIX}{now}-{}", self.osc_count), None)
+        };
+        effects.push(Effect::Notify(Notification {
+            identifier,
+            title: format!("{} · {}", subject.worktree_display(), subject.agent_display()),
+            body: body.to_owned(),
+            worktree_path: subject.worktree_path.clone(),
+            terminal_id: linked_terminal,
+        }));
+        self.sound(now, config, &mut effects);
+        effects
+    }
 }
 
 const ATTENTION_PREFIX: &str = "tempest-attention-";
 const OSC_PREFIX: &str = "tempest-osc-";
+const SCRIPT_PREFIX: &str = "tempest-script-";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NotificationKind<'a> {
@@ -1543,5 +1586,72 @@ mod tests {
         for input in ["", "a", "4", "\x1b[A", "\x1b[I", "\x1b[<0;10;5M", "yes"] {
             assert!(!answers_a_prompt(input), "{input:?}");
         }
+    }
+
+    #[test]
+    fn script_notifications_track_kept_tabs_and_leave_closed_ones_standing() {
+        let mut attention = Attention::new();
+        let run_subject = Subject {
+            worktree_path: "/w/app".into(),
+            worktree_name: Some("feature".into()),
+            kind: "run".into(),
+            label: Some("Build".into()),
+        };
+
+        // Succeeded background script closes its tab: banner survives forget().
+        let effects = attention.script_notification(
+            "run-ok",
+            &run_subject,
+            "Completed",
+            false,
+            1000,
+            &config(),
+        );
+        let posted = notification(&effects).expect("should post completion notification");
+        assert_eq!(posted.title, "feature · Build");
+        assert_eq!(posted.body, "Completed");
+        assert_eq!(posted.terminal_id, None);
+        assert_eq!(notification_terminal(&posted.identifier), None);
+        assert!(attention.forget("run-ok", &config()).is_empty());
+
+        // Failed background script keeps its tab: banner links to terminal and withdraws on forget.
+        let effects = attention.script_notification(
+            "run-fail",
+            &run_subject,
+            "Failed (exit 2)",
+            true,
+            5000,
+            &config(),
+        );
+        let failed = notification(&effects).expect("should post failure notification");
+        assert_eq!(failed.title, "feature · Build");
+        assert_eq!(failed.body, "Failed (exit 2)");
+        assert_eq!(failed.terminal_id.as_deref(), Some("run-fail"));
+        assert_eq!(notification_terminal(&failed.identifier), Some("run-fail"));
+        let withdrawn = attention.forget("run-fail", &config());
+        assert!(withdrawn.contains(&Effect::Withdraw(failed.identifier.clone())));
+
+        // Respects silence and worktree mute.
+        let mut silenced = config();
+        silenced.silenced = true;
+        assert!(
+            attention
+                .script_notification(
+                    "run-silent",
+                    &run_subject,
+                    "Completed",
+                    false,
+                    9000,
+                    &silenced
+                )
+                .is_empty()
+        );
+        let mut muted = config();
+        muted.muted_worktree_paths.push("/w/app".into());
+        assert!(
+            attention
+                .script_notification("run-muted", &run_subject, "Completed", false, 12000, &muted)
+                .is_empty()
+        );
     }
 }

@@ -13,6 +13,8 @@ here. `PORTING.md` has the full account of what was carried over and how.
 
 ### Added
 
+- **Choose whether custom scripts stay open, close on completion, or run in the background with a notification.** In **Run → Manage Scripts…**, each custom script now has a **Run pane** choice (**Keep open**, **Close on complete**, or **Notify only**, stored as `outputBehavior` in `repo-settings.json`). **Keep open** behaves as before. **Close on complete** opens the Run pane while the script runs and closes its tab (and hides the Run pane if nothing else needs it) once the script exits with status 0, leaving it open if it fails or is stopped. **Notify only** runs the script without raising the Run pane and posts a notification when it finishes; on failure, the tab is kept in the Run pane so clicking the notification opens the output.
+
 ### Fixed
 
 ### Changed

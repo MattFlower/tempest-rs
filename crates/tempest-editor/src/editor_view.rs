@@ -2831,7 +2831,9 @@ impl EditorView {
         if event.button != MouseButton::Left || !event.modifiers.platform || event.modifiers.alt {
             return;
         }
-        if !import_links::supports_import_links(&self.path.to_string_lossy()) {
+        if self.store.is_remote()
+            || !import_links::supports_import_links(&self.path.to_string_lossy())
+        {
             return;
         }
         let Content::Ready(state) = &self.content else {
@@ -2869,6 +2871,7 @@ impl EditorView {
             let Some(sync) = fallback_sync else {
                 return;
             };
+            let sync_for_path = sync.clone();
             let Ok(Some(task)) = this.update_in(cx, |this, window, cx| {
                 // Revalidate both click recency and document revision before
                 // asking LSP, so we never flush a stale buffer or jump on an old click.
@@ -2885,7 +2888,7 @@ impl EditorView {
             };
             if let Ok(links) = task.await
                 && let Some(link) = links.first()
-                && let Some(path) = uri_path(link.target_uri.as_str())
+                && let Some(path) = sync_for_path.to_app_path(link.target_uri.as_str())
             {
                 let line = link.target_selection_range.start.line + 1;
                 let _ = this.update(cx, |this, cx| {

@@ -111,7 +111,9 @@ const REMOTE_LSP_BRIDGE_PYTHON: &str = r#"import base64, errno, json, os, select
 
 nonce = sys.argv[1]
 MAX_IN_BUF = 64 * 1024 * 1024
+MAX_CHILD_IN_QUEUE = 4 * 1024 * 1024
 ORPHAN_TIMEOUT = 120.0
+LEADER_EXIT_DRAIN = 0.5
 
 try:
     tty.setraw(0)
@@ -217,10 +219,10 @@ except Exception as e:
     sys.exit(1)
 
 def kill_group():
-    if proc.poll() is None:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except OSError:
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except OSError:
+        if proc.poll() is None:
             try:
                 proc.kill()
             except OSError:
@@ -312,18 +314,29 @@ def process_host_lines():
         elif line.startswith(b"I:"):
             if child_in_open and not child_in_close_when_empty:
                 try:
-                    child_in_queue.extend(base64.b64decode(line[2:]))
+                    decoded = base64.b64decode(line[2:])
                 except Exception:
-                    pass
+                    continue
+                if len(child_in_queue) + len(decoded) > MAX_CHILD_IN_QUEUE:
+                    stop_flag = True
+                    return
+                child_in_queue.extend(decoded)
                 update_child_in_watch()
 
 try:
     process_host_lines()
+    leader_exited_at = None
     while not stop_flag and (out_open or err_open):
-        if time.monotonic() - last_rx > ORPHAN_TIMEOUT:
+        now = time.monotonic()
+        if now - last_rx > ORPHAN_TIMEOUT:
             stop_flag = True
             break
-        events = sel.select(timeout=0.25)
+        if proc.poll() is not None:
+            if leader_exited_at is None:
+                leader_exited_at = now
+            elif now - leader_exited_at > LEADER_EXIT_DRAIN:
+                break
+        events = sel.select(timeout=0.1)
         for key, _mask in events:
             tag = key.data
             if tag == "host_in":
@@ -393,8 +406,7 @@ finally:
     except Exception:
         pass
     close_child_in()
-    if stop_flag or proc.poll() is None:
-        kill_group()
+    kill_group()
     try:
         code = proc.wait(timeout=2.0)
     except Exception:
@@ -519,7 +531,7 @@ impl BridgeState {
     }
 
     fn kill(&self) {
-        self.wake_heartbeat();
+        self.mark_exited(None);
         if let Some(att) = self.attachment.lock().unwrap().take() {
             let _ = att.write_checked(b"K\n");
             att.detach();

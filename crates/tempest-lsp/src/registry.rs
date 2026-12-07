@@ -783,14 +783,17 @@ impl Registry {
             self.live_pids().into_iter().filter(|(id, _)| wanted.contains(id)).collect();
         let mut samples = memory::sample_pids(&local);
         let remote_groups = self.live_remote_pids();
-        if !remote_groups.is_empty()
-            && let Some(remote) = self.inner.remote.read().clone()
-        {
-            for (machine, pids) in remote_groups {
-                let matching: Vec<(String, u32)> =
-                    pids.into_iter().filter(|(id, _)| wanted.contains(id)).collect();
-                if !matching.is_empty() {
-                    samples.extend(remote.sample_memory(&machine, &matching));
+        if !remote_groups.is_empty() {
+            // Clone the Arc in its own statement so the RwLockReadGuard is
+            // dropped before making any blocking remote `ps` RPCs.
+            let remote = self.inner.remote.read().clone();
+            if let Some(remote) = remote {
+                for (machine, pids) in remote_groups {
+                    let matching: Vec<(String, u32)> =
+                        pids.into_iter().filter(|(id, _)| wanted.contains(id)).collect();
+                    if !matching.is_empty() {
+                        samples.extend(remote.sample_memory(&machine, &matching));
+                    }
                 }
             }
         }
@@ -853,6 +856,37 @@ impl Registry {
             .map(|(id, _)| id.clone())
             .collect();
         self.remove(ids);
+    }
+
+    /// Recover remote SSH host servers that entered `Status::Error` (for
+    /// example while `herdr-core` was disconnected): entries that still have
+    /// open documents are restarted so open tabs come back online, and entries
+    /// with no open documents are removed so the next `did_open` starts fresh.
+    pub fn restart_errored_remote(&self) {
+        let (to_restart, to_remove): (Vec<String>, Vec<String>) = {
+            let servers = self.inner.servers.lock().unwrap();
+            let mut restart = Vec::new();
+            let mut remove = Vec::new();
+            for (id, entry) in servers.iter() {
+                if crate::parse_host_path(&entry.workspace_path).is_none()
+                    || entry.status != Status::Error
+                {
+                    continue;
+                }
+                if entry.documents.is_empty() {
+                    remove.push(id.clone());
+                } else {
+                    restart.push(id.clone());
+                }
+            }
+            (restart, remove)
+        };
+        if !to_remove.is_empty() {
+            self.remove(to_remove);
+        }
+        for id in to_restart {
+            self.restart(&id);
+        }
     }
 
     pub fn stop_all(&self) {

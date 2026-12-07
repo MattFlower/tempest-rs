@@ -15,7 +15,7 @@ use gpui_kit::{
 };
 use serde_json::{Value, json};
 use tempest_core::fuzzy::fuzzy_match;
-use tempest_host_fs::{HostFs, RemoteStamp};
+use tempest_host_fs::{HostFs, PinnedHostIdentity, RemoteWorkspaceEditFile};
 use tempest_lsp::edits::position_offset;
 use tempest_lsp::features::{self, DocumentEdits, Place, Symbol};
 
@@ -210,17 +210,9 @@ impl Asked {
     }
 }
 
-struct RemoteDiskChange {
-    path: PathBuf,
-    before: String,
-    after: String,
-    before_stamp: RemoteStamp,
-    after_stamp: Option<RemoteStamp>,
-}
-
 fn locate_remote(
     documents: Vec<DocumentEdits>,
-    host: &HostFs,
+    pinned: &PinnedHostIdentity,
     remote_workspace: &str,
 ) -> Result<(PathBuf, Vec<Located>), String> {
     let mut raw_paths: Vec<String> = Vec::with_capacity(documents.len());
@@ -228,7 +220,7 @@ fn locate_remote(
         let given = uri_path(&doc.uri).ok_or_else(|| format!("{} is not a file", doc.uri))?;
         raw_paths.push(given);
     }
-    let (canonical_root, resolved) = host.canonicalize_paths(remote_workspace, &raw_paths)?;
+    let (canonical_root, resolved) = pinned.canonicalize_paths(remote_workspace, &raw_paths)?;
     let root = PathBuf::from(&canonical_root);
     let mut found: Vec<Located> = Vec::new();
     for ((document, given), canonical) in documents.into_iter().zip(raw_paths).zip(resolved) {
@@ -275,13 +267,21 @@ fn locate_remote(
 }
 
 fn plan_and_write_remote(
-    host: &HostFs,
+    pinned: &PinnedHostIdentity,
+    root: &Path,
     files: &[(PathBuf, Value)],
-) -> Result<Vec<RemoteDiskChange>, Failed> {
-    let mut changes: Vec<RemoteDiskChange> = Vec::with_capacity(files.len());
+) -> Result<Vec<RemoteWorkspaceEditFile>, Failed> {
+    let canonical_root = root.to_string_lossy().into_owned();
+    let mut changes: Vec<RemoteWorkspaceEditFile> = Vec::with_capacity(files.len());
     for (path, edits) in files {
-        let remote_path = path.to_string_lossy();
-        let (before, stamp) = host.read_file(&remote_path).map_err(|error| {
+        let rel_path = path
+            .strip_prefix(root)
+            .ok()
+            .and_then(|rel| rel.to_str())
+            .filter(|rel| !rel.is_empty())
+            .ok_or_else(|| Failed::from(format!("{} is outside the worktree", path.display())))?
+            .to_owned();
+        let before = pinned.read_contained_text(&canonical_root, &rel_path).map_err(|error| {
             Failed::from(
                 format!("{} cannot be changed: {error}", file_name(path))
                     .trim_end_matches('.')
@@ -289,64 +289,26 @@ fn plan_and_write_remote(
             )
         })?;
         let after = workspace_edit::edited(path, &before, edits)?;
-        changes.push(RemoteDiskChange {
-            path: path.clone(),
-            before,
-            after,
-            before_stamp: stamp,
-            after_stamp: None,
-        });
+        changes.push(RemoteWorkspaceEditFile { rel_path, before, after });
     }
-    for done in 0..changes.len() {
-        let remote_path = changes[done].path.to_string_lossy().into_owned();
-        let res = host.write_file_checked(
-            &remote_path,
-            changes[done].after.as_bytes(),
-            Some(&changes[done].before_stamp.cksum),
-        );
-        match res {
-            Ok(stamp) => changes[done].after_stamp = Some(stamp),
-            Err(err) => {
-                let why = match err {
-                    tempest_host_fs::RemoteWriteError::ChangedOnDisk => {
-                        format!("{} was changed on disk meanwhile", file_name(&changes[done].path))
-                    }
-                    tempest_host_fs::RemoteWriteError::MissingOnDisk => {
-                        format!("{} is not there any more", file_name(&changes[done].path))
-                    }
-                    tempest_host_fs::RemoteWriteError::PermissionDenied => {
-                        format!(
-                            "{} could not be written: Permission denied",
-                            file_name(&changes[done].path)
-                        )
-                    }
-                    tempest_host_fs::RemoteWriteError::Other(msg) => {
-                        format!("{} could not be written: {msg}", file_name(&changes[done].path))
-                    }
-                };
-                let left_changed = restore_remote(host, &changes[..done]);
-                return Err(Failed { why, left_changed });
-            }
-        }
+    if let Err(err) = pinned.apply_workspace_edits(&canonical_root, &changes) {
+        let left_changed = err.left_changed.into_iter().map(|rel| root.join(rel)).collect();
+        return Err(Failed { why: err.why, left_changed });
     }
     Ok(changes)
 }
 
-fn restore_remote(host: &HostFs, changes: &[RemoteDiskChange]) -> Vec<PathBuf> {
-    let mut left = Vec::new();
-    for change in changes {
-        let Some(after_stamp) = &change.after_stamp else {
-            continue;
-        };
-        let remote_path = change.path.to_string_lossy();
-        if host
-            .write_file_checked(&remote_path, change.before.as_bytes(), Some(&after_stamp.cksum))
-            .is_err()
-        {
-            left.push(change.path.clone());
-        }
-    }
-    left
+fn restore_remote(
+    pinned: &PinnedHostIdentity,
+    root: &Path,
+    changes: &[RemoteWorkspaceEditFile],
+) -> Vec<PathBuf> {
+    let canonical_root = root.to_string_lossy();
+    pinned
+        .restore_workspace_edits(&canonical_root, changes)
+        .into_iter()
+        .map(|rel| root.join(rel))
+        .collect()
 }
 
 struct AskedEditor {
@@ -500,17 +462,19 @@ async fn make_workspace_edit(
     // workspace, or nothing is done. Two that are one file become one.
     let workspace = asked.workspace.clone();
     let remote = asked.remote.clone();
-    let (root, located) = cx
+    let (pinned_remote, root, located) = cx
         .background_executor()
         .spawn(async move {
             match remote {
                 Some((host, remote_workspace)) => {
-                    locate_remote(documents, &host, &remote_workspace)
+                    let pinned = host.pin_identity()?;
+                    let (root, located) = locate_remote(documents, &pinned, &remote_workspace)?;
+                    Ok::<_, String>((Some(pinned), root, located))
                 }
                 None => {
                     let root = workspace_edit::root_of(&workspace)?;
                     let located = workspace_edit::locate(documents, &root)?;
-                    Ok((root, located))
+                    Ok((None, root, located))
                 }
             }
         })
@@ -540,19 +504,21 @@ async fn make_workspace_edit(
 
     enum WrittenDisk {
         Local(Vec<workspace_edit::FileChange>),
-        Remote(HostFs, Vec<RemoteDiskChange>),
+        Remote(PinnedHostIdentity, PathBuf, Vec<RemoteWorkspaceEditFile>),
     }
     impl WrittenDisk {
         fn len(&self) -> usize {
             match self {
                 WrittenDisk::Local(v) => v.len(),
-                WrittenDisk::Remote(_, v) => v.len(),
+                WrittenDisk::Remote(_, _, v) => v.len(),
             }
         }
         fn paths(&self) -> Vec<PathBuf> {
             match self {
                 WrittenDisk::Local(v) => v.iter().map(|c| c.path.clone()).collect(),
-                WrittenDisk::Remote(_, v) => v.iter().map(|c| c.path.clone()).collect(),
+                WrittenDisk::Remote(_, root, v) => {
+                    v.iter().map(|c| root.join(&c.rel_path)).collect()
+                }
             }
         }
     }
@@ -564,7 +530,6 @@ async fn make_workspace_edit(
         .map(|target| (target.path.clone(), target.text.clone(), target.edits.clone()))
         .collect();
     let within = root.clone();
-    let remote = asked.remote.clone();
     let prepared = cx
         .background_executor()
         .spawn(async move {
@@ -572,10 +537,10 @@ async fn make_workspace_edit(
                 .iter()
                 .map(|(path, text, edits)| workspace_edit::edited(path, text, edits))
                 .collect::<Result<Vec<String>, String>>()?;
-            let written = match remote {
-                Some((host, _)) => {
-                    let changes = plan_and_write_remote(&host, &disk)?;
-                    WrittenDisk::Remote(host, changes)
+            let written = match pinned_remote {
+                Some(pinned) => {
+                    let changes = plan_and_write_remote(&pinned, &within, &disk)?;
+                    WrittenDisk::Remote(pinned, within, changes)
                 }
                 None => {
                     let changes = workspace_edit::plan(&disk)?;
@@ -630,7 +595,9 @@ async fn make_workspace_edit(
                 .spawn(async move {
                     match written {
                         WrittenDisk::Local(changes) => workspace_edit::restore(&changes, &root),
-                        WrittenDisk::Remote(host, changes) => restore_remote(&host, &changes),
+                        WrittenDisk::Remote(pinned, remote_root, changes) => {
+                            restore_remote(&pinned, &remote_root, &changes)
+                        }
                     }
                 })
                 .await;

@@ -3028,6 +3028,9 @@ impl AppCore {
                     let client = host.client().clone();
                     this.host = Some(host);
                     this.sync_lsp_remote_host();
+                    if let Some(lsp) = this.lsp.clone() {
+                        std::thread::spawn(move || lsp.restart_errored_remote());
+                    }
                     this.reconnecting = false;
                     for editor in this.editors.values() {
                         editor.read(cx).rebind_host(client.clone());

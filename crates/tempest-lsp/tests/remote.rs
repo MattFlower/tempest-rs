@@ -299,3 +299,47 @@ fn remote_npm_server_prefers_project_node_modules() {
     assert_eq!(ready.server_name, "fake-npm-ls");
     registry.stop_all_and_wait();
 }
+
+#[test]
+fn remote_restart_errored_recovers_after_reconnect() {
+    let Some(host) = StandInHost::start("reconnect") else {
+        return;
+    };
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path().canonicalize().unwrap();
+    let remote_ws = root.join("app");
+    std::fs::create_dir_all(&remote_ws).unwrap();
+    let host_ws = format!("ssh://{}{}", host.machine, remote_ws.display());
+    let remote_bin = root.join("bin");
+    write_fake_ls(&remote_bin.join("fake-ls"));
+
+    // Start without a remote host attached so the first open enters Error.
+    let seen = Recorder::default();
+    let installer = Installer::new(root.join("local-lsp"), String::new());
+    let registry = Registry::new(&REMOTE_RECIPES, installer, String::new(), Box::new(seen.clone()));
+
+    let uri = tempest_lsp::document_uri(&format!("{host_ws}/a.fake"));
+    assert!(registry.did_open(&host_ws, &uri, "fake", 1, "after reconnect\n"));
+    seen.wait_for("initial error before host connects", |seen| {
+        seen.states.iter().find(|s| s.status == Status::Error).cloned()
+    });
+
+    // Attach the remote host (as herdr-core reconnect does) and restart errored entries.
+    let remote = Arc::new(
+        HcRemoteHost::new(host.client.clone())
+            .with_extra_path(remote_bin.to_string_lossy().into_owned()),
+    );
+    registry.set_remote_host(Some(remote));
+    registry.restart_errored_remote();
+
+    let ready = seen.wait_for("recovered ready state", |seen| {
+        seen.states.iter().find(|s| s.status == Status::Ready && s.pid.is_some()).cloned()
+    });
+    assert_eq!(ready.workspace_path, host_ws);
+    let (_, diag_uri, diags) =
+        seen.wait_for("replayed diagnostics", |seen| seen.diagnostics.first().cloned());
+    assert_eq!(diag_uri, uri);
+    assert_eq!(diags, json!([{ "message": "seen after reconnect\n" }]));
+
+    registry.stop_all_and_wait();
+}

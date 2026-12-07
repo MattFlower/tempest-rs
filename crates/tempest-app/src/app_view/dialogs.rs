@@ -3071,7 +3071,8 @@ impl AppView {
                             core.config
                                 .linear_auto_pickup_instructions
                                 .as_deref()
-                                .is_some_and(|s| !s.trim().is_empty()),
+                                .and_then(tempest_core::issue::sanitize_instructions)
+                                .is_some(),
                         )
                     };
                     let (teams, teams_error): (Vec<tempest_linear::TeamWithStates>, Option<String>) =

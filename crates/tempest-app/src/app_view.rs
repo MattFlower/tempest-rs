@@ -2038,9 +2038,12 @@ impl AppView {
                             .read(cx)
                             .config
                             .linear_auto_pickup_instructions
-                            .clone()
+                            .as_deref()
+                            .and_then(tempest_core::issue::sanitize_instructions)
                             .unwrap_or_default();
-                        let current = input.read(cx).value().trim().to_owned();
+                        let current =
+                            tempest_core::issue::sanitize_instructions(&input.read(cx).value())
+                                .unwrap_or_default();
                         if current != expected {
                             input.update(cx, |input, cx| input.set_value(expected, window, cx));
                         }

@@ -1019,8 +1019,8 @@ pub fn normalize_config(raw: &Value) -> AppConfig {
     config.placement =
         raw.get("placement").and_then(|value| serde_json::from_value(value.clone()).ok());
     config.linear_auto_pickup_instructions = string(raw, "linearAutoPickupInstructions")
-        .map(|text| text.trim().to_owned())
-        .filter(|text| !text.is_empty());
+        .as_deref()
+        .and_then(crate::issue::sanitize_instructions);
 
     config.unknown = raw
         .iter()
@@ -1599,6 +1599,11 @@ mod tests {
         assert_eq!(normalize_config(&json!({})).linear_auto_pickup_instructions, None);
         assert_eq!(
             normalize_config(&json!({ "linearAutoPickupInstructions": "   \n\t  " }))
+                .linear_auto_pickup_instructions,
+            None
+        );
+        assert_eq!(
+            normalize_config(&json!({ "linearAutoPickupInstructions": "\u{0007}" }))
                 .linear_auto_pickup_instructions,
             None
         );

@@ -442,6 +442,15 @@ pub fn issue_agent_prompt(issue: &IssueDetail) -> String {
     )
 }
 
+/// Sanitize user-configured instructions (normalize newlines, strip control
+/// characters other than `\n` and `\t`, trim surrounding whitespace), returning
+/// `None` if nothing remains.
+pub fn sanitize_instructions(text: &str) -> Option<String> {
+    let cleaned = sanitize_issue_text(text);
+    let trimmed = cleaned.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
 /// Build an initial agent prompt for a ticket picked up automatically, keeping
 /// the untrusted issue content quoted while instructing the agent to work on
 /// the ticket through to completion (plus any global and repository-configured
@@ -457,13 +466,13 @@ pub fn auto_pickup_agent_prompt(
          implement the changes, verify them with the relevant tests and checks, and \
          leave your work cleanly committed.",
     );
-    if let Some(extra) = global_instructions.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(extra) = global_instructions.and_then(sanitize_instructions) {
         prompt.push_str("\n\nAdditional instructions:\n");
-        prompt.push_str(&sanitize_issue_text(extra));
+        prompt.push_str(&extra);
     }
-    if let Some(extra) = repo_instructions.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(extra) = repo_instructions.and_then(sanitize_instructions) {
         prompt.push_str("\n\nRepository instructions:\n");
-        prompt.push_str(&sanitize_issue_text(extra));
+        prompt.push_str(&extra);
     }
     prompt
 }
@@ -1160,6 +1169,10 @@ mod tests {
 
         let blank = auto_pickup_agent_prompt(&issue, Some("  \n\t "), Some("   "));
         assert_eq!(blank, plain);
+
+        let control_only =
+            auto_pickup_agent_prompt(&issue, Some("\u{0007}"), Some("\u{0007} \x1b"));
+        assert_eq!(control_only, plain);
 
         let global_only =
             auto_pickup_agent_prompt(&issue, Some("  Run\r\ntests\x1b[31m first.  "), None);

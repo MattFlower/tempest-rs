@@ -258,8 +258,7 @@ pub(super) fn instructions_input(
     });
     cx.subscribe(&input, |this, input, event: &InputEvent, cx| {
         if matches!(event, InputEvent::Change) {
-            let trimmed = input.read(cx).value().trim().to_owned();
-            let next = (!trimmed.is_empty()).then_some(trimmed);
+            let next = tempest_core::issue::sanitize_instructions(&input.read(cx).value());
             if next != this.core.read(cx).config.linear_auto_pickup_instructions {
                 this.change_config(|config| config.linear_auto_pickup_instructions = next, cx);
             }
@@ -320,12 +319,12 @@ pub(super) fn linear_page(view: &WeakEntity<AppView>) -> SettingPage {
                         "linear",
                         "auto",
                         "automatic",
+                        "automatic ticket pickup",
                         "pickup",
                         "worktree",
-                        "additional",
-                        "extra",
-                        "custom",
-                        "instructions",
+                        "additional instructions",
+                        "extra instructions",
+                        "custom instructions",
                         "prompt",
                     ]),
                 ),

@@ -1878,7 +1878,14 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.refused_on_host(command_id, cx) {
+        let local_review_override =
+            matches!(command_id, "change-review.run" | "change-review.show-last")
+                && self.change_reviews.as_ref().is_some_and(|view| {
+                    view.read(cx)
+                        .target_worktree_for_review()
+                        .is_some_and(|wt| !tempest_core::hosts::is_host_path(&wt))
+                });
+        if !local_review_override && self.refused_on_host(command_id, cx) {
             return;
         }
         // What a command shows in the worktree's place, its sidebar or Run

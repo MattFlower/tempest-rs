@@ -26,6 +26,7 @@ pub(super) fn keeps_change_reviews(command_id: &str) -> bool {
         command_id,
         "change-review.open"
             | "change-review.run"
+            | "change-review.show-last"
             | "palette.toggle"
             | "palette.files"
             | "palette.recent-files"
@@ -190,8 +191,14 @@ impl AppView {
                 let _ = handle.update(cx, |_, other_window, cx| {
                     other_window.activate_window();
                     let _ = view.update(cx, |app, cx| {
-                        app.close_change_reviews(other_window, cx);
+                        app.set_pr_review_open(false, other_window, cx);
+                        app.managing = None;
+                        app.fan_out_view = None;
+                        app.scheduled_work = None;
+                        app.claude_cloud = None;
+                        app.change_reviews = None;
                         action(app, other_window, cx);
+                        cx.notify();
                     });
                 });
             });
@@ -212,8 +219,7 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         if let Some(reg) = self.resolve_registered_worktree_sync(path, cx) {
-            self.close_change_reviews(window, cx);
-            self.select_worktree(&reg, window, cx);
+            self.run_in_worktree_window(reg, window, cx, |_, _, _| {});
             return;
         }
         // Fallback: resolve symlinks off the main thread in case the report
@@ -240,8 +246,7 @@ impl AppView {
                 .await;
             let _ = this.update_in(cx, |this, window, cx| match matched {
                 Some(reg) => {
-                    this.close_change_reviews(window, cx);
-                    this.select_worktree(&reg, window, cx);
+                    this.run_in_worktree_window(reg, window, cx, |_, _, _| {});
                 }
                 None => this.say(
                     format!(
@@ -334,22 +339,24 @@ impl AppView {
             let outcome = cx
                 .background_executor()
                 .spawn(async move {
-                    let matched = candidates.into_iter().find(|cand| {
+                    let Some(reg) = candidates.into_iter().find(|cand| {
                         tempest_core::change_review::progress::same_worktree(cand, &report_wt)
-                    });
-                    let saved = page::save_page(&paths, &report);
-                    (matched, saved)
+                    }) else {
+                        return Ok(None);
+                    };
+                    let saved = page::save_page(&paths, &report)?;
+                    Ok::<_, String>(Some((reg, saved)))
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| match outcome {
-                (_, Err(err)) => this.say(err, cx),
-                (Some(reg), Ok(file)) => {
+                Err(err) => this.say(err, cx),
+                Ok(Some((reg, file))) => {
                     let file_str = file.to_string_lossy().into_owned();
                     this.run_in_worktree_window(reg, window, cx, move |app, window, cx| {
                         app.open_in_viewer(&file_str, window, cx);
                     });
                 }
-                (None, Ok(_)) => this.say(
+                Ok(None) => this.say(
                     format!(
                         "Cannot open Markdown tab: worktree {} is no longer registered in Tempest.",
                         Self::worktree_name(&report_wt_for_msg)
@@ -456,23 +463,70 @@ impl AppView {
         self.say(notice, cx);
     }
 
-    /// Open the newest review of the selected worktree again.
+    /// Open the newest review of the selected worktree (or the worktree
+    /// targeted in Change Reviews when that screen is open) again.
     pub(super) fn show_last_change_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(worktree) = self.selected.clone() else {
+        let from_overlay = self.change_reviews.is_some();
+        let worktree = if let Some(view) = self.change_reviews.as_ref() {
+            view.read(cx).target_worktree_for_review()
+        } else {
+            self.selected.clone()
+        };
+        let Some(worktree) = worktree else {
+            if from_overlay {
+                self.say("Select a worktree to show its last change review.".to_owned(), cx);
+            }
             return;
         };
+        if tempest_core::hosts::is_host_path(&worktree) {
+            return self.say(
+                "Change review is not available for a folder on another machine yet.".to_owned(),
+                cx,
+            );
+        }
         let paths = self.core.read(cx).paths.clone();
+        let candidates: Vec<String> = if from_overlay {
+            self.core
+                .read(cx)
+                .worktrees
+                .values()
+                .flatten()
+                .filter(|w| !tempest_core::hosts::is_host_path(&w.path))
+                .map(|w| w.path.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
         cx.spawn_in(window, async move |this, cx| {
             let lookup = (paths.clone(), worktree.clone());
             let found = cx
                 .background_executor()
                 .spawn(async move {
                     let report = page::latest_report(&lookup.0, &lookup.1)?;
-                    Some(page::save_page(&lookup.0, &report))
+                    if from_overlay {
+                        let reg = candidates.into_iter().find(|cand| {
+                            tempest_core::change_review::progress::same_worktree(cand, &lookup.1)
+                        });
+                        match reg {
+                            Some(reg) => Some(page::save_page(&lookup.0, &report).map(|f| (Some(reg), f))),
+                            None => Some(Err(format!(
+                                "Cannot open Markdown tab: worktree {} is no longer registered in Tempest.",
+                                Self::worktree_name(&lookup.1)
+                            ))),
+                        }
+                    } else {
+                        Some(page::save_page(&lookup.0, &report).map(|f| (None, f)))
+                    }
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| match found {
-                Some(Ok(file)) if this.selected.as_deref() == Some(worktree.as_str()) => {
+                Some(Ok((Some(reg), file))) => {
+                    let file_str = file.to_string_lossy().into_owned();
+                    this.run_in_worktree_window(reg, window, cx, move |app, window, cx| {
+                        app.open_in_viewer(&file_str, window, cx);
+                    });
+                }
+                Some(Ok((None, file))) if this.selected.as_deref() == Some(worktree.as_str()) => {
                     this.open_in_viewer(&file.to_string_lossy(), window, cx);
                 }
                 Some(Ok(_)) => {}

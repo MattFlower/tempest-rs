@@ -224,18 +224,42 @@ pub fn save_progress(paths: &Paths, progress: &ReviewProgress) -> Result<(), Str
     .map_err(|e| format!("Review progress could not be saved: {e}"))
 }
 
-/// Remove an active review's progress file if it exists.
+/// Return `true` only when every directory component from `paths.root()` down
+/// through `change-reviews/running` is a real directory (never a symlink).
+fn running_dir_is_private_no_symlink(paths: &Paths) -> bool {
+    let reviews = reviews_dir(paths);
+    let Ok(reviews_meta) = std::fs::symlink_metadata(&reviews) else {
+        return false;
+    };
+    if !reviews_meta.file_type().is_dir() {
+        return false;
+    }
+    let running = running_dir(paths);
+    let Ok(running_meta) = std::fs::symlink_metadata(&running) else {
+        return false;
+    };
+    running_meta.file_type().is_dir()
+}
+
+/// Remove an active review's progress file if it exists inside a non-symlink
+/// `change-reviews/running` directory.
 pub fn remove_progress(paths: &Paths, id: &str) {
-    if !valid_id(id) {
+    if !valid_id(id) || !running_dir_is_private_no_symlink(paths) {
         return;
     }
-    let _ = std::fs::remove_file(running_dir(paths).join(format!("{id}.json")));
+    let path = running_dir(paths).join(format!("{id}.json"));
+    if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file()) {
+        let _ = std::fs::remove_file(&path);
+    }
 }
 
 /// List currently active (live) reviews, optionally filtered to a single worktree.
 /// Stale progress files whose process has exited or exceeded the timeout are
 /// cleaned up automatically.
 pub fn list_active_reviews(paths: &Paths, worktree: Option<&str>) -> Vec<ReviewProgress> {
+    if !running_dir_is_private_no_symlink(paths) {
+        return Vec::new();
+    }
     let dir = running_dir(paths);
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return Vec::new();
@@ -244,6 +268,10 @@ pub fn list_active_reviews(paths: &Paths, worktree: Option<&str>) -> Vec<ReviewP
     let filter_key = worktree.map(canonical_worktree_key);
     let mut active = Vec::new();
     for entry in entries.flatten() {
+        // Never follow symlinked entries inside `running/`.
+        if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
+            continue;
+        }
         let path = entry.path();
         if path.extension().is_none_or(|ext| ext != "json") {
             continue;
@@ -256,7 +284,11 @@ pub fn list_active_reviews(paths: &Paths, worktree: Option<&str>) -> Vec<ReviewP
         };
         let stale = now.saturating_sub(progress.updated_at_ms) > STALE_AFTER_MS;
         if stale || !pid_alive(progress.pid) {
-            let _ = std::fs::remove_file(&path);
+            if running_dir_is_private_no_symlink(paths)
+                && std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file())
+            {
+                let _ = std::fs::remove_file(&path);
+            }
             continue;
         }
         if let Some(target) = &filter_key {

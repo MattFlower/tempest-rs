@@ -161,6 +161,7 @@ pub struct ChangeReviewView {
     tier_filter: TierFilter,
     preview: Option<FilePreview>,
     loading: bool,
+    refresh_in_flight: bool,
     refresh_gen: u64,
     preview_gen: u64,
     list_scroll: ScrollHandle,
@@ -367,6 +368,7 @@ impl ChangeReviewView {
             tier_filter: TierFilter::Shown,
             preview: None,
             loading: true,
+            refresh_in_flight: false,
             refresh_gen: 0,
             preview_gen: 0,
             list_scroll: ScrollHandle::new(),
@@ -383,7 +385,17 @@ impl ChangeReviewView {
                     })
                     .unwrap_or(POLL_IDLE);
                 cx.background_executor().timer(delay).await;
-                if this.update(cx, |view, cx| view.refresh(cx)).is_err() {
+                if this
+                    .update(cx, |view, cx| {
+                        // Do not start a background poll while an earlier refresh
+                        // is still running, or a slow load could be superseded on
+                        // every tick and never finish.
+                        if !view.refresh_in_flight {
+                            view.refresh(cx);
+                        }
+                    })
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -488,6 +500,7 @@ impl ChangeReviewView {
 
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         self.refresh_gen = self.refresh_gen.wrapping_add(1);
+        self.refresh_in_flight = true;
         let generation = self.refresh_gen;
         let paths = self.paths.clone();
         let mut known_paths: Vec<String> = self
@@ -544,6 +557,7 @@ impl ChangeReviewView {
                 if view.refresh_gen != generation {
                     return;
                 }
+                view.refresh_in_flight = false;
                 let prev_selected = view.selected.clone();
                 let changed = view.loading
                     || view.active != active
@@ -1517,23 +1531,24 @@ impl ChangeReviewView {
             })
             .collect();
 
-        let report_for_md = report.clone();
+        let registered = self.is_registered_worktree(&report.worktree);
         let mut header_actions = div().flex().items_center().gap_1p5().flex_none();
-        header_actions = header_actions.child(
-            Button::new("cr-open-markdown")
-                .debug_selector(|| "cr-open-markdown".to_owned())
-                .ghost()
-                .xsmall()
-                .icon(IconName::BookOpen)
-                .label("Markdown")
-                .tooltip("Open rendered Markdown report in a tab")
-                .on_click(cx.listener(move |_, _, _, cx| {
-                    cx.emit(ChangeReviewViewEvent::OpenMarkdownReport {
-                        report: Box::new(report_for_md.clone()),
-                    });
-                })),
-        );
-        if self.is_registered_worktree(&report.worktree) {
+        if registered {
+            let report_for_md = report.clone();
+            header_actions = header_actions.child(
+                Button::new("cr-open-markdown")
+                    .debug_selector(|| "cr-open-markdown".to_owned())
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::BookOpen)
+                    .label("Markdown")
+                    .tooltip("Open rendered Markdown report in a tab")
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        cx.emit(ChangeReviewViewEvent::OpenMarkdownReport {
+                            report: Box::new(report_for_md.clone()),
+                        });
+                    })),
+            );
             let wt_for_open = report.worktree.clone();
             header_actions = header_actions.child(
                 Button::new("cr-open-worktree")
@@ -1743,16 +1758,26 @@ impl ChangeReviewView {
             .collect();
 
         if filtered.is_empty() {
-            let empty_msg =
-                if fix_count == 0 && ask_count == 0 && self.tier_filter == TierFilter::Shown {
-                    if report.reviewers.iter().any(|r| r.error.is_some()) {
-                        "No findings from the one reviewer that finished."
-                    } else {
-                        "No findings. Nothing here needs fixing before a pull request."
+            let partial = report.reviewers.iter().any(|r| r.error.is_some());
+            let empty_msg = if fix_count == 0
+                && ask_count == 0
+                && self.tier_filter == TierFilter::Shown
+            {
+                match (partial, withheld_count) {
+                    (true, 0) => "No findings from the one reviewer that finished.".to_owned(),
+                    (true, n) => format!(
+                        "No actionable findings from the one reviewer that finished ({n} withheld)."
+                    ),
+                    (false, 0) => {
+                        "No findings. Nothing here needs fixing before a pull request.".to_owned()
                     }
-                } else {
-                    "No findings match this filter."
-                };
+                    (false, n) => format!(
+                        "No actionable findings ({n} withheld). Nothing here needs fixing before a pull request."
+                    ),
+                }
+            } else {
+                "No findings match this filter.".to_owned()
+            };
             body = body.child(
                 div()
                     .py_6()
@@ -2098,9 +2123,13 @@ impl ChangeReviewView {
                         FileSnapshotOrigin::GitCommit(_) => theme::blue(),
                         FileSnapshotOrigin::CurrentWorktree => theme::yellow(),
                         FileSnapshotOrigin::DeletedInReview => theme::red(),
+                        FileSnapshotOrigin::DiffOnly => theme::yellow(),
                     };
                     let note = match preview.mode {
                         PreviewMode::File if ready.truncated => Some("File truncated (large file)"),
+                        PreviewMode::File if ready.diff_truncated && ready.diff_lines.is_none() => {
+                            Some("Review diff truncated (patch omitted)")
+                        }
                         PreviewMode::Diff if ready.diff_truncated => {
                             Some("Diff truncated (snapshot size cap)")
                         }

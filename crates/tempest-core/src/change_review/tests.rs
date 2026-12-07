@@ -648,6 +648,47 @@ fn snapshot_rejects_symlinks_and_binary_git_fallback_and_preserves_deleted_diff(
     assert!(resolved.file_missing);
     assert!(resolved.diff_truncated);
     assert!(resolved.diff.is_some());
+
+    // An uncommitted deletion (file still exists in HEAD!) shows DeletedInReview instead of HEAD.
+    let uncomm_del_snap = snapshot::ReviewSnapshot {
+        review_id: "cr-uncomm-del".to_owned(),
+        worktree: del_report.worktree.clone(),
+        base: del_report.base.clone(),
+        head: del_report.head.clone(),
+        diff_text: "diff --git a/src/lib.rs b/src/lib.rs\ndeleted file mode 100644\n--- a/src/lib.rs\n+++ /dev/null\n@@ -1,1 +0,0 @@\n-line 1\n".to_owned(),
+        diff_truncated: false,
+        files: BTreeMap::new(),
+    };
+    snapshot::save_snapshot(&paths, &uncomm_del_snap).unwrap();
+    let uncomm_report = ReviewReport { id: "cr-uncomm-del".to_owned(), ..del_report.clone() };
+    let resolved = snapshot::load_file_at_review(&paths, &uncomm_report, "src/lib.rs").unwrap();
+    assert_eq!(resolved.origin, snapshot::FileSnapshotOrigin::DeletedInReview);
+    assert!(resolved.file_missing);
+
+    // A modified file without a file body (e.g. archived worktree + over budget) is DiffOnly, not DeletedInReview.
+    let diff_only_snap = snapshot::ReviewSnapshot {
+        review_id: "cr-diff-only".to_owned(),
+        worktree: "/nonexistent/archived-wt".to_owned(),
+        base: "a".to_owned(),
+        head: "b".to_owned(),
+        diff_text: "diff --git a/first.rs b/first.rs\n--- a/first.rs\n+++ b/first.rs\n@@ -1,1 +1,1 @@\n-a\n+b\ndiff --git a/second.rs b/second.rs\n--- a/second.rs\n+++ b/second.rs\n@@ -1,1 +1,1 @@\n-c\n+d\n".to_owned(),
+        diff_truncated: true,
+        files: BTreeMap::new(),
+    };
+    snapshot::save_snapshot(&paths, &diff_only_snap).unwrap();
+    let diff_only_report = ReviewReport {
+        id: "cr-diff-only".to_owned(),
+        worktree: "/nonexistent/archived-wt".to_owned(),
+        ..del_report
+    };
+    let first = snapshot::load_file_at_review(&paths, &diff_only_report, "first.rs").unwrap();
+    assert_eq!(first.origin, snapshot::FileSnapshotOrigin::DiffOnly);
+    // Earlier file in a truncated combined diff is complete -> diff_truncated is false!
+    assert!(!first.diff_truncated);
+    let second = snapshot::load_file_at_review(&paths, &diff_only_report, "second.rs").unwrap();
+    assert_eq!(second.origin, snapshot::FileSnapshotOrigin::DiffOnly);
+    // Last file in a truncated combined diff was cut -> diff_truncated is true!
+    assert!(second.diff_truncated);
 }
 
 #[test]

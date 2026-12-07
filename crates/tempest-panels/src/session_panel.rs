@@ -1073,6 +1073,7 @@ impl SessionPanel {
             if count == 1 { "run" } else { "runs" }
         );
         let wt = latest.worktree.clone();
+        let latest_id = Some(latest.id.clone());
         Some(
             div()
                 .id("panel-change-review-summary")
@@ -1090,7 +1091,7 @@ impl SessionPanel {
                 .on_click(cx.listener(move |_, _, _, cx| {
                     cx.emit(SessionPanelEvent::OpenChangeReviews {
                         worktree_path: wt.clone(),
-                        review_id: None,
+                        review_id: latest_id.clone(),
                     });
                 }))
                 .child(div().pt(px(2.)).flex_none().child(
@@ -1893,6 +1894,6 @@ mod tests {
             .center();
         cx.simulate_click(summary_at, Modifiers::default());
         assert_eq!(opened.borrow().len(), 2);
-        assert_eq!(opened.borrow()[1].1, None);
+        assert_eq!(opened.borrow()[1].1.as_deref(), Some("cr-panel-live"));
     }
 }

@@ -21,6 +21,7 @@ here. `PORTING.md` has the full account of what was carried over and how.
 
 ### Changed
 
+- **The Session panel now has an Instructions section above Changes for linked tickets and plan files.** Linear and GitHub issues linked to a worktree move out of **Changes** into **Instructions** directly above it, alongside links to any plan files written for the session (Claude plans under `~/.claude/plans`, Antigravity plan artifacts, and plan Markdown files edited in the session). Click a plan file to open it in the Markdown viewer, or use its **…** menu to **Open in editor** or **Copy path**.
 - The **Environment** and **Context** sections in the Session panel now start collapsed, and **Context** shows only the percentage of context in use beside its heading until expanded.
 
 ### Removed

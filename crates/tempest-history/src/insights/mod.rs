@@ -57,6 +57,14 @@ pub struct ChangedFile {
     pub last_at: Option<String>,
 }
 
+/// A plan file written for this session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlanFile {
+    pub path: String,
+    pub title: String,
+    pub last_at: Option<String>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ArtifactKind {
     /// Tempest's `show_webpage`, `show_markdown` and `show_mermaid_diagram`.
@@ -178,6 +186,7 @@ pub struct Accumulator {
     pub turns: u32,
     pub tool_calls: u32,
     pub additional_dirs: Vec<String>,
+    pub slugs: Vec<String>,
     pub files: IndexMap<String, ChangedFile>,
     pub artifacts: IndexMap<String, Artifact>,
     pub pull_requests: IndexMap<String, PullRequest>,
@@ -222,6 +231,18 @@ impl Accumulator {
             return;
         }
         self.additional_dirs.push(dir.to_owned());
+    }
+
+    pub fn add_slug(&mut self, slug: &str) {
+        let slug = slug.trim();
+        if slug.is_empty()
+            || slug.contains(['/', '\\', '\0'])
+            || slug.starts_with('.')
+            || self.slugs.iter().any(|existing| existing == slug)
+        {
+            return;
+        }
+        self.slugs.push(slug.to_owned());
     }
 
     /// A tool was called. `input` is its arguments: an object, or text.

@@ -17,6 +17,8 @@ here. `PORTING.md` has the full account of what was carried over and how.
 
 ### Changed
 
+- **⌘-click (Ctrl+click on Linux) now consistently opens links in your default OS browser.** Clicking a link in a terminal, the Session panel (artifacts, linked issues, pull requests, and sources), PR Review, or Claude Cloud Sessions opens it in a Tempest browser tab, while holding ⌘ (Ctrl on Linux) opens it in your system default browser instead. Terminals previously used Option-click (`⌥Click`), and the terminal right-click menu now shows `⌘Click` (`Ctrl+Click` on Linux) beside **Open Link in Default Browser**.
+
 ### Removed
 
 ## [0.40.0] - 2026-12-07

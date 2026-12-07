@@ -17,7 +17,8 @@ use gpui_kit::component::input::{
 use gpui_kit::component::{Disableable as _, Icon, Sizable};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, Context, Entity, Focusable, Hsla, PromptLevel, SharedString, Task, Window, div, px,
+    AnyElement, ClickEvent, Context, Entity, Focusable, Hsla, PromptLevel, SharedString, Task,
+    Window, div, px,
 };
 use tempest_core::pr::checks::{self, CheckLog, safe_http_url};
 use tempest_core::pr::review::{self, Check, CheckState, Detail};
@@ -1208,9 +1209,9 @@ impl PrReviewView {
                     .xsmall()
                     .icon(IconName::ExternalLink)
                     .tooltip("Open on GitHub")
-                    .on_click(cx.listener(move |_, _, _, cx| {
+                    .on_click(cx.listener(move |_, event: &ClickEvent, _, cx| {
                         cx.stop_propagation();
-                        cx.emit(PrReviewEvent::OpenUrl(url.clone()));
+                        cx.emit(Self::open_url_event(url.clone(), event));
                     })),
             );
         }
@@ -1287,9 +1288,9 @@ impl PrReviewView {
                     Some("GitHub"),
                     "Open check on GitHub",
                 )
-                .on_click(
-                    cx.listener(move |_, _, _, cx| cx.emit(PrReviewEvent::OpenUrl(url.clone()))),
-                ),
+                .on_click(cx.listener(move |_, event: &ClickEvent, _, cx| {
+                    cx.emit(Self::open_url_event(url.clone(), event))
+                })),
             );
         }
 

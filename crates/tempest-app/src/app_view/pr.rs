@@ -677,6 +677,7 @@ impl AppView {
                             }
                             this.open_in_browser_tab(&url.clone(), window, cx)
                         }
+                        PrReviewEvent::OpenExternally(url) => cx.open_url(url),
                         PrReviewEvent::ShowWorktree(path) => {
                             let path = path.clone();
                             this.set_pr_review_open(false, window, cx);

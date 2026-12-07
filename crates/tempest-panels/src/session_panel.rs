@@ -771,6 +771,14 @@ impl SessionPanel {
             .into_any_element()
     }
 
+    fn open_url_event(url: String, event: &gpui_kit::ClickEvent) -> SessionPanelEvent {
+        if tempest_ui::keys::command_held(&event.modifiers()) {
+            SessionPanelEvent::OpenExternally(url)
+        } else {
+            SessionPanelEvent::OpenUrl(url)
+        }
+    }
+
     fn render_issue_row(
         &self,
         issue: &tempest_core::issue::LinkedIssue,
@@ -832,11 +840,9 @@ impl SessionPanel {
             .text_size(px(12.))
             .cursor_pointer()
             .hover(|style| style.bg(theme::surface0()))
-            .on_click(
-                cx.listener(move |_, _, _, cx| {
-                    cx.emit(SessionPanelEvent::OpenUrl(open_url.clone()))
-                }),
-            )
+            .on_click(cx.listener(move |_, event: &gpui_kit::ClickEvent, _, cx| {
+                cx.emit(Self::open_url_event(open_url.clone(), event))
+            }))
             .child(div().pt(px(2.)).flex_none().child(
                 Icon::new(IconName::CircleAlert).with_size(px(14.)).text_color(theme::green()),
             ))
@@ -999,9 +1005,9 @@ impl SessionPanel {
             .text_size(px(12.))
             .cursor_pointer()
             .hover(|style| style.bg(theme::surface0()))
-            .on_click(
-                cx.listener(move |_, _, _, cx| cx.emit(SessionPanelEvent::OpenUrl(open.clone()))),
-            )
+            .on_click(cx.listener(move |_, event: &gpui_kit::ClickEvent, _, cx| {
+                cx.emit(Self::open_url_event(open.clone(), event))
+            }))
             .child(
                 div().pt(px(2.)).flex_none().child(
                     Icon::new(IconName::GitPullRequest).with_size(px(14.)).text_color(color),
@@ -1432,11 +1438,7 @@ impl SessionPanel {
                         gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
                     })
                     .on_click(cx.listener(move |_, event: &gpui_kit::ClickEvent, _, cx| {
-                        cx.emit(if tempest_ui::keys::command_held(&event.modifiers()) {
-                            SessionPanelEvent::OpenExternally(address.clone())
-                        } else {
-                            SessionPanelEvent::OpenUrl(address.clone())
-                        })
+                        cx.emit(Self::open_url_event(address.clone(), event))
                     }));
             } else {
                 row = row.text_color(theme::overlay());
@@ -1460,8 +1462,8 @@ impl SessionPanel {
                     // The same search, in a browser tab.
                     let url = tempest_core::url_utils::search_url(&source.target);
                     row.cursor_pointer()
-                        .on_click(cx.listener(move |_, _, _, cx| {
-                            cx.emit(SessionPanelEvent::OpenUrl(url.clone()))
+                        .on_click(cx.listener(move |_, event: &gpui_kit::ClickEvent, _, cx| {
+                            cx.emit(Self::open_url_event(url.clone(), event))
                         }))
                         .child(div().flex_none().text_color(theme::overlay()).child("search"))
                         .child(div().flex_1().truncate().child(source.target.clone()))
@@ -1470,8 +1472,8 @@ impl SessionPanel {
                     let (host, rest) = url_label(&source.target);
                     let url = source.target.clone();
                     row.cursor_pointer()
-                        .on_click(cx.listener(move |_, _, _, cx| {
-                            cx.emit(SessionPanelEvent::OpenUrl(url.clone()))
+                        .on_click(cx.listener(move |_, event: &gpui_kit::ClickEvent, _, cx| {
+                            cx.emit(Self::open_url_event(url.clone(), event))
                         }))
                         .child(div().flex_none().max_w(px(140.)).truncate().child(host))
                         .child(
@@ -1509,8 +1511,8 @@ impl SessionPanel {
             body = body.child(
                 Self::row(format!("browser-source-{index}"))
                     .cursor_pointer()
-                    .on_click(cx.listener(move |_, _, _, cx| {
-                        cx.emit(SessionPanelEvent::OpenUrl(url.clone()))
+                    .on_click(cx.listener(move |_, event: &gpui_kit::ClickEvent, _, cx| {
+                        cx.emit(Self::open_url_event(url.clone(), event))
                     }))
                     .child(div().flex_none().max_w(px(140.)).truncate().child(host))
                     .child(
@@ -1703,10 +1705,12 @@ mod tests {
         let opened = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let seen = opened.clone();
         cx.update(|_, cx| {
-            cx.subscribe(&panel, move |_, event: &SessionPanelEvent, _| {
-                if let SessionPanelEvent::OpenUrl(url) = event {
-                    seen.borrow_mut().push(url.clone())
+            cx.subscribe(&panel, move |_, event: &SessionPanelEvent, _| match event {
+                SessionPanelEvent::OpenUrl(url) => seen.borrow_mut().push(("tab", url.clone())),
+                SessionPanelEvent::OpenExternally(url) => {
+                    seen.borrow_mut().push(("system", url.clone()))
                 }
+                _ => {}
             })
             .detach();
         });
@@ -1725,12 +1729,32 @@ mod tests {
         assert_eq!(
             *opened.borrow(),
             [
-                "https://www.google.com/search?q=gpui%20list%20%26%20scroll",
-                "https://bun.sh/docs",
-                linked_issue.url.as_str(),
-                "https://github.com/o/r/pull/14"
+                ("tab", "https://www.google.com/search?q=gpui%20list%20%26%20scroll".to_owned()),
+                ("tab", "https://bun.sh/docs".to_owned()),
+                ("tab", linked_issue.url.clone()),
+                ("tab", "https://github.com/o/r/pull/14".to_owned()),
             ]
         );
+        opened.borrow_mut().clear();
+
+        // Command-click opens any of them in the default OS browser; Option-click stays in-app.
+        for name in ["source-0", "browser-source-0", "panel-linked-issue", "pr-row-1"] {
+            let at = cx.debug_bounds(name).unwrap_or_else(|| panic!("{name} is drawn")).center();
+            cx.simulate_click(at, Modifiers::command());
+        }
+        assert_eq!(
+            *opened.borrow(),
+            [
+                ("system", "https://www.google.com/search?q=gpui%20list%20%26%20scroll".to_owned()),
+                ("system", "https://bun.sh/docs".to_owned()),
+                ("system", linked_issue.url.clone()),
+                ("system", "https://github.com/o/r/pull/14".to_owned()),
+            ]
+        );
+        opened.borrow_mut().clear();
+        let issue_at = cx.debug_bounds("panel-linked-issue").expect("issue row is drawn").center();
+        cx.simulate_click(issue_at, Modifiers::alt());
+        assert_eq!(*opened.borrow(), [("tab", linked_issue.url.clone())]);
 
         // Folded away, neither kind of source is drawn; the count stays.
         panel.update(cx, |panel, cx| {
@@ -1895,7 +1919,11 @@ mod tests {
         let at = cx.debug_bounds("artifact-0").expect("artifact row is drawn").center();
         cx.simulate_click(at, Modifiers::default());
         cx.simulate_click(at, Modifiers::command());
-        assert_eq!(*opened.borrow(), [("tab", url.to_owned()), ("system", url.to_owned())]);
+        cx.simulate_click(at, Modifiers::alt());
+        assert_eq!(
+            *opened.borrow(),
+            [("tab", url.to_owned()), ("system", url.to_owned()), ("tab", url.to_owned())]
+        );
     }
 
     #[gpui_kit::test]

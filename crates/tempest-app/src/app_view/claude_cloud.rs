@@ -248,6 +248,7 @@ impl AppView {
                     this.close_claude_cloud(window, cx);
                     this.open_in_browser_tab(url, window, cx);
                 }
+                ClaudeCloudEvent::OpenExternally(url) => cx.open_url(url),
                 ClaudeCloudEvent::Teleport { session_id, title, repo_url, branch } => {
                     this.teleport_cloud_session(
                         session_id.clone(),

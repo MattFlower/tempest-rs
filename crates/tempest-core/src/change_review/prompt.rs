@@ -307,7 +307,10 @@ const CHECK: &str = r#"Two things go wrong when findings are fixed unread. A fix
 
 1. `holds`: does the code in the worktree do what the finding says, for the input or state it describes? `yes`, `no`, or `unsure`. Trace it; do not take the finding's word.
 
-2. `cause`: `change` if the problem exists because of what this change added or altered (including a requirement of the request above that the change fails to meet). `before` if the code behaved the same way before the change and the request does not ask for it to be dealt with.
+2. `cause`: where the problem comes from. One of:
+   - `change`: the code that is wrong is code this change added or altered (this includes a requirement of the request above that the change fails to meet).
+   - `new_path`: the code that is wrong is older than the change and the change did not alter it, but the change adds a new way to reach it (a command, an endpoint, a tool, a field, a call site), and the problem happens on that new path. Fixing it would mean changing the older code.
+   - `before`: the same input reached the same result by a path that existed before the change, and the request does not ask for it to be dealt with.
 
 3. `intent`: look for a statement that the current behaviour is deliberate. Look at comments at and around the code, the tests that pin the behaviour, the repository's docs and rules (CLAUDE.md, AGENTS.md, README, docs/), and the request above. Then one of:
    - `stated`: something written says this behaviour is intended, accepted, or out of scope. Quote it exactly in `quote` and give its `source` as file:line (or `request`). A test counts only if it asserts the very behaviour the finding objects to.
@@ -315,7 +318,7 @@ const CHECK: &str = r#"Two things go wrong when findings are fixed unread. A fix
    - `required_otherwise`: something written says the behaviour should be what the finding wants. Quote it.
    Your own view that the behaviour is reasonable or harmless is not a stated intent. Without a quote, answer `none`.
 
-Then `hand_off`: `fix` only when holds is `yes`, cause is `change`, and intent is `none` or `required_otherwise`. `ask` when holds is `yes`, cause is `change` and intent is `stated`: the author should decide, and the quote is the reason. `drop` otherwise.
+Then `hand_off`: `fix` only when holds is `yes`, cause is `change`, and intent is `none` or `required_otherwise`. `ask` when holds is `yes` and either cause is `change` with intent `stated` (the quote is the reason) or cause is `new_path` (whether to change older code is the author's decision). `drop` otherwise.
 "#;
 
 const CHECK_OUTPUT: &str = r#"Reply with one JSON object and nothing else, with one entry for each finding, named by its key:

@@ -441,6 +441,14 @@ fn placed(check: &Check) -> Option<(Tier, Option<WithheldAs>, String)> {
             "it holds and this change caused it, but something written says the behaviour is meant"
                 .to_owned(),
         )),
+        // Fixing it means changing code the change did not write: the
+        // author decides whether the change should grow.
+        (Holds::Yes, Cause::NewPath) => Some((
+            Tier::Ask,
+            None,
+            "it holds, but the code that is wrong is older than this change, which adds a new way to reach it"
+                .to_owned(),
+        )),
         (Holds::Yes, Cause::Change) if check.reading == Reading::Open => Some((
             Tier::Ask,
             None,
@@ -709,12 +717,13 @@ mod tests {
         let scope = scope(dir.path());
         let mut sources = Sources::new(&scope);
         let major = || finding(Consequence::WrongResult, Trigger::NormalUse);
-        let a: Vec<Assessed> = ["meant", "older", "wrong", "real", "wanted", "half", "silent"]
-            .into_iter()
-            .map(|title| {
-                assess(&mut sources, RawFinding { title: title.to_owned(), ..major() }, 0, true)
-            })
-            .collect();
+        let a: Vec<Assessed> =
+            ["meant", "older", "wrong", "real", "wanted", "half", "silent", "route"]
+                .into_iter()
+                .map(|title| {
+                    assess(&mut sources, RawFinding { title: title.to_owned(), ..major() }, 0, true)
+                })
+                .collect();
         let mut report = decide(&a, &[], &[], &names());
         let id = |title: &str| report.iter().find(|f| f.title == title).unwrap().id.clone();
         let checks = HashMap::from([
@@ -723,6 +732,7 @@ mod tests {
             (id("wrong"), check(Holds::No, Cause::Change, Intent::None)),
             (id("real"), check(Holds::Yes, Cause::Change, Intent::None)),
             (id("wanted"), check(Holds::Yes, Cause::Change, Intent::RequiredOtherwise)),
+            (id("route"), check(Holds::Yes, Cause::NewPath, Intent::None)),
             // An answer that does not say what caused it is no answer.
             (id("half"), check(Holds::Yes, Cause::Unclear, Intent::None)),
         ]);
@@ -739,15 +749,17 @@ mod tests {
                 ("half", Tier::Fix, None, false),
                 ("silent", Tier::Fix, None, false),
                 ("meant", Tier::Ask, None, true),
+                ("route", Tier::Ask, None, true),
                 ("older", Tier::Withheld, Some(WithheldAs::PreExisting), true),
                 ("wrong", Tier::Withheld, Some(WithheldAs::Unconfirmed), true),
             ]
         );
         // Numbered in the order shown.
         let ids: Vec<&str> = report.iter().map(|f| f.id.as_str()).collect();
-        assert_eq!(ids, ["F1", "F2", "F3", "F4", "F5", "F6", "F7"]);
+        assert_eq!(ids, ["F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8"]);
+        assert!(report[5].why.contains("older than this change"), "{}", report[5].why);
         assert!(report[4].why.contains("something written"), "{}", report[4].why);
-        assert!(report[5].why.contains("before the change"), "{}", report[5].why);
+        assert!(report[6].why.contains("before the change"), "{}", report[6].why);
     }
 
     #[test]

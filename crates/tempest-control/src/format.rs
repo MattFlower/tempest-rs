@@ -456,7 +456,9 @@ fn review_finding(lines: &mut Vec<String>, finding: &Finding) {
     lines.push(format!("     {}", page::found_by(finding, &by)));
     if let Some(check) = finding.check.as_ref().filter(|_| finding.tier == Tier::Ask) {
         let quote = page::asked_about(check).0.split_whitespace().collect::<Vec<_>>().join(" ");
-        lines.push(format!("     \"{quote}\""));
+        if !quote.is_empty() {
+            lines.push(format!("     \"{quote}\""));
+        }
         lines.push(format!("     {}", page::written_at(check)));
     }
 }

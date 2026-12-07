@@ -41,8 +41,15 @@ exists to stop that reaching the author:
     nothing. The quotation is looked up where the checker says it is
     (`Sources::has_quote`) and the report says when it was not found; that
     informs, it does not move the finding.
+    The third way in: the code that is wrong is **older than the change, and
+    the change adds a new way to reach it** (`Cause::NewPath`: a new command
+    that feeds an old unredacted sink). Whether that is the change's defect
+    is a policy, not a fact: the cases' own review counts it as one, and
+    independent judges called the same shape pre-existing. Fixing it means
+    changing code the change did not write, so the owner decides.
   - **Withheld**: does not hold or could not be confirmed (`unconfirmed`), or
-    the code behaved that way before (`pre_existing`).
+    the same input reached the same result by a path that existed before
+    (`pre_existing`).
 - **The checker can withhold only on something written.** Its opinion that a
   behaviour is reasonable is not an intent, and the prompt says so. Measured,
   that is what kept it from dropping real defects.
@@ -246,6 +253,19 @@ question (does the program do something wrong or is only a message affected;
 does it need a rare condition) was **rejected on the numbers**: "rare"
 removed 28 genuine findings for 19 judgement calls, "diagnostic only" 14 for
 10. Do not add a likelihood or cost question to the check.
+
+**With the focused pass built in** (fresh runs, 247 checked findings
+judged): findings matching 13 of the 16 required defects reached the check,
+against 5 without the pass; Fix was 116 findings, 66% genuine; Ask first 80.
+Three required defects were withheld as "behaved so before": each a new
+route to an old weakness. Telling the checker to count a new route as the
+change's brought two back but let 4 of the 5 truly older findings into Fix,
+so it was not kept. The three-way cause question now built in, replayed over
+the same findings, lets nothing older into Fix, moves 16 findings to Ask
+first (4 genuine, two of them required defects; 9 judgement calls; 2 older),
+and leaves Fix at 100 findings, 71% genuine. Two of the three withheld
+required defects stay withheld: other, older paths already emit the same
+text, and the checker holds to that.
 
 The full account is in the research repository (`agentic-dev-research`,
 `research/change-review-measurement`). Not measured yet: the check as built

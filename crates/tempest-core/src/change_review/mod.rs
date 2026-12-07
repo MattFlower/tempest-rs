@@ -145,8 +145,11 @@ lenient_enum! {
 
 lenient_enum! {
     /// Whether the change brought the problem, by the checker's reading.
+    /// `new_path`: the code that is wrong is older, and the change adds a
+    /// new way to reach it.
     pub enum Cause {
         Change => "change",
+        NewPath => "new_path" | "new path",
         Before => "before" | "pre_existing",
         Unclear => "unclear",
     }

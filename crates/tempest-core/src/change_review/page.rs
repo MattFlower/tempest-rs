@@ -5,7 +5,7 @@
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
-use super::{Check, Finding, Intent, REVIEWS_DIR, ReviewReport, Tier, reviews_dir};
+use super::{Cause, Check, Finding, Intent, REVIEWS_DIR, ReviewReport, Tier, reviews_dir};
 use crate::config::{Paths, write_atomic_private_under};
 
 /// Reviewers' words on one line, with nothing in them read as markup.
@@ -51,7 +51,10 @@ fn finding(page: &mut String, finding: &Finding) {
     let _ = writeln!(page, "{}\n", inline(&found_by(finding, &by)));
     if let Some(check) = finding.check.as_ref().filter(|_| finding.tier == Tier::Ask) {
         let (quote, _) = asked_about(check);
-        let _ = writeln!(page, "> {}\n\n{}\n", inline(quote), inline(&written_at(check)));
+        if !quote.is_empty() {
+            let _ = writeln!(page, "> {}\n", inline(quote));
+        }
+        let _ = writeln!(page, "{}\n", inline(&written_at(check)));
     }
 }
 
@@ -80,7 +83,10 @@ pub fn asked_about(check: &Check) -> (&str, bool) {
 /// Where what the checker quotes is written, and whether it was found
 /// there; for an open reading, the reading under which the code is right.
 pub fn written_at(check: &Check) -> String {
-    let (_, open) = asked_about(check);
+    let (quote, open) = asked_about(check);
+    if quote.is_empty() && check.cause == Cause::NewPath {
+        return "The code that is wrong is older than this change, which adds a new way to reach it. Fixing it means changing code the change did not write.".to_owned();
+    }
     let (source, found) = if open {
         (check.passage_source.trim(), check.passage_found)
     } else {
@@ -112,7 +118,7 @@ pub fn reviewers_line(report: &ReviewReport, reviewers: &[String]) -> String {
 
 /// What the two lists are, as both the page and the command line say it.
 pub const FIX: &str = "Each of these holds, comes from this change, and nothing written says the behaviour is meant. Fix what each describes and no more.";
-pub const ASK: &str = "Each of these holds and comes from this change, but something written says the behaviour is meant, or it is a defect only under one reading of what was asked for. Whether to change it is the author's decision, not one to make while fixing.";
+pub const ASK: &str = "Each of these holds, but something written says the behaviour is meant, or it is a defect only under one reading of what was asked for, or the code that is wrong is older than this change, which only adds a new way to reach it. Whether to change it is the author's decision, not one to make while fixing.";
 
 /// The report as Markdown. What it withheld is counted, not listed.
 pub fn report_markdown(report: &ReviewReport) -> String {

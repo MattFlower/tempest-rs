@@ -714,6 +714,63 @@ impl AppView {
                                 core.save_config(cx);
                             });
                         }
+                        PrReviewEvent::TogglePrMonitor {
+                            worktree,
+                            owner,
+                            repo,
+                            number,
+                            url,
+                            enable,
+                        } => {
+                            let (worktree, owner, repo, number, url, enable) = (
+                                worktree.clone(),
+                                owner.clone(),
+                                repo.clone(),
+                                *number,
+                                url.clone(),
+                                *enable,
+                            );
+                            this.core.update(cx, |core, cx| {
+                                if enable {
+                                    core.start_pr_monitor(
+                                        tempest_core::pr::monitor::PrMonitorConfig {
+                                            worktree_path: worktree,
+                                            pr_number: number,
+                                            pr_url: url,
+                                            owner,
+                                            repo,
+                                        },
+                                        cx,
+                                    );
+                                } else {
+                                    core.stop_pr_monitor(&worktree, cx);
+                                }
+                            });
+                        }
+                        PrReviewEvent::PollPrMonitorNow { worktree } => {
+                            let worktree = worktree.clone();
+                            this.core.update(cx, |core, cx| {
+                                core.poll_pr_monitor_now(&worktree, cx);
+                            });
+                        }
+                        PrReviewEvent::ApprovePrDraft { draft_id } => {
+                            let draft_id = draft_id.clone();
+                            this.core.update(cx, |core, cx| {
+                                core.approve_pr_monitor_draft(draft_id, cx);
+                            });
+                        }
+                        PrReviewEvent::UpdatePrDraftText { draft_id, text } => {
+                            let (draft_id, text) = (draft_id.clone(), text.clone());
+                            this.core.update(cx, |core, cx| {
+                                core.update_pr_monitor_draft_text(draft_id, text, cx);
+                            });
+                        }
+                        PrReviewEvent::DismissPrDraft { draft_id, abandon } => {
+                            let (draft_id, abandon) = (draft_id.clone(), *abandon);
+                            this.core.update(cx, |core, cx| {
+                                core.dismiss_pr_monitor_draft(draft_id, abandon, cx);
+                            });
+                        }
                     }
                 })
                 .detach();
@@ -796,6 +853,26 @@ impl AppView {
                 unconfirmed_launches,
                 cx,
             );
+        });
+        self.sync_pr_review_monitor_context(cx);
+    }
+
+    /// Push the current process-wide PR review-comment monitor state into the
+    /// open PR Review view (if any).
+    pub(super) fn sync_pr_review_monitor_context(&mut self, cx: &mut Context<Self>) {
+        let Some(view) = self.pr_review.clone() else {
+            return;
+        };
+        let (worktree, pr_number) = {
+            let v = view.read(cx);
+            (v.local_worktree_path(), v.selected_pr_number())
+        };
+        let monitor_ctx = match (worktree.as_deref(), pr_number) {
+            (Some(wt), Some(num)) => Some(self.core.read(cx).pr_monitor_context_for(wt, num)),
+            _ => None,
+        };
+        view.update(cx, |view, cx| {
+            view.sync_monitor_context(monitor_ctx, cx);
         });
     }
 

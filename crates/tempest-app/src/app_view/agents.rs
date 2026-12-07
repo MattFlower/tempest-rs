@@ -1566,6 +1566,8 @@ impl AppCore {
                 .or_else(|| launch_override.as_ref().and_then(|o| o.prompt.clone())),
             model: launch_override.as_ref().and_then(|o| o.model.clone()),
             effort: launch_override.as_ref().and_then(|o| o.effort.clone()),
+            with_channel: tab_kind == PaneTabKind::Claude
+                && self.pr_monitor.store.is_monitoring(worktree_path),
             ..Default::default()
         };
         let tab_id = tab.id.clone();

@@ -47,7 +47,7 @@ pub struct WorktreeDefaults {
 pub enum ClaudeCloudEvent {
     /// Open `https://claude.ai/code/<id>` or a clicked web link in a Tempest browser tab.
     OpenInBrowser(String),
-    /// Open a clicked web link in the system default browser (`⌥Click`).
+    /// Open `https://claude.ai/code/<id>` or a clicked web link in the system default browser (⌘-click).
     OpenExternally(String),
     /// Open a file link or file path clicked in a cloud session transcript.
     OpenFile { file: FileRef, repo_url: Option<String>, builtin_only: bool },
@@ -1724,8 +1724,12 @@ impl ClaudeCloudView {
                     .ghost()
                     .icon(IconName::Globe)
                     .label("Open in Browser")
-                    .on_click(cx.listener(move |_, _, _, cx| {
-                        cx.emit(ClaudeCloudEvent::OpenInBrowser(url.clone()));
+                    .on_click(cx.listener(move |_, event: &gpui_kit::ClickEvent, _, cx| {
+                        if tempest_ui::keys::command_held(&event.modifiers()) {
+                            cx.emit(ClaudeCloudEvent::OpenExternally(url.clone()));
+                        } else {
+                            cx.emit(ClaudeCloudEvent::OpenInBrowser(url.clone()));
+                        }
                     })),
             );
         }
@@ -2138,19 +2142,19 @@ fn emit_cloud_chat_link(
     view: &gpui_kit::WeakEntity<ClaudeCloudView>,
     link: ChatLink,
     repo_url: Option<String>,
-    builtin_only: bool,
+    modifiers: gpui_kit::Modifiers,
     cx: &mut gpui_kit::App,
 ) {
     let _ = view.update(cx, |_, cx| match link {
         ChatLink::Web(url) => {
-            if builtin_only {
+            if tempest_ui::keys::command_held(&modifiers) {
                 cx.emit(ClaudeCloudEvent::OpenExternally(url));
             } else {
                 cx.emit(ClaudeCloudEvent::OpenInBrowser(url));
             }
         }
         ChatLink::File(file) => {
-            cx.emit(ClaudeCloudEvent::OpenFile { file, repo_url, builtin_only });
+            cx.emit(ClaudeCloudEvent::OpenFile { file, repo_url, builtin_only: modifiers.alt });
         }
     });
 }
@@ -2210,7 +2214,7 @@ fn render_event_card(
         .selectable(true)
         .on_link_click(move |url, click, _, cx| {
             if let Some(link) = parse_markdown_link(url.as_ref()) {
-                emit_cloud_chat_link(&view, link, repo_url.clone(), click.modifiers().alt, cx);
+                emit_cloud_chat_link(&view, link, repo_url.clone(), click.modifiers(), cx);
             }
         })
         .into_any_element()
@@ -2219,8 +2223,8 @@ fn render_event_card(
             SharedString::from(format!("cloud-event-txt-{idx}")),
             event.text.clone(),
             Vec::new(),
-            move |link, builtin_only, _, cx| {
-                emit_cloud_chat_link(&view, link, repo_url.clone(), builtin_only, cx);
+            move |link, modifiers, _, cx| {
+                emit_cloud_chat_link(&view, link, repo_url.clone(), modifiers, cx);
             },
         )
     };

@@ -18,9 +18,9 @@ use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMen
 use gpui_kit::component::{Disableable as _, Icon, Selectable as _, Sizable};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, AnyWindowHandle, App, Context, Entity, EventEmitter, FocusHandle, Focusable, Hsla,
-    KeyDownEvent, ListAlignment, ListOffset, ListState, MouseButton, PromptLevel, ScrollHandle,
-    SharedString, WeakEntity, Window, div, list, point, px,
+    AnyElement, AnyWindowHandle, App, ClickEvent, Context, Entity, EventEmitter, FocusHandle,
+    Focusable, Hsla, KeyDownEvent, ListAlignment, ListOffset, ListState, MouseButton, PromptLevel,
+    ScrollHandle, SharedString, WeakEntity, Window, div, list, point, px,
 };
 use tempest_core::attention::elapsed;
 use tempest_core::config::{AppConfig, Paths};
@@ -82,8 +82,10 @@ const TOAST_TIME: Duration = Duration::from_secs(4);
 const MIN_DWELL: Duration = Duration::from_millis(500);
 
 pub enum PrReviewEvent {
-    /// Open this address in a browser.
+    /// Open this address in a Tempest browser tab.
     OpenUrl(String),
+    /// Open this address in the system default browser (⌘-click).
+    OpenExternally(String),
     /// Go to the worktree that has the pull request checked out.
     ShowWorktree(String),
     /// Make a worktree for reviewing a pull request of this repository.
@@ -545,6 +547,15 @@ enum ClearWhenDone {
 }
 
 impl PrReviewView {
+    fn open_url_event(url: &str, event: &ClickEvent) -> Option<PrReviewEvent> {
+        let safe = safe_http_url(url)?.to_owned();
+        Some(if tempest_ui::keys::command_held(&event.modifiers()) {
+            PrReviewEvent::OpenExternally(safe)
+        } else {
+            PrReviewEvent::OpenUrl(safe)
+        })
+    }
+
     pub fn new(
         tools: Tools,
         repos: Vec<LocalRepo>,
@@ -4231,9 +4242,11 @@ impl PrReviewView {
                             .xsmall()
                             .icon(IconName::ExternalLink)
                             .tooltip("Open on GitHub")
-                            .on_click(cx.listener(move |_, _, _, cx| {
+                            .on_click(cx.listener(move |_, event: &ClickEvent, _, cx| {
                                 cx.stop_propagation();
-                                cx.emit(PrReviewEvent::OpenUrl(url.clone()));
+                                if let Some(ev) = Self::open_url_event(&url, event) {
+                                    cx.emit(ev);
+                                }
                             })),
                     );
                 }
@@ -6173,11 +6186,11 @@ impl PrReviewView {
             )
             .child(
                 chrome::tool_button("review-open", IconName::ExternalLink, None, "Open in browser")
-                    .on_click(
-                        cx.listener(move |_, _, _, cx| {
-                            cx.emit(PrReviewEvent::OpenUrl(url.clone()))
-                        }),
-                    ),
+                    .on_click(cx.listener(move |_, event: &ClickEvent, _, cx| {
+                        if let Some(ev) = Self::open_url_event(&url, event) {
+                            cx.emit(ev);
+                        }
+                    })),
             )
             .children(self.render_merge_button(detail, cx))
             .when(open, |row| {

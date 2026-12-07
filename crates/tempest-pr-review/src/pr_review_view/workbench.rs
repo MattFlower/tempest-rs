@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, App, Context, SharedString, Task, Window, div, px};
+use gpui_kit::{AnyElement, App, Context, ScrollHandle, SharedString, Task, Window, div, px};
 use tempest_core::config::{PathResolver, Paths};
 use tempest_core::diff::{Row, RowKind};
 use tempest_core::pr::blast_radius::{self, PrBlastRadius};
@@ -36,8 +36,8 @@ use tempest_core::types::PaneTabKind;
 
 use super::{InlineComposer, Page, PrRef, PrReviewEvent, PrReviewView, PreparedDiff};
 use crate::pr_review_guide::{
-    self as guide_ui, BriefCallbacks, BriefDepth, InlineDiagram, NoteCallbacks, PostPassCallbacks,
-    PostPassTab, QuizProgress,
+    self as guide_ui, BriefCallbacks, BriefDepth, DiagramViewState, DiagramZoom, InlineDiagram,
+    NoteCallbacks, PostPassCallbacks, PostPassTab, QuizProgress,
 };
 use crate::pr_review_panels::{self as panels, AskCallbacks, AskStatus, AskTarget, BlastCallbacks};
 use tempest_ui::mermaid_render;
@@ -128,6 +128,8 @@ pub(super) struct Workbench {
     /// `(hash(mermaid), is_light)` key for the current `diagram_render`.
     pub diagram_key: Option<(u64, bool)>,
     pub diagram_expanded: bool,
+    pub diagram_zoom: DiagramZoom,
+    pub diagram_scroll: ScrollHandle,
     pub diagram_request: u64,
     pub diagram_task: Option<Task<()>>,
     /// Background pre-build state (survives switching between PRs).
@@ -176,6 +178,8 @@ impl Default for Workbench {
             diagram_render: InlineDiagram::Loading,
             diagram_key: None,
             diagram_expanded: false,
+            diagram_zoom: DiagramZoom::default(),
+            diagram_scroll: ScrollHandle::new(),
             diagram_request: 0,
             diagram_task: None,
             prebuild_running: false,
@@ -856,6 +860,9 @@ impl PrReviewView {
             self.workbench.diagram_key = None;
             self.workbench.diagram_task = None;
             self.workbench.diagram_render = InlineDiagram::Loading;
+            self.workbench.diagram_zoom = DiagramZoom::default();
+            self.workbench.diagram_expanded = false;
+            self.workbench.diagram_scroll = ScrollHandle::new();
             return;
         };
         let is_light = theme::is_light();
@@ -865,7 +872,13 @@ impl PrReviewView {
         if self.workbench.diagram_key == Some(key) {
             return;
         }
+        let mermaid_changed = self.workbench.diagram_key.is_some_and(|(h, _)| h != key.0);
         self.workbench.diagram_key = Some(key);
+        if mermaid_changed {
+            self.workbench.diagram_zoom = DiagramZoom::default();
+            self.workbench.diagram_expanded = false;
+            self.workbench.diagram_scroll = ScrollHandle::new();
+        }
         self.workbench.diagram_render = InlineDiagram::Loading;
         self.workbench.diagram_request += 1;
         let request = self.workbench.diagram_request;
@@ -2123,6 +2136,15 @@ impl PrReviewView {
                             });
                         }
                     }),
+                    on_set_diagram_zoom: Rc::new({
+                        let view = view.clone();
+                        move |zoom, _, cx: &mut App| {
+                            let _ = view.update(cx, |this, cx| {
+                                this.workbench.diagram_zoom = zoom;
+                                cx.notify();
+                            });
+                        }
+                    }),
                     on_open_diagram: Rc::new(move |title, diagram, _, cx: &mut App| {
                         let _ = view.update(cx, |_, cx| {
                             cx.emit(PrReviewEvent::OpenMermaid { title, diagram })
@@ -2137,8 +2159,12 @@ impl PrReviewView {
                     &self.current_head_oid(),
                     self.workbench.brief_depth,
                     mostly_familiar,
-                    &self.workbench.diagram_render,
-                    self.workbench.diagram_expanded,
+                    DiagramViewState {
+                        render: &self.workbench.diagram_render,
+                        expanded: self.workbench.diagram_expanded,
+                        zoom: self.workbench.diagram_zoom,
+                        scroll: &self.workbench.diagram_scroll,
+                    },
                     &callbacks,
                 ))
             }

@@ -67,8 +67,14 @@ type MarkdownCache = Rc<RefCell<HashMap<usize, Entity<HighlightedMarkdown>>>>;
 pub enum HistoryViewEvent {
     /// Continue a session in a new tab: the agent, and what it resumes from.
     Resume(ProviderId, String),
-    /// Open a web URL or file link/path clicked in a chat message.
-    OpenLink { link: ChatLink, session_cwd: Option<String>, builtin_only: bool },
+    /// Open a web URL (`open_externally` on ⌘-click) or file link/path
+    /// (`builtin_only` on ⌥-click) clicked in a chat message.
+    OpenLink {
+        link: ChatLink,
+        session_cwd: Option<String>,
+        open_externally: bool,
+        builtin_only: bool,
+    },
 }
 
 const PROVIDERS: [(ProviderId, &str); 4] = [
@@ -913,10 +919,17 @@ fn highlighted_markdown(
     let cwd = session_cwd.map(str::to_owned);
     TextView::new(&state).selectable(true).on_link_click(move |url, event, _, cx| {
         if let Some(link) = parse_markdown_link(url.as_ref()) {
-            let builtin_only = event.modifiers().alt;
+            let mods = event.modifiers();
+            let open_externally = crate::keys::command_held(&mods);
+            let builtin_only = mods.alt;
             let cwd = cwd.clone();
             let _ = view.update(cx, |_, cx| {
-                cx.emit(HistoryViewEvent::OpenLink { link, session_cwd: cwd, builtin_only });
+                cx.emit(HistoryViewEvent::OpenLink {
+                    link,
+                    session_cwd: cwd,
+                    open_externally,
+                    builtin_only,
+                });
             });
         }
     })
@@ -1185,12 +1198,15 @@ fn message_row(
                             SharedString::from(format!("history-user-msg-{index}")),
                             text,
                             search_highlights,
-                            move |link, builtin_only, _, cx| {
+                            move |link, modifiers, _, cx| {
+                                let open_externally = crate::keys::command_held(&modifiers);
+                                let builtin_only = modifiers.alt;
                                 let cwd = cwd.clone();
                                 let _ = click_view.update(cx, |_, cx| {
                                     cx.emit(HistoryViewEvent::OpenLink {
                                         link,
                                         session_cwd: cwd,
+                                        open_externally,
                                         builtin_only,
                                     });
                                 });

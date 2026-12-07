@@ -187,7 +187,7 @@ pub fn encode_markdown_file_dest(file: &FileRef) -> String {
     for b in file.path.bytes() {
         match b {
             b' ' | b'\t' | b'(' | b')' | b'<' | b'>' | b'"' | b'\'' | b'\\' | b'[' | b']'
-            | b'#' | b'%' => {
+            | b'#' | b'?' | b'%' => {
                 out.push_str(&format!("%{b:02X}"));
             }
             _ => out.push(b as char),
@@ -219,8 +219,19 @@ pub fn resolve_local_file(
 
     let mut check_path = |candidate: PathBuf| -> Option<String> {
         let normalized = normalize_lexical_path(&candidate);
+        let normalized_str = normalized.to_string_lossy();
+        if is_device_path(&normalized_str) {
+            return None;
+        }
         match std::fs::metadata(&normalized) {
-            Ok(meta) if meta.is_file() => Some(normalized.to_string_lossy().into_owned()),
+            Ok(meta) if meta.is_file() => {
+                if let Ok(canon) = std::fs::canonicalize(&normalized)
+                    && is_device_path(&canon.to_string_lossy())
+                {
+                    return None;
+                }
+                Some(normalized_str.into_owned())
+            }
             Ok(meta) if meta.is_dir() => {
                 if saw_directory.is_none() {
                     saw_directory = Some(normalized);
@@ -1169,6 +1180,7 @@ fn parse_explicit_file_target(raw: &str) -> Option<FileRef> {
     if clean.is_empty()
         || clean == "/"
         || clean.contains("://")
+        || has_non_file_uri_scheme(clean)
         || is_device_path(clean)
         || !clean.chars().any(|c| c.is_alphanumeric())
     {
@@ -1415,18 +1427,12 @@ fn has_control_chars(s: &str) -> bool {
     s.chars().any(char::is_control)
 }
 
-fn is_device_path(path: &str) -> bool {
-    matches!(
-        path,
-        "/dev/null"
-            | "/dev/tty"
-            | "/dev/stdin"
-            | "/dev/stdout"
-            | "/dev/stderr"
-            | "/dev/zero"
-            | "/dev/random"
-            | "/dev/urandom"
-    ) || path.starts_with("/dev/fd/")
+pub fn is_device_path(path: &str) -> bool {
+    if !path.starts_with('/') {
+        return false;
+    }
+    let norm = normalize_posix_path(path);
+    norm == "/dev" || norm.starts_with("/dev/") || norm == "/proc" || norm.starts_with("/proc/")
 }
 
 fn is_plausible_plain_file_path(
@@ -1884,7 +1890,7 @@ fn normalize_lexical_path(path: &Path) -> PathBuf {
     out
 }
 
-fn normalize_posix_path(path: &str) -> String {
+pub fn normalize_posix_path(path: &str) -> String {
     let absolute = path.starts_with('/');
     let mut stack: Vec<&str> = Vec::new();
     for part in path.split('/') {
@@ -2200,5 +2206,14 @@ let x = \"PLAN.md\";
             resolve_local_file(&FileRef::new("crates/app/src", None), &roots, false),
             ResolvedFile::Directory(root.join("crates/app/src").to_string_lossy().into_owned())
         );
+
+        // Percent-encoded unsafe schemes, `/dev`/`/proc` traversals, and `?` filenames.
+        assert_eq!(parse_markdown_link("javascript%3Aalert(1)"), None);
+        assert_eq!(classify_osc8("javascript%3Aalert(1)"), None);
+        assert_eq!(parse_markdown_link("file:///tmp/../dev/zero"), None);
+        assert_eq!(parse_markdown_link("/tmp/../dev/fd/0"), None);
+        let q_ref = FileRef::new("docs/What? Why.md", Some(12));
+        let encoded = encode_markdown_file_dest(&q_ref);
+        assert_eq!(parse_markdown_link(&encoded), Some(ChatLink::File(q_ref)));
     }
 }

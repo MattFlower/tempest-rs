@@ -86,27 +86,39 @@ impl AppView {
                                         });
                                     }
                                 }
-                                HistoryViewEvent::OpenLink { link, session_cwd, builtin_only } => {
+                                HistoryViewEvent::OpenLink {
+                                    link,
+                                    session_cwd,
+                                    open_externally,
+                                    builtin_only,
+                                } => {
                                     let link = link.clone();
                                     let session_cwd = session_cwd.clone();
+                                    let open_externally = *open_externally;
                                     let builtin_only = *builtin_only;
                                     let source_tab = tab_for_resume.clone();
                                     match link {
                                         tempest_core::file_links::ChatLink::Web(url) => {
-                                            if builtin_only {
-                                                cx.open_url(&url);
+                                            let Some(safe) =
+                                                tempest_core::pr::checks::safe_http_url(&url)
+                                            else {
+                                                return;
+                                            };
+                                            if open_externally {
+                                                cx.open_url(safe);
                                             } else if let Some((handle, view)) = target {
+                                                let safe = safe.to_owned();
                                                 cx.defer(move |cx| {
                                                     let _ = handle.update(cx, |_, window, cx| {
                                                         let _ = view.update(cx, |app, cx| {
                                                             app.open_in_browser_tab(
-                                                                &url, window, cx,
+                                                                &safe, window, cx,
                                                             );
                                                         });
                                                     });
                                                 });
                                             } else {
-                                                cx.open_url(&url);
+                                                cx.open_url(safe);
                                             }
                                         }
                                         tempest_core::file_links::ChatLink::File(file) => {
@@ -787,6 +799,7 @@ mod tests {
                 &scratch.worktree.clone(),
                 ChatLink::File(FileRef::new("src/nested/widget.rs", Some(5))),
                 false,
+                false,
                 window,
                 cx,
             );
@@ -875,6 +888,7 @@ mod tests {
             cx.emit(HistoryViewEvent::OpenLink {
                 link: ChatLink::File(FileRef::new("src/nested/widget.rs", Some(4))),
                 session_cwd: Some(scratch.worktree.clone()),
+                open_externally: false,
                 builtin_only: true,
             });
         });

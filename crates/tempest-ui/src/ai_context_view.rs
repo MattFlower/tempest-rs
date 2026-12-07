@@ -521,7 +521,7 @@ fn item_row<V: 'static>(
     markdown_states: &MarkdownStates,
     view: &WeakEntity<V>,
     get: fn(&mut V) -> &mut AiContext,
-    on_link: fn(&mut V, ChatLink, bool, &mut Context<V>),
+    on_link: fn(&mut V, ChatLink, gpui_kit::Modifiers, &mut Context<V>),
     cx: &mut App,
 ) -> AnyElement {
     match item {
@@ -556,9 +556,9 @@ fn item_row<V: 'static>(
                 .selectable(true)
                 .on_link_click(move |url, event, _, cx| {
                     if let Some(link) = parse_markdown_link(url.as_ref()) {
-                        let builtin_only = event.modifiers().alt;
+                        let mods = event.modifiers();
                         let _ = link_view.update(cx, |view, cx| {
-                            on_link(view, link, builtin_only, cx);
+                            on_link(view, link, mods, cx);
                         });
                     }
                 })
@@ -687,7 +687,7 @@ pub fn render<V: 'static>(
     state: &AiContext,
     cx: &mut Context<V>,
     get: fn(&mut V) -> &mut AiContext,
-    on_link: fn(&mut V, ChatLink, bool, &mut Context<V>),
+    on_link: fn(&mut V, ChatLink, gpui_kit::Modifiers, &mut Context<V>),
 ) -> Option<AnyElement> {
     let loaded = state.loaded.as_ref()?;
     let count = loaded.item_of_change.len();
@@ -771,7 +771,7 @@ pub fn column<V: 'static>(
     cx: &mut Context<V>,
     get: fn(&mut V) -> &mut AiContext,
     resized: fn(&mut V, f32, &mut Context<V>),
-    on_link: fn(&mut V, ChatLink, bool, &mut Context<V>),
+    on_link: fn(&mut V, ChatLink, gpui_kit::Modifiers, &mut Context<V>),
 ) -> gpui_kit::Div {
     let column = div().relative().flex_1().min_h_0().h_full().flex().flex_col().overflow_hidden();
     let diff = div().flex_1().min_h_0().overflow_hidden().child(diff);

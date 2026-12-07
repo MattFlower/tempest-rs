@@ -126,7 +126,7 @@ pub enum TerminalViewEvent {
     /// The process has exited and the user pressed a key.
     CloseRequested,
     /// A web address was clicked; `in_pane` opens it in a Tempest browser tab,
-    /// otherwise in the system default browser (⌥-click).
+    /// otherwise in the system default browser (⌘-click).
     OpenUrl {
         url: String,
         in_pane: bool,
@@ -375,7 +375,7 @@ impl TerminalView {
                         item(
                             "terminal-menu-open-link-default",
                             "Open Link in Default Browser",
-                            "⌥Click",
+                            tempest_core::keystroke::shortcut_label("⌘Click"),
                             true,
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -418,7 +418,7 @@ impl TerminalView {
                         item(
                             "terminal-menu-open-file-builtin",
                             "Open in Built-in Editor",
-                            "⌥Click",
+                            tempest_core::keystroke::shortcut_label("⌥Click"),
                             true,
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -698,13 +698,16 @@ impl TerminalView {
             .map(|(link, _)| link)
     }
 
-    fn emit_link_click(link: ChatLink, alt: bool, cx: &mut Context<Self>) {
+    fn emit_link_click(link: ChatLink, modifiers: Modifiers, cx: &mut Context<Self>) {
         match link {
             ChatLink::Web(url) => {
-                cx.emit(TerminalViewEvent::OpenUrl { url, in_pane: !alt });
+                cx.emit(TerminalViewEvent::OpenUrl {
+                    url,
+                    in_pane: !tempest_ui::keys::command_held(&modifiers),
+                });
             }
             ChatLink::File(file) => {
-                cx.emit(TerminalViewEvent::OpenFile { file, builtin_only: alt });
+                cx.emit(TerminalViewEvent::OpenFile { file, builtin_only: modifiers.alt });
             }
         }
     }
@@ -839,7 +842,7 @@ impl TerminalView {
                 if let Some(pending) = pending_link
                     && within_click_slop(pending.origin, event.position)
                 {
-                    Self::emit_link_click(pending.link, event.modifiers.alt, cx);
+                    Self::emit_link_click(pending.link, event.modifiers, cx);
                 }
             }
             cx.notify();
@@ -848,7 +851,7 @@ impl TerminalView {
         if let Some(pending) = pending_link
             && within_click_slop(pending.origin, event.position)
         {
-            Self::emit_link_click(pending.link, event.modifiers.alt, cx);
+            Self::emit_link_click(pending.link, event.modifiers, cx);
         }
     }
 
@@ -1590,7 +1593,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn clicking_a_url_opens_in_pane_and_option_click_opens_externally(cx: &mut TestAppContext) {
+    fn clicking_a_url_opens_in_pane_and_command_click_opens_externally(cx: &mut TestAppContext) {
         let (terminal, view, cx, _windows) = cat_terminal(cx);
         let opened: Rc<RefCell<Vec<(String, bool)>>> = Rc::default();
         let seen = opened.clone();
@@ -1647,16 +1650,16 @@ mod tests {
         assert!(opened.borrow().is_empty(), "drag should select, not open URL");
         assert!(terminal.selection_text().is_some());
 
-        // Option-click opens in the system default browser.
-        let option = Modifiers { alt: true, ..Modifiers::default() };
-        cx.simulate_click(url_pos, option);
+        // Command-click opens in the system default browser.
+        let cmd = Modifiers { platform: true, ..Modifiers::default() };
+        cx.simulate_click(url_pos, cmd);
         cx.run_until_parked();
         assert_eq!(*opened.borrow(), vec![("https://example.com/docs".to_owned(), false)]);
         opened.borrow_mut().clear();
 
-        // Command-click also opens in a Tempest browser tab.
-        let cmd = Modifiers { platform: true, ..Modifiers::default() };
-        cx.simulate_click(url_pos, cmd);
+        // Option-click opens in a Tempest browser tab.
+        let option = Modifiers { alt: true, ..Modifiers::default() };
+        cx.simulate_click(url_pos, option);
         cx.run_until_parked();
         assert_eq!(*opened.borrow(), vec![("https://example.com/docs".to_owned(), true)]);
     }
@@ -1692,10 +1695,16 @@ mod tests {
         assert_eq!(*opened.borrow(), vec![("https://example.com/tui".to_owned(), true)]);
         opened.borrow_mut().clear();
 
-        // Option-click on the URL opens in the default browser even in mouse mode.
-        cx.simulate_click(url_pos, Modifiers { alt: true, ..Modifiers::default() });
+        // Command-click on the URL opens in the default browser even in mouse mode.
+        cx.simulate_click(url_pos, Modifiers { platform: true, ..Modifiers::default() });
         cx.run_until_parked();
         assert_eq!(*opened.borrow(), vec![("https://example.com/tui".to_owned(), false)]);
+        opened.borrow_mut().clear();
+
+        // Option-click on the URL opens in a Tempest browser tab in mouse mode.
+        cx.simulate_click(url_pos, Modifiers { alt: true, ..Modifiers::default() });
+        cx.run_until_parked();
+        assert_eq!(*opened.borrow(), vec![("https://example.com/tui".to_owned(), true)]);
         opened.borrow_mut().clear();
 
         // Pressing on a URL and dragging far off it cancels opening.

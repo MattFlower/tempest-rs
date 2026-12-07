@@ -554,6 +554,149 @@ fn guide_diagram_renders_inline_and_expands_without_leaving_pr_review(
 }
 
 #[gpui_kit::test]
+fn guide_diagram_zoom_controls_scale_fit_and_reset_inline(cx: &mut gpui_kit::TestAppContext) {
+    use crate::pr_review_guide::{DiagramZoom, InlineDiagram};
+    use tempest_core::pr::understanding::ChapterDiagram;
+
+    let gh = FakeGh::new(false);
+    std::fs::write(gh.dir.path().join("pr.diff"), TWO_FILE_DIFF).unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let paths = Paths::new(data.path());
+
+    let mut guide = guide();
+    guide.diagram = Some(ChapterDiagram {
+        mermaid: "flowchart LR\n  A[Client] --> B[Router] --> C[Validator] --> D[Store]".to_owned(),
+        caption: "End-to-end request pipeline".to_owned(),
+        node_links: Vec::new(),
+    });
+    let (view, cx) = open_view(cx, &gh, &paths, None);
+    understanding::save_cached_guide(&paths, &guide).unwrap();
+
+    view.update(cx, |view, cx| view.select(("o".into(), "r".into(), 7), cx));
+    eventually(cx, "guide loads with diagram card", |cx| {
+        cx.debug_bounds("guide-diagram-card").is_some()
+    });
+
+    // Inject a wide flowchart that previously shrank to fit the card width
+    // with no Expand button because its height was under 420px.
+    view.update(cx, |view, cx| {
+        view.workbench.diagram_render = InlineDiagram::Ready {
+            image: tempest_ui::assets::app_icon(),
+            width: 1400.,
+            height: 320.,
+        };
+        cx.notify();
+    });
+    cx.run_until_parked();
+
+    assert!(cx.debug_bounds("guide-diagram-zoom-out").is_some());
+    assert!(cx.debug_bounds("guide-diagram-zoom-reset").is_some());
+    assert!(cx.debug_bounds("guide-diagram-zoom-in").is_some());
+    assert!(cx.debug_bounds("guide-diagram-zoom-fit").is_some());
+
+    // Starts at 100% natural logical width rather than being crushed to fit,
+    // and the scroll viewport exposes horizontal scroll range to reach the right edge.
+    let initial_inline = cx.debug_bounds("guide-diagram-inline").expect("diagram viewport drawn");
+    let initial_canvas = cx.debug_bounds("guide-diagram-canvas").expect("diagram canvas drawn");
+    assert!((f32::from(initial_canvas.size.width) - 1400.).abs() < 2.);
+    assert!((f32::from(initial_canvas.size.height) - 320.).abs() < 2.);
+    assert!(cx.debug_bounds("guide-diagram-expand").is_none());
+    let expected_scroll_x = 1400. + 24. - f32::from(initial_inline.size.width);
+    if expected_scroll_x > 1. {
+        let max_scroll_x =
+            view.read_with(cx, |view, _| f32::from(view.workbench.diagram_scroll.max_offset().x));
+        assert!(
+            max_scroll_x >= expected_scroll_x - 4.,
+            "horizontal scroll range {max_scroll_x} should reach wide diagram edge (expected >= {expected_scroll_x})"
+        );
+    }
+
+    // Zooming in grows the rendered canvas proportionally and reveals Expand
+    // once the zoomed height exceeds the compact viewport cap.
+    click(cx, "guide-diagram-zoom-in");
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.workbench.diagram_zoom, DiagramZoom::Scale(1.25));
+    });
+    let zoomed = cx.debug_bounds("guide-diagram-canvas").expect("zoomed canvas drawn");
+    assert!(zoomed.size.width > initial_canvas.size.width);
+    assert!(zoomed.size.height > initial_canvas.size.height);
+
+    // Zoom to 200% (1.25 -> 1.5 -> 2.0): height reaches 640px > 560px compact cap.
+    click(cx, "guide-diagram-zoom-in");
+    click(cx, "guide-diagram-zoom-in");
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.workbench.diagram_zoom, DiagramZoom::Scale(2.0));
+    });
+    assert!(cx.debug_bounds("guide-diagram-expand").is_some());
+
+    // Zooming out steps down cleanly.
+    click(cx, "guide-diagram-zoom-out");
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.workbench.diagram_zoom, DiagramZoom::Scale(1.5));
+    });
+
+    // Fit shrinks the canvas into the card's width and hides Expand; zooming
+    // out from Fit steps strictly smaller than the fitted scale (never larger),
+    // and clicking the readout resets to 100%.
+    click(cx, "guide-diagram-zoom-fit");
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.workbench.diagram_zoom, DiagramZoom::Fit);
+    });
+    assert!(cx.debug_bounds("guide-diagram-expand").is_none());
+    let inline = cx.debug_bounds("guide-diagram-inline").expect("fit viewport drawn");
+    let fit_canvas = cx.debug_bounds("guide-diagram-canvas").expect("fit canvas drawn");
+    assert!(fit_canvas.size.width <= inline.size.width);
+
+    click(cx, "guide-diagram-zoom-out");
+    let after_fit_out = cx.debug_bounds("guide-diagram-canvas").expect("canvas after fit zoom-out");
+    assert!(
+        f32::from(after_fit_out.size.width) <= f32::from(fit_canvas.size.width) + 1.,
+        "zooming out from Fit must never enlarge the diagram ({:?} vs {:?})",
+        after_fit_out.size.width,
+        fit_canvas.size.width
+    );
+
+    click(cx, "guide-diagram-zoom-reset");
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.workbench.diagram_zoom, DiagramZoom::Scale(1.0));
+    });
+    let reset_canvas = cx.debug_bounds("guide-diagram-canvas").expect("reset canvas drawn");
+    assert!((f32::from(reset_canvas.size.width) - 1400.).abs() < 2.);
+
+    // Small diagrams also shrink faithfully at 75% and 50%.
+    view.update(cx, |view, cx| {
+        view.workbench.diagram_render = InlineDiagram::Ready {
+            image: tempest_ui::assets::app_icon(),
+            width: 160.,
+            height: 80.,
+        };
+        cx.notify();
+    });
+    cx.run_until_parked();
+    click(cx, "guide-diagram-zoom-out");
+    let small_75 = cx.debug_bounds("guide-diagram-canvas").expect("75% small canvas");
+    assert!((f32::from(small_75.size.width) - 120.).abs() < 2.);
+    assert!((f32::from(small_75.size.height) - 60.).abs() < 2.);
+    click(cx, "guide-diagram-zoom-out");
+    let small_50 = cx.debug_bounds("guide-diagram-canvas").expect("50% small canvas");
+    assert!((f32::from(small_50.size.width) - 80.).abs() < 2.);
+    assert!((f32::from(small_50.size.height) - 40.).abs() < 2.);
+
+    // Replacing a guide with a diagram-free guide resets zoom and expansion so
+    // a subsequent diagram does not inherit stale state.
+    view.update(cx, |view, cx| {
+        view.workbench.diagram_zoom = DiagramZoom::Scale(3.0);
+        view.workbench.diagram_expanded = true;
+        let mut without_diagram = guide.clone();
+        without_diagram.diagram = None;
+        view.workbench.guide = Some(Ok(Rc::new(without_diagram)));
+        view.sync_diagram_render(cx);
+        assert_eq!(view.workbench.diagram_zoom, DiagramZoom::Scale(1.0));
+        assert!(!view.workbench.diagram_expanded);
+    });
+}
+
+#[gpui_kit::test]
 fn stale_guide_updates_incrementally_via_interdiff_and_prebuild_caches_ready_prs(
     cx: &mut gpui_kit::TestAppContext,
 ) {

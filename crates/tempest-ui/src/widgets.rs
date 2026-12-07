@@ -62,7 +62,8 @@ pub fn interactive_chat_text(
     id: impl Into<gpui_kit::ElementId>,
     text: String,
     extra_highlights: Vec<(std::ops::Range<usize>, gpui_kit::HighlightStyle)>,
-    on_click: impl Fn(tempest_core::file_links::ChatLink, bool, &mut Window, &mut App) + 'static,
+    on_click: impl Fn(tempest_core::file_links::ChatLink, gpui_kit::Modifiers, &mut Window, &mut App)
+    + 'static,
 ) -> gpui_kit::AnyElement {
     let links = tempest_core::file_links::find_text_links(&text);
     if links.is_empty() {
@@ -90,7 +91,7 @@ pub fn interactive_chat_text(
     gpui_kit::InteractiveText::new(id, gpui_kit::StyledText::new(text).with_highlights(merged))
         .on_click(clickable_ranges, move |ix, window, cx| {
             if let Some(link) = targets.get(ix).cloned() {
-                on_click(link, window.modifiers().alt, window, cx);
+                on_click(link, window.modifiers(), window, cx);
             }
         })
         .into_any_element()

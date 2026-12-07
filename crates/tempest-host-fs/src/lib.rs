@@ -1705,12 +1705,16 @@ exit 2";
                 let text = String::from_utf8_lossy(&out.stdout).into_owned();
                 match out.code {
                     Some(0) if !text.is_empty() => {
-                        if let Some(hp) = hosts::host_path(&self.machine, &text) {
+                        let norm = tempest_core::file_links::normalize_posix_path(&text);
+                        if !tempest_core::file_links::is_device_path(&norm)
+                            && let Some(hp) = hosts::host_path(&self.machine, &norm)
+                        {
                             return ResolvedFile::Found(hp);
                         }
                     }
                     Some(21) if !text.is_empty() => {
-                        let hp = hosts::host_path(&self.machine, &text).unwrap_or(text);
+                        let norm = tempest_core::file_links::normalize_posix_path(&text);
+                        let hp = hosts::host_path(&self.machine, &norm).unwrap_or(norm);
                         return ResolvedFile::Directory(hp);
                     }
                     _ => {}

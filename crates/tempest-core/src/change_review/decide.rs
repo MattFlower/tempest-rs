@@ -20,8 +20,8 @@ use std::path::Path;
 
 use super::scope::{ChangeScope, relative_path};
 use super::{
-    Cause, Check, Consequence, Finding, Holds, Intent, Origin, RawFinding, Reading, Severity, Tier,
-    Trigger, WithheldAs,
+    Cause, Check, Consequence, Finding, Harm, Holds, Intent, Origin, RawFinding, Reading, Severity,
+    Tier, Trigger, WithheldAs,
 };
 use crate::pr::understanding::{normalize_ws, strip_quote_marks};
 
@@ -388,10 +388,15 @@ fn report_one(group: &[&Assessed], reviewer_names: &[String]) -> Finding {
 
 fn in_order(findings: &mut [Finding]) {
     findings.sort_by(|x, y| {
-        // Within a tier: what both reviewers found, then the more
-        // severe, then what quotes code that is there.
-        let key =
-            |f: &Finding| (f.tier, !f.corroborated, std::cmp::Reverse(f.severity), !f.grounded);
+        // Within a tier: under Ask first what would be serious to leave,
+        // then what both reviewers found, then the more severe, then what
+        // quotes code that is there.
+        let serious = |f: &Finding| {
+            f.tier == Tier::Ask && f.check.as_ref().is_some_and(|check| check.harm == Harm::Serious)
+        };
+        let key = |f: &Finding| {
+            (f.tier, !serious(f), !f.corroborated, std::cmp::Reverse(f.severity), !f.grounded)
+        };
         (key(x), &x.file, x.line).cmp(&(key(y), &y.file, y.line))
     });
     for (index, finding) in findings.iter_mut().enumerate() {
@@ -477,6 +482,11 @@ fn placed(check: &Check) -> Option<(Tier, Option<WithheldAs>, String)> {
 /// Whether the first question's answers alone put a finding under Fix.
 pub fn would_be_fixed(check: &Check) -> bool {
     placed(check).is_some_and(|(tier, ..)| tier == Tier::Fix)
+}
+
+/// Whether the answers so far put a finding under Ask first.
+pub fn would_be_asked(check: &Check) -> bool {
+    placed(check).is_some_and(|(tier, ..)| tier == Tier::Ask)
 }
 
 /// Apply the checker's answers, by finding id, to the findings that

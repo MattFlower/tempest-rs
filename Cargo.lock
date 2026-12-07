@@ -7928,9 +7928,12 @@ dependencies = [
 name = "tempest-lsp"
 version = "0.37.0"
 dependencies = [
+ "base64 0.22.1",
  "globset",
  "libc",
+ "parking_lot 0.13.0",
  "serde_json",
+ "tempest-hc",
  "tempfile",
 ]
 

@@ -2879,6 +2879,29 @@ impl AppView {
         page.into_any_element()
     }
 
+    /// Repository settings applying to `worktree_path`: for local worktrees
+    /// its own repository, and for a host worktree belonging to a linked
+    /// `HostRepo`, the linked local repository's settings.
+    fn repo_settings_for_worktree(
+        core: &AppCore,
+        worktree_path: &str,
+    ) -> Option<tempest_core::config::RepoSettings> {
+        if tempest_core::hosts::is_host_path(worktree_path) {
+            let folder = core.host_folders.find(worktree_path)?;
+            let repo_path = folder.repo.as_deref()?;
+            let host_repo = core
+                .host_folders
+                .repos
+                .iter()
+                .find(|r| r.machine == folder.machine && r.path == repo_path)?;
+            let local_repo = host_repo.local_repo.as_deref()?;
+            return Some(core.repo_settings.get(local_repo).cloned().unwrap_or_default());
+        }
+        core.worktrees.values().flatten().find(|worktree| worktree.path == worktree_path).map(
+            |worktree| core.repo_settings.get(&worktree.repo_path).cloned().unwrap_or_default(),
+        )
+    }
+
     /// How an editor in the current worktree reaches language servers:
     /// nothing if they are switched off, globally or for the repository.
     fn lsp_context(&self, cx: &App) -> Option<LspContext> {
@@ -2887,11 +2910,13 @@ impl AppView {
         if core.config.lsp_disabled == Some(true) {
             return None;
         }
-        let worktree =
+        if tempest_core::hosts::is_host_path(&worktree_path) {
+            core.host.as_ref()?;
+            core.host_folders.find(&worktree_path)?;
+        } else {
             core.worktrees.values().flatten().find(|worktree| worktree.path == worktree_path)?;
-        let disabled = core
-            .repo_settings
-            .get(&worktree.repo_path)
+        }
+        let disabled = Self::repo_settings_for_worktree(core, &worktree_path)
             .is_some_and(|settings| settings.disable_lsp == Some(true));
         if disabled {
             return None;
@@ -2986,10 +3011,7 @@ impl AppView {
     fn format_settings(&self, cx: &App) -> Option<FormatSettings> {
         let worktree_path = self.selected.clone()?;
         let core = self.core.read(cx);
-        let repo =
-            core.worktrees.values().flatten().find(|worktree| worktree.path == worktree_path).map(
-                |worktree| core.repo_settings.get(&worktree.repo_path).cloned().unwrap_or_default(),
-            );
+        let repo = Self::repo_settings_for_worktree(core, &worktree_path);
         Some(FormatSettings { config: core.config.clone(), repo, worktree_path })
     }
 
@@ -3065,6 +3087,7 @@ impl AppView {
                 tempest_core::hosts::parse_host_path(&path)
             {
                 let (machine, remote_path) = (machine.to_owned(), remote_path.to_owned());
+                let lsp = self.lsp_context(cx);
                 match host {
                     Some(host) => {
                         let host_fs = crate::host_fs::HostFs::new(host.client().clone(), machine);
@@ -3075,6 +3098,7 @@ impl AppView {
                                 remote_path,
                                 line,
                                 view_state,
+                                lsp,
                                 format,
                                 window,
                                 cx,

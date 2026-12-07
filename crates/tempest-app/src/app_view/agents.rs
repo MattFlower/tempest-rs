@@ -488,14 +488,22 @@ impl AppCore {
                 self.titles_read.remove(&id);
             }
             "status" => {
+                let mut finished_turn = false;
                 let worktree = if let Some(hosted) = self.hosted.get_mut(&id) {
-                    hosted.state = event.data["status"]["state"].as_str().map(str::to_owned);
+                    let was_working = hosted.state.as_deref() == Some("working");
+                    let next = event.data["status"]["state"].as_str().map(str::to_owned);
+                    finished_turn = was_working
+                        && next.as_deref().is_some_and(|s| !matches!(s, "working" | "blocked"));
+                    hosted.state = next;
                     Some(hosted.worktree.clone())
                 } else {
                     None
                 };
                 if let Some(worktree) = worktree {
                     self.confirm_hosted_agent_ready(&worktree, &id, cx);
+                    if finished_turn {
+                        self.nudge_pr_discovery_for_worktree(&worktree);
+                    }
                 }
             }
             "turn" => {
@@ -507,6 +515,7 @@ impl AppCore {
                 };
                 if let Some(worktree) = worktree {
                     self.confirm_hosted_agent_ready(&worktree, &id, cx);
+                    self.nudge_pr_discovery_for_worktree(&worktree);
                 }
             }
             "labels" => {
@@ -514,6 +523,7 @@ impl AppCore {
                     return;
                 };
                 // A status the hook helper could only leave in the labels.
+                let mut label_finished_turn = false;
                 let labelled = tempest_hc::labelled_state(|key| event.data["labels"][key].as_str());
                 if let Some((at, state)) = labelled.filter(|(at, _)| *at > hosted.labelled_at) {
                     hosted.labelled_at = at;
@@ -523,6 +533,7 @@ impl AppCore {
                     let was_working = hosted.state.as_deref() == Some("working");
                     if was_working && !matches!(state, "working" | "blocked") {
                         hosted.turn += 1;
+                        label_finished_turn = true;
                     }
                     hosted.state = Some(state.to_owned());
                 }
@@ -579,6 +590,9 @@ impl AppCore {
                     .is_some_and(|h| h.state.is_some() || h.turn > 0 || h.session.is_some())
                 {
                     self.confirm_hosted_agent_ready(&worktree, &id, cx);
+                }
+                if label_finished_turn {
+                    self.nudge_pr_discovery_for_worktree(&worktree);
                 }
                 if let Some(titled) = titled
                     && self.titles_read.insert(id.clone(), titled.clone()) != Some(titled)

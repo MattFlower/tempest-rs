@@ -172,6 +172,17 @@ pub enum PrReviewEvent {
     UpdatePrDraftText { draft_id: String, text: String },
     /// Dismiss a draft reply (optionally flagging abandon).
     DismissPrDraft { draft_id: String, abandon: bool },
+    /// Fresh detail loaded for a pull request in PR Review, so `AppCore` can
+    /// keep `pr_statuses` in sync and run PR defaults / Auto-fix immediately.
+    DetailLoaded(Box<Detail>),
+    /// A pull request was merged from PR Review, so `AppCore` can refresh its
+    /// status and immediately re-check sibling open PRs in the same repository
+    /// for newly introduced merge conflicts.
+    PrMerged { owner: String, repo: String, number: u64 },
+    /// Merging a pull request in PR Review failed with an explicit git merge
+    /// conflict, so `AppCore` can immediately re-poll the PR (including REST
+    /// mergeability probing) for Auto-fix.
+    MergeConflict { owner: String, repo: String, number: u64 },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -544,6 +555,7 @@ enum ClearWhenDone {
         /// Trimmed reviewer login captured when the request started.
         login: String,
     },
+    Merge,
 }
 
 impl PrReviewView {
@@ -1096,6 +1108,7 @@ impl PrReviewView {
                                 && !detail.head_ref_oid.is_empty()
                                 && shown.head_oid != detail.head_ref_oid
                     );
+                    let mut loaded_detail = None;
                     if let Ok(detail) = &detail {
                         let key = (detail.owner.clone(), detail.repo.clone(), detail.number);
                         let mut updated = PrTriage::from_detail(detail);
@@ -1108,6 +1121,7 @@ impl PrReviewView {
                             updated.waiting_since = prev.waiting_since.clone();
                         }
                         this.triage.insert(key, updated);
+                        loaded_detail = Some(detail.clone());
                     }
                     this.detail = Some(detail);
                     this.reconcile_checks_after_detail_refresh(detail_head_moved || head_moved, cx);
@@ -1138,6 +1152,22 @@ impl PrReviewView {
                             this.load_blast_radius(cx);
                         }
                     }
+                    if let Some(loaded) = loaded_detail {
+                        if matches!(loaded.state, DetailState::Open | DetailState::Draft)
+                            && loaded.mergeable == Mergeable::Unknown
+                            && !loaded.head_ref_oid.is_empty()
+                            && !loaded.base_ref_name.is_empty()
+                        {
+                            this.schedule_unknown_mergeable_followup(
+                                request,
+                                (loaded.owner.clone(), loaded.repo.clone(), loaded.number),
+                                loaded.head_ref_oid.clone(),
+                                loaded.base_ref_name.clone(),
+                                cx,
+                            );
+                        }
+                        cx.emit(PrReviewEvent::DetailLoaded(Box::new(loaded)));
+                    }
                     cx.emit(PrReviewEvent::SyncCheckContext);
                     cx.notify();
                 }
@@ -1145,6 +1175,91 @@ impl PrReviewView {
         })
         .detach();
         cx.notify();
+    }
+
+    fn schedule_unknown_mergeable_followup(
+        &mut self,
+        request: u64,
+        pr: PrRef,
+        head_oid: String,
+        base_ref: String,
+        cx: &mut Context<Self>,
+    ) {
+        const RETRY_DELAY: Duration = Duration::from_millis(2500);
+        const MAX_RETRIES: usize = 3;
+        let (owner, repo, number) = pr;
+        let tools = self.tools.clone();
+        cx.spawn(async move |this, cx| {
+            for _ in 0..MAX_RETRIES {
+                cx.background_executor().timer(RETRY_DELAY).await;
+                let still_unknown = this
+                    .read_with(cx, |this, _| {
+                        this.request == request
+                            && matches!(
+                                &this.detail,
+                                Some(Ok(d))
+                                    if matches!(d.state, DetailState::Open | DetailState::Draft)
+                                        && d.mergeable == Mergeable::Unknown
+                                        && d.head_ref_oid == head_oid
+                                        && d.base_ref_name == base_ref
+                            )
+                    })
+                    .unwrap_or(false);
+                if !still_unknown {
+                    break;
+                }
+                let (tools_run, owner_run, repo_run, head_run, base_run) = (
+                    tools.clone(),
+                    owner.clone(),
+                    repo.clone(),
+                    head_oid.clone(),
+                    base_ref.clone(),
+                );
+                let resolved = cx
+                    .background_executor()
+                    .spawn(async move {
+                        review::probe_rest_mergeable(
+                            &tools_run,
+                            &owner_run,
+                            &repo_run,
+                            number,
+                            Some(head_run.as_str()),
+                            Some(base_run.as_str()),
+                        )
+                    })
+                    .await;
+                if resolved == Mergeable::Unknown {
+                    continue;
+                }
+                let _ = this.update(cx, |this, cx| {
+                    if this.request != request {
+                        return;
+                    }
+                    let mut updated_detail = None;
+                    if let Some(Ok(d)) = &mut this.detail
+                        && matches!(d.state, DetailState::Open | DetailState::Draft)
+                        && d.mergeable == Mergeable::Unknown
+                        && d.head_ref_oid == head_oid
+                        && d.base_ref_name == base_ref
+                    {
+                        d.mergeable = resolved;
+                        let key = (d.owner.clone(), d.repo.clone(), d.number);
+                        if let Some(t) = this.triage.get_mut(&key) {
+                            t.mergeable = resolved;
+                        }
+                        updated_detail = Some(d.clone());
+                    }
+                    if let Some(d) = updated_detail {
+                        if resolved == Mergeable::Conflicting {
+                            cx.emit(PrReviewEvent::DetailLoaded(Box::new(d)));
+                        }
+                        cx.notify();
+                    }
+                });
+                break;
+            }
+        })
+        .detach();
     }
 
     fn show_page(&mut self, page: Page, cx: &mut Context<Self>) {
@@ -3504,11 +3619,29 @@ impl PrReviewView {
                                     reviewer.update(cx, |input, cx| input.set_value("", window, cx))
                                 });
                             }
+                            Some(ClearWhenDone::Merge) => {
+                                cx.emit(PrReviewEvent::PrMerged {
+                                    owner: wanted.0.clone(),
+                                    repo: wanted.1.clone(),
+                                    number: wanted.2,
+                                });
+                            }
                             Some(ClearWhenDone::Reviewer { .. }) | None => {}
                         }
                         this.show_toast(done, false, cx)
                     }
-                    Err(error) => this.show_toast(error, true, cx),
+                    Err(error) => {
+                        if matches!(clear, Some(ClearWhenDone::Merge))
+                            && review::is_merge_conflict_error(&error)
+                        {
+                            cx.emit(PrReviewEvent::MergeConflict {
+                                owner: wanted.0.clone(),
+                                repo: wanted.1.clone(),
+                                number: wanted.2,
+                            });
+                        }
+                        this.show_toast(error, true, cx)
+                    }
                 }
                 this.lists_at = None;
                 this.load_lists(cx);
@@ -3635,9 +3768,15 @@ impl PrReviewView {
                 return;
             }
             let _ = this.update(cx, |this, cx| {
-                this.act("Merging…", "Merged", None, cx, move |tools, owner, repo, number| {
-                    review::merge(tools, owner, repo, number, method, &head)
-                });
+                this.act(
+                    "Merging…",
+                    "Merged",
+                    Some(ClearWhenDone::Merge),
+                    cx,
+                    move |tools, owner, repo, number| {
+                        review::merge(tools, owner, repo, number, method, &head)
+                    },
+                );
             });
         })
         .detach();

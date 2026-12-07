@@ -1309,6 +1309,7 @@ sleep 30
             repo: None,
             from_agent_id: None,
             no_header: false,
+            place: None,
         })
         .unwrap_err();
     assert_eq!(code(host_err), "unsupported_on_host");

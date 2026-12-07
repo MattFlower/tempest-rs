@@ -809,7 +809,7 @@ impl Attention {
             (identifier, Some(terminal_id.to_owned()))
         } else {
             self.osc_count += 1;
-            (format!("{SCRIPT_PREFIX}{now}-{}", self.osc_count), None)
+            (format!("{SCRIPT_PREFIX}{terminal_id}-{now}-{}", self.osc_count), None)
         };
         effects.push(Effect::Notify(Notification {
             identifier,
@@ -1598,7 +1598,8 @@ mod tests {
             label: Some("Build".into()),
         };
 
-        // Succeeded background script closes its tab: banner survives forget().
+        // Succeeded background script closes its tab: banner survives forget()
+        // and includes the terminal id so restarts cannot reuse the tag.
         let effects = attention.script_notification(
             "run-ok",
             &run_subject,
@@ -1613,6 +1614,20 @@ mod tests {
         assert_eq!(posted.terminal_id, None);
         assert_eq!(notification_terminal(&posted.identifier), None);
         assert!(attention.forget("run-ok", &config()).is_empty());
+
+        // A fresh Attention instance (simulating an app restart) with the same
+        // elapsed time and counter produces a distinct tag for a new terminal id.
+        let mut restarted = Attention::new();
+        let restarted_effects = restarted.script_notification(
+            "run-ok-2",
+            &run_subject,
+            "Completed",
+            false,
+            1000,
+            &config(),
+        );
+        let restarted_posted = notification(&restarted_effects).unwrap();
+        assert_ne!(posted.identifier, restarted_posted.identifier);
 
         // Failed background script keeps its tab: banner links to terminal and withdraws on forget.
         let effects = attention.script_notification(

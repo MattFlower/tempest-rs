@@ -201,6 +201,9 @@ pub(super) struct RunTab {
     opened_pane: bool,
     /// Set when the user explicitly clicked Stop on this tab.
     stop_requested: bool,
+    /// Set when the terminal failed to spawn so the following `Exited(None)`
+    /// does not post a second failure notification.
+    spawn_failed: bool,
 }
 
 /// A worktree's Run pane.
@@ -981,12 +984,20 @@ impl AppCore {
         let pane = self.run_panes.entry(worktree_path.to_owned()).or_default();
         let was_visible = pane.visible;
         let raise_pane = output_behavior != ScriptOutputBehavior::NotifyOnly;
-        if raise_pane && was_visible {
-            for existing in &mut pane.tabs {
-                existing.opened_pane = false;
+        let opened_pane = match output_behavior {
+            ScriptOutputBehavior::KeepOpen => {
+                if was_visible {
+                    for existing in &mut pane.tabs {
+                        existing.opened_pane = false;
+                    }
+                }
+                false
             }
-        }
-        let opened_pane = raise_pane && !was_visible;
+            ScriptOutputBehavior::CloseOnComplete => {
+                !was_visible || pane.tabs.iter().any(|existing| existing.opened_pane)
+            }
+            ScriptOutputBehavior::NotifyOnly => false,
+        };
         pane.tabs.push(RunTab {
             id: id.clone(),
             terminal_id,
@@ -997,6 +1008,7 @@ impl AppCore {
             output_behavior,
             opened_pane,
             stop_requested: false,
+            spawn_failed: false,
         });
         if raise_pane {
             pane.active = Some(id.clone());
@@ -1020,13 +1032,14 @@ impl AppCore {
         cx: &mut Context<Self>,
     ) {
         self.notify_test_run_exited(tab_id, code, cx);
-        let Some((behavior, opened_pane, stop_requested, was_active)) =
+        let Some((behavior, opened_pane, stop_requested, spawn_failed, was_active)) =
             self.run_panes.get(worktree).and_then(|pane| {
                 let tab = pane.tabs.iter().find(|t| t.id == tab_id)?;
                 Some((
                     tab.output_behavior,
                     tab.opened_pane,
                     tab.stop_requested,
+                    tab.spawn_failed,
                     pane.active.as_deref() == Some(tab_id),
                 ))
             })
@@ -1042,7 +1055,11 @@ impl AppCore {
                 if !stop_requested && code == Some(0) {
                     self.close_run_tab(worktree, tab_id, cx);
                     let hid_pane = self.run_panes.get_mut(worktree).is_some_and(|pane| {
-                        if pane.visible && (pane.tabs.is_empty() || (opened_pane && was_active)) {
+                        let still_has_temp_tab = pane.tabs.iter().any(|tab| tab.opened_pane);
+                        if pane.visible
+                            && (pane.tabs.is_empty()
+                                || (opened_pane && was_active && !still_has_temp_tab))
+                        {
                             pane.visible = false;
                             true
                         } else {
@@ -1058,7 +1075,7 @@ impl AppCore {
                 }
             }
             ScriptOutputBehavior::NotifyOnly => {
-                if stop_requested {
+                if stop_requested || spawn_failed {
                     cx.notify();
                     return;
                 }
@@ -1086,10 +1103,15 @@ impl AppCore {
         cx: &mut Context<Self>,
     ) {
         self.notify_test_run_failed(tab_id, message, cx);
-        let is_notify_only = self
-            .run_tab(worktree, tab_id)
-            .is_some_and(|tab| tab.output_behavior == ScriptOutputBehavior::NotifyOnly);
-        if is_notify_only {
+        let notify = self
+            .run_panes
+            .get_mut(worktree)
+            .and_then(|pane| pane.tabs.iter_mut().find(|tab| tab.id == tab_id))
+            .is_some_and(|tab| {
+                tab.spawn_failed = true;
+                tab.output_behavior == ScriptOutputBehavior::NotifyOnly && !tab.stop_requested
+            });
+        if notify {
             self.script_notification(terminal_id, &format!("Failed to start: {message}"), true, cx);
         }
         cx.notify();
@@ -1242,6 +1264,7 @@ impl AppCore {
             tab.terminal_id = terminal_id;
             tab.host_run = host_run;
             tab.stop_requested = false;
+            tab.spawn_failed = false;
             if on_host {
                 release_in_background(&old, cx);
             }
@@ -3017,6 +3040,175 @@ mod tests {
             assert!(
                 !core.performed_effects.iter().any(|e| matches!(e, Effect::Notify(_))),
                 "silenced notifications must suppress NotifyOnly banners: {:?}",
+                core.performed_effects
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn overlapping_close_on_complete_runs_restore_a_previously_hidden_pane(
+        cx: &mut TestAppContext,
+    ) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let worktree = scratch.worktree.clone();
+
+        // Keep a server tab running in a hidden Run pane.
+        let server = ScriptChoice {
+            source: "Custom",
+            name: "Server".to_owned(),
+            script: Some("sleep 30".to_owned()),
+            script_path: None,
+            parameters: Vec::new(),
+            output_behavior: ScriptOutputBehavior::KeepOpen,
+        };
+        view.update_in(cx, |app, window, cx| app.run_script(worktree.clone(), server, window, cx));
+        eventually(cx, "server tab is running", |cx| {
+            view.read_with(cx, |app, cx| {
+                app.core.read(cx).run_panes.get(&worktree).is_some_and(|p| p.tabs.len() == 1)
+            })
+        });
+        let server_id =
+            view.read_with(cx, |app, cx| app.core.read(cx).run_panes[&worktree].tabs[0].id.clone());
+        view.update(cx, |app, cx| app.toggle_run_pane(cx));
+        view.read_with(cx, |app, cx| assert!(!app.core.read(cx).run_pane_visible(&worktree)));
+
+        // Launch two overlapping CloseOnComplete scripts gated on marker files.
+        let gate_a = std::path::Path::new(&worktree).join("gate-a");
+        let gate_b = std::path::Path::new(&worktree).join("gate-b");
+        let make_gated = |name: &str, gate: &std::path::Path| ScriptChoice {
+            source: "Custom",
+            name: name.to_owned(),
+            script: Some(format!("while [ ! -f '{}' ]; do sleep 0.05; done", gate.display())),
+            script_path: None,
+            parameters: Vec::new(),
+            output_behavior: ScriptOutputBehavior::CloseOnComplete,
+        };
+        let tab_a = view
+            .update_in(cx, |app, _, cx| {
+                app.start_script(worktree.clone(), make_gated("A", &gate_a), BTreeMap::new(), cx)
+            })
+            .unwrap();
+        eventually(cx, "first CloseOnComplete tab opened the pane", |cx| {
+            view.read_with(cx, |app, cx| {
+                let core = app.core.read(cx);
+                core.run_pane_visible(&worktree) && core.run_tab(&worktree, &tab_a).is_some()
+            })
+        });
+        let tab_b = view
+            .update_in(cx, |app, _, cx| {
+                app.start_script(worktree.clone(), make_gated("B", &gate_b), BTreeMap::new(), cx)
+            })
+            .unwrap();
+        eventually(cx, "second overlapping CloseOnComplete tab started", |cx| {
+            view.read_with(cx, |app, cx| {
+                let core = app.core.read(cx);
+                core.run_pane_visible(&worktree) && core.run_tab(&worktree, &tab_b).is_some()
+            })
+        });
+
+        // Finishing B first closes B while keeping the pane open for A.
+        std::fs::write(&gate_b, "").unwrap();
+        eventually(cx, "B closed while A stays visible", |cx| {
+            view.read_with(cx, |app, cx| {
+                let core = app.core.read(cx);
+                core.run_pane_visible(&worktree)
+                    && core.run_tab(&worktree, &tab_b).is_none()
+                    && core.run_tab(&worktree, &tab_a).is_some()
+            })
+        });
+
+        // Finishing A closes A and restores the pane to hidden with Server intact.
+        std::fs::write(&gate_a, "").unwrap();
+        eventually(cx, "both temporary runs finished and hid the pane again", |cx| {
+            view.read_with(cx, |app, cx| {
+                let core = app.core.read(cx);
+                !core.run_pane_visible(&worktree)
+                    && core
+                        .run_panes
+                        .get(&worktree)
+                        .is_some_and(|pane| pane.tabs.len() == 1 && pane.tabs[0].id == server_id)
+            })
+        });
+    }
+
+    #[gpui_kit::test]
+    fn notify_only_spawn_failure_posts_once_and_suppresses_when_stopped(cx: &mut TestAppContext) {
+        use tempest_core::attention::Effect;
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let worktree = scratch.worktree.clone();
+        let choice = ScriptChoice {
+            source: "Custom",
+            name: "Bg".to_owned(),
+            script: Some("sleep 30".to_owned()),
+            script_path: None,
+            parameters: Vec::new(),
+            output_behavior: ScriptOutputBehavior::NotifyOnly,
+        };
+        let tab_id = view
+            .update_in(cx, |app, _, cx| {
+                app.start_script(worktree.clone(), choice.clone(), BTreeMap::new(), cx)
+            })
+            .unwrap();
+        eventually(cx, "notify-only tab exists", |cx| {
+            view.read_with(cx, |app, cx| app.core.read(cx).run_tab(&worktree, &tab_id).is_some())
+        });
+        let term_id = view.read_with(cx, |app, cx| {
+            app.core.read(cx).run_tab(&worktree, &tab_id).unwrap().terminal_id.clone()
+        });
+
+        // SpawnFailed followed by Exited(None) (local PTY failure sequence) posts only one banner.
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| {
+                core.performed_effects.clear();
+                core.on_run_tab_spawn_failed(&worktree, &tab_id, &term_id, "no such directory", cx);
+                core.on_run_tab_exited(&worktree, &tab_id, &term_id, None, cx);
+            });
+        });
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            let notices: Vec<_> = core
+                .performed_effects
+                .iter()
+                .filter_map(|e| match e {
+                    Effect::Notify(n) => Some(n.body.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(notices, vec!["Failed to start: no such directory"]);
+        });
+
+        // A tab that was explicitly stopped before SpawnFailed posts no failure banner.
+        let tab_id_2 = view
+            .update_in(cx, |app, _, cx| {
+                app.start_script(worktree.clone(), choice, BTreeMap::new(), cx)
+            })
+            .unwrap();
+        eventually(cx, "second notify-only tab exists", |cx| {
+            view.read_with(cx, |app, cx| app.core.read(cx).run_tab(&worktree, &tab_id_2).is_some())
+        });
+        let term_id_2 = view.read_with(cx, |app, cx| {
+            app.core.read(cx).run_tab(&worktree, &tab_id_2).unwrap().terminal_id.clone()
+        });
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| {
+                core.stop_run_tab(&worktree, &tab_id_2, cx);
+                core.performed_effects.clear();
+                core.on_run_tab_spawn_failed(
+                    &worktree,
+                    &tab_id_2,
+                    &term_id_2,
+                    "The script was stopped before it started.",
+                    cx,
+                );
+                core.on_run_tab_exited(&worktree, &tab_id_2, &term_id_2, None, cx);
+            });
+        });
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            assert!(
+                !core.performed_effects.iter().any(|e| matches!(e, Effect::Notify(_))),
+                "stopped launch must not post a failure banner: {:?}",
                 core.performed_effects
             );
         });

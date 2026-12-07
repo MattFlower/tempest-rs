@@ -1892,6 +1892,11 @@ impl AppView {
                     self.open_repo_settings(repo, window, cx);
                 }
             }
+            "debug.manage-scripts" => {
+                if let Some(repo) = self.core.read(cx).repos.first().cloned() {
+                    self.open_manage_scripts(repo, window, cx);
+                }
+            }
             "palette.recent-files" => self.open_recent_palette(window, cx),
             "open-settings" => {
                 if self.settings_open {

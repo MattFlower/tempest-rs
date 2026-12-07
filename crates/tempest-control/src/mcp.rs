@@ -305,6 +305,7 @@ pub fn tools(config: Option<&McpToolConfig>) -> Vec<Value> {
                 "name": text("Optional run name used as a prefix for contestant worktrees and branches."),
                 "repo": text("Optional repository ID, name, or path. Defaults to your current worktree's repository."),
                 "no_header": flag("Suppress the automatic [Tempest message from ...] sender header on the initial prompt."),
+                "place": text("Optional machine for the contestants: \"auto\" (default) puts each on this Mac until it is busy, then on an SSH host that takes new worktrees (Settings → SSH Hosts), has room, and keeps a clone of the repository with the base commit; \"here\" keeps them all on this Mac; an SSH host's name puts them all on that host. A contestant on a host has an ssh://host/path worktree path, and its agent runs there."),
             }),
             &["prompt", "contestants"],
         ),
@@ -1014,6 +1015,7 @@ fn call_tool(
                 repo: args.text("repo")?,
                 from_agent_id: None,
                 no_header: args.flag("no_header")?,
+                place: args.text("place")?,
             })?;
             done(crate::format::fan_out_run_json(&run))
         }

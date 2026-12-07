@@ -25,24 +25,19 @@ use crate::browser_view::{
     BrowserView, BrowserViewEvent, MarkdownAskDelivery, PickAgent, PickDelivery, pick_text,
 };
 
-/// How a downloaded file is opened or revealed in Finder. Called off the main thread.
+/// How a downloaded file is opened or revealed in the file manager. Called off the main thread.
 pub(crate) trait DownloadOpener: Send + Sync {
     fn open(&self, root: &Path, name: &str, reveal: bool) -> Result<(), String>;
 }
 
 /// Opens or reveals a verified regular file strictly inside its downloads folder
-/// through macOS `/usr/bin/open`.
+/// through the desktop (`open` on macOS, `xdg-open` elsewhere).
 struct SystemDownloadOpener;
 
 impl DownloadOpener for SystemDownloadOpener {
     fn open(&self, root: &Path, name: &str, reveal: bool) -> Result<(), String> {
         let verified = verify_download_in_root(root, name, &tempest_core::config::home_dir())?;
-        let mut command = std::process::Command::new("/usr/bin/open");
-        if reveal {
-            command.arg("-R");
-        }
-        command.arg(&verified);
-        let status = command
+        let status = tempest_core::process::system_open(&verified, reveal)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -1273,30 +1268,48 @@ impl AppView {
 
     /// Show the selected worktree's repository on GitHub.
     pub(super) fn open_repo_in_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (repo_path, tools) = {
+        let (repo_path, tools, place) = {
             let core = self.core.read(cx);
             let repo_path = self.selected.as_deref().and_then(|path| {
                 let worktree =
                     core.worktrees.values().flatten().find(|worktree| worktree.path == path)?;
                 Some(PathBuf::from(&worktree.repo_path))
             });
-            (repo_path, pr::Tools::new(&core.config, &PathResolver::default()))
+            // A folder on a host: its remote is read there.
+            let place =
+                self.selected_host().and(self.selected.as_deref()).map(|path| core.pr_place(path));
+            (repo_path, pr::Tools::new(&core.config, &PathResolver::default()), place)
         };
-        let Some(repo_path) = repo_path else {
+        if repo_path.is_none() && place.is_none() {
             return;
-        };
+        }
+        let no_remote = || "This repository has no GitHub remote.".to_owned();
         cx.spawn_in(window, async move |this, cx| {
             let slug = cx
                 .background_executor()
-                .spawn(async move { pr::review::repo_slugs(&tools, &repo_path).into_iter().next() })
+                .spawn(async move {
+                    match (place, repo_path) {
+                        (Some(place), _) => match place? {
+                            super::pr::PrPlace::Host { runner, folder } => {
+                                pr::host::origin_slug(&runner, &folder)
+                            }
+                            super::pr::PrPlace::Here => Err(no_remote()),
+                        },
+                        (None, Some(repo_path)) => pr::review::repo_slugs(&tools, &repo_path)
+                            .into_iter()
+                            .next()
+                            .ok_or_else(no_remote),
+                        (None, None) => Err(no_remote()),
+                    }
+                })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| match slug {
-                Some(slug) => {
+                Ok(slug) => {
                     this.open_in_browser_tab(&format!("https://github.com/{slug}"), window, cx)
                 }
-                None => {
+                Err(error) => {
                     this.core.update(cx, |core, cx| {
-                        core.notice = Some("This repository has no GitHub remote.".to_owned());
+                        core.notice = Some(error);
                         cx.notify();
                     });
                 }
@@ -4232,6 +4245,10 @@ mod tests {
     #[gpui_kit::test]
     fn markdown_ask_claude_launch_runs_through_login_interactive_shell(cx: &mut TestAppContext) {
         use std::os::unix::fs::PermissionsExt as _;
+        if !tempest_core::shell::is_zsh(tempest_core::shell::login_shell()) {
+            eprintln!("skipped: the login shell is not zsh, which ZDOTDIR is for");
+            return;
+        }
 
         let (scratch, view, cx) = app_on_repo(cx);
         let zdotdir = scratch.config.join("zdotdir");

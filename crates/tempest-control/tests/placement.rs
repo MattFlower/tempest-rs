@@ -10,9 +10,13 @@ use std::time::{Duration, Instant};
 use tempest_control::service::{Caller, Control};
 use tempest_control::types::{AgentKind, CreateWorktreeParams};
 use tempest_core::config::Paths;
-use tempest_hc::{HcClient, find_hc, labels};
+use tempest_hc::{HcClient, ScratchCore, find_hc, labels};
 
 struct Scratch {
+    // Stopped first, however the test ends: the far core (and, before it,
+    // the local core whose link reaches it), then the local core.
+    _far_core: ScratchCore,
+    _core: ScratchCore,
     socket: PathBuf,
     client: HcClient,
     dir: tempfile::TempDir,
@@ -30,34 +34,14 @@ fn git(dir: &Path, args: &[&str]) {
     assert!(done.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&done.stderr));
 }
 
-fn start_core(hc: &Path, session: &str, state: &Path) -> HcClient {
-    let started = std::process::Command::new(hc)
-        .args(["server", "start"])
-        .env("HC_SESSION", session)
-        .env("XDG_STATE_HOME", state)
-        .env_remove("XDG_RUNTIME_DIR")
-        .env_remove("HC_SOCKET")
-        .output()
-        .unwrap();
-    assert!(started.status.success());
-    let socket = state.join("herdr-core").join(session).join(format!("{session}.sock"));
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        match HcClient::connect_socket(&socket) {
-            Ok(client) => return client,
-            Err(error) => assert!(Instant::now() < deadline, "{error}"),
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-}
-
 impl Scratch {
     fn start() -> Option<Scratch> {
         let hc = find_hc(&std::env::var("PATH").unwrap_or_default())?;
         let dir = tempfile::Builder::new().prefix("tp").tempdir_in("/tmp").unwrap();
         let session = format!("tp-{}", std::process::id());
-        let socket = dir.path().join("herdr-core").join(&session).join(format!("{session}.sock"));
-        let client = start_core(&hc, &session, dir.path());
+        let core = ScratchCore::start(&hc, &session, dir.path()).unwrap();
+        let socket = core.socket();
+        let client = core.connect().unwrap();
 
         // The far side: its own core, and its own home with a stand-in
         // `claude` on the login shell's PATH that writes down where it ran
@@ -82,13 +66,15 @@ impl Scratch {
         )
         .unwrap();
         let far_session = format!("tpf-{}", std::process::id());
+        let far_core = ScratchCore::watch_far(&hc, &far_session, far_state.path(), &core);
         let script = far_state.path().join("link.sh");
         std::fs::write(
             &script,
             format!(
-                "unset XDG_RUNTIME_DIR HC_SOCKET HC_SESSION\nHOME={} SHELL=/bin/sh XDG_STATE_HOME={} exec sh -c \"$1\"\n",
+                "unset XDG_RUNTIME_DIR HC_SOCKET HC_SESSION\nHOME={} SHELL=/bin/sh XDG_STATE_HOME={} HC_SOCKET={} exec sh -c \"$1\"\n",
                 far_home.display(),
                 far_state.path().display(),
+                tempest_hc::scratch_socket(far_state.path(), &far_session).display(),
             ),
         )
         .unwrap();
@@ -121,7 +107,15 @@ impl Scratch {
         let data = dir.path().join("data");
         std::fs::create_dir_all(&data).unwrap();
         std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let scratch = Scratch { socket, client, dir, far_home, _far_state: far_state };
+        let scratch = Scratch {
+            _far_core: far_core,
+            _core: core,
+            socket,
+            client,
+            dir,
+            far_home,
+            _far_state: far_state,
+        };
         let repo_path = scratch.repo();
         // Only agents decide here: no load average is over 64 per core.
         std::fs::write(
@@ -184,13 +178,6 @@ impl Scratch {
             serde_json::json!({ "entries": [{ "id": "already", "atMs": now }] }).to_string(),
         )
         .unwrap();
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = self.client.remove_machine("box");
-        let _ = self.client.stop_server();
     }
 }
 
@@ -311,6 +298,7 @@ fn a_fan_out_run_on_a_busy_mac_puts_its_contestants_on_a_host_at_the_base_commit
             repo: None,
             from_agent_id: None,
             no_header: true,
+            place: None,
         })
         .unwrap();
     assert_eq!(run.contestants.len(), 2);
@@ -343,4 +331,64 @@ fn a_fan_out_run_on_a_busy_mac_puts_its_contestants_on_a_host_at_the_base_commit
         .create_worktree(CreateWorktreeParams { name: "after".into(), ..Default::default() })
         .unwrap();
     assert_eq!(after.machine, None, "{:?}", after.placement);
+}
+
+#[test]
+fn a_fan_out_run_goes_where_it_is_asked_whatever_the_load() {
+    let Some(scratch) = Scratch::start() else {
+        eprintln!("skipped: hc is not installed");
+        return;
+    };
+    let fan_out = |name: &str, place: &str| tempest_control::types::FanOutParams {
+        prompt: "Fix it".into(),
+        contestants: vec![
+            tempest_core::fan_out::ContestantSpec::new(AgentKind::Claude, None, None),
+            tempest_core::fan_out::ContestantSpec::new(
+                AgentKind::Claude,
+                Some("opus".into()),
+                None,
+            ),
+        ],
+        base: tempest_core::vcs::BaseSpec::Trunk,
+        name: Some(name.into()),
+        repo: None,
+        from_agent_id: None,
+        no_header: true,
+        place: Some(place.into()),
+    };
+
+    // 1. This Mac has room, but the host was named: every contestant goes
+    //    there, at the base commit.
+    let there = scratch.control().fan_out(fan_out("far", "box")).unwrap();
+    assert_eq!(there.contestants.len(), 2);
+    for contestant in &there.contestants {
+        let (machine, path) =
+            tempest_core::hosts::parse_host_path(&contestant.worktree_path).expect("on a host");
+        assert_eq!(machine, "box");
+        assert!(Path::new(path).starts_with(&scratch.far_home), "{path}");
+    }
+
+    // The same run again: the names taken on the host (not on this Mac)
+    // are avoided rather than failing halfway.
+    let again = scratch.control().fan_out(fan_out("far", "box")).unwrap();
+    assert_eq!(again.contestants.len(), 2);
+    for (first, second) in there.contestants.iter().zip(&again.contestants) {
+        assert_ne!(first.worktree_name, second.worktree_name);
+        assert_ne!(first.branch_name, second.branch_name);
+        assert!(second.worktree_path.starts_with("ssh://box"), "{}", second.worktree_path);
+    }
+
+    // 2. This Mac is busy, but it was asked for: every contestant stays.
+    scratch.busy_here();
+    let here = scratch.control().fan_out(fan_out("near", "here")).unwrap();
+    assert_eq!(here.contestants.len(), 2);
+    for contestant in &here.contestants {
+        assert!(!contestant.worktree_path.starts_with("ssh://"), "{}", contestant.worktree_path);
+        assert!(contestant.worktree_identity.is_some());
+    }
+
+    // 3. A host there is no such thing as is refused before anything is made.
+    let refused = scratch.control().fan_out(fan_out("lost", "nowhere")).unwrap_err();
+    assert_eq!(refused.code, "host_not_found");
+    assert_eq!(scratch.control().fan_out_runs(None).unwrap().len(), 3);
 }

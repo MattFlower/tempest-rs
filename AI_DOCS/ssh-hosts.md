@@ -42,12 +42,11 @@ Host worktrees are not in `AppView::worktrees` and have no local repository
 (one may have a repository on its host: see the next section).
 Code that looks a worktree up there finds nothing, which is what keeps
 local-only features away from them; `refused_on_host` turns the commands
-that are still local-only (`LOCAL_ONLY`: scripts, pull requests, Find in
-Files, the Session panel, workspace Claude settings) into a notice. If you
+that are still local-only (`LOCAL_ONLY`: Check Out Pull Request for
+Review, Change Review, fan-out, Replace in Files, the Session panel, workspace Claude settings) into a notice. If you
 add a command that reads local-only state for the worktree, add it to that
 list. The things that follow the selection by themselves are guarded where
-they start: `refresh_scripts`, `find_changed`, the Session panel
-(`select_worktree` closes Find, while keeping the Files sidebar open).
+they start: the Session panel.
 
 `SessionStateStore::load` drops saved worktrees whose directory is gone; a
 host path is exempt, and goes when the folder is removed
@@ -153,7 +152,20 @@ with `ssh://` paths, in no `AppView::worktrees`, with no local repository.
   the run's base commit (`ensure_commit`, memoized per host); the
   contestant is then made by `create_worktree_at_commit` (a new branch at
   that exact commit, `--no-track`), and its prepare script runs there.
-  Otherwise it stays here. Both the dialog and `fan_out_agents` use it. A
+  Otherwise it stays here. Both the dialog and `fan_out_agents` use it.
+  `fan_out_agents`' `place` (`tempest run fan-out --place`) sets its `Want`
+  (`ContestantPlacer::wanting`): `here` keeps every contestant here, a
+  host's name sends every one there. A named host is checked before
+  anything is made, and before the run holds any agent slots
+  (`check_host_reachable`, then `ContestantPlacer::check`: a clone with the
+  base commit). It is refused as `host_not_found`, `host_unreachable`
+  (also when the host cannot be asked about its clone) or
+  `host_repo_missing`. The run's names are planned again with what that
+  clone already has (`host_worktrees::taken_names`: the worktrees
+  directory's entries and the local branches), so a repeated run gets
+  suffixes there as it does here. `ensure_commit` fetches from the remote
+  the clone is matched by (`origin`, or its only remote), as `probe_repo`
+  reads it. A
   host contestant has no `WorktreeIdentity`: its path is its `ssh://`
   path. In the Agent Runs view its numbers come from `changes_since`
   (numstat, untracked files and their lines, status, by the host's git);
@@ -201,15 +213,49 @@ path form in the file tree, editor tabs, saved session state and layout
   same-second remote edits and external deletions trigger the conflict banner
   instead of clobbering or recreating the file. Failed remote loads offer a
   Retry button and re-bind cleanly if the local `herdr-core` daemon reconnects.
-  In-memory whitespace save actions run on save; local LSP, import links and
-  external formatters are skipped. Committed-content gutter change markers and
-  the baseline diff overlay fetch `HEAD:./<name>` via `git show` on the host.
+  Formatting (Format Document, Format Selection, format on save, `.editorconfig`
+  indentation and whitespace rules) probes `.editorconfig`, formatter config
+  files and candidate binaries on the host in one `machine.exec` call (`HostFs::probe_format_env`),
+  runs external formatters (`Prettier`, `Ruff`, `Black`, `clang-format`, `gofmt`,
+  `rustfmt`, `dart format`, `terraform fmt`, `shfmt`) on the host via `machine.exec`
+  with stdin piped, and falls back to the host's language server when no external
+  formatter applies. Language servers run on the host through `tempest-lsp::remote::HcRemoteHost`
+  using an ephemeral unlabeled `herdr-core` terminal running a Python 3 stdio
+  bridge (`REMOTE_LSP_BRIDGE_PYTHON`), speaking the host's own `file://` URIs
+  (never `ssh://`), omitting the Mac's local `processId`, and sampling resident
+  memory with `ps` on that host rather than locally. Managed auto-installers are
+  disabled on SSH hosts: servers are resolved from `<worktree>/node_modules/.bin`
+  (for npm recipes) and the host's login `PATH`, reporting a clear error when
+  missing. Local import links remain disabled on host folders. Committed-content
+  gutter change markers and the baseline diff overlay fetch `HEAD:./<name>` via
+  `git show` on the host.
   Terminal editors (`nvim`, `vim`, `hx`, etc.) run on the host through
   `hosts::remote_editor_command` (`login_line`); local GUI editors (`code`,
   `zed`) fall back to the built-in editor.
 - **Go to File (`⌘P`) and Open Recent File (`⌘E`)**: Go to File lists files on
   the host via `git ls-files -z` (or `find` pruning `DEFAULT_IGNORED_DIRS`
   outside Git), capped at `MAX_FILES`.
+- **Find in Files (`app_view/find.rs`, `HostFs::search`)**: runs whole on the
+  host, as tempest2's design has it: one `machine.exec` of
+  `find_in_files::host_search_script` with the folder as `cwd` and the query
+  as an argument (never in the script). The script uses `rg --json` if the
+  host has it, else `git grep -z` in a repository (with the `grep.*`
+  settings that change its output pinned, and `DEFAULT_IGNORED_DIRS`
+  excluded by pathspec), else `grep -r --null`, names the tool on its first
+  line, and stops the search with `head` after `HOST_OUTPUT_LINES`.
+  `parse_host_search` reads grep records name first (a name can hold a
+  newline), finds the highlights again for the grep tools (with Rust's
+  `regex` for a regular expression, so ERE-only syntax is listed but not
+  highlighted), drops paths that are absolute, climb out with `..`, or pass
+  through `DEFAULT_IGNORED_DIRS`, and only then applies the
+  `MAX_LINES_PER_FILE` and `MAX_RESULTS` caps.
+  `SearchWithSnapshots::from_matches` groups the matches by file for the
+  panel without reading them (no snapshot, so nothing to replace against).
+  Host searches from a window run one at a time behind an async lock
+  (`FindSearches`); one whose cancel flag a later query has set skips its
+  turn, so typing never fills herdr-core's `exec` slots. Replace in Files
+  stays local-only: the Show Replace toggle is hidden on a host folder and
+  `replace-in-files` is in `LOCAL_ONLY`.
 - **Git view (`vcs_view.rs`, `host_fs::RemoteGit`)**: shares `GitChanges` via
   the `GitHost` trait. Every Git command runs through `machine.exec` with
   `argv` (`["git", "--literal-pathspecs", ...]`, no shell quoting, `-z`
@@ -264,6 +310,110 @@ native Windows SSH hosts are not supported yet.
     Helpers…** / **Update Helpers…**.
   - Nothing is downloaded or copied to a host until the person explicitly agrees
     in the confirmation prompt.
+
+## Scripts in a host folder
+
+The Run menu, Run Script and the Run pane work in a host folder as in a
+local worktree (`app_view/run.rs`):
+
+- **Found**: `gather_scripts` reads `BuildFiles` either here
+  (`BuildFiles::read_local`) or on the host (`HostFs::build_files`: one
+  `PRESENT_FILES_SCRIPT` call in the folder to learn which build and marker
+  files are there, then `file.read` of each build file). The same parsers
+  (`package_scripts_in`, `maven_scripts_in`, `gradle_scripts_in`) run on
+  both. Custom scripts and the hidden/disabled lists come from the settings
+  of the local repository the folder's `HostRepo` is linked to
+  (`worktree_repo_settings`); a plain folder has none. Without herdr-core,
+  or with the machine out of reach, only the custom scripts are offered.
+- **Run**: `scripts::host_launch` builds a `/bin/sh -c` line that execs
+  `"${SHELL:-/bin/sh}" -l -c <text>` (or `-l <file>`), so a script runs in
+  the user's login shell there as one runs in `zsh -l` here. No `PATH` from
+  this Mac goes with it. A script file under this Mac's home directory (or
+  `~`) is taken as `"$HOME"/…` there; a relative one is in the folder.
+  `REMOTE_REPOS` is the host's `git remote -v`. The terminal is a hosted one
+  on that machine, `kind` `run` (`RUN_KIND`).
+- **Bound to its machine**: the machine's ssh target and herdr-core id are
+  taken when the script is started (`HostBinding`) and given to the launch
+  (`expected_machine_target`/`_id`), and to a restart: an alias pointed
+  elsewhere meanwhile gets nothing.
+- **Owned by the Run pane, not by herdr-core**: a hosted terminal outlives
+  its view, so Stop, Restart, closing the tab, forgetting the folder,
+  removing the host (before the machine is let go of) and quitting end it
+  (`end_host_runs` → `HostRun::end`, off the main thread). Each run has a
+  cancel flag and a `LaunchGate` that its launch passes (`PreLaunchLock`)
+  until herdr-core has registered the terminal, and that ending it also
+  takes: a run is either ended once registered or never started, even when
+  stopped while its machine is out of reach. Ending one only counts on a
+  connected machine with the bound target; Restart starts the new run only
+  after the old one is confirmed ended, and says why otherwise.
+- **Left runs**: a `run` terminal is never adopted as a pane tab
+  (`adopt_created`, the startup `running` list). One no tab has
+  (`left_run`) is ended at startup, whenever a machine connects
+  (`end_left_runs`), and when herdr-core reports it created.
+- **Output of a quick script**: a remote terminal that has ended before it
+  is attached normally shows "history omitted"; a `RUN_KIND` one has its
+  history read, with the machine and terminal identity verified before and
+  after the read (`verified_run_history`).
+- The local worktree refresh that forgets Run panes of vanished worktrees
+  leaves host paths alone. Test Run in Repository Settings runs in the
+  selected host folder when Manage Scripts was opened from it.
+
+## Pull requests for a host folder
+
+Create Pull Request, Link Existing Pull Request, View PR in Browser,
+Open Repo in Browser and pushing more work to a pull request
+(`open_or_update_pr`) work in a host folder that is a Git checkout with
+a GitHub `origin` (`tempest-core::pr::host`, `app_view/pr.rs`). tempest2
+deferred pull requests for hosts, so this split is Tempest 3's own:
+
+| Operation | Where | Why |
+| --- | --- | --- |
+| The branch (`git rev-parse --abbrev-ref HEAD`), `origin`'s address (`git remote get-url origin`, parsed to `owner/repo` here), the last commit's subject and body, uncommitted files (`git status --porcelain=v1 -z`) | host | The work is there. |
+| `git push -u origin refs/heads/<branch>:refs/heads/<branch>` (Create, and pushing more) | host | From the host's clone with the host's own access, as placement's clones are made; with **Forward SSH agent**, this Mac's keys (`HcRunner` passes `host_fs::agent_env`). No commit is copied through this Mac. |
+| `gh repo view` (the default branch), `gh pr list --head --state=open` (an open pull request already there), `gh pr create --repo owner/repo --base <default> --head <branch>`, `gh pr view` (finding a branch's pull request, and checking a linked one before pushing to it), the PR detail and the PR watch's polls | this Mac | They need only `owner/repo` and a branch name, and `gh` is signed in here; the host needs no `gh` or token. `gh` runs in `std::env::temp_dir()` (`gh_cwd_here`), since the folder is not here and `--repo` names the repository. |
+
+- Every value goes to the host as an argument (`HostRunner`, argv through
+  `machine.exec`, no shell): the branch name, which may hold `;` or
+  `${IFS}`, is never in a command line; title and body only ever reach
+  `gh` here, as arguments too.
+- `PrPlace` is chosen per worktree path (`AppCore::pr_place`): `Here`, or
+  `Host { runner, folder }` for an `ssh://` path. Without herdr-core it is
+  an error in words. `pr_worktree` lets a host folder stand as a worktree
+  of itself (`repo_path` = its own path, Git), so the dialog and
+  `OpenPrState` (keyed by the `ssh://` path) are the local ones.
+- Checks before the push, so a refusal never leaves the remote changed:
+  `origin` is GitHub; none of its push addresses is another GitHub
+  repository (a fork as push address would publish the branch where the
+  pull request is not looked for; a non-GitHub push address is let be,
+  as for a local worktree); HEAD is on a branch; that branch is not the
+  default branch (the push would land on it); and it has no open pull
+  request yet (Create refuses and names it, rather than push and then
+  fail). The branch is pushed by name, not as HEAD, so a checkout made
+  between reading the branch and pushing cannot send another one.
+- Pushing more (`update_pr`) first asks GitHub about the linked pull
+  request: it must be in `origin`'s repository, not from a fork, and
+  from the branch the folder is on now; otherwise nothing is pushed.
+- With no Session panel in a host folder, **Create Pull Request…**
+  (`pr.create`) goes through `open_or_update_pr` there: it pushes to the
+  linked open pull request, or opens the form.
+- What git prints on the host must arrive whole and as UTF-8 (`git`
+  refuses otherwise), and only git's final newline is taken off, so the
+  branch named to `gh` is the one pushed. The form says when the host's
+  uncommitted files could not be counted, rather than show none.
+- A host out of reach, or no herdr-core, is said as such (also by Open
+  Repo in Browser), not as "no origin".
+- Jujutsu is not offered: a host folder is taken as Git.
+- Still local-only: **Check Out Pull Request for Review…** (`pr.review`;
+  it makes a worktree on this Mac), the Session panel (so the PR panel,
+  its watch options and the PR detail it asks for are not shown for a
+  host folder), PR Review's "checked out here" matching (`local_repos`
+  lists local worktrees only: PR Review reads files and runs language
+  servers on that checkout), so the review-comment monitor cannot be
+  turned on for a host folder, and with it the `tempest-pr` channel for
+  host Claude tabs: that needs `pr-channel.sock` reachable from the host
+  (an ssh `-R` stream-local forward, as `agent_forwards` keeps for the
+  SSH agent). Auto-archive of a merged pull request's worktree finds no
+  local worktree for a host folder and ends the watch without archiving.
 
 ## Host helpers: where they come from and where they go
 
@@ -597,8 +747,8 @@ loop --session tempest3-smoke-far`, write a `hosts.json` naming a folder on
 ## Not built
 
 From the design agreed for tempest2's `ssh-remotes` workspace (its
-`AI_DOCS/ssh-hosts.md`): Find in Files, jj view, external formatters and LSP
-over the line, scripts and pull requests for host folders, moving a session
+`AI_DOCS/ssh-hosts.md`): jj view, the pull-request pieces listed under
+"Pull requests for a host folder", moving a session
 host → Mac or host → host, detecting a dev server's port automatically from
 terminal output, history and AI Context for host sessions.
 
@@ -608,6 +758,8 @@ a host, and From Issue, From PR and Scheduled Work make worktrees on this
 Mac only; `.worktreeinclude`
 and archive scripts are not run on a host; titles, hiding and the Worktree
 Manager do not cover host worktrees; Jujutsu repositories are not placed.
-Fan-out contestants on hosts cannot open a pull request from Agent Runs,
+Fan-out contestants on hosts cannot open a pull request from Agent Runs
+(the worktree identity that guards it is checked on local paths only;
+selecting the host folder and using Create Pull Request works),
 are left out of the side-by-side file compare, and are not archived (no
 archive script, no archive lock) but deleted.

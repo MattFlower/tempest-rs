@@ -13,6 +13,12 @@ use tempest_lsp::registry::Registry;
 use super::super::{Content, EditorView, EditorViewEvent};
 use tempest_ui::lsp::LspContext;
 
+// The text input's own keys, which follow the platform: Command on macOS,
+// Control (and Control-Y to redo) elsewhere.
+const UNDO: &str = if cfg!(target_os = "macos") { "cmd-z" } else { "ctrl-z" };
+const REDO: &str = if cfg!(target_os = "macos") { "cmd-shift-z" } else { "ctrl-y" };
+const PASTE: &str = if cfg!(target_os = "macos") { "cmd-v" } else { "ctrl-v" };
+
 /// A scratch folder and a registry whose server is the stand-in.
 struct Served {
     _dir: tempfile::TempDir,
@@ -362,9 +368,9 @@ fn a_rename_reaches_open_editors_and_files_on_disk(cx: &mut TestAppContext) {
     assert_eq!(served.on_disk("d.md"), "old, but not this server's\n");
 
     // In this editor it is one step, which can be undone.
-    cx.simulate_keystrokes("cmd-z");
+    cx.simulate_keystrokes(UNDO);
     assert_eq!(text_of(&view, cx), "old - one\nuse old\n");
-    cx.simulate_keystrokes("cmd-shift-z");
+    cx.simulate_keystrokes(REDO);
     assert_eq!(text_of(&view, cx), "fresh - one\nuse fresh\n");
 
     // A file open with unsaved changes its server has not seen (it has
@@ -640,7 +646,7 @@ fn range_formatting_formats_only_the_selection_or_current_line(cx: &mut TestAppC
     });
     assert!(view.read_with(cx, |view, _| view.is_dirty()));
     // Undoable in one step.
-    cx.simulate_keystrokes("cmd-z");
+    cx.simulate_keystrokes(UNDO);
     assert_eq!(text_of(&view, cx), "first line\nsecond line\nthird line\n");
 
     // Empty selection formats the current line only.
@@ -674,14 +680,14 @@ fn format_on_paste_formats_only_the_pasted_range(cx: &mut TestAppContext) {
         served.window_with_settings(cx, "a.txt", "keep\nhere: \nkeep\n", Some(settings));
     cursor_to(&view, 11, cx);
     cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("pasted bit".into()));
-    cx.simulate_keystrokes("cmd-v");
+    cx.simulate_keystrokes(PASTE);
     eventually(cx, "the pasted range is formatted", |cx| {
         text_of(&view, cx) == "keep\nhere: PASTED BIT\nkeep\n"
     });
     // One undo reverts the format; a second reverts the paste.
-    cx.simulate_keystrokes("cmd-z");
+    cx.simulate_keystrokes(UNDO);
     assert_eq!(text_of(&view, cx), "keep\nhere: pasted bit\nkeep\n");
-    cx.simulate_keystrokes("cmd-z");
+    cx.simulate_keystrokes(UNDO);
     assert_eq!(text_of(&view, cx), "keep\nhere: \nkeep\n");
 
     // Multi-cursor paste formats only the pasted spans, leaves intervening
@@ -711,7 +717,7 @@ fn format_on_paste_formats_only_the_pasted_range(cx: &mut TestAppContext) {
         }
     });
     cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("bit".into()));
-    cx.simulate_keystrokes("cmd-v");
+    cx.simulate_keystrokes(PASTE);
     eventually(cx, "both pasted spans are formatted independently", |cx| {
         text_of(&multi, cx) == "top: BIT\nuntouched middle\nbottom: BIT\n"
     });
@@ -719,16 +725,16 @@ fn format_on_paste_formats_only_the_pasted_range(cx: &mut TestAppContext) {
     cx.simulate_input("!");
     assert_eq!(text_of(&multi, cx), "top: BIT!\nuntouched middle\nbottom: BIT!\n");
     // Undo reverts the `!` typing, then the formatting in one step.
-    cx.simulate_keystrokes("cmd-z");
+    cx.simulate_keystrokes(UNDO);
     assert_eq!(text_of(&multi, cx), "top: BIT\nuntouched middle\nbottom: BIT\n");
-    cx.simulate_keystrokes("cmd-z");
+    cx.simulate_keystrokes(UNDO);
     assert_eq!(text_of(&multi, cx), "top: bit\nuntouched middle\nbottom: bit\n");
 
     // With formatOnPaste off (default), pasting leaves the text alone.
     let (plain, cx) = served.window(cx, "b.txt", "before ");
     cursor_to(&plain, 7, cx);
     cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("raw".into()));
-    cx.simulate_keystrokes("cmd-v");
+    cx.simulate_keystrokes(PASTE);
     cx.run_until_parked();
     std::thread::sleep(Duration::from_millis(100));
     cx.run_until_parked();
@@ -809,7 +815,7 @@ fn undo_and_redo_do_not_trigger_on_type_formatting(cx: &mut TestAppContext) {
     let (view, cx) = served.window_with_settings(cx, "a.txt", "a=1;", Some(settings));
 
     // Undoing on an empty stack must not suppress a subsequent real trigger.
-    cx.simulate_keystrokes("cmd-z");
+    cx.simulate_keystrokes(UNDO);
     cx.run_until_parked();
 
     // Delete `;`, then undo to reinsert `;` via history replay: on-type
@@ -817,14 +823,14 @@ fn undo_and_redo_do_not_trigger_on_type_formatting(cx: &mut TestAppContext) {
     cursor_to(&view, 4, cx);
     cx.simulate_keystrokes("backspace");
     assert_eq!(text_of(&view, cx), "a=1");
-    cx.simulate_keystrokes("cmd-z");
+    cx.simulate_keystrokes(UNDO);
     cx.run_until_parked();
     std::thread::sleep(Duration::from_millis(120));
     cx.run_until_parked();
     assert_eq!(text_of(&view, cx), "a=1;");
 
     // Redo still works because no extra formatting undo step was pushed.
-    cx.simulate_keystrokes("cmd-shift-z");
+    cx.simulate_keystrokes(REDO);
     assert_eq!(text_of(&view, cx), "a=1");
 
     // Now typing `;` for real triggers on-type formatting.
@@ -861,6 +867,6 @@ fn format_document_is_undoable_and_preserves_live_selection(cx: &mut TestAppCont
     });
     assert_eq!(selected, "second");
     // Format Document is undoable in one step.
-    cx.simulate_keystrokes("cmd-z");
+    cx.simulate_keystrokes(UNDO);
     assert_eq!(text_of(&view, cx), "first line\nsecond line\n");
 }

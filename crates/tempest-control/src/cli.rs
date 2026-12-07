@@ -239,8 +239,8 @@ fn execute(
             let sent = connect()?.reply(message, from, no_header, now)?;
             io.show(json, &sent, format::sent(&sent));
         }
-        Command::AgentRead { target, lines, raw: _ } => {
-            let output = connect()?.read(&target, lines)?;
+        Command::AgentRead { target, lines, raw } => {
+            let output = connect()?.read(&target, lines, raw)?;
             io.show(json, &output, output.text.clone());
         }
         Command::AgentInbox { target, limit, pending } => {
@@ -279,7 +279,17 @@ fn execute(
                 .map_err(|message| ControlError::not_found("review_not_found", message))?;
             show_review(io, json, &report, all);
         }
-        Command::RunFanOut { prompt, prompt_file, agents, base, name, repo, from, no_header } => {
+        Command::RunFanOut {
+            prompt,
+            prompt_file,
+            agents,
+            base,
+            name,
+            repo,
+            from,
+            no_header,
+            place,
+        } => {
             let prompt_text = prompt_of(&Launch { prompt, prompt_file, ..Default::default() }, io)?
                 .unwrap_or_default();
             let run = connect()?.fan_out(FanOutParams {
@@ -290,6 +300,7 @@ fn execute(
                 repo,
                 from_agent_id: from,
                 no_header,
+                place,
             })?;
             io.show(json, &format::fan_out_run_json(&run), format::fan_out_run(&run));
         }

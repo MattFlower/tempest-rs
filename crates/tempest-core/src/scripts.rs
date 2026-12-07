@@ -41,19 +41,75 @@ fn regex(cell: &'static OnceLock<Regex>, pattern: &str) -> &'static Regex {
     cell.get_or_init(|| Regex::new(pattern).expect("a valid pattern"))
 }
 
+/// The build files a worktree's scripts are found in.
+pub const BUILD_FILES: [&str; 4] = ["package.json", "pom.xml", "build.gradle", "build.gradle.kts"];
+/// The files whose mere presence says how they are run: a package
+/// manager's lock file, a build tool's wrapper.
+pub const MARKER_FILES: [&str; 6] =
+    ["bun.lock", "bun.lockb", "yarn.lock", "pnpm-lock.yaml", "mvnw", "gradlew"];
+
+/// What scripts are found from: the text of a worktree's build files and
+/// which of the marker files it has. Read here with [`BuildFiles::read_local`],
+/// or from a folder on another machine.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BuildFiles {
+    /// The text of each of [`BUILD_FILES`] there is, by name.
+    pub texts: BTreeMap<String, String>,
+    /// Those of [`MARKER_FILES`] (and of [`BUILD_FILES`]) that are there.
+    pub present: std::collections::BTreeSet<String>,
+}
+
+impl BuildFiles {
+    /// Read a worktree on this machine. Blocks.
+    pub fn read_local(worktree: &Path) -> Self {
+        let mut files = BuildFiles::default();
+        for name in BUILD_FILES {
+            if let Ok(text) = std::fs::read_to_string(worktree.join(name)) {
+                files.texts.insert(name.to_owned(), text);
+                files.present.insert(name.to_owned());
+            }
+        }
+        for name in MARKER_FILES {
+            if worktree.join(name).exists() {
+                files.present.insert(name.to_owned());
+            }
+        }
+        files
+    }
+
+    fn text(&self, name: &str) -> Option<&str> {
+        self.texts.get(name).map(String::as_str)
+    }
+
+    fn has(&self, name: &str) -> bool {
+        self.present.contains(name)
+    }
+}
+
+/// Which of the files named as its arguments are in the current
+/// directory, one name a line. For a folder on another machine, where
+/// it is run by `/bin/sh` in that folder.
+pub const PRESENT_FILES_SCRIPT: &str =
+    r#"for f in "$@"; do if [ -e "$f" ]; then printf '%s\n' "$f"; fi; done"#;
+
 /// The `scripts` of `package.json`, run with whichever package manager
 /// the lock file says the project uses.
 pub fn package_scripts(worktree: &Path) -> Vec<Script> {
-    let Ok(raw) = std::fs::read(worktree.join("package.json")) else {
+    package_scripts_in(&BuildFiles::read_local(worktree))
+}
+
+/// [`package_scripts`], from build files already read.
+pub fn package_scripts_in(files: &BuildFiles) -> Vec<Script> {
+    let Some(raw) = files.text("package.json") else {
         return Vec::new();
     };
-    let Ok(package) = serde_json::from_slice::<serde_json::Value>(&raw) else {
+    let Ok(package) = serde_json::from_str::<serde_json::Value>(raw) else {
         return Vec::new();
     };
     let Some(scripts) = package["scripts"].as_object() else {
         return Vec::new();
     };
-    let has = |file: &str| worktree.join(file).exists();
+    let has = |file: &str| files.has(file);
     let runner = if has("bun.lock") || has("bun.lockb") {
         "bun"
     } else if has("yarn.lock") {
@@ -69,10 +125,15 @@ pub fn package_scripts(worktree: &Path) -> Vec<Script> {
 /// Maven's lifecycle phases, and the goals of well-known plugins the
 /// `pom.xml` uses. The wrapper is preferred when the project has one.
 pub fn maven_scripts(worktree: &Path) -> Vec<Script> {
-    let Ok(raw) = std::fs::read_to_string(worktree.join("pom.xml")) else {
+    maven_scripts_in(&BuildFiles::read_local(worktree))
+}
+
+/// [`maven_scripts`], from build files already read.
+pub fn maven_scripts_in(files: &BuildFiles) -> Vec<Script> {
+    let Some(raw) = files.text("pom.xml").map(str::to_owned) else {
         return Vec::new();
     };
-    let runner = if worktree.join("mvnw").exists() { "./mvnw" } else { "mvn" };
+    let runner = if files.has("mvnw") { "./mvnw" } else { "mvn" };
 
     // Without comments, so a plugin that is commented out is not offered.
     // Repeated until nothing changes, for comment markers inside comments.
@@ -127,18 +188,21 @@ pub fn maven_scripts(worktree: &Path) -> Vec<Script> {
 /// Gradle's lifecycle tasks, the tasks of well-known plugins the build
 /// file applies, and the tasks it defines itself.
 pub fn gradle_scripts(worktree: &Path) -> Vec<Script> {
-    let Some(raw) = ["build.gradle", "build.gradle.kts"]
-        .iter()
-        .find_map(|name| std::fs::read_to_string(worktree.join(name)).ok())
+    gradle_scripts_in(&BuildFiles::read_local(worktree))
+}
+
+/// [`gradle_scripts`], from build files already read.
+pub fn gradle_scripts_in(files: &BuildFiles) -> Vec<Script> {
+    let Some(raw) = ["build.gradle", "build.gradle.kts"].iter().find_map(|name| files.text(name))
     else {
         return Vec::new();
     };
-    let runner = if worktree.join("gradlew").exists() { "./gradlew" } else { "gradle" };
+    let runner = if files.has("gradlew") { "./gradlew" } else { "gradle" };
 
     // Without comments. A `//` after a colon is part of a URL, not a comment.
     static BLOCK_COMMENT: OnceLock<Regex> = OnceLock::new();
     static LINE_COMMENT: OnceLock<Regex> = OnceLock::new();
-    let text = regex(&BLOCK_COMMENT, r"(?s)/\*.*?\*/").replace_all(&raw, "");
+    let text = regex(&BLOCK_COMMENT, r"(?s)/\*.*?\*/").replace_all(raw, "");
     let text = regex(&LINE_COMMENT, r"(?m)(^|[^:])//.*$").replace_all(&text, "$1").into_owned();
 
     let tasks_of = |plugin: &str| -> &'static [&'static str] {
@@ -259,10 +323,12 @@ pub fn launch(
         {
             (Some(path), _) => {
                 let file = script_file(path, worktree_path, home);
-                vec!["/bin/zsh".to_owned(), "-l".to_owned(), file.to_string_lossy().into_owned()]
+                let shell = crate::shell::login_shell().to_owned();
+                vec![shell, "-l".to_owned(), file.to_string_lossy().into_owned()]
             }
             (None, Some(text)) => {
-                vec!["/bin/zsh".to_owned(), "-l".to_owned(), "-c".to_owned(), text.to_owned()]
+                let shell = crate::shell::login_shell().to_owned();
+                vec![shell, "-l".to_owned(), "-c".to_owned(), text.to_owned()]
             }
             (None, None) => return None,
         };
@@ -274,6 +340,77 @@ pub fn launch(
     ]);
     env.extend(params.clone());
     Some(Launch { command, cwd: worktree_path.to_owned(), env })
+}
+
+/// How to run a script in a folder on another machine: like [`launch`],
+/// with the user's login shell there in place of zsh here, so that its
+/// start-up files set `PATH` as they do in a terminal on that machine.
+/// Nothing of this Mac's environment goes with it: no `PATH` is seeded.
+///
+/// A script file is found as it would be here, with what stands for the
+/// home directory (a `~`, or this Mac's home directory, which a `~` was
+/// turned into when the script was saved) taken as the home directory
+/// there. The command is for `/bin/sh` on the host, which starts the
+/// login shell; the cwd is the folder there.
+pub fn host_launch(
+    remote_worktree: &str,
+    worktree_name: &str,
+    remote_repos: &[String],
+    script: Option<&str>,
+    script_path: Option<&str>,
+    params: &BTreeMap<String, String>,
+    local_home: &Path,
+) -> Option<Launch> {
+    use crate::agents::shell_quote;
+    const LOGIN_SHELL: &str = r#"exec "${SHELL:-/bin/sh}" -l"#;
+    let line =
+        match (script_path.filter(|path| !path.is_empty()), script.filter(|text| !text.is_empty()))
+        {
+            (Some(path), _) => {
+                format!("{LOGIN_SHELL} {}", host_script_file(path, remote_worktree, local_home))
+            }
+            (None, Some(text)) => format!("{LOGIN_SHELL} -c {}", shell_quote(text)),
+            (None, None) => return None,
+        };
+    let mut env = BTreeMap::from([
+        ("REMOTE_REPOS".to_owned(), remote_repos.join(" ")),
+        ("WORKTREE_NAME".to_owned(), worktree_name.to_owned()),
+        ("WORKSPACE_NAME".to_owned(), worktree_name.to_owned()),
+    ]);
+    env.extend(params.clone());
+    Some(Launch {
+        command: vec!["/bin/sh".to_owned(), "-c".to_owned(), line],
+        cwd: remote_worktree.to_owned(),
+        env,
+    })
+}
+
+/// A script file's path on another machine, as a word for `/bin/sh`
+/// there: under `"$HOME"` when it is under the home directory, as it is
+/// when absolute, and in the folder otherwise.
+fn host_script_file(script_path: &str, remote_worktree: &str, local_home: &Path) -> String {
+    use crate::agents::shell_quote;
+    let typed = script_path.trim();
+    let home = local_home.to_string_lossy();
+    let home = home.trim_end_matches('/');
+    let under_home = if typed == "~" {
+        Some("")
+    } else if let Some(rest) = typed.strip_prefix("~/") {
+        Some(rest)
+    } else if !home.is_empty() {
+        typed.strip_prefix(home).and_then(|rest| match rest {
+            "" => Some(""),
+            rest => rest.strip_prefix('/'),
+        })
+    } else {
+        None
+    };
+    match under_home {
+        Some("") => r#""$HOME""#.to_owned(),
+        Some(rest) => format!(r#""$HOME"/{}"#, shell_quote(rest.trim_start_matches('/'))),
+        None if typed.starts_with('/') => shell_quote(typed),
+        None => shell_quote(&crate::hosts::join_remote_path(remote_worktree, typed)),
+    }
 }
 
 /// What a script file made here starts as.
@@ -561,6 +698,101 @@ mod tests {
     }
 
     #[test]
+    fn build_files_read_here_or_listed_there_give_the_same_scripts() {
+        let package = r#"{ "scripts": { "dev": "vite" } }"#;
+        let dir = project(&[
+            ("package.json", package),
+            ("yarn.lock", ""),
+            ("build.gradle.kts", "plugins { application }"),
+            ("gradlew", ""),
+        ]);
+        let here = BuildFiles::read_local(dir.path());
+        // What a host says: which files are there (the listing script,
+        // run by `/bin/sh` in the folder), then the text of the build files.
+        let listed = std::process::Command::new("/bin/sh")
+            .args(["-c", PRESENT_FILES_SCRIPT, "_"])
+            .args(BUILD_FILES)
+            .args(MARKER_FILES)
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        let mut there = BuildFiles::default();
+        for name in String::from_utf8(listed.stdout).unwrap().lines() {
+            there.present.insert(name.to_owned());
+            if BUILD_FILES.contains(&name) {
+                let text = std::fs::read_to_string(dir.path().join(name)).unwrap();
+                there.texts.insert(name.to_owned(), text);
+            }
+        }
+        assert_eq!(here, there);
+        assert_eq!(package_scripts_in(&there)[0].command, "yarn run dev");
+        assert_eq!(gradle_scripts_in(&there)[0].command, "./gradlew clean");
+        assert!(maven_scripts_in(&there).is_empty());
+        assert!(package_scripts_in(&BuildFiles::default()).is_empty());
+    }
+
+    #[test]
+    fn a_script_on_a_host_runs_in_the_login_shell_there() {
+        let home = Path::new("/Users/me");
+        let params = BTreeMap::from([("TARGET".to_owned(), "prod".to_owned())]);
+        let repos = vec!["acme/app".to_owned()];
+        let launch = |script: Option<&str>, path: Option<&str>| {
+            host_launch("/srv/app", "feature", &repos, script, path, &params, home)
+        };
+        let inline = launch(Some("npm run dev"), None).unwrap();
+        assert_eq!(
+            inline.command,
+            ["/bin/sh", "-c", r#"exec "${SHELL:-/bin/sh}" -l -c 'npm run dev'"#]
+        );
+        assert_eq!(inline.cwd, "/srv/app");
+        assert_eq!(inline.env["REMOTE_REPOS"], "acme/app");
+        assert_eq!(inline.env["WORKTREE_NAME"], "feature");
+        assert_eq!(inline.env["WORKSPACE_NAME"], "feature");
+        assert_eq!(inline.env["TARGET"], "prod");
+        assert!(!inline.env.contains_key("PATH"), "nothing of this Mac's PATH");
+
+        let file = |path: &str| launch(None, Some(path)).unwrap().command[2].clone();
+        let run = r#"exec "${SHELL:-/bin/sh}" -l"#;
+        assert_eq!(file("scripts/go.sh"), format!("{run} '/srv/app/scripts/go.sh'"));
+        assert_eq!(file("/opt/go.sh"), format!("{run} '/opt/go.sh'"));
+        assert_eq!(file("~/bin/go.sh"), format!(r#"{run} "$HOME"/'bin/go.sh'"#));
+        assert_eq!(file("/Users/me/bin/go.sh"), format!(r#"{run} "$HOME"/'bin/go.sh'"#));
+        assert_eq!(file("/Users/meow/go.sh"), format!("{run} '/Users/meow/go.sh'"));
+        assert_eq!(file("it's.sh"), format!(r#"{run} '/srv/app/it'\''s.sh'"#));
+        // A file wins over inline text, as here; neither is nothing to run.
+        assert!(launch(Some("x"), Some("go.sh")).unwrap().command[2].ends_with("go.sh'"));
+        assert!(launch(None, None).is_none());
+        assert!(launch(Some(""), Some("")).is_none());
+    }
+
+    #[test]
+    fn a_host_scripts_line_runs_what_it_says() {
+        // `/bin/sh` reads the line as a host's would; a stand-in login
+        // shell shows what it is handed.
+        let dir = tempfile::tempdir().unwrap();
+        let shell = dir.path().join("shell");
+        std::fs::write(&shell, "#!/bin/sh\nprintf '[%s]' \"$@\"\n").unwrap();
+        std::fs::set_permissions(&shell, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let ran = |launch: Launch| {
+            let out = std::process::Command::new(&launch.command[0])
+                .args(&launch.command[1..])
+                .env("SHELL", &shell)
+                .env("HOME", "/home/far")
+                .output()
+                .unwrap();
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let params = BTreeMap::new();
+        let home = Path::new("/Users/me");
+        let text = "echo \"it's\" $HOME; ls";
+        let inline = host_launch("/srv", "w", &[], Some(text), None, &params, home).unwrap();
+        assert_eq!(ran(inline), format!("[-l][-c][{text}]"));
+        let file = host_launch("/srv", "w", &[], None, Some("~/a b.sh"), &params, home).unwrap();
+        assert_eq!(ran(file), "[-l][/home/far/a b.sh]");
+    }
+
+    #[test]
     fn a_script_is_launched_in_a_login_shell_told_about_the_worktree() {
         let remotes = vec!["me/app".to_owned(), "upstream/app".to_owned()];
         let params = BTreeMap::from([("TARGET".to_owned(), "staging".to_owned())]);
@@ -568,7 +800,7 @@ mod tests {
         let inline =
             launch("/ws/app", "fix-login", &remotes, Some("make deploy"), None, &params, home)
                 .unwrap();
-        assert_eq!(inline.command, ["/bin/zsh", "-l", "-c", "make deploy"]);
+        assert_eq!(inline.command, [crate::shell::login_shell(), "-l", "-c", "make deploy"]);
         assert_eq!(inline.cwd, "/ws/app");
         assert_eq!(inline.env["REMOTE_REPOS"], "me/app upstream/app");
         assert_eq!(inline.env["WORKTREE_NAME"], "fix-login");
@@ -588,7 +820,7 @@ mod tests {
         let file =
             launch("/ws/app", "x", &[], Some("ignored"), Some("/ws/app/run.sh"), &none, home)
                 .unwrap();
-        assert_eq!(file.command, ["/bin/zsh", "-l", "/ws/app/run.sh"]);
+        assert_eq!(file.command, [crate::shell::login_shell(), "-l", "/ws/app/run.sh"]);
         assert_eq!(launch("/ws/app", "x", &[], None, None, &none, home), None);
         assert_eq!(launch("/ws/app", "x", &[], Some(""), Some(""), &none, home), None);
     }
@@ -612,7 +844,7 @@ mod tests {
             assert_eq!(script_file(kept, "/ws/app", home), Path::new(file), "{kept}");
             let launched =
                 launch("/ws/app", "x", &[], None, Some(kept), &BTreeMap::new(), home).unwrap();
-            assert_eq!(launched.command, ["/bin/zsh", "-l", file], "{kept}");
+            assert_eq!(launched.command, [crate::shell::login_shell(), "-l", file], "{kept}");
             assert_eq!(launched.cwd, "/ws/app");
         }
     }
@@ -644,7 +876,7 @@ mod tests {
         // And the launch runs the file as tempest2 does.
         let path = file.to_string_lossy();
         let launched = launch("/ws/app", "x", &[], Some(""), Some(&path), &BTreeMap::new(), home);
-        assert_eq!(launched.unwrap().command, ["/bin/zsh", "-l", path.as_ref()]);
+        assert_eq!(launched.unwrap().command, [crate::shell::login_shell(), "-l", path.as_ref()]);
     }
 
     #[test]

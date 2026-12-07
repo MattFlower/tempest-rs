@@ -37,6 +37,7 @@ mod multi_window_tests;
 mod phone;
 mod port_forwards;
 mod pr;
+mod pr_monitor;
 mod pr_watch;
 mod run;
 mod scheduled_work;
@@ -155,6 +156,7 @@ pub(crate) const AVAILABLE_COMMANDS: &[&str] = &[
     "open-settings",
     "run-pane.toggle",
     "find-in-files",
+    "replace-in-files",
     "vcs-view",
     "vcs.refresh",
     "vcs.add-comment",
@@ -224,7 +226,30 @@ fn is_available(command_id: &str) -> bool {
 }
 
 /// The normalized chord for a key press, in the registry's spelling.
-fn chord_from_event(event: &KeyDownEvent) -> Option<String> {
+/// The chord a key press stands for in the keymap, where `cmd` is the
+/// command key: ⌘ on macOS; Ctrl or Super elsewhere, unless the press is a
+/// control character that `yield_ctrl` keeps for a terminal program or Vim.
+fn chord_from_event(event: &KeyDownEvent, yield_ctrl: bool) -> Option<String> {
+    let keystroke = &event.keystroke;
+    let modifiers = keystroke.modifiers;
+    let ctrl_is_command = !cfg!(target_os = "macos")
+        && modifiers.control
+        && !(yield_ctrl && tempest_ui::keys::is_control_character(keystroke));
+    chord_with(event, modifiers.platform || ctrl_is_command, modifiers.control && !ctrl_is_command)
+}
+
+/// The chord a key press makes taken literally, Ctrl as Ctrl: off macOS,
+/// tried when the press as a command chord is bound to nothing, so that
+/// bindings written with `ctrl` (Signature Help's `ctrl+shift+space`)
+/// still work there.
+fn literal_chord_from_event(event: &KeyDownEvent) -> Option<String> {
+    let modifiers = event.keystroke.modifiers;
+    (!cfg!(target_os = "macos") && modifiers.control)
+        .then(|| chord_with(event, modifiers.platform, true))
+        .flatten()
+}
+
+fn chord_with(event: &KeyDownEvent, cmd: bool, ctrl: bool) -> Option<String> {
     let keystroke = &event.keystroke;
     let modifiers = keystroke.modifiers;
     // Bindings name the unshifted key, whatever the platform reports.
@@ -242,13 +267,7 @@ fn chord_from_event(event: &KeyDownEvent) -> Option<String> {
         "~" => "`",
         other => other,
     };
-    tempest_core::keystroke::chord(
-        &key.to_lowercase(),
-        modifiers.platform,
-        modifiers.control,
-        modifiers.alt,
-        modifiers.shift,
-    )
+    tempest_core::keystroke::chord(&key.to_lowercase(), cmd, ctrl, modifiers.alt, modifiers.shift)
 }
 
 /// One terminal's contents waiting to be written out.
@@ -410,6 +429,12 @@ fn session_root(session: &SessionStateStore) -> PathBuf {
 /// its `worktree` label matches, remote terminals are bound to the exact SSH
 /// machine named in their core address, and local terminals never match host
 /// paths (nor remote terminals local paths).
+/// Whether a hosted terminal runs a script of a Run pane (on another
+/// machine): it is never a pane's tab.
+fn is_run_terminal(terminal: &HcTerminal) -> bool {
+    terminal.labels.get(tempest_hc::labels::KIND).map(String::as_str) == Some(run::RUN_KIND)
+}
+
 fn running_matches_worktree(terminal: &HcTerminal, worktree_path: &str) -> bool {
     if !SessionHost::valid_remote_ownership(terminal) {
         return false;
@@ -476,6 +501,7 @@ pub struct AppView {
     refocus: bool,
     /// Find in Files, when it is open.
     find: Option<find::FindPanel>,
+    find_searches: find::FindSearches,
     /// The worktrees showing their VCS view in place of their panes.
     vcs_mode: HashSet<String>,
     git_views: HashMap<String, Entity<crate::vcs_view::GitView>>,
@@ -585,6 +611,7 @@ impl AppView {
         // Repaint whenever shared process-wide state changes.
         cx.observe(&core, |this, _, cx| {
             this.sync_move_dialog_wait(cx);
+            this.sync_pr_review_monitor_context(cx);
             cx.notify();
         })
         .detach();
@@ -721,6 +748,7 @@ impl AppView {
             notice: None,
             refocus,
             find: None,
+            find_searches: Default::default(),
             vcs_mode: HashSet::new(),
             git_views: HashMap::new(),
             jj_views: HashMap::new(),
@@ -1263,10 +1291,9 @@ impl AppView {
             core.schedule_save(cx);
         });
         self.save_layout(cx);
-        // The file tree follows the worktree. Find in Files is still local-only.
-        if tempest_core::hosts::is_host_path(path) {
-            self.find = None;
-        }
+        // Close Find/Replace on worktree switches so old worktree targets can
+        // never be replaced under the newly selected worktree.
+        self.close_find_panel();
         if self.sidebar_mode == SidebarMode::Files {
             self.show_files(cx);
         }
@@ -1633,7 +1660,7 @@ impl AppView {
                 if event.keystroke.key == "escape" {
                     self.recording_key = None;
                     cx.notify();
-                } else if let Some(chord) = chord_from_event(event) {
+                } else if let Some(chord) = chord_from_event(event, false) {
                     self.recording_key = None;
                     self.set_keybinding(command, Some(Some(chord)), cx);
                 }
@@ -1690,11 +1717,32 @@ impl AppView {
             cx.stop_propagation();
             return;
         }
-        let Some(chord) = chord_from_event(event) else {
+        // Off macOS, Ctrl with a letter in a terminal, or in the editor
+        // with Vim on, is a control character for the program or Vim;
+        // and the terminal's Copy, Paste and Find are its own.
+        let in_terminal = !cfg!(target_os = "macos")
+            && window
+                .context_stack()
+                .iter()
+                .any(|context| context.contains(crate::terminal_view::KEY_CONTEXT));
+        if in_terminal && tempest_ui::keys::terminal_command(&event.keystroke).is_some() {
+            return;
+        }
+        let editor = self.active_editor(window, cx);
+        let in_editor = editor.is_some();
+        let yield_ctrl = in_terminal
+            || (!cfg!(target_os = "macos")
+                && editor.is_some_and(|editor| editor.read(cx).vim_has_keyboard(window, cx)));
+        let Some(chord) = chord_from_event(event, yield_ctrl) else {
             return;
         };
-        let in_editor = self.active_editor(window, cx).is_some();
-        let outcome = self.core.update(cx, |core, _| core.keymap.press_in(&chord, in_editor));
+        let mut outcome = self.core.update(cx, |core, _| core.keymap.press_in(&chord, in_editor));
+        if outcome == KeyOutcome::Unbound
+            && let Some(literal) =
+                literal_chord_from_event(event).filter(|literal| *literal != chord)
+        {
+            outcome = self.core.update(cx, |core, _| core.keymap.press_in(&literal, in_editor));
+        }
         match outcome {
             KeyOutcome::Unbound => {}
             KeyOutcome::Aborted => cx.stop_propagation(),
@@ -1859,6 +1907,11 @@ impl AppView {
             // Review rather than toggling it.
             "pr-dashboard" => self.set_pr_review_open(true, window, cx),
             "view-pr-in-browser" => self.view_pr_in_browser(window, cx),
+            // In a host folder there is no Session panel to push from, so
+            // Create pushes to the pull request it has, if it has one.
+            "pr.create" if self.selected_host().is_some() => {
+                self.open_or_update_pr(false, window, cx)
+            }
             "pr.create" => self.open_pr_dialog(false, window, cx),
             "pr.link" => self.open_link_pr(window, cx),
             "pr.review" => self.open_review_pr(window, cx),
@@ -1881,6 +1934,11 @@ impl AppView {
             "debug.repo-settings" => {
                 if let Some(repo) = self.core.read(cx).repos.first().cloned() {
                     self.open_repo_settings(repo, window, cx);
+                }
+            }
+            "debug.manage-scripts" => {
+                if let Some(repo) = self.core.read(cx).repos.first().cloned() {
+                    self.open_manage_scripts(repo, window, cx);
                 }
             }
             "palette.recent-files" => self.open_recent_palette(window, cx),
@@ -1950,6 +2008,7 @@ impl AppView {
             }
             "run-pane.toggle" => self.toggle_run_pane(cx),
             "find-in-files" => self.toggle_find(window, cx),
+            "replace-in-files" => self.toggle_replace(window, cx),
             "vcs-view" if self.selected.is_none() => {}
             // Out of PR Review or the Worktree Manager into a VCS view
             // it was hiding: that is the view asked for, so it stays.
@@ -2467,6 +2526,11 @@ impl AppView {
             Some(Open::Spawn(command)) => {
                 std::thread::spawn(move || {
                     if let Some((program, arguments)) = command.split_first() {
+                        // Found as the menu found it: on the login shell's PATH.
+                        let program = tempest_core::open_in::spawn_program(
+                            program,
+                            &tempest_core::config::PathResolver::default(),
+                        );
                         let _ = std::process::Command::new(program)
                             .args(arguments)
                             .stdin(std::process::Stdio::null())
@@ -2877,6 +2941,29 @@ impl AppView {
         page.into_any_element()
     }
 
+    /// Repository settings applying to `worktree_path`: for local worktrees
+    /// its own repository, and for a host worktree belonging to a linked
+    /// `HostRepo`, the linked local repository's settings.
+    fn repo_settings_for_worktree(
+        core: &AppCore,
+        worktree_path: &str,
+    ) -> Option<tempest_core::config::RepoSettings> {
+        if tempest_core::hosts::is_host_path(worktree_path) {
+            let folder = core.host_folders.find(worktree_path)?;
+            let repo_path = folder.repo.as_deref()?;
+            let host_repo = core
+                .host_folders
+                .repos
+                .iter()
+                .find(|r| r.machine == folder.machine && r.path == repo_path)?;
+            let local_repo = host_repo.local_repo.as_deref()?;
+            return Some(core.repo_settings.get(local_repo).cloned().unwrap_or_default());
+        }
+        core.worktrees.values().flatten().find(|worktree| worktree.path == worktree_path).map(
+            |worktree| core.repo_settings.get(&worktree.repo_path).cloned().unwrap_or_default(),
+        )
+    }
+
     /// How an editor in the current worktree reaches language servers:
     /// nothing if they are switched off, globally or for the repository.
     fn lsp_context(&self, cx: &App) -> Option<LspContext> {
@@ -2885,11 +2972,13 @@ impl AppView {
         if core.config.lsp_disabled == Some(true) {
             return None;
         }
-        let worktree =
+        if tempest_core::hosts::is_host_path(&worktree_path) {
+            core.host.as_ref()?;
+            core.host_folders.find(&worktree_path)?;
+        } else {
             core.worktrees.values().flatten().find(|worktree| worktree.path == worktree_path)?;
-        let disabled = core
-            .repo_settings
-            .get(&worktree.repo_path)
+        }
+        let disabled = Self::repo_settings_for_worktree(core, &worktree_path)
             .is_some_and(|settings| settings.disable_lsp == Some(true));
         if disabled {
             return None;
@@ -2948,7 +3037,7 @@ impl AppView {
                 .children(memory.map(|shown| {
                     div()
                         .id(SharedString::from(format!("lsp-memory-{}", tab.id)))
-                        .font_family("Menlo")
+                        .font_family(tempest_ui::theme::mono_font())
                         .child(shown)
                         .tooltip(|window, cx| {
                             gpui_kit::component::tooltip::Tooltip::new("Resident memory")
@@ -2984,10 +3073,7 @@ impl AppView {
     fn format_settings(&self, cx: &App) -> Option<FormatSettings> {
         let worktree_path = self.selected.clone()?;
         let core = self.core.read(cx);
-        let repo =
-            core.worktrees.values().flatten().find(|worktree| worktree.path == worktree_path).map(
-                |worktree| core.repo_settings.get(&worktree.repo_path).cloned().unwrap_or_default(),
-            );
+        let repo = Self::repo_settings_for_worktree(core, &worktree_path);
         Some(FormatSettings { config: core.config.clone(), repo, worktree_path })
     }
 
@@ -3063,6 +3149,7 @@ impl AppView {
                 tempest_core::hosts::parse_host_path(&path)
             {
                 let (machine, remote_path) = (machine.to_owned(), remote_path.to_owned());
+                let lsp = self.lsp_context(cx);
                 match host {
                     Some(host) => {
                         let host_fs = crate::host_fs::HostFs::new(host.client().clone(), machine);
@@ -3073,6 +3160,7 @@ impl AppView {
                                 remote_path,
                                 line,
                                 view_state,
+                                lsp,
                                 format,
                                 window,
                                 cx,
@@ -3544,6 +3632,7 @@ impl AppView {
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(rect)),
             display_id,
+            app_id: Some(tempest_core::config::app_id().to_owned()),
             ..gpui_kit::component::TitleBar::window_options()
         }
     }
@@ -5235,10 +5324,17 @@ impl AppView {
 /// builder tests) still use the real `-l` / `-lic` login shells.
 #[cfg(test)]
 pub(super) fn test_shell_command(mut command: Vec<String>) -> Vec<String> {
-    if command.first().map(String::as_str) == Some("/bin/zsh") {
-        match command.get(1).map(String::as_str) {
-            Some("-lic") => command[1] = "-fc".to_owned(),
-            Some("-l") => command[1] = "-f".to_owned(),
+    let shell = tempest_core::shell::login_shell();
+    if command.first().map(String::as_str) == Some(shell) {
+        let zsh = tempest_core::shell::is_zsh(shell);
+        match (command.get(1).map(String::as_str), zsh) {
+            (Some("-lic"), true) => command[1] = "-fc".to_owned(),
+            (Some("-l"), true) => command[1] = "-f".to_owned(),
+            // bash and the rest read nothing when neither login nor interactive.
+            (Some("-lic"), false) => command[1] = "-c".to_owned(),
+            (Some("-l"), false) => {
+                command.remove(1);
+            }
             _ => {}
         }
     }

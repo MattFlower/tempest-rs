@@ -2727,7 +2727,7 @@ impl GitView {
                 .overflow_y_scroll()
                 .p_2()
                 .bg(theme::crust())
-                .font_family("Menlo")
+                .font_family(tempest_ui::theme::mono_font())
                 .text_size(px(11.));
             for line in backup.preview.lines() {
                 let (color, bg) = if line.starts_with('+') && !line.starts_with("+++") {

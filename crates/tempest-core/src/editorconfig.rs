@@ -243,15 +243,19 @@ fn apply(settings: &mut Settings, props: &[(String, String)]) {
     }
 }
 
-/// The `.editorconfig` files that apply to a file, nearest first, up to
-/// the worktree (or the filesystem root) or the first marked `root`.
-fn config_files(file: &Path, worktree: Option<&Path>) -> Vec<(PathBuf, Parsed)> {
-    let mut found = Vec::new();
+/// The settings for `file`, reading candidate `.editorconfig` files via
+/// `read_file` instead of touching the local filesystem (used for SSH hosts).
+pub fn resolve_with(
+    file: &Path,
+    worktree: Option<&Path>,
+    mut read_file: impl FnMut(&Path) -> Option<String>,
+) -> Settings {
+    let mut found: Vec<(PathBuf, Parsed)> = Vec::new();
     let mut dir = file.parent();
     while let Some(current) = dir {
         let candidate = current.join(".editorconfig");
-        if candidate.is_file() {
-            let parsed = parse(&std::fs::read_to_string(&candidate).unwrap_or_default());
+        if let Some(raw) = read_file(&candidate) {
+            let parsed = parse(&raw);
             let root = parsed.root;
             found.push((candidate, parsed));
             if root {
@@ -263,14 +267,8 @@ fn config_files(file: &Path, worktree: Option<&Path>) -> Vec<(PathBuf, Parsed)> 
         }
         dir = current.parent();
     }
-    found
-}
-
-/// The settings for `file`. Files nearer to it win over those further up,
-/// and later sections of one file over earlier ones.
-pub fn resolve(file: &Path, worktree: Option<&Path>) -> Settings {
     let mut settings = Settings::default();
-    for (path, parsed) in config_files(file, worktree).into_iter().rev() {
+    for (path, parsed) in found.into_iter().rev() {
         let Some(relative) = path.parent().and_then(|dir| file.strip_prefix(dir).ok()) else {
             continue;
         };
@@ -282,6 +280,14 @@ pub fn resolve(file: &Path, worktree: Option<&Path>) -> Settings {
         }
     }
     settings
+}
+
+/// The settings for `file`. Files nearer to it win over those further up,
+/// and later sections of one file over earlier ones.
+pub fn resolve(file: &Path, worktree: Option<&Path>) -> Settings {
+    resolve_with(file, worktree, |candidate| {
+        candidate.is_file().then(|| std::fs::read_to_string(candidate).unwrap_or_default())
+    })
 }
 
 #[cfg(test)]

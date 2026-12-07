@@ -439,7 +439,7 @@ fn file_chip(
         .rounded_sm()
         .bg(theme::surface0())
         .cursor_pointer()
-        .font_family("Menlo")
+        .font_family(tempest_ui::theme::mono_font())
         .text_size(px(11.))
         .text_color(theme::link())
         .hover(|style| style.bg(theme::surface1()))
@@ -856,7 +856,7 @@ pub fn render_orientation_brief(
                 .child(div().text_size(px(11.)).text_color(theme::overlay()).child(error.clone()))
                 .child(
                     div()
-                        .font_family("Menlo")
+                        .font_family(tempest_ui::theme::mono_font())
                         .text_size(px(11.))
                         .text_color(theme::subtext1())
                         .child(diagram.mermaid.clone()),
@@ -1211,7 +1211,7 @@ pub fn render_chapter_header(
                     .child(
                         div()
                             .flex_1()
-                            .font_family("Menlo")
+                            .font_family(tempest_ui::theme::mono_font())
                             .text_size(px(11.5))
                             .text_color(theme::text())
                             .child(value.to_owned()),
@@ -1255,7 +1255,7 @@ pub fn render_chapter_header(
                         .items_center()
                         .gap_2()
                         .pt_1()
-                        .font_family("Menlo")
+                        .font_family(tempest_ui::theme::mono_font())
                         .text_size(px(11.5))
                         .child(div().text_color(theme::red()).child(example.before_output.clone()))
                         .child(div().text_color(theme::overlay()).child("→"))

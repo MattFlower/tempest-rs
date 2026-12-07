@@ -67,7 +67,11 @@ fn shell_escape_if_needed(text: &str) -> String {
 /// sourced, replacing the shell with the program.
 fn through_login_shell(parts: &[String]) -> Vec<String> {
     let quoted: Vec<String> = parts.iter().map(|part| shell_quote(part)).collect();
-    vec!["/bin/zsh".to_owned(), "-lic".to_owned(), format!("exec {}", quoted.join(" "))]
+    vec![
+        crate::shell::login_shell().to_owned(),
+        "-lic".to_owned(),
+        format!("exec {}", quoted.join(" ")),
+    ]
 }
 
 /// A TOML basic string. JSON's string escapes are a subset of TOML's.
@@ -603,18 +607,51 @@ impl HostAgentArgs {
 
 /// The name agents know Tempest's MCP server by.
 pub const MCP_SERVER_NAME: &str = "tempest";
+/// The name Claude knows Tempest's PR review channel MCP server by.
+pub const PR_CHANNEL_SERVER_NAME: &str = "tempest-pr";
 /// Longer than the longest `wait_for_agent` (300 s); Codex allows 60 s by default.
 const CODEX_MCP_TOOL_TIMEOUT_SEC: u32 = 360;
 
 /// The `mcpServers` document Claude and Antigravity read: Tempest's tools,
 /// served by `tempest mcp` as a child of the agent.
 pub fn mcp_servers_json(tempest_binary: &Path) -> String {
-    let servers = json!({
-        "mcpServers": {
-            MCP_SERVER_NAME: { "command": tempest_binary.to_string_lossy(), "args": ["mcp"] },
+    claude_mcp_servers_json(tempest_binary, true, None)
+}
+
+/// Build the `mcpServers` document for Claude, optionally including `tempest`
+/// and/or the `tempest-pr` review-comment channel server.
+pub fn claude_mcp_servers_json(
+    tempest_binary: &Path,
+    include_tempest: bool,
+    channel: Option<(&Path, &str)>,
+) -> String {
+    let mut servers = serde_json::Map::new();
+    let bin = tempest_binary.to_string_lossy();
+    if include_tempest {
+        servers.insert(
+            MCP_SERVER_NAME.to_owned(),
+            json!({ "command": bin.as_ref(), "args": ["mcp"] }),
+        );
+    }
+    if let Some((socket_path, worktree_path)) = channel {
+        let mut env = serde_json::Map::new();
+        env.insert(
+            "TEMPEST_SOCKET_PATH".to_owned(),
+            Value::String(socket_path.to_string_lossy().into_owned()),
+        );
+        if !worktree_path.is_empty() {
+            env.insert("TEMPEST_WORKSPACE".to_owned(), Value::String(worktree_path.to_owned()));
         }
-    });
-    serde_json::to_string_pretty(&servers).expect("servers serialize")
+        servers.insert(
+            PR_CHANNEL_SERVER_NAME.to_owned(),
+            json!({
+                "command": bin.as_ref(),
+                "args": ["pr-channel"],
+                "env": env,
+            }),
+        );
+    }
+    serde_json::to_string_pretty(&json!({ "mcpServers": servers })).expect("servers serialize")
 }
 
 /// The inline TOML for Codex's `-c mcp_servers.tempest=<value>`.
@@ -794,6 +831,17 @@ fn split_at_double_dash(args: &[String]) -> (&[String], &[String]) {
     }
 }
 
+/// True when the user's configured `claudeArgs` already pass channel flags.
+fn claude_args_configure_channels(args: &[String]) -> bool {
+    let (head, _) = split_at_double_dash(args);
+    head.iter().any(|arg| {
+        arg == "--dangerously-load-development-channels"
+            || arg.starts_with("--dangerously-load-development-channels=")
+            || arg == "--channels"
+            || arg.starts_with("--channels=")
+    })
+}
+
 /// Remove permission-mode / skip-permission flags from Claude extra args (before
 /// `--`) so a scheduled run's explicit `PermissionMode` is authoritative.
 fn strip_claude_permission_args(args: &[String]) -> (Vec<String>, Vec<String>) {
@@ -917,6 +965,8 @@ pub struct LaunchParams {
     pub session_id: Option<String>,
     /// Claude only.
     pub plan_mode: bool,
+    /// Claude only: attach the `tempest-pr` review-comment channel MCP server.
+    pub with_channel: bool,
     /// Explicit permission mode for scheduled runs; `None` inherits the user's
     /// configured extra arguments unchanged.
     pub permission_mode: Option<PermissionMode>,
@@ -946,7 +996,8 @@ pub struct AgentLauncher<'a> {
     /// directory unless set.
     pub antigravity_root: Option<&'a Path>,
     /// Wrap the command via POSIX `hosts::login_line_with_path` (works with
-    /// bash, zsh, fish, and sh on Linux and macOS) instead of `/bin/zsh -lic`.
+    /// bash, zsh, fish, and sh on Linux and macOS) instead of the login
+    /// shell's `-lic`. For SSH hosts, whose shell is not known here.
     pub use_posix_login_shell: bool,
     /// Directory to prepend to `PATH` inside the login shell wrapper (used on
     /// SSH hosts so `~/.local/share/tempest/bin` is on `PATH`).
@@ -970,7 +1021,7 @@ impl<'a> AgentLauncher<'a> {
     }
 
     fn wrap_command(&self, parts: &[String]) -> Vec<String> {
-        if (self.use_posix_login_shell || cfg!(not(target_os = "macos")))
+        if self.use_posix_login_shell
             && let Some((program, args)) = parts.split_first()
         {
             let prepend = self.prepend_path.map(|p| p.to_string_lossy().into_owned());
@@ -1041,13 +1092,26 @@ impl<'a> AgentLauncher<'a> {
         if let Some(settings) = &settings {
             parts.extend(["--settings".to_owned(), settings.to_string_lossy().into_owned()]);
         }
-        let mcp_config = self.mcp().and_then(|tempest| {
-            let text = mcp_servers_json(tempest);
-            let path = self.paths.root().join(format!("mcp-{}.json", &short_hash(&text)[..12]));
-            (path.exists() || write_atomic(&path, text.as_bytes()).is_ok()).then_some(path)
-        });
+        let include_tempest = self.mcp().is_some();
+        let channel_socket = params.with_channel.then(|| self.paths.pr_channel_socket());
+        let mcp_config = self
+            .mcp_binary
+            .filter(|_| include_tempest || params.with_channel)
+            .and_then(|tempest| {
+                let channel =
+                    channel_socket.as_deref().map(|sock| (sock, params.worktree_path.as_str()));
+                let text = claude_mcp_servers_json(tempest, include_tempest, channel);
+                let path = self.paths.root().join(format!("mcp-{}.json", &short_hash(&text)[..12]));
+                (path.exists() || write_atomic(&path, text.as_bytes()).is_ok()).then_some(path)
+            });
         if let Some(mcp_config) = &mcp_config {
             parts.extend(["--mcp-config".to_owned(), mcp_config.to_string_lossy().into_owned()]);
+            if params.with_channel && !claude_args_configure_channels(&self.config.claude_args) {
+                parts.extend([
+                    "--dangerously-load-development-channels".to_owned(),
+                    format!("server:{PR_CHANNEL_SERVER_NAME}"),
+                ]);
+            }
         }
         let mut trailing_user_args = Vec::new();
         if let Some(mode) = params.permission_mode {
@@ -1393,7 +1457,7 @@ mod tests {
 
     /// The command line as the login shell will see it.
     fn shell_line(command: &AgentCommand) -> &str {
-        assert_eq!(&command.command[..2], ["/bin/zsh", "-lic"]);
+        assert_eq!(&command.command[..2], [crate::shell::login_shell(), "-lic"]);
         &command.command[2]
     }
 
@@ -2191,5 +2255,80 @@ mod tests {
         let model_pos = line.find("'--model' 'sonnet'").expect("model present");
         let sep_pos = line.find("'--' 'extra-pos'").expect("separator preserved");
         assert!(plan_pos < sep_pos && model_pos < sep_pos, "{line}");
+    }
+
+    #[test]
+    fn claude_with_channel_adds_tempest_pr_mcp_server() {
+        let mut fixture = Fixture::new();
+        let launcher = AgentLauncher {
+            mcp_binary: Some(Path::new("/usr/local/bin/tempest")),
+            ..fixture.launcher()
+        };
+
+        // Default (`with_channel: false`) omits `tempest-pr`.
+        let without = launcher
+            .claude(&LaunchParams { worktree_path: "/repo/wt-a".into(), ..Default::default() })
+            .unwrap();
+        let without_line = shell_line(&without);
+        let without_cfg_path =
+            without_line.split("'--mcp-config' '").nth(1).unwrap().split('\'').next().unwrap();
+        let without_json: Value =
+            serde_json::from_str(&std::fs::read_to_string(without_cfg_path).unwrap()).unwrap();
+        assert!(without_json["mcpServers"]["tempest"].is_object());
+        assert!(without_json["mcpServers"].get("tempest-pr").is_none());
+        assert!(
+            !without_line.contains("--dangerously-load-development-channels"),
+            "{without_line}"
+        );
+
+        // `with_channel: true` includes `tempest-pr` with socket & workspace env
+        // and opts the session into channel notifications for `server:tempest-pr`.
+        let with = launcher
+            .claude(&LaunchParams {
+                worktree_path: "/repo/wt-a".into(),
+                with_channel: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(with.mcp_active);
+        let with_line = shell_line(&with);
+        assert!(
+            with_line.contains("'--dangerously-load-development-channels' 'server:tempest-pr'"),
+            "{with_line}"
+        );
+        let with_cfg_path =
+            with_line.split("'--mcp-config' '").nth(1).unwrap().split('\'').next().unwrap();
+        let with_json: Value =
+            serde_json::from_str(&std::fs::read_to_string(with_cfg_path).unwrap()).unwrap();
+        let pr_srv = &with_json["mcpServers"]["tempest-pr"];
+        assert_eq!(pr_srv["command"], "/usr/local/bin/tempest");
+        assert_eq!(pr_srv["args"], json!(["pr-channel"]));
+        assert_eq!(
+            pr_srv["env"]["TEMPEST_SOCKET_PATH"],
+            fixture.paths.pr_channel_socket().to_string_lossy().as_ref()
+        );
+        assert_eq!(pr_srv["env"]["TEMPEST_WORKSPACE"], "/repo/wt-a");
+
+        // Still emitted even when all normal MCP tools and Change Review are disabled.
+        fixture.config.mcp_tools = Some(McpToolConfig::all_disabled());
+        fixture.config.change_review = Some(ChangeReviewMode::Off);
+        let channel_only_launcher = AgentLauncher {
+            mcp_binary: Some(Path::new("/usr/local/bin/tempest")),
+            ..fixture.launcher()
+        };
+        let channel_only = channel_only_launcher
+            .claude(&LaunchParams {
+                worktree_path: "/repo/wt-b".into(),
+                with_channel: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let only_line = shell_line(&channel_only);
+        let only_cfg_path =
+            only_line.split("'--mcp-config' '").nth(1).unwrap().split('\'').next().unwrap();
+        let only_json: Value =
+            serde_json::from_str(&std::fs::read_to_string(only_cfg_path).unwrap()).unwrap();
+        assert!(only_json["mcpServers"].get("tempest").is_none());
+        assert_eq!(only_json["mcpServers"]["tempest-pr"]["env"]["TEMPEST_WORKSPACE"], "/repo/wt-b");
     }
 }

@@ -482,7 +482,7 @@ fn hit_row(id: String, hit: &BlastHit, callbacks: &BlastCallbacks) -> gpui_kit::
                 .flex_1()
                 .min_w_0()
                 .truncate()
-                .font_family("Menlo")
+                .font_family(tempest_ui::theme::mono_font())
                 .text_color(theme::subtext())
                 .child(hit.snippet.clone()),
         )

@@ -438,6 +438,12 @@ impl AttachSink for GatedSink {
     }
 }
 
+/// The `kind` of a terminal that runs a script of the Run pane. Its output
+/// is the point of it, so a short script that has ended on another machine
+/// by the time it is attached still shows what it printed (read with its
+/// identity checked before and after).
+pub const RUN_KIND: &str = "run";
+
 /// Whether a terminal's address (`machine/t7`) is on another machine.
 pub fn is_remote(address: &str) -> bool {
     address.contains('/')
@@ -849,6 +855,11 @@ impl SessionHost {
             if spec.machine.is_none() {
                 let last = self.client.read(&terminal.address, ATTACH_HISTORY).map_err(err_wrap)?;
                 feeder.feed(last.trim_end().replace('\n', "\r\n").as_bytes());
+            } else if let Some(last) = attach_info
+                .as_ref()
+                .and_then(|info| self.verified_run_history(info, &terminal.address))
+            {
+                feeder.feed(last.trim_end().replace('\n', "\r\n").as_bytes());
             } else {
                 feeder.feed(b"\x1b[90m[Remote terminal ended; history omitted.]\x1b[0m\r\n");
             }
@@ -971,6 +982,23 @@ impl SessionHost {
     /// Re-query `herdr-core` with full host/target/machine-ID and terminal
     /// identity verification to check whether `address` finished between
     /// `terminal.run`/`list` and `terminal.attach`.
+    /// What a script's terminal on another machine left on screen once it
+    /// has ended: only for a [`RUN_KIND`] terminal, and only when the
+    /// machine and the terminal are proven to be the ones it was started as
+    /// both before and after the (alias-routed) read, so that an alias
+    /// pointed elsewhere meanwhile never shows another host's output.
+    fn verified_run_history(&self, info: &ReconnectInfo, address: &str) -> Option<String> {
+        if info.kind != RUN_KIND {
+            return None;
+        }
+        let before = self.verified_finished_terminal(info, address)?;
+        let last = self.client.read(address, ATTACH_HISTORY).ok()?;
+        let after = self.verified_finished_terminal(info, address)?;
+        (before.created_ms == after.created_ms
+            && before.labels.get(LABEL_INSTANCE) == after.labels.get(LABEL_INSTANCE))
+        .then_some(last)
+    }
+
     fn verified_finished_terminal(
         &self,
         info: &ReconnectInfo,
@@ -1050,6 +1078,8 @@ impl SessionHost {
                         if let Ok(last) = self.client.read(&finished.address, ATTACH_HISTORY) {
                             feeder.feed(last.trim_end().replace('\n', "\r\n").as_bytes());
                         }
+                    } else if let Some(last) = self.verified_run_history(info, &finished.address) {
+                        feeder.feed(last.trim_end().replace('\n', "\r\n").as_bytes());
                     } else {
                         feeder
                             .feed(b"\x1b[90m[Remote terminal ended; history omitted.]\x1b[0m\r\n");
@@ -1375,11 +1405,13 @@ mod tests {
                 tempest_hc::ScratchCore::watch_far(&hc, &session, state.path(), &scratch._core);
             let far = Far { _core, state, session };
             let dir = far.state.path().display();
+            let socket = tempest_hc::scratch_socket(far.state.path(), &far.session);
+            let socket = socket.display();
             std::fs::write(
                 far.state.path().join("link.sh"),
                 format!(
                     "[ -e {dir}/down ] && exit 1\necho $$ > {dir}/link.pid\nunset XDG_RUNTIME_DIR HC_SOCKET HC_SESSION\n\
-                     XDG_STATE_HOME={dir} exec sh -c \"$1\"\n"
+                     XDG_STATE_HOME={dir} HC_SOCKET={socket} exec sh -c \"$1\"\n"
                 ),
             )
             .unwrap();
@@ -1553,7 +1585,11 @@ mod tests {
             return;
         };
         let host = &scratch.host;
-        let script = "trap 'stty size' WINCH; echo ready; read line; exit 3";
+        // Polled rather than trapped: bash 5 (Linux's /bin/sh) runs a WINCH
+        // trap only once `read` returns.
+        let script = "s=$(stty size); echo ready; \
+                      while [ \"$(stty size)\" = \"$s\" ]; do sleep 0.05; done; \
+                      stty size; read line; exit 3";
         let (terminal, events) = host.open(spec(ID, script), TermSize::new(100, 30));
         wait_for(&terminal, "ready");
         terminal.resize(TermSize::new(132, 50));

@@ -62,10 +62,13 @@ use tempest_ui::widgets::{button, file_row, section};
 
 mod checks;
 mod chrome;
+mod monitor;
 mod workbench;
 
 use checks::ChecksPanelState;
 pub use checks::{CheckAgentTarget, UnconfirmedCheckLaunch};
+use monitor::MonitorPanelState;
+pub use monitor::PrMonitorContext;
 pub use workbench::write_mermaid_page;
 use workbench::{PlacedNote, Workbench};
 
@@ -146,6 +149,23 @@ pub enum PrReviewEvent {
     /// Which repositories are ignored and whether only recent pull
     /// requests are listed changed in the sidebar; to be saved.
     SetListScope { ignored_repos: Vec<String>, recent_only: bool },
+    /// Start or stop the PR review-comment monitor for the user's own checked-out PR.
+    TogglePrMonitor {
+        worktree: String,
+        owner: String,
+        repo: String,
+        number: u64,
+        url: String,
+        enable: bool,
+    },
+    /// Force an immediate poll for a monitored pull request ("Check now").
+    PollPrMonitorNow { worktree: String },
+    /// Approve and post a draft reply to GitHub.
+    ApprovePrDraft { draft_id: String },
+    /// Save an edited draft reply's text.
+    UpdatePrDraftText { draft_id: String, text: String },
+    /// Dismiss a draft reply (optionally flagging abandon).
+    DismissPrDraft { draft_id: String, abandon: bool },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -370,6 +390,7 @@ pub struct PrReviewView {
     /// Slide-down checks panel triggered by clicking the header checks triage pill.
     checks_bar_open: bool,
     checks: ChecksPanelState,
+    monitor: MonitorPanelState,
     // --- Comprehension workbench: guide, Ask, blast radius, post-pass ---
     config: AppConfig,
     lsp: Option<tempest_lsp::registry::Registry>,
@@ -581,6 +602,7 @@ impl PrReviewView {
         })
         .detach();
         let checks = ChecksPanelState::new(window, cx);
+        let monitor = MonitorPanelState::new(window, cx);
         let mut view = Self {
             tools,
             paths: None,
@@ -663,6 +685,7 @@ impl PrReviewView {
             review_bar_open: false,
             checks_bar_open: false,
             checks,
+            monitor,
             config: AppConfig::default(),
             lsp: None,
             agent_runner: Arc::new(ProcessRunner),
@@ -2725,12 +2748,13 @@ impl PrReviewView {
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
         let mods = &event.keystroke.modifiers;
-        if mods.platform && !mods.shift && !mods.alt && key == "b" {
+        let command = tempest_ui::keys::command_held(mods);
+        if command && !mods.shift && !mods.alt && key == "b" {
             self.list_collapsed = !self.list_collapsed;
             cx.notify();
             return;
         }
-        if mods.platform
+        if command
             && !mods.shift
             && !mods.alt
             && key == "f"
@@ -2741,7 +2765,7 @@ impl PrReviewView {
             self.focus_check_log_search(window, cx);
             return;
         }
-        if mods.platform && !mods.shift && !mods.alt && key == "f" && self.page == Page::Changes {
+        if command && !mods.shift && !mods.alt && key == "f" && self.page == Page::Changes {
             self.diff_search_open = true;
             self.diff_search.update(cx, |input, cx| input.focus(window, cx));
             cx.notify();
@@ -3928,6 +3952,11 @@ impl PrReviewView {
             body = body.child(row).children(asking);
         }
 
+        // Review-reply monitor (for the user's own checked-out pull requests).
+        if let Some(monitor_el) = self.render_summary_monitor(detail, cx) {
+            body = body.child(monitor_el);
+        }
+
         // Deterministic comprehension signals (zero LLM): logic line delta,
         // local familiarity / "Who to ask", and capped sensitive-surface cues.
         if let Some(signals_card) = self.render_summary_signals(cx) {
@@ -4036,7 +4065,7 @@ impl PrReviewView {
                     )
                     .children(duration.map(|dur| {
                         div()
-                            .font_family("Menlo")
+                            .font_family(tempest_ui::theme::mono_font())
                             .text_size(px(11.))
                             .text_color(theme::overlay())
                             .child(dur)
@@ -5165,7 +5194,7 @@ impl PrReviewView {
                             .border_b_1()
                             .border_color(theme::surface0())
                             .text_size(px(12.))
-                            .child(div().min_w_0().truncate().font_family("Menlo").child(title))
+                            .child(div().min_w_0().truncate().font_family(tempest_ui::theme::mono_font()).child(title))
                             .child(
                                 div()
                                     .flex_none()
@@ -5342,7 +5371,7 @@ impl PrReviewView {
                                     "review-find-in-diff",
                                     IconName::Search,
                                     None,
-                                    "Find in this file (⌘F)",
+                                    tempest_core::keystroke::shortcut_label("Find in this file (⌘F)"),
                                 )
                                 .selected(self.diff_search_open)
                                 .on_click(cx.listener(
@@ -5840,7 +5869,7 @@ impl PrReviewView {
                 .px_1()
                 .rounded_sm()
                 .bg(theme::surface0())
-                .font_family("Menlo")
+                .font_family(tempest_ui::theme::mono_font())
                 .text_size(px(11.))
                 .text_color(theme::subtext1())
                 .child(name)
@@ -6466,7 +6495,7 @@ fn render_gap_bar(
                 .flex_1()
                 .min_w_0()
                 .truncate()
-                .font_family("Menlo")
+                .font_family(tempest_ui::theme::mono_font())
                 .text_size(px(11.))
                 .text_color(theme::overlay())
                 .child(row.text.clone()),
@@ -6618,7 +6647,7 @@ fn render_unified_item(
             .flex_1()
             .min_w_0()
             .overflow_hidden()
-            .font_family("Menlo")
+            .font_family(tempest_ui::theme::mono_font())
             .child(unified_row(row, ctx.h_scroll)),
     );
     let attached = ctx.placed.by_row.get(&row_index);
@@ -6737,7 +6766,7 @@ fn render_split_item(
                 .flex_1()
                 .min_w_0()
                 .overflow_hidden()
-                .font_family("Menlo")
+                .font_family(tempest_ui::theme::mono_font())
                 .child(split_row(pair, ctx.h_scroll)),
         )
         .child(right_ask)

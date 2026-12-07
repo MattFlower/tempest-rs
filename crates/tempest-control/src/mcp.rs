@@ -242,6 +242,7 @@ pub fn tools(config: Option<&McpToolConfig>) -> Vec<Value> {
             json!({
                 "target_id": text("Target coding-agent ID."),
                 "lines": { "type": "integer", "minimum": 1, "maximum": 10000, "description": "Number of trailing lines to return (default 100, range 1-10000)." },
+                "raw": flag("When true, preserve raw ANSI escape sequences."),
             }),
             &["target_id"],
         ),
@@ -305,6 +306,7 @@ pub fn tools(config: Option<&McpToolConfig>) -> Vec<Value> {
                 "name": text("Optional run name used as a prefix for contestant worktrees and branches."),
                 "repo": text("Optional repository ID, name, or path. Defaults to your current worktree's repository."),
                 "no_header": flag("Suppress the automatic [Tempest message from ...] sender header on the initial prompt."),
+                "place": text("Optional machine for the contestants: \"auto\" (default) puts each on this Mac until it is busy, then on an SSH host that takes new worktrees (Settings → SSH Hosts), has room, and keeps a clone of the repository with the base commit; \"here\" keeps them all on this Mac; an SSH host's name puts them all on that host. A contestant on a host has an ssh://host/path worktree path, and its agent runs there."),
             }),
             &["prompt", "contestants"],
         ),
@@ -636,7 +638,7 @@ fn show_page(
             ));
         }
         (Some(false), false) => {
-            let _ = std::process::Command::new("/usr/bin/open").arg(&file).status();
+            let _ = tempest_core::process::system_open(&file, false).status();
             "displayed"
         }
         (_, true) => "updated (reload it in the browser)",
@@ -947,7 +949,8 @@ fn call_tool(
         "read_agent_output" => {
             let target = args.text("target_id")?.unwrap_or_default();
             let lines = args.integer("lines")?.unwrap_or(100);
-            done(serde_json::to_value(connect()?.read(&target, lines)?).unwrap_or_default())
+            let raw = args.flag("raw")?;
+            done(serde_json::to_value(connect()?.read(&target, lines, raw)?).unwrap_or_default())
         }
         "wait_for_agent" => {
             let target = args.text("target_id")?.unwrap_or_default();
@@ -1014,6 +1017,7 @@ fn call_tool(
                 repo: args.text("repo")?,
                 from_agent_id: None,
                 no_header: args.flag("no_header")?,
+                place: args.text("place")?,
             })?;
             done(crate::format::fan_out_run_json(&run))
         }

@@ -12,6 +12,7 @@
 use std::collections::BTreeMap;
 
 /// `v=1`, as one length-prefixed string.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const TXT: &[u8] = b"\x03v=1";
 
 #[cfg(target_os = "macos")]
@@ -38,6 +39,7 @@ mod sys {
 }
 
 /// One registration; ended when dropped.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 struct Registration(*mut std::ffi::c_void);
 
 // SAFETY: a DNSServiceRef may be used from any one thread at a time, and

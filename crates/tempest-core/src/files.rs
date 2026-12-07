@@ -180,13 +180,91 @@ pub fn editor_command(editor: &str, file_path: &str, line: Option<u32>) -> Vec<S
         return std::iter::once(editor.to_owned()).chain(args).collect();
     }
     let script = r#"editor="$1"; shift; exec "$editor" "$@""#;
-    ["/bin/zsh", "-lic", script, "_", editor].into_iter().map(str::to_owned).chain(args).collect()
+    [crate::shell::login_shell(), "-lic", script, "_", editor]
+        .into_iter()
+        .map(str::to_owned)
+        .chain(args)
+        .collect()
 }
 
 /// Whether bytes look like text an editor can show: valid UTF-8 with no
 /// NUL bytes.
 pub fn is_text(bytes: &[u8]) -> bool {
     !bytes.contains(&0) && std::str::from_utf8(bytes).is_ok()
+}
+
+/// Write a file's new contents where the file really is: through a link
+/// to what it points at, and with the permissions it had (a script stays
+/// one that can be run). A file the user may not write is not replaced.
+pub fn write_in_place(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let Ok(metadata) = std::fs::metadata(&target) else {
+        // A new file: as any other is made.
+        return crate::config::write_atomic(&target, bytes);
+    };
+    replace_existing(&target, &metadata, bytes)
+}
+
+/// Give new contents to a file that is there, at exactly this path: no
+/// link is followed. For a path that was looked at (found to be inside
+/// a worktree, say) and must be the one written, whatever has been put
+/// in its place since.
+pub fn replace_file(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let metadata = std::fs::symlink_metadata(target)?;
+    if !metadata.is_file() {
+        return Err(std::io::Error::other("it is not a file any more"));
+    }
+    replace_existing(target, &metadata, bytes)
+}
+
+fn replace_existing(
+    target: &Path,
+    metadata: &std::fs::Metadata,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+    // Moving a new file over it needs only the folder's leave, and would
+    // replace a file the user may not write (read-only, or closed to them
+    // by an access list). Writing it where it is would fail; so does this.
+    // Opening it changes nothing of it.
+    if metadata.is_file() {
+        std::fs::OpenOptions::new().write(true).open(target)?;
+    }
+    // Written beside the file and moved over it, so that no one reads
+    // half of it. The copy is never more open than the file was: it is
+    // made readable by its owner alone, and given the file's own
+    // permissions before it takes the file's place.
+    let name = target.file_name().unwrap_or_default().to_string_lossy();
+    // A name no one else has, and made only if it is not there: what is
+    // already at a name is never opened, so never written through or cut
+    // short, whatever it is or points at.
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let (beside, mut file) = loop {
+        let number = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.subsec_nanos());
+        let beside =
+            target.with_file_name(format!(".{name}.{}.{number}.{stamp}.tmp", std::process::id()));
+        match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&beside) {
+            Ok(file) => break (beside, file),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && number < 1000 => {}
+            Err(error) => return Err(error),
+        }
+    };
+    let written = (|| {
+        file.write_all(bytes)?;
+        // Through the handle: the file this made, and no other.
+        let mode = metadata.permissions().mode() & 0o7777;
+        file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+        file.sync_all()?;
+        std::fs::rename(&beside, target)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&beside);
+    }
+    written
 }
 
 #[cfg(test)]
@@ -253,11 +331,17 @@ mod tests {
     #[test]
     fn editor_commands() {
         let terminal = |editor: &str, args: &[&str]| -> Vec<String> {
-            ["/bin/zsh", "-lic", r#"editor="$1"; shift; exec "$editor" "$@""#, "_", editor]
-                .iter()
-                .chain(args)
-                .map(|part| part.to_string())
-                .collect()
+            [
+                crate::shell::login_shell(),
+                "-lic",
+                r#"editor="$1"; shift; exec "$editor" "$@""#,
+                "_",
+                editor,
+            ]
+            .iter()
+            .chain(args)
+            .map(|part| part.to_string())
+            .collect()
         };
         assert_eq!(
             editor_command("nvim", "/path/to/file.ts", None),

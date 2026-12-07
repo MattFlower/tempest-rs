@@ -1575,7 +1575,7 @@ impl LocalDiffComments {
             .icon(IconName::MessagesSquare)
             .label(label)
             .selected(self.tray_open)
-            .tooltip("Toggle Diff Comments Tray (⌘⌥L)")
+            .tooltip(tempest_core::keystroke::shortcut_label("Toggle Diff Comments Tray (⌘⌥L)"))
             .debug_selector(|| id.to_owned())
             .on_click(cx.listener(move |this, _, _, cx| on_toggle(this, cx)));
         btn.into_any_element()
@@ -1996,7 +1996,9 @@ impl LocalDiffComments {
                     .icon(IconName::Send)
                     .label(if self.sending { "Sending…" } else { "Send to agent" })
                     .disabled(!can_send)
-                    .tooltip("Send all pending comments as one prompt (⌘⌥⏎)")
+                    .tooltip(tempest_core::keystroke::shortcut_label(
+                        "Send all pending comments as one prompt (⌘⌥⏎)",
+                    ))
                     .debug_selector(|| "diff-comments-send".to_owned())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(recipient) = send_recipient.clone() {
@@ -2252,7 +2254,7 @@ impl LocalDiffComments {
                     .bg(theme::mantle())
                     .border_b_1()
                     .border_color(theme::surface0())
-                    .font_family("Menlo")
+                    .font_family(crate::theme::mono_font())
                     .text_size(px(10.))
                     .text_color(theme::overlay())
                     .overflow_hidden()
@@ -2432,7 +2434,7 @@ fn render_hunk_header_bar<V: 'static>(
             actions = actions.child(make_btn(
                 format!("hunk-unstage-lines-{hunk_index}"),
                 line_label,
-                "Unstage Selected Lines (⌘⌥⇧U)",
+                tempest_core::keystroke::shortcut_label("Unstage Selected Lines (⌘⌥⇧U)"),
                 true,
                 HunkAction::Unstage,
                 true,
@@ -2442,7 +2444,7 @@ fn render_hunk_header_bar<V: 'static>(
         actions = actions.child(make_btn(
             format!("hunk-unstage-{hunk_index}"),
             "Unstage Hunk".to_owned(),
-            "Unstage Hunk (⌘⌥U)",
+            tempest_core::keystroke::shortcut_label("Unstage Hunk (⌘⌥U)"),
             false,
             HunkAction::Unstage,
             false,
@@ -2464,7 +2466,7 @@ fn render_hunk_header_bar<V: 'static>(
                 .child(make_btn(
                     format!("hunk-stage-lines-{hunk_index}"),
                     stage_label,
-                    "Stage Selected Lines (⌘⌥⇧S)",
+                    tempest_core::keystroke::shortcut_label("Stage Selected Lines (⌘⌥⇧S)"),
                     true,
                     HunkAction::Stage,
                     true,
@@ -2473,7 +2475,7 @@ fn render_hunk_header_bar<V: 'static>(
                 .child(make_btn(
                     format!("hunk-discard-lines-{hunk_index}"),
                     discard_label,
-                    "Discard Selected Lines (⌘⌥⇧⌫)",
+                    tempest_core::keystroke::shortcut_label("Discard Selected Lines (⌘⌥⇧⌫)"),
                     true,
                     HunkAction::Discard,
                     false,
@@ -2484,7 +2486,7 @@ fn render_hunk_header_bar<V: 'static>(
             .child(make_btn(
                 format!("hunk-stage-{hunk_index}"),
                 "Stage Hunk".to_owned(),
-                "Stage Hunk (⌘⌥S)",
+                tempest_core::keystroke::shortcut_label("Stage Hunk (⌘⌥S)"),
                 false,
                 HunkAction::Stage,
                 false,
@@ -2493,7 +2495,7 @@ fn render_hunk_header_bar<V: 'static>(
             .child(make_btn(
                 format!("hunk-discard-{hunk_index}"),
                 "Discard Hunk".to_owned(),
-                "Discard Hunk (⌘⌥⌫)",
+                tempest_core::keystroke::shortcut_label("Discard Hunk (⌘⌥⌫)"),
                 false,
                 HunkAction::Discard,
                 false,
@@ -2528,7 +2530,7 @@ fn render_hunk_header_bar<V: 'static>(
                 .flex_1()
                 .min_w_0()
                 .truncate()
-                .font_family("Menlo")
+                .font_family(crate::theme::mono_font())
                 .text_size(px(11.))
                 .text_color(if is_active { theme::text() } else { theme::subtext() })
                 .child(label),
@@ -2693,7 +2695,7 @@ fn render_local_unified_item<V: 'static>(
                 .flex_1()
                 .min_w_0()
                 .overflow_hidden()
-                .font_family("Menlo")
+                .font_family(crate::theme::mono_font())
                 .when(selectable, |el| el.cursor_pointer())
                 .when(line_selected, |el| {
                     el.bg(theme::blue().opacity(0.18)).border_l_2().border_color(theme::blue())
@@ -2712,7 +2714,7 @@ fn render_local_unified_item<V: 'static>(
             .flex_1()
             .min_w_0()
             .overflow_hidden()
-            .font_family("Menlo")
+            .font_family(crate::theme::mono_font())
             .child(unified_row(row, ctx.h_scroll))
             .into_any_element(),
     };
@@ -2842,7 +2844,7 @@ fn render_local_split_item<V: 'static>(
                 .h(px(18.))
                 .flex()
                 .overflow_hidden()
-                .font_family("Menlo")
+                .font_family(crate::theme::mono_font())
                 .text_size(px(12.))
                 .child(
                     div()
@@ -2917,7 +2919,7 @@ fn render_local_split_item<V: 'static>(
             .flex_1()
             .min_w_0()
             .overflow_hidden()
-            .font_family("Menlo")
+            .font_family(crate::theme::mono_font())
             .child(split_row(pair, ctx.h_scroll))
             .into_any_element(),
     };
@@ -2961,8 +2963,15 @@ fn render_local_new_composer<V: 'static>(
 ) -> AnyElement {
     let heading = format!("Comment on {}", format_line_range(side, start_line, end_line, false));
     let hint = (start_line == end_line)
-        .then(|| "Shift+click or drag + for a line range · ⌘⏎ to save".to_owned())
-        .or_else(|| Some("⌘⏎ to save · Esc to cancel".to_owned()));
+        .then(|| {
+            tempest_core::keystroke::shortcut_label(
+                "Shift+click or drag + for a line range · ⌘⏎ to save",
+            )
+            .to_owned()
+        })
+        .or_else(|| {
+            Some(tempest_core::keystroke::shortcut_label("⌘⏎ to save · Esc to cancel").to_owned())
+        });
     let view_cancel = ctx.view.clone();
     let view_submit = ctx.view.clone();
     let access = ctx.access;
@@ -3157,7 +3166,7 @@ fn render_local_comment_card<V: 'static>(
                 .bg(theme::base())
                 .border_b_1()
                 .border_color(theme::surface0())
-                .font_family("Menlo")
+                .font_family(crate::theme::mono_font())
                 .text_size(px(11.))
                 .text_color(theme::overlay())
                 .child(snippet),
@@ -3173,7 +3182,7 @@ fn render_local_comment_card<V: 'static>(
                 "Edit comment on {}",
                 format_line_range(comment.side, comment.start_line, comment.end_line, false)
             ),
-            Some("⌘⏎ to save · Esc to cancel".to_owned()),
+            Some(tempest_core::keystroke::shortcut_label("⌘⏎ to save · Esc to cancel").to_owned()),
             &ctx.textarea,
             "Save".to_owned(),
             false,

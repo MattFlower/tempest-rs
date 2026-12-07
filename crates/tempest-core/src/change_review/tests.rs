@@ -20,7 +20,7 @@ impl Agents {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("bin")).unwrap();
-        let search = format!("{}:/usr/bin:/bin", dir.path().join("bin").display());
+        let search = crate::config::stand_in_search_path(&dir.path().join("bin"), &["git"]);
         Agents {
             resolver: PathResolver::with_search_path(search),
             config: AppConfig::default(),
@@ -39,12 +39,14 @@ impl Agents {
         if !Path::new(&format!("{root}/{name}.check")).exists() {
             self.checks(name, &json!({ "findings": [] }));
             self.readings(name, &json!({ "findings": [] }));
+            self.focused(name, &json!({ "findings": [] }));
         }
         let script = format!(
             "#!/bin/sh\n\
              prompt=$(cat)\n\
              case \"$prompt\" in\n\
              'Two reviewers reviewed'*) printf '%s' \"$prompt\" > '{root}/{name}.pairing-prompt'; cat '{root}/{name}.pairing' ;;\n\
+             'You are doing one focused pass'*) printf '%s' \"$prompt\" > '{root}/{name}.focused-prompt'; cat '{root}/{name}.focused' ;;\n\
              'You are deciding which review findings'*) printf '%s' \"$prompt\" > '{root}/{name}.check-prompt'; cat '{root}/{name}.check' ;;\n\
              'You are helping decide which review findings'*) printf '%s' \"$prompt\" > '{root}/{name}.reading-prompt'; cat '{root}/{name}.reading' ;;\n\
              *) printf '%s' \"$prompt\" > '{root}/{name}.prompt'; cat '{root}/{name}.review' ;;\n\
@@ -60,6 +62,12 @@ impl Agents {
     fn checks(&self, name: &str, reply: &Value) {
         let root = self.dir.path().display();
         std::fs::write(format!("{root}/{name}.check"), reply.to_string()).unwrap();
+    }
+
+    /// What `name` answers when it is asked for the focused pass.
+    fn focused(&self, name: &str, reply: &Value) {
+        let root = self.dir.path().display();
+        std::fs::write(format!("{root}/{name}.focused"), reply.to_string()).unwrap();
     }
 
     /// What `name` answers when it is asked how the request reads.
@@ -323,6 +331,53 @@ fn a_finding_that_rests_on_one_reading_of_the_request_is_asked_about() {
     let report = agents.review(repo.path(), &request).unwrap();
     assert!(report.findings.iter().all(|f| f.tier == Tier::Fix));
     assert!(report.notes.iter().any(|note| note.contains("one reading of the request")));
+}
+
+#[test]
+fn codex_also_tries_to_get_past_the_changes_filters() {
+    let agents = Agents::new();
+    agents.install("claude", &review(json!([])), &NO_PAIRS(), 0);
+    agents.install("codex", &review(json!([])), &NO_PAIRS(), 0);
+    agents.focused(
+        "codex",
+        &json!({ "filters": ["Digits must not reach the reader."], "outputs": [], "findings": [
+            { "title": "A digit in a heading gets through", "file": "src/lib.rs", "line": 20,
+              "input": "# 20 things", "trace": "src/lib.rs:20 only spells out whole lines.",
+              "consequence": "The reader is shown a digit." },
+            { "title": "No trace given", "file": "src/lib.rs", "line": 20, "input": "x" },
+        ] }),
+    );
+    let repo = repository();
+    let report = agents.review(repo.path(), &ReviewRequest::default()).unwrap();
+    // It is one reviewer's finding, rated by what it is and not by how odd the input.
+    let found = &report.findings[0];
+    assert_eq!(
+        (report.findings.len(), found.tier, found.severity),
+        (1, Tier::Fix, Severity::Major)
+    );
+    assert_eq!(found.reviewers, ["Codex"]);
+    assert!(
+        found.failure_scenario.starts_with("Input: # 20 things\n"),
+        "{}",
+        found.failure_scenario
+    );
+    assert_eq!(report.focused.as_ref().map(|run| run.reported), Some(1));
+    assert_eq!(report.reviewers[1].reported, 0);
+    // It reads the change itself: no diff, no request.
+    let asked = agents.read("codex.focused-prompt");
+    assert!(asked.starts_with("You are doing one focused pass") && !asked.contains("line twenty"));
+
+    // Failing, it costs the review nothing but a note.
+    agents.focused("codex", &json!("quota exceeded"));
+    let report = agents.review(repo.path(), &ReviewRequest::default()).unwrap();
+    assert!(report.findings.is_empty() && report.focused.unwrap().error.is_some());
+    assert!(report.notes.iter().any(|note| note.contains("get past the change's filters")));
+
+    // Without Codex among the reviewers it is not run.
+    let alone = Agents::new();
+    alone.install("claude", &review(json!([])), &NO_PAIRS(), 0);
+    let report = alone.review(repo.path(), &ReviewRequest::default()).unwrap();
+    assert!(report.focused.is_none() && alone.read("claude.focused-prompt").is_empty());
 }
 
 #[test]

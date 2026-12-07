@@ -305,6 +305,19 @@ fn main() {
         control.host_agent_args = connect_host_args.clone();
         Ok(control)
     };
+    // `tempest pr-channel`: MCP channel server bridging `pr-channel.sock` SSE
+    // review comments and `submit_draft` for Claude Code.
+    if args.first().map(String::as_str) == Some("pr-channel") {
+        let (socket_path, workspace) = tempest_core::pr::channel::resolve_env(&paths);
+        let served = tempest_core::pr::channel::serve(
+            std::io::stdin().lock(),
+            std::io::stdout(),
+            socket_path,
+            workspace,
+            tempest_core::pr::channel::DEFAULT_RECONNECT_DELAY,
+        );
+        std::process::exit(if served.is_ok() { 0 } else { 1 });
+    }
     // `tempest mcp`: serve Tempest's tools to the agent that started this.
     if args.first().map(String::as_str) == Some("mcp") {
         let mcp_config = if host_machine.is_some() { mcp_tools_override } else { config.mcp_tools };

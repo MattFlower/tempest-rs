@@ -575,6 +575,10 @@ pub struct FanOutParams {
     pub repo: Option<String>,
     pub from_agent_id: Option<String>,
     pub no_header: bool,
+    /// Where the contestants go: `auto` (or absent) spreads them over this
+    /// Mac and the SSH hosts that take new worktrees; `here` keeps them
+    /// all on this Mac; an SSH host's name puts them all on that host.
+    pub place: Option<String>,
 }
 
 #[cfg(test)]

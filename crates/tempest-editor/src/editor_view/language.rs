@@ -15,10 +15,11 @@ use gpui_kit::{
 };
 use serde_json::{Value, json};
 use tempest_core::fuzzy::fuzzy_match;
+use tempest_host_fs::{HostFs, PinnedHostIdentity, RemoteWorkspaceEditFile};
 use tempest_lsp::edits::position_offset;
-use tempest_lsp::features::{self, Place, Symbol};
+use tempest_lsp::features::{self, DocumentEdits, Place, Symbol};
 
-use super::{Content, EditorView, EditorViewEvent, read};
+use super::{Content, EditorView, EditorViewEvent, FileStore, read};
 use crate::workspace_edit::{self, Failed, Located, word_at};
 use tempest_ui::lsp::uri_path;
 use tempest_ui::theme;
@@ -111,10 +112,23 @@ fn shown_path(path: &str, workspace: &str) -> String {
 
 /// The rows for the places a name is used. `text_of` gives a file's text,
 /// for the line shown beside each place.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn reference_rows(
     places: &[Place],
     own_uri: &str,
     workspace: &str,
+    text_of: &mut dyn FnMut(&str) -> Option<String>,
+) -> Vec<Row> {
+    reference_rows_for(places, own_uri, workspace, None, text_of)
+}
+
+/// Like [`reference_rows`], re-qualifying cross-file targets with
+/// `ssh://<machine>` when `remote_machine` is `Some`.
+pub(super) fn reference_rows_for(
+    places: &[Place],
+    own_uri: &str,
+    workspace: &str,
+    remote_machine: Option<&str>,
     text_of: &mut dyn FnMut(&str) -> Option<String>,
 ) -> Vec<Row> {
     let mut texts: Vec<(String, Option<String>)> = Vec::new();
@@ -133,7 +147,11 @@ pub(super) fn reference_rows(
             let target = if place.uri == own_uri {
                 Target::Here { line: place.start.line, character: place.start.character }
             } else {
-                Target::File { path: path.clone(), line: place.start.line as u32 + 1 }
+                let open_path = match remote_machine {
+                    Some(machine) => tempest_core::hosts::host_path(machine, &path)?,
+                    None => path.clone(),
+                };
+                Target::File { path: open_path, line: place.start.line as u32 + 1 }
             };
             Some(Row {
                 label: format!("{}:{}", shown_path(&path, workspace), place.start.line + 1),
@@ -181,7 +199,116 @@ pub(super) struct RenameAsk {
 pub(super) struct Asked {
     /// The workspace of the editor that asked. Nothing outside it is changed.
     workspace: PathBuf,
+    /// Present when renaming inside an SSH host worktree: `(host, remote_workspace)`.
+    remote: Option<(HostFs, String)>,
     editors: Vec<AskedEditor>,
+}
+
+impl Asked {
+    fn remote_machine(&self) -> Option<&str> {
+        self.remote.as_ref().map(|(host, _)| host.machine())
+    }
+}
+
+fn locate_remote(
+    documents: Vec<DocumentEdits>,
+    pinned: &PinnedHostIdentity,
+    remote_workspace: &str,
+) -> Result<(PathBuf, Vec<Located>), String> {
+    let mut raw_paths: Vec<String> = Vec::with_capacity(documents.len());
+    for doc in &documents {
+        let given = uri_path(&doc.uri).ok_or_else(|| format!("{} is not a file", doc.uri))?;
+        raw_paths.push(given);
+    }
+    let (canonical_root, resolved) = pinned.canonicalize_paths(remote_workspace, &raw_paths)?;
+    let root = PathBuf::from(&canonical_root);
+    let mut found: Vec<Located> = Vec::new();
+    for ((document, given), canonical) in documents.into_iter().zip(raw_paths).zip(resolved) {
+        let given_pb = PathBuf::from(&given);
+        let path = canonical
+            .map(PathBuf::from)
+            .ok_or_else(|| format!("{} is not there", file_name(&given_pb)))?;
+        if !path.starts_with(&root) || path == root {
+            return Err(if path == given_pb {
+                format!("{} is outside the worktree", path.display())
+            } else {
+                format!("{} leads to {}, outside the worktree", given_pb.display(), path.display())
+            });
+        }
+        let Value::Array(edits) = document.edits else {
+            return Err(format!(
+                "the language server's edits to {} are not a list",
+                file_name(&path)
+            ));
+        };
+        let at = match found.iter().position(|located| located.path == path) {
+            Some(at) => at,
+            None => {
+                found.push(Located {
+                    path,
+                    edits: Value::Array(Vec::new()),
+                    versions: Vec::new(),
+                    named: Vec::new(),
+                });
+                found.len() - 1
+            }
+        };
+        if !found[at].named.contains(&given) {
+            found[at].named.push(given);
+        }
+        if let Value::Array(list) = &mut found[at].edits {
+            list.extend(edits);
+        }
+        if let Some(version) = document.version.filter(|v| !found[at].versions.contains(v)) {
+            found[at].versions.push(version);
+        }
+    }
+    Ok((root, found))
+}
+
+fn plan_and_write_remote(
+    pinned: &PinnedHostIdentity,
+    root: &Path,
+    files: &[(PathBuf, Value)],
+) -> Result<Vec<RemoteWorkspaceEditFile>, Failed> {
+    let canonical_root = root.to_string_lossy().into_owned();
+    let mut changes: Vec<RemoteWorkspaceEditFile> = Vec::with_capacity(files.len());
+    for (path, edits) in files {
+        let rel_path = path
+            .strip_prefix(root)
+            .ok()
+            .and_then(|rel| rel.to_str())
+            .filter(|rel| !rel.is_empty())
+            .ok_or_else(|| Failed::from(format!("{} is outside the worktree", path.display())))?
+            .to_owned();
+        let before = pinned.read_contained_text(&canonical_root, &rel_path).map_err(|error| {
+            Failed::from(
+                format!("{} cannot be changed: {error}", file_name(path))
+                    .trim_end_matches('.')
+                    .to_owned(),
+            )
+        })?;
+        let after = workspace_edit::edited(path, &before, edits)?;
+        changes.push(RemoteWorkspaceEditFile { rel_path, before, after });
+    }
+    if let Err(err) = pinned.apply_workspace_edits(&canonical_root, &changes) {
+        let left_changed = err.left_changed.into_iter().map(|rel| root.join(rel)).collect();
+        return Err(Failed { why: err.why, left_changed });
+    }
+    Ok(changes)
+}
+
+fn restore_remote(
+    pinned: &PinnedHostIdentity,
+    root: &Path,
+    changes: &[RemoteWorkspaceEditFile],
+) -> Vec<PathBuf> {
+    let canonical_root = root.to_string_lossy();
+    pinned
+        .restore_workspace_edits(&canonical_root, changes)
+        .into_iter()
+        .map(|rel| root.join(rel))
+        .collect()
 }
 
 struct AskedEditor {
@@ -261,7 +388,9 @@ fn open_and_on_disk(
             .iter()
             .filter(|editor| {
                 let view = editor.read(cx);
-                matches!(view.content, Content::Ready(_)) && view.canonical.as_ref() == Some(&path)
+                matches!(view.content, Content::Ready(_))
+                    && view.store.remote_machine() == asked.remote_machine()
+                    && view.canonical.as_ref() == Some(&path)
             })
             .cloned()
             .collect();
@@ -332,12 +461,22 @@ async fn make_workspace_edit(
     // Where each document really is, links followed: inside the
     // workspace, or nothing is done. Two that are one file become one.
     let workspace = asked.workspace.clone();
-    let (root, located) = cx
+    let remote = asked.remote.clone();
+    let (pinned_remote, root, located) = cx
         .background_executor()
         .spawn(async move {
-            let root = workspace_edit::root_of(&workspace)?;
-            let located = workspace_edit::locate(documents, &root)?;
-            Ok::<_, String>((root, located))
+            match remote {
+                Some((host, remote_workspace)) => {
+                    let pinned = host.pin_identity()?;
+                    let (root, located) = locate_remote(documents, &pinned, &remote_workspace)?;
+                    Ok::<_, String>((Some(pinned), root, located))
+                }
+                None => {
+                    let root = workspace_edit::root_of(&workspace)?;
+                    let located = workspace_edit::locate(documents, &root)?;
+                    Ok((None, root, located))
+                }
+            }
         })
         .await?;
 
@@ -363,6 +502,27 @@ async fn make_workspace_edit(
     let (open, disk) =
         cx.update(|_, cx| open_and_on_disk(&own, located, &asked, cx)).map_err(|_| gone())??;
 
+    enum WrittenDisk {
+        Local(Vec<workspace_edit::FileChange>),
+        Remote(PinnedHostIdentity, PathBuf, Vec<RemoteWorkspaceEditFile>),
+    }
+    impl WrittenDisk {
+        fn len(&self) -> usize {
+            match self {
+                WrittenDisk::Local(v) => v.len(),
+                WrittenDisk::Remote(_, _, v) => v.len(),
+            }
+        }
+        fn paths(&self) -> Vec<PathBuf> {
+            match self {
+                WrittenDisk::Local(v) => v.iter().map(|c| c.path.clone()).collect(),
+                WrittenDisk::Remote(_, root, v) => {
+                    v.iter().map(|c| root.join(&c.rel_path)).collect()
+                }
+            }
+        }
+    }
+
     // Every new text is worked out before anything is changed; then the
     // files no editor has open are written.
     let texts: Vec<(PathBuf, String, Value)> = open
@@ -377,9 +537,18 @@ async fn make_workspace_edit(
                 .iter()
                 .map(|(path, text, edits)| workspace_edit::edited(path, text, edits))
                 .collect::<Result<Vec<String>, String>>()?;
-            let changes = workspace_edit::plan(&disk)?;
-            workspace_edit::write(&changes, &within)?;
-            Ok::<_, Failed>((afters, changes))
+            let written = match pinned_remote {
+                Some(pinned) => {
+                    let changes = plan_and_write_remote(&pinned, &within, &disk)?;
+                    WrittenDisk::Remote(pinned, within, changes)
+                }
+                None => {
+                    let changes = workspace_edit::plan(&disk)?;
+                    workspace_edit::write(&changes, &within)?;
+                    WrittenDisk::Local(changes)
+                }
+            };
+            Ok::<_, Failed>((afters, written))
         })
         .await;
     let (afters, written) = match prepared {
@@ -414,7 +583,7 @@ async fn make_workspace_edit(
         Ok(Ok(())) => {
             // The server hears of the files changed on disk, which it may
             // otherwise see only when it next reads them.
-            let paths: Vec<PathBuf> = written.into_iter().map(|change| change.path).collect();
+            let paths = written.paths();
             announce(&paths, cx);
             Ok((places, files.0, files.1))
         }
@@ -423,7 +592,14 @@ async fn make_workspace_edit(
             // Any that cannot be put back is said, not passed over.
             let left_changed = cx
                 .background_executor()
-                .spawn(async move { workspace_edit::restore(&written, &root) })
+                .spawn(async move {
+                    match written {
+                        WrittenDisk::Local(changes) => workspace_edit::restore(&changes, &root),
+                        WrittenDisk::Remote(pinned, remote_root, changes) => {
+                            restore_remote(&pinned, &remote_root, &changes)
+                        }
+                    }
+                })
                 .await;
             announce(&left_changed, cx);
             Err(Failed { why, left_changed })
@@ -487,10 +663,14 @@ impl EditorView {
         let sync = self.sync.as_ref()?;
         let server = sync.server_id();
         let own = cx.entity();
+        let own_machine = self.store.remote_machine();
         let mut editors = Vec::new();
         for editor in open_editors(cx) {
             // This one is being changed, and cannot be read as the others are.
             let view = if editor == own { self } else { editor.read(cx) };
+            if view.store.remote_machine() != own_machine {
+                continue;
+            }
             let (Content::Ready(state), Some(path)) = (&view.content, &view.canonical) else {
                 continue;
             };
@@ -506,7 +686,13 @@ impl EditorView {
                 version,
             });
         }
-        Some(Asked { workspace: PathBuf::from(sync.workspace_path()), editors })
+        let remote = match &self.store {
+            FileStore::Remote { host, .. } => {
+                Some((host.clone(), sync.workspace_fs_path().to_owned()))
+            }
+            FileStore::Local(_) => None,
+        };
+        Some(Asked { workspace: PathBuf::from(sync.workspace_fs_path()), remote, editors })
     }
 
     /// The text and the cursor's byte in it.
@@ -749,21 +935,35 @@ impl EditorView {
         };
         let extra = json!({ "context": { "includeDeclaration": true } });
         let answer = sync.ask_at("textDocument/references", &text, cursor, extra, cx);
-        let (own, workspace) = (sync.uri.clone(), sync.workspace_path().to_owned());
+        let (own, workspace) = (sync.uri.clone(), sync.workspace_fs_path().to_owned());
+        let remote_machine = sync.remote_machine().map(str::to_owned);
+        let store = self.store.clone();
         cx.spawn_in(window, async move |this, cx| {
             let answer = answer.await;
             let rows = cx
                 .background_executor()
                 .spawn(async move {
                     let places = features::places(&answer?);
-                    // This file's lines are as they are here; another's, as on disk.
+                    // This file's lines are as they are here; another's, as on disk (or host).
                     let mut text_of = |uri: &str| {
                         if uri == own {
                             return Some(text.clone());
                         }
-                        read(&PathBuf::from(uri_path(uri)?)).ok()
+                        let file_path = uri_path(uri)?;
+                        match &store {
+                            FileStore::Local(_) => read(&PathBuf::from(file_path)).ok(),
+                            FileStore::Remote { host, .. } => {
+                                host.read_file(&file_path).ok().map(|(body, _)| body)
+                            }
+                        }
                     };
-                    anyhow::Ok(reference_rows(&places, &own, &workspace, &mut text_of))
+                    anyhow::Ok(reference_rows_for(
+                        &places,
+                        &own,
+                        &workspace,
+                        remote_machine.as_deref(),
+                        &mut text_of,
+                    ))
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| match rows {
@@ -925,7 +1125,7 @@ impl EditorView {
         let Some(stand) = self.asked_now(cx) else {
             return;
         };
-        let (old, workspace) = (asked.old, sync.workspace_path().to_owned());
+        let (old, workspace) = (asked.old, sync.workspace_fs_path().to_owned());
         cx.spawn_in(window, async move |this, cx| {
             let outcome = match answer.await {
                 Err(error) => Err(Failed::from(error.to_string())),
@@ -1111,15 +1311,19 @@ impl EditorView {
             .flex_col()
             .gap_1()
             .text_size(px(12.))
-            .child(div().flex().gap_2().child(div().font_family("Menlo").child(label)).children(
-                (signature.count > 1).then(|| {
-                    div().flex_none().text_color(theme::overlay()).child(format!(
-                        "{}/{}",
-                        signature.index + 1,
-                        signature.count
-                    ))
-                }),
-            ))
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(div().font_family(tempest_ui::theme::mono_font()).child(label))
+                    .children((signature.count > 1).then(|| {
+                        div().flex_none().text_color(theme::overlay()).child(format!(
+                            "{}/{}",
+                            signature.index + 1,
+                            signature.count
+                        ))
+                    })),
+            )
             .children(signature.documentation.as_ref().map(|said| {
                 // The first paragraph says what it is; the rest is on hover.
                 let first = said.split("\n\n").next().unwrap_or_default();

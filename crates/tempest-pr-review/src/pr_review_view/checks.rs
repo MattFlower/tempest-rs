@@ -1151,7 +1151,7 @@ impl PrReviewView {
             row = row.child(
                 div()
                     .flex_none()
-                    .font_family("Menlo")
+                    .font_family(tempest_ui::theme::mono_font())
                     .text_size(px(10.5))
                     .text_color(theme::overlay())
                     .child(dur),
@@ -1219,7 +1219,7 @@ impl PrReviewView {
                             "checks-log-find",
                             IconName::Search,
                             None,
-                            "Find in log (⌘F)",
+                            tempest_core::keystroke::shortcut_label("Find in log (⌘F)"),
                         )
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.focus_check_log_search(window, cx)

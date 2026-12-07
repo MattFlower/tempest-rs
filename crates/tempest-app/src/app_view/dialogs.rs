@@ -505,8 +505,8 @@ impl AppView {
                 self.close_dialog(window, cx);
                 true
             }
-            "s" if modifiers.platform
-                && !modifiers.control
+            "s" if tempest_ui::keys::command_held(&modifiers)
+                && (!cfg!(target_os = "macos") || !modifiers.control)
                 && !modifiers.alt
                 && !modifiers.shift =>
             {
@@ -2583,7 +2583,7 @@ impl AppView {
                                                 .child(
                                                     div()
                                                         .truncate()
-                                                        .font_family("Menlo")
+                                                        .font_family(tempest_ui::theme::mono_font())
                                                         .text_color(theme::overlay())
                                                         .child(preview),
                                                 )
@@ -2700,7 +2700,10 @@ impl AppView {
                                 .items_center()
                                 .gap_2()
                                 .child(
-                                    div().flex_1().font_family("Menlo").child(field(&editor.file)),
+                                    div()
+                                        .flex_1()
+                                        .font_family(tempest_ui::theme::mono_font())
+                                        .child(field(&editor.file)),
                                 )
                                 .child(
                                     Button::new("repo-script-browse")
@@ -2728,7 +2731,7 @@ impl AppView {
                                 .border_1()
                                 .border_color(theme::surface1())
                                 .overflow_hidden()
-                                .font_family("Menlo")
+                                .font_family(tempest_ui::theme::mono_font())
                                 .child(Textarea::new(&editor.command).appearance(false).h(px(88.)))
                                 .into_any_element()
                         };
@@ -2760,37 +2763,39 @@ impl AppView {
                             ));
                         }
                         for (param_index, row) in editor.parameters.iter().enumerate() {
-                            params_section = params_section.child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .child(div().flex_1().child(field(&row.display_name)))
-                                    .child(
-                                        div().flex_1().font_family("Menlo").child(field(&row.name)),
-                                    )
-                                    .child(
-                                        Button::new(SharedString::from(format!(
-                                            "repo-script-param-remove-{param_index}"
-                                        )))
-                                        .debug_selector(move || {
-                                            format!("repo-script-param-remove-{param_index}")
-                                        })
-                                        .ghost()
-                                        .xsmall()
-                                        .disabled(busy)
-                                        .icon(IconName::X)
-                                        .tooltip("Remove parameter")
-                                        .on_click(
-                                            cx.listener(move |this, _, _, cx| {
+                            params_section =
+                                params_section.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(div().flex_1().child(field(&row.display_name)))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .font_family(tempest_ui::theme::mono_font())
+                                                .child(field(&row.name)),
+                                        )
+                                        .child(
+                                            Button::new(SharedString::from(format!(
+                                                "repo-script-param-remove-{param_index}"
+                                            )))
+                                            .debug_selector(move || {
+                                                format!("repo-script-param-remove-{param_index}")
+                                            })
+                                            .ghost()
+                                            .xsmall()
+                                            .disabled(busy)
+                                            .icon(IconName::X)
+                                            .tooltip("Remove parameter")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.remove_custom_script_parameter(
                                                     param_index,
                                                     cx,
                                                 );
-                                            }),
+                                            })),
                                         ),
-                                    ),
-                            );
+                                );
                         }
 
                         let test_status: Option<AnyElement> = match &editor.test_run {
@@ -3745,7 +3750,7 @@ impl AppView {
                             .gap_2()
                             .text_size(px(12.))
                             .child(div().w(px(12.)).text_color(colour).child(mark))
-                            .child(div().font_family("Menlo").child(*name))
+                            .child(div().font_family(tempest_ui::theme::mono_font()).child(*name))
                             .child(div().flex_1())
                             .child(div().text_color(colour).child(note)),
                     );
@@ -4605,6 +4610,21 @@ impl AppView {
         })
     }
 
+    /// Where Test Run runs a script of a repository: the selected folder on
+    /// a host when its repository there is linked to this one (Manage
+    /// Scripts was opened from it), else [`Self::repo_worktree`].
+    fn test_run_worktree(&self, repo_path: &str, cx: &gpui_kit::App) -> Option<String> {
+        let core = self.core.read(cx);
+        let linked_host = self.selected.as_ref().filter(|selected| {
+            tempest_core::hosts::is_host_path(selected)
+                && core
+                    .host_folders
+                    .repo_of(selected)
+                    .is_some_and(|repo| repo.local_repo.as_deref() == Some(repo_path))
+        });
+        linked_host.cloned().or_else(|| self.repo_worktree(repo_path, cx))
+    }
+
     /// The worktree to run or resolve relative script files in for a repository:
     /// the selected worktree if it belongs to `repo_path`, else the repository's
     /// first registered worktree.
@@ -4890,7 +4910,7 @@ impl AppView {
         if !draft_has_script(&draft) {
             return;
         }
-        let Some(worktree_path) = self.repo_worktree(&repo_path, cx) else {
+        let Some(worktree_path) = self.test_run_worktree(&repo_path, cx) else {
             if let Some(DialogState {
                 dialog: Dialog::RepoSettings { script_editor: Some(editor), .. },
                 ..
@@ -4986,7 +5006,12 @@ impl AppView {
         }
     }
 
-    pub(super) fn on_test_run_started(&mut self, worktree: &str, tab_id: &str) {
+    pub(super) fn on_test_run_started(
+        &mut self,
+        worktree: &str,
+        tab_id: &str,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(DialogState {
             dialog: Dialog::RepoSettings { script_editor: Some(editor), .. },
             ..
@@ -5000,6 +5025,7 @@ impl AppView {
                 launched: launched.clone(),
                 stop_requested: false,
             });
+            cx.notify();
         }
     }
 
@@ -5007,7 +5033,7 @@ impl AppView {
         &mut self,
         tab_id: &str,
         exit_code: Option<u32>,
-        cx: &Context<Self>,
+        cx: &mut Context<Self>,
     ) {
         let current = match &self.dialog {
             Some(DialogState {
@@ -5049,10 +5075,16 @@ impl AppView {
                 _ => return,
             };
             editor.test_run = next;
+            cx.notify();
         }
     }
 
-    pub(super) fn on_test_run_failed(&mut self, tab_id: &str, message: &str, cx: &Context<Self>) {
+    pub(super) fn on_test_run_failed(
+        &mut self,
+        tab_id: &str,
+        message: &str,
+        cx: &mut Context<Self>,
+    ) {
         let current = match &self.dialog {
             Some(DialogState {
                 dialog: Dialog::RepoSettings { script_editor: Some(editor), .. },
@@ -5079,6 +5111,7 @@ impl AppView {
                 _ => return,
             };
             editor.test_run = next;
+            cx.notify();
         }
     }
 
@@ -5709,6 +5742,7 @@ impl AppCore {
         // Scripts started in the old directory cannot follow a rename; end
         // them and withdraw their banners instead of leaving an orphan pane.
         self.forget_run_pane(old_path, cx);
+        self.replace_undos.remove(old_path);
         if let Some(tree) = self.trees.remove(old_path) {
             self.trees.insert(new_path.to_owned(), tree);
         }
@@ -6631,6 +6665,7 @@ impl AppCore {
         }
         self.forget_run_pane(path, cx);
         self.on_worktree_forgotten_forwards(path, cx);
+        self.stop_pr_monitor(path, cx);
         self.sidebar_info.remove(path);
         self.issue_links.remove(path);
         if self.moved_worktrees.remove(path) {
@@ -6661,6 +6696,7 @@ impl AppCore {
 
     /// Drop everything held for a worktree, ending its terminals.
     pub(super) fn forget_worktree(&mut self, path: &str, cx: &mut Context<Self>) {
+        self.replace_undos.remove(path);
         if let Some(tree) = self.trees.remove(path) {
             for tab in tree.all_panes().into_iter().flat_map(|p| p.tabs.iter()) {
                 if tab.kind == tempest_core::types::PaneTabKind::Browser {
@@ -6682,6 +6718,7 @@ impl AppCore {
         }
         self.forget_run_pane(path, cx);
         self.on_worktree_forgotten_forwards(path, cx);
+        self.stop_pr_monitor(path, cx);
         self.sidebar_info.remove(path);
         self.issue_links.remove(path);
         if self.moved_worktrees.remove(path) {
@@ -7656,6 +7693,73 @@ mod tests {
         view.read_with(cx, |app, _| {
             assert!(matches!(test_run_state(app), Some(TestRunState::Stopped)));
         });
+    }
+
+    #[gpui_kit::test]
+    fn test_run_lifecycle_callbacks_notify_the_view(cx: &mut TestAppContext) {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let repo = view.read_with(cx, |app, cx| app.core.read(cx).repos[0].clone());
+        let notifications = Arc::new(AtomicUsize::new(0));
+        let count = notifications.clone();
+        cx.update(|_, cx| {
+            cx.observe(&view, move |_, _| {
+                count.fetch_add(1, Ordering::Relaxed);
+            })
+            .detach();
+        });
+
+        view.update_in(cx, |app, window, cx| {
+            app.open_manage_scripts(repo, window, cx);
+            app.open_new_custom_script(window, cx);
+            if let Some(DialogState {
+                dialog: Dialog::RepoSettings { script_editor: Some(editor), .. },
+                ..
+            }) = &mut app.dialog
+            {
+                let launched = LaunchedTarget { from_file: false, target: "echo hi".to_owned() };
+                editor.command.clone().update(cx, |area, cx| {
+                    area.set_value("echo hi", window, cx);
+                });
+                editor.test_run = Some(TestRunState::Starting {
+                    worktree: scratch.worktree.clone(),
+                    tab_id: "run-42".to_owned(),
+                    launched,
+                });
+            }
+        });
+        cx.run_until_parked();
+
+        notifications.store(0, Ordering::Relaxed);
+        view.update(cx, |app, cx| app.on_test_run_started(&scratch.worktree, "run-42", cx));
+        cx.run_until_parked();
+        assert!(notifications.load(Ordering::Relaxed) >= 1, "on_test_run_started must notify");
+
+        notifications.store(0, Ordering::Relaxed);
+        view.update(cx, |app, cx| app.on_test_run_exited("run-42", Some(0), cx));
+        cx.run_until_parked();
+        assert!(notifications.load(Ordering::Relaxed) >= 1, "on_test_run_exited must notify");
+
+        view.update(cx, |app, _| {
+            if let Some(DialogState {
+                dialog: Dialog::RepoSettings { script_editor: Some(editor), .. },
+                ..
+            }) = &mut app.dialog
+            {
+                editor.test_run = Some(TestRunState::Starting {
+                    worktree: scratch.worktree.clone(),
+                    tab_id: "run-43".to_owned(),
+                    launched: LaunchedTarget { from_file: false, target: "echo hi".to_owned() },
+                });
+            }
+        });
+        cx.run_until_parked();
+        notifications.store(0, Ordering::Relaxed);
+        view.update(cx, |app, cx| app.on_test_run_failed("run-43", "spawn failed", cx));
+        cx.run_until_parked();
+        assert!(notifications.load(Ordering::Relaxed) >= 1, "on_test_run_failed must notify");
     }
 
     #[gpui_kit::test]

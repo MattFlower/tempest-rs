@@ -1280,6 +1280,14 @@ impl AppCore {
         terminal: HcTerminal,
         cx: &mut Context<Self>,
     ) {
+        // A script's terminal belongs to its Run pane tab; one no tab has
+        // is ended.
+        if super::is_run_terminal(&terminal) {
+            if let Some(left) = self.left_run(&terminal) {
+                self.end_host_runs(vec![left], cx).detach();
+            }
+            return;
+        }
         if self.locate_terminal_anywhere(terminal_id).is_some() {
             return;
         }
@@ -1492,7 +1500,8 @@ impl AppCore {
                 };
                 #[cfg(not(test))]
                 let command = {
-                    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
+                    let shell = std::env::var("SHELL")
+                        .unwrap_or_else(|_| tempest_core::shell::login_shell().into());
                     vec![shell, "-l".into()]
                 };
                 return Some((AgentCommand { command, ..Default::default() }, "shell"));
@@ -1558,6 +1567,8 @@ impl AppCore {
                 .or_else(|| launch_override.as_ref().and_then(|o| o.prompt.clone())),
             model: launch_override.as_ref().and_then(|o| o.model.clone()),
             effort: launch_override.as_ref().and_then(|o| o.effort.clone()),
+            with_channel: tab_kind == PaneTabKind::Claude
+                && self.pr_monitor.store.is_monitoring(worktree_path),
             ..Default::default()
         };
         let tab_id = tab.id.clone();

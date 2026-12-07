@@ -312,6 +312,7 @@ mod tests {
             spell_out_shortcuts("⌘-click to open in your browser"),
             "Ctrl-click to open in your browser"
         );
+        assert_eq!(spell_out_shortcuts("⌘Click"), "Ctrl+Click");
         assert_eq!(spell_out_shortcuts("⌥Click"), "Alt+Click");
         assert_eq!(spell_out_shortcuts("Pick (⌘⇧E)"), "Pick (Ctrl+Shift+E)");
         assert_eq!(spell_out_shortcuts("no shortcut here"), "no shortcut here");

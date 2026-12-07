@@ -690,6 +690,11 @@ impl AppView {
                             }
                             this.open_in_browser_tab(&url.clone(), window, cx)
                         }
+                        PrReviewEvent::OpenExternally(url) => {
+                            if let Some(safe) = tempest_core::pr::checks::safe_http_url(url) {
+                                cx.open_url(safe);
+                            }
+                        }
                         PrReviewEvent::ShowWorktree(path) => {
                             let path = path.clone();
                             this.set_pr_review_open(false, window, cx);

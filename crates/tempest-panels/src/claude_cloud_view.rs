@@ -44,6 +44,8 @@ pub struct WorktreeDefaults {
 pub enum ClaudeCloudEvent {
     /// Open `https://claude.ai/code/<id>` in a Tempest browser tab.
     OpenInBrowser(String),
+    /// Open `https://claude.ai/code/<id>` in the system default browser (⌘-click).
+    OpenExternally(String),
     /// Launch a local Claude tab running `claude --teleport <session_id>`.
     Teleport { session_id: String, title: String, repo_url: Option<String>, branch: Option<String> },
     /// Launch a local terminal running `ant beta:sessions connect <session_id>`.
@@ -1713,8 +1715,12 @@ impl ClaudeCloudView {
                     .ghost()
                     .icon(IconName::Globe)
                     .label("Open in Browser")
-                    .on_click(cx.listener(move |_, _, _, cx| {
-                        cx.emit(ClaudeCloudEvent::OpenInBrowser(url.clone()));
+                    .on_click(cx.listener(move |_, event: &gpui_kit::ClickEvent, _, cx| {
+                        if tempest_ui::keys::command_held(&event.modifiers()) {
+                            cx.emit(ClaudeCloudEvent::OpenExternally(url.clone()));
+                        } else {
+                            cx.emit(ClaudeCloudEvent::OpenInBrowser(url.clone()));
+                        }
                     })),
             );
         }

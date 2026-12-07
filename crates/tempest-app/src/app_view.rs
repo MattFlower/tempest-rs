@@ -410,6 +410,12 @@ fn session_root(session: &SessionStateStore) -> PathBuf {
 /// its `worktree` label matches, remote terminals are bound to the exact SSH
 /// machine named in their core address, and local terminals never match host
 /// paths (nor remote terminals local paths).
+/// Whether a hosted terminal runs a script of a Run pane (on another
+/// machine): it is never a pane's tab.
+fn is_run_terminal(terminal: &HcTerminal) -> bool {
+    terminal.labels.get(tempest_hc::labels::KIND).map(String::as_str) == Some(run::RUN_KIND)
+}
+
 fn running_matches_worktree(terminal: &HcTerminal, worktree_path: &str) -> bool {
     if !SessionHost::valid_remote_ownership(terminal) {
         return false;

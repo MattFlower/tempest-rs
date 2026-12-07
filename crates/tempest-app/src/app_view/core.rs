@@ -34,8 +34,8 @@ use super::load;
 use super::{
     AppView, Loaded, PendingScrollback, SAVE_DELAY, SCROLLBACK_LINES, SCROLLBACK_SAVE_INTERVAL,
     SIDEBAR_REFRESH, SessionWrite, agents, browser, connect_session_host, diff_comments, files,
-    hosts, layout, new_worktree_tree, pr_watch, run, running_matches_worktree, tree_without_tab,
-    updates, without_pr_review_tabs,
+    hosts, is_run_terminal, layout, new_worktree_tree, pr_watch, run, running_matches_worktree,
+    tree_without_tab, updates, without_pr_review_tabs,
 };
 use crate::editor_view::EditorView;
 use crate::lsp::LspNotice;
@@ -2304,6 +2304,12 @@ impl AppCore {
             }
             (Some(_), Some(mut running)) => {
                 running.retain(|_, terminal| SessionHost::valid_remote_ownership(terminal));
+                // A script left running on a host by an earlier run of the
+                // app (one that could not reach the machine as it quit)
+                // belongs to no tab: it is never adopted, and is ended
+                // (now, or when its machine connects).
+                running.retain(|_, terminal| !is_run_terminal(terminal));
+                self.end_left_runs(cx);
                 self.hosted_snapshot_ready = true;
                 self.apply_hosted_snapshot(running.values().cloned().collect(), cx);
                 self.running = running;
@@ -2571,8 +2577,15 @@ impl AppCore {
             let stop = (this.sessions_on_quit == SessionsOnQuit::Stop).then(|| this.host.clone());
             let swap = this.update_swap_on_quit();
             let stop_forwards = this.take_port_forwards_for_quit();
+            // Scripts belong to the app, on a host as here: they end with it.
+            let host_runs = this.host.clone().map(|host| (host, this.host_runs(None)));
             cx.background_executor().spawn(async move {
                 let forwards_thread = std::thread::spawn(stop_forwards);
+                // One whose machine is out of reach is ended when this app
+                // next finds it connected.
+                if let Some((host, runs)) = host_runs {
+                    let _ = run::end_runs(&host, &runs);
+                }
                 if let Some(swap) = swap {
                     let log = tempest_core::update::swap_log();
                     let started = log
@@ -3093,8 +3106,13 @@ impl AppCore {
         }
         let known: HashSet<String> =
             self.worktrees.values().flatten().map(|worktree| worktree.path.clone()).collect();
-        let gone: Vec<String> =
-            self.run_panes.keys().filter(|path| !known.contains(*path)).cloned().collect();
+        // A folder on a host is not among them: it goes with the folder.
+        let gone: Vec<String> = self
+            .run_panes
+            .keys()
+            .filter(|path| !tempest_core::hosts::is_host_path(path) && !known.contains(*path))
+            .cloned()
+            .collect();
         for path in gone {
             self.forget_run_pane(&path, cx);
         }

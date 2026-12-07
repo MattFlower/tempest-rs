@@ -32,6 +32,7 @@ use tempest_core::hosts::{
     CREATE_FILE_SCRIPT, GIT_TOPLEVEL_SCRIPT, LIST_DIR_SCRIPT, LIST_FILES_SCRIPT,
     PRE_SAVE_CHECK_SCRIPT, STAT_SCRIPT,
 };
+use tempest_core::scripts::{self, BuildFiles};
 use tempest_core::vcs::git_changes::{
     ChangeType, GitHost, HunkActionRequest, HunkActionResult, RestorePatchSpec,
     parse_status_z_bytes,
@@ -1658,6 +1659,63 @@ impl HostFs {
             return Vec::new();
         }
         hosts::parse_remote_file_list(&out.stdout, MAX_FILES)
+    }
+
+    /// The build files scripts are found from, in a folder on the host: one
+    /// call to learn which are there, then one read of each build file.
+    pub fn build_files(&self, remote_worktree: &str) -> Result<BuildFiles, String> {
+        let names: Vec<&str> =
+            scripts::BUILD_FILES.iter().chain(scripts::MARKER_FILES.iter()).copied().collect();
+        let out = self
+            .exec_sh(scripts::PRESENT_FILES_SCRIPT, &names, Some(remote_worktree))
+            .map_err(|error| hc_error(&self.machine, error))?;
+        if out.timed_out || !out.succeeded() {
+            return Err(format!("Could not look in {remote_worktree} on {}.", self.machine));
+        }
+        let mut files = BuildFiles::default();
+        for name in String::from_utf8_lossy(&out.stdout).lines() {
+            // Only what was asked about.
+            let Some(name) = names.iter().find(|known| **known == name) else {
+                continue;
+            };
+            files.present.insert((*name).to_owned());
+            if !scripts::BUILD_FILES.contains(name) {
+                continue;
+            }
+            let path = hosts::join_remote_path(remote_worktree, name);
+            // One that cannot be read as text (a directory of that name,
+            // gone since, too large) is passed over, as it is here.
+            match read_text_paged_checked(&self.client(), &self.machine, &path) {
+                Ok(text) => {
+                    files.texts.insert((*name).to_owned(), text);
+                }
+                Err(_) => {
+                    files.present.remove(*name);
+                }
+            }
+        }
+        Ok(files)
+    }
+
+    /// The `owner/name` of each of a host folder's Git remotes, as a script
+    /// is told them in `REMOTE_REPOS`. None when it has none or is not a
+    /// repository.
+    pub fn remote_repos(&self, remote_worktree: &str) -> Vec<String> {
+        let argv = ["git", "remote", "-v"];
+        let Ok(out) = self.client().exec_argv(
+            Some(&self.machine),
+            &argv,
+            Some(remote_worktree),
+            &BTreeMap::new(),
+            None,
+            FS_TIMEOUT,
+        ) else {
+            return Vec::new();
+        };
+        if !out.succeeded() {
+            return Vec::new();
+        }
+        tempest_core::worktree::parse_remote_slugs(&String::from_utf8_lossy(&out.stdout))
     }
 
     /// Find in Files under `remote_worktree`, run whole on the host. Match

@@ -131,7 +131,7 @@ const HOST_ITEMS: [(&str, PaneTabKind, bool); 11] = [
 ];
 
 /// The commands that are still local-only on a host folder.
-const LOCAL_ONLY: [&str; 15] = [
+const LOCAL_ONLY: [&str; 13] = [
     "change-review.run",
     "change-review.show-last",
     "session-panel.toggle",
@@ -140,8 +140,6 @@ const LOCAL_ONLY: [&str; 15] = [
     "pr.create",
     "pr.link",
     "pr.review",
-    "run-script",
-    "run-pane.toggle",
     "replace-in-files",
     "open-plan",
     "open-workspace-claude-settings",
@@ -382,6 +380,8 @@ impl AppCore {
     /// status when a machine connects or reconnects.
     fn on_machine_connected(&mut self, machine: &str, cx: &mut Context<Self>) {
         host_fs::clear_codex_host_trust_cache(machine);
+        // A script whose ending could not reach the machine ends now.
+        self.end_left_runs(cx);
         // Clear any tab errors on this host so tabs that hit a transient
         // disconnect retry cleanly now that the host is reachable again.
         let mut host_tab_ids: Vec<String> = self
@@ -1880,12 +1880,22 @@ impl AppView {
     pub(super) fn render_host_toolbar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let path = self.selected.clone()?;
         let (machine_name, there) = self.selected_host()?;
-        let (folder_name, machine, worktree_forwards) = {
+        let (folder_name, machine, worktree_forwards, scripts, scripts_repo) = {
             let core = self.core.read(cx);
+            // Its scripts come from the settings of the repository here
+            // that it is the same project as, when it is linked to one.
+            let scripts_repo = core
+                .host_folders
+                .repo_of(&path)
+                .and_then(|repo| repo.local_repo.as_ref())
+                .and_then(|local| core.repos.iter().find(|repo| repo.path == *local))
+                .cloned();
             (
                 core.host_folders.find(&path).map(|f| f.name.clone()),
                 core.machines.iter().find(|machine| machine.name == machine_name).cloned(),
                 core.port_forwards.for_worktree(&path).cloned().collect::<Vec<_>>(),
+                core.scripts.get(&path).cloned().unwrap_or_default(),
+                scripts_repo,
             )
         };
         let view = cx.entity().downgrade();
@@ -2034,7 +2044,14 @@ impl AppView {
             .child(
                 tool("host-toolbar-split", IconName::Columns2, "Split")
                     .dropdown_menu(menu_of(true)),
-            );
+            )
+            .child(super::run::scripts_button(
+                "host-toolbar-scripts",
+                scripts,
+                &view,
+                &path,
+                scripts_repo,
+            ));
         Some(
             div()
                 .h(px(30.))
@@ -2528,6 +2545,8 @@ impl AppView {
             }
             core.file_trees.remove(path);
             core.file_lists.remove(path);
+            // Its scripts end with it.
+            core.forget_run_pane(path, cx);
             core.on_worktree_forgotten_forwards(path, cx);
             core.drop_closed_terminals(cx);
             if let Some(session) = &mut core.session {
@@ -2673,6 +2692,19 @@ impl AppView {
                 });
                 return;
             }
+            // Its scripts end before the machine is let go of, while it can
+            // still be reached to end them.
+            let ending = this
+                .update(cx, |this, cx| {
+                    this.core.update(cx, |core, cx| {
+                        let runs = core.host_runs_on(&machine);
+                        core.end_host_runs(runs, cx)
+                    })
+                })
+                .ok();
+            if let Some(ending) = ending {
+                let _ = ending.await;
+            }
             let asked = machine.clone();
             let removed = cx
                 .background_executor()
@@ -2746,6 +2778,7 @@ impl AppView {
                         }
                         core.file_trees.remove(path);
                         core.file_lists.remove(path);
+                        core.forget_run_pane(path, cx);
                         if let Some(session) = &mut core.session {
                             session.forget_worktree(path);
                         }
@@ -3465,9 +3498,25 @@ mod tests {
             assert!(app.notice.as_deref().is_some_and(|notice| notice.contains("another machine")));
             assert!(app.find.is_none());
             app.notice = None;
+            app.run_command("pr.create", window, cx);
+            assert!(app.notice.is_some());
+            // Scripts are not: they are found and run there. Without
+            // herdr-core, running one says so.
+            app.notice = None;
             app.run_command("run-script", window, cx);
-            assert!(app.notice.as_deref().is_some_and(|notice| notice.contains("another machine")));
-            assert!(app.palette.is_none());
+            assert!(app.notice.is_none());
+            assert!(app.palette.is_some());
+            app.palette = None;
+            let choice = crate::palette::ScriptChoice {
+                source: "Custom",
+                name: "dev".to_owned(),
+                script: Some("true".to_owned()),
+                script_path: None,
+                parameters: Vec::new(),
+            };
+            app.start_script(path.clone(), choice, BTreeMap::new(), cx);
+            assert!(app.core.read(cx).notice.as_deref().is_some_and(|n| n.contains("herdr-core")));
+            assert!(!app.core.read(cx).run_panes.contains_key(&path));
             // Without herdr-core, Git says so rather than opening a broken view.
             app.notice = None;
             app.run_command("vcs-view", window, cx);

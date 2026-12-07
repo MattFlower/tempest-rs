@@ -42,11 +42,11 @@ Host worktrees are not in `AppView::worktrees` and have no local repository
 (one may have a repository on its host: see the next section).
 Code that looks a worktree up there finds nothing, which is what keeps
 local-only features away from them; `refused_on_host` turns the commands
-that are still local-only (`LOCAL_ONLY`: scripts, pull requests, Replace
+that are still local-only (`LOCAL_ONLY`: pull requests, Replace
 in Files, the Session panel, workspace Claude settings) into a notice. If you
 add a command that reads local-only state for the worktree, add it to that
 list. The things that follow the selection by themselves are guarded where
-they start: `refresh_scripts` and the Session panel.
+they start: the Session panel.
 
 `SessionStateStore::load` drops saved worktrees whose directory is gone; a
 host path is exempt, and goes when the folder is removed
@@ -310,6 +310,53 @@ native Windows SSH hosts are not supported yet.
     Helpers…** / **Update Helpers…**.
   - Nothing is downloaded or copied to a host until the person explicitly agrees
     in the confirmation prompt.
+
+## Scripts in a host folder
+
+The Run menu, Run Script and the Run pane work in a host folder as in a
+local worktree (`app_view/run.rs`):
+
+- **Found**: `gather_scripts` reads `BuildFiles` either here
+  (`BuildFiles::read_local`) or on the host (`HostFs::build_files`: one
+  `PRESENT_FILES_SCRIPT` call in the folder to learn which build and marker
+  files are there, then `file.read` of each build file). The same parsers
+  (`package_scripts_in`, `maven_scripts_in`, `gradle_scripts_in`) run on
+  both. Custom scripts and the hidden/disabled lists come from the settings
+  of the local repository the folder's `HostRepo` is linked to
+  (`worktree_repo_settings`); a plain folder has none. Without herdr-core,
+  or with the machine out of reach, only the custom scripts are offered.
+- **Run**: `scripts::host_launch` builds a `/bin/sh -c` line that execs
+  `"${SHELL:-/bin/sh}" -l -c <text>` (or `-l <file>`), so a script runs in
+  the user's login shell there as one runs in `zsh -l` here. No `PATH` from
+  this Mac goes with it. A script file under this Mac's home directory (or
+  `~`) is taken as `"$HOME"/…` there; a relative one is in the folder.
+  `REMOTE_REPOS` is the host's `git remote -v`. The terminal is a hosted one
+  on that machine, `kind` `run` (`RUN_KIND`).
+- **Bound to its machine**: the machine's ssh target and herdr-core id are
+  taken when the script is started (`HostBinding`) and given to the launch
+  (`expected_machine_target`/`_id`), and to a restart: an alias pointed
+  elsewhere meanwhile gets nothing.
+- **Owned by the Run pane, not by herdr-core**: a hosted terminal outlives
+  its view, so Stop, Restart, closing the tab, forgetting the folder,
+  removing the host (before the machine is let go of) and quitting end it
+  (`end_host_runs` → `HostRun::end`, off the main thread). Each run has a
+  cancel flag and a `LaunchGate` that its launch passes (`PreLaunchLock`)
+  until herdr-core has registered the terminal, and that ending it also
+  takes: a run is either ended once registered or never started, even when
+  stopped while its machine is out of reach. Ending one only counts on a
+  connected machine with the bound target; Restart starts the new run only
+  after the old one is confirmed ended, and says why otherwise.
+- **Left runs**: a `run` terminal is never adopted as a pane tab
+  (`adopt_created`, the startup `running` list). One no tab has
+  (`left_run`) is ended at startup, whenever a machine connects
+  (`end_left_runs`), and when herdr-core reports it created.
+- **Output of a quick script**: a remote terminal that has ended before it
+  is attached normally shows "history omitted"; a `RUN_KIND` one has its
+  history read, with the machine and terminal identity verified before and
+  after the read (`verified_run_history`).
+- The local worktree refresh that forgets Run panes of vanished worktrees
+  leaves host paths alone. Test Run in Repository Settings runs in the
+  selected host folder when Manage Scripts was opened from it.
 
 ## Host helpers: where they come from and where they go
 
@@ -643,8 +690,7 @@ loop --session tempest3-smoke-far`, write a `hosts.json` naming a folder on
 ## Not built
 
 From the design agreed for tempest2's `ssh-remotes` workspace (its
-`AI_DOCS/ssh-hosts.md`): jj view, external formatters and LSP
-over the line, scripts and pull requests for host folders, moving a session
+`AI_DOCS/ssh-hosts.md`): jj view, pull requests for host folders, moving a session
 host → Mac or host → host, detecting a dev server's port automatically from
 terminal output, history and AI Context for host sessions.
 

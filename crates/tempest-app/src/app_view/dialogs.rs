@@ -12,7 +12,7 @@ use gpui_kit::{
     AnyElement, Context, Entity, FocusHandle, Focusable as _, IntoElement, KeyBinding, MouseButton,
     Pixels, Point, SharedString, Window, actions, anchored, deferred, div, img, prelude::*, px,
 };
-use tempest_core::config::RepoSettings;
+use tempest_core::config::{LinearRepoConfig, LinearTicketScope, RepoSettings};
 use tempest_core::fan_out::{
     MAX_CONTESTANTS, MIN_CONTESTANTS, WorktreeIdentity, effective_agent_cap,
 };
@@ -173,6 +173,24 @@ impl NewWorktreeFrom {
     }
 }
 
+struct ArchiveOutcome {
+    repo_id: String,
+    worktrees: Vec<Worktree>,
+    archived: tempest_core::worktree::ArchivedWorktree,
+    linear_warning: Option<String>,
+    cleared_linear_id: Option<String>,
+}
+
+/// Inputs for the Linear section of Repository Settings.
+pub(super) struct LinearRepoInputs {
+    pub team_key: Entity<InputState>,
+    pub label: Entity<InputState>,
+    pub available_status: Entity<InputState>,
+    pub in_progress_status: Entity<InputState>,
+    pub done_status: Entity<InputState>,
+    pub extra_prompt: Entity<TextareaState>,
+}
+
 pub(super) enum Dialog {
     New {
         repo: SourceRepo,
@@ -226,6 +244,7 @@ pub(super) enum Dialog {
         draft: Box<RepoSettings>,
         prepare: Entity<TextareaState>,
         archive: Entity<TextareaState>,
+        linear: Box<LinearRepoInputs>,
         /// In-place editor for adding or editing a custom script, when open.
         script_editor: Option<Box<ScriptEditorState>>,
         /// Scroll state for the dialog body so opening the script editor brings it into view.
@@ -564,9 +583,10 @@ impl AppView {
             return false;
         };
         match &state.dialog {
-            Dialog::RepoSettings { prepare, archive, script_editor, .. } => {
+            Dialog::RepoSettings { prepare, archive, linear, script_editor, .. } => {
                 prepare.read(cx).focus_handle(cx).is_focused(window)
                     || archive.read(cx).focus_handle(cx).is_focused(window)
+                    || linear.extra_prompt.read(cx).focus_handle(cx).is_focused(window)
                     || script_editor.as_ref().is_some_and(|editor| {
                         editor.command.read(cx).focus_handle(cx).is_focused(window)
                     })
@@ -1074,6 +1094,8 @@ impl AppView {
                     let Some(provider) = self.core.read(cx).issue_provider(mode) else {
                         return;
                     };
+                    let linear_client = (mode == NewWorktreeMode::Linear)
+                        .then(|| self.core.read(cx).linear.client().clone());
                     let repo_id = repo.id.clone();
                     let repo_path = repo.path.clone();
                     let start_agent = from.start_agent;
@@ -1090,11 +1112,36 @@ impl AppView {
                                         std::path::Path::new(&repo_path),
                                         &issue_ref,
                                     )?;
-                                    let mut manager = manager.lock();
-                                    let created = manager
-                                        .create_worktree_from_issue(&repo_id, None, None, &detail)
-                                        .map_err(|error| error.0)?;
-                                    Ok::<_, String>((created, manager.worktrees(&repo_id), detail))
+                                    let (mut created, linear_cfg) = {
+                                        let mut manager = manager.lock();
+                                        let created = manager
+                                            .create_worktree_from_issue(
+                                                &repo_id, None, None, &detail,
+                                            )
+                                            .map_err(|error| error.0)?;
+                                        let linear_cfg = manager
+                                            .repo_settings(&repo_path)
+                                            .linear
+                                            .unwrap_or_default();
+                                        (created, linear_cfg)
+                                    };
+                                    if let Some(client) = linear_client
+                                        && detail.source
+                                            == tempest_core::issue::IssueSource::Linear
+                                        && linear_cfg.should_move_to_in_progress()
+                                        && let Some(identifier) = detail.identifier.as_deref()
+                                    {
+                                        let target = linear_cfg.effective_in_progress_status();
+                                        if let Err(error) =
+                                            client.update_issue_state_by_name(identifier, target)
+                                        {
+                                            created.warnings.push(format!(
+                                                "Could not move Linear issue {identifier} to \"{target}\": {error}"
+                                            ));
+                                        }
+                                    }
+                                    let worktrees = manager.lock().worktrees(&repo_id);
+                                    Ok::<_, String>((created, worktrees, detail))
                                 })
                                 .await
                         };
@@ -1250,7 +1297,14 @@ impl AppView {
                 .detach();
             }
             Dialog::RepoSettings {
-                repo, scripts, draft, prepare, archive, script_editor, ..
+                repo,
+                scripts,
+                draft,
+                prepare,
+                archive,
+                linear,
+                script_editor,
+                ..
             } => {
                 // Asked for by a script's Open File; resolved from the committed
                 // settings snapshot after any open in-place edit is applied.
@@ -1259,6 +1313,22 @@ impl AppView {
                 let mut settings = (**draft).clone();
                 settings.prepare_script = prepare.read(cx).value().to_string();
                 settings.archive_script = archive.read(cx).value().to_string();
+                if !*scripts {
+                    let mut linear_cfg = settings.linear.take().unwrap_or_default();
+                    linear_cfg.team_key = Some(linear.team_key.read(cx).value().to_string());
+                    linear_cfg.label = Some(linear.label.read(cx).value().to_string());
+                    linear_cfg.available_status =
+                        Some(linear.available_status.read(cx).value().to_string());
+                    linear_cfg.in_progress_status =
+                        Some(linear.in_progress_status.read(cx).value().to_string());
+                    linear_cfg.done_status = Some(linear.done_status.read(cx).value().to_string());
+                    linear_cfg.extra_prompt =
+                        Some(linear.extra_prompt.read(cx).value().to_string());
+                    if let Err(error) = linear_cfg.validate() {
+                        return self.fail_dialog(error, cx);
+                    }
+                    settings.linear = linear_cfg.normalized();
+                }
                 // Commit an open in-place script form unless it is a completely
                 // blank new-script form.
                 if let Some(editor) = script_editor {
@@ -1319,6 +1389,10 @@ impl AppView {
                         Ok(kept) => {
                             this.core.update(cx, |core, cx| {
                                 core.repo_settings.insert(path.clone(), kept);
+                                if !scripts {
+                                    core.cancel_linear_pickup_for_repo(&path);
+                                    core.trigger_linear_pickup_for_repo(&path, true, cx);
+                                }
                                 cx.notify();
                             });
                             // The toolbar's menu of scripts follows.
@@ -2357,6 +2431,7 @@ impl AppView {
                 draft,
                 prepare,
                 archive,
+                linear,
                 script_editor,
                 scroll,
                 declared,
@@ -2904,6 +2979,479 @@ impl AppView {
                 }
                 let global_include_off =
                     self.core.read(cx).config.worktree_include_disabled == Some(true);
+                let linear_section = (!*scripts).then(|| {
+                    let linear_cfg = draft.linear.clone().unwrap_or_default();
+                    let (teams_result, teams_loading) = {
+                        let core = self.core.read(cx);
+                        (core.linear_auto.teams.clone(), core.linear_auto.teams_loading)
+                    };
+                    let (teams, teams_error): (Vec<tempest_linear::TeamWithStates>, Option<String>) =
+                        match &teams_result {
+                            Some(Ok(teams)) => (teams.clone(), None),
+                            Some(Err(err)) => (Vec::new(), Some(err.clone())),
+                            None => (Vec::new(), None),
+                        };
+                    let selected_team = linear.team_key.read(cx).value().trim().to_ascii_uppercase();
+                    let state_names: Vec<String> = if let Some(team) =
+                        teams.iter().find(|t| t.key.eq_ignore_ascii_case(&selected_team))
+                    {
+                        team.sorted_states().into_iter().map(|s| s.name.clone()).collect()
+                    } else {
+                        let mut seen = std::collections::HashSet::new();
+                        let mut out = Vec::new();
+                        for team in &teams {
+                            for st in team.sorted_states() {
+                                if seen.insert(st.name.to_ascii_lowercase()) {
+                                    out.push(st.name.clone());
+                                }
+                            }
+                        }
+                        out
+                    };
+
+                    let state_chips = |prefix: &'static str,
+                                       target: Entity<InputState>,
+                                       current_val: String,
+                                       names: &[String],
+                                       cx: &mut Context<Self>| {
+                        if names.is_empty() {
+                            return None;
+                        }
+                        let mut row = div().flex().flex_wrap().gap_1();
+                        for (idx, name) in names.iter().enumerate() {
+                            let active = !current_val.is_empty()
+                                && current_val.trim().eq_ignore_ascii_case(name);
+                            let target = target.clone();
+                            let value = name.clone();
+                            row = row.child(
+                                Button::new(SharedString::from(format!("{prefix}-{idx}")))
+                                    .outline()
+                                    .xsmall()
+                                    .when(active, |btn| btn.primary())
+                                    .disabled(busy)
+                                    .label(name.clone())
+                                    .on_click(cx.listener(move |_, _, window, cx| {
+                                        target.update(cx, |input, cx| {
+                                            input.set_value(value.clone(), window, cx);
+                                        });
+                                        cx.notify();
+                                    })),
+                            );
+                        }
+                        Some(row)
+                    };
+
+                    let mut team_chips = div().flex().flex_wrap().gap_1();
+                    if !teams.is_empty() {
+                        let target = linear.team_key.clone();
+                        team_chips = team_chips.child(
+                            Button::new("repo-linear-team-any")
+                                .outline()
+                                .xsmall()
+                                .when(selected_team.is_empty(), |btn| btn.primary())
+                                .disabled(busy)
+                                .label("Any team")
+                                .on_click(cx.listener(move |_, _, window, cx| {
+                                    target.update(cx, |input, cx| {
+                                        input.set_value(String::new(), window, cx);
+                                    });
+                                    cx.notify();
+                                })),
+                        );
+                        for team in &teams {
+                            let active = selected_team.eq_ignore_ascii_case(&team.key);
+                            let target = linear.team_key.clone();
+                            let key = team.key.clone();
+                            team_chips = team_chips.child(
+                                Button::new(SharedString::from(format!(
+                                    "repo-linear-team-{}",
+                                    team.key
+                                )))
+                                .outline()
+                                .xsmall()
+                                .when(active, |btn| btn.primary())
+                                .disabled(busy)
+                                .label(format!("{} — {}", team.key, team.name))
+                                .on_click(cx.listener(move |_, _, window, cx| {
+                                    target.update(cx, |input, cx| {
+                                        input.set_value(key.clone(), window, cx);
+                                    });
+                                    cx.notify();
+                                })),
+                            );
+                        }
+                    }
+
+                    let move_in_progress = linear_cfg.should_move_to_in_progress();
+                    let move_done = linear_cfg.should_move_to_done();
+                    let auto_pickup = linear_cfg.is_auto_pickup_enabled();
+                    let max_concurrent = linear_cfg.effective_max_concurrent();
+                    let scope = linear_cfg.effective_scope();
+                    let selected_agent = linear_cfg.agent;
+                    let avail_val = linear.available_status.read(cx).value().to_string();
+                    let in_prog_val = linear.in_progress_status.read(cx).value().to_string();
+                    let done_val = linear.done_status.read(cx).value().to_string();
+
+                    let mut section = div()
+                        .mt_2()
+                        .pt_2()
+                        .border_t_1()
+                        .border_color(theme::surface1())
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(theme::text())
+                                .child("Linear"),
+                        )
+                        .child(label("Team key (optional, e.g. TEM)"))
+                        .child(field(&linear.team_key))
+                        .when(!teams.is_empty(), |s| s.child(team_chips))
+                        .when(teams_loading && teams.is_empty(), |s| {
+                            s.child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(theme::overlay())
+                                    .child("Loading teams and workflow statuses from Linear…"),
+                            )
+                        })
+                        .children(teams_error.map(|err| {
+                            let not_connected = err.to_ascii_lowercase().contains("not connected");
+                            let color = if not_connected { theme::overlay() } else { theme::red() };
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .text_size(px(11.))
+                                        .text_color(color)
+                                        .child(if not_connected {
+                                            err
+                                        } else {
+                                            format!("Could not load Linear teams: {err}")
+                                        }),
+                                )
+                                .when(!not_connected, |row| {
+                                    row.child(
+                                        Button::new("repo-linear-teams-retry")
+                                            .outline()
+                                            .xsmall()
+                                            .disabled(busy || teams_loading)
+                                            .label("Retry")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.core.update(cx, |core, cx| {
+                                                    core.load_linear_teams(cx);
+                                                });
+                                            })),
+                                    )
+                                })
+                        }))
+                        .child(
+                            Checkbox::new("repo-linear-move-in-progress")
+                                .debug_selector(|| "repo-linear-move-in-progress".to_owned())
+                                .small()
+                                .checked(move_in_progress)
+                                .disabled(busy)
+                                .label("Move ticket to In Progress status when a worktree is created")
+                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                    if let Some(DialogState {
+                                        busy: false,
+                                        dialog: Dialog::RepoSettings { draft, .. },
+                                        ..
+                                    }) = &mut this.dialog
+                                    {
+                                        draft
+                                            .linear
+                                            .get_or_insert_with(Default::default)
+                                            .move_to_in_progress = Some(*checked);
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                        .when(move_in_progress, |s| {
+                            let chips = state_chips(
+                                "repo-linear-in-progress-chip",
+                                linear.in_progress_status.clone(),
+                                in_prog_val,
+                                &state_names,
+                                cx,
+                            );
+                            s.child(
+                                div()
+                                    .pl_5()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(label("In Progress status"))
+                                    .child(field(&linear.in_progress_status))
+                                    .children(chips),
+                            )
+                        })
+                        .child(
+                            Checkbox::new("repo-linear-move-done")
+                                .debug_selector(|| "repo-linear-move-done".to_owned())
+                                .small()
+                                .checked(move_done)
+                                .disabled(busy)
+                                .label("Move ticket to Done status when a worktree is archived")
+                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                    if let Some(DialogState {
+                                        busy: false,
+                                        dialog: Dialog::RepoSettings { draft, .. },
+                                        ..
+                                    }) = &mut this.dialog
+                                    {
+                                        draft
+                                            .linear
+                                            .get_or_insert_with(Default::default)
+                                            .move_to_done = Some(*checked);
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                        .when(move_done, |s| {
+                            let chips = state_chips(
+                                "repo-linear-done-chip",
+                                linear.done_status.clone(),
+                                done_val,
+                                &state_names,
+                                cx,
+                            );
+                            s.child(
+                                div()
+                                    .pl_5()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(label("Done status"))
+                                    .child(field(&linear.done_status))
+                                    .children(chips),
+                            )
+                        })
+                        .child(
+                            Checkbox::new("repo-linear-auto-pickup")
+                                .debug_selector(|| "repo-linear-auto-pickup".to_owned())
+                                .small()
+                                .checked(auto_pickup)
+                                .disabled(busy)
+                                .label("Automatically pick up available Linear tickets")
+                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                    if let Some(DialogState {
+                                        busy: false,
+                                        dialog: Dialog::RepoSettings { draft, .. },
+                                        ..
+                                    }) = &mut this.dialog
+                                    {
+                                        draft
+                                            .linear
+                                            .get_or_insert_with(Default::default)
+                                            .auto_pickup = Some(*checked);
+                                        cx.notify();
+                                    }
+                                })),
+                        );
+
+                    if auto_pickup {
+                        let avail_chips = state_chips(
+                            "repo-linear-available-chip",
+                            linear.available_status.clone(),
+                            avail_val,
+                            &state_names,
+                            cx,
+                        );
+                        let mut scope_row = div().flex().flex_wrap().gap_1();
+                        for option in LinearTicketScope::ALL {
+                            let active = scope == option;
+                            scope_row = scope_row.child(
+                                Button::new(SharedString::from(format!(
+                                    "repo-linear-scope-{}",
+                                    option.label()
+                                )))
+                                .outline()
+                                .xsmall()
+                                .when(active, |btn| btn.primary())
+                                .disabled(busy)
+                                .label(option.label())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(DialogState {
+                                        busy: false,
+                                        dialog: Dialog::RepoSettings { draft, .. },
+                                        ..
+                                    }) = &mut this.dialog
+                                    {
+                                        draft.linear.get_or_insert_with(Default::default).scope =
+                                            Some(option);
+                                        cx.notify();
+                                    }
+                                })),
+                            );
+                        }
+
+                        let agent_choices: [(Option<AgentKind>, &'static str); 5] = [
+                            (None, "Default"),
+                            (Some(AgentKind::Claude), "Claude"),
+                            (Some(AgentKind::Codex), "Codex"),
+                            (Some(AgentKind::Pi), "Pi"),
+                            (Some(AgentKind::Antigravity), "Antigravity"),
+                        ];
+                        let mut agent_row = div().flex().flex_wrap().gap_1();
+                        for (choice, text) in agent_choices {
+                            let active = selected_agent == choice;
+                            agent_row = agent_row.child(
+                                Button::new(SharedString::from(format!(
+                                    "repo-linear-agent-{text}"
+                                )))
+                                .outline()
+                                .xsmall()
+                                .when(active, |btn| btn.primary())
+                                .disabled(busy)
+                                .label(text)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(DialogState {
+                                        busy: false,
+                                        dialog: Dialog::RepoSettings { draft, .. },
+                                        ..
+                                    }) = &mut this.dialog
+                                    {
+                                        draft.linear.get_or_insert_with(Default::default).agent =
+                                            choice;
+                                        cx.notify();
+                                    }
+                                })),
+                            );
+                        }
+
+                        section = section.child(
+                            div()
+                                .pl_5()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(label("Available status (only tickets in this status are picked up)"))
+                                .child(field(&linear.available_status))
+                                .children(avail_chips)
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(label("Max concurrent tickets"))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1()
+                                                .child(
+                                                    Button::new("repo-linear-max-dec")
+                                                        .debug_selector(|| {
+                                                            "repo-linear-max-dec".to_owned()
+                                                        })
+                                                        .outline()
+                                                        .xsmall()
+                                                        .disabled(busy || max_concurrent <= 1)
+                                                        .label("-")
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            if let Some(DialogState {
+                                                                busy: false,
+                                                                dialog:
+                                                                    Dialog::RepoSettings {
+                                                                        draft, ..
+                                                                    },
+                                                                ..
+                                                            }) = &mut this.dialog
+                                                            {
+                                                                let cfg = draft
+                                                                    .linear
+                                                                    .get_or_insert_with(
+                                                                        Default::default,
+                                                                    );
+                                                                let cur =
+                                                                    cfg.effective_max_concurrent();
+                                                                cfg.max_concurrent =
+                                                                    Some(cur.saturating_sub(1).max(1));
+                                                                cx.notify();
+                                                            }
+                                                        })),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .min_w(px(24.))
+                                                        .text_center()
+                                                        .text_size(px(12.))
+                                                        .child(max_concurrent.to_string()),
+                                                )
+                                                .child(
+                                                    Button::new("repo-linear-max-inc")
+                                                        .debug_selector(|| {
+                                                            "repo-linear-max-inc".to_owned()
+                                                        })
+                                                        .outline()
+                                                        .xsmall()
+                                                        .disabled(
+                                                            busy
+                                                                || max_concurrent
+                                                                    >= LinearRepoConfig::MAX_CONCURRENT_CAP,
+                                                        )
+                                                        .label("+")
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            if let Some(DialogState {
+                                                                busy: false,
+                                                                dialog:
+                                                                    Dialog::RepoSettings {
+                                                                        draft, ..
+                                                                    },
+                                                                ..
+                                                            }) = &mut this.dialog
+                                                            {
+                                                                let cfg = draft
+                                                                    .linear
+                                                                    .get_or_insert_with(
+                                                                        Default::default,
+                                                                    );
+                                                                let cur =
+                                                                    cfg.effective_max_concurrent();
+                                                                cfg.max_concurrent = Some(
+                                                                    (cur + 1).min(
+                                                                        LinearRepoConfig::MAX_CONCURRENT_CAP,
+                                                                    ),
+                                                                );
+                                                                cx.notify();
+                                                            }
+                                                        })),
+                                                ),
+                                        ),
+                                )
+                                .child(label("Which tickets to pick up"))
+                                .child(scope_row)
+                                .child(label("Required label (optional)"))
+                                .child(field(&linear.label))
+                                .child(label("Agent"))
+                                .child(agent_row)
+                                .child(label("Extra instructions (optional)"))
+                                .child(area(&linear.extra_prompt, 48.))
+                                .when(!move_in_progress, |s| {
+                                    let warning = if !move_done {
+                                        "Moving to In Progress and Done are both disabled: tickets stay in Available after pickup and archive, so another machine—or Tempest after a restart—will pick them up again."
+                                    } else {
+                                        "Moving to In Progress is disabled: Linear will not prevent another machine from picking up the same ticket."
+                                    };
+                                    s.child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(theme::yellow())
+                                            .child(warning),
+                                    )
+                                }),
+                        );
+                    }
+                    section
+                });
                 let body = body
                     .when(!*scripts, |body| {
                         body.child(label("Worktree setup"))
@@ -2941,6 +3489,7 @@ impl AppView {
                                 cx,
                                 |settings, on| settings.disable_lsp = Some(!on),
                             ))
+                            .children(linear_section)
                     })
                     .into_any_element();
                 let scrollable = div()
@@ -3671,6 +4220,15 @@ impl AppView {
         };
         let (new_in, refresh, remove) = (repo.id.clone(), repo.id.clone(), repo.clone());
         let managed = repo.clone();
+        let (linear_auto_on, linear_paused) = {
+            let core = self.core.read(cx);
+            let on = core
+                .repo_settings
+                .get(&repo.path)
+                .and_then(|s| s.linear.as_ref())
+                .is_some_and(LinearRepoConfig::is_auto_pickup_enabled);
+            (on, core.linear_auto.paused)
+        };
         let list = div()
             .min_w(px(180.))
             .py_1()
@@ -3690,6 +4248,28 @@ impl AppView {
                     this.open_new_worktree(&new_in, window, cx);
                 },
             )))
+            .when(linear_auto_on && !linear_paused, |menu| {
+                let repo_path = repo.path.clone();
+                menu.child(item("repo-check-linear", "Check for Linear Tickets", false).on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        this.repo_menu = None;
+                        this.core.update(cx, |core, cx| {
+                            core.trigger_linear_pickup_for_repo(&repo_path, true, cx);
+                        });
+                    }),
+                ))
+            })
+            .when(linear_auto_on && linear_paused, |menu| {
+                menu.child(
+                    div()
+                        .id("repo-check-linear-paused")
+                        .px_3()
+                        .py_1p5()
+                        .text_size(px(12.))
+                        .text_color(theme::overlay())
+                        .child("Check for Linear Tickets (paused)"),
+                )
+            })
             .child(item("repo-settings", "Repository Settings…", false).on_click(cx.listener({
                 let repo = repo.clone();
                 move |this, _, window, cx| {
@@ -3768,6 +4348,58 @@ impl AppView {
         };
         let prepare = area(&draft.prepare_script, "e.g. npm install", window, cx);
         let archive = area(&draft.archive_script, "e.g. docker compose down", window, cx);
+        let input = |text: Option<&str>,
+                     hint: &'static str,
+                     window: &mut Window,
+                     cx: &mut Context<Self>| {
+            let text = text.unwrap_or_default().to_owned();
+            cx.new(|cx| {
+                let mut state = InputState::new(window, cx).placeholder(hint);
+                if !text.is_empty() {
+                    state.set_value(text, window, cx);
+                }
+                state
+            })
+        };
+        let linear_cfg = draft.linear.as_ref();
+        let linear = Box::new(LinearRepoInputs {
+            team_key: input(
+                linear_cfg.and_then(|l| l.team_key.as_deref()),
+                "e.g. TEM (any team)",
+                window,
+                cx,
+            ),
+            label: input(
+                linear_cfg.and_then(|l| l.label.as_deref()),
+                "e.g. agent (optional)",
+                window,
+                cx,
+            ),
+            available_status: input(
+                linear_cfg.and_then(|l| l.available_status.as_deref()),
+                LinearRepoConfig::DEFAULT_AVAILABLE_STATUS,
+                window,
+                cx,
+            ),
+            in_progress_status: input(
+                linear_cfg.and_then(|l| l.in_progress_status.as_deref()),
+                LinearRepoConfig::DEFAULT_IN_PROGRESS_STATUS,
+                window,
+                cx,
+            ),
+            done_status: input(
+                linear_cfg.and_then(|l| l.done_status.as_deref()),
+                LinearRepoConfig::DEFAULT_DONE_STATUS,
+                window,
+                cx,
+            ),
+            extra_prompt: area(
+                linear_cfg.and_then(|l| l.extra_prompt.as_deref()).unwrap_or_default(),
+                "Optional instructions for automatically picked-up tickets",
+                window,
+                cx,
+            ),
+        });
         self.open_dialog(
             Dialog::RepoSettings {
                 repo,
@@ -3775,6 +4407,7 @@ impl AppView {
                 draft,
                 prepare,
                 archive,
+                linear,
                 script_editor: None,
                 scroll: gpui_kit::ScrollHandle::new(),
                 declared: Vec::new(),
@@ -3783,6 +4416,7 @@ impl AppView {
             cx,
         );
         if !scripts {
+            self.core.update(cx, |core, cx| core.load_linear_teams(cx));
             return;
         }
         // What the build files declare, so that single scripts can be
@@ -5538,7 +6172,13 @@ impl AppCore {
                             )?;
                             let repo_id = tempest_core::worktree::stable_id(&worktree.repo_path);
                             let worktrees = manager.worktrees(&repo_id);
-                            Ok::<_, VcsError>((repo_id, worktrees, archived))
+                            Ok::<_, VcsError>(ArchiveOutcome {
+                                repo_id,
+                                worktrees,
+                                archived,
+                                linear_warning: None,
+                                cleared_linear_id: None,
+                            })
                         })
                         .await
                 };
@@ -5558,6 +6198,11 @@ impl AppCore {
             return;
         }
 
+        // Capture the linked issue and Linear client BEFORE `forget_worktree`
+        // clears `self.issue_links` in memory.
+        let linear_client = self.linear.client().clone();
+        let fallback_linked_issue = self.issue_links.get(&worktree.path).cloned();
+
         // Its terminals go first, so nothing is running inside the
         // directory while it is removed.
         self.forget_worktree(&worktree.path, cx);
@@ -5566,14 +6211,54 @@ impl AppCore {
                 let worktree = worktree.clone();
                 cx.background_executor()
                     .spawn(async move {
-                        let mut manager = manager.lock();
-                        let archived = manager.archive_worktree_deleting_branch(
-                            &worktree.id,
-                            expected_branch.as_deref(),
-                        )?;
-                        let repo_id = tempest_core::worktree::stable_id(&worktree.repo_path);
-                        let worktrees = manager.worktrees(&repo_id);
-                        Ok::<_, VcsError>((repo_id, worktrees, archived))
+                        let (repo_id, archived, linear_cfg) = {
+                            let mut manager = manager.lock();
+                            let archived = manager.archive_worktree_deleting_branch(
+                                &worktree.id,
+                                expected_branch.as_deref(),
+                            )?;
+                            let repo_id = tempest_core::worktree::stable_id(&worktree.repo_path);
+                            let linear_cfg =
+                                manager.repo_settings(&worktree.repo_path).linear.unwrap_or_default();
+                            (repo_id, archived, linear_cfg)
+                        };
+                        let linked = archived.removed_issue_link.clone().or(fallback_linked_issue);
+                        let (linear_warning, cleared_linear_id) = if let Some(linked) = linked
+                            && linked.source == tempest_core::issue::IssueSource::Linear
+                            && linear_cfg.should_move_to_done()
+                            && let Some(identifier) = linked.identifier.as_deref()
+                        {
+                            let target = linear_cfg.effective_done_status();
+                            let expected_workspace =
+                                tempest_core::issue::linear::linear_url_workspace(&linked.url);
+                            match linear_client.update_issue_state_to_done(
+                                identifier,
+                                expected_workspace.as_deref(),
+                                target,
+                            ) {
+                                Ok(done) => (done.cleanup_warning, Some(identifier.to_owned())),
+                                Err(error) => (
+                                    Some(format!(
+                                        "Archived {}, but could not move Linear issue {identifier} to \"{target}\": {error}",
+                                        worktree.name
+                                    )),
+                                    None,
+                                ),
+                            }
+                        } else {
+                            (None, None)
+                        };
+                        // Re-read the worktree list after the Linear network call so
+                        // worktrees added in the meantime are never overwritten by a
+                        // pre-request snapshot.
+                        let worktrees = manager.lock().worktrees(&repo_id);
+                        Ok::<_, VcsError>(ArchiveOutcome {
+                            repo_id,
+                            worktrees,
+                            archived,
+                            linear_warning,
+                            cleared_linear_id,
+                        })
                     })
                     .await
             };
@@ -5594,10 +6279,7 @@ impl AppCore {
     fn finish_archive_worktree(
         this: gpui_kit::WeakEntity<Self>,
         worktree: Worktree,
-        archived: Result<
-            (String, Vec<Worktree>, tempest_core::worktree::ArchivedWorktree),
-            VcsError,
-        >,
+        archived: Result<ArchiveOutcome, VcsError>,
         dialog: Option<(gpui_kit::WeakEntity<AppView>, u64)>,
         forget_on_ok: bool,
         baseline_editor_epochs: std::collections::HashMap<String, u64>,
@@ -5621,7 +6303,13 @@ impl AppCore {
             .update(cx, |this, cx| {
                 this.unmark_keep_deleting(&worktree.path);
                 match archived {
-                    Ok((repo_id, worktrees, archived)) => {
+                    Ok(ArchiveOutcome {
+                        repo_id,
+                        worktrees,
+                        archived,
+                        linear_warning,
+                        cleared_linear_id,
+                    }) => {
                         let (preserved_detached, preserved_any_dirty) = if forget_on_ok {
                             this.forget_worktree_preserving_dirty(
                                 &worktree.path,
@@ -5632,11 +6320,20 @@ impl AppCore {
                             (std::collections::HashSet::new(), false)
                         };
                         this.worktrees.insert(repo_id, worktrees);
-                        let mut warnings: Vec<String> =
-                            [archived.branch_delete_error, archived.issue_link_error]
-                                .into_iter()
-                                .flatten()
-                                .collect();
+                        if let Some(id) = cleared_linear_id {
+                            this.clear_local_linear_claim(&id);
+                        }
+                        // A freed slot may let automatic Linear pickup claim the
+                        // next available ticket right away.
+                        this.trigger_linear_pickup_for_repo(&worktree.repo_path, false, cx);
+                        let mut warnings: Vec<String> = [
+                            archived.branch_delete_error,
+                            archived.issue_link_error,
+                            linear_warning,
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .collect();
                         if preserved_any_dirty {
                             warnings.push(format!(
                                 "Worktree {} was deleted, but unsaved editor edits were preserved in an open window so you can copy or save them elsewhere.",
@@ -8248,6 +8945,7 @@ exit 1
         let args_text = std::fs::read_to_string(&captured).unwrap();
         assert!(args_text.contains("Linear issue TEM-9"), "{args_text}");
         assert!(args_text.contains("> Add a new option."), "{args_text}");
+        assert_eq!(linear.issue_state("TEM-9").as_deref(), Some("In Progress"));
     }
 
     #[gpui_kit::test]

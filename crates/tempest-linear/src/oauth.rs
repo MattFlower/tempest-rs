@@ -34,8 +34,9 @@ pub const REDIRECT_PORT: u16 = 47821;
 /// The path Linear sends the browser back to.
 pub const REDIRECT_PATH: &str = "/oauth/linear/callback";
 
-/// What Tempest asks to do: read issues, teams and people.
-pub const SCOPES: &str = "read";
+/// What Tempest asks to do: read issues, teams and workflow states, and
+/// update issue statuses when creating or archiving worktrees.
+pub const SCOPES: &str = "read,write";
 
 /// How long the browser has to come back.
 pub const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(5 * 60);
@@ -419,7 +420,7 @@ mod tests {
             url.contains("redirect_uri=http%3A%2F%2Flocalhost%3A47821%2Foauth%2Flinear%2Fcallback")
         );
         assert!(url.contains("response_type=code"));
-        assert!(url.contains("scope=read"));
+        assert!(url.contains("scope=read%2Cwrite"), "{url}");
         assert!(url.contains("state=st"));
         assert!(url.contains("code_challenge_method=S256"));
         // RFC 7636 appendix B.

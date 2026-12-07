@@ -1571,6 +1571,7 @@ exit 1
     let linked = linear_created.issue.as_ref().expect("Linear issue linked");
     assert_eq!(linked.label(), "TEM-9");
     assert_eq!(linked.source, tempest_core::issue::IssueSource::Linear);
+    assert_eq!(linear.issue_state("TEM-9").as_deref(), Some("In Progress"));
 }
 
 #[test]

@@ -25,7 +25,10 @@ pub mod provider;
 #[cfg(any(test, feature = "test-support"))]
 pub mod fake;
 
-pub use api::{IssueQuery, LinearClient, Mine};
+pub use api::{
+    CLAIM_ATTACHMENT_URL, ClaimOutcome, DEFAULT_CLAIM_VERIFY_DELAY, DoneTransition, IssueQuery,
+    LinearClient, Mine, StateTransition, TeamWithStates, WorkflowState,
+};
 pub use credentials::{Account, Auth, Connection, Credentials};
 pub use http::Endpoints;
 pub use provider::LinearIssueProvider;
@@ -47,6 +50,9 @@ pub enum Error {
     /// Linear answered with an error.
     #[error("Linear: {0}")]
     Api(String),
+    /// A team does not have a workflow state with the configured name.
+    #[error("{}", format_missing_state(.team_key, .state_name, .available))]
+    MissingWorkflowState { team_key: String, state_name: String, available: Vec<String> },
     /// Keeping or reading the sign-in failed.
     #[error("Could not keep the Linear sign-in: {0}")]
     Store(String),
@@ -67,3 +73,14 @@ pub enum Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+fn format_missing_state(team_key: &str, state_name: &str, available: &[String]) -> String {
+    if available.is_empty() {
+        format!("Linear team {team_key} has no status named \"{state_name}\".")
+    } else {
+        format!(
+            "Linear team {team_key} has no status named \"{state_name}\". Available statuses: {}.",
+            available.join(", ")
+        )
+    }
+}

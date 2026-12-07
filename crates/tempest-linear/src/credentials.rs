@@ -89,6 +89,18 @@ impl Credentials {
     pub fn expires_within(&self, now: u64, margin: u64) -> bool {
         matches!(self, Credentials::OAuth { expires_at, .. } if *expires_at <= now + margin)
     }
+
+    /// Whether these credentials include write permission for updating Linear
+    /// issue statuses. Personal API keys carry whatever permissions the user
+    /// created them with, so only read-only OAuth grants return `false`.
+    pub fn has_write_scope(&self) -> bool {
+        match self {
+            Credentials::ApiKey { .. } => true,
+            Credentials::OAuth { scope, .. } => {
+                scope.split(|c: char| c.is_whitespace() || c == ',').any(|s| s == "write")
+            }
+        }
+    }
 }
 
 /// Who signed in, as Linear named them when they did.
@@ -349,6 +361,16 @@ impl Auth {
             }
             None if self.environment_key().is_some() => Connection::Environment,
             None => Connection::NotConnected,
+        })
+    }
+
+    /// Whether the current connection can write (update issue statuses).
+    /// Returns `false` when not connected or when connected with an older
+    /// read-only OAuth sign-in.
+    pub fn has_write_scope(&self) -> Result<bool> {
+        Ok(match self.store.load()? {
+            Some(saved) => saved.credentials.has_write_scope(),
+            None => self.environment_key().is_some(),
         })
     }
 

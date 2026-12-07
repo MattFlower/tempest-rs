@@ -6,9 +6,19 @@
 //! me, open, in these teams, with these labels…) and becomes Linear's
 //! `IssueFilter`; [`LinearClient::search_issues`] pages through the result.
 
+use std::time::Duration;
+
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+use tempest_core::config::{LinearRepoConfig, LinearTicketScope};
+
+/// Fixed URL used for Tempest's idempotent per-issue claim attachment in Linear.
+pub const CLAIM_ATTACHMENT_URL: &str = "https://gotempest.net/claim";
+
+/// How long to wait after writing a claim attachment before re-reading it to
+/// confirm no competing Tempest instance overwrote it.
+pub const DEFAULT_CLAIM_VERIFY_DELAY: Duration = Duration::from_secs(2);
 
 use crate::credentials::{Account, Auth, Credentials};
 use crate::http;
@@ -54,19 +64,109 @@ pub struct Named {
     pub name: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkflowState {
+    #[serde(default)]
+    pub id: String,
     pub name: String,
     /// `triage`, `backlog`, `unstarted`, `started`, `completed` or `canceled`.
     #[serde(rename = "type")]
     pub kind: String,
+    #[serde(default)]
+    pub position: f64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct WorkflowStates {
+    pub nodes: Vec<WorkflowState>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct Team {
+    #[serde(default)]
+    pub id: String,
     pub key: String,
     pub name: String,
+}
+
+/// A Linear team and its configured workflow states.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamWithStates {
+    pub id: String,
+    pub key: String,
+    pub name: String,
+    #[serde(default)]
+    pub states: WorkflowStates,
+}
+
+impl TeamWithStates {
+    /// Workflow states ordered along Linear's lifecycle (`triage` → `backlog` →
+    /// `unstarted` → `started` → `completed` → `canceled`), then by position
+    /// and name.
+    pub fn sorted_states(&self) -> Vec<&WorkflowState> {
+        let rank = |kind: &str| match kind {
+            "triage" => 0,
+            "backlog" => 1,
+            "unstarted" => 2,
+            "started" => 3,
+            "completed" => 4,
+            "canceled" => 5,
+            _ => 6,
+        };
+        let mut states: Vec<&WorkflowState> = self.states.nodes.iter().collect();
+        states.sort_by(|a, b| {
+            rank(&a.kind)
+                .cmp(&rank(&b.kind))
+                .then_with(|| a.position.total_cmp(&b.position))
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        states
+    }
+}
+
+/// Outcome of moving an issue to a named workflow state.
+#[derive(Clone, Debug, PartialEq)]
+pub enum StateTransition {
+    /// Moved from `previous_state` to `issue.summary.state.name`.
+    Moved { issue: Issue, previous_state: String },
+    /// Already in the requested status; no mutation was sent.
+    Unchanged { issue: Issue },
+    /// Left untouched because the issue is already in a terminal workflow state
+    /// (`completed` or `canceled`, e.g. Canceled or Duplicate).
+    SkippedTerminal { issue: Issue },
+}
+
+/// Result of moving an archived worktree's Linear issue to Done.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DoneTransition {
+    pub transition: StateTransition,
+    /// Non-fatal error if deleting Tempest's claim attachment failed.
+    pub cleanup_warning: Option<String>,
+}
+
+/// Outcome of verifying and claiming an "Available" issue for automatic
+/// worktree creation.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ClaimOutcome {
+    /// Verified available and moved (or kept if moving to In Progress is disabled).
+    Claimed {
+        issue: Box<Issue>,
+        /// The previous state ID, set when a mutation moved the issue so the
+        /// caller can roll back if local worktree creation fails before making anything.
+        previous_state_id: Option<String>,
+        /// The Tempest claim attachment ID, set when a claim attachment was
+        /// written so the caller can remove it on rollback.
+        claim_attachment_id: Option<String>,
+    },
+    /// The issue is no longer in the configured "Available" status.
+    NoLongerAvailable { current_state: String },
+    /// Another Tempest instance overwrote the Linear claim marker before
+    /// verification completed, so this instance yielded.
+    ClaimedByAnother { winner_instance: Option<String> },
+    /// The issue no longer exists or is no longer visible.
+    NotFound,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -123,6 +223,7 @@ pub enum Mine {
     #[default]
     Any,
     Assigned,
+    UnassignedOrAssigned,
     Created,
     AssignedOrCreated,
 }
@@ -136,8 +237,10 @@ pub struct IssueQuery {
     pub open_only: bool,
     /// Only these workflow state types (`started`, `unstarted`…).
     pub state_types: Vec<String>,
-    /// Only these workflow states, by name (`In Progress`…).
+    /// Only these workflow states, by exact name (`In Progress`…).
     pub state_names: Vec<String>,
+    /// Only this workflow state, matching case-insensitively (`eqIgnoreCase`).
+    pub state_name_ignore_case: Option<String>,
     /// Only these teams, by key (`TEM`).
     pub team_keys: Vec<String>,
     /// Only issues with at least one of these labels, by name.
@@ -162,6 +265,9 @@ impl IssueQuery {
         match self.mine {
             Mine::Any => {}
             Mine::Assigned => parts.push(json!({ "assignee": me })),
+            Mine::UnassignedOrAssigned => {
+                parts.push(json!({ "or": [{ "assignee": { "null": true } }, { "assignee": me }] }))
+            }
             Mine::Created => parts.push(json!({ "creator": me })),
             Mine::AssignedOrCreated => {
                 parts.push(json!({ "or": [{ "assignee": me }, { "creator": me }] }))
@@ -175,6 +281,9 @@ impl IssueQuery {
         }
         if !self.state_names.is_empty() {
             parts.push(json!({ "state": { "name": { "in": self.state_names } } }));
+        }
+        if let Some(name) = self.state_name_ignore_case.as_deref().filter(|s| !s.is_empty()) {
+            parts.push(json!({ "state": { "name": { "eqIgnoreCase": name } } }));
         }
         if !self.team_keys.is_empty() {
             parts.push(json!({ "team": { "key": { "in": self.team_keys } } }));
@@ -197,14 +306,54 @@ impl IssueQuery {
 }
 
 const SUMMARY_FIELDS: &str = "id identifier number title url updatedAt priority \
-     state { name type } team { key name } assignee { name } creator { name } \
+     state { id name type } team { id key name } assignee { name } creator { name } \
      labels { nodes { name } }";
 
 const VIEWER_QUERY: &str = "query Viewer { viewer { id name email organization { name urlKey } } }";
 
+const TEAMS_QUERY: &str = "query Teams($first: Int!, $after: String) { \
+     teams(first: $first, after: $after) { \
+       nodes { id key name } \
+       pageInfo { hasNextPage endCursor } } }";
+
+const WORKFLOW_STATES_QUERY: &str = "query WorkflowStates($first: Int!, $after: String) { \
+     workflowStates(first: $first, after: $after) { \
+       nodes { id name type position team { id } } \
+       pageInfo { hasNextPage endCursor } } }";
+
 fn issue_query() -> String {
     format!(
         "query Issue($id: String!) {{ issue(id: $id) {{ {SUMMARY_FIELDS} description branchName }} }}"
+    )
+}
+
+fn issue_with_states_query() -> String {
+    format!(
+        "query IssueWithStates($id: String!) {{ \
+           issue(id: $id) {{ \
+             {SUMMARY_FIELDS} description branchName \
+             team {{ id key name states(first: 100) {{ nodes {{ id name type position }} }} }} \
+             attachments(first: 20) {{ nodes {{ id url metadata }} }} \
+           }} }}"
+    )
+}
+
+const ISSUE_ATTACHMENTS_QUERY: &str = "query IssueAttachments($id: String!) { \
+     issue(id: $id) { attachments(first: 20) { nodes { id url metadata } } } }";
+
+const ATTACHMENT_CREATE_MUTATION: &str = "mutation AttachmentCreate($input: AttachmentCreateInput!) { \
+     attachmentCreate(input: $input) { success attachment { id url metadata } } }";
+
+const ATTACHMENT_DELETE_MUTATION: &str = "mutation AttachmentDelete($id: String!) { \
+     attachmentDelete(id: $id) { success } }";
+
+fn update_issue_state_mutation() -> String {
+    format!(
+        "mutation IssueUpdateState($id: String!, $stateId: String!) {{ \
+           issueUpdate(id: $id, input: {{ stateId: $stateId }}) {{ \
+             success \
+             issue {{ {SUMMARY_FIELDS} description branchName }} \
+           }} }}"
     )
 }
 
@@ -224,6 +373,102 @@ struct ViewerData {
 #[derive(Deserialize)]
 struct IssueData {
     issue: Option<Issue>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct AttachmentNode {
+    id: String,
+    url: String,
+    #[serde(default)]
+    metadata: Value,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct AttachmentsConnection {
+    #[serde(default)]
+    nodes: Vec<AttachmentNode>,
+}
+
+struct IssueWithTeamStates {
+    issue: Issue,
+    team: TeamWithStates,
+    attachments: Vec<AttachmentNode>,
+}
+
+#[derive(Deserialize)]
+struct IssueWithTeamStatesRaw {
+    issue: Option<Value>,
+}
+
+#[derive(Deserialize)]
+struct IssueAttachmentsNode {
+    #[serde(default)]
+    attachments: AttachmentsConnection,
+}
+
+#[derive(Deserialize)]
+struct IssueAttachmentsData {
+    issue: Option<IssueAttachmentsNode>,
+}
+
+#[derive(Deserialize)]
+struct AttachmentCreatePayload {
+    success: bool,
+    attachment: Option<AttachmentNode>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AttachmentCreateData {
+    attachment_create: AttachmentCreatePayload,
+}
+
+#[derive(Deserialize)]
+struct AttachmentDeletePayload {
+    success: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AttachmentDeleteData {
+    attachment_delete: AttachmentDeletePayload,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct IssueUpdatePayload {
+    success: bool,
+    issue: Option<Issue>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct IssueUpdateData {
+    issue_update: IssueUpdatePayload,
+}
+
+#[derive(Deserialize)]
+struct TeamsData {
+    teams: Connection<Team>,
+}
+
+#[derive(Deserialize)]
+struct TeamIdRef {
+    id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkflowStateNode {
+    #[serde(flatten)]
+    state: WorkflowState,
+    team: TeamIdRef,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkflowStatesData {
+    workflow_states: Connection<WorkflowStateNode>,
 }
 
 #[derive(Deserialize)]
@@ -265,6 +510,11 @@ fn read_answer(reply: &http::Reply) -> Answer {
         let code = error["extensions"]["code"].as_str().unwrap_or_default();
         if reply.status == 401 || code == "AUTHENTICATION_ERROR" {
             return Answer::Refused(message);
+        }
+        if reply.status == 403 || code == "FORBIDDEN" {
+            return Answer::Failed(Error::Api(format!(
+                "Linear refused this action ({message}). If Tempest was connected read-only, reconnect in Settings → Linear."
+            )));
         }
         return Answer::Failed(Error::Api(message));
     }
@@ -374,6 +624,414 @@ impl LinearClient {
             data.issues.page_info.has_next_page.then_some(()).and(data.issues.page_info.end_cursor);
         Ok(Page { nodes: data.issues.nodes, next })
     }
+
+    /// All Linear teams visible to the signed-in person, with each team's
+    /// workflow states. Fetches teams and workflow states in separate flat
+    /// paginated queries to stay well below Linear's 10,000-point per-query
+    /// complexity limit.
+    pub fn list_teams(&self) -> Result<Vec<TeamWithStates>> {
+        let mut teams: Vec<TeamWithStates> = Vec::new();
+        let mut after: Option<String> = None;
+        loop {
+            let data: TeamsData =
+                self.query(TEAMS_QUERY, json!({ "first": 50, "after": after }))?;
+            teams.extend(data.teams.nodes.into_iter().map(|team| TeamWithStates {
+                id: team.id,
+                key: team.key,
+                name: team.name,
+                states: WorkflowStates::default(),
+            }));
+            if data.teams.page_info.has_next_page
+                && let Some(cursor) = data.teams.page_info.end_cursor
+                && teams.len() < 500
+            {
+                after = Some(cursor);
+            } else {
+                break;
+            }
+        }
+
+        let mut by_id: std::collections::HashMap<String, usize> =
+            teams.iter().enumerate().map(|(idx, team)| (team.id.clone(), idx)).collect();
+        let mut state_after: Option<String> = None;
+        let mut total_states = 0usize;
+        loop {
+            let data: WorkflowStatesData =
+                self.query(WORKFLOW_STATES_QUERY, json!({ "first": 100, "after": state_after }))?;
+            total_states += data.workflow_states.nodes.len();
+            for node in data.workflow_states.nodes {
+                if let Some(&idx) = by_id.get(&node.team.id) {
+                    teams[idx].states.nodes.push(node.state);
+                }
+            }
+            if data.workflow_states.page_info.has_next_page
+                && let Some(cursor) = data.workflow_states.page_info.end_cursor
+                && total_states < 5_000
+            {
+                state_after = Some(cursor);
+            } else {
+                break;
+            }
+        }
+        by_id.clear();
+        teams.sort_by(|a, b| a.key.cmp(&b.key).then_with(|| a.name.cmp(&b.name)));
+        Ok(teams)
+    }
+
+    /// Fetch one issue along with its team's workflow states.
+    fn issue_with_team_states(&self, id: &str) -> Result<Option<IssueWithTeamStates>> {
+        match self.query::<IssueWithTeamStatesRaw>(&issue_with_states_query(), json!({ "id": id }))
+        {
+            Ok(data) => match data.issue {
+                Some(raw) => {
+                    let team: TeamWithStates = serde_json::from_value(raw["team"].clone())
+                        .map_err(|error| {
+                            Error::Api(format!("an answer Tempest could not read: {error}"))
+                        })?;
+                    let attachments: AttachmentsConnection = raw
+                        .get("attachments")
+                        .and_then(|v| serde_json::from_value(v.clone()).ok())
+                        .unwrap_or_default();
+                    let issue: Issue = serde_json::from_value(raw).map_err(|error| {
+                        Error::Api(format!("an answer Tempest could not read: {error}"))
+                    })?;
+                    Ok(Some(IssueWithTeamStates { issue, team, attachments: attachments.nodes }))
+                }
+                None => Ok(None),
+            },
+            Err(Error::Api(message)) if message.to_ascii_lowercase().contains("not found") => {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Move an issue to a specific workflow state ID belonging to its team.
+    pub fn update_issue_state(&self, issue_id: &str, state_id: &str) -> Result<Issue> {
+        let data: IssueUpdateData = self.query(
+            &update_issue_state_mutation(),
+            json!({ "id": issue_id, "stateId": state_id }),
+        )?;
+        if !data.issue_update.success {
+            return Err(Error::Api("Linear did not update the issue status.".into()));
+        }
+        data.issue_update.issue.ok_or_else(|| {
+            Error::Api("Linear updated the issue but returned no issue data.".into())
+        })
+    }
+
+    /// Create or replace Tempest's idempotent per-issue claim attachment.
+    pub fn upsert_claim_attachment(
+        &self,
+        issue_id: &str,
+        instance_id: &str,
+        claim_id: &str,
+    ) -> Result<String> {
+        let short_instance = &instance_id[..instance_id.len().min(8)];
+        let input = json!({
+            "issueId": issue_id,
+            "url": CLAIM_ATTACHMENT_URL,
+            "title": "Tempest",
+            "subtitle": format!("Claimed by Tempest ({short_instance})"),
+            "metadata": {
+                "claimId": claim_id,
+                "instanceId": instance_id,
+            }
+        });
+        let data: AttachmentCreateData =
+            self.query(ATTACHMENT_CREATE_MUTATION, json!({ "input": input }))?;
+        if !data.attachment_create.success {
+            return Err(Error::Api("Linear did not save the Tempest claim attachment.".into()));
+        }
+        data.attachment_create
+            .attachment
+            .map(|a| a.id)
+            .ok_or_else(|| Error::Api("Linear saved the claim attachment without an ID.".into()))
+    }
+
+    /// Delete a Linear attachment by ID.
+    pub fn delete_attachment(&self, attachment_id: &str) -> Result<()> {
+        let data: AttachmentDeleteData =
+            self.query(ATTACHMENT_DELETE_MUTATION, json!({ "id": attachment_id }))?;
+        if !data.attachment_delete.success {
+            return Err(Error::Api("Linear did not delete the Tempest claim attachment.".into()));
+        }
+        Ok(())
+    }
+
+    /// Read Tempest's claim attachment on `issue_id`, if present.
+    fn read_claim_attachment(&self, issue_id: &str) -> Result<Option<AttachmentNode>> {
+        let data: IssueAttachmentsData =
+            self.query(ISSUE_ATTACHMENTS_QUERY, json!({ "id": issue_id }))?;
+        Ok(data.issue.and_then(|issue| {
+            issue.attachments.nodes.into_iter().find(|att| att.url == CLAIM_ATTACHMENT_URL)
+        }))
+    }
+
+    /// Move an issue to the named workflow state on its team.
+    pub fn update_issue_state_by_name(
+        &self,
+        issue_id_or_identifier: &str,
+        target_state_name: &str,
+    ) -> Result<StateTransition> {
+        let Some(found) = self.issue_with_team_states(issue_id_or_identifier)? else {
+            return Err(Error::Api(format!("No Linear issue {issue_id_or_identifier} found.")));
+        };
+        let target = resolve_team_state(&found.team, target_state_name)?;
+        if (!found.issue.summary.state.id.is_empty() && found.issue.summary.state.id == target.id)
+            || eq_ignore_case_trimmed(&found.issue.summary.state.name, &target.name)
+        {
+            return Ok(StateTransition::Unchanged { issue: found.issue });
+        }
+        let previous_state = found.issue.summary.state.name.clone();
+        let updated = self.update_issue_state(&found.issue.summary.id, &target.id)?;
+        Ok(StateTransition::Moved { issue: updated, previous_state })
+    }
+
+    /// Move an issue to the configured Done status when archiving a worktree,
+    /// verifying that the issue belongs to `expected_workspace` when known,
+    /// leaving issues that are already in a terminal workflow state
+    /// (`completed` or `canceled`, such as Canceled or Duplicate) untouched,
+    /// and cleaning up any Tempest claim attachment on the issue.
+    pub fn update_issue_state_to_done(
+        &self,
+        issue_id_or_identifier: &str,
+        expected_workspace: Option<&str>,
+        target_state_name: &str,
+    ) -> Result<DoneTransition> {
+        let Some(found) = self.issue_with_team_states(issue_id_or_identifier)? else {
+            return Err(Error::Api(format!("No Linear issue {issue_id_or_identifier} found.")));
+        };
+        if let Some(expected) = expected_workspace.map(str::trim).filter(|s| !s.is_empty()) {
+            let actual =
+                tempest_core::issue::linear::linear_url_workspace(&found.issue.summary.url);
+            if actual.as_deref() != Some(expected) {
+                return Err(Error::Api(format!(
+                    "This worktree belongs to Linear workspace \"{expected}\", but Tempest is connected to \"{}\", where {issue_id_or_identifier} is a different issue.",
+                    actual.unwrap_or_default()
+                )));
+            }
+        }
+        let claim_att_id = found
+            .attachments
+            .iter()
+            .find(|att| att.url == CLAIM_ATTACHMENT_URL)
+            .map(|att| att.id.clone());
+        let kind = found.issue.summary.state.kind.as_str();
+        let transition = if matches!(kind, "completed" | "canceled") {
+            StateTransition::SkippedTerminal { issue: found.issue }
+        } else {
+            let target = resolve_team_state(&found.team, target_state_name)?;
+            if (!found.issue.summary.state.id.is_empty()
+                && found.issue.summary.state.id == target.id)
+                || eq_ignore_case_trimmed(&found.issue.summary.state.name, &target.name)
+            {
+                StateTransition::Unchanged { issue: found.issue }
+            } else {
+                let previous_state = found.issue.summary.state.name.clone();
+                let updated = self.update_issue_state(&found.issue.summary.id, &target.id)?;
+                StateTransition::Moved { issue: updated, previous_state }
+            }
+        };
+        let cleanup_warning = claim_att_id.and_then(|att_id| {
+            self.delete_attachment(&att_id).err().map(|err| {
+                format!(
+                    "Could not remove Tempest claim attachment on {issue_id_or_identifier}: {err}"
+                )
+            })
+        });
+        Ok(DoneTransition { transition, cleanup_warning })
+    }
+
+    /// Verify that an issue is still in `expected_available_status` and, when
+    /// `target_in_progress_status` is `Some`, write a unique per-instance claim
+    /// attachment (`CLAIM_ATTACHMENT_URL`), transition the issue, wait
+    /// `verify_delay`, and re-read the claim attachment to ensure no competing
+    /// Tempest instance overwrote it.
+    pub fn claim_issue_for_worktree(
+        &self,
+        issue_id_or_identifier: &str,
+        expected_available_status: &str,
+        target_in_progress_status: Option<&str>,
+        instance_id: &str,
+        claim_id: &str,
+        verify_delay: Duration,
+    ) -> Result<ClaimOutcome> {
+        let Some(found) = self.issue_with_team_states(issue_id_or_identifier)? else {
+            return Ok(ClaimOutcome::NotFound);
+        };
+        if !eq_ignore_case_trimmed(&found.issue.summary.state.name, expected_available_status) {
+            return Ok(ClaimOutcome::NoLongerAvailable {
+                current_state: found.issue.summary.state.name,
+            });
+        }
+        let Some(target_name) = target_in_progress_status else {
+            return Ok(ClaimOutcome::Claimed {
+                issue: Box::new(found.issue),
+                previous_state_id: None,
+                claim_attachment_id: None,
+            });
+        };
+        let target = resolve_team_state(&found.team, target_name)?;
+        let attachment_id =
+            self.upsert_claim_attachment(&found.issue.summary.id, instance_id, claim_id)?;
+
+        let (updated, previous_state_id) = if !found.issue.summary.state.id.is_empty()
+            && found.issue.summary.state.id == target.id
+        {
+            (found.issue, None)
+        } else {
+            let prev = (!found.issue.summary.state.id.is_empty())
+                .then(|| found.issue.summary.state.id.clone());
+            match self.update_issue_state(&found.issue.summary.id, &target.id) {
+                Ok(updated) => (updated, prev),
+                Err(error) => {
+                    if let Err(del_err) = self.delete_attachment(&attachment_id) {
+                        return Err(Error::Api(format!(
+                            "{error}; also could not remove claim attachment: {del_err}"
+                        )));
+                    }
+                    return Err(error);
+                }
+            }
+        };
+
+        if !verify_delay.is_zero() {
+            std::thread::sleep(verify_delay);
+        }
+
+        let current_claim = match self.read_claim_attachment(&updated.summary.id) {
+            Ok(claim) => claim,
+            Err(verify_err) => {
+                // Verification failed after we moved the ticket: roll back our
+                // state change and claim attachment so the ticket is not left
+                // stranded in In Progress without a worktree.
+                let mut rollback_notes = Vec::new();
+                if let Some(prev_id) = &previous_state_id
+                    && let Err(rb_err) = self.update_issue_state(&updated.summary.id, prev_id)
+                {
+                    rollback_notes.push(format!("could not restore previous status: {rb_err}"));
+                }
+                if let Err(del_err) = self.delete_attachment(&attachment_id) {
+                    rollback_notes.push(format!("could not remove claim attachment: {del_err}"));
+                }
+                if rollback_notes.is_empty() {
+                    return Err(verify_err);
+                }
+                return Err(Error::Api(format!(
+                    "{verify_err}; rollback incomplete ({})",
+                    rollback_notes.join("; ")
+                )));
+            }
+        };
+        let surviving_claim_id = current_claim
+            .as_ref()
+            .and_then(|att| att.metadata.get("claimId"))
+            .and_then(Value::as_str);
+        if surviving_claim_id != Some(claim_id) {
+            let winner_instance = current_claim
+                .as_ref()
+                .and_then(|att| att.metadata.get("instanceId"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            return Ok(ClaimOutcome::ClaimedByAnother { winner_instance });
+        }
+
+        Ok(ClaimOutcome::Claimed {
+            issue: Box::new(updated),
+            previous_state_id,
+            claim_attachment_id: Some(attachment_id),
+        })
+    }
+
+    /// Find "Available" issues matching a repository's Linear configuration,
+    /// ordered by priority (Urgent → High → Medium → Low → None) and then
+    /// lowest issue number first. Pages through all matching issues so older
+    /// high-priority tickets beyond the first few pages are not starved.
+    pub fn find_available_issues(&self, config: &LinearRepoConfig) -> Result<Vec<IssueSummary>> {
+        const MAX_AVAILABLE_ISSUES: usize = 10_000;
+        let query = available_issues_query(config);
+        let mut issues = Vec::new();
+        let mut after: Option<String> = None;
+        loop {
+            let page = self.search_issues(&query, 100, after.as_deref())?;
+            issues.extend(page.nodes);
+            match page.next {
+                Some(next) if issues.len() < MAX_AVAILABLE_ISSUES => after = Some(next),
+                _ => break,
+            }
+        }
+        // Defense in depth: verify state name matches (Unicode case-insensitive)
+        // even if a proxy or test stub ignores filters.
+        let wanted_state = config.effective_available_status();
+        issues.retain(|issue| eq_ignore_case_trimmed(&issue.state.name, wanted_state));
+        sort_available_issues(&mut issues);
+        Ok(issues)
+    }
+}
+
+/// Unicode case-insensitive comparison after trimming surrounding whitespace.
+fn eq_ignore_case_trimmed(a: &str, b: &str) -> bool {
+    a.trim().to_lowercase() == b.trim().to_lowercase()
+}
+
+/// Build the [`IssueQuery`] for a repository's automatic Linear ticket pickup.
+pub fn available_issues_query(config: &LinearRepoConfig) -> IssueQuery {
+    let mine = match config.effective_scope() {
+        LinearTicketScope::Any => Mine::Any,
+        LinearTicketScope::UnassignedOrMine => Mine::UnassignedOrAssigned,
+        LinearTicketScope::AssignedToMe => Mine::Assigned,
+    };
+    IssueQuery {
+        mine,
+        open_only: false,
+        state_name_ignore_case: Some(config.effective_available_status().to_owned()),
+        team_keys: config.effective_team_key().map(|k| vec![k.to_owned()]).unwrap_or_default(),
+        label_names: config.effective_label().map(|l| vec![l.to_owned()]).unwrap_or_default(),
+        ..IssueQuery::default()
+    }
+}
+
+/// Sort available tickets by priority (Urgent=1, High=2, Medium=3, Low=4,
+/// None=0 last), then lowest issue number first so older tickets do not starve.
+pub fn sort_available_issues(issues: &mut [IssueSummary]) {
+    let priority_rank = |priority: f64| match priority.round() as i64 {
+        1 => 1,
+        2 => 2,
+        3 => 3,
+        4 => 4,
+        _ => 5,
+    };
+    issues.sort_by(|a, b| {
+        priority_rank(a.priority)
+            .cmp(&priority_rank(b.priority))
+            .then_with(|| a.number.total_cmp(&b.number))
+            .then_with(|| a.identifier.cmp(&b.identifier))
+    });
+}
+
+/// Find a workflow state in `team` by name (exact trimmed match first, then
+/// case-insensitive trimmed match).
+fn resolve_team_state<'a>(
+    team: &'a TeamWithStates,
+    target_name: &str,
+) -> Result<&'a WorkflowState> {
+    let wanted = target_name.trim();
+    if wanted.is_empty() {
+        return Err(Error::Api("No target Linear status is configured.".into()));
+    }
+    if let Some(exact) = team.states.nodes.iter().find(|s| s.name.trim() == wanted) {
+        return Ok(exact);
+    }
+    if let Some(ci) = team.states.nodes.iter().find(|s| eq_ignore_case_trimmed(&s.name, wanted)) {
+        return Ok(ci);
+    }
+    let available: Vec<String> = team.sorted_states().into_iter().map(|s| s.name.clone()).collect();
+    Err(Error::MissingWorkflowState {
+        team_key: team.key.clone(),
+        state_name: wanted.to_owned(),
+        available,
+    })
 }
 
 #[cfg(test)]

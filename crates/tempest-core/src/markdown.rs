@@ -975,7 +975,12 @@ const RUN_MERMAID_PAGE: &str = r#"(async function() {
       var availW = Math.max(1, viewport.clientWidth - 64);
       var availH = Math.max(1, viewport.clientHeight - 112);
       var fit = Math.min(availW / natW, availH / natH);
-      return Math.max(0.01, Math.min(MAX_SCALE, fit));
+      var minNonZero = 1 / Math.max(natW, natH, 1);
+      return Math.max(minNonZero, Math.min(MAX_SCALE, fit));
+    }
+
+    function minZoomFloor() {
+      return Math.min(MIN_SCALE, computeFitScale());
     }
 
     function nextStep(dir) {
@@ -988,11 +993,12 @@ const RUN_MERMAID_PAGE: &str = r#"(async function() {
       for (var j = STEPS.length - 1; j >= 0; j--) {
         if (STEPS[j] < scale - 0.01) return STEPS[j];
       }
-      return scale > MIN_SCALE + 0.001 ? MIN_SCALE : null;
+      var floor = minZoomFloor();
+      return scale > floor + 0.001 ? floor : null;
     }
 
     function applyScale(next, anchorX, anchorY, isFit) {
-      var minAllowed = isFit ? 0.01 : Math.min(MIN_SCALE, scale);
+      var minAllowed = isFit ? computeFitScale() : minZoomFloor();
       var clamped = Math.max(minAllowed, Math.min(MAX_SCALE, next));
       var prevRect = svg.getBoundingClientRect();
       var hasAnchor = prevRect.width > 0 && prevRect.height > 0 && anchorX !== null && anchorY !== null;
@@ -1013,7 +1019,8 @@ const RUN_MERMAID_PAGE: &str = r#"(async function() {
         viewport.scrollTop += nextRect.top + ry * nextRect.height - anchorY;
       }
 
-      zoomResetBtn.textContent = Math.round(scale * 100) + '%';
+      var pct = Math.round(scale * 100);
+      zoomResetBtn.textContent = pct < 1 ? '<1%' : pct + '%';
       zoomFitBtn.classList.toggle('active', fitActive);
       zoomOutBtn.disabled = nextStep(-1) === null;
       zoomInBtn.disabled = nextStep(1) === null;

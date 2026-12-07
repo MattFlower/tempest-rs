@@ -165,7 +165,7 @@ fn diagram_content_height(natural_height: f32, zoom: DiagramZoom) -> f32 {
 
 fn diagram_viewport_height(natural_height: f32, zoom: DiagramZoom, expanded: bool) -> f32 {
     let content_h = diagram_content_height(natural_height, zoom);
-    if expanded {
+    if expanded && !matches!(zoom, DiagramZoom::Fit) {
         content_h.clamp(DIAGRAM_EXPANDED_MIN_H, DIAGRAM_EXPANDED_MAX_H)
     } else {
         content_h.clamp(DIAGRAM_COMPACT_MIN_H, DIAGRAM_COMPACT_MAX_H)
@@ -868,12 +868,13 @@ pub fn render_orientation_brief(
         };
         let mermaid = diagram.mermaid.clone();
         let diagram_ready = matches!(diagram_render, InlineDiagram::Ready { .. });
-        let can_expand = matches!(
-            diagram_render,
-            InlineDiagram::Ready { height, .. }
-                if diagram_expanded
-                    || diagram_content_height(*height, diagram_zoom) > DIAGRAM_COMPACT_MAX_H
-        );
+        let can_expand = !matches!(diagram_zoom, DiagramZoom::Fit)
+            && matches!(
+                diagram_render,
+                InlineDiagram::Ready { height, .. }
+                    if diagram_expanded
+                        || diagram_content_height(*height, diagram_zoom) > DIAGRAM_COMPACT_MAX_H
+            );
 
         let mut header = div()
             .flex()
@@ -1006,6 +1007,8 @@ pub fn render_orientation_brief(
                     DiagramZoom::Scale(scale) => {
                         let scaled_w = (*width * scale).max(1.);
                         let scaled_h = (*height * scale).max(1.);
+                        let stage_w = scaled_w + DIAGRAM_VIEWPORT_PADDING;
+                        let stage_h = scaled_h + DIAGRAM_VIEWPORT_PADDING;
                         let needs_y_scroll = scaled_h > viewport_h + 0.5;
                         div()
                             .id("guide-diagram-inline")
@@ -1025,36 +1028,25 @@ pub fn render_orientation_brief(
                             })
                             .child(
                                 div()
+                                    .w(px(stage_w))
                                     .min_w_full()
+                                    .h(px(stage_h))
                                     .min_h_full()
                                     .p_3()
                                     .flex()
-                                    .flex_col()
-                                    .child(div().flex_1())
+                                    .items_center()
+                                    .justify_center()
                                     .child(
                                         div()
-                                            .min_w_full()
-                                            .flex()
+                                            .id("guide-diagram-canvas")
+                                            .debug_selector(|| "guide-diagram-canvas".to_owned())
                                             .flex_none()
-                                            .child(div().flex_1())
+                                            .w(px(scaled_w))
+                                            .h(px(scaled_h))
                                             .child(
-                                                div()
-                                                    .id("guide-diagram-canvas")
-                                                    .debug_selector(|| {
-                                                        "guide-diagram-canvas".to_owned()
-                                                    })
-                                                    .flex_none()
-                                                    .w(px(scaled_w))
-                                                    .h(px(scaled_h))
-                                                    .child(
-                                                        img(image.clone())
-                                                            .w(px(scaled_w))
-                                                            .h(px(scaled_h)),
-                                                    ),
-                                            )
-                                            .child(div().flex_1()),
-                                    )
-                                    .child(div().flex_1()),
+                                                img(image.clone()).w(px(scaled_w)).h(px(scaled_h)),
+                                            ),
+                                    ),
                             )
                             .into_any_element()
                     }

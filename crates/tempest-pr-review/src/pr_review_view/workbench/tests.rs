@@ -594,11 +594,22 @@ fn guide_diagram_zoom_controls_scale_fit_and_reset_inline(cx: &mut gpui_kit::Tes
     assert!(cx.debug_bounds("guide-diagram-zoom-in").is_some());
     assert!(cx.debug_bounds("guide-diagram-zoom-fit").is_some());
 
-    // Starts at 100% natural logical width rather than being crushed to fit.
+    // Starts at 100% natural logical width rather than being crushed to fit,
+    // and the scroll viewport exposes horizontal scroll range to reach the right edge.
+    let initial_inline = cx.debug_bounds("guide-diagram-inline").expect("diagram viewport drawn");
     let initial_canvas = cx.debug_bounds("guide-diagram-canvas").expect("diagram canvas drawn");
     assert!((f32::from(initial_canvas.size.width) - 1400.).abs() < 2.);
     assert!((f32::from(initial_canvas.size.height) - 320.).abs() < 2.);
     assert!(cx.debug_bounds("guide-diagram-expand").is_none());
+    let expected_scroll_x = 1400. + 24. - f32::from(initial_inline.size.width);
+    if expected_scroll_x > 1. {
+        let max_scroll_x =
+            view.read_with(cx, |view, _| f32::from(view.workbench.diagram_scroll.max_offset().x));
+        assert!(
+            max_scroll_x >= expected_scroll_x - 4.,
+            "horizontal scroll range {max_scroll_x} should reach wide diagram edge (expected >= {expected_scroll_x})"
+        );
+    }
 
     // Zooming in grows the rendered canvas proportionally and reveals Expand
     // once the zoomed height exceeds the compact viewport cap.
@@ -624,11 +635,13 @@ fn guide_diagram_zoom_controls_scale_fit_and_reset_inline(cx: &mut gpui_kit::Tes
         assert_eq!(view.workbench.diagram_zoom, DiagramZoom::Scale(1.5));
     });
 
-    // Fit shrinks the canvas into the card's width; clicking the readout resets to 100%.
+    // Fit shrinks the canvas into the card's width and hides Expand; clicking
+    // the readout resets to 100%.
     click(cx, "guide-diagram-zoom-fit");
     view.read_with(cx, |view, _| {
         assert_eq!(view.workbench.diagram_zoom, DiagramZoom::Fit);
     });
+    assert!(cx.debug_bounds("guide-diagram-expand").is_none());
     let inline = cx.debug_bounds("guide-diagram-inline").expect("fit viewport drawn");
     let fit_canvas = cx.debug_bounds("guide-diagram-canvas").expect("fit canvas drawn");
     assert!(fit_canvas.size.width <= inline.size.width);

@@ -67,7 +67,19 @@ impl Paths {
     /// exceeds 96 bytes (common in scratch test directories), falls back to a
     /// deterministic per-user directory under `/tmp/tempest-b-<uid>/<hash>.sock`.
     pub fn browser_socket(&self) -> PathBuf {
-        let direct = self.root.join("browser.sock");
+        self.bounded_socket("browser.sock", "b")
+    }
+
+    /// Unix domain socket for the PR review comment channel (`pr-channel.sock`, `0600`).
+    ///
+    /// Falls back to `/tmp/tempest-p-<uid>/<hash>.sock` when `<root>/pr-channel.sock`
+    /// exceeds 96 bytes so `sockaddr_un.sun_path` fits on macOS even in deep test paths.
+    pub fn pr_channel_socket(&self) -> PathBuf {
+        self.bounded_socket("pr-channel.sock", "p")
+    }
+
+    fn bounded_socket(&self, filename: &str, tag: &str) -> PathBuf {
+        let direct = self.root.join(filename);
         if direct.as_os_str().len() <= 96 {
             return direct;
         }
@@ -77,7 +89,7 @@ impl Paths {
         let uid = unsafe { libc::geteuid() };
         #[cfg(not(unix))]
         let uid = 0u32;
-        PathBuf::from(format!("/tmp/tempest-b-{uid}/{hash:016x}.sock"))
+        PathBuf::from(format!("/tmp/tempest-{tag}-{uid}/{hash:016x}.sock"))
     }
 }
 
@@ -107,7 +119,6 @@ paths! {
     codex_history_cache_file => "codex-history-cache.json";
     antigravity_history_cache_file => "antigravity-history-cache.json";
     hook_socket => "hook.sock";
-    pr_channel_socket => "pr-channel.sock";
     webpage_previews_dir => "webpage-previews";
     /// Screenshots and full captures of what was picked in a browser pane.
     browser_captures_dir => "browser-captures";
@@ -183,5 +194,16 @@ mod tests {
         assert!(sock.as_os_str().len() <= 96, "fallback socket too long: {sock:?}");
         assert_eq!(sock, Paths::new(&long).browser_socket());
         assert_ne!(sock, Paths::new(format!("{long}-other")).browser_socket());
+    }
+
+    #[test]
+    fn pr_channel_socket_falls_back_when_root_is_long() {
+        let long = "/tmp/".to_owned() + &"a".repeat(110);
+        let paths = Paths::new(&long);
+        let sock = paths.pr_channel_socket();
+        assert!(sock.as_os_str().len() <= 96, "fallback socket too long: {sock:?}");
+        assert_eq!(sock, Paths::new(&long).pr_channel_socket());
+        assert_ne!(sock, Paths::new(format!("{long}-other")).pr_channel_socket());
+        assert_ne!(sock, paths.browser_socket());
     }
 }

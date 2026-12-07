@@ -3063,9 +3063,16 @@ impl AppView {
                     self.core.read(cx).config.worktree_include_disabled == Some(true);
                 let linear_section = (!*scripts).then(|| {
                     let linear_cfg = draft.linear.clone().unwrap_or_default();
-                    let (teams_result, teams_loading) = {
+                    let (teams_result, teams_loading, has_global_linear_instructions) = {
                         let core = self.core.read(cx);
-                        (core.linear_auto.teams.clone(), core.linear_auto.teams_loading)
+                        (
+                            core.linear_auto.teams.clone(),
+                            core.linear_auto.teams_loading,
+                            core.config
+                                .linear_auto_pickup_instructions
+                                .as_deref()
+                                .is_some_and(|s| !s.trim().is_empty()),
+                        )
                     };
                     let (teams, teams_error): (Vec<tempest_linear::TeamWithStates>, Option<String>) =
                         match &teams_result {
@@ -3515,8 +3522,21 @@ impl AppView {
                                 .child(field(&linear.label))
                                 .child(label("Agent"))
                                 .child(agent_row)
-                                .child(label("Extra instructions (optional)"))
-                                .child(area(&linear.extra_prompt, 48.))
+                                .child(label("Additional instructions (optional)"))
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(theme::overlay())
+                                        .child(if has_global_linear_instructions {
+                                            "Appended to the initial agent prompt for tickets picked up automatically in this repository, after your global instructions from Settings → Linear."
+                                        } else {
+                                            "Appended to the initial agent prompt for tickets picked up automatically in this repository."
+                                        }),
+                                )
+                                .child(
+                                    area(&linear.extra_prompt, 96.)
+                                        .debug_selector(|| "repo-linear-extra-prompt".to_owned()),
+                                )
                                 .when(!move_in_progress, |s| {
                                     let warning = if !move_done {
                                         "Moving to In Progress and Done are both disabled: tickets stay in Available after pickup and archive, so another machine—or Tempest after a restart—will pick them up again."
@@ -4478,7 +4498,7 @@ impl AppView {
             ),
             extra_prompt: area(
                 linear_cfg.and_then(|l| l.extra_prompt.as_deref()).unwrap_or_default(),
-                "Optional instructions for automatically picked-up tickets",
+                "e.g. Run cargo test before committing, or follow repository guidelines.",
                 window,
                 cx,
             ),

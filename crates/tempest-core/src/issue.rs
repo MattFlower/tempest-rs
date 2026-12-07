@@ -444,16 +444,24 @@ pub fn issue_agent_prompt(issue: &IssueDetail) -> String {
 
 /// Build an initial agent prompt for a ticket picked up automatically, keeping
 /// the untrusted issue content quoted while instructing the agent to work on
-/// the ticket through to completion (plus any repository-configured extra
-/// instructions).
-pub fn auto_pickup_agent_prompt(issue: &IssueDetail, extra_instructions: Option<&str>) -> String {
+/// the ticket through to completion (plus any global and repository-configured
+/// additional instructions).
+pub fn auto_pickup_agent_prompt(
+    issue: &IssueDetail,
+    global_instructions: Option<&str>,
+    repo_instructions: Option<&str>,
+) -> String {
     let mut prompt = issue_agent_prompt(issue);
     prompt.push_str(
         "\n\nThis ticket was picked up automatically. Work on it until completion: \
          implement the changes, verify them with the relevant tests and checks, and \
          leave your work cleanly committed.",
     );
-    if let Some(extra) = extra_instructions.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(extra) = global_instructions.map(str::trim).filter(|s| !s.is_empty()) {
+        prompt.push_str("\n\nAdditional instructions:\n");
+        prompt.push_str(&sanitize_issue_text(extra));
+    }
+    if let Some(extra) = repo_instructions.map(str::trim).filter(|s| !s.is_empty()) {
         prompt.push_str("\n\nRepository instructions:\n");
         prompt.push_str(&sanitize_issue_text(extra));
     }
@@ -1139,6 +1147,38 @@ mod tests {
         assert_eq!(old.identifier, None);
         assert_eq!(old.label(), "#4");
         assert!(!serde_json::to_string(&old).unwrap().contains("identifier"));
+    }
+
+    #[test]
+    fn auto_pickup_agent_prompt_combines_global_and_repository_instructions() {
+        let issue = linear_detail();
+
+        let plain = auto_pickup_agent_prompt(&issue, None, None);
+        assert!(plain.contains("This ticket was picked up automatically."));
+        assert!(!plain.contains("Additional instructions:"));
+        assert!(!plain.contains("Repository instructions:"));
+
+        let blank = auto_pickup_agent_prompt(&issue, Some("  \n\t "), Some("   "));
+        assert_eq!(blank, plain);
+
+        let global_only =
+            auto_pickup_agent_prompt(&issue, Some("  Run\r\ntests\x1b[31m first.  "), None);
+        assert!(global_only.contains("\n\nAdditional instructions:\nRun\ntests[31m first."));
+        assert!(!global_only.contains('\x1b'));
+        assert!(!global_only.contains("Repository instructions:"));
+
+        let repo_only = auto_pickup_agent_prompt(&issue, None, Some("Check CHANGELOG.md."));
+        assert!(!repo_only.contains("Additional instructions:"));
+        assert!(repo_only.contains("\n\nRepository instructions:\nCheck CHANGELOG.md."));
+
+        let both = auto_pickup_agent_prompt(
+            &issue,
+            Some("Always open a draft PR."),
+            Some("Run cargo clippy."),
+        );
+        let global_pos = both.find("Additional instructions:\nAlways open a draft PR.").unwrap();
+        let repo_pos = both.find("Repository instructions:\nRun cargo clippy.").unwrap();
+        assert!(global_pos < repo_pos, "global instructions come before repository instructions");
     }
 
     #[test]

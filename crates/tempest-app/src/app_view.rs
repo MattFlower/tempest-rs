@@ -36,6 +36,7 @@ mod multi_window_tests;
 mod phone;
 mod port_forwards;
 mod pr;
+mod pr_monitor;
 mod pr_watch;
 mod run;
 mod scheduled_work;
@@ -609,6 +610,7 @@ impl AppView {
         // Repaint whenever shared process-wide state changes.
         cx.observe(&core, |this, _, cx| {
             this.sync_move_dialog_wait(cx);
+            this.sync_pr_review_monitor_context(cx);
             cx.notify();
         })
         .detach();
@@ -1926,6 +1928,11 @@ impl AppView {
             "debug.repo-settings" => {
                 if let Some(repo) = self.core.read(cx).repos.first().cloned() {
                     self.open_repo_settings(repo, window, cx);
+                }
+            }
+            "debug.manage-scripts" => {
+                if let Some(repo) = self.core.read(cx).repos.first().cloned() {
+                    self.open_manage_scripts(repo, window, cx);
                 }
             }
             "palette.recent-files" => self.open_recent_palette(window, cx),

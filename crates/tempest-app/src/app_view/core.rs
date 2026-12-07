@@ -427,6 +427,7 @@ pub(crate) struct AppCore {
     pub(super) remote_browser_rpc_responses: Vec<super::port_forwards::PendingRemoteRpcCleanup>,
     pub(super) phone: super::phone::Phone,
     pub(super) core_install_declined: bool,
+    pub(super) core_install: super::core_install::CoreInstallState,
     pub(super) updates: updates::Updates,
     pub(super) host_folders: tempest_core::hosts::HostFolders,
     pub(super) moved_worktrees: tempest_core::move_to_host::MovedWorktreesStore,
@@ -480,6 +481,7 @@ pub(crate) struct AppCore {
     pub(super) pr_details: HashMap<String, (Instant, Option<tempest_core::pr::detail::PrDetail>)>,
     pub(super) pr_watch: tempest_core::pr::watch::WatchStore,
     pub(super) pr_work: pr_watch::PrWork,
+    pub(super) pr_monitor: super::pr_monitor::PrMonitorWork,
     /// In-flight check-fix sends (shared by BOTH manual sends and PR Auto-fix)
     /// keyed by `"{pr_key}\0{run_key}"` so neither two windows nor Auto-fix
     /// can double-send the same check run.
@@ -757,6 +759,7 @@ impl AppCore {
             remote_browser_rpc_responses: Vec::new(),
             phone: Default::default(),
             core_install_declined: false,
+            core_install: super::core_install::CoreInstallState::Idle,
             updates: updates::Updates::default(),
             host_folders: Default::default(),
             moved_worktrees: Default::default(),
@@ -798,6 +801,7 @@ impl AppCore {
             pr_details: HashMap::new(),
             pr_watch: Default::default(),
             pr_work: Default::default(),
+            pr_monitor: Default::default(),
             pr_checks_sending: HashSet::new(),
             pending_check_fix_launches: HashMap::new(),
             pr_checks_rerunning: HashSet::new(),
@@ -878,6 +882,12 @@ impl AppCore {
         }
         if self.cross_window_drag_target == Some(removed.handle) {
             self.cross_window_drag_target = None;
+        }
+        if matches!(
+            &self.core_install,
+            super::core_install::CoreInstallState::Prompting { window_id: id, .. } if id == window_id
+        ) {
+            self.core_install = super::core_install::CoreInstallState::Idle;
         }
         // If a detached window closed, drop any view entities owned exclusively
         // by its tabs (editors, live WKWebViews, viewers) so nothing leaks.
@@ -2579,6 +2589,7 @@ impl AppCore {
             let stop = (this.sessions_on_quit == SessionsOnQuit::Stop).then(|| this.host.clone());
             let swap = this.update_swap_on_quit();
             let stop_forwards = this.take_port_forwards_for_quit();
+            this.shutdown_pr_monitors();
             // Scripts belong to the app, on a host as here: they end with it.
             let host_runs = this.host.clone().map(|host| (host, this.host_runs(None)));
             cx.background_executor().spawn(async move {

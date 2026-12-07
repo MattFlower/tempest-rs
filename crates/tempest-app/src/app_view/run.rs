@@ -815,7 +815,7 @@ impl AppCore {
         let (worktree, tab_id) = (worktree.to_owned(), tab_id.to_owned());
         cx.defer(move |cx| {
             for view in views {
-                let _ = view.update(cx, |v, _| v.on_test_run_started(&worktree, &tab_id));
+                let _ = view.update(cx, |v, cx| v.on_test_run_started(&worktree, &tab_id, cx));
             }
         });
     }

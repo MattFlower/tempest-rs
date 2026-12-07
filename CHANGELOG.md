@@ -13,6 +13,7 @@ here. `PORTING.md` has the full account of what was carried over and how.
 
 ### Added
 
+- **Choose whether custom scripts stay open, close on completion, or run in the background with a notification.** In **Run → Manage Scripts…**, each custom script now has a **Run pane** choice (**Keep open**, **Close on complete**, or **Notify only**, stored as `outputBehavior` in `repo-settings.json`). **Keep open** behaves as before. **Close on complete** opens the Run pane while the script runs and closes its tab (and hides the Run pane if nothing else needs it) once the script exits with status 0, leaving it open if it fails or is stopped. **Notify only** runs the script without raising the Run pane and posts a notification when it finishes; on failure, the tab is kept in the Run pane so clicking the notification opens the output.
 - The sidebar always shows a **HOSTS** heading, even before you add a host, with a **+** button that opens **Add SSH Host…**. Before, the heading appeared only once you had a host, and adding one meant going through the **…** menu beside **Add repository**.
 - **Add a Folder on an SSH host now shows the folders there as you type.**
   Under the path field is a list of the folders in the one you have typed,

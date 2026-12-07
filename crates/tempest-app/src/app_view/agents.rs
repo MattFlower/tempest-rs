@@ -1194,6 +1194,29 @@ impl AppCore {
         self.perform(effects, cx);
     }
 
+    /// A background (`NotifyOnly`) Run pane script finished.
+    pub(super) fn script_notification(
+        &mut self,
+        terminal_id: &str,
+        body: &str,
+        keep_tab: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(subject) = self.run_terminal_subject(terminal_id) else {
+            return;
+        };
+        let config = self.notifications_config();
+        let effects = self.attention.script_notification(
+            terminal_id,
+            &subject,
+            body,
+            keep_tab,
+            self.now_ms(),
+            &config,
+        );
+        self.perform(effects, cx);
+    }
+
     /// The user answered a permission prompt. Claude says nothing until
     /// the approved tool has finished, so do not wait to be told.
     pub(super) fn prompt_answered(&mut self, terminal_id: &str, cx: &mut Context<Self>) {
@@ -3056,6 +3079,7 @@ mod tests {
             script: Some("sleep 30".to_owned()),
             script_path: None,
             parameters: Vec::new(),
+            output_behavior: tempest_core::types::ScriptOutputBehavior::KeepOpen,
         };
         view.update_in(cx, |app, window, cx| {
             app.run_script(worktree.clone(), choice, window, cx);

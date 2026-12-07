@@ -994,7 +994,14 @@ impl AppCore {
                 false
             }
             ScriptOutputBehavior::CloseOnComplete => {
-                !was_visible || pane.tabs.iter().any(|existing| existing.opened_pane)
+                if !was_visible {
+                    for existing in &mut pane.tabs {
+                        existing.opened_pane = false;
+                    }
+                    true
+                } else {
+                    pane.tabs.iter().any(|existing| existing.opened_pane)
+                }
             }
             ScriptOutputBehavior::NotifyOnly => false,
         };
@@ -1112,7 +1119,7 @@ impl AppCore {
                 tab.output_behavior == ScriptOutputBehavior::NotifyOnly && !tab.stop_requested
             });
         if notify {
-            self.script_notification(terminal_id, &format!("Failed to start: {message}"), true, cx);
+            self.script_notification(terminal_id, "Failed to start", true, cx);
         }
         cx.notify();
     }
@@ -1198,6 +1205,13 @@ impl AppCore {
             cx.notify();
             return;
         }
+        if let Some(tab) = self
+            .run_panes
+            .get_mut(worktree)
+            .and_then(|pane| pane.tabs.iter_mut().find(|tab| tab.id == tab_id))
+        {
+            tab.stop_requested = true;
+        }
         let Some(old_run) = host_run else {
             // The old run is asked to end before the new one starts, so that
             // a port or a lock it holds has the best chance of being free.
@@ -1221,6 +1235,14 @@ impl AppCore {
                     this.replace_run(&worktree, &tab_id, &old_terminal_id, &launch, Some(run), cx)
                 }
                 Err(why) => {
+                    if let Some(tab) = this
+                        .run_panes
+                        .get_mut(&worktree)
+                        .and_then(|pane| pane.tabs.iter_mut().find(|tab| tab.id == tab_id))
+                        && tab.terminal_id == old_terminal_id
+                    {
+                        tab.stop_requested = false;
+                    }
                     this.notice = Some(format!("Could not restart the script: {why}"));
                     cx.notify();
                 }
@@ -1386,6 +1408,9 @@ impl AppView {
             self.core.update(cx, |core, cx| {
                 let pane = core.run_panes.entry(path).or_default();
                 pane.visible = !pane.visible;
+                for tab in &mut pane.tabs {
+                    tab.opened_pane = false;
+                }
                 cx.notify();
             });
             self.save_layout(cx);
@@ -3129,6 +3154,77 @@ mod tests {
                         .is_some_and(|pane| pane.tabs.len() == 1 && pane.tabs[0].id == server_id)
             })
         });
+
+        // A retained failed CloseOnComplete tab hidden by the user does not block
+        // a later CloseOnComplete run from re-hiding the pane.
+        let fail_script = ScriptChoice {
+            source: "Custom",
+            name: "Fail".to_owned(),
+            script: Some("exit 2".to_owned()),
+            script_path: None,
+            parameters: Vec::new(),
+            output_behavior: ScriptOutputBehavior::CloseOnComplete,
+        };
+        let fail_tab = view
+            .update_in(cx, |app, _, cx| {
+                app.start_script(worktree.clone(), fail_script, BTreeMap::new(), cx)
+            })
+            .unwrap();
+        eventually(cx, "failed CloseOnComplete tab stays open", |cx| {
+            view.read_with(cx, |app, cx| {
+                let core = app.core.read(cx);
+                core.run_pane_visible(&worktree)
+                    && core
+                        .run_tab(&worktree, &fail_tab)
+                        .is_some_and(|t| t.view.read(cx).exit_code() == Some(Some(2)))
+            })
+        });
+        view.update(cx, |app, cx| app.toggle_run_pane(cx));
+        let ok_after_fail = ScriptChoice {
+            source: "Custom",
+            name: "QuickOk".to_owned(),
+            script: Some("true".to_owned()),
+            script_path: None,
+            parameters: Vec::new(),
+            output_behavior: ScriptOutputBehavior::CloseOnComplete,
+        };
+        let ok_tab = view
+            .update_in(cx, |app, _, cx| {
+                app.start_script(worktree.clone(), ok_after_fail, BTreeMap::new(), cx)
+            })
+            .unwrap();
+        eventually(cx, "subsequent CloseOnComplete still re-hides pane", |cx| {
+            view.read_with(cx, |app, cx| {
+                let core = app.core.read(cx);
+                !core.run_pane_visible(&worktree) && core.run_tab(&worktree, &ok_tab).is_none()
+            })
+        });
+
+        // Manually toggling the pane closed and open again while a CloseOnComplete
+        // script is running clears its ownership so it will not hide the reopened pane.
+        let gate_c = std::path::Path::new(&worktree).join("gate-c");
+        let tab_c = view
+            .update_in(cx, |app, _, cx| {
+                app.start_script(worktree.clone(), make_gated("C", &gate_c), BTreeMap::new(), cx)
+            })
+            .unwrap();
+        eventually(cx, "C opened the hidden pane", |cx| {
+            view.read_with(cx, |app, cx| {
+                let core = app.core.read(cx);
+                core.run_pane_visible(&worktree) && core.run_tab(&worktree, &tab_c).is_some()
+            })
+        });
+        view.update(cx, |app, cx| {
+            app.toggle_run_pane(cx);
+            app.toggle_run_pane(cx);
+        });
+        std::fs::write(&gate_c, "").unwrap();
+        eventually(cx, "C closes itself without hiding the user-reopened pane", |cx| {
+            view.read_with(cx, |app, cx| {
+                let core = app.core.read(cx);
+                core.run_pane_visible(&worktree) && core.run_tab(&worktree, &tab_c).is_none()
+            })
+        });
     }
 
     #[gpui_kit::test]
@@ -3157,11 +3253,18 @@ mod tests {
             app.core.read(cx).run_tab(&worktree, &tab_id).unwrap().terminal_id.clone()
         });
 
-        // SpawnFailed followed by Exited(None) (local PTY failure sequence) posts only one banner.
+        // SpawnFailed followed by Exited(None) (local PTY failure sequence) posts
+        // only one banner without leaking the raw working directory path.
         view.update(cx, |app, cx| {
             app.core.update(cx, |core, cx| {
                 core.performed_effects.clear();
-                core.on_run_tab_spawn_failed(&worktree, &tab_id, &term_id, "no such directory", cx);
+                core.on_run_tab_spawn_failed(
+                    &worktree,
+                    &tab_id,
+                    &term_id,
+                    "No such file or directory: /Users/secret/path",
+                    cx,
+                );
                 core.on_run_tab_exited(&worktree, &tab_id, &term_id, None, cx);
             });
         });
@@ -3175,7 +3278,7 @@ mod tests {
                     _ => None,
                 })
                 .collect();
-            assert_eq!(notices, vec!["Failed to start: no such directory"]);
+            assert_eq!(notices, vec!["Failed to start"]);
         });
 
         // A tab that was explicitly stopped before SpawnFailed posts no failure banner.

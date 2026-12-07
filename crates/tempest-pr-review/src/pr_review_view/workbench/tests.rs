@@ -635,8 +635,9 @@ fn guide_diagram_zoom_controls_scale_fit_and_reset_inline(cx: &mut gpui_kit::Tes
         assert_eq!(view.workbench.diagram_zoom, DiagramZoom::Scale(1.5));
     });
 
-    // Fit shrinks the canvas into the card's width and hides Expand; clicking
-    // the readout resets to 100%.
+    // Fit shrinks the canvas into the card's width and hides Expand; zooming
+    // out from Fit steps strictly smaller than the fitted scale (never larger),
+    // and clicking the readout resets to 100%.
     click(cx, "guide-diagram-zoom-fit");
     view.read_with(cx, |view, _| {
         assert_eq!(view.workbench.diagram_zoom, DiagramZoom::Fit);
@@ -645,6 +646,15 @@ fn guide_diagram_zoom_controls_scale_fit_and_reset_inline(cx: &mut gpui_kit::Tes
     let inline = cx.debug_bounds("guide-diagram-inline").expect("fit viewport drawn");
     let fit_canvas = cx.debug_bounds("guide-diagram-canvas").expect("fit canvas drawn");
     assert!(fit_canvas.size.width <= inline.size.width);
+
+    click(cx, "guide-diagram-zoom-out");
+    let after_fit_out = cx.debug_bounds("guide-diagram-canvas").expect("canvas after fit zoom-out");
+    assert!(
+        f32::from(after_fit_out.size.width) <= f32::from(fit_canvas.size.width) + 1.,
+        "zooming out from Fit must never enlarge the diagram ({:?} vs {:?})",
+        after_fit_out.size.width,
+        fit_canvas.size.width
+    );
 
     click(cx, "guide-diagram-zoom-reset");
     view.read_with(cx, |view, _| {

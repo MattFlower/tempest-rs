@@ -101,43 +101,28 @@ impl Default for DiagramZoom {
 }
 
 impl DiagramZoom {
-    pub const STEPS: &'static [f32] = &[0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0];
-    pub const MIN_SCALE: f32 = 0.5;
+    pub const STEPS: &'static [f32] = &[0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0];
+    pub const MIN_SCALE: f32 = 0.25;
     pub const MAX_SCALE: f32 = 3.0;
 
-    pub fn step_in(self) -> Self {
-        match self {
-            Self::Fit => Self::Scale(1.25),
-            Self::Scale(current) => Self::Scale(
-                Self::STEPS
-                    .iter()
-                    .copied()
-                    .find(|&step| step > current + 0.01)
-                    .unwrap_or(Self::MAX_SCALE),
-            ),
-        }
+    /// Next larger zoom step, using the measured `fitted_scale` when in [`Self::Fit`]
+    /// so zooming in from Fit always enlarges what is currently on screen.
+    pub fn step_in_from(self, fitted_scale: Option<f32>) -> Option<Self> {
+        let current = match self {
+            Self::Scale(s) => s,
+            Self::Fit => fitted_scale.unwrap_or(1.0),
+        };
+        Self::STEPS.iter().copied().find(|&step| step > current + 0.01).map(Self::Scale)
     }
 
-    pub fn step_out(self) -> Self {
-        match self {
-            Self::Fit => Self::Scale(0.75),
-            Self::Scale(current) => Self::Scale(
-                Self::STEPS
-                    .iter()
-                    .rev()
-                    .copied()
-                    .find(|&step| step < current - 0.01)
-                    .unwrap_or(Self::MIN_SCALE),
-            ),
-        }
-    }
-
-    pub fn can_zoom_in(self) -> bool {
-        !matches!(self, Self::Scale(s) if s >= Self::MAX_SCALE - 0.01)
-    }
-
-    pub fn can_zoom_out(self) -> bool {
-        !matches!(self, Self::Scale(s) if s <= Self::MIN_SCALE + 0.01)
+    /// Next smaller zoom step, using the measured `fitted_scale` when in [`Self::Fit`]
+    /// so zooming out from Fit never enlarges a fitted diagram.
+    pub fn step_out_from(self, fitted_scale: Option<f32>) -> Option<Self> {
+        let current = match self {
+            Self::Scale(s) => s,
+            Self::Fit => fitted_scale?,
+        };
+        Self::STEPS.iter().rev().copied().find(|&step| step < current - 0.01).map(Self::Scale)
     }
 
     pub fn label(self) -> String {
@@ -884,22 +869,39 @@ pub fn render_orientation_brief(
             .child(heading("DIAGRAM"))
             .child(div().flex_1());
         if diagram_ready {
-            let can_out = diagram_zoom.can_zoom_out();
-            let can_in = diagram_zoom.can_zoom_in();
+            let fitted_scale = match diagram_render {
+                InlineDiagram::Ready { width, height, .. }
+                    if matches!(diagram_zoom, DiagramZoom::Fit) =>
+                {
+                    let bounds = diagram_scroll.bounds();
+                    let bw = f32::from(bounds.size.width);
+                    let bh = f32::from(bounds.size.height);
+                    if bw > 1. && bh > 1. && *width > 0. && *height > 0. {
+                        let avail_w = (bw - DIAGRAM_VIEWPORT_PADDING).max(1.);
+                        let avail_h = (bh - DIAGRAM_VIEWPORT_PADDING).max(1.);
+                        Some((avail_w / *width).min(avail_h / *height).min(1.))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            let next_out = diagram_zoom.step_out_from(fitted_scale);
+            let next_in = diagram_zoom.step_in_from(fitted_scale);
             let is_fit = matches!(diagram_zoom, DiagramZoom::Fit);
             let out_cb = on_set_zoom.clone();
             let reset_cb = on_set_zoom.clone();
             let in_cb = on_set_zoom.clone();
             let fit_cb = on_set_zoom;
-            let next_out = diagram_zoom.step_out();
-            let next_in = diagram_zoom.step_in();
             let next_fit = if is_fit { DiagramZoom::Scale(1.) } else { DiagramZoom::Fit };
 
             let zoom_out_btn = button("guide-diagram-zoom-out", "−")
                 .px_1p5()
                 .tooltip(text_tooltip("Zoom out"))
-                .when(!can_out, |el| el.opacity(0.4).cursor_default())
-                .when(can_out, |el| el.on_click(move |_, window, cx| out_cb(next_out, window, cx)));
+                .when(next_out.is_none(), |el| el.opacity(0.4).cursor_default())
+                .when_some(next_out, |el, target| {
+                    el.on_click(move |_, window, cx| out_cb(target, window, cx))
+                });
             let zoom_reset_btn = button("guide-diagram-zoom-reset", diagram_zoom.label())
                 .px_2()
                 .text_size(px(11.))
@@ -908,8 +910,10 @@ pub fn render_orientation_brief(
             let zoom_in_btn = button("guide-diagram-zoom-in", "+")
                 .px_1p5()
                 .tooltip(text_tooltip("Zoom in"))
-                .when(!can_in, |el| el.opacity(0.4).cursor_default())
-                .when(can_in, |el| el.on_click(move |_, window, cx| in_cb(next_in, window, cx)));
+                .when(next_in.is_none(), |el| el.opacity(0.4).cursor_default())
+                .when_some(next_in, |el, target| {
+                    el.on_click(move |_, window, cx| in_cb(target, window, cx))
+                });
             let zoom_fit_btn = button("guide-diagram-zoom-fit", "Fit")
                 .tooltip(text_tooltip(if is_fit {
                     "Show at 100% size"
@@ -987,6 +991,8 @@ pub fn render_orientation_brief(
                         .border_1()
                         .border_color(theme::surface0())
                         .bg(theme::mantle())
+                        .overflow_hidden()
+                        .track_scroll(diagram_scroll)
                         .flex()
                         .justify_center()
                         .when(can_expand, |el| {
@@ -2062,32 +2068,35 @@ mod tests {
         let mut z = DiagramZoom::default();
         assert_eq!(z, DiagramZoom::Scale(1.0));
         assert_eq!(z.label(), "100%");
-        assert!(z.can_zoom_in());
-        assert!(z.can_zoom_out());
+        assert_eq!(z.step_in_from(None), Some(DiagramZoom::Scale(1.25)));
+        assert_eq!(z.step_out_from(None), Some(DiagramZoom::Scale(0.75)));
 
-        z = z.step_in();
-        assert_eq!(z, DiagramZoom::Scale(1.25));
-        assert_eq!(z.label(), "125%");
-
-        while z.can_zoom_in() {
-            z = z.step_in();
+        while let Some(next) = z.step_in_from(None) {
+            z = next;
         }
         assert_eq!(z, DiagramZoom::Scale(DiagramZoom::MAX_SCALE));
-        assert_eq!(z.step_in(), DiagramZoom::Scale(DiagramZoom::MAX_SCALE));
+        assert_eq!(z.step_in_from(None), None);
 
-        while z.can_zoom_out() {
-            z = z.step_out();
+        while let Some(next) = z.step_out_from(None) {
+            z = next;
         }
         assert_eq!(z, DiagramZoom::Scale(DiagramZoom::MIN_SCALE));
-        assert_eq!(z.step_out(), DiagramZoom::Scale(DiagramZoom::MIN_SCALE));
+        assert_eq!(z.step_out_from(None), None);
 
+        // Fit steps strictly up/down relative to the actual fitted scale.
         assert_eq!(DiagramZoom::Fit.label(), "Fit");
-        assert_eq!(DiagramZoom::Fit.step_in(), DiagramZoom::Scale(1.25));
-        assert_eq!(DiagramZoom::Fit.step_out(), DiagramZoom::Scale(0.75));
+        assert_eq!(DiagramZoom::Fit.step_out_from(None), None);
+        assert_eq!(DiagramZoom::Fit.step_out_from(Some(0.25)), None);
+        assert_eq!(DiagramZoom::Fit.step_in_from(Some(0.25)), Some(DiagramZoom::Scale(0.5)));
+        assert_eq!(DiagramZoom::Fit.step_out_from(Some(0.5)), Some(DiagramZoom::Scale(0.25)));
+        assert_eq!(DiagramZoom::Fit.step_in_from(Some(0.5)), Some(DiagramZoom::Scale(0.75)));
+        assert_eq!(DiagramZoom::Fit.step_out_from(Some(1.0)), Some(DiagramZoom::Scale(0.75)));
+        assert_eq!(DiagramZoom::Fit.step_in_from(Some(1.0)), Some(DiagramZoom::Scale(1.25)));
 
         assert_eq!(diagram_viewport_height(320., DiagramZoom::Scale(1.0), false), 320.);
         assert_eq!(diagram_viewport_height(700., DiagramZoom::Scale(1.0), false), 560.);
         assert_eq!(diagram_viewport_height(700., DiagramZoom::Scale(1.0), true), 700.);
         assert_eq!(diagram_viewport_height(700., DiagramZoom::Scale(2.0), true), 1100.);
+        assert_eq!(diagram_viewport_height(700., DiagramZoom::Fit, true), 560.);
     }
 }

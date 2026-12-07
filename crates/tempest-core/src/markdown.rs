@@ -1182,8 +1182,8 @@ const RUN_MERMAID_INLINE: &str = r#"(async function() {
       svg.setAttribute('viewBox', '0 0 ' + w + ' ' + h);
     }
     var pad = 32;
-    var maxW = 2400 - pad;
-    var maxH = 2000 - pad;
+    var maxW = 4096 - pad;
+    var maxH = 4096 - pad;
     var fit = Math.min(1, maxW / w, maxH / h);
     var drawW = Math.ceil(w * fit);
     var drawH = Math.ceil(h * fit);
@@ -1192,8 +1192,8 @@ const RUN_MERMAID_INLINE: &str = r#"(async function() {
     svg.style.maxWidth = 'none';
     svg.style.width = drawW + 'px';
     svg.style.height = drawH + 'px';
-    var width = Math.min(2400, Math.max(160, drawW + pad));
-    var height = Math.min(2000, Math.max(80, drawH + pad));
+    var width = Math.min(4096, Math.max(160, drawW + pad));
+    var height = Math.min(4096, Math.max(80, drawH + pad));
     var naturalWidth = fit < 1 ? Math.ceil(width / fit) : width;
     var naturalHeight = fit < 1 ? Math.ceil(height / fit) : height;
     post({
@@ -1488,8 +1488,8 @@ mod tests {
         let inline = build_mermaid_inline_html("flowchart LR\n  A --> B", true);
         assert!(inline.contains("useMaxWidth: false"));
         assert!(inline.contains(".mermaid svg { display: block; max-width: none; }"));
-        assert!(inline.contains("var maxW = 2400 - pad;"));
-        assert!(inline.contains("var maxH = 2000 - pad;"));
+        assert!(inline.contains("var maxW = 4096 - pad;"));
+        assert!(inline.contains("var maxH = 4096 - pad;"));
         assert!(inline.contains("naturalWidth: naturalWidth"));
         assert!(inline.contains("naturalHeight: naturalHeight"));
         assert!(inline.contains("setAttribute('viewBox'"));

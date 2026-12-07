@@ -80,22 +80,28 @@ mod macos {
     const HANDLER_NAME: &str = "tempestMermaid";
     const INITIAL_WIDTH: f64 = 2400.;
     const INITIAL_HEIGHT: f64 = 1600.;
-    const MAX_WIDTH: f64 = 2400.;
-    const MAX_HEIGHT: f64 = 2000.;
-    const MAX_NATURAL_DIM: f64 = 16_000.;
+    const MAX_WIDTH: f64 = 4096.;
+    const MAX_HEIGHT: f64 = 4096.;
+    const MAX_NATURAL_DIM: f64 = 8192.;
     /// Target pixel density so inline diagrams stay sharp when zoomed up to 300%.
     const TARGET_SNAPSHOT_PX_PER_PT: f64 = 3.;
-    /// Hard cap on snapshot pixel dimension to keep rasterization fast and bounded.
-    const MAX_SNAPSHOT_PX: f64 = 4096.;
+    /// Hard per-axis cap on snapshot pixels (safe for all macOS GPU textures).
+    const MAX_SNAPSHOT_DIM_PX: f64 = 8192.;
+    /// Total pixel-area budget (~16 MP) to keep rasterization fast and memory bounded
+    /// while giving wide flowcharts up to 8,192 px of crisp horizontal resolution.
+    const MAX_SNAPSHOT_PIXELS: f64 = 16_000_000.;
     const RENDER_TIMEOUT: Duration = Duration::from_secs(12);
 
     /// Compute the `WKSnapshotConfiguration.snapshotWidth` (in points) so the
     /// captured bitmap reaches `TARGET_SNAPSHOT_PX_PER_PT` when possible and
-    /// never exceeds `MAX_SNAPSHOT_PX` on either axis, even on Retina displays.
+    /// respects both `MAX_SNAPSHOT_DIM_PX` and `MAX_SNAPSHOT_PIXELS` on every display.
     pub(super) fn snapshot_width_points(width: f64, height: f64, backing: f64) -> f64 {
         let backing = if backing.is_finite() && backing >= 1. { backing } else { 1. };
-        let max_dim = width.max(height).max(1.);
-        let desired_px_per_pt = TARGET_SNAPSHOT_PX_PER_PT.min(MAX_SNAPSHOT_PX / max_dim);
+        let w = width.max(1.);
+        let h = height.max(1.);
+        let dim_cap = MAX_SNAPSHOT_DIM_PX / w.max(h);
+        let area_cap = (MAX_SNAPSHOT_PIXELS / (w * h)).sqrt();
+        let desired_px_per_pt = TARGET_SNAPSHOT_PX_PER_PT.min(dim_cap).min(area_cap);
         width * (desired_px_per_pt / backing)
     }
 
@@ -508,22 +514,27 @@ mod tests {
     use super::macos::snapshot_width_points;
 
     #[test]
-    fn snapshot_width_respects_4096px_cap_on_retina_and_upscales_smaller_diagrams() {
-        // Wide 2400pt diagram on a 2x Retina display must cap at 4096px (2048pt * 2x).
-        let w = snapshot_width_points(2400., 400., 2.);
-        assert!((w * 2. - 4096.).abs() < 0.5, "got {} px", w * 2.);
+    fn snapshot_width_respects_pixel_and_dimension_caps_on_retina_and_1x() {
+        // Typical wide 2400x600 diagram on 2x Retina gets full 3x sharpness (7200x1800 = 12.96 MP).
+        let w = snapshot_width_points(2400., 600., 2.);
+        let w_px = w * 2.;
+        let h_px = w_px * (600. / 2400.);
+        assert!((w_px - 7200.).abs() < 1., "got {w_px} px");
+        assert!(w_px * h_px <= 16_000_001.);
 
-        // Smaller 800x400 diagram on a 2x display captures at 3x (2400px wide).
-        let w = snapshot_width_points(800., 400., 2.);
-        assert!((w * 2. - 2400.).abs() < 0.5, "got {} px", w * 2.);
+        // Ultra-wide 4096x640 capture on 2x Retina caps at 8192px wide (~10.5 MP),
+        // keeping 6000pt flowcharts sharp instead of stretching a 4096px bitmap.
+        let w = snapshot_width_points(4096., 640., 2.);
+        assert!((w * 2. - 8192.).abs() < 1., "got {} px", w * 2.);
 
-        // Offscreen 1x display still upscales 800x400 to 3x (2400px wide).
-        let w = snapshot_width_points(800., 400., 1.);
-        assert!((w - 2400.).abs() < 0.5, "got {w} px");
+        // Smaller 800x400 diagram on 2x or 1x captures at 3x (2400px wide).
+        assert!((snapshot_width_points(800., 400., 2.) * 2. - 2400.).abs() < 0.5);
+        assert!((snapshot_width_points(800., 400., 1.) - 2400.).abs() < 0.5);
 
-        // Tall 1000x2000 diagram on a 2x display caps the tall axis at 4096px.
-        let w = snapshot_width_points(1000., 2000., 2.);
-        let h_px = (w / 1000.) * 2000. * 2.;
-        assert!(h_px <= 4096.5, "height exceeded cap: {h_px}");
+        // Giant 4000x4000 square diagram stays within the 16 MP area budget (4000x4000 px).
+        let w = snapshot_width_points(4000., 4000., 2.);
+        let px = w * 2.;
+        assert!((px - 4000.).abs() < 1., "got {px} px");
+        assert!(px * px <= 16_000_001.);
     }
 }

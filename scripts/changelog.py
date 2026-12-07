@@ -24,15 +24,22 @@ SECTION_HEADERS: Dict[str, str] = {f"### {name}": name for name in SECTIONS}
 
 UNRELEASED_HEADING = "## Unreleased"
 # Strict SemVer 2.0.0 (MAJOR.MINOR.PATCH with optional -prerelease) compatible
-# with both Cargo.toml and .github/workflows/release.yml.
+# with both Cargo.toml (u64 components) and .github/workflows/release.yml.
 _NUM_ID = r"(?:0|[1-9][0-9]*)"
 _PRE_ID = r"(?:0|[1-9][0-9]*|[0-9]*[A-Za-z][0-9A-Za-z]*)"
 VERSION_RE = re.compile(rf"^{_NUM_ID}\.{_NUM_ID}\.{_NUM_ID}(?:-{_PRE_ID}(?:\.{_PRE_ID})*)?\Z")
+U64_MAX = (1 << 64) - 1
 DATE_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}\Z")
 RELEASE_HEADING_RE = re.compile(r"^## \[([^\]]+)\](?:\s*-\s*.*)?\Z")
 FRAGMENT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\.md\Z")
-FENCE_RE = re.compile(r"^ {2,}(`{3,}|~{3,})")
-TOP_LEVEL_FENCE_RE = re.compile(r"^(`{3,}|~{3,})")
+# Inside a "- " list item (content offset 2), CommonMark allows 0-3 extra spaces
+# before a fenced code block; 6+ spaces starts an indented code block instead.
+FENCE_RE = re.compile(r"^ {2,5}(`{3,}|~{3,})")
+TOP_LEVEL_FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+UNRELEASED_BULLET_RE = re.compile(r"^[-*+][ \t]")
+INLINE_CODE_RE = re.compile(r"(`+)(?:(?!\1).)*?\1")
+RELATIVE_MD_LINK_RE = re.compile(r"\]\(\s*<?(\.{1,2}/[^)\s>]+)")
+RELATIVE_REF_LINK_RE = re.compile(r"^\s*\[[^\]]+\]:\s*<?(\.{1,2}/[^\s>]+)")
 CONTROL_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
 
 IGNORED_EXACT_NAMES = {"README.md", ".DS_Store"}
@@ -46,6 +53,58 @@ def sanitize_terminal_text(text: str) -> str:
         lambda match: f"\\x{ord(match.group(0)):02x}",
         text,
     )
+
+
+def _is_opening_fence(line: str, pattern: re.Pattern[str]) -> Tuple[str, int] | None:
+    match = pattern.match(line)
+    if not match:
+        return None
+    marker = match.group(1)
+    # In CommonMark, backtick fence info strings cannot contain backticks.
+    if marker[0] == "`" and "`" in line[match.end():]:
+        return None
+    return (marker[0], len(marker))
+
+
+def _is_closing_fence(line: str, pattern: re.Pattern[str], active: Tuple[str, int]) -> bool:
+    match = pattern.match(line)
+    if not match:
+        return False
+    marker = match.group(1)
+    return (
+        marker[0] == active[0]
+        and len(marker) >= active[1]
+        and line[match.end():].strip() == ""
+    )
+
+
+def _iter_lines_with_fence_state(lines: Sequence[str]) -> List[Tuple[int, str, bool]]:
+    """Annotate each line with whether it lies inside a CommonMark fenced code block."""
+    annotated: List[Tuple[int, str, bool]] = []
+    active_fence: Tuple[str, int] | None = None
+    for idx, line in enumerate(lines):
+        if active_fence is not None:
+            annotated.append((idx, line, True))
+            if _is_closing_fence(line, TOP_LEVEL_FENCE_RE, active_fence):
+                active_fence = None
+            continue
+        opened = _is_opening_fence(line, TOP_LEVEL_FENCE_RE)
+        if opened is not None:
+            active_fence = opened
+            annotated.append((idx, line, True))
+            continue
+        annotated.append((idx, line, False))
+    return annotated
+
+
+def _find_relative_links(line: str) -> List[str]:
+    """Return any ./ or ../ Markdown link destinations on `line` outside inline code."""
+    without_code = INLINE_CODE_RE.sub("", line)
+    matches = RELATIVE_MD_LINK_RE.findall(without_code)
+    ref_match = RELATIVE_REF_LINK_RE.match(without_code)
+    if ref_match:
+        matches.append(ref_match.group(1))
+    return matches
 
 
 class ChangelogError(Exception):
@@ -95,6 +154,11 @@ def find_fragments(fragments_dir: Path) -> Tuple[List[Path], List[str]]:
             errors.append(
                 f"changelog.d/{safe_name}/: subdirectories are not allowed; "
                 "place .md fragment files directly in changelog.d/"
+            )
+            continue
+        if not entry.is_file():
+            errors.append(
+                f"changelog.d/{safe_name}: only regular files are allowed in changelog.d/"
             )
             continue
         if lower in RESERVED_LOWER_NAMES:
@@ -154,7 +218,6 @@ def parse_fragment(path: Path, display_path: str) -> Tuple[Dict[str, List[str]],
         # Track fenced code blocks indented inside a bullet so `### ` lines
         # inside code examples are not misinterpreted as section headings.
         if current_bullet is not None:
-            fence_match = FENCE_RE.match(line)
             if active_fence is not None:
                 if stripped == "":
                     current_bullet.append("")
@@ -165,18 +228,13 @@ def parse_fragment(path: Path, display_path: str) -> Tuple[Dict[str, List[str]],
                         "indented by at least two spaces"
                     )
                     continue
-                if (
-                    fence_match
-                    and fence_match.group(1)[0] == active_fence[0]
-                    and len(fence_match.group(1)) >= active_fence[1]
-                    and line[fence_match.end():].strip() == ""
-                ):
+                if _is_closing_fence(line, FENCE_RE, active_fence):
                     active_fence = None
                 current_bullet.append(line)
                 continue
-            elif fence_match:
-                marker = fence_match.group(1)
-                active_fence = (marker[0], len(marker))
+            opened = _is_opening_fence(line, FENCE_RE)
+            if opened is not None:
+                active_fence = opened
                 current_bullet.append(line)
                 continue
 
@@ -219,6 +277,11 @@ def parse_fragment(path: Path, display_path: str) -> Tuple[Dict[str, List[str]],
                 errors.append(f"{display_path}:{lineno}: empty bullet item")
                 current_bullet = None
             else:
+                for rel_link in _find_relative_links(line):
+                    errors.append(
+                        f"{display_path}:{lineno}: relative link '{rel_link}' breaks when folded "
+                        "into CHANGELOG.md; use a repository-root-relative path or a full URL"
+                    )
                 current_bullet = [line]
             continue
 
@@ -229,6 +292,12 @@ def parse_fragment(path: Path, display_path: str) -> Tuple[Dict[str, List[str]],
             continue
 
         if line.startswith("  ") and current_bullet is not None:
+            if not line.startswith("      "):
+                for rel_link in _find_relative_links(line):
+                    errors.append(
+                        f"{display_path}:{lineno}: relative link '{rel_link}' breaks when folded "
+                        "into CHANGELOG.md; use a repository-root-relative path or a full URL"
+                    )
             current_bullet.append(line)
             continue
 
@@ -279,10 +348,11 @@ def validate_changelog_md(changelog_path: Path) -> Tuple[str, List[str]]:
 
     normalized = content.replace("\r\n", "\n").replace("\r", "\n")
     lines = normalized.split("\n")
+    annotated = _iter_lines_with_fence_state(lines)
 
     unreleased_idx: int | None = None
-    for idx, line in enumerate(lines):
-        if line.rstrip() == UNRELEASED_HEADING:
+    for idx, line, in_fence in annotated:
+        if not in_fence and line.rstrip() == UNRELEASED_HEADING:
             unreleased_idx = idx
             break
 
@@ -290,10 +360,11 @@ def validate_changelog_md(changelog_path: Path) -> Tuple[str, List[str]]:
         return normalized, [f"{changelog_path.name}: missing '{UNRELEASED_HEADING}' heading"]
 
     errors: List[str] = []
-    for idx in range(unreleased_idx + 1, len(lines)):
-        line = lines[idx]
-        if line.startswith("## "):
+    for idx, line, in_fence in annotated[unreleased_idx + 1:]:
+        if not in_fence and line.startswith("## "):
             break
+        if in_fence:
+            continue
         lineno = idx + 1
         stripped = line.lstrip()
         if stripped.startswith("#"):
@@ -302,7 +373,7 @@ def validate_changelog_md(changelog_path: Path) -> Tuple[str, List[str]]:
                 f"'{sanitize_terminal_text(line.strip())}' under '{UNRELEASED_HEADING}'; "
                 "add unreleased entries as a new file in changelog.d/ instead"
             )
-        elif stripped.startswith(("- ", "* ", "+ ")):
+        elif UNRELEASED_BULLET_RE.match(stripped):
             errors.append(
                 f"{changelog_path.name}:{lineno}: unexpected bullet under '{UNRELEASED_HEADING}'; "
                 "add unreleased entries as a new file in changelog.d/ instead"
@@ -352,39 +423,26 @@ def render_sections(merged: Dict[str, List[str]]) -> str:
 def insert_release_section(changelog_text: str, version: str, release_date: str, rendered_sections: str) -> str:
     """Insert `## [VERSION] - YYYY-MM-DD` immediately before the first release heading."""
     lines = changelog_text.split("\n")
+    annotated = _iter_lines_with_fence_state(lines)
 
-    active_fence: Tuple[str, int] | None = None
-    for idx, line in enumerate(lines):
-        fence_match = TOP_LEVEL_FENCE_RE.match(line)
-        if active_fence is not None:
-            if (
-                fence_match
-                and fence_match.group(1)[0] == active_fence[0]
-                and len(fence_match.group(1)) >= active_fence[1]
-                and line[fence_match.end():].strip() == ""
-            ):
-                active_fence = None
+    for idx, line, in_fence in annotated:
+        if in_fence:
             continue
-        if fence_match:
-            marker = fence_match.group(1)
-            active_fence = (marker[0], len(marker))
-            continue
-
         match = RELEASE_HEADING_RE.match(line.rstrip())
         if match and match.group(1) == version:
             raise ChangelogError([f"CHANGELOG.md:{idx + 1}: release '## [{version}]' already exists"])
 
     unreleased_idx: int | None = None
-    for idx, line in enumerate(lines):
-        if line.rstrip() == UNRELEASED_HEADING:
+    for idx, line, in_fence in annotated:
+        if not in_fence and line.rstrip() == UNRELEASED_HEADING:
             unreleased_idx = idx
             break
     if unreleased_idx is None:
         raise ChangelogError([f"CHANGELOG.md: missing '{UNRELEASED_HEADING}' heading"])
 
     insert_idx: int | None = None
-    for idx in range(unreleased_idx + 1, len(lines)):
-        if lines[idx].startswith("## "):
+    for idx, line, in_fence in annotated[unreleased_idx + 1:]:
+        if not in_fence and line.startswith("## "):
             insert_idx = idx
             break
 
@@ -453,6 +511,11 @@ def cmd_release(root: Path, version: str, release_date: str | None, dry_run: boo
         raise ChangelogError([f"version '{version}' must not start with 'v' (use '{version[1:]}')"])
     if not VERSION_RE.match(version):
         raise ChangelogError([f"invalid version '{version}'; expected semver such as 0.41.0"])
+    core_parts = [int(part) for part in version.split("-", 1)[0].split(".")]
+    if any(part > U64_MAX for part in core_parts):
+        raise ChangelogError(
+            [f"invalid version '{version}'; major, minor, and patch numbers must fit in u64"]
+        )
 
     if release_date is None:
         release_date = datetime.date.today().isoformat()
@@ -487,8 +550,18 @@ def cmd_release(root: Path, version: str, release_date: str | None, dry_run: boo
     return 0
 
 
+class _SafeArgumentParser(argparse.ArgumentParser):
+    """ArgumentParser that escapes terminal control sequences in error diagnostics."""
+
+    def error(self, message: str) -> None:
+        self.print_usage(sys.stderr)
+        safe_prog = sanitize_terminal_text(self.prog)
+        safe_msg = sanitize_terminal_text(message)
+        self.exit(2, f"{safe_prog}: error: {safe_msg}\n")
+
+
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = _SafeArgumentParser(
         description="Validate, preview, and fold changelog.d/ fragments into CHANGELOG.md."
     )
     parser.add_argument(

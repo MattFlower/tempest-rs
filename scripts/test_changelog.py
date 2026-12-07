@@ -482,6 +482,92 @@ Unreleased entries live as individual files in [`changelog.d/`](changelog.d/) so
         self.assertEqual(code, 1)
         self.assertIn("invalid date", err)
 
+    def test_rejects_relative_markdown_links_in_fragments(self) -> None:
+        # Review 2 F1: ../ and ./ links from changelog.d/ break when folded into root CHANGELOG.md.
+        self.write_fragment("rel-link.md", "### Added\n\n- See [the README](../README.md).\n")
+        code, _, err = self.run_cli("check")
+        self.assertEqual(code, 1)
+        self.assertIn("relative link '../README.md'", err)
+        (self.root / "changelog.d" / "rel-link.md").unlink()
+
+        # Root-relative links, URLs, and inline code examples remain valid.
+        self.write_fragment(
+            "ok-links.md",
+            "### Added\n\n- See [README](README.md), [site](https://gotempest.net), and `[ex](../x)`.\n",
+        )
+        code, _, err = self.run_cli("check")
+        self.assertEqual(code, 0, err)
+
+    def test_rejects_u64_overflow_version(self) -> None:
+        # Review 2 F3: Cargo requires major/minor/patch to fit in u64.
+        frag = self.write_fragment("overflow.md", "### Added\n\n- Entry.\n")
+        code, _, err = self.run_cli("release", "18446744073709551616.0.0", "--date", "2026-12-08")
+        self.assertEqual(code, 1)
+        self.assertIn("must fit in u64", err)
+        self.assertTrue(frag.exists())
+
+    def test_allows_indented_code_block_with_fence_marker_inside_bullet(self) -> None:
+        # Review 2 F4: 6-space indented `~~~` inside a bullet is an indented code block, not a fence.
+        self.write_fragment(
+            "indented-code.md",
+            "### Added\n\n- Example marker:\n\n      ~~~\n",
+        )
+        code, _, err = self.run_cli("check")
+        self.assertEqual(code, 0, err)
+
+    def test_indented_fence_in_changelog_does_not_block_release_or_misplace_insertion(self) -> None:
+        # Review 2 F5 & F8: 0-3 space indented fences in CHANGELOG.md are tracked for both
+        # duplicate-version detection and release insertion.
+        (self.root / "CHANGELOG.md").write_text(
+            "# Changelog\n\n"
+            "## Unreleased\n\n"
+            "~~~markdown\n"
+            "## Example\n"
+            "~~~\n\n"
+            "## [0.40.0] - 2026-12-07\n\n"
+            "### Added\n\n"
+            "- Historical example:\n"
+            "  ~~~markdown\n"
+            "## [0.41.0]\n"
+            "  ~~~\n",
+            encoding="utf-8",
+        )
+        self.write_fragment("real.md", "### Added\n\n- Real 0.41.0 change.\n")
+        code, _, err = self.run_cli("release", "0.41.0", "--date", "2026-12-08")
+        self.assertEqual(code, 0, err)
+        updated = (self.root / "CHANGELOG.md").read_text(encoding="utf-8")
+        # Inserted AFTER the closing ~~~ of Unreleased, right before ## [0.40.0].
+        self.assertIn("~~~\n\n## [0.41.0] - 2026-12-08\n\n### Added\n\n- Real 0.41.0 change.\n\n## [0.40.0]", updated)
+
+    def test_rejects_fifo_named_pipe_without_blocking(self) -> None:
+        # Review 2 F6: FIFOs in changelog.d/ must be rejected without opening/blocking.
+        fifo = self.root / "changelog.d" / "pending.md"
+        os.mkfifo(fifo)
+        code, _, err = self.run_cli("check")
+        self.assertEqual(code, 1)
+        self.assertIn("only regular files are allowed", err)
+
+    def test_rejects_tab_separated_bullet_under_unreleased(self) -> None:
+        # Review 2 F7: `-\t` list items under ## Unreleased must be rejected.
+        (self.root / "CHANGELOG.md").write_text(
+            "# Changelog\n\n## Unreleased\n\n-\tFixed terminal resizing.\n\n## [0.40.0] - 2026-12-07\n",
+            encoding="utf-8",
+        )
+        code, _, err = self.run_cli("check")
+        self.assertEqual(code, 1)
+        self.assertIn("unexpected bullet under '## Unreleased'", err)
+
+    def test_sanitizes_control_sequences_in_unknown_cli_options(self) -> None:
+        # Review 2 F9: argparse errors must escape terminal control sequences.
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            with self.assertRaises(SystemExit) as cm:
+                changelog.main(["check", "--unknown=\x1b[31mexample"])
+        self.assertEqual(cm.exception.code, 2)
+        self.assertIn("\\x1b[31mexample", stderr.getvalue())
+        self.assertNotIn("\x1b", stderr.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

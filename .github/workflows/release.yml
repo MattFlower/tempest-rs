@@ -460,7 +460,7 @@ jobs:
             /^## \[/ { if (found) exit }
             found
           ' CHANGELOG.md > release_notes.md
-          if [ ! -s release_notes.md ]; then
+          if ! grep -q '[^[:space:]]' release_notes.md; then
             echo "ERROR: CHANGELOG.md has no release notes for version $VERSION" >&2
             exit 1
           fi

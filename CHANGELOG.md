@@ -32,6 +32,7 @@ here. `PORTING.md` has the full account of what was carried over and how.
 
 ### Fixed
 
+- **Pull request discovery and Auto-fix now run continuously in the background.** Before, Tempest only noticed pull requests opened by an agent or on a worktree's branch while that worktree was selected with the Session panel open, so new pull requests in unfocused worktrees (or when the Session panel was closed) were not detected or watched until you switched to that session. Tempest now checks all worktrees' agent transcripts and repository branches in the background, applies your **Settings → Agents → New pull requests** defaults (such as **Auto-fix**, **Merge when ready**, and **Auto-archive on merge or close**) immediately without waiting for focus, fetches review feedback right away when Auto-fix turns on automatically, resolves running agents even in worktrees you have not clicked yet, and checks watched pull requests in the background every 30 seconds instead of every two minutes.
 - Antigravity tabs now stay marked as working while background tasks, workflows, or subagents are still running after the main session yields to wait for them, and child subagent hook events no longer overwrite the main session or prematurely mark the tab done. Before, an Antigravity tab could switch to done and trigger completion notifications while its subprocesses were still working.
 
 ### Changed

@@ -6,10 +6,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use gpui_kit::component::input::InputState;
+use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, Context, Entity, SharedString, Window, div, px};
+use gpui_kit::{AnyElement, Context, Entity, SharedString, Task, WeakEntity, Window, div, px};
 use tempest_core::config::RepoSettings;
-use tempest_core::scripts::{self, Launch};
+use tempest_core::scripts::{self, BuildFiles, Launch};
+use tempest_core::worktree::SourceRepo;
+use tempest_term::hosted::{OpenSpec, SessionHost};
+
+use crate::host_fs::HostFs;
 use tempest_core::usage;
 use tempest_term::{SpawnOptions, TermSize, Terminal};
 
@@ -23,6 +28,16 @@ use crate::theme;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::{Icon, Sizable};
+
+/// What herdr-core's `kind` label says of a script's terminal on another
+/// machine. Such a terminal belongs to its Run pane tab, never to a pane:
+/// it is not adopted as a stray, and one left from an earlier run of the
+/// app is ended.
+pub(crate) const RUN_KIND: &str = "run";
+
+/// Why a script cannot be run on another machine.
+const NO_CORE: &str =
+    "A script on another machine needs herdr-core (hc), which is not running here.";
 
 /// The height of the Run pane until its top edge is dragged: tempest2's default.
 const HEIGHT: f32 = 280.;
@@ -54,8 +69,28 @@ pub(super) struct RunPane {
 
 /// The scripts a worktree offers: the repository's own, then those its
 /// build files declare, less any the repository has turned off or hidden.
-/// Reads the build files: call it off the main thread.
-pub(super) fn gather_scripts(settings: &RepoSettings, dir: &std::path::Path) -> Vec<ScriptChoice> {
+/// Reads the build files, here or over herdr-core for a folder on another
+/// machine: call it off the main thread.
+pub(super) fn gather_scripts(
+    settings: &RepoSettings,
+    root: &str,
+    host: Option<&SessionHost>,
+) -> Vec<ScriptChoice> {
+    let files = match tempest_core::hosts::parse_host_path(root) {
+        // Without herdr-core, or out of reach: the repository's own only.
+        Some((machine, there)) => host
+            .and_then(|host| HostFs::new(host.client().clone(), machine).build_files(there).ok())
+            .unwrap_or_default(),
+        None => BuildFiles::read_local(std::path::Path::new(root)),
+    };
+    gather_scripts_from(settings, &files)
+}
+
+/// [`gather_scripts`], from build files already read.
+pub(super) fn gather_scripts_from(
+    settings: &RepoSettings,
+    files: &BuildFiles,
+) -> Vec<ScriptChoice> {
     let mut choices: Vec<ScriptChoice> = settings
         .custom_scripts
         .iter()
@@ -82,7 +117,7 @@ pub(super) fn gather_scripts(settings: &RepoSettings, dir: &std::path::Path) -> 
             offered(
                 settings.disable_package_scripts,
                 &settings.hidden_package_scripts,
-                scripts::package_scripts(dir),
+                scripts::package_scripts_in(files),
             ),
         ),
         (
@@ -90,7 +125,7 @@ pub(super) fn gather_scripts(settings: &RepoSettings, dir: &std::path::Path) -> 
             offered(
                 settings.disable_maven_scripts,
                 &settings.hidden_maven_scripts,
-                scripts::maven_scripts(dir),
+                scripts::maven_scripts_in(files),
             ),
         ),
         (
@@ -98,7 +133,7 @@ pub(super) fn gather_scripts(settings: &RepoSettings, dir: &std::path::Path) -> 
             offered(
                 settings.disable_gradle_scripts,
                 &settings.hidden_gradle_scripts,
-                scripts::gradle_scripts(dir),
+                scripts::gradle_scripts_in(files),
             ),
         ),
     ];
@@ -114,9 +149,77 @@ pub(super) fn gather_scripts(settings: &RepoSettings, dir: &std::path::Path) -> 
     choices
 }
 
+/// The toolbar's Run menu: a worktree's scripts, by where they are
+/// declared, then Manage Scripts… for the repository whose settings they
+/// come from, when there is one.
+pub(super) fn scripts_button(
+    id: &'static str,
+    scripts: Arc<Vec<ScriptChoice>>,
+    view: &WeakEntity<AppView>,
+    path: &str,
+    repo: Option<SourceRepo>,
+) -> impl IntoElement {
+    let (scripts_view, scripts_path, refresh_view) = (view.clone(), path.to_owned(), view.clone());
+    Button::new(id)
+        .ghost()
+        .xsmall()
+        .icon(Icon::new(IconName::Play).text_color(theme::green()))
+        .label("Run")
+        .dropdown_caret(true)
+        .dropdown_menu(move |mut menu, _, _| {
+            let mut source = None;
+            for script in scripts.iter() {
+                if source.is_some_and(|last| last != script.source) {
+                    menu = menu.separator();
+                }
+                source = Some(script.source);
+                let (view, path, script) =
+                    (scripts_view.clone(), scripts_path.clone(), script.clone());
+                menu = menu.item(PopupMenuItem::new(script.name.clone()).on_click(
+                    move |_, window, cx| {
+                        let (view, path, script) = (view.clone(), path.clone(), script.clone());
+                        window.defer(cx, move |window, cx| {
+                            let _ = view
+                                .update(cx, |this, cx| this.run_script(path, script, window, cx));
+                        });
+                    },
+                ));
+            }
+            let Some(repo) = repo.clone() else {
+                return menu;
+            };
+            if !scripts.is_empty() {
+                menu = menu.separator();
+            }
+            let view = scripts_view.clone();
+            menu.item(PopupMenuItem::new("Manage Scripts…").on_click(move |_, window, cx| {
+                let (view, repo) = (view.clone(), repo.clone());
+                window.defer(cx, move |window, cx| {
+                    let _ = view.update(cx, |this, cx| this.open_manage_scripts(repo, window, cx));
+                });
+            }))
+        })
+        // Build files change: look again whenever the menu opens.
+        .on_open_change(move |open, _, cx| {
+            if *open {
+                let _ = refresh_view.update(cx, |this, cx| this.refresh_scripts(cx));
+            }
+        })
+}
+
 impl AppCore {
     /// A worktree's repository settings, as they stand.
     pub(super) fn worktree_repo_settings(&self, worktree_path: &str) -> RepoSettings {
+        // A folder on a host has the settings of the repository here that
+        // it is the same project as, when it is linked to one.
+        if tempest_core::hosts::is_host_path(worktree_path) {
+            return self
+                .host_folders
+                .repo_of(worktree_path)
+                .and_then(|repo| repo.local_repo.as_ref())
+                .and_then(|local| self.repo_settings.get(local).cloned())
+                .unwrap_or_default();
+        }
         self.worktrees
             .values()
             .flatten()
@@ -128,19 +231,16 @@ impl AppCore {
     /// Find the scripts of a worktree again, for the toolbar's menu. One search
     /// at a time for each worktree.
     pub(super) fn refresh_scripts_for(&mut self, root: String, cx: &mut Context<Self>) {
-        // A folder on another machine has no build files here.
-        if tempest_core::hosts::is_host_path(&root) {
-            return;
-        }
         if !self.scripts_loading.insert(root.clone()) {
             return;
         }
         let settings = self.worktree_repo_settings(&root);
+        let host = self.host.clone();
         cx.spawn(async move |this, cx| {
-            let dir = PathBuf::from(&root);
+            let at = root.clone();
             let choices = cx
                 .background_executor()
-                .spawn(async move { gather_scripts(&settings, &dir) })
+                .spawn(async move { gather_scripts(&settings, &at, host.as_ref()) })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.scripts_loading.remove(&root);
@@ -176,6 +276,8 @@ impl AppCore {
             .remove(worktree)
             .map(|pane| pane.tabs.into_iter().map(|tab| tab.terminal_id).collect())
             .unwrap_or_default();
+        let ending = closed.iter().map(|id| (worktree.to_owned(), id.clone())).collect();
+        self.end_host_runs(ending, cx).detach();
         self.scripts.remove(worktree);
         self.forget_terminals(&closed, cx);
     }
@@ -280,6 +382,9 @@ impl AppCore {
         parameters: BTreeMap<String, String>,
         cx: &mut Context<Self>,
     ) -> Option<String> {
+        if tempest_core::hosts::is_host_path(&worktree_path) {
+            return self.start_host_script(worktree_path, choice, parameters, cx);
+        }
         let worktree =
             self.worktrees.values().flatten().find(|w| w.path == worktree_path).cloned()?;
         self.run_counter += 1;
@@ -337,7 +442,11 @@ impl AppCore {
                 };
                 let terminal_id = format!("run-{}", uuid::Uuid::new_v4());
                 // A script that cannot start says so in its tab.
-                let view = this.spawn_run_terminal(&worktree.path, &id, &terminal_id, &launch, cx);
+                let Some(view) =
+                    this.spawn_run_terminal(&worktree.path, &id, &terminal_id, &launch, cx)
+                else {
+                    return;
+                };
                 let pane = this.run_panes.entry(worktree.path.clone()).or_default();
                 pane.tabs.push(RunTab {
                     id: id.clone(),
@@ -355,6 +464,133 @@ impl AppCore {
         })
         .detach();
         Some(tab_id)
+    }
+
+    /// [`Self::start_script`] for a folder on another machine: the script
+    /// runs there, in a terminal herdr-core keeps on that machine, started
+    /// through the user's login shell there.
+    fn start_host_script(
+        &mut self,
+        worktree_path: String,
+        choice: ScriptChoice,
+        parameters: BTreeMap<String, String>,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let (machine, there) = tempest_core::hosts::parse_host_path(&worktree_path)
+            .map(|(machine, there)| (machine.to_owned(), there.to_owned()))?;
+        let name = self.host_folders.find(&worktree_path)?.name.clone();
+        self.run_counter += 1;
+        let id = format!("run-{}", self.run_counter);
+        let tab_id = id.clone();
+        let Some(host) = self.host.clone() else {
+            let message = NO_CORE.to_owned();
+            self.notify_test_run_failed(&id, &message, cx);
+            self.notice = Some(message);
+            cx.notify();
+            return Some(tab_id);
+        };
+        let launch_gen = self.run_generation(&worktree_path);
+        cx.spawn(async move |this, cx| {
+            // Asked of the machine, off the main thread.
+            let (remote, folder) = (machine.clone(), there.clone());
+            let remotes = cx
+                .background_executor()
+                .spawn(
+                    async move { HostFs::new(host.client().clone(), remote).remote_repos(&folder) },
+                )
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.cancelled_runs.remove(&id) {
+                    return;
+                }
+                let still_exists = this.run_generation(&worktree_path) == launch_gen
+                    && this.host_folders.find(&worktree_path).is_some();
+                if !still_exists {
+                    let message = format!("{name} is no longer one of the folders");
+                    this.notify_test_run_failed(&id, &message, cx);
+                    this.notice = Some(message);
+                    return cx.notify();
+                }
+                let launch = scripts::host_launch(
+                    &there,
+                    &name,
+                    &remotes,
+                    choice.script.as_deref(),
+                    choice.script_path.as_deref(),
+                    &parameters,
+                    &tempest_core::config::home_dir(),
+                );
+                let Some(launch) = launch else {
+                    let message = format!("{} has nothing to run", choice.name);
+                    this.notify_test_run_failed(&id, &message, cx);
+                    this.notice = Some(message);
+                    return cx.notify();
+                };
+                let terminal_id = format!("run-{}", uuid::Uuid::new_v4());
+                let Some(view) =
+                    this.spawn_run_terminal(&worktree_path, &id, &terminal_id, &launch, cx)
+                else {
+                    let message = NO_CORE.to_owned();
+                    this.notify_test_run_failed(&id, &message, cx);
+                    this.notice = Some(message);
+                    return cx.notify();
+                };
+                let pane = this.run_panes.entry(worktree_path.clone()).or_default();
+                pane.tabs.push(RunTab {
+                    id: id.clone(),
+                    terminal_id,
+                    label: choice.name,
+                    launch,
+                    view,
+                });
+                pane.active = Some(id.clone());
+                pane.visible = true;
+                this.notify_test_run_started(&worktree_path, &id, cx);
+                this.save_layout(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+        Some(tab_id)
+    }
+
+    /// End a script that runs on another machine: its terminal there is
+    /// herdr-core's, and goes on when its view is dropped. Off the main
+    /// thread; nothing to do for a script here, which ends with its view.
+    pub(super) fn end_host_runs(
+        &self,
+        runs: Vec<(String, String)>,
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
+        let Some(host) = self.host.clone() else {
+            return Task::ready(());
+        };
+        let runs: Vec<(String, String, String)> = runs
+            .into_iter()
+            .filter_map(|(worktree, terminal_id)| {
+                let (machine, _) = tempest_core::hosts::parse_host_path(&worktree)?;
+                Some((machine.to_owned(), worktree.clone(), terminal_id))
+            })
+            .collect();
+        if runs.is_empty() {
+            return Task::ready(());
+        }
+        cx.background_executor().spawn(async move {
+            for (machine, worktree, terminal_id) in runs {
+                let _ = host.close_on(&terminal_id, Some(&machine), Some(&worktree));
+            }
+        })
+    }
+
+    /// Every script running on another machine, as `(worktree, terminal_id)`.
+    pub(super) fn host_run_terminals(&self) -> Vec<(String, String)> {
+        self.run_panes
+            .iter()
+            .filter(|(path, _)| tempest_core::hosts::is_host_path(path))
+            .flat_map(|(path, pane)| {
+                pane.tabs.iter().map(move |tab| (path.clone(), tab.terminal_id.clone()))
+            })
+            .collect()
     }
 
     fn notify_test_run_started(&self, worktree: &str, tab_id: &str, cx: &mut Context<Self>) {
@@ -401,7 +637,7 @@ impl AppCore {
         terminal_id: &str,
         launch: &Launch,
         cx: &mut Context<Self>,
-    ) -> Entity<TerminalView> {
+    ) -> Option<Entity<TerminalView>> {
         #[cfg(test)]
         let command = if self.live || self.test_zdotdir.is_some() {
             launch.command.clone()
@@ -416,16 +652,54 @@ impl AppCore {
         if let Some(zdotdir) = &self.test_zdotdir {
             env.push(("ZDOTDIR".to_owned(), zdotdir.to_string_lossy().into_owned()));
         }
-        let options = SpawnOptions {
-            command,
-            env,
-            cwd: Some(PathBuf::from(&launch.cwd)),
-            ..Default::default()
+        let size = TermSize::new(120, 14);
+        let view = if let Some((machine, _)) = tempest_core::hosts::parse_host_path(worktree) {
+            // On another machine, in a terminal herdr-core keeps there: the
+            // launch is already for that machine, as is.
+            let host = self.host.clone()?;
+            let mut env = launch.env.clone();
+            for (key, value) in [
+                ("TERM", "xterm-256color"),
+                ("COLORTERM", "truecolor"),
+                ("TERM_PROGRAM", "tempest"),
+                ("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION")),
+            ] {
+                env.entry(key.to_owned()).or_insert_with(|| value.to_owned());
+            }
+            if let Some(socket) = crate::host_fs::agent_socket(machine) {
+                env.insert(tempest_core::port_forward::agent::SSH_AUTH_SOCK.to_owned(), socket);
+            }
+            let spec = OpenSpec {
+                terminal_id: terminal_id.to_owned(),
+                command: launch.command.clone(),
+                cwd: Some(launch.cwd.clone()),
+                env,
+                worktree: worktree.to_owned(),
+                kind: RUN_KIND.to_owned(),
+                labels: BTreeMap::new(),
+                machine: Some(machine.to_owned()),
+                restored: None,
+                attach_only: false,
+                expected_machine_id: None,
+                expected_machine_target: None,
+                launch_guard: None,
+                pre_launch_lock: None,
+            };
+            let (terminal, events) = host.open(spec, size);
+            let machine = machine.to_owned();
+            cx.new(|cx| TerminalView::new(terminal, events, cx).with_machine(Some(machine)))
+        } else {
+            let options = SpawnOptions {
+                command,
+                env,
+                cwd: Some(PathBuf::from(&launch.cwd)),
+                ..Default::default()
+            };
+            // Started off this thread; a tab closed by then starts nothing.
+            let (terminal, events, pending) = Terminal::spawn_deferred(options, size);
+            cx.background_executor().spawn(async move { pending.start() }).detach();
+            cx.new(|cx| TerminalView::new(terminal, events, cx))
         };
-        // Started off this thread; a tab closed by then starts nothing.
-        let (terminal, events, pending) = Terminal::spawn_deferred(options, TermSize::new(120, 14));
-        cx.background_executor().spawn(async move { pending.start() }).detach();
-        let view = cx.new(|cx| TerminalView::new(terminal, events, cx));
         let (worktree, tab_id, terminal_id) =
             (worktree.to_owned(), tab_id.to_owned(), terminal_id.to_owned());
         cx.subscribe(&view, move |this, view, event: &TerminalViewEvent, cx| {
@@ -458,7 +732,7 @@ impl AppCore {
             }
         })
         .detach();
-        view
+        Some(view)
     }
 
     pub(super) fn run_tab(&self, worktree: &str, tab_id: &str) -> Option<&RunTab> {
@@ -480,20 +754,35 @@ impl AppCore {
         if pane.active.as_deref() == Some(tab_id) {
             pane.active = pane.tabs.last().map(|tab| tab.id.clone());
         }
+        let ending = closed.iter().map(|id| (worktree.to_owned(), id.clone())).collect();
+        self.end_host_runs(ending, cx).detach();
         self.forget_terminals(&closed, cx);
         cx.notify();
     }
 
     /// End a tab's script, leaving what it printed.
     pub(super) fn stop_run_tab(&mut self, worktree: &str, tab_id: &str, cx: &mut Context<Self>) {
-        if let Some(tab) = self.run_tab(worktree, tab_id) {
+        let Some(tab) = self.run_tab(worktree, tab_id) else {
+            return;
+        };
+        if tempest_core::hosts::is_host_path(worktree) {
+            // Its view stays attached, to show what it printed and how it ended.
+            let ending = vec![(worktree.to_owned(), tab.terminal_id.clone())];
+            self.end_host_runs(ending, cx).detach();
+        } else {
             tab.view.read(cx).terminal().kill();
         }
     }
 
     /// Run a tab's script again, from the start.
     pub(super) fn restart_run_tab(&mut self, worktree: &str, tab_id: &str, cx: &mut Context<Self>) {
-        if !self.worktrees.values().flatten().any(|w| w.path == worktree) {
+        let on_host = tempest_core::hosts::is_host_path(worktree);
+        let exists = if on_host {
+            self.host_folders.find(worktree).is_some()
+        } else {
+            self.worktrees.values().flatten().any(|w| w.path == worktree)
+        };
+        if !exists {
             self.notice = Some("Worktree is no longer available".to_owned());
             cx.notify();
             return;
@@ -503,13 +792,54 @@ impl AppCore {
         else {
             return;
         };
+        if on_host && self.host.is_none() {
+            self.notice = Some(NO_CORE.to_owned());
+            cx.notify();
+            return;
+        }
         // The old run is asked to end before the new one starts, so that
         // a port or a lock it holds has the best chance of being free.
         if let Some(tab) = self.run_tab(worktree, tab_id) {
             tab.view.read(cx).terminal().kill();
         }
+        if on_host {
+            // There, ending it is a call to the machine: the new run waits
+            // for it.
+            let ended =
+                self.end_host_runs(vec![(worktree.to_owned(), old_terminal_id.clone())], cx);
+            let (worktree, tab_id) = (worktree.to_owned(), tab_id.to_owned());
+            cx.spawn(async move |this, cx| {
+                ended.await;
+                let _ = this.update(cx, |this, cx| {
+                    this.replace_run(&worktree, &tab_id, &old_terminal_id, &launch, cx)
+                });
+            })
+            .detach();
+        } else {
+            self.replace_run(worktree, tab_id, &old_terminal_id, &launch, cx);
+        }
+    }
+
+    /// Give a Run pane tab a new run of `launch`, in place of the one whose
+    /// terminal is `old_terminal_id` (when the tab still has that one).
+    fn replace_run(
+        &mut self,
+        worktree: &str,
+        tab_id: &str,
+        old_terminal_id: &str,
+        launch: &Launch,
+        cx: &mut Context<Self>,
+    ) {
+        let current =
+            self.run_tab(worktree, tab_id).is_some_and(|tab| tab.terminal_id == old_terminal_id);
+        if !current {
+            return;
+        }
         let terminal_id = format!("run-{}", uuid::Uuid::new_v4());
-        let view = self.spawn_run_terminal(worktree, tab_id, &terminal_id, &launch, cx);
+        let Some(view) = self.spawn_run_terminal(worktree, tab_id, &terminal_id, launch, cx) else {
+            self.notice = Some(NO_CORE.to_owned());
+            return cx.notify();
+        };
         let tab = self
             .run_panes
             .get_mut(worktree)
@@ -519,7 +849,7 @@ impl AppCore {
             tab.terminal_id = terminal_id;
             tab.view = view;
         }
-        self.forget_terminals(&[old_terminal_id], cx);
+        self.forget_terminals(&[old_terminal_id.to_owned()], cx);
         cx.notify();
     }
 
@@ -744,6 +1074,7 @@ impl AppView {
             return;
         };
         let settings = self.core.read(cx).worktree_repo_settings(&root);
+        let host = self.core.read(cx).host.clone();
         let list = FileList {
             root: root.clone(),
             editor: None,
@@ -755,10 +1086,10 @@ impl AppView {
         self.palette = None;
         self.open_palette(Some(list), window, cx);
         cx.spawn_in(window, async move |this, cx| {
-            let dir = PathBuf::from(&root);
+            let at = root.clone();
             let choices = cx
                 .background_executor()
-                .spawn(async move { gather_scripts(&settings, &dir) })
+                .spawn(async move { gather_scripts(&settings, &at, host.as_ref()) })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 // For smoke runs: TEMPEST_RUN_SCRIPT=name runs that script
@@ -1055,6 +1386,196 @@ mod tests {
             view.read_with(cx, |app, cx| app.core.read(cx).run_pane_visible(&worktree))
                 && output(&view, &worktree, cx).contains("ran the /")
         });
+    }
+
+    #[gpui_kit::test]
+    fn scripts_of_a_folder_on_a_host_are_found_and_run_there(cx: &mut TestAppContext) {
+        use crate::host_fs::test_support::ScratchHost;
+        use tempest_core::config::{CustomScript, RepoSettings};
+        use tempest_term::hosted::SessionHost;
+
+        let Some(host) = ScratchHost::start_with_isolated_home("run") else {
+            eprintln!("skipped: hc is not installed");
+            return;
+        };
+        // A folder standing in for one on the host, with a package.json
+        // that yarn runs, and a repository there linked to the one here.
+        let far = tempfile::tempdir().unwrap();
+        let far_dir = far.path().canonicalize().unwrap();
+        let there = far_dir.to_string_lossy().into_owned();
+        std::fs::write(far_dir.join("package.json"), r#"{ "scripts": { "dev": "vite" } }"#)
+            .unwrap();
+        std::fs::write(far_dir.join("yarn.lock"), "").unwrap();
+
+        let (_scratch, view, cx) = app_on_repo(cx);
+        let machines = host.client.machines().unwrap();
+        let worktree = view.update_in(cx, |app, window, cx| {
+            let worktree = app.core.update(cx, |core, _| {
+                core.host = Some(SessionHost::from_client(host.client.clone()));
+                core.machines = machines;
+                let local = core.repos[0].path.clone();
+                let worktree = core.host_folders.add(&host.machine, &there).unwrap();
+                core.host_folders.add_repo(tempest_core::hosts::HostRepo {
+                    machine: host.machine.clone(),
+                    path: there.clone(),
+                    name: "far".to_owned(),
+                    local_repo: Some(local.clone()),
+                    origin: None,
+                    managed: false,
+                });
+                core.host_folders.folders.last_mut().unwrap().repo = Some(there.clone());
+                core.repo_settings.insert(
+                    local,
+                    RepoSettings {
+                        custom_scripts: Some(vec![CustomScript {
+                            id: "1".to_owned(),
+                            name: "where".to_owned(),
+                            script: "printf '%s|%s|%s' \"$WORKTREE_NAME\" \"$PWD\" \"$WHO\" > ran.txt; echo ran-there; sleep 300".to_owned(),
+                            script_path: None,
+                            parameters: None,
+                            show_output: None,
+                            run_mode: None,
+                        }]),
+                        ..Default::default()
+                    },
+                );
+                worktree
+            });
+            app.select_worktree(&worktree, window, cx);
+            worktree
+        });
+
+        // Found by reading the folder there: the repository's own first.
+        eventually(cx, "the host folder's scripts are found", |cx| {
+            view.read_with(cx, |app, cx| app.core.read(cx).scripts.contains_key(&worktree))
+        });
+        let choices = view.read_with(cx, |app, cx| app.core.read(cx).scripts[&worktree].clone());
+        let found: Vec<(&str, &str, Option<&str>)> = choices
+            .iter()
+            .map(|choice| (choice.source, choice.name.as_str(), choice.script.as_deref()))
+            .collect();
+        assert_eq!(found[1], ("package.json", "dev", Some("yarn run dev")));
+        assert_eq!(found.len(), 2);
+        let mut custom = choices[0].clone();
+        assert_eq!(custom.name, "where");
+
+        // Run there, in that folder, told about it, through herdr-core.
+        custom.parameters.clear();
+        let params = BTreeMap::from([("WHO".to_owned(), "tester".to_owned())]);
+        let tab = view
+            .update_in(cx, |app, _, cx| app.start_script(worktree.clone(), custom, params, cx))
+            .unwrap();
+        eventually(cx, "the script runs on the host", |cx| {
+            far_dir.join("ran.txt").exists() && output(&view, &worktree, cx).contains("ran-there")
+        });
+        let name = view.read_with(cx, |app, cx| {
+            app.core.read(cx).host_folders.find(&worktree).unwrap().name.clone()
+        });
+        assert_eq!(
+            std::fs::read_to_string(far_dir.join("ran.txt")).unwrap(),
+            format!("{name}|{there}|tester")
+        );
+        let ours = |kind: &str| {
+            host.client
+                .list_all(&BTreeMap::new())
+                .unwrap()
+                .into_iter()
+                .filter(|terminal| {
+                    terminal.is_live()
+                        && terminal.labels.get(tempest_hc::labels::KIND).map(String::as_str)
+                            == Some(kind)
+                })
+                .count()
+        };
+        assert_eq!(ours(RUN_KIND), 1, "a terminal on the host");
+        // It is the Run pane's, not a tab of the folder's panes.
+        cx.run_until_parked();
+        let run_terminal = view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            let terminal = core.run_panes[&worktree].tabs[0].terminal_id.clone();
+            let in_panes = core.trees.get(&worktree).is_some_and(|tree| {
+                tree.all_panes().iter().any(|pane| {
+                    pane.tabs.iter().any(|tab| tab.terminal_id.as_deref() == Some(&terminal))
+                })
+            });
+            assert!(!in_panes, "the script's terminal is not adopted as a tab");
+            terminal
+        });
+
+        // Stop ends it there and leaves what it printed.
+        view.update_in(cx, |app, _, cx| app.stop_run_tab(&worktree, &tab, cx));
+        eventually(cx, "the script has ended", |cx| {
+            ours(RUN_KIND) == 0
+                && view.read_with(cx, |app, cx| {
+                    app.core.read(cx).run_panes[&worktree].tabs[0]
+                        .view
+                        .read(cx)
+                        .exit_code()
+                        .is_some()
+                })
+        });
+        assert!(output(&view, &worktree, cx).contains("ran-there"));
+
+        // Restart runs it there again, in the same tab; closing the tab ends it.
+        std::fs::remove_file(far_dir.join("ran.txt")).unwrap();
+        view.update_in(cx, |app, _, cx| {
+            app.core.update(cx, |core, cx| core.restart_run_tab(&worktree, &tab, cx));
+        });
+        eventually(cx, "the script runs again", |_| {
+            far_dir.join("ran.txt").exists() && ours(RUN_KIND) == 1
+        });
+        view.read_with(cx, |app, cx| {
+            let tabs = &app.core.read(cx).run_panes[&worktree].tabs;
+            assert_eq!(tabs.len(), 1);
+            assert_ne!(tabs[0].terminal_id, run_terminal, "a new run");
+        });
+        view.update_in(cx, |app, _, cx| {
+            app.core.update(cx, |core, cx| core.close_run_tab(&worktree, &tab, cx));
+        });
+        eventually(cx, "closing the tab ends it there", |_| ours(RUN_KIND) == 0);
+
+        // A script left on the host (as by an app that could not reach it
+        // as it quit) is never made a tab when its terminal is heard of.
+        let left = view
+            .update_in(cx, |app, _, cx| {
+                let choice = ScriptChoice {
+                    source: "Custom",
+                    name: "left".to_owned(),
+                    script: Some("sleep 300".to_owned()),
+                    script_path: None,
+                    parameters: Vec::new(),
+                };
+                app.start_script(worktree.clone(), choice, BTreeMap::new(), cx)
+            })
+            .unwrap();
+        eventually(cx, "the second script runs", |_| ours(RUN_KIND) == 1);
+        let record = host
+            .client
+            .list_all(&BTreeMap::new())
+            .unwrap()
+            .into_iter()
+            .find(|terminal| {
+                terminal.is_live()
+                    && terminal.labels.get(tempest_hc::labels::KIND).map(String::as_str)
+                        == Some(RUN_KIND)
+            })
+            .unwrap();
+        view.update_in(cx, |app, _, cx| {
+            app.core.update(cx, |core, cx| {
+                let pane = core.run_panes.get_mut(&worktree).unwrap();
+                let tab = pane.tabs.iter().position(|tab| tab.id == left).unwrap();
+                let id = pane.tabs.remove(tab).terminal_id;
+                core.adopt_created(&id, record, cx);
+                assert!(
+                    core.trees.get(&worktree).is_none_or(|tree| tree.all_panes().iter().all(
+                        |pane| pane.tabs.iter().all(|t| t.terminal_id.as_deref() != Some(&id))
+                    )),
+                    "not adopted"
+                );
+                core.end_host_runs(vec![(worktree.clone(), id)], cx).detach();
+            });
+        });
+        eventually(cx, "it is ended", |_| ours(RUN_KIND) == 0);
     }
 
     #[gpui_kit::test]

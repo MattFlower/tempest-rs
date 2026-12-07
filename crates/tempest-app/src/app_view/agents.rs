@@ -1280,7 +1280,9 @@ impl AppCore {
         terminal: HcTerminal,
         cx: &mut Context<Self>,
     ) {
-        if self.locate_terminal_anywhere(terminal_id).is_some() {
+        // A script's terminal belongs to its Run pane tab.
+        if self.locate_terminal_anywhere(terminal_id).is_some() || super::is_run_terminal(&terminal)
+        {
             return;
         }
         let worktree = terminal.labels.get(LABEL_WORKTREE).cloned().unwrap_or_default();

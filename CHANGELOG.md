@@ -13,6 +13,8 @@ here. `PORTING.md` has the full account of what was carried over and how.
 
 ### Added
 
+- **Run scripts in a folder on an SSH host.** A host folder's toolbar now has the **Run** menu, and **Run Script** and the Run pane work there: Tempest reads the folder's `package.json`, `pom.xml` and `build.gradle` on the host, and offers the custom scripts of Repository Settings when the folder's repository is linked to one on this Mac (**Manage Scripts…** opens them). A script runs on the host, in that folder, through your login shell there (so your `PATH` and start-up files apply), with `WORKTREE_NAME`, `REMOTE_REPOS` and its parameters set; a script file under your home directory is found under your home directory on the host. Stop, Restart and closing the tab end it on the host, and scripts end when Tempest quits, as they do on this Mac.
+
 ### Fixed
 
 ### Changed

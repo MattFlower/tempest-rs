@@ -78,8 +78,14 @@ mod macos {
     use super::{RenderedDiagram, tiff_to_png_image};
 
     const HANDLER_NAME: &str = "tempestMermaid";
-    const INITIAL_WIDTH: f64 = 960.;
-    const INITIAL_HEIGHT: f64 = 640.;
+    const INITIAL_WIDTH: f64 = 2400.;
+    const INITIAL_HEIGHT: f64 = 1600.;
+    const MAX_WIDTH: f64 = 2400.;
+    const MAX_HEIGHT: f64 = 2000.;
+    /// Target pixel density so inline diagrams stay sharp when zoomed up to 300%.
+    const TARGET_SNAPSHOT_PX_PER_PT: f64 = 3.;
+    /// Hard cap on snapshot pixel dimension to keep rasterization fast and bounded.
+    const MAX_SNAPSHOT_PX: f64 = 4096.;
     const RENDER_TIMEOUT: Duration = Duration::from_secs(12);
 
     #[repr(C)]
@@ -186,8 +192,8 @@ mod macos {
                             self.finish(Err(format!("Mermaid render failed: {message}")));
                         }
                         BridgeMessage::Measured { width, height } => {
-                            let width = width.clamp(160., 1400.);
-                            let height = height.clamp(80., 1200.);
+                            let width = width.clamp(160., MAX_WIDTH);
+                            let height = height.clamp(80., MAX_HEIGHT);
                             self.ivars().measured.set((width, height));
                             let web_view = self.ivars().web_view.get();
                             let ns_window = self.ivars().window.get();
@@ -271,12 +277,27 @@ mod macos {
                                     }
                                 });
                             let area = CgRect { x: 0., y: 0., width, height };
+                            let ns_window = self.ivars().window.get();
                             // SAFETY: WebKit snapshot API on the main thread.
                             unsafe {
                                 let cfg: Retained<AnyObject> =
                                     msg_send![class!(WKSnapshotConfiguration), new];
                                 let _: () = msg_send![&*cfg, setRect: area];
                                 let _: () = msg_send![&*cfg, setAfterScreenUpdates: Bool::YES];
+                                let backing = if ns_window.is_null() {
+                                    1.
+                                } else {
+                                    let scale: f64 = msg_send![ns_window, backingScaleFactor];
+                                    if scale.is_finite() && scale >= 1. { scale } else { 1. }
+                                };
+                                let desired_px_per_pt = TARGET_SNAPSHOT_PX_PER_PT
+                                    .min(MAX_SNAPSHOT_PX / width.max(height).max(1.));
+                                if desired_px_per_pt > backing {
+                                    let snap_w = width * (desired_px_per_pt / backing);
+                                    let num: Retained<AnyObject> =
+                                        msg_send![class!(NSNumber), numberWithDouble: snap_w];
+                                    let _: () = msg_send![&*cfg, setSnapshotWidth: &*num];
+                                }
                                 let _: () = msg_send![
                                     web_view,
                                     takeSnapshotWithConfiguration: &*cfg,

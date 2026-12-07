@@ -845,33 +845,242 @@ pub fn build_markdown_html_in(
 }
 
 const MERMAID_PAGE_STYLE: &str = r#":root { color-scheme: light dark; }
-@media (prefers-color-scheme: light) { :root { --bg: #f6f3ee; --text: #3d3a35; } }
-@media (prefers-color-scheme: dark)  { :root { --bg: #28272c; --text: #d6d2c8; } }
+@media (prefers-color-scheme: light) {
+  :root {
+    --bg: #f6f3ee;
+    --text: #3d3a35;
+    --bar-bg: rgba(255, 253, 249, 0.92);
+    --bar-border: rgba(61, 58, 53, 0.16);
+    --btn-hover: rgba(61, 58, 53, 0.08);
+    --btn-active: rgba(59, 130, 246, 0.16);
+    --btn-active-text: #1d4ed8;
+    --shadow: 0 4px 16px rgba(0, 0, 0, 0.10);
+  }
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #28272c;
+    --text: #d6d2c8;
+    --bar-bg: rgba(32, 31, 36, 0.92);
+    --bar-border: rgba(214, 210, 200, 0.16);
+    --btn-hover: rgba(214, 210, 200, 0.10);
+    --btn-active: rgba(137, 180, 250, 0.20);
+    --btn-active-text: #89b4fa;
+    --shadow: 0 4px 18px rgba(0, 0, 0, 0.36);
+  }
+}
 * { box-sizing: border-box; }
-html, body { margin: 0; padding: 0; height: 100%; }
+html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; }
 body {
   background: var(--bg); color: var(--text);
   font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', system-ui, sans-serif;
-  display: flex; align-items: center; justify-content: center;
-  padding: 24px; min-height: 100vh;
 }
-.mermaid { max-width: 100%; max-height: 100%; overflow: auto; text-align: center; }
-.mermaid svg { max-width: 100%; height: auto; }
+#diagram-viewport {
+  position: fixed; inset: 0; overflow: auto;
+  cursor: grab;
+}
+#diagram-viewport.dragging { cursor: grabbing; user-select: none; }
+.stage {
+  min-width: 100%; min-height: 100%;
+  display: flex;
+  padding: 32px 32px 80px 32px;
+}
+.mermaid { margin: auto; flex: none; text-align: center; }
+.mermaid svg { display: block; max-width: none; }
+#diagram-controls {
+  position: fixed; right: 16px; bottom: 16px; z-index: 20;
+  display: flex; align-items: center; gap: 2px;
+  padding: 4px; border-radius: 10px;
+  background: var(--bar-bg); border: 1px solid var(--bar-border);
+  box-shadow: var(--shadow);
+  backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
+}
+#diagram-controls[hidden] { display: none; }
+#diagram-controls button {
+  appearance: none; border: none; background: transparent; color: var(--text);
+  font: 500 12px/1 -apple-system, BlinkMacSystemFont, 'SF Pro Text', system-ui, sans-serif;
+  height: 28px; min-width: 28px; padding: 0 8px; border-radius: 6px;
+  cursor: pointer; display: inline-flex; align-items: center; justify-content: center;
+}
+#diagram-controls button:hover:not(:disabled) { background: var(--btn-hover); }
+#diagram-controls button:disabled { opacity: 0.38; cursor: default; }
+#diagram-controls button.active { background: var(--btn-active); color: var(--btn-active-text); }
+#diagram-controls .zoom-level { min-width: 52px; font-variant-numeric: tabular-nums; }
+#diagram-controls .sep { width: 1px; height: 16px; margin: 0 2px; background: var(--bar-border); }
 .error {
+  margin: auto;
   color: #c94a4a; font-family: 'SF Mono', Menlo, Consolas, monospace;
   font-size: 13px; white-space: pre-wrap; padding: 16px;
   border: 1px solid #c94a4a; border-radius: 8px; background: rgba(201,74,74,0.08);
 }
 "#;
 
-const RUN_MERMAID_PAGE: &str = r#"(function() {
+const RUN_MERMAID_PAGE: &str = r#"(async function() {
+  var viewport = document.getElementById('diagram-viewport');
+  var controls = document.getElementById('diagram-controls');
+  var zoomOutBtn = document.getElementById('zoom-out');
+  var zoomResetBtn = document.getElementById('zoom-reset');
+  var zoomInBtn = document.getElementById('zoom-in');
+  var zoomFitBtn = document.getElementById('zoom-fit');
+  var STEPS = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.5, 3, 4];
+  var MIN_SCALE = STEPS[0];
+  var MAX_SCALE = STEPS[STEPS.length - 1];
   try {
     mermaid.initialize({
       startOnLoad: false,
-      theme: window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'default'
+      securityLevel: 'strict',
+      theme: window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'default',
+      themeVariables: {
+        fontFamily: "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', system-ui, sans-serif",
+        fontSize: '16px'
+      },
+      flowchart: { useMaxWidth: false },
+      sequence: { useMaxWidth: false },
+      gantt: { useMaxWidth: false },
+      journey: { useMaxWidth: false },
+      timeline: { useMaxWidth: false },
+      class: { useMaxWidth: false },
+      state: { useMaxWidth: false },
+      er: { useMaxWidth: false },
+      pie: { useMaxWidth: false },
+      gitGraph: { useMaxWidth: false },
+      c4: { useMaxWidth: false },
+      mindmap: { useMaxWidth: false },
+      architecture: { useMaxWidth: false },
+      block: { useMaxWidth: false }
     });
-    mermaid.run();
+    await mermaid.run({ querySelector: '.mermaid' });
+    var svg = document.querySelector('.mermaid svg');
+    if (!svg) return;
+
+    var natW = 0, natH = 0;
+    if (svg.viewBox && svg.viewBox.baseVal && svg.viewBox.baseVal.width > 0 && svg.viewBox.baseVal.height > 0) {
+      natW = svg.viewBox.baseVal.width;
+      natH = svg.viewBox.baseVal.height;
+    } else {
+      var initialRect = svg.getBoundingClientRect();
+      natW = initialRect.width;
+      natH = initialRect.height;
+    }
+    if (!Number.isFinite(natW) || natW < 1) natW = 640;
+    if (!Number.isFinite(natH) || natH < 1) natH = 360;
+    if (!svg.getAttribute('viewBox')) {
+      svg.setAttribute('viewBox', '0 0 ' + natW + ' ' + natH);
+    }
+
+    var scale = 1;
+    var fitActive = false;
+
+    function computeFitScale() {
+      var availW = Math.max(160, viewport.clientWidth - 64);
+      var availH = Math.max(160, viewport.clientHeight - 112);
+      return Math.max(MIN_SCALE, Math.min(MAX_SCALE, Math.min(availW / natW, availH / natH)));
+    }
+
+    function applyScale(next, anchorX, anchorY, isFit) {
+      var clamped = Math.max(MIN_SCALE, Math.min(MAX_SCALE, next));
+      var prevRect = svg.getBoundingClientRect();
+      var hasAnchor = prevRect.width > 0 && prevRect.height > 0 && anchorX !== null && anchorY !== null;
+      var rx = hasAnchor ? (anchorX - prevRect.left) / prevRect.width : 0;
+      var ry = hasAnchor ? (anchorY - prevRect.top) / prevRect.height : 0;
+
+      scale = clamped;
+      fitActive = !!isFit;
+      svg.removeAttribute('width');
+      svg.removeAttribute('height');
+      svg.style.maxWidth = 'none';
+      svg.style.width = Math.round(natW * scale) + 'px';
+      svg.style.height = Math.round(natH * scale) + 'px';
+
+      if (hasAnchor) {
+        var nextRect = svg.getBoundingClientRect();
+        viewport.scrollLeft += nextRect.left + rx * nextRect.width - anchorX;
+        viewport.scrollTop += nextRect.top + ry * nextRect.height - anchorY;
+      }
+
+      zoomResetBtn.textContent = Math.round(scale * 100) + '%';
+      zoomFitBtn.classList.toggle('active', fitActive);
+      zoomOutBtn.disabled = scale <= MIN_SCALE + 0.001;
+      zoomInBtn.disabled = scale >= MAX_SCALE - 0.001;
+    }
+
+    function stepScale(dir) {
+      var cx = viewport.clientWidth / 2;
+      var cy = viewport.clientHeight / 2;
+      var target = scale;
+      if (dir > 0) {
+        for (var i = 0; i < STEPS.length; i++) {
+          if (STEPS[i] > scale + 0.01) { target = STEPS[i]; break; }
+        }
+      } else {
+        for (var j = STEPS.length - 1; j >= 0; j--) {
+          if (STEPS[j] < scale - 0.01) { target = STEPS[j]; break; }
+        }
+      }
+      applyScale(target, cx, cy, false);
+    }
+
+    // Start comfortably readable: scale small diagrams up gently (to at most 150%),
+    // and never shrink wide or complex diagrams below 100% natural readable size.
+    var initialScale = Math.max(1.0, Math.min(1.5, computeFitScale()));
+    applyScale(initialScale, null, null, false);
+    controls.hidden = false;
+
+    zoomOutBtn.addEventListener('click', function() { stepScale(-1); });
+    zoomInBtn.addEventListener('click', function() { stepScale(1); });
+    zoomResetBtn.addEventListener('click', function() {
+      applyScale(1.0, viewport.clientWidth / 2, viewport.clientHeight / 2, false);
+    });
+    zoomFitBtn.addEventListener('click', function() {
+      applyScale(computeFitScale(), null, null, true);
+    });
+
+    window.addEventListener('resize', function() {
+      if (fitActive) applyScale(computeFitScale(), null, null, true);
+    });
+
+    viewport.addEventListener('wheel', function(e) {
+      if (!e.ctrlKey && !e.metaKey) return;
+      e.preventDefault();
+      var factor = Math.exp(-e.deltaY * 0.004);
+      applyScale(scale * factor, e.clientX, e.clientY, false);
+    }, { passive: false });
+
+    var drag = null;
+    viewport.addEventListener('pointerdown', function(e) {
+      if (e.button !== 0 || controls.contains(e.target)) return;
+      drag = { x: e.clientX, y: e.clientY, left: viewport.scrollLeft, top: viewport.scrollTop, id: e.pointerId };
+      viewport.classList.add('dragging');
+      try { viewport.setPointerCapture(e.pointerId); } catch (_) {}
+    });
+    viewport.addEventListener('pointermove', function(e) {
+      if (!drag || e.pointerId !== drag.id) return;
+      viewport.scrollLeft = drag.left - (e.clientX - drag.x);
+      viewport.scrollTop = drag.top - (e.clientY - drag.y);
+    });
+    function endDrag(e) {
+      if (!drag || e.pointerId !== drag.id) return;
+      viewport.classList.remove('dragging');
+      try { viewport.releasePointerCapture(drag.id); } catch (_) {}
+      drag = null;
+    }
+    viewport.addEventListener('pointerup', endDrag);
+    viewport.addEventListener('pointercancel', endDrag);
+
+    window.addEventListener('keydown', function(e) {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.key === '+' || e.key === '=') { e.preventDefault(); stepScale(1); }
+      else if (e.key === '-') { e.preventDefault(); stepScale(-1); }
+      else if (e.key === '0') {
+        e.preventDefault();
+        applyScale(1.0, viewport.clientWidth / 2, viewport.clientHeight / 2, false);
+      } else if (e.key === 'f' || e.key === 'F') {
+        e.preventDefault();
+        applyScale(computeFitScale(), null, null, true);
+      }
+    });
   } catch (err) {
+    if (controls) controls.hidden = true;
     var el = document.querySelector('.mermaid');
     if (el) {
       el.className = 'error';
@@ -880,10 +1089,10 @@ const RUN_MERMAID_PAGE: &str = r#"(function() {
   }
 })();"#;
 
-/// A whole page that shows one Mermaid diagram, filling the pane.
+/// A whole page that shows one Mermaid diagram, filling the pane with interactive zoom and pan.
 pub fn build_mermaid_html(diagram: &str, title: &str) -> String {
     format!(
-        "<!DOCTYPE html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n<title>{}</title>\n<style>\n{MERMAID_PAGE_STYLE}</style>\n</head>\n<body>\n<div class=\"mermaid\">{}</div>\n<script>{MERMAID}</script>\n<script>\n{RUN_MERMAID_PAGE}\n</script>\n</body>\n</html>\n",
+        "<!DOCTYPE html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n<title>{}</title>\n<style>\n{MERMAID_PAGE_STYLE}</style>\n</head>\n<body>\n<div id=\"diagram-viewport\"><div class=\"stage\"><div class=\"mermaid\">{}</div></div></div>\n<div id=\"diagram-controls\" role=\"toolbar\" aria-label=\"Diagram zoom controls\" hidden>\n  <button id=\"zoom-out\" type=\"button\" title=\"Zoom out (-)\" aria-label=\"Zoom out\">&minus;</button>\n  <button id=\"zoom-reset\" class=\"zoom-level\" type=\"button\" title=\"Reset zoom to 100% (0)\">100%</button>\n  <button id=\"zoom-in\" type=\"button\" title=\"Zoom in (+)\" aria-label=\"Zoom in\">+</button>\n  <span class=\"sep\" aria-hidden=\"true\"></span>\n  <button id=\"zoom-fit\" type=\"button\" title=\"Fit diagram to window (f)\">Fit</button>\n</div>\n<script>{MERMAID}</script>\n<script>\n{RUN_MERMAID_PAGE}\n</script>\n</body>\n</html>\n",
         escape_html(title),
         escape_html(diagram)
     )
@@ -903,8 +1112,23 @@ const RUN_MERMAID_INLINE: &str = r#"(async function() {
       theme: __THEME__,
       themeVariables: {
         background: __BG__,
-        fontFamily: "-apple-system, BlinkMacSystemFont, 'SF Pro Text', system-ui, sans-serif"
-      }
+        fontFamily: "-apple-system, BlinkMacSystemFont, 'SF Pro Text', system-ui, sans-serif",
+        fontSize: '16px'
+      },
+      flowchart: { useMaxWidth: false },
+      sequence: { useMaxWidth: false },
+      gantt: { useMaxWidth: false },
+      journey: { useMaxWidth: false },
+      timeline: { useMaxWidth: false },
+      class: { useMaxWidth: false },
+      state: { useMaxWidth: false },
+      er: { useMaxWidth: false },
+      pie: { useMaxWidth: false },
+      gitGraph: { useMaxWidth: false },
+      c4: { useMaxWidth: false },
+      mindmap: { useMaxWidth: false },
+      architecture: { useMaxWidth: false },
+      block: { useMaxWidth: false }
     });
     await mermaid.run({ querySelector: '.mermaid' });
     var svg = document.querySelector('.mermaid svg');
@@ -912,17 +1136,33 @@ const RUN_MERMAID_INLINE: &str = r#"(async function() {
       post({ kind: 'error', message: 'Mermaid produced no SVG' });
       return;
     }
-    var rect = svg.getBoundingClientRect();
-    var w = rect.width;
-    var h = rect.height;
-    if ((!w || !h) && svg.viewBox && svg.viewBox.baseVal) {
-      w = svg.viewBox.baseVal.width || w;
-      h = svg.viewBox.baseVal.height || h;
+    var w = 0, h = 0;
+    if (svg.viewBox && svg.viewBox.baseVal && svg.viewBox.baseVal.width > 0 && svg.viewBox.baseVal.height > 0) {
+      w = svg.viewBox.baseVal.width;
+      h = svg.viewBox.baseVal.height;
+    } else {
+      var rect = svg.getBoundingClientRect();
+      w = rect.width;
+      h = rect.height;
     }
     if (!Number.isFinite(w) || w < 1) w = 480;
     if (!Number.isFinite(h) || h < 1) h = 240;
-    var width = Math.min(1400, Math.max(160, Math.ceil(w + 32)));
-    var height = Math.min(1200, Math.max(80, Math.ceil(h + 32)));
+    if (!svg.getAttribute('viewBox')) {
+      svg.setAttribute('viewBox', '0 0 ' + w + ' ' + h);
+    }
+    var pad = 32;
+    var maxW = 2400 - pad;
+    var maxH = 2000 - pad;
+    var fit = Math.min(1, maxW / w, maxH / h);
+    var drawW = Math.ceil(w * fit);
+    var drawH = Math.ceil(h * fit);
+    svg.removeAttribute('width');
+    svg.removeAttribute('height');
+    svg.style.maxWidth = 'none';
+    svg.style.width = drawW + 'px';
+    svg.style.height = drawH + 'px';
+    var width = Math.min(2400, Math.max(160, drawW + pad));
+    var height = Math.min(2000, Math.max(80, drawH + pad));
     post({ kind: 'measured', width: width, height: height });
   } catch (err) {
     post({ kind: 'error', message: err && err.message ? err.message : String(err) });
@@ -943,7 +1183,7 @@ pub fn build_mermaid_inline_html(diagram: &str, dark: bool) -> String {
          html, body {{ margin: 0; padding: 0; background: {bg}; color: {fg}; overflow: hidden; }}\n\
          body {{ display: flex; align-items: center; justify-content: center; padding: 16px; min-height: 100vh; font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', system-ui, sans-serif; }}\n\
          .mermaid {{ display: inline-block; text-align: center; }}\n\
-         .mermaid svg {{ display: block; max-width: 1368px; height: auto; }}\n\
+         .mermaid svg {{ display: block; max-width: none; }}\n\
          </style>\n</head>\n<body>\n\
          <div class=\"mermaid\">{}</div>\n\
          <script>{MERMAID}</script>\n\
@@ -1185,6 +1425,28 @@ mod tests {
         let light = build_mermaid_inline_html("graph TD\nX --> Y", false);
         assert!(light.contains("theme: 'default'"));
         assert!(light.contains("#e5e5e5"));
+    }
+
+    #[test]
+    fn mermaid_pages_disable_max_width_squishing_and_include_zoom_controls() {
+        let popped = build_mermaid_html("flowchart LR\n  A --> B --> C", "Flow");
+        assert!(popped.contains("id=\"diagram-viewport\""));
+        assert!(popped.contains("id=\"diagram-controls\""));
+        assert!(popped.contains("id=\"zoom-out\""));
+        assert!(popped.contains("id=\"zoom-reset\""));
+        assert!(popped.contains("id=\"zoom-in\""));
+        assert!(popped.contains("id=\"zoom-fit\""));
+        assert!(popped.contains("useMaxWidth: false"));
+        assert!(popped.contains(".mermaid svg { display: block; max-width: none; }"));
+        assert!(!popped.contains(".mermaid svg { max-width: 100%;"));
+        assert!(popped.contains("Math.max(1.0, Math.min(1.5, computeFitScale()))"));
+
+        let inline = build_mermaid_inline_html("flowchart LR\n  A --> B", true);
+        assert!(inline.contains("useMaxWidth: false"));
+        assert!(inline.contains(".mermaid svg { display: block; max-width: none; }"));
+        assert!(inline.contains("var maxW = 2400 - pad;"));
+        assert!(inline.contains("var maxH = 2000 - pad;"));
+        assert!(inline.contains("setAttribute('viewBox'"));
     }
 
     #[test]

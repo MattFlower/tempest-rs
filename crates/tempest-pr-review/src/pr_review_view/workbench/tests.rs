@@ -554,6 +554,94 @@ fn guide_diagram_renders_inline_and_expands_without_leaving_pr_review(
 }
 
 #[gpui_kit::test]
+fn guide_diagram_zoom_controls_scale_fit_and_reset_inline(cx: &mut gpui_kit::TestAppContext) {
+    use crate::pr_review_guide::{DiagramZoom, InlineDiagram};
+    use tempest_core::pr::understanding::ChapterDiagram;
+
+    let gh = FakeGh::new(false);
+    std::fs::write(gh.dir.path().join("pr.diff"), TWO_FILE_DIFF).unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let paths = Paths::new(data.path());
+
+    let mut guide = guide();
+    guide.diagram = Some(ChapterDiagram {
+        mermaid: "flowchart LR\n  A[Client] --> B[Router] --> C[Validator] --> D[Store]".to_owned(),
+        caption: "End-to-end request pipeline".to_owned(),
+        node_links: Vec::new(),
+    });
+    let (view, cx) = open_view(cx, &gh, &paths, None);
+    understanding::save_cached_guide(&paths, &guide).unwrap();
+
+    view.update(cx, |view, cx| view.select(("o".into(), "r".into(), 7), cx));
+    eventually(cx, "guide loads with diagram card", |cx| {
+        cx.debug_bounds("guide-diagram-card").is_some()
+    });
+
+    // Inject a wide flowchart that previously shrank to fit the card width
+    // with no Expand button because its height was under 420px.
+    view.update(cx, |view, cx| {
+        view.workbench.diagram_render = InlineDiagram::Ready {
+            image: tempest_ui::assets::app_icon(),
+            width: 1400.,
+            height: 320.,
+        };
+        cx.notify();
+    });
+    cx.run_until_parked();
+
+    assert!(cx.debug_bounds("guide-diagram-zoom-out").is_some());
+    assert!(cx.debug_bounds("guide-diagram-zoom-reset").is_some());
+    assert!(cx.debug_bounds("guide-diagram-zoom-in").is_some());
+    assert!(cx.debug_bounds("guide-diagram-zoom-fit").is_some());
+
+    // Starts at 100% natural logical width rather than being crushed to fit.
+    let initial_canvas = cx.debug_bounds("guide-diagram-canvas").expect("diagram canvas drawn");
+    assert!((f32::from(initial_canvas.size.width) - 1400.).abs() < 2.);
+    assert!((f32::from(initial_canvas.size.height) - 320.).abs() < 2.);
+    assert!(cx.debug_bounds("guide-diagram-expand").is_none());
+
+    // Zooming in grows the rendered canvas proportionally and reveals Expand
+    // once the zoomed height exceeds the compact viewport cap.
+    click(cx, "guide-diagram-zoom-in");
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.workbench.diagram_zoom, DiagramZoom::Scale(1.25));
+    });
+    let zoomed = cx.debug_bounds("guide-diagram-canvas").expect("zoomed canvas drawn");
+    assert!(zoomed.size.width > initial_canvas.size.width);
+    assert!(zoomed.size.height > initial_canvas.size.height);
+
+    // Zoom to 200% (1.25 -> 1.5 -> 2.0): height reaches 640px > 560px compact cap.
+    click(cx, "guide-diagram-zoom-in");
+    click(cx, "guide-diagram-zoom-in");
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.workbench.diagram_zoom, DiagramZoom::Scale(2.0));
+    });
+    assert!(cx.debug_bounds("guide-diagram-expand").is_some());
+
+    // Zooming out steps down cleanly.
+    click(cx, "guide-diagram-zoom-out");
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.workbench.diagram_zoom, DiagramZoom::Scale(1.5));
+    });
+
+    // Fit shrinks the canvas into the card's width; clicking the readout resets to 100%.
+    click(cx, "guide-diagram-zoom-fit");
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.workbench.diagram_zoom, DiagramZoom::Fit);
+    });
+    let inline = cx.debug_bounds("guide-diagram-inline").expect("fit viewport drawn");
+    let fit_canvas = cx.debug_bounds("guide-diagram-canvas").expect("fit canvas drawn");
+    assert!(fit_canvas.size.width <= inline.size.width);
+
+    click(cx, "guide-diagram-zoom-reset");
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.workbench.diagram_zoom, DiagramZoom::Scale(1.0));
+    });
+    let reset_canvas = cx.debug_bounds("guide-diagram-canvas").expect("reset canvas drawn");
+    assert!((f32::from(reset_canvas.size.width) - 1400.).abs() < 2.);
+}
+
+#[gpui_kit::test]
 fn stale_guide_updates_incrementally_via_interdiff_and_prebuild_caches_ready_prs(
     cx: &mut gpui_kit::TestAppContext,
 ) {

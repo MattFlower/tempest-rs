@@ -1488,7 +1488,9 @@ impl AppView {
                 self.submit_add_host(target, install, window, cx);
             }
             Dialog::AddHostFolder { machine, path, .. } => {
-                let (machine, path) = (machine.clone(), path.read(cx).value().trim().to_owned());
+                // A space at the end may be part of the folder's name.
+                let path = path.read(cx).value().trim_start().to_owned();
+                let machine = machine.clone();
                 self.submit_add_host_folder(machine, path, window, cx);
             }
             Dialog::ForwardHostPort { machine, worktree, port_input, open_in_browser } => {

@@ -707,19 +707,26 @@ Found by experiment with hc 0.1.22, and pinned by tests in
 
 ## Adding a folder
 
-Add a Folder (`open_add_host_folder`) fills in the host's `$HOME` and lists,
-under the field, the folders of the folder typed so far
-(`app_view/host_folder_picker.rs`): `hosts::folder_query` splits the field
-at its last `/`, and only a change of that folder (or a listing that
-failed) asks the machine again (`LIST_FOLDERS_SCRIPT` over `exec_argv`).
-Each listing gets a number from one counter for every dialog, and a reply
-is shown only if it is the number the open dialog last asked for: a late
-reply from another host's dialog, or from an earlier visit to the same
-folder, is dropped. `matching_folders` filters by what follows the `/`
-(case folded a character at a time; trailing spaces are kept), and Tab in
-the field, with the caret at the end, runs `complete_folder` (`dialog_key`
-asks it before the modal's Tab trap). While the dialog is busy adding,
-rows and Tab change nothing. Adding still checks `test -d` on submit.
+Add a Folder (`open_add_host_folder`) fills in the host's `$HOME` (asked
+as `printf %s/`, since herdr-core trims the end of what a program prints
+and a home may end in a space) and lists, under the field, folders there
+(`app_view/host_folder_picker.rs`). `hosts::folder_query` splits the field
+at its last `/` into the folder and the start of a name; the host is asked
+only for folders that begin with it (`folder_glob`: ASCII letters in either
+case, pattern characters quoted) and at most `FOLDER_LIST_LIMIT` (10) of
+them, then a `/` record if there were more (`LIST_FOLDERS_SCRIPT` over
+`exec_argv`, after a 150 ms pause in typing). `HostFolderList::covers`
+narrows a complete listing locally as the name grows, and asks again for a
+listing that had more, failed, or left out hidden folders when a `.` is
+typed. Each listing gets a number from one counter for every dialog, and a
+reply is shown only if it is the number the open dialog last asked for: a
+late reply from another host's dialog, or from an earlier visit, is
+dropped. `matching_folders` filters locally (case folded a character at a
+time; trailing spaces are kept). Tab in the field (`dialog_key` asks
+`complete_host_folder` before the modal's Tab trap) always stays in the
+field, and completes only with the caret at the end and every match known
+(no `more`). While the dialog is busy adding, rows and Tab change nothing.
+Adding still checks `test -d` on submit, and keeps trailing spaces.
 
 ## Adding a host
 

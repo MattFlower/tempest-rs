@@ -20,22 +20,49 @@ use crate::theme;
 
 /// How long a listing may take before the list says so.
 const LIST_WITHIN: Duration = Duration::from_secs(20);
-/// At most this many rows are drawn; typing narrows the rest.
-const MAX_ROWS: usize = 200;
+/// How long typing pauses before the host is asked.
+const PAUSE: Duration = Duration::from_millis(150);
 /// Numbers each listing asked for, in every dialog, so that a reply is
 /// shown only by the list that asked for it, and only while it still wants it.
 static NEXT_LISTING: AtomicU64 = AtomicU64::new(1);
 
-/// The folder the field names, and what is in it.
+/// The folder the field names, and the folders in it that begin with what
+/// is typed after it: no more than [`hosts::FOLDER_LIST_LIMIT`].
 #[derive(Default)]
 pub(super) struct HostFolderList {
     /// The folder listed or being listed.
     pub(super) dir: Option<String>,
-    /// The names of its folders: `None` while being asked, `Err` with the
-    /// reason when it could not be listed.
+    /// The start of a name the host was asked for.
+    pub(super) fragment: String,
+    /// The names of the folders that begin with it: `None` while being
+    /// asked, `Err` with the reason when they could not be listed.
     pub(super) names: Option<Result<Vec<String>, String>>,
+    /// More begin with it than were listed.
+    pub(super) more: bool,
     /// The number of the listing last asked for (see [`NEXT_LISTING`]).
     pub(super) asked: u64,
+}
+
+impl HostFolderList {
+    /// Whether what is asked for, or was listed, already has every folder of
+    /// `dir` that begins with `fragment`: a complete listing of a shorter
+    /// start of the same name is narrowed here rather than asked again.
+    fn covers(&self, dir: &str, fragment: &str) -> bool {
+        if self.dir.as_deref() != Some(dir) {
+            return false;
+        }
+        match &self.names {
+            None => fragment == self.fragment,
+            Some(Err(_)) => false,
+            Some(Ok(_)) => {
+                fragment == self.fragment
+                    || (!self.more
+                        && fragment.starts_with(self.fragment.as_str())
+                        // Hidden folders were left out unless a `.` was asked for.
+                        && (self.fragment.starts_with('.') || !fragment.starts_with('.')))
+            }
+        }
+    }
 }
 
 /// The parent of a folder the list shows, `None` at the root.
@@ -48,9 +75,9 @@ fn parent_of(dir: &str) -> Option<String> {
 }
 
 impl AppView {
-    /// List the folder the path field now names, unless it is the one
-    /// already listed (or being listed). One that could not be listed is
-    /// asked for again.
+    /// Ask the host for the folders the path field now names, unless what
+    /// was listed (or is being listed) already has them. What could not be
+    /// listed is asked for again.
     pub(super) fn follow_host_folder_field(&mut self, cx: &mut Context<Self>) {
         let Some(Dialog::AddHostFolder { machine, path, folders }) =
             self.dialog.as_mut().map(|state| &mut state.dialog)
@@ -58,15 +85,19 @@ impl AppView {
             return;
         };
         // Spaces at the end may be part of a name; at the start they are not.
-        let Some((dir, _)) = hosts::folder_query(path.read(cx).value().trim_start()) else {
+        let typed = path.read(cx).value().trim_start().to_owned();
+        let Some((dir, fragment)) = hosts::folder_query(&typed) else {
             return cx.notify();
         };
-        if folders.dir.as_deref() == Some(dir.as_str()) && !matches!(folders.names, Some(Err(_))) {
+        if folders.covers(&dir, fragment) {
             return cx.notify();
         }
         let asked = NEXT_LISTING.fetch_add(1, Ordering::Relaxed);
+        let glob = hosts::folder_glob(fragment);
         folders.dir = Some(dir.clone());
+        folders.fragment = fragment.to_owned();
         folders.names = None;
+        folders.more = false;
         folders.asked = asked;
         let machine = machine.clone();
         cx.notify();
@@ -74,10 +105,18 @@ impl AppView {
             return self.show_host_folders(asked, Err("herdr-core is not running".to_owned()), cx);
         };
         cx.spawn(async move |this, cx| {
+            // While a name is being typed, ask only once it pauses.
+            cx.background_executor().timer(PAUSE).await;
+            let still = this.update(cx, |this, _| this.host_folders_asked() == Some(asked));
+            if !matches!(still, Ok(true)) {
+                return;
+            }
             let listed = cx
                 .background_executor()
                 .spawn(async move {
-                    let argv = ["/bin/sh", "-c", hosts::LIST_FOLDERS_SCRIPT, "_", dir.as_str()];
+                    let limit = hosts::FOLDER_LIST_LIMIT.to_string();
+                    let argv =
+                        ["/bin/sh", "-c", hosts::LIST_FOLDERS_SCRIPT, "_", &dir, &glob, &limit];
                     let ran = host
                         .client()
                         .exec_argv(Some(&machine), &argv, None, &BTreeMap::new(), None, LIST_WITHIN)
@@ -86,8 +125,8 @@ impl AppView {
                         return Err(format!("{machine} took too long to answer"));
                     }
                     match ran.code {
-                        // A listing cut short still has whole names.
-                        Some(0) => Ok(hosts::parse_folder_names(&ran.stdout)),
+                        Some(0) if !ran.truncated => Ok(hosts::parse_folder_names(&ran.stdout)),
+                        Some(0) => Err(format!("{machine} said too much about {dir}")),
                         Some(2) => Err(format!("{machine} has no folder {dir}")),
                         Some(3) => Err(format!("{dir} on {machine} is not a folder")),
                         Some(4) => Err(format!("You may not look in {dir} on {machine}")),
@@ -100,20 +139,33 @@ impl AppView {
         .detach();
     }
 
-    /// Show what listing `asked` found, if it is the last one this list
-    /// asked for: a reply from another host's dialog, or an older listing of
-    /// the same folder, is not.
+    /// The number of the listing the open Add a Folder last asked for.
+    fn host_folders_asked(&self) -> Option<u64> {
+        match self.dialog.as_ref().map(|state| &state.dialog) {
+            Some(Dialog::AddHostFolder { folders, .. }) => Some(folders.asked),
+            _ => None,
+        }
+    }
+
+    /// Show what listing `asked` found (the names, and whether there were
+    /// more), if it is the last one this list asked for: a reply from another
+    /// host's dialog, or an older listing of the same folder, is not.
     pub(super) fn show_host_folders(
         &mut self,
         asked: u64,
-        listed: Result<Vec<String>, String>,
+        listed: Result<(Vec<String>, bool), String>,
         cx: &mut Context<Self>,
     ) {
         if let Some(Dialog::AddHostFolder { folders, .. }) =
             self.dialog.as_mut().map(|state| &mut state.dialog)
             && folders.asked == asked
         {
-            folders.names = Some(listed);
+            let (names, more) = match listed {
+                Ok((names, more)) => (Ok(names), more),
+                Err(reason) => (Err(reason), false),
+            };
+            folders.names = Some(names);
+            folders.more = more;
             cx.notify();
         }
     }
@@ -137,44 +189,43 @@ impl AppView {
         self.follow_host_folder_field(cx);
     }
 
-    /// Tab in the path field, with the caret at its end: complete the folder
-    /// name being typed. `false` when there is nothing to complete, so Tab
-    /// moves on as usual.
+    /// Tab in the path field: complete the folder name being typed, when
+    /// the caret is at the end and the folders that begin with it are all
+    /// known. Tab stays in the field either way, as in a shell (Shift-Tab
+    /// still leaves it). `false` when the field does not have the keyboard.
     pub(super) fn complete_host_folder(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(DialogState {
-            dialog: Dialog::AddHostFolder { path, folders, .. },
-            busy: false,
-            ..
-        }) = self.dialog.as_ref()
+        let Some(DialogState { dialog: Dialog::AddHostFolder { path, folders, .. }, busy, .. }) =
+            self.dialog.as_ref()
         else {
             return false;
         };
         let input = path.read(cx);
-        let value = input.value();
-        let caret = input.selected_range();
-        if !input.focus_handle(cx).is_focused(window)
-            || !caret.is_empty()
-            || caret.end != value.len()
-        {
+        if !input.focus_handle(cx).is_focused(window) {
             return false;
         }
+        let value = input.value();
+        let caret = input.selected_range();
+        if *busy || !caret.is_empty() || caret.end != value.len() {
+            return true;
+        }
         let typed = value.trim_start().to_owned();
-        let Some((dir, _)) = hosts::folder_query(&typed) else {
-            return false;
+        let Some((dir, fragment)) = hosts::folder_query(&typed) else {
+            return true;
         };
-        let Some(Ok(names)) = folders.names.as_ref().filter(|_| folders.dir.as_ref() == Some(&dir))
-        else {
-            return false;
+        let Some(Ok(names)) = folders.names.as_ref() else {
+            return true;
         };
-        let Some(completed) = hosts::complete_folder(&typed, names) else {
-            return false;
-        };
-        let path = path.clone();
-        self.set_host_folder_field(&path, completed, window, cx);
+        if folders.more || !folders.covers(&dir, fragment) {
+            return true;
+        }
+        if let Some(completed) = hosts::complete_folder(&typed, names) {
+            let path = path.clone();
+            self.set_host_folder_field(&path, completed, window, cx);
+        }
         true
     }
 
@@ -219,7 +270,7 @@ impl AppView {
         let mut list = div()
             .id("host-folder-list")
             .debug_selector(|| "host-folder-list".to_owned())
-            .h(px(180.))
+            .h(px(250.))
             .overflow_y_scroll()
             .rounded_md()
             .border_1()
@@ -240,6 +291,7 @@ impl AppView {
         list = match &folders.names {
             None => list.child(note("Looking…".to_owned())),
             Some(Err(reason)) => list.child(note(reason.clone())),
+            // Listed for a shorter start of the name: narrowed here.
             Some(Ok(names)) => {
                 let found = hosts::matching_folders(names, fragment);
                 if found.is_empty() {
@@ -249,8 +301,7 @@ impl AppView {
                         format!("No folders here start with “{fragment}”")
                     }))
                 } else {
-                    let more = found.len().saturating_sub(MAX_ROWS);
-                    for name in found.into_iter().take(MAX_ROWS) {
+                    for name in found {
                         list = list.child(row(
                             format!("host-folder-{name}"),
                             IconName::Folder,
@@ -259,8 +310,10 @@ impl AppView {
                             cx,
                         ));
                     }
-                    if more > 0 {
-                        list = list.child(note(format!("{more} more: type to narrow them")));
+                    if folders.more {
+                        list = list.child(note(
+                            "There are more: type more of the name to narrow them".to_owned(),
+                        ));
                     }
                     list
                 }
@@ -285,11 +338,40 @@ impl AppView {
 mod tests {
     use super::*;
 
+    fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(|name| name.to_string()).collect()
+    }
+
     #[test]
     fn up_goes_to_the_parent_and_stops_at_the_root() {
         assert_eq!(parent_of("/home/me").as_deref(), Some("/home/"));
         assert_eq!(parent_of("/home").as_deref(), Some("/"));
         assert_eq!(parent_of("/"), None);
+    }
+
+    #[test]
+    fn a_complete_listing_is_narrowed_and_a_partial_one_asked_again() {
+        let listed = |fragment: &str, more: bool| HostFolderList {
+            dir: Some("/srv".to_owned()),
+            fragment: fragment.to_owned(),
+            names: Some(Ok(names(&["code"]))),
+            more,
+            asked: 1,
+        };
+        assert!(listed("co", false).covers("/srv", "co"));
+        assert!(listed("co", false).covers("/srv", "cod"));
+        assert!(listed("", false).covers("/srv", "anything"));
+        assert!(!listed("", false).covers("/srv", ".c"), "hidden ones were left out");
+        assert!(listed(".", false).covers("/srv", ".c"));
+        assert!(!listed("co", false).covers("/srv", "c"), "a shorter start");
+        assert!(!listed("co", false).covers("/elsewhere", "co"));
+        assert!(listed("co", true).covers("/srv", "co"));
+        assert!(!listed("co", true).covers("/srv", "cod"), "there were more");
+        let failed = HostFolderList { names: Some(Err("no".to_owned())), ..listed("co", false) };
+        assert!(!failed.covers("/srv", "co"));
+        let asking = HostFolderList { names: None, ..listed("co", false) };
+        assert!(asking.covers("/srv", "co"));
+        assert!(!asking.covers("/srv", "cod"));
     }
 
     #[gpui_kit::test]
@@ -298,15 +380,9 @@ mod tests {
     ) {
         use super::super::test_support::app_on_repo;
         let (_scratch, view, cx) = app_on_repo(cx);
-        let names = |list: &[&str]| list.iter().map(|name| name.to_string()).collect::<Vec<_>>();
         view.update_in(cx, |app, window, cx| {
             app.open_add_host_folder("box", window, cx);
-            let Some(Dialog::AddHostFolder { path, .. }) =
-                app.dialog.as_ref().map(|state| &state.dialog)
-            else {
-                panic!("the dialog is open");
-            };
-            let path = path.clone();
+            let path = app.host_folder_field();
             // Nothing typed: nothing listed.
             app.follow_host_folder_field(cx);
             assert!(app.host_folder_list().dir.is_none());
@@ -314,6 +390,7 @@ mod tests {
             // A path names a folder to list; without herdr-core it says so.
             app.set_host_folder_field(&path, "/home/me/co".to_owned(), window, cx);
             assert_eq!(app.host_folder_list().dir.as_deref(), Some("/home/me"));
+            assert_eq!(app.host_folder_list().fragment, "co");
             assert!(matches!(&app.host_folder_list().names, Some(Err(reason)) if reason.contains("herdr-core")));
             // A folder that could not be listed is asked for again.
             let failed = app.host_folder_list().asked;
@@ -321,102 +398,97 @@ mod tests {
             assert!(app.host_folder_list().asked > failed);
             // What the last listing asked for finds is shown; an older one's
             // reply (another host's, or of a folder typed before) is not.
-            app.listed("/home/me", names(&["code", "codex", "docs"]), cx);
+            app.listed("/home/me", &["code", "codex"], false, cx);
             let stale = app.host_folder_list().asked - 1;
-            app.show_host_folders(stale, Ok(names(&["nope"])), cx);
+            app.show_host_folders(stale, Ok((names(&["nope"]), false)), cx);
             assert_eq!(
                 app.host_folder_list().names.as_ref().unwrap().as_ref().unwrap(),
-                &names(&["code", "codex", "docs"])
+                &names(&["code", "codex"])
             );
             let _ = app.render_dialog(cx);
 
-            // Tab completes what the matches share, then the one left.
+            // Tab completes what the matches share; typing on is narrowed
+            // here, not asked again.
+            let asked = app.host_folder_list().asked;
             assert!(app.complete_host_folder(window, cx));
             assert_eq!(path.read(cx).value(), "/home/me/code");
-            path.update(cx, |input, cx| input.set_value("/home/me/d", window, cx));
+            assert_eq!(app.host_folder_list().asked, asked);
+            // With more folders than were listed, Tab completes nothing but
+            // stays in the field.
+            app.set_host_folder_field(&path, "/home/me/d".to_owned(), window, cx);
+            app.listed("/home/me", &["d1", "d2"], true, cx);
+            assert!(app.complete_host_folder(window, cx));
+            assert_eq!(path.read(cx).value(), "/home/me/d");
+            // Typing more asks again, and then the one left is completed.
+            app.set_host_folder_field(&path, "/home/me/do".to_owned(), window, cx);
+            assert_eq!(app.host_folder_list().fragment, "do");
+            app.listed("/home/me", &["docs"], false, cx);
             assert!(app.complete_host_folder(window, cx));
             assert_eq!(path.read(cx).value(), "/home/me/docs/");
-            // Into it: that folder is asked for next.
+            // Into it: that folder is asked for next; until it answers, Tab
+            // stays in the field and changes nothing.
             assert_eq!(app.host_folder_list().dir.as_deref(), Some("/home/me/docs"));
-            assert!(!app.complete_host_folder(window, cx), "nothing listed yet");
+            assert!(app.complete_host_folder(window, cx), "nothing listed yet");
+            assert_eq!(path.read(cx).value(), "/home/me/docs/");
         });
         // Clicking a row puts its path in the field.
-        view.update_in(cx, |app, _, cx| app.listed("/home/me/docs", names(&["api"]), cx));
+        view.update_in(cx, |app, _, cx| app.listed("/home/me/docs", &["api"], false, cx));
         cx.run_until_parked();
         let row = cx.debug_bounds("host-folder-api").expect("the row is drawn").center();
         cx.simulate_click(row, Default::default());
-        view.update_in(cx, |app, _, cx| {
-            let Some(Dialog::AddHostFolder { path, .. }) =
-                app.dialog.as_ref().map(|state| &state.dialog)
-            else {
-                panic!("the dialog stays open");
-            };
-            assert_eq!(path.read(cx).value(), "/home/me/docs/api/");
+        assert_eq!(app_path(&view, cx), "/home/me/docs/api/");
+        view.read_with(cx, |app, _| {
             assert_eq!(app.host_folder_list().dir.as_deref(), Some("/home/me/docs/api"));
         });
         cx.run_until_parked();
         let up = cx.debug_bounds("host-folder-up").expect("the row is drawn").center();
         cx.simulate_click(up, Default::default());
-        view.update_in(cx, |app, _, cx| {
-            let Some(Dialog::AddHostFolder { path, .. }) =
-                app.dialog.as_ref().map(|state| &state.dialog)
-            else {
-                panic!("the dialog stays open");
-            };
-            assert_eq!(path.read(cx).value(), "/home/me/docs/");
-        });
-        // The Tab key itself completes in the field.
+        assert_eq!(app_path(&view, cx), "/home/me/docs/");
+
+        // The Tab key itself completes, and keeps the keyboard in the field.
         view.update_in(cx, |app, window, cx| {
-            app.listed("/home/me/docs", names(&["api"]), cx);
-            let Some(Dialog::AddHostFolder { path, .. }) =
-                app.dialog.as_ref().map(|state| &state.dialog)
-            else {
-                panic!("the dialog stays open");
-            };
+            let path = app.host_folder_field();
             path.update(cx, |input, cx| {
                 input.set_value("/home/me/docs/a", window, cx);
                 input.focus(window, cx);
             });
+            app.follow_host_folder_field(cx);
+            app.listed("/home/me/docs", &["api"], false, cx);
         });
         // Not with the caret before the end: that is not the name being typed.
         cx.simulate_keystrokes("left tab");
         assert_eq!(app_path(&view, cx), "/home/me/docs/a");
-        view.update_in(cx, |app, window, cx| {
-            let Some(Dialog::AddHostFolder { path, .. }) =
-                app.dialog.as_ref().map(|state| &state.dialog)
-            else {
-                panic!("the dialog stays open");
-            };
-            path.update(cx, |input, cx| {
-                input.set_value("/home/me/docs/a", window, cx);
-                input.focus(window, cx);
-            });
-        });
-        cx.simulate_keystrokes("tab");
+        assert!(field_focused(&view, cx), "Tab stays in the field");
+        cx.simulate_keystrokes("right tab");
         assert_eq!(app_path(&view, cx), "/home/me/docs/api/");
+        cx.simulate_keystrokes("tab");
+        assert!(field_focused(&view, cx), "with nothing to complete, too");
 
         // While the folder submitted is being added, the list changes nothing.
-        view.update_in(cx, |app, _, cx| app.listed("/home/me/docs/api", names(&["v1"]), cx));
+        view.update_in(cx, |app, _, cx| app.listed("/home/me/docs/api", &["v1"], false, cx));
         cx.run_until_parked();
         view.update(cx, |app, _| app.dialog.as_mut().unwrap().busy = true);
         let row = cx.debug_bounds("host-folder-v1").expect("the row is drawn").center();
         cx.simulate_click(row, Default::default());
         assert_eq!(app_path(&view, cx), "/home/me/docs/api/");
         view.update_in(cx, |app, window, cx| {
-            let Some(Dialog::AddHostFolder { path, .. }) =
-                app.dialog.as_ref().map(|state| &state.dialog)
-            else {
-                panic!("the dialog stays open");
-            };
-            path.update(cx, |input, cx| input.set_value("/home/me/docs/api/v", window, cx));
-            assert!(!app.complete_host_folder(window, cx));
+            let path = app.host_folder_field();
+            path.update(cx, |input, cx| {
+                input.set_value("/home/me/docs/api/v", window, cx);
+                input.focus(window, cx);
+            });
+            assert!(app.complete_host_folder(window, cx));
+            assert_eq!(path.read(cx).value(), "/home/me/docs/api/v");
         });
     }
 
     fn app_path(view: &Entity<AppView>, cx: &mut gpui_kit::VisualTestContext) -> String {
-        view.read_with(cx, |app, cx| match app.dialog.as_ref().map(|state| &state.dialog) {
-            Some(Dialog::AddHostFolder { path, .. }) => path.read(cx).value().to_string(),
-            _ => panic!("the dialog stays open"),
+        view.read_with(cx, |app, cx| app.host_folder_field().read(cx).value().to_string())
+    }
+
+    fn field_focused(view: &Entity<AppView>, cx: &mut gpui_kit::VisualTestContext) -> bool {
+        view.update_in(cx, |app, window, cx| {
+            app.host_folder_field().read(cx).focus_handle(cx).is_focused(window)
         })
     }
 
@@ -433,9 +505,11 @@ mod tests {
         let there = tempfile::tempdir().unwrap();
         let there = there.path().canonicalize().unwrap();
         std::fs::create_dir(there.join("app")).unwrap();
-        std::fs::create_dir(there.join("api")).unwrap();
+        std::fs::create_dir(there.join("Api")).unwrap();
+        for n in 0..15 {
+            std::fs::create_dir(there.join(format!("b{n:02}"))).unwrap();
+        }
         std::fs::write(there.join("readme"), "x").unwrap();
-        let typed = format!("{}/a", there.display());
 
         let (_scratch, view, cx) = app_on_repo(cx);
         let machines = host.client.machines().unwrap();
@@ -445,51 +519,54 @@ mod tests {
                 core.machines = machines;
             });
             app.open_add_host_folder(&host.machine, window, cx);
-            let Some(Dialog::AddHostFolder { path, .. }) =
-                app.dialog.as_ref().map(|state| &state.dialog)
-            else {
-                panic!("the dialog is open");
-            };
-            let path = path.clone();
-            app.set_host_folder_field(&path, typed.clone(), window, cx);
         });
-        eventually(cx, "the folder is listed", |cx| {
-            view.read_with(cx, |app, _| app.host_folder_list().names.is_some())
-        });
-        view.read_with(cx, |app, _| {
-            let names = app.host_folder_list().names.as_ref().unwrap();
-            assert_eq!(names.as_ref().unwrap(), &["api".to_owned(), "app".to_owned()]);
-        });
-        // A folder that is not there says so.
-        view.update_in(cx, |app, window, cx| {
-            let Some(Dialog::AddHostFolder { path, .. }) =
-                app.dialog.as_ref().map(|state| &state.dialog)
-            else {
-                panic!("the dialog is open");
-            };
-            let path = path.clone();
-            app.set_host_folder_field(&path, format!("{}/readme/", there.display()), window, cx);
-        });
-        eventually(cx, "the failure is shown", |cx| {
-            view.read_with(cx, |app, _| app.host_folder_list().names.is_some())
-        });
-        view.read_with(cx, |app, _| {
-            let names = app.host_folder_list().names.as_ref().unwrap();
-            assert!(names.as_ref().is_err_and(|reason| reason.contains("is not a folder")), "{names:?}");
-        });
+        // The field starts at the home folder there, and lists it.
+        eventually(cx, "home is filled in", |cx| app_path(&view, cx).ends_with('/'));
+        let ask = |typed: String, cx: &mut gpui_kit::VisualTestContext| {
+            view.update_in(cx, |app, window, cx| {
+                let path = app.host_folder_field();
+                app.set_host_folder_field(&path, typed, window, cx);
+            });
+            // Past the pause that waits for typing to stop.
+            cx.executor().advance_clock(PAUSE);
+            eventually(cx, "the folder is listed", |cx| {
+                view.read_with(cx, |app, _| app.host_folder_list().names.is_some())
+            });
+            view.read_with(cx, |app, _| {
+                let list = app.host_folder_list();
+                (list.names.clone().unwrap(), list.more)
+            })
+        };
+        // Those that begin with what is typed, either case.
+        assert_eq!(ask(format!("{}/a", there.display()), cx), (Ok(names(&["Api", "app"])), false));
+        // No more than ten, and it says there are more.
+        let (some, more) = ask(format!("{}/b", there.display()), cx);
+        assert_eq!(some.unwrap().len(), hosts::FOLDER_LIST_LIMIT);
+        assert!(more);
+        assert_eq!(ask(format!("{}/b1", there.display()), cx).0.unwrap().len(), 5);
+        // A file is not a folder to look in.
+        let (failed, _) = ask(format!("{}/readme/", there.display()), cx);
+        assert!(failed.is_err_and(|reason| reason.contains("is not a folder")));
     }
 
     impl AppView {
-        /// As if the listing last asked for, of `dir`, found `names`.
-        fn listed(&mut self, dir: &str, names: Vec<String>, cx: &mut Context<Self>) {
+        /// As if the listing last asked for, of `dir`, found `found`.
+        fn listed(&mut self, dir: &str, found: &[&str], more: bool, cx: &mut Context<Self>) {
             assert_eq!(self.host_folder_list().dir.as_deref(), Some(dir));
             let asked = self.host_folder_list().asked;
-            self.show_host_folders(asked, Ok(names), cx);
+            self.show_host_folders(asked, Ok((names(found), more)), cx);
         }
 
         fn host_folder_list(&self) -> &HostFolderList {
             match self.dialog.as_ref().map(|state| &state.dialog) {
                 Some(Dialog::AddHostFolder { folders, .. }) => folders,
+                _ => panic!("Add a Folder is open"),
+            }
+        }
+
+        fn host_folder_field(&self) -> Entity<InputState> {
+            match self.dialog.as_ref().map(|state| &state.dialog) {
+                Some(Dialog::AddHostFolder { path, .. }) => path.clone(),
                 _ => panic!("Add a Folder is open"),
             }
         }

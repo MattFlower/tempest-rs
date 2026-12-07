@@ -2323,17 +2323,20 @@ impl AppView {
             let home = cx
                 .background_executor()
                 .spawn(async move {
-                    host.client().exec(Some(&machine), "printf %s \"$HOME\"", None, ASK_WITHIN)
+                    // With a `/` after it, so that the reply's trailing white
+                    // space, which is dropped, is never part of the path.
+                    host.client().exec(Some(&machine), "printf %s/ \"$HOME\"", None, ASK_WITHIN)
                 })
                 .await;
-            let Ok(home) = home else { return };
-            if !home.succeeded() || !home.text().starts_with('/') {
+            let Ok(home) = home.map(|ran| (ran.succeeded(), ran.text())) else { return };
+            let (true, home) = home else { return };
+            if !home.starts_with('/') || !home.ends_with('/') {
                 return;
             }
             let _ = path.update_in(cx, |path, window, cx| {
                 // Only if nothing has been typed meanwhile.
                 if path.value().is_empty() {
-                    path.set_value(format!("{}/", home.text().trim_end_matches('/')), window, cx);
+                    path.set_value(format!("{}/", home.trim_end_matches('/')), window, cx);
                 }
             });
             let _ = this.update(cx, |this, cx| this.follow_host_folder_field(cx));

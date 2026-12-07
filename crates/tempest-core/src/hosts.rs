@@ -591,31 +591,76 @@ else
     -o -type f -print0
 fi";
 
-/// POSIX `/bin/sh` script (`$1` = folder) that prints the names of the
-/// folders in it (links to folders too), NUL-terminated, for the folder
-/// picker of Add a Folder on a host. Exit codes: 2 not found, 3 not a
-/// folder, 4 not to be looked in (no permission to enter or to read it).
+/// At most this many folders are asked of a host at a time; typing more of
+/// the name narrows them.
+pub const FOLDER_LIST_LIMIT: usize = 10;
+
+/// POSIX `/bin/sh` script (`$1` = folder, `$2` = a pattern from
+/// [`folder_glob`], `$3` = most to print) that prints the names of the
+/// folders in it that match (links to folders too), NUL-terminated, for the
+/// folder picker of Add a Folder on a host, then a lone `/` record if there
+/// were more. Exit codes: 2 not found, 3 not a folder, 4 not to be looked
+/// in (no permission to enter or to read it).
 pub const LIST_FOLDERS_SCRIPT: &str = "\
 [ -e \"$1\" ] || exit 2
 [ -d \"$1\" ] || exit 3
 [ -r \"$1\" ] && [ -x \"$1\" ] || exit 4
 cd -- \"$1\" 2>/dev/null || exit 4
-for f in .* *; do
+set +f
+IFS=
+n=0
+for f in $2; do
   [ \"$f\" = \".\" ] || [ \"$f\" = \"..\" ] && continue
-  [ -d \"$f\" ] && printf '%s\\0' \"$f\"
+  [ -d \"$f\" ] || continue
+  if [ \"$n\" -ge \"$3\" ]; then printf '/\\0'; exit 0; fi
+  printf '%s\\0' \"$f\"
+  n=$((n + 1))
 done
 exit 0";
 
-/// The names [`LIST_FOLDERS_SCRIPT`] printed, sorted without regard to case.
-pub fn parse_folder_names(raw: &[u8]) -> Vec<String> {
+/// The shell pattern for [`LIST_FOLDERS_SCRIPT`] matching names that begin
+/// with `fragment`: ASCII letters in either case, `*`, `?` and `[` as
+/// themselves, other characters as typed (a backslash as any one character,
+/// which [`matching_folders`] then narrows). With no `.` typed first,
+/// hidden folders are left out, as the shell leaves them out of `*`.
+pub fn folder_glob(fragment: &str) -> String {
+    let mut glob = String::new();
+    for c in fragment.chars() {
+        match c {
+            c if c.is_ascii_alphabetic() => {
+                glob.push('[');
+                glob.push(c.to_ascii_lowercase());
+                glob.push(c.to_ascii_uppercase());
+                glob.push(']');
+            }
+            '*' | '?' | '[' => {
+                glob.push('[');
+                glob.push(c);
+                glob.push(']');
+            }
+            '\\' => glob.push('?'),
+            c => glob.push(c),
+        }
+    }
+    glob.push('*');
+    glob
+}
+
+/// The names [`LIST_FOLDERS_SCRIPT`] printed, sorted without regard to case,
+/// and whether there were more than it printed.
+pub fn parse_folder_names(raw: &[u8]) -> (Vec<String>, bool) {
+    let mut more = false;
     let mut names: Vec<String> = nul_records(raw)
         .filter_map(|slice| std::str::from_utf8(slice).ok())
-        .filter(|name| !name.is_empty() && *name != "." && *name != ".." && !name.contains('/'))
+        .filter(|name| {
+            more |= *name == "/";
+            !name.is_empty() && *name != "." && *name != ".." && !name.contains('/')
+        })
         .map(str::to_owned)
         .collect();
     names.sort_by_key(|name| (name.to_lowercase(), name.clone()));
     names.dedup();
-    names
+    (names, more)
 }
 
 /// What is typed in a folder field, split into the folder to list (`/` for
@@ -1945,53 +1990,55 @@ mod tests {
     }
 
     #[test]
-    fn the_folder_script_lists_folders_and_links_to_them_only() {
+    fn the_folder_script_lists_matching_folders_and_links_to_them_only() {
         let scratch = tempfile::tempdir().unwrap();
         let root = scratch.path();
-        for dir in ["code", ".config", "My Stuff", "-dash"] {
+        for dir in ["code", "Codex", ".config", "My Stuff", "-dash", "a*b", "[x]"] {
             std::fs::create_dir(root.join(dir)).unwrap();
         }
         std::fs::write(root.join("notes.txt"), "x").unwrap();
+        std::fs::write(root.join("coffee"), "x").unwrap();
         std::os::unix::fs::symlink(root.join("code"), root.join("work")).unwrap();
         std::os::unix::fs::symlink(root.join("notes.txt"), root.join("note-link")).unwrap();
         std::os::unix::fs::symlink(root.join("gone"), root.join("dangling")).unwrap();
-        let ran = std::process::Command::new("/bin/sh")
-            .args(["-c", LIST_FOLDERS_SCRIPT, "_"])
-            .arg(root)
-            .output()
-            .unwrap();
-        assert_eq!(ran.status.code(), Some(0));
-        assert_eq!(
-            parse_folder_names(&ran.stdout),
-            ["-dash", ".config", "code", "My Stuff", "work"]
-        );
-
-        let empty = root.join("code");
-        let ran = std::process::Command::new("/bin/sh")
-            .args(["-c", LIST_FOLDERS_SCRIPT, "_"])
-            .arg(&empty)
-            .output()
-            .unwrap();
-        assert_eq!(ran.status.code(), Some(0));
-        assert!(parse_folder_names(&ran.stdout).is_empty());
-
-        let ran = std::process::Command::new("/bin/sh")
-            .args(["-c", LIST_FOLDERS_SCRIPT, "_"])
-            .arg(root.join("notes.txt"))
-            .output()
-            .unwrap();
-        assert_eq!(ran.status.code(), Some(3));
-
-        let list = |dir: &std::path::Path| {
+        let run = |dir: &std::path::Path, fragment: &str, limit: usize| {
             std::process::Command::new("/bin/sh")
                 .args(["-c", LIST_FOLDERS_SCRIPT, "_"])
                 .arg(dir)
+                .arg(folder_glob(fragment))
+                .arg(limit.to_string())
                 .output()
                 .unwrap()
-                .status
-                .code()
         };
-        assert_eq!(list(&root.join("gone")), Some(2));
+        let list = |fragment: &str, limit: usize| {
+            let ran = run(root, fragment, limit);
+            assert_eq!(ran.status.code(), Some(0));
+            parse_folder_names(&ran.stdout)
+        };
+        let names = |list: &[&str]| list.iter().map(|name| name.to_string()).collect::<Vec<_>>();
+        // Everything that is not hidden: folders and links to them.
+        assert_eq!(
+            list("", 20),
+            (names(&["-dash", "[x]", "a*b", "code", "Codex", "My Stuff", "work"]), false)
+        );
+        // Begins with what is typed, either case; hidden only once a `.` is.
+        assert_eq!(list("co", 20), (names(&["code", "Codex"]), false));
+        assert_eq!(list("CO", 20), (names(&["code", "Codex"]), false));
+        assert_eq!(list(".", 20), (names(&[".config"]), false));
+        assert_eq!(list("my s", 20), (names(&["My Stuff"]), false));
+        // Pattern characters typed are themselves.
+        assert_eq!(list("a*", 20), (names(&["a*b"]), false));
+        assert_eq!(list("[", 20), (names(&["[x]"]), false));
+        assert_eq!(list("*", 20), (names(&[]), false));
+        assert_eq!(list("zz", 20), (names(&[]), false));
+        // No more than asked for, and says there were more.
+        let (few, more) = list("", 3);
+        assert_eq!(few.len(), 3);
+        assert!(more);
+        assert_eq!(list("co", 2), (names(&["code", "Codex"]), false));
+
+        assert_eq!(list_code(run(&root.join("notes.txt"), "", 10)), Some(3));
+        assert_eq!(list_code(run(&root.join("gone"), "", 10)), Some(2));
         // Neither entered nor read without permission (unless run as root).
         use std::os::unix::fs::PermissionsExt;
         let private = root.join("private");
@@ -2000,10 +2047,22 @@ mod tests {
         if unsafe { libc::geteuid() } != 0 {
             for mode in [0o111, 0o600] {
                 std::fs::set_permissions(&private, std::fs::Permissions::from_mode(mode)).unwrap();
-                assert_eq!(list(&private), Some(4), "mode {mode:o}");
+                assert_eq!(list_code(run(&private, "", 10)), Some(4), "mode {mode:o}");
             }
         }
         std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn list_code(ran: std::process::Output) -> Option<i32> {
+        ran.status.code()
+    }
+
+    #[test]
+    fn a_folder_pattern_folds_ascii_case_and_quotes_pattern_characters() {
+        assert_eq!(folder_glob(""), "*");
+        assert_eq!(folder_glob("Co"), "[cC][oO]*");
+        assert_eq!(folder_glob("a*?[b]"), "[aA][*][?][[][bB]]*");
+        assert_eq!(folder_glob(".x-1 é\\"), ".[xX]-1 é?*");
     }
 
     #[test]

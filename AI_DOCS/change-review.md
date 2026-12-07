@@ -267,6 +267,20 @@ and leaves Fix at 100 findings, 71% genuine. Two of the three withheld
 required defects stay withheld: other, older paths already emit the same
 text, and the checker holds to that.
 
+**Ask first is ordered by what leaving a finding would cost**
+(`prompt::harm_prompt`, `Check::harm`): the checker is asked, of the
+findings headed there only, whether the worst realistic outcome is serious
+(a leak, lost data, money or an irreversible action, a safety check passed,
+work silently skipped) or limited. Serious ones come first and say so; it
+moves nothing out of the list, and if the step fails the list is in its
+usual order. Measured on the 80 Ask first findings of the fresh run: 24
+were called serious, among them 4 of the 6 required defects there and both
+other genuine findings the judges rated major; 9 of the 11 genuine ones the
+judges rated minor were called limited. Nothing the reviewers report
+separated them (77 of 80 were "major" by the table). The prompt also asks
+how the problem is reached (ordinary, unusual, deliberate); that answer did
+not separate anything and is not used.
+
 The full account is in the research repository (`agentic-dev-research`,
 `research/change-review-measurement`). Not measured yet: the check as built
 in, on fresh runs over the whole dev split, and how much applying a review's

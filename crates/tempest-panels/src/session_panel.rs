@@ -214,6 +214,17 @@ impl SessionPanel {
         }
     }
 
+    /// Canonical pull request URLs currently displayed from the active
+    /// session's transcript for `worktree_path` (newest first), or `None` if
+    /// insights have not loaded for that worktree yet.
+    pub fn listed_pr_urls_for(&self, worktree_path: &str) -> Option<Vec<String>> {
+        let target = self.target.as_ref()?;
+        if target.request.workspace_path != worktree_path {
+            return None;
+        }
+        self.insights.as_ref().map(session_prs)
+    }
+
     /// Point the panel at an agent tab, or at none.
     pub fn set_target(&mut self, target: Option<Target>, cx: &mut Context<Self>) {
         if self.target == target {

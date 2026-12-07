@@ -256,22 +256,22 @@ pub(super) fn check_send_lock_key(pr_key: &str, run_key: &str) -> String {
     format!("{pr_key}\0{run_key}")
 }
 
-fn insights_agent_kind(kind: &str) -> Option<InsightsAgentKind> {
+/// Only providers whose transcript parser extracts PRs strictly from
+/// PR-creation tool outputs (never from free-form assistant mentions) are
+/// scanned in the background; Pi and Antigravity PRs are discovered
+/// authoritatively by `discover_branch_prs` instead.
+fn background_transcript_agent_kind(kind: &str) -> Option<InsightsAgentKind> {
     match kind {
         "claude" => Some(InsightsAgentKind::Claude),
         "codex" => Some(InsightsAgentKind::Codex),
-        "pi" => Some(InsightsAgentKind::Pi),
-        "antigravity" => Some(InsightsAgentKind::Antigravity),
         _ => None,
     }
 }
 
-fn tab_insights_agent_kind(kind: PaneTabKind) -> Option<InsightsAgentKind> {
+fn tab_background_transcript_agent_kind(kind: PaneTabKind) -> Option<InsightsAgentKind> {
     match kind {
         PaneTabKind::Claude => Some(InsightsAgentKind::Claude),
         PaneTabKind::Codex => Some(InsightsAgentKind::Codex),
-        PaneTabKind::Pi => Some(InsightsAgentKind::Pi),
-        PaneTabKind::Antigravity => Some(InsightsAgentKind::Antigravity),
         _ => None,
     }
 }
@@ -479,16 +479,27 @@ impl AppCore {
         self.discover_session_prs(cx);
     }
 
-    /// Scan local agent transcripts across all worktrees (focused or
-    /// background, hydrated or unhydrated) off the main thread so PRs opened by
-    /// background agents are noticed without needing focus or the Session panel.
+    /// Scan local Claude and Codex agent transcripts across all worktrees
+    /// (focused or background, hydrated or unhydrated) off the main thread so
+    /// PRs created by background agents are noticed without needing focus or
+    /// the Session panel. Inactive sessions are only marked complete once a
+    /// read actually reaches EOF so missing/unreadable or > 64 MiB transcripts
+    /// keep progressing on later scans.
     pub(super) fn discover_session_prs(&mut self, cx: &mut Context<Self>) {
         if self.pr_work.scanning_transcripts {
             return;
         }
         self.pr_work.last_transcript_scan = Some(Instant::now());
 
-        let mut targets: Vec<(String, Option<String>, InsightsRequest)> = Vec::new();
+        // `(worktree, terminal_id, kind, session_id, is_live, request)`
+        let mut targets: Vec<(
+            String,
+            Option<String>,
+            InsightsAgentKind,
+            String,
+            bool,
+            InsightsRequest,
+        )> = Vec::new();
         let mut seen: HashSet<(String, InsightsAgentKind, String)> = HashSet::new();
 
         // 1. All live local hosted agents (even in unhydrated background worktrees).
@@ -500,7 +511,7 @@ impl AppCore {
                 continue;
             }
             let (Some(kind), Some(session_id)) =
-                (insights_agent_kind(&hosted.kind), hosted.session.as_ref())
+                (background_transcript_agent_kind(&hosted.kind), hosted.session.as_ref())
             else {
                 continue;
             };
@@ -509,6 +520,9 @@ impl AppCore {
                 targets.push((
                     hosted.worktree.clone(),
                     Some(terminal_id.clone()),
+                    kind,
+                    session_id.clone(),
+                    true,
                     InsightsRequest {
                         workspace_path: hosted.worktree.clone(),
                         agent_kind: Some(kind),
@@ -528,7 +542,7 @@ impl AppCore {
             for pane in tree.all_panes() {
                 for tab in &pane.tabs {
                     let (Some(kind), Some(session_id)) =
-                        (tab_insights_agent_kind(tab.kind), tab.session_id.as_ref())
+                        (tab_background_transcript_agent_kind(tab.kind), tab.session_id.as_ref())
                     else {
                         continue;
                     };
@@ -548,13 +562,16 @@ impl AppCore {
         }
         for (worktree, terminal_id, kind, session_id, is_live) in tree_tabs {
             let key = (worktree.clone(), kind, session_id.clone());
-            if !is_live && !self.pr_work.scanned_inactive_sessions.insert(key.clone()) {
+            if !is_live && self.pr_work.scanned_inactive_sessions.contains(&key) {
                 continue;
             }
             if seen.insert(key) {
                 targets.push((
                     worktree.clone(),
                     terminal_id,
+                    kind,
+                    session_id.clone(),
+                    is_live,
                     InsightsRequest {
                         workspace_path: worktree,
                         agent_kind: Some(kind),
@@ -579,18 +596,21 @@ impl AppCore {
                 };
                 for tab in state.tabs() {
                     let (Some(kind), Some(session_id)) =
-                        (insights_agent_kind(&tab.kind), tab.session_id.as_ref())
+                        (background_transcript_agent_kind(&tab.kind), tab.session_id.as_ref())
                     else {
                         continue;
                     };
                     let key = (worktree.clone(), kind, session_id.clone());
-                    if !self.pr_work.scanned_inactive_sessions.insert(key.clone()) {
+                    if self.pr_work.scanned_inactive_sessions.contains(&key) {
                         continue;
                     }
                     if seen.insert(key) {
                         targets.push((
                             worktree.clone(),
                             tab.terminal_id.clone(),
+                            kind,
+                            session_id.clone(),
+                            false,
                             InsightsRequest {
                                 workspace_path: worktree.clone(),
                                 agent_kind: Some(kind),
@@ -610,14 +630,19 @@ impl AppCore {
         let history = self.history.clone();
         let service = self.insights_service.clone();
         cx.spawn(async move |this, cx| {
-            let found = cx
+            let (found, completed_inactive) = cx
                 .background_executor()
                 .spawn(async move {
                     let mut results: Vec<(String, Option<String>, Vec<String>)> = Vec::new();
-                    for (worktree, terminal_id, request) in targets {
-                        let insights = service.lock().insights(history.aggregator(), &request);
+                    let mut completed: Vec<(String, InsightsAgentKind, String)> = Vec::new();
+                    for (worktree, terminal_id, kind, session_id, is_live, request) in targets {
+                        let (prs, caught_up) =
+                            service.lock().pull_requests_checked(history.aggregator(), &request);
+                        if !is_live && caught_up {
+                            completed.push((worktree.clone(), kind, session_id));
+                        }
                         let mut urls: Vec<String> = Vec::new();
-                        for pr in insights.pull_requests.iter().rev() {
+                        for pr in prs.iter().rev() {
                             let url = pr_key(&pr.url);
                             if !urls.contains(&url) {
                                 urls.push(url);
@@ -627,11 +652,14 @@ impl AppCore {
                             results.push((worktree, terminal_id, urls));
                         }
                     }
-                    results
+                    (results, completed)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.pr_work.scanning_transcripts = false;
+                for key in completed_inactive {
+                    this.pr_work.scanned_inactive_sessions.insert(key);
+                }
                 let mut changed = false;
                 for (worktree, terminal_id, urls) in found {
                     if !this.is_known_worktree(&worktree) {
@@ -972,7 +1000,15 @@ impl AppCore {
             };
             let known = self.worktree_pr_state(path);
             let mut urls: Vec<String> = Vec::new();
-            let listed = self.panel_prs.get(path).into_iter().flatten();
+            // Prefer the active agent tab's exact PR list from SessionPanel so
+            // PRs from other tabs in the same worktree never push visible PRs
+            // past `PRS_SHOWN`.
+            let panel_listed =
+                v.session_panel.as_ref().and_then(|panel| panel.read(cx).listed_pr_urls_for(path));
+            let listed: &[String] = match panel_listed.as_deref() {
+                Some(urls) => urls,
+                None => self.panel_prs.get(path).map(Vec::as_slice).unwrap_or(&[]),
+            };
             for url in known.map(|known| &known.pr_url).into_iter().chain(listed) {
                 let url = pr_key(url);
                 if !urls.contains(&url) && !self.pr_watch.get(&url).dismissed {
@@ -1005,6 +1041,7 @@ impl AppCore {
             .collect();
         let background = self.background_known_prs();
         let mut due: Vec<String> = Vec::new();
+        let defaults_on = self.config.pr_defaults.as_ref().is_some_and(PrDefaultsConfig::any_on);
         for url in shown.iter().chain(&rest).chain(&watched).chain(&background) {
             // Coalesce periodic polls while one is already in flight so a slow
             // fetch finishes instead of being repeatedly superseded.
@@ -1012,10 +1049,21 @@ impl AppCore {
                 continue;
             }
             let on_show = shown.contains(url);
-            let every = if self.pr_watch.prs.get(url).is_some_and(Watch::is_active) {
+            let watch = self.pr_watch.prs.get(url);
+            let needs_initial_poll = !watch.is_some_and(|w| w.dismissed || w.finished)
+                && (self.pr_statuses.get(url).and_then(|(_, detail)| detail.as_ref()).is_none()
+                    || (self.pr_viewer.is_none()
+                        && defaults_on
+                        && !self.pr_is_done(url)
+                        && watch.is_none_or(Watch::is_receipt_only)));
+            let every = if watch.is_some_and(Watch::is_active) {
                 Some(if on_show { SELECTED_EVERY } else { WATCHED_EVERY })
             } else if on_show && !self.pr_is_done(url) {
                 Some(SELECTED_EVERY)
+            } else if needs_initial_poll {
+                // Retry a failed first poll (or a poll that could not resolve
+                // the signed-in viewer for PR defaults) on the backoff cadence.
+                Some(UNREADABLE_EVERY)
             } else {
                 // Asked about once (to populate status and apply PR defaults).
                 None
@@ -2794,5 +2842,310 @@ esac
                 "fresh Open status overrides older finished flag"
             );
         });
+    }
+
+    #[gpui_kit::test]
+    fn ask_fixes_retry_failed_background_polls_inactive_transcripts_pi_mentions_and_visible_panel(
+        cx: &mut TestAppContext,
+    ) {
+        use std::sync::Arc;
+        use tempest_core::agents::claude_project_dir_name;
+        use tempest_core::pane::{Pane, PaneNode, PaneTab};
+        use tempest_core::session_state::OpenPrState;
+        use tempest_core::types::PaneTabKind;
+        use tempest_core::worktree::Worktree;
+        use tempest_history::insights::service::{AgentKind as InsightsAgentKind, Service};
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        eventually(cx, "pr-watch.json read", |cx| {
+            core.read_with(cx, |core, _| core.pr_work.loaded)
+        });
+
+        let bg_wt = scratch._dir.path().join("retry-wt").to_string_lossy().into_owned();
+        let pr_failed = "https://github.com/o/r/pull/101";
+        let pr_no_viewer = "https://github.com/o/r/pull/102";
+
+        let gh = scratch.config.join("fake-gh-ask");
+        write_executable(
+            &gh,
+            r#"#!/bin/sh
+case "$*" in
+  "api user --jq .login")
+    printf 'me\n'
+    ;;
+  "pr view 101 "*)
+    cat <<'JSON'
+{"number":101,"title":"Recovered","body":"","state":"OPEN","isDraft":false,"author":{"login":"me"},"url":"https://github.com/o/r/pull/101","headRefName":"feat/101","headRefOid":"1111111111111111111111111111111111111111","baseRefName":"main","isCrossRepository":false,"createdAt":"2026-12-04T10:05:00Z","updatedAt":"2026-12-04T10:05:00Z","additions":1,"deletions":0,"changedFiles":1,"mergeable":"MERGEABLE","reviewDecision":null,"statusCheckRollup":[],"labels":[]}
+JSON
+    ;;
+  "pr view 102 "*)
+    cat <<'JSON'
+{"number":102,"title":"Viewer recovered","body":"","state":"OPEN","isDraft":false,"author":{"login":"me"},"url":"https://github.com/o/r/pull/102","headRefName":"feat/102","headRefOid":"2222222222222222222222222222222222222222","baseRefName":"main","isCrossRepository":false,"createdAt":"2026-12-04T10:05:00Z","updatedAt":"2026-12-04T10:05:00Z","additions":1,"deletions":0,"changedFiles":1,"mergeable":"MERGEABLE","reviewDecision":null,"statusCheckRollup":[],"labels":[]}
+JSON
+    ;;
+  "api graphql "*)
+    printf '{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]},"comments":{"nodes":[]},"reviews":{"nodes":[]}}}}}\n'
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+"#,
+        );
+
+        // F16: Both a failed first poll (detail = None) and a poll that lacked
+        // `pr_viewer` retry after the backoff interval and apply defaults.
+        let past_backoff =
+            std::time::Instant::now() - super::UNREADABLE_EVERY - std::time::Duration::from_secs(5);
+        view.update(cx, |app, cx| {
+            app.session_panel_visible = false;
+            app.core.update(cx, |core, cx| {
+                core.config.gh_path = Some(gh.to_string_lossy().into_owned());
+                core.config.pr_defaults = Some(PrDefaultsConfig {
+                    auto_fix: Some(true),
+                    merge_when_ready: None,
+                    auto_archive: None,
+                    since: Some("2026-12-04T10:00:00.000Z".into()),
+                });
+                let repo_id = core.repos[0].id.clone();
+                let repo_path = core.repos[0].path.clone();
+                core.worktrees.entry(repo_id).or_default().push(Worktree {
+                    id: "retry-wt".into(),
+                    name: "retry-wt".into(),
+                    path: bg_wt.clone(),
+                    repo_path,
+                    title: None,
+                });
+                core.remember_pr(
+                    &bg_wt,
+                    OpenPrState { bookmark_name: None, pr_url: pr_failed.into() },
+                    cx,
+                );
+                core.panel_prs.insert(bg_wt.clone(), vec![pr_no_viewer.into()]);
+                // Simulate failed first poll for #101 and missing-viewer first poll for #102.
+                core.pr_statuses.insert(pr_failed.into(), (past_backoff, None));
+                core.pr_work.unreadable.insert(pr_failed.into());
+                core.pr_statuses.insert(
+                    pr_no_viewer.into(),
+                    (past_backoff, Some(pr(102, "me", "2026-12-04T10:05:00Z"))),
+                );
+                core.pr_viewer = None;
+            });
+        });
+        core.update(cx, |core, cx| core.poll_prs(cx));
+
+        eventually(cx, "both failed and missing-viewer background PRs retried and watched", |cx| {
+            core.read_with(cx, |core, _| {
+                core.pr_watch.get(pr_failed).auto_fix && core.pr_watch.get(pr_no_viewer).auto_fix
+            })
+        });
+
+        // F14/F17: An inactive session whose transcript is missing on the first
+        // scan is NOT marked complete; once the file appears, a later scan
+        // discovers its PR and marks it complete.
+        let inactive_wt = scratch._dir.path().join("inactive-wt").to_string_lossy().into_owned();
+        let inactive_session = "aaaaaaaa-bbbb-cccc-dddd-000000000103";
+        let pr_late = "https://github.com/o/r/pull/103";
+        let claude = scratch._dir.path().join("claude-ask");
+        let project_dir = claude.join("projects").join(claude_project_dir_name(&inactive_wt));
+        let pi_dir = scratch._dir.path().join("pi-ask");
+        std::fs::create_dir_all(&pi_dir).unwrap();
+        let pi_file = pi_dir.join("pi-mention.jsonl");
+        std::fs::write(
+            &pi_file,
+            format!(
+                "{}\n{}\n",
+                serde_json::json!({"type": "session", "cwd": inactive_wt}),
+                serde_json::json!({
+                    "type": "message",
+                    "timestamp": "t",
+                    "message": {
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": "See https://github.com/o/r/pull/104"}]
+                    }
+                }),
+            ),
+        )
+        .unwrap();
+
+        core.update(cx, |core, _| {
+            let service = Service::new(
+                claude.clone(),
+                scratch._dir.path().join("codex-ask"),
+                scratch._dir.path().join("brain-ask"),
+            );
+            core.insights_service = Arc::new(parking_lot::Mutex::new(service));
+            let repo_id = core.repos[0].id.clone();
+            let repo_path = core.repos[0].path.clone();
+            core.worktrees.entry(repo_id).or_default().push(Worktree {
+                id: "inactive-wt".into(),
+                name: "inactive-wt".into(),
+                path: inactive_wt.clone(),
+                repo_path,
+                title: None,
+            });
+            let mut tab = PaneTab::new(PaneTabKind::Claude, "Claude");
+            tab.session_id = Some(inactive_session.into());
+            core.session
+                .as_mut()
+                .unwrap()
+                .save_pane_state(&inactive_wt, PaneNode::Leaf(Pane::new(Some(tab))).to_state());
+            // F15: Live Pi agent mentioning PR #104 must NOT be claimed by background transcript scan.
+            core.hosted.insert(
+                "pi-live-1".into(),
+                crate::app_view::agents::Hosted {
+                    address: "t-pi".into(),
+                    worktree: inactive_wt.clone(),
+                    kind: "pi".into(),
+                    pid: None,
+                    state: Some("idle".into()),
+                    labelled_at: 0,
+                    turn: 1,
+                    seen_turn: 0,
+                    session: Some(pi_file.to_string_lossy().into_owned()),
+                    instance: None,
+                    created_ms: 100,
+                    notify_on_complete: true,
+                },
+            );
+        });
+
+        // First scan: Claude transcript does not exist yet -> must NOT be marked scanned.
+        core.update(cx, |core, cx| core.discover_session_prs(cx));
+        eventually(cx, "first transcript scan finished", |cx| {
+            core.read_with(cx, |core, _| !core.pr_work.scanning_transcripts)
+        });
+        core.read_with(cx, |core, _| {
+            assert!(
+                !core.pr_work.scanned_inactive_sessions.contains(&(
+                    inactive_wt.clone(),
+                    InsightsAgentKind::Claude,
+                    inactive_session.into(),
+                )),
+                "missing inactive transcript must not be marked scanned"
+            );
+            // F15 assertion: Pi assistant mention was NOT discovered into panel_prs.
+            assert!(
+                !core
+                    .panel_prs
+                    .get(&inactive_wt)
+                    .is_some_and(|urls| urls.contains(&"https://github.com/o/r/pull/104".into())),
+                "Pi assistant text mention must not be claimed by background transcript discovery"
+            );
+        });
+
+        // Now write the Claude transcript (and clear MISS_TIME cache with a fresh Service)
+        // and scan again -> must discover PR #103 and mark the inactive session complete.
+        std::fs::create_dir_all(&project_dir).unwrap();
+        let t_call = serde_json::json!({
+            "type": "assistant",
+            "message": {
+                "role": "assistant",
+                "content": [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "gh pr create"}}]
+            }
+        });
+        let t_res = serde_json::json!({
+            "type": "user",
+            "message": {
+                "role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": "t1", "content": format!("{pr_late}\n")}]
+            }
+        });
+        std::fs::write(
+            project_dir.join(format!("{inactive_session}.jsonl")),
+            format!("{t_call}\n{t_res}\n"),
+        )
+        .unwrap();
+        core.update(cx, |core, cx| {
+            core.insights_service = Arc::new(parking_lot::Mutex::new(Service::new(
+                claude.clone(),
+                scratch._dir.path().join("codex-ask"),
+                scratch._dir.path().join("brain-ask"),
+            )));
+            core.discover_session_prs(cx);
+        });
+        eventually(cx, "late inactive transcript discovered and marked complete", |cx| {
+            core.read_with(cx, |core, _| {
+                !core.pr_work.scanning_transcripts
+                    && core
+                        .panel_prs
+                        .get(&inactive_wt)
+                        .is_some_and(|urls| urls.contains(&pr_late.into()))
+                    && core.pr_work.scanned_inactive_sessions.contains(&(
+                        inactive_wt.clone(),
+                        InsightsAgentKind::Claude,
+                        inactive_session.into(),
+                    ))
+            })
+        });
+
+        // F18: visible_panel_prs uses the active SessionPanel's own listed PRs
+        // so PRs from another agent tab in `panel_prs` cannot push visible PRs
+        // past `PRS_SHOWN`.
+        let active_session = "aaaaaaaa-bbbb-cccc-dddd-000000000105";
+        let active_pr = "https://github.com/o/r/pull/105";
+        let active_project =
+            claude.join("projects").join(claude_project_dir_name(&scratch.worktree));
+        std::fs::create_dir_all(&active_project).unwrap();
+        let active_res = serde_json::json!({
+            "type": "user",
+            "message": {
+                "role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": "t1", "content": format!("{active_pr}\n")}]
+            }
+        });
+        std::fs::write(
+            active_project.join(format!("{active_session}.jsonl")),
+            format!("{t_call}\n{active_res}\n"),
+        )
+        .unwrap();
+
+        view.update_in(cx, |app, window, cx| {
+            app.session_panel_visible = true;
+            app.core.update(cx, |core, _| {
+                // Five PRs from another agent tab sit at the front of `panel_prs`.
+                core.panel_prs.insert(
+                    scratch.worktree.clone(),
+                    (201..=205).map(|n| format!("https://github.com/o/r/pull/{n}")).collect(),
+                );
+                if let Some(tree) = core.trees.get(&scratch.worktree).cloned()
+                    && let Some(pane_id) = tree.all_panes().first().map(|p| p.id.clone())
+                {
+                    let mut tab = PaneTab::new(PaneTabKind::Claude, "Claude");
+                    tab.session_id = Some(active_session.into());
+                    let tab_id = tab.id.clone();
+                    let updated = tree.updating_pane(&pane_id, &|pane| {
+                        let mut pane = pane.clone();
+                        pane.tabs.push(tab.clone());
+                        pane.selected_tab_id = Some(tab_id.clone());
+                        pane
+                    });
+                    core.trees.insert(scratch.worktree.clone(), updated);
+                }
+            });
+            app.sync_session_panel(window, cx);
+        });
+
+        eventually(cx, "active SessionPanel loaded its own PR", |cx| {
+            view.read_with(cx, |app, cx| {
+                app.session_panel.as_ref().is_some_and(|panel| {
+                    panel
+                        .read(cx)
+                        .listed_pr_urls_for(&scratch.worktree)
+                        .is_some_and(|urls| urls.contains(&active_pr.into()))
+                })
+            })
+        });
+
+        let (shown, _) = core.read_with(cx, |core, cx| core.visible_panel_prs(cx));
+        assert!(
+            shown.contains(&active_pr.into()),
+            "active SessionPanel PR must stay in `shown`: {shown:?}"
+        );
+        assert!(
+            !shown.contains(&"https://github.com/o/r/pull/201".into()),
+            "other tab's hidden PRs must not crowd `shown`: {shown:?}"
+        );
     }
 }

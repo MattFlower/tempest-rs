@@ -542,7 +542,7 @@ impl Args<'_> {
 
     fn opt_flag(&self, key: &str) -> Result<Option<bool>, ControlError> {
         match self.0.get(key) {
-            None | Some(Value::Null) => Ok(None),
+            None => Ok(None),
             Some(Value::Bool(flag)) => Ok(Some(*flag)),
             Some(_) => Err(invalid(format!("Argument '{key}' must be a boolean"))),
         }
@@ -1602,6 +1602,7 @@ mod tests {
                 call("list_agents", json!({})),
                 call("launch_agent", json!({ "agent": "gemini" })),
                 call("launch_agent", json!({ "agent": "codex", "notify_on_complete": "no" })),
+                call("launch_agent", json!({ "agent": "codex", "notify_on_complete": null })),
                 call("read_agent_output", json!({ "target_id": 7 })),
                 call("wait_for_agent", json!({ "target_id": "a", "wait_for": "soon" })),
                 Value::String("not a request".into()),
@@ -1614,11 +1615,12 @@ mod tests {
         assert_eq!(body(&answers[0])["code"], "tempest_not_running");
         assert_eq!(body(&answers[1])["code"], "invalid_agent");
         assert_eq!(body(&answers[2])["error"], "Argument 'notify_on_complete' must be a boolean");
-        assert_eq!(body(&answers[3])["error"], "Argument 'target_id' must be a string");
+        assert_eq!(body(&answers[3])["error"], "Argument 'notify_on_complete' must be a boolean");
+        assert_eq!(body(&answers[4])["error"], "Argument 'target_id' must be a string");
         assert!(
-            body(&answers[4])["error"].as_str().unwrap().starts_with("Invalid wait_for 'soon'")
+            body(&answers[5])["error"].as_str().unwrap().starts_with("Invalid wait_for 'soon'")
         );
-        assert_eq!(answers.len(), 5, "a message with no id is not answered");
+        assert_eq!(answers.len(), 6, "a message with no id is not answered");
     }
 
     #[test]

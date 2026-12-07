@@ -42,12 +42,11 @@ Host worktrees are not in `AppView::worktrees` and have no local repository
 (one may have a repository on its host: see the next section).
 Code that looks a worktree up there finds nothing, which is what keeps
 local-only features away from them; `refused_on_host` turns the commands
-that are still local-only (`LOCAL_ONLY`: scripts, pull requests, Find in
-Files, the Session panel, workspace Claude settings) into a notice. If you
+that are still local-only (`LOCAL_ONLY`: scripts, pull requests, Replace
+in Files, the Session panel, workspace Claude settings) into a notice. If you
 add a command that reads local-only state for the worktree, add it to that
 list. The things that follow the selection by themselves are guarded where
-they start: `refresh_scripts`, `find_changed`, the Session panel
-(`select_worktree` closes Find, while keeping the Files sidebar open).
+they start: `refresh_scripts` and the Session panel.
 
 `SessionStateStore::load` drops saved worktrees whose directory is gone; a
 host path is exempt, and goes when the folder is removed
@@ -223,6 +222,27 @@ path form in the file tree, editor tabs, saved session state and layout
 - **Go to File (`⌘P`) and Open Recent File (`⌘E`)**: Go to File lists files on
   the host via `git ls-files -z` (or `find` pruning `DEFAULT_IGNORED_DIRS`
   outside Git), capped at `MAX_FILES`.
+- **Find in Files (`app_view/find.rs`, `HostFs::search`)**: runs whole on the
+  host, as tempest2's design has it: one `machine.exec` of
+  `find_in_files::host_search_script` with the folder as `cwd` and the query
+  as an argument (never in the script). The script uses `rg --json` if the
+  host has it, else `git grep -z` in a repository (with the `grep.*`
+  settings that change its output pinned, and `DEFAULT_IGNORED_DIRS`
+  excluded by pathspec), else `grep -r --null`, names the tool on its first
+  line, and stops the search with `head` after `HOST_OUTPUT_LINES`.
+  `parse_host_search` reads grep records name first (a name can hold a
+  newline), finds the highlights again for the grep tools (with Rust's
+  `regex` for a regular expression, so ERE-only syntax is listed but not
+  highlighted), drops paths that are absolute, climb out with `..`, or pass
+  through `DEFAULT_IGNORED_DIRS`, and only then applies the
+  `MAX_LINES_PER_FILE` and `MAX_RESULTS` caps.
+  `SearchWithSnapshots::from_matches` groups the matches by file for the
+  panel without reading them (no snapshot, so nothing to replace against).
+  Host searches from a window run one at a time behind an async lock
+  (`FindSearches`); one whose cancel flag a later query has set skips its
+  turn, so typing never fills herdr-core's `exec` slots. Replace in Files
+  stays local-only: the Show Replace toggle is hidden on a host folder and
+  `replace-in-files` is in `LOCAL_ONLY`.
 - **Git view (`vcs_view.rs`, `host_fs::RemoteGit`)**: shares `GitChanges` via
   the `GitHost` trait. Every Git command runs through `machine.exec` with
   `argv` (`["git", "--literal-pathspecs", ...]`, no shell quoting, `-z`
@@ -610,7 +630,7 @@ loop --session tempest3-smoke-far`, write a `hosts.json` naming a folder on
 ## Not built
 
 From the design agreed for tempest2's `ssh-remotes` workspace (its
-`AI_DOCS/ssh-hosts.md`): Find in Files, jj view, external formatters and LSP
+`AI_DOCS/ssh-hosts.md`): jj view, external formatters and LSP
 over the line, scripts and pull requests for host folders, moving a session
 host → Mac or host → host, detecting a dev server's port automatically from
 terminal output, history and AI Context for host sessions.

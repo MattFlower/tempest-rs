@@ -754,6 +754,48 @@ pub struct SearchWithSnapshots {
     pub files: Vec<FileSearchGroup>,
 }
 
+impl SearchWithSnapshots {
+    /// Matches found where this machine cannot read the files (a folder on
+    /// a host), grouped by file under `root` for the panel. No file was
+    /// read, so there is no snapshot to replace against.
+    pub fn from_matches(result: SearchResult, root: &str) -> SearchWithSnapshots {
+        let mut by_file: BTreeMap<String, Vec<SearchLine>> = BTreeMap::new();
+        for found in result.matches {
+            by_file.entry(found.file_path).or_default().push(SearchLine::from_untruncated(
+                found.line_number,
+                &found.line_text,
+                found.submatches,
+            ));
+        }
+        let files = by_file
+            .into_iter()
+            .map(|(file_path, lines)| FileSearchGroup {
+                relative_path: file_path
+                    .strip_prefix(root)
+                    .map(|below| below.trim_start_matches('/'))
+                    .unwrap_or(&file_path)
+                    .to_owned(),
+                file_path,
+                canonical_path: None,
+                sha256: None,
+                is_unsaved_buffer: false,
+                skip_reason: None,
+                lines,
+                hit_file_limit: false,
+            })
+            .collect();
+        SearchWithSnapshots {
+            result: SearchResult {
+                matches: Vec::new(),
+                truncated: result.truncated,
+                oversized_files: Vec::new(),
+                error: result.error,
+            },
+            files,
+        }
+    }
+}
+
 fn scan_lines<'a>(
     items: impl Iterator<Item = (u32, &'a str)>,
     compiled: &CompiledQuery,

@@ -476,6 +476,7 @@ pub struct AppView {
     refocus: bool,
     /// Find in Files, when it is open.
     find: Option<find::FindPanel>,
+    find_searches: find::FindSearches,
     /// The worktrees showing their VCS view in place of their panes.
     vcs_mode: HashSet<String>,
     git_views: HashMap<String, Entity<crate::vcs_view::GitView>>,
@@ -721,6 +722,7 @@ impl AppView {
             notice: None,
             refocus,
             find: None,
+            find_searches: Default::default(),
             vcs_mode: HashSet::new(),
             git_views: HashMap::new(),
             jj_views: HashMap::new(),

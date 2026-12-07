@@ -1,7 +1,8 @@
 //! Find and Replace in Files: searches the current worktree off the main
 //! thread, previews replacements before writing, supports per-match / per-file
 //! / Replace All with confirmation, live dirty-editor buffer updates,
-//! app-scoped multi-window synchronization, and Undo.
+//! app-scoped multi-window synchronization, and Undo. A folder on a host is
+//! searched there, through herdr-core; Replace is not offered for one.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
@@ -157,6 +158,15 @@ pub(super) struct FindPanel {
     running: Option<RunningReplace>,
     last_report: Option<OperationReport>,
     show_skipped_details: bool,
+}
+
+/// Kept by the window across panels.
+#[derive(Default)]
+pub(super) struct FindSearches {
+    /// Searches on a host run one at a time, so typing never fills
+    /// herdr-core's slots for running programs there. Waiting for a turn
+    /// holds no thread.
+    host_turn: Arc<futures::lock::Mutex<()>>,
 }
 
 fn shown_path(worktree: &str, file_path: &str) -> String {
@@ -702,7 +712,9 @@ impl AppView {
     }
 
     fn find_changed_with_delay(&mut self, delay: Duration, cx: &mut Context<Self>) {
-        let worktree = self.local_worktree();
+        let worktree = self.selected.clone();
+        let host = self.core.read(cx).host.clone();
+        let host_turn = self.find_searches.host_turn.clone();
         let Some(panel) = &mut self.find else { return };
         if let Some(prev) = panel.search_cancel.take() {
             prev.store(true, Ordering::Relaxed);
@@ -724,7 +736,11 @@ impl AppView {
         panel.search_cancel = Some(cancel.clone());
         panel.searching = true;
         panel.compiled = CompiledQuery::compile(&query).ok();
-        let dirty_buffers = self.core.read(cx).dirty_buffers_in_worktree(cx);
+        let dirty_buffers = if tempest_core::hosts::is_host_path(&worktree) {
+            HashMap::new()
+        } else {
+            self.core.read(cx).dirty_buffers_in_worktree(cx)
+        };
 
         cx.spawn(async move |this, cx| {
             if !delay.is_zero() {
@@ -744,13 +760,34 @@ impl AppView {
             let found = cx
                 .background_executor()
                 .spawn(async move {
-                    find_in_files::search_with_snapshots(
-                        &wt_bg,
-                        &q_bg,
-                        &PathResolver::default(),
-                        &dirty_buffers,
-                        &cancel_bg,
-                    )
+                    let worktree = wt_bg.to_string_lossy();
+                    let Some((machine, there)) = tempest_core::hosts::parse_host_path(&worktree)
+                    else {
+                        return find_in_files::search_with_snapshots(
+                            &wt_bg,
+                            &q_bg,
+                            &PathResolver::default(),
+                            &dirty_buffers,
+                            &cancel_bg,
+                        );
+                    };
+                    let Some(host) = host else {
+                        return SearchWithSnapshots {
+                            result: find_in_files::SearchResult {
+                                error: Some("herdr-core (hc) is not running.".into()),
+                                ..Default::default()
+                            },
+                            files: Vec::new(),
+                        };
+                    };
+                    let _turn = host_turn.lock().await;
+                    // Typed past while waiting for the one before.
+                    if cancel_bg.load(Ordering::Relaxed) {
+                        return SearchWithSnapshots::default();
+                    }
+                    let found = crate::host_fs::HostFs::new(host.client().clone(), machine)
+                        .search(there, &q_bg);
+                    SearchWithSnapshots::from_matches(found, &worktree)
                 })
                 .await;
             if cancel.load(Ordering::Relaxed) {
@@ -1546,11 +1583,13 @@ impl AppView {
             .icon(IconName::X)
             .tooltip("Close (Esc)")
             .on_click(cx.listener(|this, _, window, cx| this.toggle_find(window, cx)));
+        // Replace writes files here: not offered for a folder on a host.
+        let on_host = tempest_core::hosts::is_host_path(&worktree);
         let search_row = hbox()
             .px_2()
             .py_1p5()
             .gap_1()
-            .child(toggle_replace)
+            .when(!on_host, |row| row.child(toggle_replace))
             .child(div().flex_1().child(Input::new(&panel.input).appearance(false)))
             .child(case_btn)
             .child(regex_btn)
@@ -2708,5 +2747,95 @@ mod tests {
         });
         assert_eq!(ed.read_with(cx, |e, cx| e.text_for_test(cx)).as_deref(), Some("next buf\n"));
         assert_eq!(ed2.read_with(cx, |e, cx| e.text_for_test(cx)).as_deref(), Some("tok buf2\n"));
+    }
+
+    #[gpui_kit::test]
+    fn a_folder_on_a_host_is_searched_there(cx: &mut TestAppContext) {
+        use crate::host_fs::test_support::ScratchHost;
+        use tempest_term::hosted::SessionHost;
+
+        let Some(host) = ScratchHost::start("find") else {
+            eprintln!("skipped: hc is not installed");
+            return;
+        };
+        let remote_dir = tempfile::tempdir().unwrap();
+        let there = remote_dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(there.join("src")).unwrap();
+        std::fs::write(there.join("src/lib.rs"), "pub fn f() {}\n\nfn far_needle() {}\n").unwrap();
+        std::fs::write(there.join("notes.txt"), "nothing to see\n").unwrap();
+        let there_str = there.to_string_lossy().into_owned();
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let machines = host.client.machines().unwrap();
+        let worktree = view.update_in(cx, |app, window, cx| {
+            let worktree = app.core.update(cx, |core, _| {
+                core.host = Some(SessionHost::from_client(host.client.clone()));
+                core.machines = machines;
+                core.host_folders.add(&host.machine, &there_str).unwrap()
+            });
+            app.select_worktree(&worktree, window, cx);
+            // Offered, not refused as on this Mac only.
+            app.run_command("find-in-files", window, cx);
+            assert!(app.notice.is_none(), "{:?}", app.notice);
+            assert!(app.find.is_some());
+            worktree
+        });
+        cx.simulate_input("far_NEEDLE");
+        // Past the pause the search waits for.
+        cx.run_until_parked();
+        cx.executor().advance_clock(DEBOUNCE * 2);
+        eventually(cx, "the host's match is listed", |cx| {
+            view.read_with(cx, |app, _| {
+                app.find
+                    .as_ref()
+                    .and_then(|panel| panel.search.as_ref())
+                    .is_some_and(|search| !search.data.files.is_empty())
+            })
+        });
+        let lib = format!("{worktree}/src/lib.rs");
+        view.read_with(cx, |app, _| {
+            let panel = app.find.as_ref().unwrap();
+            let data = &panel.search.as_ref().unwrap().data;
+            assert_eq!(data.result.error, None);
+            assert_eq!(data.files.len(), 1);
+            let file = &data.files[0];
+            assert_eq!(
+                (file.file_path.as_str(), file.relative_path.as_str()),
+                (lib.as_str(), "src/lib.rs")
+            );
+            assert_eq!(file.lines.len(), 1);
+            assert_eq!(file.lines[0].line_number, 3);
+            assert_eq!(file.lines[0].submatches, [(3, 13)]);
+            assert_eq!(panel.flat_matches.len(), 1);
+            assert!(!panel.replace_open);
+        });
+
+        // Choosing it opens the file on the host, at its line.
+        cx.simulate_keystrokes("enter");
+        eventually(cx, "the host file is open at the match", |cx| {
+            view.read_with(cx, |app, cx| {
+                let Some(tab) = app.current_pane(cx).and_then(|pane| pane.selected_tab()) else {
+                    return false;
+                };
+                tab.editor_file_path.as_deref() == Some(lib.as_str())
+                    && app.core.read(cx).editors.get(&tab.id).is_some_and(|editor| {
+                        let editor = editor.read(cx);
+                        editor.text_for_test(cx).is_some_and(|text| text.contains("far_needle"))
+                            && editor.cursor_line(cx) == Some(2)
+                    })
+            })
+        });
+        view.read_with(cx, |app, _| assert!(app.find.is_none()));
+
+        // Replace is not offered there; going to another worktree closes Find.
+        view.update_in(cx, |app, window, cx| {
+            app.run_command("replace-in-files", window, cx);
+            assert!(app.find.is_none());
+            app.notice = None;
+            app.run_command("find-in-files", window, cx);
+            assert!(app.find.is_some());
+            app.select_worktree(&scratch.worktree, window, cx);
+            assert!(app.find.is_none());
+        });
     }
 }

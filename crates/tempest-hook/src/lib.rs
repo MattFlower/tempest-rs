@@ -29,7 +29,7 @@ pub struct TerminalSnapshot {
 /// Extract the current session id and reported state from a herdr-core
 /// `terminal.get` JSON-RPC response, matching `HcTerminal::reported_state`.
 pub fn terminal_snapshot_from_rpc(response: &Value) -> Option<TerminalSnapshot> {
-    let result = response.get("result")?;
+    let result = response.get("result").and_then(Value::as_object)?;
     let labels = result.get("labels").and_then(Value::as_object);
     let label = |key: &str| {
         labels.and_then(|map| map.get(key)).and_then(Value::as_str).filter(|s| !s.is_empty())
@@ -516,6 +516,17 @@ mod tests {
                 session_id: Some("main-1".to_owned()),
                 state: Some("working".to_owned()),
             })
+        );
+
+        // Non-object or null `result` must return None so callers treat the
+        // lookup as Unavailable rather than Known(empty).
+        assert_eq!(
+            terminal_snapshot_from_rpc(&json!({ "jsonrpc": "2.0", "id": 1, "result": null })),
+            None
+        );
+        assert_eq!(
+            terminal_snapshot_from_rpc(&json!({ "jsonrpc": "2.0", "id": 1, "result": "bad" })),
+            None
         );
     }
 }

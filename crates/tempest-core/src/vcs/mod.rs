@@ -654,6 +654,81 @@ impl Tool {
         ))
     }
 
+    /// Run and capture up to `max_bytes` of raw stdout without buffering the
+    /// rest of the stream. If stdout exceeds `max_bytes`, kills the child early
+    /// and returns the prefix captured so far with `truncated == true`.
+    /// When not truncated, returns an error on non-zero exit status.
+    pub fn output_raw_prefix(
+        &self,
+        args: &[&str],
+        cwd: &Path,
+        max_bytes: u64,
+    ) -> Result<(Vec<u8>, bool), VcsError> {
+        use std::io::Read as _;
+        const MAX_STDERR_BYTES: u64 = 4 * 1024;
+
+        let binary = self
+            .resolver
+            .resolve(&self.binary, self.configured.as_deref())
+            .map_err(|error| VcsError::new(error.to_string()))?;
+        let mut command = Command::new(&binary);
+        command
+            .args(args)
+            .current_dir(cwd)
+            .env("PATH", self.resolver.search_path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command.spawn().map_err(|error| {
+            VcsError::new(format!("{} {}: {error}", self.binary, args.join(" ")))
+        })?;
+        let mut stdout_pipe = child.stdout.take();
+        let mut stderr_pipe = child.stderr.take();
+        let (stdout_res, stderr_res) = std::thread::scope(|scope| {
+            let err_reader = scope.spawn(move || -> std::io::Result<Vec<u8>> {
+                let mut buf = Vec::new();
+                if let Some(pipe) = stderr_pipe.take() {
+                    pipe.take(MAX_STDERR_BYTES).read_to_end(&mut buf)?;
+                }
+                Ok(buf)
+            });
+            let mut out_buf = Vec::new();
+            let out_res = match stdout_pipe.take() {
+                Some(pipe) => pipe.take(max_bytes + 1).read_to_end(&mut out_buf),
+                None => Ok(0),
+            };
+            if out_buf.len() as u64 > max_bytes {
+                let _ = child.kill();
+            }
+            let err_res = err_reader
+                .join()
+                .unwrap_or_else(|_| Err(std::io::Error::other("stderr reader thread panicked")));
+            (out_res.map(|_| out_buf), err_res)
+        });
+        let status = child.wait().map_err(|error| {
+            VcsError::new(format!("{} {}: {error}", self.binary, args.join(" ")))
+        })?;
+        let mut stdout_bytes = stdout_res.map_err(|error| {
+            VcsError::new(format!("{} {}: {error}", self.binary, args.join(" ")))
+        })?;
+        let truncated = stdout_bytes.len() as u64 > max_bytes;
+        if truncated {
+            stdout_bytes.truncate(max_bytes as usize);
+            return Ok((stdout_bytes, true));
+        }
+        if !status.success() {
+            let stderr = String::from_utf8_lossy(&stderr_res.unwrap_or_default()).into_owned();
+            return Err(VcsError::new(format!(
+                "{} {} failed (exit {}): {}",
+                self.binary,
+                args.join(" "),
+                status.code().unwrap_or(-1),
+                stderr.trim()
+            )));
+        }
+        Ok((stdout_bytes, false))
+    }
+
     /// Run and return stdout; a non-zero exit is an error carrying stderr.
     pub(crate) fn run(&self, args: &[&str], cwd: &Path) -> Result<String, VcsError> {
         let output = self.output(args, cwd)?;

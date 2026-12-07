@@ -187,11 +187,14 @@ impl SidebarTarget {
     /// which case whatever was shown before should stay.
     pub fn info(&self) -> Option<SidebarInfo> {
         let path = Path::new(&self.worktree_path);
+        let bookmark_name = self.provider.bookmark_name(path).ok()?;
+        let diff_stats = Some(self.provider.diff_stats(path).ok()?);
+        let branch_health = self.provider.branch_health(path);
         let (created_at_ms, last_modified_at_ms) = self.timestamps();
         Some(SidebarInfo {
-            bookmark_name: self.provider.bookmark_name(path).ok()?,
-            diff_stats: Some(self.provider.diff_stats(path).ok()?),
-            branch_health: self.provider.branch_health(path),
+            bookmark_name,
+            diff_stats,
+            branch_health,
             created_at_ms,
             last_modified_at_ms,
         })

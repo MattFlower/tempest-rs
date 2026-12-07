@@ -518,13 +518,29 @@ impl VcsProvider for GitProvider {
     }
 
     fn last_modified_time_ms(&self, worktree_path: &Path) -> Option<i64> {
+        const MAX_STATUS_BYTES: u64 = 256 * 1024;
         let mut latest = self.last_commit_time(worktree_path).and_then(|s| s.checked_mul(1000));
         latest = max_timestamp(latest, path_modified_ms(worktree_path));
-        if let Ok((0, stdout, _)) = self.run_raw(
-            &["--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=normal"],
+        if let Ok((stdout, truncated)) = self.git.output_raw_prefix(
+            &[
+                "-c",
+                "color.ui=never",
+                "--no-optional-locks",
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--untracked-files=all",
+            ],
             worktree_path,
+            MAX_STATUS_BYTES,
         ) {
-            latest = max_timestamp(latest, latest_dirty_mtime_ms(worktree_path, &stdout));
+            let slice = if truncated {
+                // Keep only complete NUL-terminated records when killed early.
+                stdout.iter().rposition(|&b| b == 0).map_or(&[][..], |end| &stdout[..=end])
+            } else {
+                &stdout[..]
+            };
+            latest = max_timestamp(latest, latest_dirty_mtime_ms(worktree_path, slice));
         }
         latest
     }
@@ -591,6 +607,19 @@ impl VcsProvider for GitProvider {
     }
 }
 
+fn rel_path_from_bytes(bytes: &[u8]) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        Path::new(OsStr::from_bytes(bytes)).to_path_buf()
+    }
+    #[cfg(not(unix))]
+    {
+        PathBuf::from(String::from_utf8_lossy(bytes).as_ref())
+    }
+}
+
 /// Latest modification timestamp among changed/untracked paths reported by
 /// `git status --porcelain=v1 -z`, capped so huge dirty trees stay fast.
 fn latest_dirty_mtime_ms(worktree_path: &Path, raw: &[u8]) -> Option<i64> {
@@ -604,10 +633,9 @@ fn latest_dirty_mtime_ms(worktree_path: &Path, raw: &[u8]) -> Option<i64> {
         }
         let (x, y) = (entry[0], entry[1]);
         let path_bytes = &entry[3..];
+        let is_rename_or_copy = matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C');
         // Rename/copy entries emit the original path as the next NUL token.
-        if matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C') {
-            let _ = iter.next();
-        }
+        let orig_bytes = if is_rename_or_copy { iter.next() } else { None };
         if path_bytes.is_empty() {
             continue;
         }
@@ -615,17 +643,18 @@ fn latest_dirty_mtime_ms(worktree_path: &Path, raw: &[u8]) -> Option<i64> {
         if checked > MAX_STAT_ENTRIES {
             break;
         }
-        #[cfg(unix)]
-        let rel = {
-            use std::ffi::OsStr;
-            use std::os::unix::ffi::OsStrExt;
-            Path::new(OsStr::from_bytes(path_bytes)).to_path_buf()
-        };
-        #[cfg(not(unix))]
-        let rel = PathBuf::from(String::from_utf8_lossy(path_bytes).as_ref());
-        let full = worktree_path.join(&rel);
+        let full = worktree_path.join(rel_path_from_bytes(path_bytes));
         let mtime = symlink_modified_ms(&full).or_else(|| full.parent().and_then(path_modified_ms));
         latest = max_timestamp(latest, mtime);
+        // Pure renames preserve the file's mtime, so check source and
+        // destination directory mtimes as well.
+        if is_rename_or_copy {
+            latest = max_timestamp(latest, full.parent().and_then(path_modified_ms));
+            if let Some(orig) = orig_bytes.filter(|b| !b.is_empty()) {
+                let orig_full = worktree_path.join(rel_path_from_bytes(orig));
+                latest = max_timestamp(latest, orig_full.parent().and_then(path_modified_ms));
+            }
+        }
     }
     latest
 }
@@ -706,6 +735,56 @@ mod tests {
             "nested file edit should advance last_modified_time_ms ({after} > {before})"
         );
         assert_eq!(git.last_modified_time_ms(&root.join("missing")), None);
+    }
+
+    #[test]
+    fn last_modified_time_ms_reflects_in_place_edits_inside_untracked_dirs_and_staged_renames() {
+        let (_guard, root) = scratch();
+        let repo = git_repo(&root, "app");
+        let git = GitProvider::new(&repo, tool("git"));
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::create_dir_all(repo.join("docs")).unwrap();
+        std::fs::write(repo.join("src/old.txt"), "unchanged\n").unwrap();
+        std::fs::write(repo.join("docs/keep.txt"), "keep\n").unwrap();
+        sh(&repo, "git add src/old.txt docs/keep.txt && git commit -qm setup");
+
+        // Create an untracked directory containing a file, wait, then overwrite the file in place.
+        std::fs::create_dir_all(repo.join("drafts")).unwrap();
+        std::fs::write(repo.join("drafts/note.txt"), "v1\n").unwrap();
+        let after_create = git.last_modified_time_ms(&repo).expect("has modified time");
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        std::fs::write(repo.join("drafts/note.txt"), "v2 in place\n").unwrap();
+        let after_in_place = git.last_modified_time_ms(&repo).expect("has modified time");
+        assert!(
+            after_in_place > after_create,
+            "overwriting an existing file inside an untracked dir must advance last_modified_time_ms ({after_in_place} > {after_create})"
+        );
+
+        // Remove the untracked dir and test a pure staged rename between existing nested dirs.
+        std::fs::remove_dir_all(repo.join("drafts")).unwrap();
+        let before_rename = git.last_modified_time_ms(&repo).expect("has modified time");
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        sh(&repo, "git mv src/old.txt docs/new.txt");
+        let after_rename = git.last_modified_time_ms(&repo).expect("has modified time");
+        assert!(
+            after_rename > before_rename,
+            "a pure staged rename between nested dirs must advance last_modified_time_ms ({after_rename} > {before_rename})"
+        );
+    }
+
+    #[test]
+    fn output_raw_prefix_truncates_large_output_without_buffering_everything() {
+        let (_guard, root) = scratch();
+        let (bytes, truncated) = tool("sh")
+            .output_raw_prefix(&["-c", "yes abcdefghij | head -c 10000"], &root, 64)
+            .unwrap();
+        assert!(truncated);
+        assert_eq!(bytes.len(), 64);
+
+        let (small, small_truncated) =
+            tool("sh").output_raw_prefix(&["-c", "printf hello"], &root, 64).unwrap();
+        assert!(!small_truncated);
+        assert_eq!(small, b"hello");
     }
 
     #[test]

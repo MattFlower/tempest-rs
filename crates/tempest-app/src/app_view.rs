@@ -4108,13 +4108,7 @@ impl AppView {
             let (hidden, shown): (Vec<&Worktree>, Vec<&Worktree>) =
                 ordered.iter().partition(|worktree| self.is_worktree_hidden(&worktree.path, cx));
             for worktree in shown {
-                list = list.child(self.render_worktree_row(
-                    worktree,
-                    &repo.id,
-                    false,
-                    manual_order,
-                    cx,
-                ));
+                list = list.child(self.render_worktree_row(worktree, &repo.id, manual_order, cx));
             }
             // The same project's worktrees on other machines, with its own.
             let on_hosts: Vec<_> = {
@@ -4167,7 +4161,6 @@ impl AppView {
                     list = list.child(div().opacity(0.6).child(self.render_worktree_row(
                         worktree,
                         &repo.id,
-                        true,
                         manual_order,
                         cx,
                     )));
@@ -4228,11 +4221,11 @@ impl AppView {
         worktree_id: &str,
         repo_id: &str,
         worktree_path: &str,
-        hidden: bool,
         place_after: bool,
         cx: &mut Context<Self>,
     ) -> gpui_kit::Div {
         let selector_id = worktree_id.to_owned();
+        let can_core = self.core.clone();
         let can_repo = repo_id.to_owned();
         let can_path = worktree_path.to_owned();
         let drop_repo = repo_id.to_owned();
@@ -4249,9 +4242,13 @@ impl AppView {
             .right_0()
             .h(relative(0.5))
             .map(|zone| if place_after { zone.bottom_0() } else { zone.top_0() })
-            .can_drop(move |dragged, _, _| {
+            .can_drop(move |dragged, _, cx| {
                 dragged.downcast_ref::<DraggedWorktree>().is_some_and(|d| {
-                    d.repo_id == can_repo && d.hidden == hidden && d.worktree_path != can_path
+                    if d.repo_id != can_repo || d.worktree_path == can_path {
+                        return false;
+                    }
+                    let core = can_core.read(cx);
+                    core.is_worktree_hidden(&d.worktree_path) == core.is_worktree_hidden(&can_path)
                 })
             })
             .drag_over::<DraggedWorktree>(move |style, _, _, _| {
@@ -4263,7 +4260,7 @@ impl AppView {
             })
             .on_drop(cx.listener(move |this, dragged: &DraggedWorktree, _, cx| {
                 cx.stop_propagation();
-                if dragged.repo_id == drop_repo && dragged.hidden == hidden {
+                if dragged.repo_id == drop_repo {
                     this.reorder_worktree(
                         &dragged.repo_id,
                         &dragged.repo_path,
@@ -4283,7 +4280,6 @@ impl AppView {
         &self,
         worktree: &Worktree,
         repo_id: &str,
-        hidden: bool,
         manual_order: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -4374,7 +4370,6 @@ impl AppView {
                     repo_path: worktree.repo_path.clone(),
                     worktree_path: worktree.path.clone(),
                     label: worktree.label().to_owned(),
-                    hidden,
                 };
                 row.on_drag(dragged, |dragged, _, _, cx| {
                     let label = dragged.label.clone();
@@ -4385,7 +4380,6 @@ impl AppView {
                         &worktree.id,
                         repo_id,
                         &worktree.path,
-                        hidden,
                         false,
                         cx,
                     ))
@@ -4393,7 +4387,6 @@ impl AppView {
                         &worktree.id,
                         repo_id,
                         &worktree.path,
-                        hidden,
                         true,
                         cx,
                     ))
@@ -5295,7 +5288,6 @@ struct DraggedWorktree {
     repo_path: String,
     worktree_path: String,
     label: String,
-    hidden: bool,
 }
 
 /// An edge that can be dragged to resize what it bounds.
@@ -6171,6 +6163,83 @@ mod tests {
         cx2.run_until_parked();
         win2.read_with(&cx2, |app, cx| {
             assert_eq!(app.core.read(cx).worktree_order(), WorktreeOrder::LastModified);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn sidebar_scan_generations_monotonic_mtime_and_mid_drag_hide_guard(cx: &mut TestAppContext) {
+        use super::test_support::{add_second_worktree, app_on_repo};
+        let (scratch, view, cx) = app_on_repo(cx);
+        let default_wt = scratch.worktree.clone();
+        let alpha = add_second_worktree(&scratch, "alpha", &view, cx);
+        let beta = add_second_worktree(&scratch, "beta", &view, cx);
+        cx.run_until_parked();
+
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        let repo_id = core.read_with(cx, |core, _| core.repos[0].id.clone());
+
+        // 1. Stale sidebar scan (lower generation) must not overwrite newer scan results,
+        //    and a newer scan with a lower last_modified_at_ms (e.g. reverted tracked file)
+        //    must keep the previously observed maximum modification time.
+        core.update(cx, |core, _| {
+            let base_ms =
+                core.sidebar_info.get(&alpha).and_then(|i| i.last_modified_at_ms).unwrap_or(0)
+                    + 10_000;
+            let older_gen = core.next_sidebar_info_gen();
+            let newer_gen = core.next_sidebar_info_gen();
+            let newer_info = tempest_core::worktree::SidebarInfo {
+                bookmark_name: Some("alpha-new".into()),
+                created_at_ms: Some(1_000),
+                last_modified_at_ms: Some(base_ms + 5_000),
+                ..Default::default()
+            };
+            let stale_info = tempest_core::worktree::SidebarInfo {
+                bookmark_name: Some("alpha-stale".into()),
+                created_at_ms: Some(1_000),
+                last_modified_at_ms: Some(base_ms + 2_000),
+                ..Default::default()
+            };
+            core.apply_sidebar_infos(
+                newer_gen,
+                vec![(alpha.clone(), super::core::SidebarInfoUpdate::Full(newer_info))],
+            );
+            core.apply_sidebar_infos(
+                older_gen,
+                vec![(alpha.clone(), super::core::SidebarInfoUpdate::Full(stale_info))],
+            );
+            let stored = core.sidebar_info.get(&alpha).unwrap();
+            assert_eq!(stored.bookmark_name.as_deref(), Some("alpha-new"));
+            assert_eq!(stored.last_modified_at_ms, Some(base_ms + 5_000));
+
+            // Subsequent scan after reverting a tracked file back to HEAD (older mtime) keeps max.
+            let after_revert_gen = core.next_sidebar_info_gen();
+            let reverted_info = tempest_core::worktree::SidebarInfo {
+                bookmark_name: Some("alpha-new".into()),
+                created_at_ms: Some(1_000),
+                last_modified_at_ms: Some(base_ms + 2_000),
+                ..Default::default()
+            };
+            core.apply_sidebar_infos(
+                after_revert_gen,
+                vec![(alpha.clone(), super::core::SidebarInfoUpdate::Full(reverted_info))],
+            );
+            assert_eq!(
+                core.sidebar_info.get(&alpha).and_then(|i| i.last_modified_at_ms),
+                Some(base_ms + 5_000)
+            );
+        });
+
+        // 2. Hiding a worktree mid-drag prevents reordering across the visible/hidden boundary.
+        view.update(cx, |app, cx| {
+            app.set_worktree_hidden(&alpha, true, cx);
+            assert!(
+                !app.reorder_worktree(&repo_id, &default_wt, &alpha, &beta, true, cx),
+                "reordering a hidden worktree onto a visible one must be rejected"
+            );
+            assert!(
+                !app.reorder_worktree(&repo_id, &default_wt, &beta, &alpha, false, cx),
+                "reordering a visible worktree onto a hidden one must be rejected"
+            );
         });
     }
 }

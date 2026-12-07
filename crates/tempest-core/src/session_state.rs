@@ -574,20 +574,7 @@ impl SessionStateStore {
         if let Some(recent) = &mut state.recent_files_by_worktree {
             changed |= recent.remove(worktree_path).is_some();
         }
-        if let Some(orders) = &mut state.worktree_order_by_repo {
-            let before_repos = orders.len();
-            let mut mutated = false;
-            orders.retain(|_, paths| {
-                let before = paths.len();
-                paths.retain(|path| path != worktree_path);
-                mutated |= paths.len() != before;
-                !paths.is_empty()
-            });
-            changed |= mutated || orders.len() != before_repos;
-            if orders.is_empty() {
-                state.worktree_order_by_repo = None;
-            }
-        }
+        changed |= Self::remove_from_order_map(&mut state.worktree_order_by_repo, worktree_path);
         if state.selected_worktree_path.as_deref() == Some(worktree_path) {
             state.selected_worktree_path = None;
             changed = true;
@@ -648,6 +635,39 @@ impl SessionStateStore {
             orders.insert(repo_path.to_owned(), unique);
         }
         self.dirty = true;
+    }
+
+    fn remove_from_order_map(
+        orders: &mut Option<BTreeMap<String, Vec<String>>>,
+        worktree_path: &str,
+    ) -> bool {
+        let Some(map) = orders else {
+            return false;
+        };
+        let before_repos = map.len();
+        let mut mutated = false;
+        map.retain(|_, paths| {
+            let before = paths.len();
+            paths.retain(|path| path != worktree_path);
+            mutated |= paths.len() != before;
+            !paths.is_empty()
+        });
+        let changed = mutated || map.len() != before_repos;
+        if map.is_empty() {
+            *orders = None;
+        }
+        changed
+    }
+
+    /// Remove an archived or deleted worktree from saved manual ordering
+    /// without disturbing other session state (such as preserved dirty windows).
+    pub fn remove_worktree_from_order(&mut self, worktree_path: &str) -> bool {
+        let Some(state) = &mut self.state else {
+            return false;
+        };
+        let changed = Self::remove_from_order_map(&mut state.worktree_order_by_repo, worktree_path);
+        self.dirty |= changed;
+        changed
     }
 
     /// Drop any saved manual worktree order for a removed repository.
@@ -763,19 +783,24 @@ impl SessionStateStore {
                 *path = new_path.to_owned();
             }
         }
-        if let Some(orders) = &mut state.worktree_order_by_repo {
-            for paths in orders.values_mut() {
-                let mut replaced = false;
+        if let Some(orders) = &mut state.worktree_order_by_repo
+            && old_path != new_path
+        {
+            orders.retain(|_, paths| {
+                // Drop any stale destination slot first so the renamed worktree
+                // keeps its own manual position rather than jumping to the old slot.
+                paths.retain(|path| path != new_path);
+                let mut seen = HashSet::new();
                 for path in paths.iter_mut() {
                     if path == old_path {
                         *path = new_path.to_owned();
-                        replaced = true;
                     }
                 }
-                if replaced {
-                    let mut seen = HashSet::new();
-                    paths.retain(|path| seen.insert(path.clone()));
-                }
+                paths.retain(|path| seen.insert(path.clone()));
+                !paths.is_empty()
+            });
+            if orders.is_empty() {
+                state.worktree_order_by_repo = None;
             }
         }
         for window in state.windows.iter_mut().flatten() {
@@ -1354,9 +1379,17 @@ mod tests {
         let mut reloaded = fixture.reloaded();
         assert_eq!(reloaded.worktree_order(&repo), &[w2.clone(), w1.clone()]);
 
-        // Rename keeps the worktree at its manual slot.
+        // Rename keeps the worktree at its manual slot, even when a stale
+        // destination path appears earlier in the saved list.
+        reloaded.set_worktree_order(&repo, vec![w2_renamed.clone(), w1.clone(), w2.clone()]);
         reloaded.migrate_worktree_path(&w2, &w2_renamed);
-        assert_eq!(reloaded.worktree_order(&repo), &[w2_renamed.clone(), w1.clone()]);
+        assert_eq!(reloaded.worktree_order(&repo), &[w1.clone(), w2_renamed.clone()]);
+
+        // remove_worktree_from_order removes only the ordering entry.
+        assert!(reloaded.remove_worktree_from_order(&w2_renamed));
+        assert_eq!(reloaded.worktree_order(&repo), std::slice::from_ref(&w1));
+        assert!(!reloaded.remove_worktree_from_order(&w2_renamed));
+        reloaded.set_worktree_order(&repo, vec![w2_renamed.clone(), w1.clone()]);
 
         // Filtering drops unknown worktrees.
         let filtered = reloaded.state().unwrap().filtered_for_known_worktrees([w1.as_str()]);

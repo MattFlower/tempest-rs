@@ -282,6 +282,10 @@ pub(crate) struct AppCore {
     pub(super) repos: Vec<SourceRepo>,
     pub(super) worktrees: HashMap<String, Vec<Worktree>>,
     pub(super) sidebar_info: HashMap<String, SidebarInfo>,
+    /// Monotonic generation bumped whenever a sidebar info scan starts.
+    pub(super) sidebar_info_gen: u64,
+    /// Generation of the newest sidebar info scan applied so far; older scans are dropped.
+    pub(super) sidebar_info_applied_gen: u64,
     pub(super) titles_read: HashMap<String, String>,
     /// Primary pane tree per worktree path.
     pub(super) trees: HashMap<String, PaneNode>,
@@ -655,6 +659,8 @@ impl AppCore {
             repos: Vec::new(),
             worktrees: HashMap::new(),
             sidebar_info: HashMap::new(),
+            sidebar_info_gen: 0,
+            sidebar_info_applied_gen: 0,
             titles_read: HashMap::new(),
             trees: HashMap::new(),
             terminals: HashMap::new(),
@@ -2521,6 +2527,9 @@ impl AppCore {
         let refresh_paths = self.paths.clone();
         let refresh = cx.spawn(async move |this, cx| {
             loop {
+                let Ok(scan_gen) = this.update(cx, |this, _| this.next_sidebar_info_gen()) else {
+                    break;
+                };
                 let manager = manager.clone();
                 let trace = perf_trace.clone();
                 let paths = refresh_paths.clone();
@@ -2561,7 +2570,7 @@ impl AppCore {
                         this.reload_fan_out_runs(cx);
                     }
                     this.apply_worktree_changes(changes, cx);
-                    this.apply_sidebar_infos(infos);
+                    this.apply_sidebar_infos(scan_gen, infos);
                     if this.issue_links != issue_links {
                         this.issue_links = issue_links;
                     }
@@ -3364,20 +3373,42 @@ impl AppCore {
         cx.notify();
     }
 
-    pub(super) fn apply_sidebar_infos(&mut self, infos: Vec<(String, SidebarInfoUpdate)>) {
+    pub(super) fn next_sidebar_info_gen(&mut self) -> u64 {
+        self.sidebar_info_gen += 1;
+        self.sidebar_info_gen
+    }
+
+    pub(super) fn apply_sidebar_infos(
+        &mut self,
+        scan_gen: u64,
+        infos: Vec<(String, SidebarInfoUpdate)>,
+    ) {
+        if scan_gen < self.sidebar_info_applied_gen {
+            return;
+        }
+        self.sidebar_info_applied_gen = scan_gen;
+        let max_opt = |a: Option<i64>, b: Option<i64>| match (a, b) {
+            (Some(x), Some(y)) => Some(x.max(y)),
+            (Some(x), None) | (None, Some(x)) => Some(x),
+            (None, None) => None,
+        };
         for (path, entry) in infos {
+            let prev = self.sidebar_info.get(&path);
+            let prev_created = prev.and_then(|info| info.created_at_ms);
+            let prev_modified = prev.and_then(|info| info.last_modified_at_ms);
             match entry {
-                SidebarInfoUpdate::Full(info) => {
+                SidebarInfoUpdate::Full(mut info) => {
+                    info.created_at_ms = info.created_at_ms.or(prev_created);
+                    info.last_modified_at_ms = max_opt(prev_modified, info.last_modified_at_ms);
                     self.sidebar_info.insert(path, info);
                 }
                 SidebarInfoUpdate::TimestampsOnly { created_at_ms, last_modified_at_ms } => {
                     let info = self.sidebar_info.entry(path).or_default();
-                    if created_at_ms.is_some() {
+                    if info.created_at_ms.is_none() {
                         info.created_at_ms = created_at_ms;
                     }
-                    if last_modified_at_ms.is_some() {
-                        info.last_modified_at_ms = last_modified_at_ms;
-                    }
+                    info.last_modified_at_ms =
+                        max_opt(info.last_modified_at_ms, last_modified_at_ms);
                 }
             }
         }
@@ -3388,6 +3419,7 @@ impl AppCore {
         let Some(manager) = self.manager.clone() else {
             return;
         };
+        let scan_gen = self.next_sidebar_info_gen();
         cx.spawn(async move |this, cx| {
             let infos = cx
                 .background_executor()
@@ -3413,7 +3445,7 @@ impl AppCore {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.apply_sidebar_infos(infos);
+                this.apply_sidebar_infos(scan_gen, infos);
                 cx.notify();
             });
         })
@@ -3456,6 +3488,11 @@ impl AppCore {
         cx: &mut Context<Self>,
     ) -> bool {
         if self.worktree_order() != WorktreeOrder::Manual {
+            return false;
+        }
+        // Re-check live visibility against the shared session so a hide/unhide
+        // from another window mid-drag cannot drop across the visible/hidden boundary.
+        if self.is_worktree_hidden(dragged_path) != self.is_worktree_hidden(target_path) {
             return false;
         }
         let Some(worktrees) = self.worktrees.get(repo_id) else {

@@ -6362,6 +6362,13 @@ impl AppCore {
                             (std::collections::HashSet::new(), false)
                         };
                         this.worktrees.insert(repo_id, worktrees);
+                        if this
+                            .session
+                            .as_mut()
+                            .is_some_and(|session| session.remove_worktree_from_order(&worktree.path))
+                        {
+                            this.schedule_save(cx);
+                        }
                         if let Some(id) = cleared_linear_id {
                             this.clear_local_linear_claim(&id);
                         }

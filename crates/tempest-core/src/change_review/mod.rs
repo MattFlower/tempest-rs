@@ -49,7 +49,7 @@ const CHECK_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 /// How many findings one checker run is given, and how many are checked
 /// at all: the batches run at once.
 const CHECK_BATCH: usize = 8;
-const MAX_CHECKED: usize = 3 * CHECK_BATCH;
+const MAX_CHECKED: usize = 5 * CHECK_BATCH;
 
 lenient_enum! {
     /// What a defect costs. The classes of the review rubric.
@@ -145,8 +145,11 @@ lenient_enum! {
 
 lenient_enum! {
     /// Whether the change brought the problem, by the checker's reading.
+    /// `new_path`: the code that is wrong is older, and the change adds a
+    /// new way to reach it.
     pub enum Cause {
         Change => "change",
+        NewPath => "new_path" | "new path",
         Before => "before" | "pre_existing",
         Unclear => "unclear",
     }
@@ -347,6 +350,86 @@ pub struct RawFinding {
     pub rule: String,
     #[serde(deserialize_with = "lenient_bool")]
     pub security: bool,
+    /// From the focused pass: an input traced past a filter, or an output
+    /// that skips one. Never read from a reply.
+    #[serde(skip)]
+    pub focused: bool,
+}
+
+/// A finding as the focused pass writes it.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+struct FocusedFinding {
+    #[serde(deserialize_with = "lenient_text")]
+    title: String,
+    #[serde(deserialize_with = "lenient_text")]
+    file: String,
+    #[serde(deserialize_with = "lenient_usize")]
+    line: usize,
+    #[serde(deserialize_with = "lenient_text")]
+    input: String,
+    #[serde(deserialize_with = "lenient_text")]
+    trace: String,
+    #[serde(deserialize_with = "lenient_text")]
+    consequence: String,
+}
+
+/// What the focused pass printed, as findings a reviewer could have made.
+fn parse_focused(raw: &str) -> Result<Vec<RawFinding>, String> {
+    let json = extract_json_object(raw)?;
+    let mut value: Value = serde_json::from_str(&json)
+        .map_err(|e| format!("The focused pass's reply is not valid JSON: {e}"))?;
+    strip_nulls(&mut value);
+    let findings = value
+        .get_mut("findings")
+        .map(Value::take)
+        .filter(Value::is_array)
+        .ok_or_else(|| "The focused pass's reply has no list of findings.".to_owned())?;
+    let findings: Vec<FocusedFinding> = serde_json::from_value(findings)
+        .map_err(|e| format!("The focused pass's reply does not match the schema: {e}"))?;
+    Ok(findings
+        .into_iter()
+        .filter(|finding| !finding.title.trim().is_empty() && !finding.trace.trim().is_empty())
+        .map(|finding| {
+            let said = finding.consequence.to_lowercase();
+            let leak = ["leak", "secret", "credential", "token", "disclos", "expos", "private"]
+                .iter()
+                .any(|word| said.contains(word));
+            let parts = [
+                format!("Input: {}", finding.input.trim()),
+                finding.trace.trim().to_owned(),
+                finding.consequence.trim().to_owned(),
+            ];
+            RawFinding {
+                title: finding.title,
+                caused_by_file: finding.file.clone(),
+                caused_by_line: finding.line,
+                file: finding.file,
+                line: finding.line,
+                failure_scenario: parts.join("\n"),
+                consequence: if leak {
+                    Consequence::SecretLeak
+                } else {
+                    Consequence::BypassableCheck
+                },
+                trigger: Trigger::Unusual,
+                origin: Origin::Introduced,
+                security: true,
+                focused: true,
+                ..Default::default()
+            }
+        })
+        .collect())
+}
+
+/// How the focused pass went.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FocusedRun {
+    pub agent: String,
+    pub reported: usize,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub error: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -503,6 +586,9 @@ pub struct ReviewReport {
     pub additions: usize,
     pub deletions: usize,
     pub reviewers: Vec<ReviewerRun>,
+    /// The pass that tries to get past the change's filters, when it ran.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub focused: Option<FocusedRun>,
     /// Who checked the findings, when anything was checked.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub checker: Option<String>,
@@ -636,7 +722,20 @@ pub fn run_review(
         })
         .collect();
     let runner = context.runner;
-    let replies: Vec<Result<RawReview, String>> = std::thread::scope(|threads| {
+    // Beside them, where Codex is a reviewer, Codex makes one pass that
+    // only tries to get past the filters the change adds and to find an
+    // output that skips one. Measured, general review misses those and
+    // this finds most of them; Claude asked the same found none.
+    let focused_for = agents.iter().rposition(|agent| *agent == ReviewAgentKind::Codex);
+    let focused_prompt = focused_for.map(|_| prompt::focused_prompt(&scope));
+    let (replies, focused): (Vec<Result<RawReview, String>>, _) = std::thread::scope(|threads| {
+        let focused = focused_prompt.as_deref().map(|prompt| {
+            threads.spawn(move || {
+                context
+                    .run(ReviewAgentKind::Codex, worktree, prompt, REVIEW_TIMEOUT)
+                    .and_then(|printed| parse_focused(&printed))
+            })
+        });
         let running: Vec<_> = invocations
             .iter()
             .map(|invocation| {
@@ -647,12 +746,16 @@ pub fn run_review(
                 })
             })
             .collect();
-        running
+        let replies = running
             .into_iter()
             .map(|thread| {
                 thread.join().unwrap_or_else(|_| Err("The reviewer's run panicked.".to_owned()))
             })
-            .collect()
+            .collect();
+        let focused = focused.map(|thread| {
+            thread.join().unwrap_or_else(|_| Err("The focused pass panicked.".to_owned()))
+        });
+        (replies, focused)
     });
 
     // One agent reviewing twice is still two reviewers, told apart by number.
@@ -691,6 +794,25 @@ pub fn run_review(
         runs.push(ReviewerRun { agent: name.clone(), summary, reported: findings.len(), error });
         raw.push(findings);
     }
+    // What the focused pass found joins that reviewer's findings, so that
+    // the other reviewer's can be paired with it.
+    let focused = focused_for.zip(focused).map(|(reviewer, reply)| {
+        let agent = ReviewAgentKind::Codex.display_name().to_owned();
+        match reply {
+            Ok(findings) => {
+                let reported = findings.len();
+                raw[reviewer].extend(findings);
+                FocusedRun { agent, reported, error: None }
+            }
+            Err(error) => {
+                notes.push(
+                    "The pass that tries to get past the change's filters and follow its outputs did not finish. If the change filters, redacts or validates anything, that part has had a general review only."
+                        .to_owned(),
+                );
+                FocusedRun { agent, reported: 0, error: Some(error) }
+            }
+        }
+    });
 
     // Which findings are the same defect: asked of a model, checked in
     // `decide`, and worked out from the text when the model fails.
@@ -812,6 +934,7 @@ pub fn run_review(
         additions: scope.additions(),
         deletions: scope.deletions(),
         reviewers: runs,
+        focused,
         checker,
         findings,
         notes,

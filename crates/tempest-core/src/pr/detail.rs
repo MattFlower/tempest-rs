@@ -133,9 +133,18 @@ pub fn parse_comment_counts(response: &str) -> CommentCounts {
 pub fn fetch(tools: &Tools, repo_path: &Path, branch: &str) -> Option<PrDetail> {
     let remote = run(&tools.git, &["remote", "get-url", "origin"], repo_path).ok()?;
     let owner_repo = parse_github_remote(&remote)?;
+    fetch_in(tools, &owner_repo, branch, repo_path)
+}
+
+/// What GitHub says about the pull request of `branch` in `owner_repo`,
+/// asked with `gh` run in `cwd` (which need not be a checkout: the
+/// repository is named). For a folder on another machine, whose remote
+/// was read there.
+pub fn fetch_in(tools: &Tools, owner_repo: &str, branch: &str, cwd: &Path) -> Option<PrDetail> {
+    let repo_path = cwd;
     let (owner, repo) = owner_repo.split_once('/')?;
     let fields = "number,url,state,title,createdAt,mergedAt,isDraft,reviews,statusCheckRollup";
-    let arguments = super::view_by_branch(branch, &owner_repo, fields);
+    let arguments = super::view_by_branch(branch, owner_repo, fields);
     let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
     let viewed = run(&tools.gh, &arguments, repo_path).ok()?;
     let raw: Value = serde_json::from_str(&viewed).ok()?;

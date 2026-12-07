@@ -53,12 +53,23 @@ pub fn terminal_snapshot_from_rpc(response: &Value) -> Option<TerminalSnapshot> 
     Some(TerminalSnapshot { session_id, state })
 }
 
+/// Result of querying herdr-core for the terminal's current state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SnapshotLookup {
+    /// Not running inside a herdr-core terminal (`HC_TERMINAL_SOCKET` or
+    /// `HC_TERMINAL_ID` is unset).
+    NotHosted,
+    /// Successfully read the terminal's current session id and state.
+    Known(TerminalSnapshot),
+    /// Running inside a herdr-core terminal, but `terminal.get` failed or timed out.
+    Unavailable,
+}
+
 /// The session/conversation id carried by a hook payload, if any.
 pub fn payload_session_id(payload: &Value) -> Option<&str> {
     ["session_id", "sessionId", "conversationId"]
         .iter()
-        .find_map(|key| payload.get(*key)?.as_str())
-        .filter(|s| !s.is_empty())
+        .find_map(|key| payload.get(*key)?.as_str().filter(|s| !s.is_empty()))
 }
 
 /// Whether `payload` carries an explicit marker identifying it as a child
@@ -80,10 +91,15 @@ pub fn payload_is_explicit_subagent(payload: &Value) -> bool {
 /// `conversationId` must be ignored so they neither flip the activity indicator
 /// nor overwrite `tempest.session`. Once the terminal is `idle` or `done`, a
 /// new `conversationId` is accepted so `/new` or `/resume` switches normally.
+///
+/// When running inside herdr-core and the snapshot lookup fails
+/// (`SnapshotLookup::Unavailable`), events carrying a conversation id fail
+/// closed so a transient lookup error cannot let a child conversation write
+/// `done` directly to `/dev/tty`.
 pub fn is_foreign_antigravity_conversation(
     agent: &str,
     payload: &Value,
-    terminal: Option<&TerminalSnapshot>,
+    lookup: &SnapshotLookup,
 ) -> bool {
     if agent != "antigravity" {
         return false;
@@ -91,13 +107,15 @@ pub fn is_foreign_antigravity_conversation(
     if payload_is_explicit_subagent(payload) {
         return true;
     }
-    let Some(snapshot) = terminal else {
+    let Some(incoming) = payload_session_id(payload) else {
         return false;
+    };
+    let snapshot = match lookup {
+        SnapshotLookup::NotHosted => return false,
+        SnapshotLookup::Unavailable => return true,
+        SnapshotLookup::Known(snapshot) => snapshot,
     };
     let Some(current_session) = snapshot.session_id.as_deref() else {
-        return false;
-    };
-    let Some(incoming) = payload_session_id(payload) else {
         return false;
     };
     snapshot.state.as_deref() == Some("working") && incoming != current_session
@@ -213,8 +231,7 @@ pub fn labels_for(payload: &Value) -> Vec<(&'static str, String)> {
     }
     if let Some(transcript) = ["transcript_path", "transcriptPath"]
         .iter()
-        .find_map(|key| payload.get(*key)?.as_str())
-        .filter(|s| !s.is_empty())
+        .find_map(|key| payload.get(*key)?.as_str().filter(|s| !s.is_empty()))
     {
         labels.push(("tempest.transcript", transcript.to_owned()));
     }
@@ -363,18 +380,18 @@ mod tests {
 
     #[test]
     fn antigravity_filters_subagent_and_foreign_conversations() {
-        let working_main = TerminalSnapshot {
+        let working_main = SnapshotLookup::Known(TerminalSnapshot {
             session_id: Some("main-1".to_owned()),
             state: Some("working".to_owned()),
-        };
-        let done_main = TerminalSnapshot {
+        });
+        let done_main = SnapshotLookup::Known(TerminalSnapshot {
             session_id: Some("main-1".to_owned()),
             state: Some("done".to_owned()),
-        };
-        let idle_main = TerminalSnapshot {
+        });
+        let idle_main = SnapshotLookup::Known(TerminalSnapshot {
             session_id: Some("main-1".to_owned()),
             state: Some("idle".to_owned()),
-        };
+        });
 
         // Explicit subagent markers are always ignored for Antigravity.
         for payload in [
@@ -382,43 +399,66 @@ mod tests {
             json!({ "conversationId": "sub-1", "subagent": true }),
             json!({ "conversationId": "sub-1", "parentConversationId": "main-1" }),
         ] {
-            assert!(is_foreign_antigravity_conversation("antigravity", &payload, None));
-            assert!(is_foreign_antigravity_conversation("antigravity", &payload, Some(&idle_main)));
-            assert!(!is_foreign_antigravity_conversation("claude", &payload, Some(&working_main)));
+            assert!(is_foreign_antigravity_conversation(
+                "antigravity",
+                &payload,
+                &SnapshotLookup::NotHosted
+            ));
+            assert!(is_foreign_antigravity_conversation("antigravity", &payload, &idle_main));
+            assert!(!is_foreign_antigravity_conversation("claude", &payload, &working_main));
         }
 
         // While the main conversation is working, hooks from a different
         // conversationId are treated as child subagents/workers and ignored.
         let sub_payload = json!({ "conversationId": "sub-1", "fullyIdle": true });
+        assert!(is_foreign_antigravity_conversation("antigravity", &sub_payload, &working_main));
+
+        // An empty higher-priority alias (e.g. `session_id: ""`) must not hide
+        // a populated `conversationId` (or `transcriptPath`).
+        let aliased_sub = json!({
+            "session_id": "",
+            "conversationId": "sub-1",
+            "transcript_path": "",
+            "transcriptPath": "/tmp/sub-1.jsonl",
+            "fullyIdle": true
+        });
+        assert_eq!(payload_session_id(&aliased_sub), Some("sub-1"));
+        assert_eq!(
+            labels_for(&aliased_sub),
+            [
+                ("tempest.session", "sub-1".to_owned()),
+                ("tempest.transcript", "/tmp/sub-1.jsonl".to_owned()),
+            ]
+        );
+        assert!(is_foreign_antigravity_conversation("antigravity", &aliased_sub, &working_main));
+
+        // When hosted in herdr-core and the snapshot lookup fails/times out,
+        // fail closed so a foreign Stop cannot reach /dev/tty.
         assert!(is_foreign_antigravity_conversation(
             "antigravity",
             &sub_payload,
-            Some(&working_main)
+            &SnapshotLookup::Unavailable
+        ));
+        assert!(!is_foreign_antigravity_conversation(
+            "antigravity",
+            &sub_payload,
+            &SnapshotLookup::NotHosted
         ));
 
         // The main conversation itself is never ignored.
         let main_payload = json!({ "conversationId": "main-1", "fullyIdle": true });
-        assert!(!is_foreign_antigravity_conversation(
-            "antigravity",
-            &main_payload,
-            Some(&working_main)
-        ));
+        assert!(!is_foreign_antigravity_conversation("antigravity", &main_payload, &working_main));
 
         // Once idle or done, a new conversationId is accepted (e.g. `/new` or `/resume`).
-        assert!(!is_foreign_antigravity_conversation(
-            "antigravity",
-            &sub_payload,
-            Some(&done_main)
-        ));
-        assert!(!is_foreign_antigravity_conversation(
-            "antigravity",
-            &sub_payload,
-            Some(&idle_main)
-        ));
+        assert!(!is_foreign_antigravity_conversation("antigravity", &sub_payload, &done_main));
+        assert!(!is_foreign_antigravity_conversation("antigravity", &sub_payload, &idle_main));
 
         // Before any session is recorded, accept the first conversation.
-        let fresh = TerminalSnapshot { session_id: None, state: Some("working".to_owned()) };
-        assert!(!is_foreign_antigravity_conversation("antigravity", &sub_payload, Some(&fresh)));
+        let fresh = SnapshotLookup::Known(TerminalSnapshot {
+            session_id: None,
+            state: Some("working".to_owned()),
+        });
+        assert!(!is_foreign_antigravity_conversation("antigravity", &sub_payload, &fresh));
     }
 
     #[test]

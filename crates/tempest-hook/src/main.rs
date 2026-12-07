@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use tempest_hook::{
-    TerminalSnapshot, carries_details, is_foreign_antigravity_conversation, labels_for, osc_7501,
+    SnapshotLookup, carries_details, is_foreign_antigravity_conversation, labels_for, osc_7501,
     payload_is_explicit_subagent, payload_session_id, report_for_event, terminal_snapshot_from_rpc,
 };
 
@@ -32,14 +32,19 @@ fn core_call(socket: &str, method: &str, params: Value) -> Option<Value> {
     serde_json::from_str(&line).ok()
 }
 
-fn terminal_snapshot() -> Option<TerminalSnapshot> {
+fn terminal_snapshot() -> SnapshotLookup {
     let (Ok(socket), Ok(terminal)) =
         (std::env::var("HC_TERMINAL_SOCKET"), std::env::var("HC_TERMINAL_ID"))
     else {
-        return None;
+        return SnapshotLookup::NotHosted;
     };
-    let response = core_call(&socket, "terminal.get", json!({ "terminal": terminal }))?;
-    terminal_snapshot_from_rpc(&response)
+    let Some(response) = core_call(&socket, "terminal.get", json!({ "terminal": terminal })) else {
+        return SnapshotLookup::Unavailable;
+    };
+    match terminal_snapshot_from_rpc(&response) {
+        Some(snapshot) => SnapshotLookup::Known(snapshot),
+        None => SnapshotLookup::Unavailable,
+    }
 }
 
 fn set_labels(labels: Vec<(&'static str, String)>) {
@@ -79,13 +84,13 @@ fn run() -> Option<()> {
     let payload: Value = serde_json::from_str(&input).unwrap_or(Value::Null);
 
     if agent == "antigravity" {
-        let snapshot =
+        let lookup =
             if !payload_is_explicit_subagent(&payload) && payload_session_id(&payload).is_some() {
                 terminal_snapshot()
             } else {
-                None
+                SnapshotLookup::NotHosted
             };
-        if is_foreign_antigravity_conversation(&agent, &payload, snapshot.as_ref()) {
+        if is_foreign_antigravity_conversation(&agent, &payload, &lookup) {
             return Some(());
         }
     }

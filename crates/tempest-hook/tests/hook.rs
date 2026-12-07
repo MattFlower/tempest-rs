@@ -319,6 +319,14 @@ fn antigravity_stays_working_while_subprocesses_and_subagents_run() {
         "terminationReason": "NO_TOOL_CALL",
         "fullyIdle": true
     });
+    let sub_stop_empty_alias = json!({
+        "session_id": "",
+        "conversationId": "sub-conv-1",
+        "transcriptPath": "/tmp/sub-1.jsonl",
+        "hookEventName": "Stop",
+        "terminationReason": "NO_TOOL_CALL",
+        "fullyIdle": true
+    });
     let main_stop_done = json!({
         "conversationId": "main-conv-1",
         "transcriptPath": "/tmp/main-1.jsonl",
@@ -335,14 +343,19 @@ fn antigravity_stays_working_while_subprocesses_and_subagents_run() {
     let hook = |event: &str, payload: &serde_json::Value| {
         format!("printf '%s' '{payload}' | {HOOK} {event} antigravity > /dev/null")
     };
+    let failed_lookup_sub_stop = format!(
+        "printf '%s' '{sub_stop}' | HC_TERMINAL_SOCKET=/tmp/no-such-hc.sock {HOOK} stop antigravity > /dev/null"
+    );
     let script = format!(
-        "read a; {}; read a; {}; read a; {}; read a; {}; read a; {}; read a; {}; read a; {}; read a; {}; read a; {}; sleep 30",
+        "read a; {}; read a; {}; read a; {}; read a; {}; read a; {}; read a; {}; read a; {}; read a; {}; read a; {}; read a; {}; read a; {}; sleep 30",
         hook("session_start", &main_session),
         hook("user_prompt", &main_prompt),
         hook("stop", &main_stop_busy_explicit),
         hook("stop", &main_stop_busy_omitted),
         hook("session_start", &sub_start),
         hook("stop", &sub_stop),
+        hook("stop", &sub_stop_empty_alias),
+        failed_lookup_sub_stop,
         hook("user_prompt", &main_prompt),
         hook("stop", &main_stop_done),
         hook("session_start", &new_main_start),
@@ -388,7 +401,11 @@ fn antigravity_stays_working_while_subprocesses_and_subagents_run() {
     press();
     // 6. Subagent finishes with fullyIdle: true while main session is still working -> must be ignored.
     press();
-    // 7. Main session wakes back up -> msg returns to user_prompt, proving steps 4-6 ran.
+    // 7. Subagent finishes with empty `session_id` alias alongside `conversationId` -> must be ignored.
+    press();
+    // 8. Subagent finishes when `terminal.get` fails/times out -> must fail closed and not write `done` to /dev/tty.
+    press();
+    // 9. Main session wakes back up -> msg returns to user_prompt, proving steps 4-8 ran.
     press();
     let resumed = wait_until(client, address, "main resumed after subagent", |t| {
         state(t).as_deref() == Some("working") && msg(t).as_deref() == Some("user_prompt")

@@ -62,10 +62,13 @@ use tempest_ui::widgets::{button, file_row, section};
 
 mod checks;
 mod chrome;
+mod monitor;
 mod workbench;
 
 use checks::ChecksPanelState;
 pub use checks::{CheckAgentTarget, UnconfirmedCheckLaunch};
+use monitor::MonitorPanelState;
+pub use monitor::PrMonitorContext;
 pub use workbench::write_mermaid_page;
 use workbench::{PlacedNote, Workbench};
 
@@ -146,6 +149,23 @@ pub enum PrReviewEvent {
     /// Which repositories are ignored and whether only recent pull
     /// requests are listed changed in the sidebar; to be saved.
     SetListScope { ignored_repos: Vec<String>, recent_only: bool },
+    /// Start or stop the PR review-comment monitor for the user's own checked-out PR.
+    TogglePrMonitor {
+        worktree: String,
+        owner: String,
+        repo: String,
+        number: u64,
+        url: String,
+        enable: bool,
+    },
+    /// Force an immediate poll for a monitored pull request ("Check now").
+    PollPrMonitorNow { worktree: String },
+    /// Approve and post a draft reply to GitHub.
+    ApprovePrDraft { draft_id: String },
+    /// Save an edited draft reply's text.
+    UpdatePrDraftText { draft_id: String, text: String },
+    /// Dismiss a draft reply (optionally flagging abandon).
+    DismissPrDraft { draft_id: String, abandon: bool },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -370,6 +390,7 @@ pub struct PrReviewView {
     /// Slide-down checks panel triggered by clicking the header checks triage pill.
     checks_bar_open: bool,
     checks: ChecksPanelState,
+    monitor: MonitorPanelState,
     // --- Comprehension workbench: guide, Ask, blast radius, post-pass ---
     config: AppConfig,
     lsp: Option<tempest_lsp::registry::Registry>,
@@ -581,6 +602,7 @@ impl PrReviewView {
         })
         .detach();
         let checks = ChecksPanelState::new(window, cx);
+        let monitor = MonitorPanelState::new(window, cx);
         let mut view = Self {
             tools,
             paths: None,
@@ -663,6 +685,7 @@ impl PrReviewView {
             review_bar_open: false,
             checks_bar_open: false,
             checks,
+            monitor,
             config: AppConfig::default(),
             lsp: None,
             agent_runner: Arc::new(ProcessRunner),
@@ -3927,6 +3950,11 @@ impl PrReviewView {
                 )));
             }
             body = body.child(row).children(asking);
+        }
+
+        // Review-reply monitor (for the user's own checked-out pull requests).
+        if let Some(monitor_el) = self.render_summary_monitor(detail, cx) {
+            body = body.child(monitor_el);
         }
 
         // Deterministic comprehension signals (zero LLM): logic line delta,

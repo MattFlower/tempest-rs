@@ -43,7 +43,7 @@ pub const INSTRUCTIONS: &str = "You are running inside Tempest, a developer tool
 
 Agent control & multi-agent coordination (works inside sandboxed shells without needing shell permissions):
 - Whenever the user asks to spawn or open a new session/tab, start work in a sibling worktree, or delegate to another coding agent (Claude, Codex, Pi, or Antigravity), prefer launch_agent or create_worktree over in-process subagents so the session is visible and interactive inside Tempest. Keep built-in subagents for quick internal read-only exploration.
-- launch_agent defaults to your current worktree and attaches your agent ID automatically so the spawned agent can reply back.
+- launch_agent defaults to your current worktree and attaches your agent ID automatically so the spawned agent can reply back. Pass notify_on_complete=false for delegated helper sessions (such as code reviews) whose results you collect yourself, so the user is not notified when the helper finishes (permission prompts still notify).
 - Use reply_to_agent to send results or clarifying questions back to the agent that launched or last messaged you.
 - Use send_agent_message to message any running coding-agent tab by ID. It never cuts into text the user is typing there, and it is refused (not typed) when the target is waiting at a permission prompt.
 - Use wait_for_agent to wait until a target agent finishes its turn (idle), requests approval (needs_input), sends you a reply (message), or exits (exited). Use wait_for=\"message\" to block for a reply from Pi or hookless agents.
@@ -170,6 +170,7 @@ pub fn tools(config: Option<&McpToolConfig>) -> Vec<Value> {
                 "plan_mode": flag("Launch Claude in plan mode (claude only)."),
                 "label": text("Optional tab label for the launched agent."),
                 "focus": flag("When true, switch Tempest's UI focus to the new worktree/tab. Defaults to false (background)."),
+                "notify_on_complete": flag("When false, suppress turn-completion notifications (and Dock/Attention badge counts on completion) for the launched agent — useful for delegated helper sessions such as code reviews whose results you handle yourself. Defaults to true; permission prompts that need user input still notify."),
                 "no_header": flag("Suppress the automatic [Tempest message from ...] sender header on the initial prompt."),
                 "place": text("Optional machine to make it on: \"auto\" (default) makes it on this Mac unless the Mac is busy and an SSH host that takes new worktrees (Settings → SSH Hosts) has room and already keeps a clone of the repository; \"here\" always uses this Mac; an SSH host's name uses that host. A worktree on a host has an ssh://host/path path, and its agent runs there."),
             }),
@@ -199,6 +200,7 @@ pub fn tools(config: Option<&McpToolConfig>) -> Vec<Value> {
                 "plan_mode": flag("Start Claude in plan mode (claude only)."),
                 "label": text("Optional tab label."),
                 "focus": flag("When true, focus the newly opened tab. Defaults to false (background tab)."),
+                "notify_on_complete": flag("When false, suppress turn-completion notifications (and Dock/Attention badge counts on completion) for this agent — useful for delegated helper sessions such as code reviews whose results you handle yourself. Defaults to true; permission prompts that need user input still notify."),
                 "no_header": flag("Suppress the automatic [Tempest message from ...] sender header on the initial prompt."),
             }),
             &["agent"],
@@ -534,6 +536,14 @@ impl Args<'_> {
         match self.0.get(key) {
             None | Some(Value::Null) => Ok(false),
             Some(Value::Bool(flag)) => Ok(*flag),
+            Some(_) => Err(invalid(format!("Argument '{key}' must be a boolean"))),
+        }
+    }
+
+    fn opt_flag(&self, key: &str) -> Result<Option<bool>, ControlError> {
+        match self.0.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::Bool(flag)) => Ok(Some(*flag)),
             Some(_) => Err(invalid(format!("Argument '{key}' must be a boolean"))),
         }
     }
@@ -890,6 +900,7 @@ fn call_tool(
                 plan_mode: args.flag("plan_mode")?,
                 label: args.text("label")?,
                 focus: args.flag("focus")?,
+                notify_on_complete: args.opt_flag("notify_on_complete")?,
                 from_agent_id: None,
                 no_header: args.flag("no_header")?,
                 place: args.text("place")?,
@@ -919,6 +930,7 @@ fn call_tool(
                 plan_mode: args.flag("plan_mode")?,
                 label: args.text("label")?,
                 focus: args.flag("focus")?,
+                notify_on_complete: args.opt_flag("notify_on_complete")?,
                 from_agent_id: None,
                 no_header: args.flag("no_header")?,
                 ..Default::default()
@@ -1392,6 +1404,12 @@ mod tests {
         assert_eq!(answers[0]["result"]["protocolVersion"], "2025-06-18");
         assert_eq!(answers[0]["result"]["serverInfo"]["name"], "tempest");
         assert!(answers[0]["result"]["instructions"].as_str().unwrap().contains("launch_agent"));
+        assert!(
+            answers[0]["result"]["instructions"]
+                .as_str()
+                .unwrap()
+                .contains("notify_on_complete=false")
+        );
         let listed = answers[1]["result"]["tools"].as_array().unwrap();
         assert_eq!(
             names(listed),
@@ -1583,6 +1601,7 @@ mod tests {
             &[
                 call("list_agents", json!({})),
                 call("launch_agent", json!({ "agent": "gemini" })),
+                call("launch_agent", json!({ "agent": "codex", "notify_on_complete": "no" })),
                 call("read_agent_output", json!({ "target_id": 7 })),
                 call("wait_for_agent", json!({ "target_id": "a", "wait_for": "soon" })),
                 Value::String("not a request".into()),
@@ -1594,11 +1613,12 @@ mod tests {
         };
         assert_eq!(body(&answers[0])["code"], "tempest_not_running");
         assert_eq!(body(&answers[1])["code"], "invalid_agent");
-        assert_eq!(body(&answers[2])["error"], "Argument 'target_id' must be a string");
+        assert_eq!(body(&answers[2])["error"], "Argument 'notify_on_complete' must be a boolean");
+        assert_eq!(body(&answers[3])["error"], "Argument 'target_id' must be a string");
         assert!(
-            body(&answers[3])["error"].as_str().unwrap().starts_with("Invalid wait_for 'soon'")
+            body(&answers[4])["error"].as_str().unwrap().starts_with("Invalid wait_for 'soon'")
         );
-        assert_eq!(answers.len(), 4, "a message with no id is not answered");
+        assert_eq!(answers.len(), 5, "a message with no id is not answered");
     }
 
     #[test]
@@ -1620,10 +1640,13 @@ mod tests {
         let old = listed.iter().find(|tool| tool["name"] == "create_workspace").unwrap();
         assert!(old["description"].as_str().unwrap().starts_with("Old name of create_worktree."));
         let new = listed.iter().find(|tool| tool["name"] == "create_worktree").unwrap();
+        let launch = listed.iter().find(|tool| tool["name"] == "launch_agent").unwrap();
+        assert_eq!(launch["inputSchema"]["properties"]["notify_on_complete"]["type"], "boolean");
         for tool in [new, old] {
             let props = tool["inputSchema"]["properties"].as_object().unwrap();
             assert!(props.contains_key("from_pr"));
             assert!(props.contains_key("from_issue"));
+            assert_eq!(props["notify_on_complete"]["type"], "boolean");
             assert_eq!(tool["inputSchema"]["required"], json!([]));
         }
     }

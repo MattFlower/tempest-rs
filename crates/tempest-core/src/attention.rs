@@ -78,7 +78,7 @@ impl Activity {
 }
 
 /// Who a terminal's agent is, for the text of a notification.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Subject {
     pub worktree_path: String,
     pub worktree_name: Option<String>,
@@ -86,6 +86,23 @@ pub struct Subject {
     pub kind: String,
     /// The tab's label, if the user gave it one.
     pub label: Option<String>,
+    /// Whether Tempest notifies when this terminal's agent finishes a turn.
+    /// `false` suppresses completion banners, sounds, OSC 9/99 notifications,
+    /// and completion badge counts, while permission prompts (`NeedsInput`)
+    /// still notify.
+    pub notify_on_complete: bool,
+}
+
+impl Default for Subject {
+    fn default() -> Self {
+        Self {
+            worktree_path: String::new(),
+            worktree_name: None,
+            kind: String::new(),
+            label: None,
+            notify_on_complete: true,
+        }
+    }
 }
 
 impl Subject {
@@ -168,6 +185,19 @@ struct Record {
     notified: Option<Waiting>,
     /// The notification on screen for this terminal, if any.
     delivered: Option<String>,
+}
+
+impl Record {
+    /// Whether this agent's current state asks for the user's attention:
+    /// always when it needs input, and when it finished a turn unless
+    /// completion notifications were suppressed for this session.
+    fn wants_attention(&self) -> bool {
+        match self.state {
+            Activity::NeedsInput => true,
+            Activity::DoneUnseen => self.subject.notify_on_complete,
+            Activity::Working | Activity::Idle => false,
+        }
+    }
 }
 
 /// A banner already present in the system notification centre at startup.
@@ -291,12 +321,13 @@ impl Attention {
     }
 
     /// The agents waiting for the user: those needing input first, then
-    /// the longest-waiting.
+    /// the longest-waiting. Excludes finished turns on sessions launched with
+    /// completion notifications suppressed (`notify_on_complete = false`).
     pub fn waiting(&self) -> Vec<WaitingAgent> {
         let mut waiting: Vec<WaitingAgent> = self
             .records
             .iter()
-            .filter(|(_, record)| record.state.is_waiting())
+            .filter(|(_, record)| record.wants_attention())
             .map(|(id, record)| WaitingAgent {
                 terminal_id: id.clone(),
                 subject: record.subject.clone(),
@@ -343,7 +374,7 @@ impl Attention {
         let count = self
             .records
             .values()
-            .filter(|record| record.state.is_waiting())
+            .filter(|record| record.wants_attention())
             .filter(|record| !config.muted_worktree_paths.contains(&record.subject.worktree_path))
             .count();
         let badge =
@@ -392,6 +423,11 @@ impl Attention {
             delivered: None,
         });
         record.subject = subject;
+        if !record.subject.notify_on_complete
+            && self.pending.get(terminal_id).is_some_and(|(kind, _)| *kind == Waiting::Done)
+        {
+            self.pending.remove(terminal_id);
+        }
         if was != Some(state) {
             record.state = state;
             record.since = now;
@@ -433,7 +469,7 @@ impl Attention {
                             let long_enough = turn.is_none_or(|start| {
                                 now.saturating_sub(start) >= MIN_TURN_FOR_NOTIFICATION_MS
                             });
-                            if long_enough {
+                            if long_enough && record.subject.notify_on_complete {
                                 self.pending.insert(
                                     terminal_id.to_owned(),
                                     (Waiting::Done, now + TURN_FINISHED_DEBOUNCE_MS),
@@ -593,7 +629,9 @@ impl Attention {
                             record.delivered = Some(identifier);
                         }
                         Some(record) if record.state == Activity::DoneUnseen => {
-                            if body.as_deref() == Some(BODY_NEEDS_INPUT) {
+                            if body.as_deref() == Some(BODY_NEEDS_INPUT)
+                                || !record.subject.notify_on_complete
+                            {
                                 effects.push(Effect::Withdraw(identifier));
                             } else {
                                 record.delivered = Some(identifier);
@@ -699,7 +737,9 @@ impl Attention {
             };
             let wanted = match kind {
                 Waiting::NeedsInput => config.notify_on_needs_input,
-                Waiting::Done => config.notify_on_turn_finished,
+                Waiting::Done => {
+                    config.notify_on_turn_finished && record.subject.notify_on_complete
+                }
             };
             if record.state != kind.activity()
                 || record.notified == Some(kind)
@@ -759,6 +799,7 @@ impl Attention {
             _ => false,
         };
         if covered
+            || !subject.notify_on_complete
             || config.silenced
             || config.muted_worktree_paths.contains(&subject.worktree_path)
         {
@@ -927,6 +968,7 @@ mod tests {
             worktree_name: Some("app".into()),
             kind: "claude".into(),
             label: None,
+            notify_on_complete: true,
         }
     }
 
@@ -1543,5 +1585,87 @@ mod tests {
         for input in ["", "a", "4", "\x1b[A", "\x1b[I", "\x1b[<0;10;5M", "yes"] {
             assert!(!answers_a_prompt(input), "{input:?}");
         }
+    }
+
+    #[test]
+    fn completion_notifications_can_be_suppressed_per_session() {
+        let loud = ResolvedNotificationsConfig { play_sound: true, ..config() };
+        let quiet = Subject { notify_on_complete: false, ..subject() };
+
+        let mut attention = Attention::new();
+        attention.set_visibility(false, [], 0, &loud);
+        assert_eq!(attention.observe("review", quiet.clone(), Some(Working), 0, &loud), []);
+
+        // Finishing a long turn does not notify, play sound, badge the Dock,
+        // or enter `waiting()`, though the agent stays visible in `active()`.
+        let effects = attention.observe("review", quiet.clone(), Some(DoneUnseen), 5000, &loud);
+        assert!(effects.is_empty(), "expected no badge or notification effects, got {effects:?}");
+        assert_eq!(attention.next_due(), None);
+        assert!(attention.tick(10_000, &loud).is_empty());
+        assert!(attention.waiting().is_empty());
+        assert_eq!(attention.active().len(), 1);
+        assert_eq!(attention.active()[0].state, DoneUnseen);
+
+        // Permission prompts STILL notify, play sound, badge the Dock, and
+        // enter `waiting()`.
+        attention.observe("review", quiet.clone(), Some(Working), 11_000, &loud);
+        let effects = attention.observe("review", quiet.clone(), Some(NeedsInput), 12_000, &loud);
+        assert_eq!(effects, [Effect::Badge("1".into())]);
+        assert_eq!(attention.waiting().len(), 1);
+        assert_eq!(attention.waiting()[0].state, NeedsInput);
+        assert_eq!(attention.next_due(), Some(12_000 + NEEDS_INPUT_DEBOUNCE_MS));
+        let effects = attention.tick(12_000 + NEEDS_INPUT_DEBOUNCE_MS, &loud);
+        let posted = notification(&effects).expect("permission prompt must still notify");
+        assert_eq!(posted.body, BODY_NEEDS_INPUT);
+        assert!(effects.iter().any(|e| matches!(e, Effect::Sound(_))));
+
+        // Answering the prompt and finishing the turn withdraws the prompt
+        // banner, clears the Dock badge, and stays quiet on completion.
+        let effects = attention.observe("review", quiet.clone(), Some(DoneUnseen), 16_000, &loud);
+        assert_eq!(
+            effects,
+            [Effect::Withdraw("tempest-attention-review".into()), Effect::Badge("".into())]
+        );
+        assert_eq!(attention.next_due(), None);
+        assert!(attention.tick(20_000, &loud).is_empty());
+    }
+
+    #[test]
+    fn suppressing_completion_cancels_pending_done_blocks_osc_and_withdraws_leftovers() {
+        let mut attention = working();
+        // Start a normal turn completion debounce, then flip notify_on_complete off.
+        let effects = attention.observe("t1", subject(), Some(DoneUnseen), 4000, &config());
+        assert_eq!(effects, [Effect::Badge("1".into())]);
+        assert_eq!(attention.next_due(), Some(5500));
+
+        let quiet = Subject { notify_on_complete: false, ..subject() };
+        let effects = attention.observe("t1", quiet.clone(), Some(DoneUnseen), 4500, &config());
+        assert_eq!(effects, [Effect::Badge("".into())]);
+        assert_eq!(attention.next_due(), None);
+        assert!(attention.tick(10_000, &config()).is_empty());
+
+        // Hookless / Pi OSC 9/99 notifications are also suppressed for quiet sessions.
+        let quiet_pi = Subject { kind: "pi".into(), notify_on_complete: false, ..subject() };
+        assert!(
+            attention
+                .terminal_notification("pi-1", &quiet_pi, false, ("Done", None), 5000, &config())
+                .is_empty()
+        );
+
+        // Startup reconciliation withdraws a leftover turn-finished banner for a
+        // quiet session, while preserving a matching NeedsInput banner.
+        let mut recon = Attention::new();
+        recon.set_visibility(false, [], 0, &config());
+        recon.observe("q-done", quiet.clone(), Some(DoneUnseen), 0, &config());
+        recon.observe("q-ask", quiet, Some(NeedsInput), 0, &config());
+        let alive = HashSet::from(["q-done".into(), "q-ask".into()]);
+        let effects = recon.reconcile_delivered(
+            [
+                DeliveredBanner::new("tempest-attention-q-done", Some(BODY_TURN_FINISHED.into())),
+                DeliveredBanner::new("tempest-attention-q-ask", Some(BODY_NEEDS_INPUT.into())),
+            ],
+            &alive,
+        );
+        assert_eq!(effects, [Effect::Withdraw("tempest-attention-q-done".into())]);
     }
 }

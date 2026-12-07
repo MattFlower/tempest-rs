@@ -174,6 +174,9 @@ pub fn launched_agent(agent: &LaunchAgentResult) -> String {
     if let Some(parent) = &agent.parent_agent_id {
         lines.push(format!("  parent:    {parent}"));
     }
+    if !agent.notify_on_complete {
+        lines.push("  notify:    off (turn completion suppressed)".to_owned());
+    }
     lines.extend(activity_notes(agent, "  note:      "));
     lines.join("\n")
 }
@@ -748,6 +751,7 @@ mod tests {
                 None,
             ),
             header_attached: true,
+            notify_on_complete: true,
         }
     }
 
@@ -813,6 +817,9 @@ mod tests {
             created_worktree(&result),
             "Created worktree api/fix\n  id:   w1\n  path: /ws/fix\n  warning: prepare failed"
         );
+        let quiet = LaunchAgentResult { notify_on_complete: false, ..launched() };
+        assert!(launched_agent(&quiet).contains("  notify:    off (turn completion suppressed)"));
+        assert!(!launched_agent(&launched()).contains("notify:"));
     }
 
     #[test]

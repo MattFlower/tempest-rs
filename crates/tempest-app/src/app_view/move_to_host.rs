@@ -3474,6 +3474,7 @@ mod tests {
                         session: None,
                         instance: None,
                         created_ms: 1,
+                        notify_on_complete: true,
                     },
                 );
             });
@@ -3629,6 +3630,7 @@ mod tests {
                         session: Some(sid_a.to_owned()),
                         instance: None,
                         created_ms: 1,
+                        notify_on_complete: true,
                     },
                 );
                 core.trees.insert(
@@ -3746,6 +3748,7 @@ mod tests {
                         session: None,
                         instance: None,
                         created_ms: 1,
+                        notify_on_complete: true,
                     },
                 );
                 core.trees.insert(
@@ -3824,6 +3827,7 @@ mod tests {
                         session: None,
                         instance: None,
                         created_ms: 2,
+                        notify_on_complete: true,
                     },
                 );
                 let pane_id = core.trees.get(&feat_a).unwrap().all_panes()[0].id.clone();
@@ -3975,6 +3979,7 @@ mod tests {
                         session: None,
                         instance: None,
                         created_ms: 1,
+                        notify_on_complete: true,
                     },
                 );
                 core.trees.insert(

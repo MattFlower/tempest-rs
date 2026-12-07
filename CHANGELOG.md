@@ -21,6 +21,7 @@ here. `PORTING.md` has the full account of what was carried over and how.
   a folder to go into it, or `..` to go up, and press Tab to complete the
   name you are typing, as a shell does; Tab stays in the field. Hidden
   folders appear once you type a `.`.
+- **Agents can open quiet helper sessions that do not notify when they finish.** `launch_agent` and `create_worktree` now accept `notify_on_complete: false`, and `tempest agent launch` and `tempest worktree create --agent` accept `--no-notify`, to suppress turn-completion notifications, notification sounds, and completion counts on the Dock and Attention badges for that session (for example, delegated code review sessions whose results the parent agent handles itself). Permission prompts that need your input still notify as usual, and the session still appears in the sidebar and Attention list.
 
 ### Fixed
 

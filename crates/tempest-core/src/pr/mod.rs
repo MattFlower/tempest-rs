@@ -8,6 +8,7 @@ pub mod channel;
 pub mod checks;
 pub mod context;
 pub mod detail;
+pub mod host;
 pub mod monitor;
 pub mod review;
 pub mod review_sessions;
@@ -270,10 +271,22 @@ pub(crate) fn view_by_branch<'a>(
 /// to give, in words for the user.
 pub fn lookup_pr_url(tools: &Tools, repo_path: &Path, branch: &str) -> Result<String, String> {
     let owner_repo = origin_slug_result(tools, repo_path)?;
+    lookup_pr_url_in(tools, &owner_repo, branch, repo_path)
+}
+
+/// The address of the pull request `branch` has in `owner_repo`, asked
+/// with `gh` run in `cwd`, which need not be a checkout.
+pub fn lookup_pr_url_in(
+    tools: &Tools,
+    owner_repo: &str,
+    branch: &str,
+    cwd: &Path,
+) -> Result<String, String> {
+    let repo_path = cwd;
     let output = tools
         .gh
         .output(
-            &view_by_branch(branch, &owner_repo, "url")
+            &view_by_branch(branch, owner_repo, "url")
                 .iter()
                 .map(String::as_str)
                 .collect::<Vec<_>>(),
@@ -416,21 +429,24 @@ pub fn open_pr(
         None => run(&tools.git, &["rev-parse", "--abbrev-ref", "HEAD"], worktree)?,
     };
     push(tools, worktree, vcs, bookmark)?;
+    create_on_github(tools, &owner_repo, &head, new, repo_path)
+}
+
+/// Ask GitHub for a pull request from `head`, already pushed, in
+/// `owner_repo`, with `gh` run in `cwd`. Returns its address.
+pub(crate) fn create_on_github(
+    tools: &Tools,
+    owner_repo: &str,
+    head: &str,
+    new: &NewPr,
+    cwd: &Path,
+) -> Result<String, VcsError> {
     let mut args = vec!["pr", "create"];
     if new.draft {
         args.push("--draft");
     }
-    args.extend([
-        "--repo",
-        &owner_repo,
-        "--head",
-        &head,
-        "--title",
-        &new.title,
-        "--body",
-        &new.body,
-    ]);
-    run(&tools.gh, &args, repo_path)
+    args.extend(["--repo", owner_repo, "--head", head, "--title", &new.title, "--body", &new.body]);
+    run(&tools.gh, &args, cwd)
 }
 
 /// Push more work to the pull request the worktree already has.

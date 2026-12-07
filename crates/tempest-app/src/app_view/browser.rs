@@ -1273,22 +1273,36 @@ impl AppView {
 
     /// Show the selected worktree's repository on GitHub.
     pub(super) fn open_repo_in_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (repo_path, tools) = {
+        let (repo_path, tools, place) = {
             let core = self.core.read(cx);
             let repo_path = self.selected.as_deref().and_then(|path| {
                 let worktree =
                     core.worktrees.values().flatten().find(|worktree| worktree.path == path)?;
                 Some(PathBuf::from(&worktree.repo_path))
             });
-            (repo_path, pr::Tools::new(&core.config, &PathResolver::default()))
+            // A folder on a host: its remote is read there.
+            let place = self
+                .selected_host()
+                .and_then(|_| self.selected.as_deref().and_then(|path| core.pr_place(path).ok()));
+            (repo_path, pr::Tools::new(&core.config, &PathResolver::default()), place)
         };
-        let Some(repo_path) = repo_path else {
+        if repo_path.is_none() && place.is_none() {
             return;
-        };
+        }
         cx.spawn_in(window, async move |this, cx| {
             let slug = cx
                 .background_executor()
-                .spawn(async move { pr::review::repo_slugs(&tools, &repo_path).into_iter().next() })
+                .spawn(async move {
+                    match (place, repo_path) {
+                        (Some(super::pr::PrPlace::Host { runner, folder }), _) => {
+                            pr::host::origin_slug(&runner, &folder).ok()
+                        }
+                        (_, Some(repo_path)) => {
+                            pr::review::repo_slugs(&tools, &repo_path).into_iter().next()
+                        }
+                        _ => None,
+                    }
+                })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| match slug {
                 Some(slug) => {

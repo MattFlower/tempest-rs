@@ -8,6 +8,7 @@ use gpui_kit::component::input::{InputState, TextareaState};
 use gpui_kit::prelude::*;
 use gpui_kit::{Context, Entity, Focusable, Window};
 use tempest_core::config::PathResolver;
+use tempest_core::hosts;
 use tempest_core::pane::{PaneTab, default_worktree_tab};
 use tempest_core::pr::review_sessions::ReviewSessions;
 use tempest_core::pr::{self, NewPr, Tools};
@@ -22,12 +23,41 @@ use super::AppView;
 use super::core::AppCore;
 use super::dialogs::Dialog;
 use super::diff_comments::hosted_matches_worktree_agent;
+use super::host_repos::HcRunner;
 use crate::browser_view::PickAgent;
 use crate::pr_review_view::{CheckAgentTarget, PrReviewView};
+
+/// Where a worktree's own git is asked about its pull request: here, or
+/// on the host its folder is on. `gh` always runs here, told which
+/// repository: see `tempest_core::pr::host`.
+pub(super) enum PrPlace {
+    Here,
+    Host { runner: HcRunner, folder: String },
+}
+
+/// Where `gh` runs for a folder on another machine. Any directory here
+/// will do: it is told the repository, and the folder is not here.
+pub(super) fn gh_cwd_here() -> PathBuf {
+    std::env::temp_dir()
+}
 
 impl AppCore {
     pub(super) fn pr_tools(&self) -> Tools {
         Tools::new(&self.config, &PathResolver::default())
+    }
+
+    /// Where the pull request work of the worktree at `path` is done.
+    pub(super) fn pr_place(&self, path: &str) -> Result<PrPlace, String> {
+        let Some((machine, folder)) = hosts::parse_host_path(path) else {
+            return Ok(PrPlace::Here);
+        };
+        let host = self.host.clone().ok_or_else(|| {
+            "Tempest is running without herdr-core, so it cannot reach other machines.".to_owned()
+        })?;
+        Ok(PrPlace::Host {
+            runner: HcRunner { host, machine: machine.to_owned() },
+            folder: folder.to_owned(),
+        })
     }
 
     pub(super) fn remember_pr(
@@ -109,9 +139,22 @@ impl AppCore {
 }
 
 impl AppView {
-    /// The selected worktree and how its history is kept.
+    /// The selected worktree and how its history is kept. A folder on a
+    /// host stands as a worktree of itself, kept with git (its git runs
+    /// there: see [`PrPlace`]).
     fn pr_worktree(&self, cx: &gpui_kit::App) -> Option<(Worktree, VcsType)> {
         let path = self.selected.as_deref()?;
+        if let Some((_, folder)) = hosts::parse_host_path(path) {
+            let name = folder.trim_end_matches('/').rsplit('/').next().unwrap_or(folder);
+            let worktree = Worktree {
+                id: path.to_owned(),
+                name: name.to_owned(),
+                path: path.to_owned(),
+                repo_path: path.to_owned(),
+                title: None,
+            };
+            return Some((worktree, VcsType::Git));
+        }
         let core = self.core.read(cx);
         let worktree =
             core.worktrees.values().flatten().find(|worktree| worktree.path == path)?.clone();
@@ -186,7 +229,7 @@ impl AppView {
         let Some((worktree, vcs)) = self.pr_worktree(cx) else {
             return;
         };
-        let (known, tools) = {
+        let (known, tools, place) = {
             let core = self.core.read(cx);
             let known = core
                 .session
@@ -194,7 +237,7 @@ impl AppView {
                 .and_then(|session| session.pr_state(&worktree.path))
                 .filter(|known| !core.pr_is_done(&known.pr_url))
                 .cloned();
-            (known, core.pr_tools())
+            (known, core.pr_tools(), core.pr_place(&worktree.path))
         };
         let path = PathBuf::from(&worktree.path);
         if let Some(known) = known {
@@ -207,13 +250,21 @@ impl AppView {
                 let pushed = cx
                     .background_executor()
                     .spawn(async move {
-                        pr::update_pr(&tools, &path, vcs, known.bookmark_name.as_deref())
+                        match place? {
+                            PrPlace::Here => {
+                                pr::update_pr(&tools, &path, vcs, known.bookmark_name.as_deref())
+                                    .map_err(|error| error.0)
+                            }
+                            PrPlace::Host { runner, folder } => {
+                                pr::host::update_pr(&runner, &folder)
+                            }
+                        }
                     })
                     .await;
                 core.update(cx, |core, cx| {
                     core.notice = Some(match pushed {
                         Ok(()) => "Pushed to the pull request.".to_owned(),
-                        Err(error) => error.0,
+                        Err(error) => error,
                     });
                     cx.notify();
                 });
@@ -234,9 +285,13 @@ impl AppView {
         let Some((worktree, vcs)) = self.pr_worktree(cx) else {
             return;
         };
-        let (tools, linked_issue) = {
+        let (tools, linked_issue, place) = {
             let core = self.core.read(cx);
-            (core.pr_tools(), core.issue_links.get(&worktree.path).cloned())
+            (
+                core.pr_tools(),
+                core.issue_links.get(&worktree.path).cloned(),
+                core.pr_place(&worktree.path),
+            )
         };
         let path = PathBuf::from(&worktree.path);
         let repo_path = PathBuf::from(&worktree.repo_path);
@@ -258,6 +313,20 @@ impl AppView {
             let (defaults, uncommitted) = cx
                 .background_executor()
                 .spawn(async move {
+                    if let Ok(PrPlace::Host { runner, folder }) = &place {
+                        let mut defaults =
+                            pr::host::default_title_and_body(runner, folder).unwrap_or_default();
+                        if let Some(issue) = linked_issue {
+                            let origin_slug = pr::host::origin_slug(runner, folder).ok();
+                            defaults.body = tempest_core::issue::prefill_pr_body(
+                                &defaults.body,
+                                &issue,
+                                origin_slug.as_deref(),
+                            );
+                        }
+                        let uncommitted = pr::host::uncommitted_files(runner, folder).unwrap_or(0);
+                        return (defaults, uncommitted);
+                    }
                     let mut defaults =
                         pr::default_title_and_body(&tools, &path, vcs).unwrap_or_default();
                     if let Some(issue) = linked_issue {
@@ -324,13 +393,22 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         let tools = self.pr_tools(cx);
+        let place = self.core.read(cx).pr_place(&worktree.path);
         cx.spawn_in(window, async move |this, cx| {
             let bookmark_name = new.bookmark_name.clone();
             let (path, repo) = (PathBuf::from(&worktree.path), PathBuf::from(&worktree.repo_path));
-            let opened = cx
-                .background_executor()
-                .spawn(async move { pr::open_pr(&tools, &path, &repo, vcs, &new) })
-                .await;
+            let opened =
+                cx.background_executor()
+                    .spawn(async move {
+                        match place? {
+                            PrPlace::Here => pr::open_pr(&tools, &path, &repo, vcs, &new)
+                                .map_err(|error| error.0),
+                            PrPlace::Host { runner, folder } => {
+                                pr::host::open_pr(&tools, &runner, &folder, &new, &gh_cwd_here())
+                            }
+                        }
+                    })
+                    .await;
             let _ = this.update_in(cx, |this, window, cx| match opened {
                 Ok(pr_url) => {
                     this.close_dialog(window, cx);
@@ -344,7 +422,7 @@ impl AppView {
                         core.poll_pr(url, cx);
                     });
                 }
-                Err(error) => this.fail_dialog(error.0, cx),
+                Err(error) => this.fail_dialog(error, cx),
             });
         })
         .detach();
@@ -365,9 +443,9 @@ impl AppView {
             // Marked as asked now, so that painting does not ask again meanwhile.
             let known = core.pr_details.get(&worktree.path).and_then(|(_, detail)| detail.clone());
             core.pr_details.insert(worktree.path.clone(), (std::time::Instant::now(), known));
-            Some(core.pr_tools())
+            Some((core.pr_tools(), core.pr_place(&worktree.path)))
         });
-        let Some(tools) = tools else {
+        let Some((tools, place)) = tools else {
             return;
         };
         let core = self.core.clone();
@@ -376,10 +454,20 @@ impl AppView {
             let detail = cx
                 .background_executor()
                 .spawn(async move {
-                    for_head_still_there(
-                        || pr::current_head(&tools, &path, vcs),
-                        |head| pr::detail::fetch(&tools, &repo, head),
-                    )
+                    match place {
+                        Ok(PrPlace::Host { runner, folder }) => for_head_still_there(
+                            || pr::host::current_branch(&runner, &folder),
+                            |head| {
+                                let slug = pr::host::origin_slug(&runner, &folder).ok()?;
+                                pr::detail::fetch_in(&tools, &slug, head, &gh_cwd_here())
+                            },
+                        ),
+                        Ok(PrPlace::Here) => for_head_still_there(
+                            || pr::current_head(&tools, &path, vcs),
+                            |head| pr::detail::fetch(&tools, &repo, head),
+                        ),
+                        Err(_) => Ok(None),
+                    }
                 })
                 .await;
             core.update(cx, |core, cx| {
@@ -432,11 +520,17 @@ impl AppView {
             return;
         }
         let tools = self.pr_tools(cx);
+        let place = self.core.read(cx).pr_place(&worktree.path);
         cx.spawn_in(window, async move |this, cx| {
             let (path, repo) = (PathBuf::from(&worktree.path), PathBuf::from(&worktree.repo_path));
             let found = cx
                 .background_executor()
                 .spawn(async move {
+                    if let PrPlace::Host { runner, folder } = place? {
+                        let (url, _) =
+                            pr::host::lookup_pr_url(&tools, &runner, &folder, &gh_cwd_here())?;
+                        return Ok((url, None));
+                    }
                     let head = pr::current_head(&tools, &path, vcs)
                         .ok_or_else(|| "This worktree is not on a branch.".to_owned())?;
                     let url = pr::lookup_pr_url(&tools, &repo, &head)?;
@@ -1852,7 +1946,7 @@ mod tests {
 
     use gpui_kit::TestAppContext;
 
-    use super::super::test_support::{app_on_repo, eventually};
+    use super::super::test_support::{app_on_repo, eventually, git};
     use super::*;
 
     #[test]
@@ -1882,6 +1976,127 @@ mod tests {
         // On no branch, or nothing found for the one it is still on: nothing.
         assert_eq!(for_head_still_there(|| None, |_| Some(1)), Ok(None));
         assert_eq!(for_head_still_there(|| Some("x".into()), |_| None::<u8>), Ok(None));
+    }
+
+    #[gpui_kit::test]
+    fn a_pull_request_for_a_host_folder_is_pushed_there_and_opened_here(cx: &mut TestAppContext) {
+        use crate::host_fs::test_support::ScratchHost;
+        use std::os::unix::fs::PermissionsExt;
+        use tempest_term::hosted::SessionHost;
+
+        let Some(host) = ScratchHost::start_with_isolated_home("pr") else {
+            eprintln!("skipped: hc is not installed");
+            return;
+        };
+        // A checkout standing in for one on the host: its origin says
+        // GitHub, and pushes go to a bare repository beside it.
+        let far = tempfile::tempdir().unwrap();
+        let far_dir = far.path().canonicalize().unwrap();
+        let bare = far_dir.join("origin.git");
+        let work = far_dir.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        git(&far_dir, &["init", "-q", "--bare", "-b", "main", &bare.to_string_lossy()]);
+        git(&work, &["init", "-q", "-b", "main"]);
+        for (key, value) in
+            [("user.name", "Tester"), ("user.email", "t@example.com"), ("commit.gpgsign", "false")]
+        {
+            git(&work, &["config", key, value]);
+        }
+        git(&work, &["remote", "add", "origin", "git@github.com:owner/repo.git"]);
+        git(&work, &["remote", "set-url", "--push", "origin", &bare.to_string_lossy()]);
+        let commit = |file: &str, message: &str| {
+            std::fs::write(work.join(file), message).unwrap();
+            git(&work, &["add", "-A"]);
+            git(&work, &["commit", "-q", "-m", message]);
+        };
+        commit("a.txt", "base");
+        git(&work, &["checkout", "-q", "-b", "feature/far"]);
+        commit("b.txt", "Do it there\n\nBecause.");
+        std::fs::write(work.join("loose.txt"), "uncommitted").unwrap();
+        let there = work.to_string_lossy().into_owned();
+
+        // `gh` here, noting its arguments.
+        let gh_dir = tempfile::tempdir().unwrap();
+        let gh = gh_dir.path().join("gh");
+        let log = gh_dir.path().join("gh.log");
+        std::fs::write(
+            &gh,
+            format!(
+                "#!/bin/sh\nprintf '%s|' \"$@\" >> '{}'\necho >> '{0}'\necho https://github.com/owner/repo/pull/5\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (_scratch, view, cx) = app_on_repo(cx);
+        let machines = host.client.machines().unwrap();
+        let worktree = view.update_in(cx, |app, window, cx| {
+            let worktree = app.core.update(cx, |core, _| {
+                core.host = Some(SessionHost::from_client(host.client.clone()));
+                core.machines = machines;
+                core.config.gh_path = Some(gh.to_string_lossy().into_owned());
+                core.host_folders.add(&host.machine, &there).unwrap()
+            });
+            app.select_worktree(&worktree, window, cx);
+            worktree
+        });
+
+        // No longer refused on a host; the form is filled in from there.
+        view.update_in(cx, |app, window, cx| app.run_command("pr.create", window, cx));
+        eventually(cx, "the form is filled in from the host", |cx| {
+            view.read_with(cx, |app, cx| match app.dialog.as_ref().map(|state| &state.dialog) {
+                Some(Dialog::OpenPr { title, uncommitted, .. }) => {
+                    title.read(cx).value() == "Do it there" && *uncommitted == 1
+                }
+                _ => false,
+            })
+        });
+        view.update_in(cx, |app, window, cx| app.submit_dialog(window, cx));
+        eventually(cx, "the pull request is the folder's", |cx| {
+            view.read_with(cx, |app, cx| {
+                app.core
+                    .read(cx)
+                    .session
+                    .as_ref()
+                    .and_then(|session| session.pr_state(&worktree))
+                    .is_some_and(|known| known.pr_url == "https://github.com/owner/repo/pull/5")
+            })
+        });
+        let gh_calls = std::fs::read_to_string(&log).unwrap();
+        let created: Vec<&str> =
+            gh_calls.lines().filter(|call| call.starts_with("pr|create|")).collect();
+        assert_eq!(
+            created,
+            ["pr|create|--repo|owner/repo|--head|feature/far|--title|Do it there|--body|Because.|"]
+        );
+        let rev = |dir: &std::path::Path, what: &str| {
+            let out = std::process::Command::new("git")
+                .args(["rev-parse", what])
+                .current_dir(dir)
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        assert_eq!(rev(&bare, "feature/far"), rev(&work, "HEAD"), "pushed from the host");
+
+        // More work: pushed to the same pull request from there.
+        commit("c.txt", "More");
+        view.update_in(cx, |app, window, cx| app.open_or_update_pr(false, window, cx));
+        eventually(cx, "pushed again", |cx| {
+            view.read_with(cx, |app, cx| {
+                app.core.read(cx).notice.as_deref() == Some("Pushed to the pull request.")
+            })
+        });
+        assert_eq!(rev(&bare, "feature/far"), rev(&work, "HEAD"));
+
+        // Checking a pull request out for review still makes a worktree
+        // here, so it is still refused on a host.
+        view.update_in(cx, |app, window, cx| app.run_command("pr.review", window, cx));
+        view.read_with(cx, |app, _| {
+            assert!(app.dialog.is_none());
+            assert!(app.notice.as_deref().unwrap_or("").starts_with("Not available"));
+        });
     }
 
     #[gpui_kit::test]

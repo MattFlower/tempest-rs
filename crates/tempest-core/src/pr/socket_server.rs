@@ -2,13 +2,14 @@
 //! Events streaming and draft POST reception for the `tempest-pr` channel server.
 //!
 //! Ported from tempest2's `src/bun/pr/pr-socket-server.ts`. Runs strictly on
-//! background threads so the main thread never blocks on socket I/O.
+//! background threads so the main thread never blocks on socket I/O or locks
+//! held across writes.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use super::monitor::DraftPostBody;
@@ -16,9 +17,13 @@ use super::monitor::DraftPostBody;
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_BODY_BYTES: usize = 1024 * 1024;
 const MAX_ACTIVE_HANDSHAKES: usize = 32;
+const MAX_SSE_CLIENTS_PER_WORKSPACE: usize = 16;
+const MAX_TOTAL_SSE_CLIENTS: usize = 128;
+const MAX_PENDING_EVENTS_PER_WORKSPACE: usize = 256;
 const REQUEST_READ_DEADLINE: Duration = Duration::from_secs(10);
 const SSE_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const REAP_INTERVAL: Duration = Duration::from_secs(2);
 
 // --- Pure helpers (`pr-socket-server.ts`) ---
 
@@ -160,6 +165,17 @@ fn not_found_response() -> Vec<u8> {
     )
 }
 
+fn service_unavailable_response() -> Vec<u8> {
+    let body = "Too Many Subscribers";
+    let len = body.len().to_string();
+    serialize_response(
+        503,
+        "Service Unavailable",
+        &[("Content-Type", "text/plain"), ("Content-Length", &len)],
+        body,
+    )
+}
+
 fn sse_headers_response() -> Vec<u8> {
     serialize_response(
         200,
@@ -275,26 +291,74 @@ fn read_http_request<R: Read>(mut reader: R) -> Option<HttpRequest> {
 
 // --- PrSocketServer ---
 
-type DraftCallback = Arc<dyn Fn(String, DraftPostBody) + Send + Sync>;
+/// Draft handler callback: returns `true` if the draft was accepted by an active
+/// monitor, or `false` if the workspace is not actively monitored.
+type DraftCallback = Arc<dyn Fn(String, DraftPostBody) -> bool + Send + Sync>;
 
 #[cfg(unix)]
-type SseMap = Arc<Mutex<HashMap<String, Vec<std::os::unix::net::UnixStream>>>>;
+struct SseClient {
+    id: u64,
+    stream: std::os::unix::net::UnixStream,
+}
+
+#[cfg(unix)]
+#[derive(Default)]
+struct SseRegistry {
+    clients: HashMap<String, Vec<SseClient>>,
+    /// Events queued for workspaces that had no live SSE subscriber at poll time,
+    /// replayed as soon as a subscriber connects.
+    pending: HashMap<String, VecDeque<(String, String)>>,
+}
+
+#[cfg(unix)]
+impl SseRegistry {
+    fn total_clients(&self) -> usize {
+        self.clients.values().map(Vec::len).sum()
+    }
+
+    fn reap_closed(&mut self) {
+        self.clients.retain(|_, list| {
+            list.retain(|client| {
+                let alive = is_stream_alive(&client.stream);
+                if !alive {
+                    let _ = client.stream.shutdown(std::net::Shutdown::Both);
+                }
+                alive
+            });
+            !list.is_empty()
+        });
+    }
+
+    fn push_pending(&mut self, workspace: &str, event: String, data: String) {
+        let queue = self.pending.entry(workspace.to_owned()).or_default();
+        while queue.len() >= MAX_PENDING_EVENTS_PER_WORKSPACE {
+            queue.pop_front();
+        }
+        queue.push_back((event, data));
+    }
+}
+
+#[cfg(unix)]
+type SseState = Arc<Mutex<SseRegistry>>;
 
 /// Background Unix-domain socket server for `pr-channel.sock`.
 pub struct PrSocketServer {
     socket_path: PathBuf,
     shutdown: Arc<AtomicBool>,
+    stopped: Arc<(Mutex<bool>, Condvar)>,
     #[cfg(unix)]
-    sse_clients: SseMap,
+    sse: SseState,
     #[cfg(test)]
     worker: Option<std::thread::JoinHandle<()>>,
 }
 
 impl PrSocketServer {
     /// Bind `socket_path` (`0600`) and spawn the background accept thread.
+    /// `on_draft` must return `true` if an active monitor accepted the draft
+    /// (server responds `200 OK`) or `false` to reject with `404 Not Found`.
     pub fn start(
         socket_path: PathBuf,
-        on_draft: impl Fn(String, DraftPostBody) + Send + Sync + 'static,
+        on_draft: impl Fn(String, DraftPostBody) -> bool + Send + Sync + 'static,
     ) -> std::io::Result<Self> {
         #[cfg(unix)]
         {
@@ -359,16 +423,26 @@ impl PrSocketServer {
 
             let shutdown = Arc::new(AtomicBool::new(false));
             let shutdown_bg = shutdown.clone();
-            let sse_clients: SseMap = Arc::new(Mutex::new(HashMap::new()));
-            let sse_bg = sse_clients.clone();
+            let stopped = Arc::new((Mutex::new(false), Condvar::new()));
+            let stopped_bg = stopped.clone();
+            let sse: SseState = Arc::new(Mutex::new(SseRegistry::default()));
+            let sse_bg = sse.clone();
             let callback: DraftCallback = Arc::new(on_draft);
             let active_handshakes = Arc::new(AtomicUsize::new(0));
+            let next_client_id = Arc::new(AtomicU64::new(1));
             let cleanup_path = socket_path.clone();
 
             let _handle = std::thread::Builder::new()
                 .name("tempest-pr-channel-sock".into())
                 .spawn(move || {
-                    accept_loop(listener, sse_bg.clone(), callback, shutdown_bg, active_handshakes);
+                    accept_loop(
+                        listener,
+                        sse_bg.clone(),
+                        callback,
+                        shutdown_bg,
+                        active_handshakes,
+                        next_client_id,
+                    );
                     close_all_sse_clients(&sse_bg);
                     if let Ok(_lock) = acquire_socket_lock(&cleanup_path)
                         && let Ok(meta) = std::fs::symlink_metadata(&cleanup_path)
@@ -377,12 +451,17 @@ impl PrSocketServer {
                     {
                         let _ = std::fs::remove_file(&cleanup_path);
                     }
+                    let (lock, cvar) = &*stopped_bg;
+                    let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    *done = true;
+                    cvar.notify_all();
                 })?;
 
             Ok(Self {
                 socket_path,
                 shutdown,
-                sse_clients,
+                stopped,
+                sse,
                 #[cfg(test)]
                 worker: Some(_handle),
             })
@@ -403,37 +482,89 @@ impl PrSocketServer {
     }
 
     /// Push a Server-Sent Event to all connected clients for `workspace`.
-    /// Dead or unresponsive clients are removed automatically.
+    /// Never holds the SSE registry mutex across socket writes. If no live
+    /// client receives the event, buffers it for replay when the next client
+    /// subscribes for `workspace`.
     pub fn send_event(&self, workspace: &str, event: &str, data: &str) {
         #[cfg(unix)]
         {
             let message = format_sse(event, data);
             let bytes = message.as_bytes();
-            let mut clients_guard = self.sse_clients.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(clients) = clients_guard.get_mut(workspace) else {
-                return;
-            };
-            clients.retain_mut(|stream| {
-                let ok = stream.write_all(bytes).is_ok() && stream.flush().is_ok();
-                if !ok {
-                    let _ = stream.shutdown(std::net::Shutdown::Both);
+
+            // Clone streams under the lock so no lock is held during blocking writes.
+            let targets: Vec<(u64, std::os::unix::net::UnixStream)> = {
+                let mut guard = self.sse.lock().unwrap_or_else(|e| e.into_inner());
+                guard.reap_closed();
+                match guard.clients.get(workspace) {
+                    Some(list) => list
+                        .iter()
+                        .filter_map(|c| c.stream.try_clone().ok().map(|s| (c.id, s)))
+                        .collect(),
+                    None => Vec::new(),
                 }
-                ok
-            });
-            if clients.is_empty() {
-                clients_guard.remove(workspace);
+            };
+
+            let mut delivered = false;
+            let mut failed_ids = Vec::new();
+            for (id, mut stream) in targets {
+                if stream.write_all(bytes).is_ok() && stream.flush().is_ok() {
+                    delivered = true;
+                } else {
+                    let _ = stream.shutdown(std::net::Shutdown::Both);
+                    failed_ids.push(id);
+                }
+            }
+
+            if !failed_ids.is_empty() || !delivered {
+                let mut guard = self.sse.lock().unwrap_or_else(|e| e.into_inner());
+                if !failed_ids.is_empty()
+                    && let Some(list) = guard.clients.get_mut(workspace)
+                {
+                    list.retain(|c| {
+                        let keep = !failed_ids.contains(&c.id);
+                        if !keep {
+                            let _ = c.stream.shutdown(std::net::Shutdown::Both);
+                        }
+                        keep
+                    });
+                    if list.is_empty() {
+                        guard.clients.remove(workspace);
+                    }
+                }
+                if !delivered {
+                    guard.push_pending(workspace, event.to_owned(), data.to_owned());
+                }
             }
         }
         #[cfg(not(unix))]
         let _ = (workspace, event, data);
     }
 
-    /// True if at least one SSE client is currently registered for `workspace`.
+    /// Drop any buffered events and disconnect SSE clients for `workspace`
+    /// (call off the main thread when one worktree stops monitoring).
+    pub fn clear_workspace(&self, workspace: &str) {
+        #[cfg(unix)]
+        {
+            let removed = {
+                let mut guard = self.sse.lock().unwrap_or_else(|e| e.into_inner());
+                guard.pending.remove(workspace);
+                guard.clients.remove(workspace).unwrap_or_default()
+            };
+            for client in removed {
+                let _ = client.stream.shutdown(std::net::Shutdown::Both);
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = workspace;
+    }
+
+    /// True if at least one live SSE client is registered for `workspace`.
     pub fn has_clients(&self, workspace: &str) -> bool {
         #[cfg(unix)]
         {
-            let clients = self.sse_clients.lock().unwrap_or_else(|e| e.into_inner());
-            clients.get(workspace).is_some_and(|v| !v.is_empty())
+            let mut guard = self.sse.lock().unwrap_or_else(|e| e.into_inner());
+            guard.reap_closed();
+            guard.clients.get(workspace).is_some_and(|v| !v.is_empty())
         }
         #[cfg(not(unix))]
         {
@@ -442,12 +573,22 @@ impl PrSocketServer {
         }
     }
 
-    /// Signal the server to stop and disconnect all SSE clients without blocking.
-    /// Socket file cleanup happens on the background accept thread.
+    /// Signal the server to stop WITHOUT acquiring any lock or performing I/O.
+    /// Safe to call directly on the GUI thread; the background accept thread
+    /// disconnects all SSE clients and unlinks the socket.
     pub fn stop(&self) {
         self.shutdown.store(true, Ordering::Release);
-        #[cfg(unix)]
-        close_all_sse_clients(&self.sse_clients);
+    }
+
+    /// Block a background thread until the server has closed its listener and
+    /// unlinked `socket_path` (never call on the GUI thread).
+    pub fn wait_stopped(&self) {
+        self.stop();
+        let (lock, cvar) = &*self.stopped;
+        let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !*done {
+            done = cvar.wait(done).unwrap_or_else(|e| e.into_inner());
+        }
     }
 
     /// Stop the server and wait for the background thread and socket cleanup to finish.
@@ -471,24 +612,55 @@ impl Drop for PrSocketServer {
 }
 
 #[cfg(unix)]
-fn close_all_sse_clients(sse_clients: &SseMap) {
-    let mut guard = sse_clients.lock().unwrap_or_else(|e| e.into_inner());
-    for (_, clients) in guard.drain() {
-        for stream in clients {
-            let _ = stream.shutdown(std::net::Shutdown::Both);
-        }
+fn close_all_sse_clients(sse: &SseState) {
+    let drained: Vec<SseClient> = {
+        let mut guard = sse.lock().unwrap_or_else(|e| e.into_inner());
+        guard.pending.clear();
+        guard.clients.drain().flat_map(|(_, v)| v).collect()
+    };
+    for client in drained {
+        let _ = client.stream.shutdown(std::net::Shutdown::Both);
     }
+}
+
+#[cfg(unix)]
+fn is_stream_alive(stream: &std::os::unix::net::UnixStream) -> bool {
+    use std::os::fd::AsRawFd;
+    let mut byte: u8 = 0;
+    // SAFETY: valid fd and 1-byte stack buffer; non-blocking peek.
+    let rc = unsafe {
+        libc::recv(
+            stream.as_raw_fd(),
+            (&mut byte as *mut u8).cast(),
+            1,
+            libc::MSG_PEEK | libc::MSG_DONTWAIT,
+        )
+    };
+    if rc > 0 {
+        return true;
+    }
+    if rc == 0 {
+        return false;
+    }
+    let err = std::io::Error::last_os_error();
+    matches!(err.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted)
 }
 
 #[cfg(unix)]
 fn accept_loop(
     listener: std::os::unix::net::UnixListener,
-    sse_clients: SseMap,
+    sse: SseState,
     callback: DraftCallback,
     shutdown: Arc<AtomicBool>,
     active_handshakes: Arc<AtomicUsize>,
+    next_client_id: Arc<AtomicU64>,
 ) {
+    let mut last_reap = Instant::now();
     while !shutdown.load(Ordering::Acquire) {
+        if last_reap.elapsed() >= REAP_INTERVAL {
+            sse.lock().unwrap_or_else(|e| e.into_inner()).reap_closed();
+            last_reap = Instant::now();
+        }
         match listener.accept() {
             Ok((stream, _)) => {
                 if active_handshakes.load(Ordering::Acquire) >= MAX_ACTIVE_HANDSHAKES {
@@ -496,13 +668,14 @@ fn accept_loop(
                     continue;
                 }
                 active_handshakes.fetch_add(1, Ordering::AcqRel);
-                let sse_clients = sse_clients.clone();
+                let sse = sse.clone();
                 let callback = callback.clone();
                 let active = active_handshakes.clone();
+                let client_id = next_client_id.fetch_add(1, Ordering::Relaxed);
                 let spawned = std::thread::Builder::new()
                     .name("tempest-pr-channel-conn".into())
                     .spawn(move || {
-                        handle_connection(stream, &sse_clients, &callback);
+                        handle_connection(stream, client_id, &sse, &callback);
                         active.fetch_sub(1, Ordering::AcqRel);
                     });
                 if spawned.is_err() {
@@ -524,7 +697,7 @@ fn accept_loop(
 }
 
 #[cfg(unix)]
-fn peer_is_current_user(stream: &std::os::unix::net::UnixStream) -> bool {
+pub(crate) fn peer_is_current_user(stream: &std::os::unix::net::UnixStream) -> bool {
     use std::os::fd::AsRawFd;
     // SAFETY: `geteuid()` has no invariants.
     let my_uid = unsafe { libc::geteuid() };
@@ -562,7 +735,8 @@ fn peer_is_current_user(stream: &std::os::unix::net::UnixStream) -> bool {
 #[cfg(unix)]
 fn handle_connection(
     mut stream: std::os::unix::net::UnixStream,
-    sse_clients: &SseMap,
+    client_id: u64,
+    sse: &SseState,
     callback: &DraftCallback,
 ) {
     let _ = stream.set_nonblocking(false);
@@ -588,12 +762,62 @@ fn handle_connection(
 
     match req.method.as_str() {
         "GET" if route_action(&req.path).is_none_or(|a| a == "events") => {
+            // Reap dead descriptors and enforce subscriber caps before registering.
+            let pending_to_replay: Option<VecDeque<(String, String)>> = {
+                let mut guard = sse.lock().unwrap_or_else(|e| e.into_inner());
+                guard.reap_closed();
+                let ws_count = guard.clients.get(&workspace).map_or(0, Vec::len);
+                if ws_count >= MAX_SSE_CLIENTS_PER_WORKSPACE
+                    || guard.total_clients() >= MAX_TOTAL_SSE_CLIENTS
+                {
+                    None
+                } else {
+                    Some(guard.pending.remove(&workspace).unwrap_or_default())
+                }
+            };
+
+            let Some(mut pending) = pending_to_replay else {
+                let _ = stream.write_all(&service_unavailable_response());
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+                return;
+            };
+
             if stream.write_all(&sse_headers_response()).is_err() || stream.flush().is_err() {
+                if !pending.is_empty() {
+                    let mut guard = sse.lock().unwrap_or_else(|e| e.into_inner());
+                    let queue = guard.pending.entry(workspace).or_default();
+                    while let Some(item) = pending.pop_back() {
+                        queue.push_front(item);
+                    }
+                    while queue.len() > MAX_PENDING_EVENTS_PER_WORKSPACE {
+                        queue.pop_front();
+                    }
+                }
                 let _ = stream.shutdown(std::net::Shutdown::Both);
                 return;
             }
-            let mut guard = sse_clients.lock().unwrap_or_else(|e| e.into_inner());
-            guard.entry(workspace).or_default().push(stream);
+
+            // Replay any review comments that arrived before this subscriber connected.
+            while let Some((ev, data)) = pending.pop_front() {
+                let frame = format_sse(&ev, &data);
+                if stream.write_all(frame.as_bytes()).is_err() || stream.flush().is_err() {
+                    // Put the unsent event and remaining ones back for the next subscriber.
+                    let mut guard = sse.lock().unwrap_or_else(|e| e.into_inner());
+                    let queue = guard.pending.entry(workspace).or_default();
+                    while let Some(item) = pending.pop_back() {
+                        queue.push_front(item);
+                    }
+                    queue.push_front((ev, data));
+                    while queue.len() > MAX_PENDING_EVENTS_PER_WORKSPACE {
+                        queue.pop_front();
+                    }
+                    let _ = stream.shutdown(std::net::Shutdown::Both);
+                    return;
+                }
+            }
+
+            let mut guard = sse.lock().unwrap_or_else(|e| e.into_inner());
+            guard.clients.entry(workspace).or_default().push(SseClient { id: client_id, stream });
         }
         "POST" if route_action(&req.path).is_none_or(|a| a == "draft") => {
             let Some(body) = req.body else {
@@ -606,10 +830,14 @@ fn handle_connection(
                 let _ = stream.shutdown(std::net::Shutdown::Both);
                 return;
             };
-            let _ = stream.write_all(&ok_response("accepted"));
+            // Acknowledge ONLY after the monitor store accepts the draft.
+            if callback(workspace, draft) {
+                let _ = stream.write_all(&ok_response("accepted"));
+            } else {
+                let _ = stream.write_all(&not_found_response());
+            }
             let _ = stream.flush();
             let _ = stream.shutdown(std::net::Shutdown::Both);
-            callback(workspace, draft);
         }
         _ => {
             let _ = stream.write_all(&not_found_response());
@@ -636,10 +864,22 @@ fn ensure_parent_dir(parent: &Path) -> std::io::Result<()> {
                 format!("Socket parent {} is not owned by current user", parent.display()),
             ));
         }
+        let mode = meta.mode() & 0o7777;
+        // Refuse group/world-writable non-sticky directories where another local
+        // user could unlink and replace `pr-channel.sock`.
+        if (mode & 0o022) != 0 && (mode & 0o1000) == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "Refusing to bind socket in group/world-writable directory {} (mode {:04o})",
+                    parent.display(),
+                    mode
+                ),
+            ));
+        }
         return Ok(());
     }
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(parent)?;
-    // Tighten only if this is a `/tmp/tempest-p-*` fallback directory.
     if parent.starts_with("/tmp/tempest-p-") {
         let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
     }
@@ -737,14 +977,19 @@ mod tests {
     // ============================================================
 
     #[test]
-    fn socket_server_streams_sse_and_receives_drafts_over_unix_socket() {
+    fn socket_server_streams_sse_replays_pending_and_checks_draft_acceptance() {
         let dir = tempfile::tempdir().unwrap();
         let paths = crate::config::Paths::new(dir.path());
         let sock_path = paths.pr_channel_socket();
 
         let (tx, rx) = mpsc::channel();
         let server = PrSocketServer::start(sock_path.clone(), move |ws, draft| {
-            let _ = tx.send((ws, draft));
+            if ws == "/Users/alice/repo/ws" {
+                let _ = tx.send((ws, draft));
+                true
+            } else {
+                false
+            }
         })
         .unwrap();
 
@@ -754,7 +999,10 @@ mod tests {
         let workspace = "/Users/alice/repo/ws";
         let encoded = percent_encode_segment(workspace);
 
-        // 1. Connect SSE client.
+        // 0. Send an event BEFORE any subscriber connects -> buffered and replayed on connect!
+        server.send_event(workspace, "new_comment", r#"{"node_id":"QUEUED_1","author":"alice"}"#);
+
+        // 1. Connect SSE client and verify it immediately receives the buffered event.
         let mut sse = UnixStream::connect(&sock_path).unwrap();
         sse.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
         write!(
@@ -777,14 +1025,23 @@ mod tests {
         assert!(header_block.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(header_block.contains("Content-Type: text/event-stream"));
 
-        // Wait briefly for the server thread to register the SSE stream.
+        let mut ev0 = String::new();
+        let mut data0 = String::new();
+        let mut blank0 = String::new();
+        reader.read_line(&mut ev0).unwrap();
+        reader.read_line(&mut data0).unwrap();
+        reader.read_line(&mut blank0).unwrap();
+        assert_eq!(ev0, "event: new_comment\n");
+        assert_eq!(data0, "data: {\"node_id\":\"QUEUED_1\",\"author\":\"alice\"}\n");
+        assert_eq!(blank0, "\n");
+
         let deadline = Instant::now() + Duration::from_secs(2);
         while !server.has_clients(workspace) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(server.has_clients(workspace));
 
-        // 2. Push an event and read it on the SSE stream.
+        // 2. Push a live event and read it on the SSE stream.
         server.send_event(workspace, "new_comment", r#"{"node_id":"N1","author":"bob"}"#);
         let mut ev_line = String::new();
         let mut data_line = String::new();
@@ -796,7 +1053,15 @@ mod tests {
         assert_eq!(data_line, "data: {\"node_id\":\"N1\",\"author\":\"bob\"}\n");
         assert_eq!(blank_line, "\n");
 
-        // 3. POST a draft and verify 200 OK + callback receipt.
+        // Closing the SSE client gets reaped automatically.
+        drop(reader);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while server.has_clients(workspace) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!server.has_clients(workspace));
+
+        // 3. POST a draft for an active workspace -> 200 OK + callback receipt.
         let body = serde_json::json!({
             "node_id": "N1",
             "reply_text": "Done!",
@@ -827,7 +1092,22 @@ mod tests {
         assert!(got_draft.has_code_change);
         assert_eq!(got_draft.commit_ref.as_deref(), Some("abc123"));
 
-        // 4. Invalid JSON POST returns 404.
+        // 4. POST for a non-monitored workspace (callback returns false) -> 404 Not Found.
+        let unmonitored = percent_encode_segment("/Users/alice/repo/stopped");
+        let mut rejected = UnixStream::connect(&sock_path).unwrap();
+        rejected.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        write!(
+            rejected,
+            "POST /workspace/{unmonitored}/draft HTTP/1.1\r\nContent-Length: {}\r\nContent-Type: application/json\r\n\r\n{}",
+            body.len(),
+            body
+        )
+        .unwrap();
+        let mut rej_resp = String::new();
+        rejected.read_to_string(&mut rej_resp).unwrap();
+        assert!(rej_resp.starts_with("HTTP/1.1 404 Not Found\r\n"));
+
+        // 5. Invalid JSON POST returns 404.
         let mut bad = UnixStream::connect(&sock_path).unwrap();
         bad.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
         write!(bad, "POST /workspace/{encoded}/draft HTTP/1.1\r\nContent-Length: 2\r\n\r\n{{}}")
@@ -838,5 +1118,17 @@ mod tests {
 
         server.stop_and_wait();
         assert!(!sock_path.exists());
+    }
+
+    #[test]
+    fn socket_server_refuses_group_or_world_writable_parent_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let bad_parent = dir.path().join("open-dir");
+        std::fs::create_dir(&bad_parent).unwrap();
+        std::fs::set_permissions(&bad_parent, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let sock = bad_parent.join("pr-channel.sock");
+
+        let err = PrSocketServer::start(sock, |_, _| true).err().expect("must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
     }
 }

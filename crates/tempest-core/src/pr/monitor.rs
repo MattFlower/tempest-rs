@@ -39,8 +39,12 @@ pub struct PrMonitorConfig {
 #[serde(rename_all = "camelCase")]
 pub struct PrComment {
     pub node_id: String,
-    /// REST API numeric comment ID (used to POST `/comments/{id}/replies`).
+    /// REST API numeric comment ID.
     pub comment_id: u64,
+    /// Thread root comment ID when this comment is a follow-up reply.
+    /// GitHub's `/comments/{id}/replies` endpoint requires the root comment ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_reply_to_id: Option<u64>,
     pub author: String,
     pub body: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -51,6 +55,13 @@ pub struct PrComment {
     pub url: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub diff_hunk: Option<String>,
+}
+
+impl PrComment {
+    /// REST comment ID to pass to `/pulls/{number}/comments/{id}/replies`.
+    pub fn reply_target_comment_id(&self) -> u64 {
+        self.in_reply_to_id.unwrap_or(self.comment_id)
+    }
 }
 
 /// Lifecycle state of a draft reply submitted by an agent.
@@ -126,6 +137,8 @@ where
 pub struct GitHubReviewComment {
     pub id: u64,
     pub node_id: String,
+    #[serde(default)]
+    pub in_reply_to_id: Option<u64>,
     #[serde(default, deserialize_with = "deserialize_github_user")]
     pub user: GitHubUser,
     #[serde(default)]
@@ -301,6 +314,7 @@ pub fn to_stored_comment(comment: &GitHubReviewComment) -> PrComment {
     PrComment {
         node_id: comment.node_id.clone(),
         comment_id: comment.id,
+        in_reply_to_id: comment.in_reply_to_id,
         author: comment.user.login.clone(),
         body: comment.body.clone(),
         path: comment.path.clone(),
@@ -685,7 +699,7 @@ impl PrMonitorStore {
             owner: monitor.config.owner.clone(),
             repo: monitor.config.repo.clone(),
             pr_number: monitor.config.pr_number,
-            comment_id: stored.comment_id,
+            comment_id: stored.reply_target_comment_id(),
             reply_text: draft.reply_text,
         })
     }
@@ -752,6 +766,7 @@ mod tests {
                     PrComment {
                         node_id: (*node_id).to_owned(),
                         comment_id: 1,
+                        in_reply_to_id: None,
                         author: (*author).to_owned(),
                         body: (*body).to_owned(),
                         path: Some("src/main.rs".to_owned()),
@@ -769,6 +784,7 @@ mod tests {
         GitHubReviewComment {
             id: 1,
             node_id: node_id.to_owned(),
+            in_reply_to_id: None,
             user: GitHubUser { login: login.to_owned() },
             body: "some comment".to_owned(),
             path: None,
@@ -1008,6 +1024,7 @@ mod tests {
         let full = GitHubReviewComment {
             id: 42,
             node_id: "IC_xyz".into(),
+            in_reply_to_id: None,
             user: GitHubUser { login: "alice".into() },
             body: "Looks good".into(),
             path: Some("src/foo.ts".into()),
@@ -1192,5 +1209,49 @@ esac
         let err = fetch_review_comments(&stub.tools, "../bad", "repo", 1).unwrap_err();
         assert!(err.contains("Invalid repository owner"));
         assert!(stub.log().is_empty());
+    }
+
+    #[test]
+    fn follow_up_review_comment_replies_target_root_in_reply_to_id() {
+        let mut store = PrMonitorStore::new();
+        let cfg = PrMonitorConfig {
+            worktree_path: "/tmp/wt".into(),
+            pr_number: 9,
+            pr_url: "https://github.com/owner/repo/pull/9".into(),
+            owner: "owner".into(),
+            repo: "repo".into(),
+        };
+        store.start_monitor(cfg.clone());
+        let follow_up = GitHubReviewComment {
+            id: 205,
+            node_id: "PRRC_followup".into(),
+            in_reply_to_id: Some(200),
+            user: GitHubUser { login: "reviewer".into() },
+            body: "Can you also check edge case?".into(),
+            path: Some("src/lib.rs".into()),
+            line: Some(10),
+            diff_hunk: None,
+            created_at: "2026-04-01T12:00:00Z".into(),
+            html_url: "https://github.com/owner/repo/pull/9#discussion_r205".into(),
+        };
+        store.apply_poll_snapshot(
+            "/tmp/wt",
+            9,
+            PollSnapshot {
+                current_user: Some("me".into()),
+                comments: vec![follow_up],
+                resolved_node_ids: HashSet::new(),
+            },
+            "2026-04-01T12:01:00Z".into(),
+        );
+        let (_, draft, _) = store
+            .receive_draft(
+                "/tmp/wt",
+                make_post_body("PRRC_followup"),
+                "2026-04-01T12:02:00Z".into(),
+            )
+            .unwrap();
+        let target = store.begin_approve_draft(&draft.id).unwrap();
+        assert_eq!(target.comment_id, 200);
     }
 }

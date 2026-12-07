@@ -827,6 +827,17 @@ fn split_at_double_dash(args: &[String]) -> (&[String], &[String]) {
     }
 }
 
+/// True when the user's configured `claudeArgs` already pass channel flags.
+fn claude_args_configure_channels(args: &[String]) -> bool {
+    let (head, _) = split_at_double_dash(args);
+    head.iter().any(|arg| {
+        arg == "--dangerously-load-development-channels"
+            || arg.starts_with("--dangerously-load-development-channels=")
+            || arg == "--channels"
+            || arg.starts_with("--channels=")
+    })
+}
+
 /// Remove permission-mode / skip-permission flags from Claude extra args (before
 /// `--`) so a scheduled run's explicit `PermissionMode` is authoritative.
 fn strip_claude_permission_args(args: &[String]) -> (Vec<String>, Vec<String>) {
@@ -1090,6 +1101,12 @@ impl<'a> AgentLauncher<'a> {
             });
         if let Some(mcp_config) = &mcp_config {
             parts.extend(["--mcp-config".to_owned(), mcp_config.to_string_lossy().into_owned()]);
+            if params.with_channel && !claude_args_configure_channels(&self.config.claude_args) {
+                parts.extend([
+                    "--dangerously-load-development-channels".to_owned(),
+                    format!("server:{PR_CHANNEL_SERVER_NAME}"),
+                ]);
+            }
         }
         let mut trailing_user_args = Vec::new();
         if let Some(mode) = params.permission_mode {
@@ -2254,8 +2271,13 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(without_cfg_path).unwrap()).unwrap();
         assert!(without_json["mcpServers"]["tempest"].is_object());
         assert!(without_json["mcpServers"].get("tempest-pr").is_none());
+        assert!(
+            !without_line.contains("--dangerously-load-development-channels"),
+            "{without_line}"
+        );
 
-        // `with_channel: true` includes `tempest-pr` with socket & workspace env.
+        // `with_channel: true` includes `tempest-pr` with socket & workspace env
+        // and opts the session into channel notifications for `server:tempest-pr`.
         let with = launcher
             .claude(&LaunchParams {
                 worktree_path: "/repo/wt-a".into(),
@@ -2265,6 +2287,10 @@ mod tests {
             .unwrap();
         assert!(with.mcp_active);
         let with_line = shell_line(&with);
+        assert!(
+            with_line.contains("'--dangerously-load-development-channels' 'server:tempest-pr'"),
+            "{with_line}"
+        );
         let with_cfg_path =
             with_line.split("'--mcp-config' '").nth(1).unwrap().split('\'').next().unwrap();
         let with_json: Value =

@@ -20,11 +20,19 @@ use tempest_core::time::{iso8601, now_ms};
 
 use super::core::AppCore;
 
+const DRAFT_ACK_TIMEOUT: Duration = Duration::from_secs(5);
+
+type IncomingDraft = (String, DraftPostBody, std::sync::mpsc::SyncSender<bool>);
+
 /// Process-wide PR monitor runtime state owned by [`AppCore`].
 #[derive(Default)]
 pub(super) struct PrMonitorWork {
     pub(super) store: PrMonitorStore,
     pub(super) socket: Option<Arc<PrSocketServer>>,
+    /// Previous socket server whose background accept loop is still tearing down;
+    /// awaited off the main thread before binding a replacement socket so rapid
+    /// stop/start never races with `AddrInUse`.
+    stopping_socket: Option<Arc<PrSocketServer>>,
     socket_starting: bool,
     pending_socket_starts: Vec<(String, u64)>,
     generation: HashMap<String, u64>,
@@ -32,7 +40,8 @@ pub(super) struct PrMonitorWork {
     pub(super) busy: HashSet<String>,
     pub(super) errors: HashMap<String, String>,
     pub(super) approving: HashSet<String>,
-    polling: HashSet<String>,
+    /// Active in-flight poll keyed by worktree -> monitor generation that started it.
+    polling: HashMap<String, u64>,
     poll_tasks: HashMap<String, Task<()>>,
     draft_rx_task: Option<Task<()>>,
 }
@@ -58,7 +67,13 @@ impl AppCore {
         let generation = self.pr_monitor.bump_gen(&worktree);
         self.pr_monitor.store.start_monitor(config);
 
-        if self.pr_monitor.socket.is_some() {
+        if let Some(socket) = self.pr_monitor.socket.clone() {
+            let wt_clear = worktree.clone();
+            cx.background_executor()
+                .spawn(async move {
+                    socket.clear_workspace(&wt_clear);
+                })
+                .detach();
             self.pr_monitor.busy.remove(&worktree);
             self.spawn_pr_monitor_poll_loop(worktree, generation, cx);
             cx.notify();
@@ -74,15 +89,23 @@ impl AppCore {
 
         self.pr_monitor.socket_starting = true;
         let socket_path = self.paths.pr_channel_socket();
+        let prev_socket = self.pr_monitor.stopping_socket.take();
         cx.notify();
 
         cx.spawn(async move |this, cx| {
-            let (tx, mut rx) = mpsc::unbounded::<(String, DraftPostBody)>();
+            let (tx, mut rx) = mpsc::unbounded::<IncomingDraft>();
             let started = cx
                 .background_executor()
                 .spawn(async move {
+                    if let Some(old) = prev_socket {
+                        old.wait_stopped();
+                    }
                     PrSocketServer::start(socket_path, move |ws, draft| {
-                        let _ = tx.unbounded_send((ws, draft));
+                        let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
+                        if tx.unbounded_send((ws, draft, ack_tx)).is_err() {
+                            return false;
+                        }
+                        ack_rx.recv_timeout(DRAFT_ACK_TIMEOUT).unwrap_or(false)
                     })
                 })
                 .await;
@@ -93,22 +116,30 @@ impl AppCore {
 
                 match started {
                     Ok(server) => {
+                        let server = Arc::new(server);
                         if core.pr_monitor.store.is_empty() {
                             server.stop();
+                            core.pr_monitor.stopping_socket = Some(server);
                             for (wt, _) in pending {
                                 core.pr_monitor.busy.remove(&wt);
                             }
                             cx.notify();
                             return;
                         }
-                        core.pr_monitor.socket = Some(Arc::new(server));
+                        core.pr_monitor.socket = Some(server);
                         let rx_task = cx.spawn(async move |this, cx| {
-                            while let Some((ws, draft)) = rx.next().await {
-                                let keep = this.update(cx, |core, cx| {
-                                    core.receive_pr_monitor_draft(ws, draft, cx);
+                            while let Some((ws, draft, ack_tx)) = rx.next().await {
+                                let res = this.update(cx, |core, cx| {
+                                    core.receive_pr_monitor_draft(ws, draft, cx)
                                 });
-                                if keep.is_err() {
-                                    break;
+                                match res {
+                                    Ok(accepted) => {
+                                        let _ = ack_tx.send(accepted);
+                                    }
+                                    Err(_) => {
+                                        let _ = ack_tx.send(false);
+                                        break;
+                                    }
                                 }
                             }
                         });
@@ -141,7 +172,8 @@ impl AppCore {
     }
 
     /// Stop monitoring `worktree_path`, clear its drafts, and stop
-    /// `pr-channel.sock` if no monitored worktrees remain.
+    /// `pr-channel.sock` if no monitored worktrees remain. Never acquires locks
+    /// or performs blocking I/O on the main thread.
     pub(super) fn stop_pr_monitor(&mut self, worktree_path: &str, cx: &mut Context<Self>) {
         self.pr_monitor.bump_gen(worktree_path);
         self.pr_monitor.poll_tasks.remove(worktree_path);
@@ -153,8 +185,16 @@ impl AppCore {
         if self.pr_monitor.store.is_empty() {
             if let Some(socket) = self.pr_monitor.socket.take() {
                 socket.stop();
+                self.pr_monitor.stopping_socket = Some(socket);
             }
             self.pr_monitor.draft_rx_task = None;
+        } else if let Some(socket) = self.pr_monitor.socket.clone() {
+            let wt = worktree_path.to_owned();
+            cx.background_executor()
+                .spawn(async move {
+                    socket.clear_workspace(&wt);
+                })
+                .detach();
         }
         if removed {
             cx.notify();
@@ -170,14 +210,18 @@ impl AppCore {
     }
 
     /// Record a draft submitted by a `tempest-pr` channel server over `pr-channel.sock`.
+    /// Returns `true` if an active monitor accepted the draft.
     pub(super) fn receive_pr_monitor_draft(
         &mut self,
         workspace_key: String,
         body: DraftPostBody,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         if self.pr_monitor.store.receive_draft(&workspace_key, body, iso8601(now_ms())).is_some() {
             cx.notify();
+            true
+        } else {
+            false
         }
     }
 
@@ -246,7 +290,7 @@ impl AppCore {
     }
 
     /// Stop all PR monitors and close `pr-channel.sock` on app quit without
-    /// blocking the main thread.
+    /// acquiring locks or blocking the main thread.
     pub(super) fn shutdown_pr_monitors(&mut self) {
         self.pr_monitor.poll_tasks.clear();
         self.pr_monitor.polling.clear();
@@ -255,6 +299,9 @@ impl AppCore {
         self.pr_monitor.draft_rx_task = None;
         self.pr_monitor.store.shutdown();
         if let Some(socket) = self.pr_monitor.socket.take() {
+            socket.stop();
+        }
+        if let Some(socket) = self.pr_monitor.stopping_socket.take() {
             socket.stop();
         }
     }
@@ -326,7 +373,7 @@ impl AppCore {
         if self.pr_monitor.generation.get(&worktree) != Some(&expected_gen) {
             return;
         }
-        if self.pr_monitor.polling.contains(&worktree) {
+        if self.pr_monitor.polling.get(&worktree) == Some(&expected_gen) {
             return;
         }
         let Some(config) = self.pr_monitor.store.get_monitor_config(&worktree).cloned() else {
@@ -334,7 +381,7 @@ impl AppCore {
         };
         let known_user = self.pr_monitor.store.current_user(&worktree).map(str::to_owned);
         let tools = self.pr_tools();
-        self.pr_monitor.polling.insert(worktree.clone());
+        self.pr_monitor.polling.insert(worktree.clone(), expected_gen);
 
         cx.spawn(async move |this, cx| {
             let cfg_for_poll = config.clone();
@@ -347,9 +394,14 @@ impl AppCore {
 
             let push_job: Option<(Arc<PrSocketServer>, String, Vec<String>)> = this
                 .update(cx, |core, cx| {
-                    core.pr_monitor.polling.remove(&worktree);
+                    // Check generation BEFORE clearing the polling guard so a stale
+                    // poll from an earlier monitor activation cannot clear a newer
+                    // activation's active poll guard.
                     if core.pr_monitor.generation.get(&worktree) != Some(&expected_gen) {
                         return None;
+                    }
+                    if core.pr_monitor.polling.get(&worktree) == Some(&expected_gen) {
+                        core.pr_monitor.polling.remove(&worktree);
                     }
                     let now = iso8601(now_ms());
                     let job = match fetched {
@@ -505,18 +557,17 @@ esac
         // The monitor toggle card renders on the Summary page for our own checked-out PR.
         assert!(cx.debug_bounds("pr-monitor-section").is_some());
 
+        let monitor_cfg = PrMonitorConfig {
+            worktree_path: worktree.clone(),
+            pr_number: 42,
+            pr_url: detail.url.clone(),
+            owner: "owner".into(),
+            repo: "repo".into(),
+        };
+
         // Start monitoring the PR.
         core.update(cx, |core, cx| {
-            core.start_pr_monitor(
-                PrMonitorConfig {
-                    worktree_path: worktree.clone(),
-                    pr_number: 42,
-                    pr_url: detail.url.clone(),
-                    owner: "owner".into(),
-                    repo: "repo".into(),
-                },
-                cx,
-            );
+            core.start_pr_monitor(monitor_cfg.clone(), cx);
         });
 
         eventually(cx, "pr-channel socket bound and initial poll completed", |cx| {
@@ -526,13 +577,26 @@ esac
             })
         });
 
+        // Rapid stop + immediate restart must sequence teardown and rebind cleanly (no AddrInUse).
+        core.update(cx, |core, cx| {
+            core.stop_pr_monitor(&worktree, cx);
+            core.start_pr_monitor(monitor_cfg.clone(), cx);
+        });
+        eventually(cx, "restarted monitor rebound socket and polled cleanly", |cx| {
+            core.read_with(cx, |c, _| {
+                c.pr_monitor.socket.is_some()
+                    && !c.pr_monitor.errors.contains_key(&worktree)
+                    && c.pr_monitor.store.get_last_poll(&worktree).is_some()
+            })
+        });
+
         let sock_path = core.read_with(cx, |c, _| c.paths.pr_channel_socket());
         assert!(sock_path.exists());
 
-        // Connect an SSE client and verify a manual "Check now" works cleanly (no duplicates).
+        // Connect an SSE client AFTER the initial poll -> queued comments are replayed immediately!
         let encoded = percent_encode_segment(&worktree);
         let mut sse = UnixStream::connect(&sock_path).unwrap();
-        sse.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        sse.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
         write!(
             sse,
             "GET /workspace/{encoded}/events HTTP/1.1\r\nAccept: text/event-stream\r\n\r\n"
@@ -547,6 +611,16 @@ esac
                 break;
             }
         }
+        // Read the first replayed SSE comment.
+        let mut ev = String::new();
+        let mut data = String::new();
+        let mut blank = String::new();
+        reader.read_line(&mut ev).unwrap();
+        reader.read_line(&mut data).unwrap();
+        reader.read_line(&mut blank).unwrap();
+        assert_eq!(ev, "event: new_comment\n");
+        assert!(data.contains("PRRC_501"), "expected replayed comment: {data}");
+
         let deadline = Instant::now() + Duration::from_secs(2);
         while !core.read_with(cx, |c, _| {
             c.pr_monitor.socket.as_ref().is_some_and(|s| s.has_clients(&worktree))
@@ -559,34 +633,56 @@ esac
         }));
 
         // Submit two drafts via the Unix socket, just like `tempest pr-channel` does.
-        post_draft(
-            &sock_path,
-            &worktree,
-            &DraftPostBody {
-                node_id: "PRRC_501".into(),
-                reply_text: "Initial draft".into(),
-                has_code_change: true,
-                commit_description: Some("Add test coverage".into()),
-                commit_ref: Some("abc1234".into()),
-            },
-        )
-        .unwrap();
-        post_draft(
-            &sock_path,
-            &worktree,
-            &DraftPostBody {
-                node_id: "PRRC_502".into(),
-                reply_text: "Will fix typo".into(),
-                has_code_change: false,
-                commit_description: None,
-                commit_ref: None,
-            },
-        )
-        .unwrap();
+        // Run `post_draft` on a background thread while the GPUI executor pumps `draft_rx_task`
+        // so the synchronous draft acknowledgement round-trip completes cleanly.
+        let sock_for_post = sock_path.clone();
+        let wt_for_post = worktree.clone();
+        let post_handle = std::thread::spawn(move || {
+            post_draft(
+                &sock_for_post,
+                &wt_for_post,
+                &DraftPostBody {
+                    node_id: "PRRC_501".into(),
+                    reply_text: "Initial draft".into(),
+                    has_code_change: true,
+                    commit_description: Some("Add test coverage".into()),
+                    commit_ref: Some("abc1234".into()),
+                },
+            )
+            .unwrap();
+            post_draft(
+                &sock_for_post,
+                &wt_for_post,
+                &DraftPostBody {
+                    node_id: "PRRC_502".into(),
+                    reply_text: "Will fix typo".into(),
+                    has_code_change: false,
+                    commit_description: None,
+                    commit_ref: None,
+                },
+            )
+            .unwrap();
+            // A draft for an unmonitored workspace is rejected (non-200) instead of silently dropped.
+            assert!(
+                post_draft(
+                    &sock_for_post,
+                    "/unmonitored/worktree",
+                    &DraftPostBody {
+                        node_id: "PRRC_999".into(),
+                        reply_text: "Nope".into(),
+                        has_code_change: false,
+                        commit_description: None,
+                        commit_ref: None,
+                    },
+                )
+                .is_err()
+            );
+        });
 
         eventually(cx, "both drafts received by AppCore and synced to PrReviewView", |cx| {
             core.read_with(cx, |c, _| c.pr_monitor.store.get_drafts(&worktree).len() == 2)
         });
+        post_handle.join().unwrap();
         cx.run_until_parked();
         assert!(cx.debug_bounds("pr-draft-card-0").is_some());
         assert!(cx.debug_bounds("pr-draft-card-1").is_some());

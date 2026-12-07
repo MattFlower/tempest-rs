@@ -399,6 +399,7 @@ impl PrReviewView {
                 let edit_id = draft.id.clone();
                 let edit_initial = draft.reply_text.clone();
                 let dismiss_id = draft.id.clone();
+                let has_code_change = draft.has_code_change;
                 actions = actions
                     .child(
                         Button::new(SharedString::from(format!("draft-approve-{index}")))
@@ -431,39 +432,31 @@ impl PrReviewView {
                             .outline()
                             .label("Dismiss")
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.monitor.dismiss_confirm_id = Some(dismiss_id.clone());
-                                cx.notify();
+                                if has_code_change {
+                                    this.monitor.dismiss_confirm_id = Some(dismiss_id.clone());
+                                    cx.notify();
+                                } else {
+                                    cx.emit(PrReviewEvent::DismissPrDraft {
+                                        draft_id: dismiss_id.clone(),
+                                        abandon: false,
+                                    });
+                                }
                             })),
                     );
             } else {
-                let id_abandon = draft.id.clone();
                 let id_keep = draft.id.clone();
                 actions = actions
                     .child(
                         div()
                             .text_size(px(12.))
                             .text_color(theme::subtext())
-                            .child("Abandon code changes too?"),
+                            .child("Dismiss draft? Local commits remain in the worktree."),
                     )
                     .child(
-                        Button::new(SharedString::from(format!("draft-dismiss-abandon-{index}")))
+                        Button::new(SharedString::from(format!("draft-dismiss-confirm-{index}")))
                             .xsmall()
                             .danger()
-                            .label("Dismiss & Abandon")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.monitor.dismiss_confirm_id = None;
-                                cx.emit(PrReviewEvent::DismissPrDraft {
-                                    draft_id: id_abandon.clone(),
-                                    abandon: true,
-                                });
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new(SharedString::from(format!("draft-dismiss-keep-{index}")))
-                            .xsmall()
-                            .outline()
-                            .label("Dismiss & Keep")
+                            .label("Dismiss")
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.monitor.dismiss_confirm_id = None;
                                 cx.emit(PrReviewEvent::DismissPrDraft {

@@ -6,6 +6,7 @@
 //! `notifications/claude/channel` notifications, and exposes the `submit_draft`
 //! tool for the agent to submit draft replies for human approval.
 
+use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -26,6 +27,7 @@ pub const DEFAULT_RECONNECT_DELAY: Duration = Duration::from_secs(5);
 
 const MAX_STDIO_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SSE_BUFFER_BYTES: usize = 2 * 1024 * 1024;
+const MAX_PENDING_SSE_EVENTS: usize = 256;
 const POST_IO_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub const INSTRUCTIONS: &str = r#"You are monitoring a pull request for review comments. Events arrive as <channel source="tempest-pr"> containing PR review comments from code reviewers.
@@ -179,15 +181,12 @@ pub fn parse_content_length_frames(buffer: &[u8]) -> (Vec<String>, Vec<u8>) {
 fn drain_stdio_messages(buffer: &mut Vec<u8>, framing: &AtomicU8) -> Vec<String> {
     let mut messages = Vec::new();
     loop {
-        // Trim leading ASCII whitespace only when checking whether a bare JSON
-        // line starts next; preserve exact bytes for Content-Length frames.
         let first_non_ws = buffer.iter().position(|b| !b.is_ascii_whitespace());
         let Some(pos) = first_non_ws else {
             buffer.clear();
             break;
         };
         if buffer[pos] == b'{' {
-            // Newline-delimited JSON-RPC frame.
             let Some(nl_rel) = buffer[pos..].iter().position(|&b| b == b'\n') else {
                 break;
             };
@@ -200,7 +199,6 @@ fn drain_stdio_messages(buffer: &mut Vec<u8>, framing: &AtomicU8) -> Vec<String>
             }
             buffer.drain(..=line_end);
         } else {
-            // Content-Length framed messages.
             if pos > 0 {
                 buffer.drain(..pos);
             }
@@ -227,12 +225,73 @@ pub struct SseEvent {
     pub data: String,
 }
 
-/// Strip HTTP response headers from a buffer.
+/// Strip HTTP response headers from a string buffer.
 pub fn skip_http_headers(buffer: &str) -> (&str, bool) {
     match buffer.find("\r\n\r\n") {
         Some(idx) => (&buffer[idx + 4..], true),
         None => (buffer, false),
     }
+}
+
+/// Strip HTTP response headers from a raw byte buffer so incomplete multibyte
+/// UTF-8 sequences in the body are never decoded prematurely.
+fn skip_http_headers_bytes(buffer: &mut Vec<u8>) -> bool {
+    let Some(idx) = buffer.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return false;
+    };
+    buffer.drain(..idx + 4);
+    true
+}
+
+/// Drain complete `\n\n`-delimited SSE event blocks from a raw byte buffer,
+/// decoding UTF-8 only on complete event frames so multibyte characters split
+/// across socket reads are preserved intact.
+pub fn drain_sse_bytes(buffer: &mut Vec<u8>) -> Vec<SseEvent> {
+    let mut events = Vec::new();
+    while let Some(rel) = find_sse_event_delimiter(buffer) {
+        let (block_end, drain_len) = rel;
+        let block = String::from_utf8_lossy(&buffer[..block_end]).into_owned();
+        buffer.drain(..drain_len);
+        if let Some(ev) = parse_sse_block(&block) {
+            events.push(ev);
+        }
+    }
+    events
+}
+
+fn find_sse_event_delimiter(buf: &[u8]) -> Option<(usize, usize)> {
+    let mut i = 0;
+    while i + 1 < buf.len() {
+        if buf[i] == b'\n' && buf[i + 1] == b'\n' {
+            return Some((i, i + 2));
+        }
+        if i + 3 < buf.len() && &buf[i..i + 4] == b"\r\n\r\n" {
+            return Some((i, i + 4));
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_sse_block(part: &str) -> Option<SseEvent> {
+    if part.trim().is_empty() {
+        return None;
+    }
+    let mut event_type = String::new();
+    let mut event_data = String::new();
+    for raw_line in part.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if let Some(ty) = line.strip_prefix("event: ") {
+            event_type = ty.to_owned();
+        } else if let Some(data) = line.strip_prefix("data: ") {
+            if !event_data.is_empty() {
+                event_data.push('\n');
+            }
+            event_data.push_str(data);
+        }
+    }
+    (!event_type.is_empty() && !event_data.is_empty())
+        .then_some(SseEvent { event_type, data: event_data })
 }
 
 /// Parse complete SSE events from `buffer`. Handles multi-line `data:` fields
@@ -243,24 +302,8 @@ pub fn parse_sse_buffer(buffer: &str) -> (Vec<SseEvent>, String) {
     let mut events = Vec::new();
 
     for part in parts {
-        if part.trim().is_empty() {
-            continue;
-        }
-        let mut event_type = String::new();
-        let mut event_data = String::new();
-        for raw_line in part.split('\n') {
-            let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-            if let Some(ty) = line.strip_prefix("event: ") {
-                event_type = ty.to_owned();
-            } else if let Some(data) = line.strip_prefix("data: ") {
-                if !event_data.is_empty() {
-                    event_data.push('\n');
-                }
-                event_data.push_str(data);
-            }
-        }
-        if !event_type.is_empty() && !event_data.is_empty() {
-            events.push(SseEvent { event_type, data: event_data });
+        if let Some(ev) = parse_sse_block(part) {
+            events.push(ev);
         }
     }
 
@@ -422,7 +465,8 @@ fn expand_tilde(path: &str) -> PathBuf {
     PathBuf::from(path)
 }
 
-/// POST a draft reply to `pr-channel.sock`.
+/// POST a draft reply to `pr-channel.sock`, verifying that the server peer
+/// belongs to the current user.
 pub fn post_draft(
     socket_path: &Path,
     workspace: &str,
@@ -447,6 +491,9 @@ pub fn post_draft(
         );
 
         let mut stream = UnixStream::connect(socket_path).map_err(|err| err.to_string())?;
+        if !super::socket_server::peer_is_current_user(&stream) {
+            return Err("Refused socket owned by another user".to_owned());
+        }
         let _ = stream.set_read_timeout(Some(POST_IO_TIMEOUT));
         let _ = stream.set_write_timeout(Some(POST_IO_TIMEOUT));
         stream.write_all(request.as_bytes()).map_err(|err| err.to_string())?;
@@ -469,6 +516,53 @@ pub fn post_draft(
     }
 }
 
+/// Shared outbound channel state: queues SSE events arriving before the MCP
+/// client finishes initialization so notifications never precede `initialize`
+/// or emit the wrong stdio framing.
+struct OutboundGate<W> {
+    writer: W,
+    initialized: bool,
+    queued: VecDeque<SseEvent>,
+}
+
+impl<W: Write> OutboundGate<W> {
+    fn new(writer: W) -> Self {
+        Self { writer, initialized: false, queued: VecDeque::new() }
+    }
+
+    fn write_reply(&mut self, msg: &Value, framing: Framing) -> std::io::Result<()> {
+        write_message(&mut self.writer, msg, framing)
+    }
+
+    fn mark_initialized_and_flush(&mut self, framing: Framing) -> std::io::Result<()> {
+        self.initialized = true;
+        while let Some(event) = self.queued.pop_front() {
+            match format_channel_notification(&event.event_type, &event.data) {
+                Ok(notif) => write_message(&mut self.writer, &notif, framing)?,
+                Err(err) => eprintln!("tempest-pr: {err}"),
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_or_queue_sse(&mut self, event: SseEvent, framing: Framing) -> std::io::Result<()> {
+        if !self.initialized {
+            while self.queued.len() >= MAX_PENDING_SSE_EVENTS {
+                self.queued.pop_front();
+            }
+            self.queued.push_back(event);
+            return Ok(());
+        }
+        match format_channel_notification(&event.event_type, &event.data) {
+            Ok(notif) => write_message(&mut self.writer, &notif, framing),
+            Err(err) => {
+                eprintln!("tempest-pr: {err}");
+                Ok(())
+            }
+        }
+    }
+}
+
 /// Run the full `tempest-pr` MCP channel server over `stdin`/`stdout`,
 /// streaming SSE events from `socket_path` in the background and reconnecting
 /// on disconnect until `stdin` closes.
@@ -483,11 +577,11 @@ where
     R: Read,
     W: Write + Send + 'static,
 {
-    let out = Arc::new(Mutex::new(stdout));
+    let gate = Arc::new(Mutex::new(OutboundGate::new(stdout)));
     let framing = Arc::new(AtomicU8::new(Framing::ContentLength as u8));
     let shutdown = Arc::new(AtomicBool::new(false));
 
-    let sse_out = out.clone();
+    let sse_gate = gate.clone();
     let sse_framing = framing.clone();
     let sse_shutdown = shutdown.clone();
     let sse_socket = socket_path.clone();
@@ -497,14 +591,14 @@ where
             sse_reconnect_loop(
                 &sse_socket,
                 &sse_workspace,
-                &sse_out,
+                &sse_gate,
                 &sse_framing,
                 &sse_shutdown,
                 reconnect_delay,
             );
         })?;
 
-    let result = run_stdio_loop(stdin, &out, &framing, &socket_path, &workspace);
+    let result = run_stdio_loop(stdin, &gate, &framing, &socket_path, &workspace);
     shutdown.store(true, Ordering::Release);
     let _ = sse_handle.join();
     result
@@ -512,7 +606,7 @@ where
 
 fn run_stdio_loop<R, W>(
     mut stdin: R,
-    out: &Arc<Mutex<W>>,
+    gate: &Arc<Mutex<OutboundGate<W>>>,
     framing: &Arc<AtomicU8>,
     socket_path: &Path,
     workspace: &str,
@@ -551,10 +645,17 @@ where
             let reply = handle_request(id, method, &params, |draft| {
                 post_draft(socket_path, workspace, draft)
             });
+            let mode = Framing::from_u8(framing.load(Ordering::Acquire));
+            let mut guard = gate.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(reply) = reply {
-                let mode = Framing::from_u8(framing.load(Ordering::Acquire));
-                let mut guard = out.lock().unwrap_or_else(|e| e.into_inner());
-                write_message(&mut *guard, &reply, mode)?;
+                guard.write_reply(&reply, mode)?;
+            }
+            if matches!(
+                method,
+                "initialized" | "notifications/initialized" | "tools/list" | "tools/call"
+            ) && !guard.initialized
+            {
+                guard.mark_initialized_and_flush(mode)?;
             }
         }
     }
@@ -565,7 +666,7 @@ where
 fn sse_reconnect_loop<W: Write>(
     socket_path: &Path,
     workspace: &str,
-    out: &Arc<Mutex<W>>,
+    gate: &Arc<Mutex<OutboundGate<W>>>,
     framing: &Arc<AtomicU8>,
     shutdown: &Arc<AtomicBool>,
     reconnect_delay: Duration,
@@ -577,11 +678,13 @@ fn sse_reconnect_loop<W: Write>(
         format!("GET /workspace/{segment}/events HTTP/1.1\r\nAccept: text/event-stream\r\n\r\n");
 
     while !shutdown.load(Ordering::Acquire) {
-        if let Ok(mut stream) = UnixStream::connect(socket_path) {
+        if let Ok(mut stream) = UnixStream::connect(socket_path)
+            && super::socket_server::peer_is_current_user(&stream)
+        {
             let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
             let _ = stream.set_write_timeout(Some(POST_IO_TIMEOUT));
             if stream.write_all(request.as_bytes()).is_ok() && stream.flush().is_ok() {
-                let mut buffer = String::new();
+                let mut buffer: Vec<u8> = Vec::new();
                 let mut headers_parsed = false;
                 let mut chunk = [0u8; 4096];
 
@@ -589,35 +692,23 @@ fn sse_reconnect_loop<W: Write>(
                     match stream.read(&mut chunk) {
                         Ok(0) => break,
                         Ok(n) => {
-                            buffer.push_str(&String::from_utf8_lossy(&chunk[..n]));
+                            buffer.extend_from_slice(&chunk[..n]);
                             if buffer.len() > MAX_SSE_BUFFER_BYTES {
                                 buffer.clear();
                                 break;
                             }
                             if !headers_parsed {
-                                let (body, found) = skip_http_headers(&buffer);
-                                if !found {
+                                if !skip_http_headers_bytes(&mut buffer) {
                                     continue;
                                 }
-                                buffer = body.to_owned();
                                 headers_parsed = true;
                             }
-                            let (events, remainder) = parse_sse_buffer(&buffer);
-                            buffer = remainder;
+                            let events = drain_sse_bytes(&mut buffer);
                             for event in events {
-                                match format_channel_notification(&event.event_type, &event.data) {
-                                    Ok(notif) => {
-                                        let mode =
-                                            Framing::from_u8(framing.load(Ordering::Acquire));
-                                        let mut guard =
-                                            out.lock().unwrap_or_else(|e| e.into_inner());
-                                        if write_message(&mut *guard, &notif, mode).is_err() {
-                                            return;
-                                        }
-                                    }
-                                    Err(err) => {
-                                        eprintln!("tempest-pr: {err}");
-                                    }
+                                let mode = Framing::from_u8(framing.load(Ordering::Acquire));
+                                let mut guard = gate.lock().unwrap_or_else(|e| e.into_inner());
+                                if guard.emit_or_queue_sse(event, mode).is_err() {
+                                    return;
                                 }
                             }
                         }
@@ -652,7 +743,7 @@ fn sse_reconnect_loop<W: Write>(
 fn sse_reconnect_loop<W: Write>(
     _socket_path: &Path,
     _workspace: &str,
-    _out: &Arc<Mutex<W>>,
+    _gate: &Arc<Mutex<OutboundGate<W>>>,
     _framing: &Arc<AtomicU8>,
     _shutdown: &Arc<AtomicBool>,
     _reconnect_delay: Duration,
@@ -695,7 +786,7 @@ mod tests {
     }
 
     // ============================================================
-    // parse_sse_buffer (ported from tempest-channel.test.ts)
+    // parse_sse_buffer & byte-level UTF-8 split safety
     // ============================================================
 
     #[test]
@@ -741,6 +832,24 @@ mod tests {
         let (events, rem) = parse_sse_buffer(incomplete);
         assert!(events.is_empty());
         assert_eq!(rem, incomplete);
+    }
+
+    #[test]
+    fn drain_sse_bytes_preserves_multibyte_utf8_split_across_reads() {
+        let raw = "event: new_comment\ndata: {\"body\":\"hello 🚀 café\"}\n\n".as_bytes();
+        // Split right in the middle of the 4-byte rocket emoji.
+        let rocket_pos = raw.windows(4).position(|w| w == "🚀".as_bytes()).unwrap();
+        let split_at = rocket_pos + 2;
+
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&raw[..split_at]);
+        assert!(drain_sse_bytes(&mut buf).is_empty());
+
+        buf.extend_from_slice(&raw[split_at..]);
+        let events = drain_sse_bytes(&mut buf);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].data, "{\"body\":\"hello 🚀 café\"}");
+        assert!(buf.is_empty());
     }
 
     // ============================================================
@@ -939,6 +1048,7 @@ mod tests {
         let (draft_tx, draft_rx) = mpsc::channel();
         let server = PrSocketServer::start(sock.clone(), move |ws, draft| {
             let _ = draft_tx.send((ws, draft));
+            true
         })
         .unwrap();
 
@@ -966,7 +1076,7 @@ mod tests {
         }
         assert!(server.has_clients(workspace));
 
-        // 1. Server pushes a `new_comment` SSE event -> channel emits MCP notification.
+        // 1. Server pushes a `new_comment` SSE event BEFORE initialize -> buffered until initialized.
         server.send_event(
             workspace,
             "new_comment",
@@ -979,13 +1089,25 @@ mod tests {
             })
             .to_string(),
         );
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(out_buf.lock().unwrap().is_empty(), "must not emit SSE before MCP initialize");
+
+        // Complete MCP initialize + notifications/initialized using Content-Length framing.
+        stdin_tx
+            .send(frame_message(&json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize" })))
+            .unwrap();
+        stdin_tx
+            .send(frame_message(
+                &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+            ))
+            .unwrap();
 
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
         let notif_msg = loop {
             let snapshot = out_buf.lock().unwrap().clone();
             let (msgs, _) = parse_content_length_frames(&snapshot);
-            if !msgs.is_empty() {
-                break msgs[0].clone();
+            if msgs.len() >= 2 {
+                break msgs[1].clone();
             }
             assert!(std::time::Instant::now() < deadline, "timed out waiting for SSE notification");
             std::thread::sleep(Duration::from_millis(10));
@@ -1027,8 +1149,8 @@ mod tests {
 
         let final_bytes = out_buf.lock().unwrap().clone();
         let (msgs, _) = parse_content_length_frames(&final_bytes);
-        assert_eq!(msgs.len(), 2);
-        let reply: Value = serde_json::from_str(&msgs[1]).unwrap();
+        assert_eq!(msgs.len(), 3);
+        let reply: Value = serde_json::from_str(&msgs[2]).unwrap();
         assert_eq!(reply["id"], 9);
         assert!(
             reply["result"]["content"][0]["text"]
@@ -1041,20 +1163,90 @@ mod tests {
     }
 
     #[test]
+    fn pre_initialize_sse_flushes_in_ndjson_for_ndjson_client() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path());
+        let sock = paths.pr_channel_socket();
+        let workspace = "/Users/alice/repo/ndjson-pr";
+
+        let server = PrSocketServer::start(sock.clone(), |_, _| true).unwrap();
+        let (stdin_tx, stdin_rx) = mpsc::channel::<Vec<u8>>();
+        let out_buf = Arc::new(Mutex::new(Vec::new()));
+        let out_writer = SharedWriter(out_buf.clone());
+
+        let sock_bg = sock.clone();
+        let ws_bg = workspace.to_owned();
+        let handle = std::thread::spawn(move || {
+            serve(
+                ChannelReader { rx: stdin_rx, buf: Vec::new(), pos: 0 },
+                out_writer,
+                sock_bg,
+                ws_bg,
+                Duration::from_millis(50),
+            )
+            .unwrap();
+        });
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !server.has_clients(workspace) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Send SSE event before client initializes.
+        server.send_event(
+            workspace,
+            "new_comment",
+            &json!({ "node_id": "N_NDJSON", "author": "carol", "body": "Check this" }).to_string(),
+        );
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(out_buf.lock().unwrap().is_empty());
+
+        // Client initializes using NDJSON framing.
+        stdin_tx
+            .send(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}\n".to_vec())
+            .unwrap();
+        stdin_tx
+            .send(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n".to_vec())
+            .unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let lines = loop {
+            let text = String::from_utf8(out_buf.lock().unwrap().clone()).unwrap();
+            let ls: Vec<String> = text.lines().map(str::to_owned).collect();
+            if ls.len() >= 2 {
+                break ls;
+            }
+            assert!(std::time::Instant::now() < deadline, "timed out waiting for NDJSON flush");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(!lines[0].contains("Content-Length:"));
+        assert!(!lines[1].contains("Content-Length:"));
+        let init_reply: Value = serde_json::from_str(&lines[0]).unwrap();
+        assert_eq!(init_reply["id"], 1);
+        let notif: Value = serde_json::from_str(&lines[1]).unwrap();
+        assert_eq!(notif["method"], "notifications/claude/channel");
+        assert_eq!(notif["params"]["meta"]["node_id"], "N_NDJSON");
+
+        drop(stdin_tx);
+        handle.join().unwrap();
+        server.stop_and_wait();
+    }
+
+    #[test]
     fn stdio_loop_also_accepts_newline_delimited_json_rpc() {
         let req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n";
-        let out = Arc::new(Mutex::new(Vec::new()));
+        let gate = Arc::new(Mutex::new(OutboundGate::new(Vec::new())));
         let framing = Arc::new(AtomicU8::new(Framing::ContentLength as u8));
         run_stdio_loop(
             Cursor::new(req.as_bytes()),
-            &out,
+            &gate,
             &framing,
             Path::new("/nonexistent"),
             "ws",
         )
         .unwrap();
 
-        let written = String::from_utf8(out.lock().unwrap().clone()).unwrap();
+        let written = String::from_utf8(gate.lock().unwrap().writer.clone()).unwrap();
         assert!(written.ends_with('\n'));
         assert!(!written.starts_with("Content-Length:"));
         let parsed: Value = serde_json::from_str(written.trim()).unwrap();

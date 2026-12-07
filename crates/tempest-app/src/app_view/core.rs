@@ -289,6 +289,7 @@ pub(crate) struct AppCore {
     pub(super) closed_terminals: Vec<String>,
     pub(super) progress: HashMap<String, (ProgressState, u8)>,
     pub(super) lsp: Option<tempest_lsp::registry::Registry>,
+    pub(super) lsp_remote_host: Option<Arc<tempest_lsp::remote::HcRemoteHost>>,
     pub(super) lsp_states: BTreeMap<String, tempest_lsp::registry::ServerState>,
     pub(super) lsp_memory: HashMap<String, String>,
     pub(super) lsp_memory_sampler: Option<Task<()>>,
@@ -646,6 +647,7 @@ impl AppCore {
             closed_terminals: Vec::new(),
             progress: HashMap::new(),
             lsp: None,
+            lsp_remote_host: None,
             lsp_states: BTreeMap::new(),
             lsp_memory: HashMap::new(),
             lsp_memory_sampler: None,
@@ -3025,6 +3027,7 @@ impl AppCore {
                 let _ = this.update(cx, |this, cx| {
                     let client = host.client().clone();
                     this.host = Some(host);
+                    this.sync_lsp_remote_host();
                     this.reconnecting = false;
                     for editor in this.editors.values() {
                         editor.read(cx).rebind_host(client.clone());
@@ -3130,6 +3133,26 @@ impl AppCore {
         }
     }
 
+    /// Attach or rebind the `herdr-core` remote host backend on `self.lsp`.
+    pub(super) fn sync_lsp_remote_host(&mut self) {
+        let Some(host) = &self.host else {
+            return;
+        };
+        let client = host.client().clone();
+        if let Some(remote) = &self.lsp_remote_host {
+            remote.rebind_client(client);
+            if let Some(lsp) = &self.lsp {
+                lsp.set_remote_host(Some(remote.clone()));
+            }
+        } else {
+            let remote = Arc::new(tempest_lsp::remote::HcRemoteHost::new(client));
+            if let Some(lsp) = &self.lsp {
+                lsp.set_remote_host(Some(remote.clone()));
+            }
+            self.lsp_remote_host = Some(remote);
+        }
+    }
+
     pub(super) fn start_lsp(&mut self, cx: &mut Context<Self>) {
         let (notices, mut heard) = futures::channel::mpsc::unbounded();
         let search_path = PathResolver::default().search_path().to_owned();
@@ -3137,12 +3160,14 @@ impl AppCore {
             self.paths.root().join("lsp"),
             search_path.clone(),
         );
-        self.lsp = Some(tempest_lsp::registry::Registry::new(
+        let registry = tempest_lsp::registry::Registry::new(
             tempest_lsp::recipes::RECIPES,
             installer,
             search_path,
             Box::new(crate::lsp::Notices(notices)),
-        ));
+        );
+        self.lsp = Some(registry);
+        self.sync_lsp_remote_host();
         cx.spawn(async move |this, cx| {
             use futures::StreamExt;
             while let Some(notice) = heard.next().await {
@@ -3216,12 +3241,8 @@ impl AppCore {
                     cx.background_executor()
                         .spawn(async move {
                             perf_trace.measure_sync("lsp.memorySample", None, || {
-                                let live: Vec<_> = registry
-                                    .live_pids()
-                                    .into_iter()
-                                    .filter(|(id, _)| wanted.contains(id))
-                                    .collect();
-                                memory::sample_pids(&live)
+                                registry
+                                    .sample_memory_matching(&wanted)
                                     .into_iter()
                                     .map(|sample| {
                                         (sample.server_id, memory::format_rss(sample.rss_bytes))

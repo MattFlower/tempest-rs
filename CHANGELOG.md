@@ -13,6 +13,8 @@ here. `PORTING.md` has the full account of what was carried over and how.
 
 ### Added
 
+- **External formatters and language servers in SSH host folders.** Opening a file in a worktree or folder on an SSH host in the built-in editor now runs language servers and external formatters directly on that host. Language servers installed on the host (on the host's login `PATH`, or in the project's `node_modules/.bin` for JavaScript/TypeScript and other npm-based servers) provide diagnostics, hover, go to definition, completions, code actions (⌘.), Find References (⇧F12), Rename (F2, across open tabs and unopened files inside the host worktree), Go to Symbol (⌘⇧O), signature help (⌃⇧Space), range/on-type formatting, status bar logs, and resident memory usage measured on the host; automatic language-server installation is disabled on SSH hosts so nothing is downloaded or installed there without your say-so, and missing servers explain what to install on the host. Format Document (⌥⇧F), Format Selection (⌘⌥⇧F), format on save, and `.editorconfig` indentation and whitespace rules now work on SSH host files too, running Prettier, Ruff, Black, clang-format, gofmt, rustfmt, dart format, terraform fmt or shfmt on the host and falling back to the host's language server when no external formatter applies.
+
 ### Fixed
 
 ### Changed

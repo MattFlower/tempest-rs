@@ -1656,6 +1656,375 @@ impl HostFs {
         }
         hosts::parse_remote_file_list(&out.stdout, MAX_FILES)
     }
+
+    /// Probe `.editorconfig`, formatter config files, and candidate formatter
+    /// binaries on this host in a single `machine.exec` call.
+    pub fn probe_format_env(
+        &self,
+        remote_file: &str,
+        remote_worktree: &str,
+        language_id: &str,
+        extra_path: Option<&str>,
+    ) -> Result<RemoteFormatEnv, String> {
+        let spec = tempest_core::formatters::host_probe_spec(language_id);
+        let exist_arg = spec.exist_names.join("\n");
+        let read_arg = spec.read_names.join("\n");
+        let bin_arg = spec
+            .binaries
+            .iter()
+            .map(|(bin, prefer)| format!("{bin}:{}", if *prefer { "1" } else { "0" }))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let extra = extra_path.unwrap_or_default();
+
+        let out = self
+            .exec_sh(
+                PROBE_FORMAT_ENV_SCRIPT,
+                &[remote_file, remote_worktree, extra, &exist_arg, &read_arg, &bin_arg],
+                Some(remote_worktree),
+            )
+            .map_err(|err| format!("Could not reach {} to format: {err}", self.machine))?;
+        if out.timed_out {
+            return Err(format!("Timed out checking formatters on {}", self.machine));
+        }
+        if out.truncated {
+            return Err(format!("Formatter probe output exceeded limit on {}", self.machine));
+        }
+        if !out.succeeded() {
+            let detail = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+            return Err(if detail.is_empty() {
+                format!("Could not check formatters on {}", self.machine)
+            } else {
+                format!("Could not check formatters on {}: {detail}", self.machine)
+            });
+        }
+        let mut env = RemoteFormatEnv {
+            host: self.clone(),
+            search_path: String::new(),
+            binaries: std::collections::HashMap::new(),
+            existing_files: HashSet::new(),
+            file_heads: std::collections::HashMap::new(),
+        };
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            let mut parts = line.split('\t');
+            match parts.next() {
+                Some("P") => {
+                    if let Some(path) = parts.next() {
+                        env.search_path = path.to_owned();
+                    }
+                }
+                Some("B") => {
+                    if let (Some(name), Some(resolved)) = (parts.next(), parts.next())
+                        && !resolved.is_empty()
+                    {
+                        env.binaries.insert(name.to_owned(), resolved.to_owned());
+                    }
+                }
+                Some("F") => {
+                    if let Some(b64) = parts.next()
+                        && let Some(bytes) = base64_decode(b64)
+                        && let Ok(path) = String::from_utf8(bytes)
+                    {
+                        env.existing_files.insert(std::path::PathBuf::from(path));
+                    }
+                }
+                Some("R") => {
+                    if let (Some(path_b64), Some(head_b64)) = (parts.next(), parts.next())
+                        && let Some(path_bytes) = base64_decode(path_b64)
+                        && let Ok(path) = String::from_utf8(path_bytes)
+                        && let Some(head) = base64_decode(head_b64)
+                    {
+                        let pb = std::path::PathBuf::from(path);
+                        env.existing_files.insert(pb.clone());
+                        env.file_heads.insert(pb, head);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(env)
+    }
+
+    /// Resolve a remote path's canonical realpath (or nearest canonical
+    /// ancestor + tail for a not-yet-created file) on this host.
+    pub fn canonicalize_path(&self, remote_path: &str) -> Option<String> {
+        let out = self.exec_sh(CANONICALIZE_ONE_SCRIPT, &[remote_path], None).ok()?;
+        if !out.succeeded() || out.truncated {
+            return None;
+        }
+        let text = out.text();
+        (!text.is_empty()).then_some(text)
+    }
+
+    /// Canonicalize `remote_worktree` and each existing path in `remote_paths`
+    /// in a single `machine.exec` call on this host (for workspace-edit
+    /// containment checks during LSP rename).
+    pub fn canonicalize_paths(
+        &self,
+        remote_worktree: &str,
+        remote_paths: &[String],
+    ) -> Result<(String, Vec<Option<String>>), String> {
+        let mut args: Vec<&str> = Vec::with_capacity(1 + remote_paths.len());
+        args.push(remote_worktree);
+        for p in remote_paths {
+            args.push(p.as_str());
+        }
+        let out = self
+            .exec_sh(CANONICALIZE_MANY_SCRIPT, &args, None)
+            .map_err(|err| format!("Could not verify remote paths on {}: {err}", self.machine))?;
+        if !out.succeeded() || out.truncated {
+            return Err("the remote worktree's folder is not there".to_owned());
+        }
+        let mut lines =
+            String::from_utf8_lossy(&out.stdout).lines().map(str::to_owned).collect::<Vec<_>>();
+        if lines.len() != 1 + remote_paths.len() {
+            return Err("Could not verify remote paths on the host".to_owned());
+        }
+        let root_line = lines.remove(0);
+        let root = root_line
+            .strip_prefix("OK:")
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "the remote worktree's folder is not there".to_owned())?
+            .to_owned();
+        let mut resolved = Vec::with_capacity(remote_paths.len());
+        for line in lines {
+            if let Some(path) = line.strip_prefix("OK:") {
+                resolved.push(Some(path.to_owned()));
+            } else {
+                resolved.push(None);
+            }
+        }
+        Ok((root, resolved))
+    }
+}
+
+/// POSIX probe script that resolves the host's login `PATH`, checks candidate
+/// formatter binaries (`<worktree>/node_modules/.bin` first when requested),
+/// and walks from `dirname($1)` up to `$2` collecting config-file existence
+/// and 64 KiB heads (including `.editorconfig`, `package.json`, `pyproject.toml`).
+const PROBE_FORMAT_ENV_SCRIPT: &str = r#"
+file="$1"
+wt="${2%/}"
+[ -n "$wt" ] || wt="/"
+extra="$3"
+exist_names="$4"
+read_names="$5"
+bin_specs="$6"
+
+cur="$PATH"
+login=$("${SHELL:-/bin/sh}" -l -c 'printf "__TEMPEST_FMT_PATH__=%s\n" "$PATH"' </dev/null 2>/dev/null | sed -n 's/^__TEMPEST_FMT_PATH__=//p' | tail -n 1)
+merged=""
+for seg in "$extra" "$login" "$cur"; do
+  [ -n "$seg" ] || continue
+  old_ifs="$IFS"
+  IFS=':'
+  for d in $seg; do
+    [ -n "$d" ] || continue
+    case ":$merged:" in
+      *":$d:"*) ;;
+      *) merged="${merged:+$merged:}$d" ;;
+    esac
+  done
+  IFS="$old_ifs"
+done
+printf 'P\t%s\n' "$merged"
+
+PATH="$merged"
+export PATH
+
+b64_str() {
+  printf '%s' "$1" | base64 | tr -d '\r\n'
+}
+
+# Resolve candidate formatter binaries
+if [ -n "$bin_specs" ]; then
+  printf '%s\n' "$bin_specs" | while IFS=':' read -r bin proj; do
+    [ -n "$bin" ] || continue
+    found=""
+    if [ "$proj" = "1" ] && [ -n "$wt" ] && [ -f "$wt/node_modules/.bin/$bin" ] && [ -x "$wt/node_modules/.bin/$bin" ]; then
+      found="$wt/node_modules/.bin/$bin"
+    else
+      old_ifs="$IFS"
+      IFS=':'
+      for d in $PATH; do
+        [ -n "$d" ] || continue
+        if [ -f "$d/$bin" ] && [ -x "$d/$bin" ]; then
+          found="$d/$bin"
+          break
+        fi
+      done
+      IFS="$old_ifs"
+    fi
+    if [ -n "$found" ]; then
+      printf 'B\t%s\t%s\n' "$bin" "$found"
+    fi
+  done
+fi
+
+# Walk ancestor directories from dirname(file) up to wt (inclusive)
+dir=$(dirname -- "$file")
+while :; do
+  if [ -n "$exist_names" ]; then
+    printf '%s\n' "$exist_names" | while IFS= read -r name; do
+      [ -n "$name" ] || continue
+      cand="$dir/$name"
+      if [ -f "$cand" ]; then
+        printf 'F\t%s\n' "$(b64_str "$cand")"
+      fi
+    done
+  fi
+  if [ -n "$read_names" ]; then
+    printf '%s\n' "$read_names" | while IFS= read -r name; do
+      [ -n "$name" ] || continue
+      cand="$dir/$name"
+      if [ -f "$cand" ] && [ -r "$cand" ]; then
+        head_b64=$(dd if="$cand" bs=65536 count=1 2>/dev/null | base64 | tr -d '\r\n')
+        printf 'R\t%s\t%s\n' "$(b64_str "$cand")" "$head_b64"
+      fi
+    done
+  fi
+  if [ "$dir" = "$wt" ] || [ "$dir" = "/" ] || [ -z "$dir" ]; then
+    break
+  fi
+  parent=$(dirname -- "$dir")
+  if [ "$parent" = "$dir" ]; then
+    break
+  fi
+  dir="$parent"
+done
+"#;
+
+const CANONICALIZE_ONE_SCRIPT: &str = r#"
+target="$1"
+if command -v python3 >/dev/null 2>&1; then
+  exec python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$target"
+fi
+if [ -d "$target" ]; then
+  (cd -- "$target" 2>/dev/null && pwd -P) && exit 0
+fi
+dir=$(dirname -- "$target")
+base=$(basename -- "$target")
+if [ -d "$dir" ]; then
+  real_dir=$(cd -- "$dir" 2>/dev/null && pwd -P) || exit 1
+  if [ "$real_dir" = "/" ]; then
+    printf '/%s\n' "$base"
+  else
+    printf '%s/%s\n' "$real_dir" "$base"
+  fi
+  exit 0
+fi
+exit 1
+"#;
+
+const CANONICALIZE_MANY_SCRIPT: &str = r#"
+if command -v python3 >/dev/null 2>&1; then
+  exec python3 -c '
+import os, sys
+for p in sys.argv[1:]:
+    if os.path.exists(p):
+        print("OK:" + os.path.realpath(p))
+    else:
+        print("MISSING")
+' "$@"
+fi
+for p in "$@"; do
+  if [ -d "$p" ]; then
+    real=$(cd -- "$p" 2>/dev/null && pwd -P) && printf 'OK:%s\n' "$real" || printf 'MISSING\n'
+  elif [ -e "$p" ]; then
+    dir=$(dirname -- "$p")
+    base=$(basename -- "$p")
+    real_dir=$(cd -- "$dir" 2>/dev/null && pwd -P) || { printf 'MISSING\n'; continue; }
+    if [ "$real_dir" = "/" ]; then
+      printf 'OK:/%s\n' "$base"
+    else
+      printf 'OK:%s/%s\n' "$real_dir" "$base"
+    fi
+  else
+    printf 'MISSING\n'
+  fi
+done
+"#;
+
+/// Pre-probed remote host formatting environment (`.editorconfig`, config
+/// files, resolved binaries, and login `PATH`). Implements
+/// [`tempest_core::formatters::FormatterHost`] so all applicability rules and
+/// arguments stay shared with local formatting.
+pub struct RemoteFormatEnv {
+    host: HostFs,
+    search_path: String,
+    binaries: std::collections::HashMap<String, String>,
+    existing_files: HashSet<std::path::PathBuf>,
+    file_heads: std::collections::HashMap<std::path::PathBuf, Vec<u8>>,
+}
+
+impl RemoteFormatEnv {
+    /// Resolve `.editorconfig` settings for `remote_file` using the probed
+    /// `.editorconfig` contents from the remote host.
+    pub fn editorconfig(
+        &self,
+        remote_file: &str,
+        remote_worktree: &str,
+    ) -> tempest_core::editorconfig::Settings {
+        tempest_core::editorconfig::resolve_with(
+            std::path::Path::new(remote_file),
+            Some(std::path::Path::new(remote_worktree)),
+            |candidate| {
+                self.file_heads
+                    .get(candidate)
+                    .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
+            },
+        )
+    }
+}
+
+impl tempest_core::formatters::FormatterHost for RemoteFormatEnv {
+    fn find_binary(
+        &self,
+        binary: &str,
+        _worktree: Option<&str>,
+        _prefer_project: bool,
+    ) -> Option<String> {
+        self.binaries.get(binary).cloned()
+    }
+
+    fn is_file(&self, path: &std::path::Path) -> bool {
+        self.existing_files.contains(path) || self.file_heads.contains_key(path)
+    }
+
+    fn read_head(&self, path: &std::path::Path, max_bytes: usize) -> Option<Vec<u8>> {
+        self.file_heads.get(path).map(|bytes| bytes[..bytes.len().min(max_bytes)].to_vec())
+    }
+
+    fn run_formatter(
+        &self,
+        binary: &str,
+        args: &[String],
+        cwd: Option<&str>,
+        input: &[u8],
+        timeout: Duration,
+    ) -> Result<tempest_core::formatters::FormatterExecResult, String> {
+        let mut argv: Vec<&str> = Vec::with_capacity(1 + args.len());
+        argv.push(binary);
+        for arg in args {
+            argv.push(arg.as_str());
+        }
+        let mut env = BTreeMap::new();
+        if !self.search_path.is_empty() {
+            env.insert("PATH".to_owned(), self.search_path.clone());
+        }
+        let output = self
+            .host
+            .client()
+            .exec_argv(Some(self.host.machine()), &argv, cwd, &env, Some(input), timeout)
+            .map_err(|err| err.to_string())?;
+        Ok(tempest_core::formatters::FormatterExecResult {
+            code: output.code,
+            stdout: output.stdout,
+            stderr: output.stderr,
+            timed_out: output.timed_out,
+            truncated: output.truncated,
+        })
+    }
 }
 
 /// Runs Git commands and working-tree file access for a folder on an SSH host.
@@ -4603,5 +4972,134 @@ mod tests {
             failed_pin_err.0.contains("verify SSH host identity"),
             "failed machine-ID lookup must fail closed on preview: {failed_pin_err:?}"
         );
+    }
+
+    #[test]
+    fn remote_external_formatter_and_editorconfig_work_on_host() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use tempest_core::editorconfig::IndentStyle;
+        use tempest_core::formatters::{FormatContext, FormatResult, format_with_host};
+
+        let Some(host) = test_support::ScratchHost::start("fmt") else {
+            eprintln!("skipped: hc is not installed");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let wt = dir.path().canonicalize().unwrap();
+        let src = wt.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(wt.join("node_modules/.bin")).unwrap();
+
+        // Nested `.editorconfig` files on the host.
+        std::fs::write(
+            wt.join(".editorconfig"),
+            "root = true\n[*]\nindent_style = space\nindent_size = 2\ntrim_trailing_whitespace = true\ninsert_final_newline = true\n",
+        )
+        .unwrap();
+        std::fs::write(src.join(".editorconfig"), "[*.sh]\nindent_size = 3\n").unwrap();
+
+        // Prettier config + project-local stand-in prettier binary on the host.
+        std::fs::write(wt.join(".prettierrc"), "{}\n").unwrap();
+        let fake_prettier = wt.join("node_modules/.bin/prettier");
+        std::fs::write(
+            &fake_prettier,
+            "#!/bin/sh\n\
+             if [ \"$1\" != \"--stdin-filepath\" ] || [ -z \"$2\" ]; then\n\
+               echo \"bad args: $*\" >&2\n\
+               exit 2\n\
+             fi\n\
+             body=$(cat)\n\
+             if [ \"$body\" = \"BROKEN\" ]; then\n\
+               echo \"syntax error on line 1\" >&2\n\
+               exit 1\n\
+             fi\n\
+             printf '%s' \"$body\" | tr 'a-z' 'A-Z'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_prettier, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Stand-in `shfmt` in a separate host bin dir to test `extra_path` + `.editorconfig` indent.
+        let extra_bin = dir.path().canonicalize().unwrap().join("extra-bin");
+        std::fs::create_dir_all(&extra_bin).unwrap();
+        let fake_shfmt = extra_bin.join("shfmt");
+        std::fs::write(&fake_shfmt, "#!/bin/sh\nprintf '#args:%s\\n' \"$*\"\ncat\n").unwrap();
+        std::fs::set_permissions(&fake_shfmt, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let ts_file = src.join("app.ts");
+        let sh_file = src.join("run.sh");
+        std::fs::write(&ts_file, "const x = 1;\n").unwrap();
+        std::fs::write(&sh_file, "echo hi\n").unwrap();
+
+        let host_fs = HostFs::new(host.client.clone(), host.machine.clone());
+        let wt_str = wt.to_string_lossy().into_owned();
+        let ts_str = ts_file.to_string_lossy().into_owned();
+        let sh_str = sh_file.to_string_lossy().into_owned();
+
+        // 1. Prettier runs on the host via `node_modules/.bin/prettier`.
+        let env = host_fs.probe_format_env(&ts_str, &wt_str, "typescript", None).unwrap();
+        let style = env.editorconfig(&ts_str, &wt_str);
+        assert_eq!(style.indent_style, Some(IndentStyle::Space));
+        assert_eq!(style.indent_size, Some(2));
+        assert_eq!(style.trim_trailing_whitespace, Some(true));
+        assert_eq!(style.insert_final_newline, Some(true));
+
+        let ctx = FormatContext {
+            file_path: &ts_str,
+            worktree_path: Some(&wt_str),
+            language_id: "typescript",
+            content: "const x = 1;\n",
+            tab_size: 2,
+            insert_spaces: true,
+        };
+        let outcome = format_with_host(&env, &ctx, None, Duration::from_secs(5));
+        assert_eq!(outcome.formatter, Some("Prettier"));
+        assert_eq!(outcome.result, FormatResult::FullText("CONST X = 1;".to_owned()));
+
+        // Already-formatted text returns Noop.
+        let noop_ctx = FormatContext { content: "CONST X = 1;", ..ctx };
+        let noop = format_with_host(&env, &noop_ctx, None, Duration::from_secs(5));
+        assert_eq!(noop.result, FormatResult::Noop);
+
+        // Non-zero exit surfaces stderr first line.
+        let err_ctx = FormatContext { content: "BROKEN", ..ctx };
+        let err = format_with_host(&env, &err_ctx, None, Duration::from_secs(5));
+        assert_eq!(
+            err.result,
+            FormatResult::Error("Prettier failed: syntax error on line 1".into())
+        );
+
+        // 2. `shfmt` receives `-i 3` from the nested `src/.editorconfig`.
+        let sh_env = host_fs
+            .probe_format_env(&sh_str, &wt_str, "shell", Some(&extra_bin.to_string_lossy()))
+            .unwrap();
+        let sh_style = sh_env.editorconfig(&sh_str, &wt_str);
+        assert_eq!(sh_style.indent_size, Some(3));
+        let sh_ctx = FormatContext {
+            file_path: &sh_str,
+            worktree_path: Some(&wt_str),
+            language_id: "shell",
+            content: "echo hi\n",
+            tab_size: sh_style.indent_size.unwrap(),
+            insert_spaces: true,
+        };
+        let sh_out = format_with_host(&sh_env, &sh_ctx, Some("shfmt"), Duration::from_secs(5));
+        assert_eq!(sh_out.formatter, Some("shfmt"));
+        assert_eq!(sh_out.result, FormatResult::FullText("#args:-i 3\necho hi\n".to_owned()));
+
+        // 3. `canonicalize_paths` resolves existing files, symlinks, and missing files.
+        let link = wt.join("alias.ts");
+        std::os::unix::fs::symlink(&ts_file, &link).unwrap();
+        let (canon_root, resolved) = host_fs
+            .canonicalize_paths(
+                &wt_str,
+                &[
+                    ts_str.clone(),
+                    link.to_string_lossy().into_owned(),
+                    wt.join("missing.ts").to_string_lossy().into_owned(),
+                ],
+            )
+            .unwrap();
+        assert_eq!(canon_root, wt_str);
+        assert_eq!(resolved, vec![Some(ts_str.clone()), Some(ts_str), None]);
     }
 }

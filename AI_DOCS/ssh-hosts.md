@@ -286,15 +286,31 @@ local worktree (`app_view/run.rs`):
   `~`) is taken as `"$HOME"/…` there; a relative one is in the folder.
   `REMOTE_REPOS` is the host's `git remote -v`. The terminal is a hosted one
   on that machine, `kind` `run` (`RUN_KIND`).
+- **Bound to its machine**: the machine's ssh target and herdr-core id are
+  taken when the script is started (`HostBinding`) and given to the launch
+  (`expected_machine_target`/`_id`), and to a restart: an alias pointed
+  elsewhere meanwhile gets nothing.
 - **Owned by the Run pane, not by herdr-core**: a hosted terminal outlives
-  its view, so Stop, Restart, closing the tab, forgetting the folder or
-  removing the host, and quitting all end it with `close_on`
-  (`end_host_runs`, off the main thread; Restart waits for it before
-  starting the new run). A `run` terminal is never adopted as a pane tab
-  (`adopt_created`, the startup `running` list), and any left at startup
-  (an app that could not reach the host as it quit) is ended. The local
-  worktree refresh that forgets Run panes of vanished worktrees leaves host
-  paths alone.
+  its view, so Stop, Restart, closing the tab, forgetting the folder,
+  removing the host (before the machine is let go of) and quitting end it
+  (`end_host_runs` → `HostRun::end`, off the main thread). Each run has a
+  cancel flag and a `LaunchGate` that its launch passes (`PreLaunchLock`)
+  until herdr-core has registered the terminal, and that ending it also
+  takes: a run is either ended once registered or never started, even when
+  stopped while its machine is out of reach. Ending one only counts on a
+  connected machine with the bound target; Restart starts the new run only
+  after the old one is confirmed ended, and says why otherwise.
+- **Left runs**: a `run` terminal is never adopted as a pane tab
+  (`adopt_created`, the startup `running` list). One no tab has
+  (`left_run`) is ended at startup, whenever a machine connects
+  (`end_left_runs`), and when herdr-core reports it created.
+- **Output of a quick script**: a remote terminal that has ended before it
+  is attached normally shows "history omitted"; a `RUN_KIND` one has its
+  history read, with the machine and terminal identity verified before and
+  after the read (`verified_run_history`).
+- The local worktree refresh that forgets Run panes of vanished worktrees
+  leaves host paths alone. Test Run in Repository Settings runs in the
+  selected host folder when Manage Scripts was opened from it.
 
 ## Host helpers: where they come from and where they go
 

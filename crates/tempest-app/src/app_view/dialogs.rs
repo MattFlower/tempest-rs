@@ -3971,6 +3971,21 @@ impl AppView {
         })
     }
 
+    /// Where Test Run runs a script of a repository: the selected folder on
+    /// a host when its repository there is linked to this one (Manage
+    /// Scripts was opened from it), else [`Self::repo_worktree`].
+    fn test_run_worktree(&self, repo_path: &str, cx: &gpui_kit::App) -> Option<String> {
+        let core = self.core.read(cx);
+        let linked_host = self.selected.as_ref().filter(|selected| {
+            tempest_core::hosts::is_host_path(selected)
+                && core
+                    .host_folders
+                    .repo_of(selected)
+                    .is_some_and(|repo| repo.local_repo.as_deref() == Some(repo_path))
+        });
+        linked_host.cloned().or_else(|| self.repo_worktree(repo_path, cx))
+    }
+
     /// The worktree to run or resolve relative script files in for a repository:
     /// the selected worktree if it belongs to `repo_path`, else the repository's
     /// first registered worktree.
@@ -4256,7 +4271,7 @@ impl AppView {
         if !draft_has_script(&draft) {
             return;
         }
-        let Some(worktree_path) = self.repo_worktree(&repo_path, cx) else {
+        let Some(worktree_path) = self.test_run_worktree(&repo_path, cx) else {
             if let Some(DialogState {
                 dialog: Dialog::RepoSettings { script_editor: Some(editor), .. },
                 ..

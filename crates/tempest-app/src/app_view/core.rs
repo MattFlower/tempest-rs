@@ -2290,21 +2290,10 @@ impl AppCore {
                 running.retain(|_, terminal| SessionHost::valid_remote_ownership(terminal));
                 // A script left running on a host by an earlier run of the
                 // app (one that could not reach the machine as it quit)
-                // belongs to no tab: it is ended, never adopted.
-                let left: Vec<(String, String)> = running
-                    .iter()
-                    .filter(|(_, terminal)| is_run_terminal(terminal))
-                    .map(|(id, terminal)| {
-                        let worktree = terminal
-                            .labels
-                            .get(tempest_hc::labels::WORKTREE)
-                            .cloned()
-                            .unwrap_or_default();
-                        (worktree, id.clone())
-                    })
-                    .collect();
+                // belongs to no tab: it is never adopted, and is ended
+                // (now, or when its machine connects).
                 running.retain(|_, terminal| !is_run_terminal(terminal));
-                self.end_host_runs(left, cx).detach();
+                self.end_left_runs(cx);
                 self.hosted_snapshot_ready = true;
                 self.apply_hosted_snapshot(running.values().cloned().collect(), cx);
                 self.running = running;
@@ -2573,15 +2562,13 @@ impl AppCore {
             let swap = this.update_swap_on_quit();
             let stop_forwards = this.take_port_forwards_for_quit();
             // Scripts belong to the app, on a host as here: they end with it.
-            let host_runs = this.host.clone().map(|host| (host, this.host_run_terminals()));
+            let host_runs = this.host.clone().map(|host| (host, this.host_runs(None)));
             cx.background_executor().spawn(async move {
                 let forwards_thread = std::thread::spawn(stop_forwards);
+                // One whose machine is out of reach is ended when this app
+                // next finds it connected.
                 if let Some((host, runs)) = host_runs {
-                    for (worktree, terminal_id) in runs {
-                        let machine = tempest_core::hosts::parse_host_path(&worktree)
-                            .map(|(machine, _)| machine.to_owned());
-                        let _ = host.close_on(&terminal_id, machine.as_deref(), Some(&worktree));
-                    }
+                    let _ = run::end_runs(&host, &runs);
                 }
                 if let Some(swap) = swap {
                     let log = tempest_core::update::swap_log();

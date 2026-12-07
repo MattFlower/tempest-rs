@@ -380,6 +380,8 @@ impl AppCore {
     /// status when a machine connects or reconnects.
     fn on_machine_connected(&mut self, machine: &str, cx: &mut Context<Self>) {
         host_fs::clear_codex_host_trust_cache(machine);
+        // A script whose ending could not reach the machine ends now.
+        self.end_left_runs(cx);
         // Clear any tab errors on this host so tabs that hit a transient
         // disconnect retry cleanly now that the host is reachable again.
         let mut host_tab_ids: Vec<String> = self
@@ -2685,6 +2687,19 @@ impl AppView {
                     cx.notify();
                 });
                 return;
+            }
+            // Its scripts end before the machine is let go of, while it can
+            // still be reached to end them.
+            let ending = this
+                .update(cx, |this, cx| {
+                    this.core.update(cx, |core, cx| {
+                        let runs = core.host_runs_on(&machine);
+                        core.end_host_runs(runs, cx)
+                    })
+                })
+                .ok();
+            if let Some(ending) = ending {
+                let _ = ending.await;
             }
             let asked = machine.clone();
             let removed = cx

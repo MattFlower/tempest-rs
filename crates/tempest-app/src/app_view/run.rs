@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui_kit::component::input::InputState;
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
@@ -12,7 +13,7 @@ use gpui_kit::{AnyElement, Context, Entity, SharedString, Task, WeakEntity, Wind
 use tempest_core::config::RepoSettings;
 use tempest_core::scripts::{self, BuildFiles, Launch};
 use tempest_core::worktree::SourceRepo;
-use tempest_term::hosted::{OpenSpec, SessionHost};
+use tempest_term::hosted::{OpenSpec, PreLaunchLock, SessionHost};
 
 use crate::host_fs::HostFs;
 use tempest_core::usage;
@@ -33,11 +34,147 @@ use gpui_kit::component::{Icon, Sizable};
 /// machine. Such a terminal belongs to its Run pane tab, never to a pane:
 /// it is not adopted as a stray, and one left from an earlier run of the
 /// app is ended.
-pub(crate) const RUN_KIND: &str = "run";
+pub(crate) const RUN_KIND: &str = tempest_term::hosted::RUN_KIND;
 
 /// Why a script cannot be run on another machine.
 const NO_CORE: &str =
     "A script on another machine needs herdr-core (hc), which is not running here.";
+
+/// The machine a script on a host was started for, as it was when it was
+/// started: a run, or a run started again, never goes to another machine
+/// that has since taken the name (an ssh alias pointed elsewhere).
+#[derive(Clone, Debug)]
+pub(super) struct HostBinding {
+    machine: String,
+    target: String,
+    machine_id: Option<String>,
+}
+
+/// One run of a script on a host, and what ends it whether or not it has
+/// started there yet. Its launch passes a gate that ending it also takes,
+/// so that a run is either ended once it is there or never started.
+#[derive(Clone)]
+pub(super) struct HostRun {
+    binding: HostBinding,
+    /// Set when it is to end; a launch that has not begun is refused.
+    cancelled: Arc<AtomicBool>,
+    /// Set as its launch goes ahead.
+    started: Arc<AtomicBool>,
+    gate: Arc<LaunchGate>,
+}
+
+/// Held while a run is created on its machine, and while one is ended.
+#[derive(Default)]
+struct LaunchGate {
+    busy: std::sync::Mutex<bool>,
+    freed: std::sync::Condvar,
+}
+
+struct GatePass(Arc<LaunchGate>);
+
+impl LaunchGate {
+    fn enter(self: &Arc<Self>) -> GatePass {
+        let mut busy = self.busy.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        while *busy {
+            busy = self.freed.wait(busy).unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+        *busy = true;
+        GatePass(self.clone())
+    }
+}
+
+impl Drop for GatePass {
+    fn drop(&mut self) {
+        *self.0.busy.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = false;
+        self.0.freed.notify_all();
+    }
+}
+
+impl HostRun {
+    fn new(binding: HostBinding) -> Self {
+        Self { binding, cancelled: Arc::default(), started: Arc::default(), gate: Arc::default() }
+    }
+
+    /// Passed by the launch just before it creates the terminal there, and
+    /// held until herdr-core has it: refused once the run is to end.
+    fn pre_launch_lock(&self) -> PreLaunchLock {
+        let run = self.clone();
+        PreLaunchLock(Arc::new(move || {
+            let pass = run.gate.enter();
+            if run.cancelled.load(Ordering::SeqCst) {
+                return Err("The script was stopped before it started.".to_owned());
+            }
+            run.started.store(true, Ordering::SeqCst);
+            Ok(Box::new(pass) as Box<dyn std::any::Any + Send>)
+        }))
+    }
+
+    /// End it, blocking. A launch still on its way never starts; one that
+    /// has is ended on its machine, which must be reached as the machine
+    /// it was started on. An error when it cannot be known to have ended.
+    fn end(&self, host: &SessionHost, worktree: &str, terminal_id: &str) -> Result<(), String> {
+        self.cancelled.store(true, Ordering::SeqCst);
+        let _pass = self.gate.enter();
+        if !self.started.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        end_on_host(host, &self.binding.machine, Some(&self.binding), worktree, terminal_id)
+    }
+}
+
+/// End a script's terminal on a machine, blocking: only while that machine
+/// is connected (and is the one bound, when there is a binding), so that
+/// "ended" is never said of one that could not be asked.
+fn end_on_host(
+    host: &SessionHost,
+    machine: &str,
+    binding: Option<&HostBinding>,
+    worktree: &str,
+    terminal_id: &str,
+) -> Result<(), String> {
+    let machines = host.client().machines().map_err(|error| error.to_string())?;
+    let reached = machines.iter().any(|known| {
+        known.name == machine
+            && known.is_connected()
+            && binding.is_none_or(|bound| {
+                known.target == bound.target
+                    && bound.machine_id.as_ref().is_none_or(|id| known.id == *id)
+            })
+    });
+    if !reached {
+        return Err(format!("{machine} is out of reach"));
+    }
+    host.close_on(terminal_id, Some(machine), Some(worktree)).map_err(|error| error.to_string())
+}
+
+/// End each run (blocking); the first reason one could not be.
+pub(super) fn end_runs(host: &SessionHost, runs: &[RunToEnd]) -> Result<(), String> {
+    let mut outcome = Ok(());
+    for (worktree, terminal_id, run) in runs {
+        let ended = match run {
+            Some(run) => run.end(host, worktree, terminal_id),
+            None => tempest_core::hosts::parse_host_path(worktree)
+                .map_or(Ok(()), |(machine, _)| {
+                    end_on_host(host, machine, None, worktree, terminal_id)
+                }),
+        };
+        if outcome.is_ok() {
+            outcome = ended;
+        }
+    }
+    outcome
+}
+
+/// Let go of a terminal off the main thread: for one on a host, that
+/// closes its stream to herdr-core, which may wait on the socket.
+fn release_in_background(view: &Entity<TerminalView>, cx: &mut Context<AppCore>) {
+    let terminal = view.read(cx).terminal().clone();
+    cx.background_executor().spawn(async move { terminal.kill() }).detach();
+}
+
+/// A script's run to end: its worktree, its terminal, and its [`HostRun`]
+/// when this app started it (none for one left from an earlier run).
+pub(super) type RunToEnd = (String, String, Option<HostRun>);
 
 /// The height of the Run pane until its top edge is dragged: tempest2's default.
 const HEIGHT: f32 = 280.;
@@ -55,6 +192,8 @@ pub(super) struct RunTab {
     /// What it was started with, to start it again.
     launch: Launch,
     view: Entity<TerminalView>,
+    /// For a script on a host: what ends this run there.
+    host_run: Option<HostRun>,
 }
 
 /// A worktree's Run pane.
@@ -271,12 +410,12 @@ impl AppCore {
                 });
             }
         });
-        let closed: Vec<String> = self
-            .run_panes
-            .remove(worktree)
-            .map(|pane| pane.tabs.into_iter().map(|tab| tab.terminal_id).collect())
-            .unwrap_or_default();
-        let ending = closed.iter().map(|id| (worktree.to_owned(), id.clone())).collect();
+        let ending = self.host_runs(Some(worktree));
+        let tabs = self.run_panes.remove(worktree).map(|pane| pane.tabs).unwrap_or_default();
+        for tab in tabs.iter().filter(|tab| tab.host_run.is_some()) {
+            release_in_background(&tab.view, cx);
+        }
+        let closed: Vec<String> = tabs.into_iter().map(|tab| tab.terminal_id).collect();
         self.end_host_runs(ending, cx).detach();
         self.scripts.remove(worktree);
         self.forget_terminals(&closed, cx);
@@ -443,7 +582,7 @@ impl AppCore {
                 let terminal_id = format!("run-{}", uuid::Uuid::new_v4());
                 // A script that cannot start says so in its tab.
                 let Some(view) =
-                    this.spawn_run_terminal(&worktree.path, &id, &terminal_id, &launch, cx)
+                    this.spawn_run_terminal(&worktree.path, &id, &terminal_id, &launch, None, cx)
                 else {
                     return;
                 };
@@ -454,6 +593,7 @@ impl AppCore {
                     label: choice.name,
                     launch,
                     view,
+                    host_run: None,
                 });
                 pane.active = Some(id.clone());
                 pane.visible = true;
@@ -488,6 +628,19 @@ impl AppCore {
             self.notice = Some(message);
             cx.notify();
             return Some(tab_id);
+        };
+        // The machine as it is now: the run goes there or nowhere.
+        let Some(target) = self.machine_target(&machine).map(str::to_owned) else {
+            let message = format!("{machine} is no longer one of the hosts");
+            self.notify_test_run_failed(&id, &message, cx);
+            self.notice = Some(message);
+            cx.notify();
+            return Some(tab_id);
+        };
+        let binding = HostBinding {
+            machine: machine.clone(),
+            target,
+            machine_id: self.machine_id(&machine).map(str::to_owned),
         };
         let launch_gen = self.run_generation(&worktree_path);
         cx.spawn(async move |this, cx| {
@@ -527,9 +680,15 @@ impl AppCore {
                     return cx.notify();
                 };
                 let terminal_id = format!("run-{}", uuid::Uuid::new_v4());
-                let Some(view) =
-                    this.spawn_run_terminal(&worktree_path, &id, &terminal_id, &launch, cx)
-                else {
+                let host_run = HostRun::new(binding);
+                let Some(view) = this.spawn_run_terminal(
+                    &worktree_path,
+                    &id,
+                    &terminal_id,
+                    &launch,
+                    Some(&host_run),
+                    cx,
+                ) else {
                     let message = NO_CORE.to_owned();
                     this.notify_test_run_failed(&id, &message, cx);
                     this.notice = Some(message);
@@ -542,6 +701,7 @@ impl AppCore {
                     label: choice.name,
                     launch,
                     view,
+                    host_run: Some(host_run),
                 });
                 pane.active = Some(id.clone());
                 pane.visible = true;
@@ -554,43 +714,100 @@ impl AppCore {
         Some(tab_id)
     }
 
-    /// End a script that runs on another machine: its terminal there is
+    /// End scripts that run on another machine: a terminal there is
     /// herdr-core's, and goes on when its view is dropped. Off the main
-    /// thread; nothing to do for a script here, which ends with its view.
+    /// thread; the task says why, when one could not be known to have ended.
+    /// Nothing to do for a script here, which ends with its view.
     pub(super) fn end_host_runs(
         &self,
-        runs: Vec<(String, String)>,
+        runs: Vec<RunToEnd>,
         cx: &mut Context<Self>,
-    ) -> Task<()> {
-        let Some(host) = self.host.clone() else {
-            return Task::ready(());
-        };
-        let runs: Vec<(String, String, String)> = runs
+    ) -> Task<Result<(), String>> {
+        let runs: Vec<RunToEnd> = runs
             .into_iter()
-            .filter_map(|(worktree, terminal_id)| {
-                let (machine, _) = tempest_core::hosts::parse_host_path(&worktree)?;
-                Some((machine.to_owned(), worktree.clone(), terminal_id))
-            })
+            .filter(|(worktree, _, _)| tempest_core::hosts::is_host_path(worktree))
             .collect();
         if runs.is_empty() {
-            return Task::ready(());
+            return Task::ready(Ok(()));
         }
-        cx.background_executor().spawn(async move {
-            for (machine, worktree, terminal_id) in runs {
-                let _ = host.close_on(&terminal_id, Some(&machine), Some(&worktree));
+        let Some(host) = self.host.clone() else {
+            // A launch on its way is still stopped.
+            for run in runs.iter().filter_map(|(_, _, run)| run.as_ref()) {
+                run.cancelled.store(true, Ordering::SeqCst);
             }
-        })
+            return Task::ready(Err(NO_CORE.to_owned()));
+        };
+        cx.background_executor().spawn(async move { end_runs(&host, &runs) })
     }
 
-    /// Every script running on another machine, as `(worktree, terminal_id)`.
-    pub(super) fn host_run_terminals(&self) -> Vec<(String, String)> {
+    /// The scripts of the Run panes of a worktree (all of them with none),
+    /// as [`Self::end_host_runs`] takes them.
+    pub(super) fn host_runs(&self, worktree: Option<&str>) -> Vec<RunToEnd> {
         self.run_panes
             .iter()
             .filter(|(path, _)| tempest_core::hosts::is_host_path(path))
+            .filter(|(path, _)| worktree.is_none_or(|wanted| wanted == path.as_str()))
             .flat_map(|(path, pane)| {
-                pane.tabs.iter().map(move |tab| (path.clone(), tab.terminal_id.clone()))
+                pane.tabs
+                    .iter()
+                    .map(move |tab| (path.clone(), tab.terminal_id.clone(), tab.host_run.clone()))
             })
             .collect()
+    }
+
+    /// The scripts of every Run pane on `machine`.
+    pub(super) fn host_runs_on(&self, machine: &str) -> Vec<RunToEnd> {
+        self.host_runs(None)
+            .into_iter()
+            .filter(|(path, _, _)| {
+                tempest_core::hosts::parse_host_path(path).is_some_and(|(on, _)| on == machine)
+            })
+            .collect()
+    }
+
+    /// End any script's terminal herdr-core keeps that no Run pane tab has:
+    /// one left by an earlier run of the app, or whose ending could not
+    /// reach its machine then. Asked at startup and whenever a machine
+    /// connects; what is found is checked against the tabs as they are.
+    pub(super) fn end_left_runs(&mut self, cx: &mut Context<Self>) {
+        let Some(host) = self.host.clone() else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let found = cx
+                .background_executor()
+                .spawn(async move {
+                    let labels = BTreeMap::from([(
+                        tempest_hc::labels::KIND.to_owned(),
+                        RUN_KIND.to_owned(),
+                    )]);
+                    host.client().list_all(&labels).unwrap_or_default()
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let left: Vec<RunToEnd> =
+                    found.into_iter().filter_map(|terminal| this.left_run(&terminal)).collect();
+                this.end_host_runs(left, cx).detach();
+            });
+        })
+        .detach();
+    }
+
+    /// A script's terminal no Run pane tab has, as one to end.
+    pub(super) fn left_run(&self, terminal: &tempest_hc::HcTerminal) -> Option<RunToEnd> {
+        let label = |key: &str| terminal.labels.get(key).cloned();
+        if label(tempest_hc::labels::KIND).as_deref() != Some(RUN_KIND) {
+            return None;
+        }
+        let id = label(tempest_hc::labels::TERMINAL)?;
+        let worktree = label(tempest_hc::labels::WORKTREE)?;
+        // Only on the machine it says it belongs to.
+        let (machine, _) = tempest_core::hosts::parse_host_path(&worktree)?;
+        if terminal.address.split('/').next() != Some(machine) {
+            return None;
+        }
+        let owned = self.run_terminal_ids().any(|owned| owned == id);
+        (!owned).then_some((worktree, id, None))
     }
 
     fn notify_test_run_started(&self, worktree: &str, tab_id: &str, cx: &mut Context<Self>) {
@@ -636,6 +853,7 @@ impl AppCore {
         tab_id: &str,
         terminal_id: &str,
         launch: &Launch,
+        host_run: Option<&HostRun>,
         cx: &mut Context<Self>,
     ) -> Option<Entity<TerminalView>> {
         #[cfg(test)]
@@ -655,8 +873,10 @@ impl AppCore {
         let size = TermSize::new(120, 14);
         let view = if let Some((machine, _)) = tempest_core::hosts::parse_host_path(worktree) {
             // On another machine, in a terminal herdr-core keeps there: the
-            // launch is already for that machine, as is.
+            // launch is already for that machine, as is, and goes to the
+            // machine it was started for or nowhere.
             let host = self.host.clone()?;
+            let run = host_run?;
             let mut env = launch.env.clone();
             for (key, value) in [
                 ("TERM", "xterm-256color"),
@@ -680,10 +900,10 @@ impl AppCore {
                 machine: Some(machine.to_owned()),
                 restored: None,
                 attach_only: false,
-                expected_machine_id: None,
-                expected_machine_target: None,
+                expected_machine_id: run.binding.machine_id.clone(),
+                expected_machine_target: Some(run.binding.target.clone()),
                 launch_guard: None,
-                pre_launch_lock: None,
+                pre_launch_lock: Some(run.pre_launch_lock()),
             };
             let (terminal, events) = host.open(spec, size);
             let machine = machine.to_owned();
@@ -744,18 +964,20 @@ impl AppCore {
         let Some(pane) = self.run_panes.get_mut(worktree) else {
             return;
         };
-        let closed: Vec<String> = pane
-            .tabs
-            .iter()
-            .filter(|tab| tab.id == tab_id)
-            .map(|tab| tab.terminal_id.clone())
-            .collect();
-        pane.tabs.retain(|tab| tab.id != tab_id);
+        let Some(at) = pane.tabs.iter().position(|tab| tab.id == tab_id) else {
+            return;
+        };
+        let tab = pane.tabs.remove(at);
         if pane.active.as_deref() == Some(tab_id) {
             pane.active = pane.tabs.last().map(|tab| tab.id.clone());
         }
-        let ending = closed.iter().map(|id| (worktree.to_owned(), id.clone())).collect();
-        self.end_host_runs(ending, cx).detach();
+        // One left running there (its machine out of reach) is ended when
+        // the machine is next connected.
+        if tab.host_run.is_some() {
+            release_in_background(&tab.view, cx);
+        }
+        let closed = vec![tab.terminal_id.clone()];
+        self.end_host_runs(vec![(worktree.to_owned(), tab.terminal_id, tab.host_run)], cx).detach();
         self.forget_terminals(&closed, cx);
         cx.notify();
     }
@@ -765,10 +987,19 @@ impl AppCore {
         let Some(tab) = self.run_tab(worktree, tab_id) else {
             return;
         };
-        if tempest_core::hosts::is_host_path(worktree) {
+        if tab.host_run.is_some() {
             // Its view stays attached, to show what it printed and how it ended.
-            let ending = vec![(worktree.to_owned(), tab.terminal_id.clone())];
-            self.end_host_runs(ending, cx).detach();
+            let ending = vec![(worktree.to_owned(), tab.terminal_id.clone(), tab.host_run.clone())];
+            let ended = self.end_host_runs(ending, cx);
+            cx.spawn(async move |this, cx| {
+                if let Err(why) = ended.await {
+                    let _ = this.update(cx, |this, cx| {
+                        this.notice = Some(format!("Could not stop the script: {why}"));
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
         } else {
             tab.view.read(cx).terminal().kill();
         }
@@ -787,8 +1018,9 @@ impl AppCore {
             cx.notify();
             return;
         }
-        let Some((launch, old_terminal_id)) =
-            self.run_tab(worktree, tab_id).map(|tab| (tab.launch.clone(), tab.terminal_id.clone()))
+        let Some((launch, old_terminal_id, host_run)) = self
+            .run_tab(worktree, tab_id)
+            .map(|tab| (tab.launch.clone(), tab.terminal_id.clone(), tab.host_run.clone()))
         else {
             return;
         };
@@ -797,27 +1029,35 @@ impl AppCore {
             cx.notify();
             return;
         }
-        // The old run is asked to end before the new one starts, so that
-        // a port or a lock it holds has the best chance of being free.
-        if let Some(tab) = self.run_tab(worktree, tab_id) {
-            tab.view.read(cx).terminal().kill();
-        }
-        if on_host {
-            // There, ending it is a call to the machine: the new run waits
-            // for it.
-            let ended =
-                self.end_host_runs(vec![(worktree.to_owned(), old_terminal_id.clone())], cx);
-            let (worktree, tab_id) = (worktree.to_owned(), tab_id.to_owned());
-            cx.spawn(async move |this, cx| {
-                ended.await;
-                let _ = this.update(cx, |this, cx| {
-                    this.replace_run(&worktree, &tab_id, &old_terminal_id, &launch, cx)
-                });
-            })
-            .detach();
-        } else {
-            self.replace_run(worktree, tab_id, &old_terminal_id, &launch, cx);
-        }
+        let Some(old_run) = host_run else {
+            // The old run is asked to end before the new one starts, so that
+            // a port or a lock it holds has the best chance of being free.
+            if let Some(tab) = self.run_tab(worktree, tab_id) {
+                tab.view.read(cx).terminal().kill();
+            }
+            return self.replace_run(worktree, tab_id, &old_terminal_id, &launch, None, cx);
+        };
+        // There, ending it is a call to the machine, which must answer that
+        // it has ended before the new run starts: never two at once. The new
+        // run goes to the machine the first was started on.
+        let binding = old_run.binding.clone();
+        let ending = vec![(worktree.to_owned(), old_terminal_id.clone(), Some(old_run))];
+        let ended = self.end_host_runs(ending, cx);
+        let (worktree, tab_id) = (worktree.to_owned(), tab_id.to_owned());
+        cx.spawn(async move |this, cx| {
+            let ended = ended.await;
+            let _ = this.update(cx, |this, cx| match ended {
+                Ok(()) => {
+                    let run = HostRun::new(binding);
+                    this.replace_run(&worktree, &tab_id, &old_terminal_id, &launch, Some(run), cx)
+                }
+                Err(why) => {
+                    this.notice = Some(format!("Could not restart the script: {why}"));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// Give a Run pane tab a new run of `launch`, in place of the one whose
@@ -828,6 +1068,7 @@ impl AppCore {
         tab_id: &str,
         old_terminal_id: &str,
         launch: &Launch,
+        host_run: Option<HostRun>,
         cx: &mut Context<Self>,
     ) {
         let current =
@@ -836,7 +1077,9 @@ impl AppCore {
             return;
         }
         let terminal_id = format!("run-{}", uuid::Uuid::new_v4());
-        let Some(view) = self.spawn_run_terminal(worktree, tab_id, &terminal_id, launch, cx) else {
+        let Some(view) =
+            self.spawn_run_terminal(worktree, tab_id, &terminal_id, launch, host_run.as_ref(), cx)
+        else {
             self.notice = Some(NO_CORE.to_owned());
             return cx.notify();
         };
@@ -845,9 +1088,15 @@ impl AppCore {
             .get_mut(worktree)
             .and_then(|pane| pane.tabs.iter_mut().find(|tab| tab.id == tab_id));
         if let Some(tab) = tab {
-            // Dropping the old terminal ends the old run.
+            // Dropping the old terminal ends the old run here; on a host it
+            // has ended already, and its stream is let go of off this thread.
+            let old = std::mem::replace(&mut tab.view, view);
+            let on_host = tab.host_run.is_some();
             tab.terminal_id = terminal_id;
-            tab.view = view;
+            tab.host_run = host_run;
+            if on_host {
+                release_in_background(&old, cx);
+            }
         }
         self.forget_terminals(&[old_terminal_id.to_owned()], cx);
         cx.notify();
@@ -1572,10 +1821,73 @@ mod tests {
                     )),
                     "not adopted"
                 );
-                core.end_host_runs(vec![(worktree.clone(), id)], cx).detach();
             });
         });
         eventually(cx, "it is ended", |_| ours(RUN_KIND) == 0);
+
+        // A script that ends before its output is attached still shows it.
+        let quick = ScriptChoice {
+            source: "Custom",
+            name: "quick".to_owned(),
+            script: Some("echo quick-output".to_owned()),
+            script_path: None,
+            parameters: Vec::new(),
+        };
+        let quick = view
+            .update_in(cx, |app, _, cx| {
+                app.start_script(worktree.clone(), quick, BTreeMap::new(), cx)
+            })
+            .unwrap();
+        eventually(cx, "a quick script's output is shown", |cx| {
+            let ended = view.read_with(cx, |app, cx| {
+                let core = app.core.read(cx);
+                let tab =
+                    core.run_panes[&worktree].tabs.iter().find(|tab| tab.id == quick).unwrap();
+                tab.view.read(cx).exit_code().is_some()
+            });
+            ended && output(&view, &worktree, cx).contains("quick-output")
+        });
+
+        // Stopped while its machine is out of reach, a script never starts
+        // there, even when the machine comes back.
+        host.reachable(false);
+        host.cut();
+        eventually(cx, "the machine is out of reach", |_| {
+            host.client
+                .machines()
+                .unwrap()
+                .iter()
+                .any(|m| m.name == host.machine && !m.is_connected())
+        });
+        let never = ScriptChoice {
+            source: "Custom",
+            name: "never".to_owned(),
+            script: Some("touch never.txt; sleep 300".to_owned()),
+            script_path: None,
+            parameters: Vec::new(),
+        };
+        let never = view
+            .update_in(cx, |app, _, cx| {
+                app.start_script(worktree.clone(), never, BTreeMap::new(), cx)
+            })
+            .unwrap();
+        eventually(cx, "its tab is there", |cx| {
+            view.read_with(cx, |app, cx| app.core.read(cx).run_tab(&worktree, &never).is_some())
+        });
+        view.update_in(cx, |app, _, cx| app.stop_run_tab(&worktree, &never, cx));
+        cx.run_until_parked();
+        host.reachable(true);
+        eventually(cx, "the machine is back", |_| {
+            host.client
+                .machines()
+                .unwrap()
+                .iter()
+                .any(|m| m.name == host.machine && m.is_connected())
+        });
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        cx.run_until_parked();
+        assert!(!far_dir.join("never.txt").exists(), "a stopped launch never starts");
+        assert_eq!(ours(RUN_KIND), 0);
     }
 
     #[gpui_kit::test]

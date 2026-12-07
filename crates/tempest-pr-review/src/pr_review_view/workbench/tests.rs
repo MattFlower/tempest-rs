@@ -1071,3 +1071,186 @@ fn a_critique_finding_added_before_the_diff_is_there_waits_for_it(cx: &mut TestA
     click(cx, "guide-critique-review-0");
     view.read_with(cx, |view, _| assert_eq!(view.composer, None));
 }
+
+#[gpui_kit::test]
+fn building_a_guide_streams_orientation_before_chapters_and_post_pass_finish(
+    cx: &mut TestAppContext,
+) {
+    use super::GuideBuildMessage;
+    use std::time::Instant;
+    use tempest_core::pr::understanding::{GuideProgress, GuideStage};
+
+    struct ThreeStageRunner {
+        prompts: Mutex<Vec<String>>,
+    }
+
+    impl CommandRunner for ThreeStageRunner {
+        fn run(
+            &self,
+            invocation: &AgentInvocation,
+            _cwd: &Path,
+            _timeout: Duration,
+        ) -> Result<String, String> {
+            let prompt = invocation.stdin.clone().unwrap_or_default();
+            self.prompts.lock().unwrap().push(prompt.clone());
+            if prompt.contains("Task: produce ONLY the `orientation` brief") {
+                Ok(serde_json::json!({
+                    "orientation": {
+                        "one_liner": "Uppercase two constants across a and b.",
+                        "narrow_background": "Normalizes constant casing."
+                    },
+                    "intent_map": {"claims": []}
+                })
+                .to_string())
+            } else if prompt.contains("Task: produce ONLY the guided `chapters`") {
+                Ok(serde_json::json!({
+                    "chapters": [{
+                        "id": "caps",
+                        "title": "Uppercase constants",
+                        "summary": "Uppercases two and five.",
+                        "attention": "review",
+                        "risk": "low",
+                        "on_critical_path": true,
+                        "files": [{"path": "src/a.rs"}, {"path": "src/b.rs"}],
+                        "notes": [{"path": "src/a.rs", "line": 2, "side": "RIGHT", "body": "Intentional casing"}]
+                    }],
+                    "diagram": null
+                })
+                .to_string())
+            } else {
+                Ok(serde_json::json!({
+                    "post_pass": {
+                        "critique": [{
+                            "severity": "low",
+                            "title": "Verify constant callers",
+                            "path": "src/a.rs",
+                            "line": 2,
+                            "explanation": "Check string comparisons."
+                        }],
+                        "quiz": [{
+                            "id": "q1",
+                            "layer": "output_prediction",
+                            "question": "What does line 2 become?",
+                            "options": ["TWO", "two"],
+                            "correct_index": 0,
+                            "explanations": ["Uppercased", "Old value"],
+                            "cite_path": "src/a.rs",
+                            "cite_line": 2
+                        }]
+                    }
+                })
+                .to_string())
+            }
+        }
+    }
+
+    cx.update(gpui_kit::init);
+    let gh = FakeGh::new(false);
+    std::fs::write(gh.dir.path().join("pr.diff"), TWO_FILE_DIFF).unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let paths = Paths::new(data.path());
+    let runner = Arc::new(ThreeStageRunner { prompts: Mutex::new(Vec::new()) });
+    let gh_path = gh.dir.path().join("gh").to_string_lossy().into_owned();
+    let (tools, view_paths) = (gh.tools.clone(), paths.clone());
+    let runner_for_view: Arc<dyn CommandRunner> = runner.clone();
+    let (view, cx) = cx.add_window_view(move |window, cx| {
+        let config =
+            tempest_core::config::AppConfig { claude_path: Some(gh_path), ..Default::default() };
+        let mut view = PrReviewView::new(tools, Vec::new(), window, cx)
+            .with_paths(view_paths)
+            .with_config(config);
+        view.agent_runner = runner_for_view;
+        view.workbench.guide_agent = Some(ReviewAgentKind::Claude);
+        view
+    });
+
+    view.update(cx, |view, cx| view.select(("o".into(), "r".into(), 7), cx));
+    eventually(cx, "PR detail loads on Summary without a cached guide", |cx| {
+        view.read_with(cx, |view, _| {
+            matches!(view.detail, Some(Ok(_))) && view.workbench.loaded_guide().is_none()
+        })
+    });
+
+    // 1. Progressive UI rendering: Orientation Brief appears with live status while
+    // Chapters and Post-Pass are still running, and a failure clears partial state.
+    let partial_brief = ReviewGuideV1 {
+        schema_version: understanding::GUIDE_SCHEMA_VERSION,
+        owner: "o".into(),
+        repo: "r".into(),
+        number: 7,
+        head_oid: HEAD.into(),
+        orientation: OrientationBrief {
+            one_liner: "Partial orientation preview".into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut chapters_opened = false;
+    view.update(cx, |view, cx| {
+        view.workbench.building_guide = true;
+        view.workbench.post_pass_building = true;
+        view.apply_guide_build_message(
+            GuideBuildMessage::Progress(GuideProgress {
+                guide: partial_brief,
+                completed: GuideStage::Brief,
+                brief_done: true,
+                chapters_done: false,
+                post_pass_done: false,
+            }),
+            ReviewAgentKind::Claude,
+            Instant::now(),
+            false,
+            &None,
+            &mut chapters_opened,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("guide-brief").is_some());
+    assert!(cx.debug_bounds("review-guide-building-status").is_some());
+    view.read_with(cx, |view, _| {
+        assert!(view.workbench.post_pass_building);
+        assert!(view.workbench.loaded_guide().unwrap().chapters.is_empty());
+    });
+
+    // If a subsequent stage fails on a fresh build, partial guide is replaced with an error.
+    view.update(cx, |view, cx| {
+        view.apply_guide_build_message(
+            GuideBuildMessage::Done(Err("transient error".into())),
+            ReviewAgentKind::Claude,
+            Instant::now(),
+            false,
+            &None,
+            &mut chapters_opened,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("review-guide-building-status").is_none());
+    view.read_with(cx, |view, _| {
+        assert!(matches!(view.workbench.guide, Some(Err(_))));
+        assert!(!view.workbench.building_guide);
+    });
+
+    // 2. End-to-end click Build Guide: runs all three parallel passes, renders
+    // complete guide, and caches it on disk.
+    click(cx, "review-build-guide");
+    eventually(cx, "all three passes finish and complete guide is cached", |cx| {
+        view.read_with(cx, |view, _| {
+            !view.workbench.building_guide && view.workbench.loaded_guide().is_some()
+        })
+    });
+    assert!(cx.debug_bounds("guide-brief").is_some());
+    assert!(cx.debug_bounds("review-guide-building-status").is_none());
+    assert_eq!(runner.prompts.lock().unwrap().len(), 3);
+    view.read_with(cx, |view, _| {
+        assert!(!view.workbench.post_pass_building);
+        let guide = view.workbench.loaded_guide().unwrap();
+        assert_eq!(guide.orientation.one_liner, "Uppercase two constants across a and b.");
+        assert_eq!(guide.chapters.len(), 1);
+        assert_eq!(guide.chapters[0].id, "caps");
+        assert_eq!(guide.post_pass.critique.len(), 1);
+        assert_eq!(guide.post_pass.quiz.len(), 1);
+    });
+    assert!(understanding::load_cached_guide(&paths, "o", "r", 7, HEAD).is_some());
+}

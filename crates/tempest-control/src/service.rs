@@ -12,6 +12,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -816,6 +817,28 @@ fn bracketed_paste_setting(bytes: &[u8]) -> Option<bool> {
     }
     setting
 }
+
+/// Hands a watched stream to `read_raw`, and lets it know when the stream
+/// ends by letting go of the sender.
+struct RawSink(Option<mpsc::Sender<Vec<u8>>>);
+
+impl AttachSink for RawSink {
+    fn data(&mut self, bytes: &[u8]) {
+        if let Some(sender) = &self.0 {
+            let _ = sender.send(bytes.to_vec());
+        }
+    }
+    fn closed(&mut self, _reason: Value) {
+        self.0 = None;
+    }
+}
+
+/// How long `agent read --raw` waits for the first piece of a terminal's
+/// paint, how long a pause after one means the paint is over, and how long
+/// after the first piece it listens at most.
+const RAW_READ_FIRST: Duration = Duration::from_secs(5);
+const RAW_READ_QUIET: Duration = Duration::from_millis(150);
+const RAW_READ_LIMIT: Duration = Duration::from_secs(2);
 
 struct Discard;
 
@@ -1647,20 +1670,7 @@ impl Control {
         };
         let kept = |machine: &str| host_folders.repo_for(machine, &repo.path, origin.as_deref());
         if let Want::Host(machine) = want {
-            let machines = self.hc.machines().map_err(hc_error)?;
-            if !machines.iter().any(|known| known.name == *machine) {
-                return Err(ControlError::not_found(
-                    "host_not_found",
-                    format!("There is no SSH host called {machine} (Settings → SSH Hosts)."),
-                ));
-            }
-            if !machines.iter().any(|known| known.name == *machine && known.is_connected()) {
-                return Err(ControlError::new(
-                    503,
-                    "host_unreachable",
-                    format!("{machine} is out of reach."),
-                ));
-            }
+            self.check_host_reachable(machine)?;
             if kept(machine).is_none() {
                 return Err(ControlError::new(
                     400,
@@ -1682,6 +1692,26 @@ impl Control {
         );
         let host_repo = placed.placement.machine().and_then(kept).cloned();
         Ok((placed, host_repo))
+    }
+
+    /// Refuse a host asked for by name that herdr-core does not know or
+    /// cannot reach now.
+    fn check_host_reachable(&self, machine: &str) -> Result<(), ControlError> {
+        let machines = self.hc.machines().map_err(hc_error)?;
+        let Some(known) = machines.iter().find(|known| known.name == machine) else {
+            return Err(ControlError::not_found(
+                "host_not_found",
+                format!("There is no SSH host called {machine} (Settings → SSH Hosts)."),
+            ));
+        };
+        if !known.is_connected() {
+            return Err(ControlError::new(
+                503,
+                "host_unreachable",
+                format!("{machine} is out of reach."),
+            ));
+        }
+        Ok(())
     }
 
     /// Make a new worktree in the clone of `repo` kept on `machine`, run
@@ -1894,31 +1924,42 @@ impl Control {
         let repo =
             resolve::repo(&repos, &all_worktrees, params.repo.as_deref(), Some(&context))?.clone();
 
+        // Which machines: automatic, this Mac, or one host by name. Only a
+        // Git repository's contestants can go to a host.
+        let want = crate::placement::parse_want(params.place.as_deref());
+        if let Want::Host(machine) = &want {
+            if repo.vcs_type != tempest_core::types::VcsType::Git {
+                return Err(ControlError::bad_request(format!(
+                    "Only a Git repository's contestants can be made on {machine}."
+                )));
+            }
+            self.check_host_reachable(machine)?;
+        }
+        let want =
+            if repo.vcs_type == tempest_core::types::VcsType::Git { want } else { Want::Here };
+
         let max_concurrent_agents = self.manager().config().max_concurrent_agents;
-        let existing_worktrees: Vec<String> =
+        let mut existing_worktrees: Vec<String> =
             self.manager().worktrees(&repo.id).into_iter().map(|wt| wt.name).collect();
-        let existing_branches = self.manager().branches(&repo.id);
+        let mut existing_branches = self.manager().branches(&repo.id);
 
         // Validate prompt, contestant count, and name collisions before acquiring
         // the cross-process reservation lock (the authoritative live-agent count
         // is sampled INSIDE `reserve_agent_slots` while the lock is held).
-        let plan = plan_run(
-            &params.prompt,
-            params.name.as_deref(),
-            params.base,
-            params.contestants,
-            &existing_worktrees,
-            &existing_branches,
-            0,
-            max_concurrent_agents,
-        )
-        .map_err(Self::map_fan_out_error)?;
-
-        let mut reservation =
-            reserve_agent_slots(&self.paths, plan.contestants.len(), max_concurrent_agents, || {
-                self.live_agent_count().map_err(|err| err.message)
-            })
-            .map_err(Self::map_fan_out_error)?;
+        let plan_with = |worktrees: &[String], branches: &[String]| {
+            plan_run(
+                &params.prompt,
+                params.name.as_deref(),
+                params.base.clone(),
+                params.contestants.clone(),
+                worktrees,
+                branches,
+                0,
+                max_concurrent_agents,
+            )
+            .map_err(Self::map_fan_out_error)
+        };
+        let mut plan = plan_with(&existing_worktrees, &existing_branches)?;
 
         // Fail before side effects if `fan-out-runs.json` is corrupt.
         FanOutStore::load_strict(&self.paths).map_err(|error| {
@@ -1937,6 +1978,40 @@ impl Control {
             .resolve_base(&repo.id, &plan.base, current_worktree.as_deref())
             .map_err(|error| ControlError::new(400, "invalid_base", error.0))?;
 
+        // Each contestant goes where there is room: this Mac until it is
+        // busy, then a host that has the base commit; or all of them where
+        // the caller asked. A host asked for is checked, and the names
+        // taken there avoided, before any agent's slot is held.
+        let hc = self.hc.clone();
+        let paths = self.paths.clone();
+        let placement_config = self.manager().config().placement.clone().unwrap_or_default();
+        let origin = self.manager().origin_url(&repo.path);
+        let prepare_script = self.manager().repo_settings(&repo.path).prepare_script;
+        let placer = crate::placement::ContestantPlacer::new(
+            &hc,
+            &paths,
+            placement_config,
+            &repo.path,
+            origin,
+            &resolved_base.commit,
+        )
+        .wanting(want);
+        let refused = |refusal: crate::placement::PlaceRefusal| {
+            ControlError::new(refusal.status, refusal.code, refusal.message)
+        };
+        placer.check().map_err(refused)?;
+        if let Some(taken) = placer.taken_names().map_err(refused)? {
+            existing_worktrees.extend(taken.worktrees);
+            existing_branches.extend(taken.branches);
+            plan = plan_with(&existing_worktrees, &existing_branches)?;
+        }
+
+        let mut reservation =
+            reserve_agent_slots(&self.paths, plan.contestants.len(), max_concurrent_agents, || {
+                self.live_agent_count().map_err(|err| err.message)
+            })
+            .map_err(Self::map_fan_out_error)?;
+
         let run_id = uuid::Uuid::new_v4().to_string();
         let created_at_ms = now_ms();
         let mut run = FanOutRun {
@@ -1952,22 +2027,6 @@ impl Control {
             kept_worktree_path: None,
             contestants: Vec::with_capacity(plan.contestants.len()),
         };
-
-        // Each contestant goes where there is room: this Mac until it is
-        // busy, then a host that has the base commit.
-        let hc = self.hc.clone();
-        let paths = self.paths.clone();
-        let placement_config = self.manager().config().placement.clone().unwrap_or_default();
-        let origin = self.manager().origin_url(&repo.path);
-        let prepare_script = self.manager().repo_settings(&repo.path).prepare_script;
-        let placer = crate::placement::ContestantPlacer::new(
-            &hc,
-            &paths,
-            placement_config,
-            &repo.path,
-            origin,
-            &resolved_base.commit,
-        );
 
         for planned in plan.contestants {
             reservation.touch();
@@ -3790,12 +3849,22 @@ impl Control {
         })
     }
 
-    /// The last `lines` lines of an agent's terminal, as plain text.
-    pub fn read(&mut self, target: &str, lines: usize) -> Result<ReadOutputResult, ControlError> {
+    /// The last `lines` lines of an agent's terminal, as plain text, or
+    /// with `raw` keeping the escape sequences of its colours and styles.
+    pub fn read(
+        &mut self,
+        target: &str,
+        lines: usize,
+        raw: bool,
+    ) -> Result<ReadOutputResult, ControlError> {
         self.ensure_host_agent_control_enabled()?;
         let agent = self.agent(target)?;
         let lines = lines.clamp(1, 10_000);
-        let text = self.hc.read(&agent.terminal.address, lines as u32).map_err(hc_error)?;
+        let text = if raw {
+            self.read_raw(&agent.terminal.address, lines)?
+        } else {
+            self.hc.read(&agent.terminal.address, lines as u32).map_err(hc_error)?
+        };
         let lines = tail_lines(&text, lines);
         Ok(ReadOutputResult {
             id: agent.id,
@@ -3805,6 +3874,44 @@ impl Control {
             text: lines.join("\n"),
             lines,
         })
+    }
+
+    /// A terminal's screen and `lines` lines of history with their escape
+    /// sequences. herdr-core's plain read drops them, so watch the
+    /// terminal's stream and play its first paint (and any output that
+    /// comes while it does) into a terminal of the same size, then write
+    /// that out, as tempest2 serializes its xterm.
+    fn read_raw(&self, address: &str, lines: usize) -> Result<String, ControlError> {
+        let (sender, receiver) = mpsc::channel();
+        let (attachment, terminal) = self
+            .hc
+            .observe(address, lines as u32, Box::new(RawSink(Some(sender))))
+            .map_err(hc_error)?;
+        let size = tempest_term::TermSize::new(terminal.cols, terminal.rows);
+        let mut replay = tempest_term::Replay::new(size, lines);
+        // The paint comes in pieces with nothing to mark its end: take what
+        // comes until the stream goes quiet, or for a while at most when the
+        // program never stops printing. Each piece is played as it comes,
+        // so nothing piles up.
+        let first = receiver.recv_timeout(RAW_READ_FIRST);
+        let Ok(first) = first else {
+            attachment.detach();
+            return Err(ControlError::new(
+                503,
+                "herdr_core_unavailable",
+                "herdr-core sent nothing for the terminal's screen; try again",
+            ));
+        };
+        replay.feed(&first);
+        let deadline = Instant::now() + RAW_READ_LIMIT;
+        while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+            match receiver.recv_timeout(RAW_READ_QUIET.min(left)) {
+                Ok(piece) => replay.feed(&piece),
+                Err(_) => break,
+            }
+        }
+        attachment.detach();
+        Ok(replay.finish(lines + usize::from(size.rows)))
     }
 
     // --- Waiting ---

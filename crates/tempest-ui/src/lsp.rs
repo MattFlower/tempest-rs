@@ -101,6 +101,8 @@ struct ActionSnapshot {
 pub struct DocumentSync {
     registry: Registry,
     workspace_path: String,
+    /// SSH host machine name when `workspace_path` is `ssh://<machine>/…`.
+    remote_machine: Option<String>,
     pub uri: String,
     language_id: String,
     /// Stable server id for routing diagnostics (even while stopping).
@@ -140,14 +142,17 @@ impl DocumentSync {
         language_id: &str,
         text: &str,
     ) -> Option<Rc<DocumentSync>> {
-        let uri = file_uri(path);
+        let uri = tempest_lsp::document_uri(path);
         if !registry.did_open(workspace_path, &uri, language_id, 1, text) {
             return None;
         }
         let stable_server_id = registry.server_id(workspace_path, language_id);
+        let remote_machine =
+            tempest_lsp::parse_host_path(workspace_path).map(|(machine, _)| machine.to_owned());
         Some(Rc::new(DocumentSync {
             registry,
             workspace_path: workspace_path.to_owned(),
+            remote_machine,
             uri,
             language_id: language_id.to_owned(),
             stable_server_id,
@@ -304,6 +309,29 @@ impl DocumentSync {
     /// The workspace the file's server works in.
     pub fn workspace_path(&self) -> &str {
         &self.workspace_path
+    }
+
+    /// The SSH host machine name when this document lives on a remote host.
+    pub fn remote_machine(&self) -> Option<&str> {
+        self.remote_machine.as_deref()
+    }
+
+    /// The filesystem path of the workspace as the language server sees it
+    /// (strips `ssh://<machine>` for host worktrees).
+    pub fn workspace_fs_path(&self) -> &str {
+        tempest_lsp::parse_host_path(&self.workspace_path)
+            .map_or(self.workspace_path.as_str(), |(_, remote)| remote)
+    }
+
+    /// Convert a `file://` URI returned by the server into the path Tempest
+    /// uses to open tabs (`ssh://<machine><path>` for host documents, or plain
+    /// `<path>` for local documents).
+    pub fn to_app_path(&self, uri: &str) -> Option<String> {
+        let path = uri_path(uri)?;
+        match &self.remote_machine {
+            Some(machine) => tempest_core::hosts::host_path(machine, &path),
+            None => Some(path),
+        }
     }
 
     /// Files Tempest changed on disk for this document's server (those a
@@ -1025,10 +1053,9 @@ pub mod testing {
         fn diagnostics(&self, _: String, _: String, _: Option<i64>, _: Value) {}
     }
 
-    /// `None` when `python3`, which the stand-in is written in, is not
-    /// installed. `scratch` is a folder to keep its launcher in. Stop its
-    /// servers when done: `Registry::stop_all_and_wait`.
-    pub fn fake_registry(scratch: &Path) -> Option<Registry> {
+    /// Create the stand-in `fake-ls` launcher script inside `scratch/fake-ls-bin`
+    /// and return that directory, or `None` when `python3` is not installed.
+    pub fn fake_bin_dir(scratch: &Path) -> Option<std::path::PathBuf> {
         let python = std::process::Command::new("python3").arg("--version").output().ok()?;
         if !python.status.success() {
             return None;
@@ -1039,6 +1066,14 @@ pub mod testing {
         let launcher = bin.join("fake-ls");
         std::fs::write(&launcher, format!("#!/bin/sh\nexec python3 '{script}' \"$@\"\n")).unwrap();
         std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+        Some(bin)
+    }
+
+    /// `None` when `python3`, which the stand-in is written in, is not
+    /// installed. `scratch` is a folder to keep its launcher in. Stop its
+    /// servers when done: `Registry::stop_all_and_wait`.
+    pub fn fake_registry(scratch: &Path) -> Option<Registry> {
+        let bin = fake_bin_dir(scratch)?;
         let search_path =
             format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
         let installer = Installer::new(scratch.join("fake-ls-install"), search_path.clone());

@@ -31,7 +31,7 @@ while IFS= read -r line; do
       sleep 0.05
       ;;
   esac
-  echo "got: $line"
+  printf '\033[32mgot:\033[0m %s\n' "$line"
   status idle
 done
 "#;
@@ -176,9 +176,14 @@ fn agents_are_launched_messaged_read_and_waited_for() {
     assert_eq!(send(&mut shell, &first, "hello\x1b[201~ there").unwrap(), Delivery::Immediate);
     let done = shell.wait(&first, WaitTarget::Any, LONG).unwrap();
     assert_eq!(done.status, WaitStatus::Idle);
-    let output = shell.read(&first, 50).unwrap();
+    let output = shell.read(&first, 50, false).unwrap();
     assert!(output.text.contains("got: hello there"), "{}", output.text);
     assert!(output.running);
+    // --raw keeps the colours, written back as tempest2's xterm writes them.
+    let raw = shell.read(&first, 50, true).unwrap();
+    assert!(raw.text.contains("\x1b[0;32mgot:\x1b[0m hello there"), "{:?}", raw.text);
+    assert_eq!(raw.text, raw.lines.join("\n"));
+    assert_eq!(shell.read(&first, 1, true).unwrap().lines.len(), 1);
     let inbox = shell.messages(Some(&first), None, false).unwrap();
     assert_eq!(inbox.messages.len(), 1);
     assert_eq!(inbox.messages[0].text, "hello there", "escape sequences are removed");
@@ -200,7 +205,7 @@ fn agents_are_launched_messaged_read_and_waited_for() {
     };
     shell.send(answer).unwrap();
     assert_eq!(shell.wait(&first, WaitTarget::Idle, LONG).unwrap().status, WaitStatus::Idle);
-    assert!(shell.read(&first, 50).unwrap().text.contains("answered: y"));
+    assert!(shell.read(&first, 50, false).unwrap().text.contains("answered: y"));
 
     // A second agent, launched by the first: lineage, headers and replies.
     let mut as_first = scratch.control(Some(&first));
@@ -224,7 +229,7 @@ fn agents_are_launched_messaged_read_and_waited_for() {
         .unwrap();
     assert!(sent.header_attached);
     as_first.wait(&second, WaitTarget::Idle, LONG).unwrap();
-    let seen = as_first.read(&second, 50).unwrap().text;
+    let seen = as_first.read(&second, 50, false).unwrap().text;
     assert!(seen.contains(&format!("[Tempest message from claude agent {first}")), "{seen}");
 
     // The second replies while the first waits for a message from it.
@@ -269,7 +274,7 @@ trait Probe {
 
 impl Probe for Control {
     fn agent_error(&mut self, id: &str) -> String {
-        self.read(id, 1).unwrap_err().code
+        self.read(id, 1, false).unwrap_err().code
     }
 }
 
@@ -483,7 +488,7 @@ fn a_paste_is_bracketed_and_not_submitted() {
         std::thread::sleep(Duration::from_millis(20));
     }
     let text = loop {
-        let text = shell.read(&pastes, 20).unwrap().text;
+        let text = shell.read(&pastes, 20, false).unwrap().text;
         if text.contains("^[[201~") || Instant::now() > deadline {
             break text;
         }
@@ -629,7 +634,7 @@ fn host_mode_agent_control_launches_messages_shows_pages_and_refuses_worktree_op
         })
         .unwrap();
     as_first.wait("host-agent-2", WaitTarget::Idle, LONG).unwrap();
-    let out = as_first.read("host-agent-2", 50).unwrap();
+    let out = as_first.read("host-agent-2", 50, false).unwrap();
     assert!(out.text.contains("got:") && out.text.contains("ping from host"), "{}", out.text);
 
     let mut as_second = make_host_control(Some("host-agent-2"), Some(t2.address.clone()));
@@ -657,7 +662,7 @@ fn host_mode_agent_control_launches_messages_shows_pages_and_refuses_worktree_op
     disabled.mcp_tools_override = Some(tempest_core::config::McpToolConfig::all_disabled());
     assert_eq!(code(disabled.agents(None, false).unwrap_err()), "tool_disabled");
     assert_eq!(code(disabled.whoami().unwrap_err()), "tool_disabled");
-    assert_eq!(code(disabled.read("host-agent-2", 10).unwrap_err()), "tool_disabled");
+    assert_eq!(code(disabled.read("host-agent-2", 10, false).unwrap_err()), "tool_disabled");
     assert_eq!(
         code(
             disabled
@@ -715,7 +720,7 @@ fn host_mode_agent_control_launches_messages_shows_pages_and_refuses_worktree_op
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut seen_args = String::new();
     while Instant::now() < deadline {
-        if let Ok(read) = launcher_ctrl.read(&launched.id, 50)
+        if let Ok(read) = launcher_ctrl.read(&launched.id, 50, false)
             && read.text.contains("ARGS:")
         {
             seen_args = read.text;
@@ -756,7 +761,7 @@ fn host_mode_agent_control_launches_messages_shows_pages_and_refuses_worktree_op
     let agy_deadline = Instant::now() + Duration::from_secs(5);
     let mut agy_args = String::new();
     while Instant::now() < agy_deadline {
-        if let Ok(read) = launcher_ctrl.read(&agy_launched.id, 50)
+        if let Ok(read) = launcher_ctrl.read(&agy_launched.id, 50, false)
             && read.text.contains("AGY_ARGS:")
         {
             agy_args = read.text;
@@ -843,7 +848,7 @@ fn host_mode_agent_control_launches_messages_shows_pages_and_refuses_worktree_op
         all_visible.iter().all(|a| a.id != "thirdbox-agent"),
         "federated thirdbox agent leaked into host-mode list --all: {all_visible:?}"
     );
-    assert!(launcher_ctrl.read("thirdbox-agent", 10).is_err());
+    assert!(launcher_ctrl.read("thirdbox-agent", 10, false).is_err());
     assert!(
         launcher_ctrl
             .send(SendMessageParams {
@@ -907,7 +912,7 @@ fn host_mode_agent_control_launches_messages_shows_pages_and_refuses_worktree_op
     let dup_deadline = Instant::now() + Duration::from_secs(5);
     let mut dup_text = String::new();
     while Instant::now() < dup_deadline {
-        if let Ok(read) = local_ctrl.read(dup_id, 50)
+        if let Ok(read) = local_ctrl.read(dup_id, 50, false)
             && read.text.contains("LOCAL_DUP_MARKER")
         {
             dup_text = read.text;
@@ -1309,6 +1314,7 @@ sleep 30
             repo: None,
             from_agent_id: None,
             no_header: false,
+            place: None,
         })
         .unwrap_err();
     assert_eq!(code(host_err), "unsupported_on_host");

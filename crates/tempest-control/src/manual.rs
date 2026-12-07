@@ -30,7 +30,7 @@ Usage:
 
   tempest run fan-out --prompt <text> --agent <agent[:model[:effort]]> --agent <...>
       [--prompt-file <path|->] [--base <trunk|head|branch>] [--name <name>]
-      [--repo <id|name>] [--from <id>] [--no-header] [--json]
+      [--repo <id|name>] [--place <auto|here|host>] [--from <id>] [--no-header] [--json]
   tempest run list [--repo <id|name>] [--json]
   tempest run show <run-id> [--json]
 
@@ -138,8 +138,8 @@ targets your current worktree and attaches your agent ID automatically.
   - Replies to `lastSenderAgentId ?? parentAgentId` with your agent ID header attached.
 - `tempest agent inbox [id] [--limit <N>] [--pending] [--json]` (alias: `messages`)
   - Reads verbatim the messages agents sent you (or another agent, when `id` is given), newest last. Use it when a message scrolled past or arrived while you were busy.
-- `tempest agent read <id> [--lines <N>] [--json]`
-  - Reads the last `N` lines (default `100`) of rendered terminal output.
+- `tempest agent read <id> [--lines <N>] [--raw] [--json]`
+  - Reads the last `N` lines (default `100`) of rendered terminal output (`--raw` keeps ANSI escapes).
 - `tempest agent wait <id> [--timeout <sec>] [--for <any|idle|needs-input|exit|message>] [--json]`
   - Waits until the agent finishes its turn, needs input, sends you a message, or exits (default `--for any`, `--timeout 300`, `0` = no timeout). Use `--for message` or `--for exit` on Pi or hookless agents.
 - `tempest agent whoami [--json]`
@@ -157,9 +157,10 @@ targets your current worktree and attaches your agent ID automatically.
   - Shows an earlier review again; `--all` lists what it withheld.
 
 ### Multi-Agent Fan-Out Runs
-- `tempest run fan-out --prompt <text> --agent <agent[:model[:effort]]> --agent <...> [--prompt-file <path|->] [--base <trunk|head|branch>] [--name <name>] [--repo <id|name>] [--from <id>] [--no-header] [--json]`
+- `tempest run fan-out --prompt <text> --agent <agent[:model[:effort]]> --agent <...> [--prompt-file <path|->] [--base <trunk|head|branch>] [--name <name>] [--repo <id|name>] [--place <auto|here|host>] [--from <id>] [--no-header] [--json]`
   - Creates one sibling worktree per contestant from the exact same resolved base commit (`trunk` by default, `head` for the current worktree's HEAD, or a branch/ref), runs the repository's prepare script in each, launches each agent with the identical prompt, and records the run in `fan-out-runs.json` for side-by-side comparison.
   - Requires 2 to 5 `--agent` specs (the same agent kind may appear more than once with different models/efforts) and respects the global concurrent-agent cap (`maxConcurrentAgents`, default 8).
+  - `--place` says which machines the contestants go to. `auto` (the default) puts each on this Mac until it is busy, then on an SSH host that takes new worktrees (Settings → SSH Hosts), has room, and keeps a clone of the repository that has or can fetch the base commit; `here` keeps them all on this Mac; a host's name puts them all on that host. A contestant on a host has an `ssh://host/path` worktree path and its agent runs there.
   - Refused on SSH host folders.
 - `tempest run list [--repo <id|name>] [--json]`
   - Lists recorded fan-out runs, newest first.

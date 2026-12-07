@@ -3971,6 +3971,21 @@ impl AppView {
         })
     }
 
+    /// Where Test Run runs a script of a repository: the selected folder on
+    /// a host when its repository there is linked to this one (Manage
+    /// Scripts was opened from it), else [`Self::repo_worktree`].
+    fn test_run_worktree(&self, repo_path: &str, cx: &gpui_kit::App) -> Option<String> {
+        let core = self.core.read(cx);
+        let linked_host = self.selected.as_ref().filter(|selected| {
+            tempest_core::hosts::is_host_path(selected)
+                && core
+                    .host_folders
+                    .repo_of(selected)
+                    .is_some_and(|repo| repo.local_repo.as_deref() == Some(repo_path))
+        });
+        linked_host.cloned().or_else(|| self.repo_worktree(repo_path, cx))
+    }
+
     /// The worktree to run or resolve relative script files in for a repository:
     /// the selected worktree if it belongs to `repo_path`, else the repository's
     /// first registered worktree.
@@ -4256,7 +4271,7 @@ impl AppView {
         if !draft_has_script(&draft) {
             return;
         }
-        let Some(worktree_path) = self.repo_worktree(&repo_path, cx) else {
+        let Some(worktree_path) = self.test_run_worktree(&repo_path, cx) else {
             if let Some(DialogState {
                 dialog: Dialog::RepoSettings { script_editor: Some(editor), .. },
                 ..
@@ -5075,6 +5090,7 @@ impl AppCore {
         // Scripts started in the old directory cannot follow a rename; end
         // them and withdraw their banners instead of leaving an orphan pane.
         self.forget_run_pane(old_path, cx);
+        self.replace_undos.remove(old_path);
         if let Some(tree) = self.trees.remove(old_path) {
             self.trees.insert(new_path.to_owned(), tree);
         }
@@ -5965,6 +5981,7 @@ impl AppCore {
 
     /// Drop everything held for a worktree, ending its terminals.
     pub(super) fn forget_worktree(&mut self, path: &str, cx: &mut Context<Self>) {
+        self.replace_undos.remove(path);
         if let Some(tree) = self.trees.remove(path) {
             for tab in tree.all_panes().into_iter().flat_map(|p| p.tabs.iter()) {
                 if tab.kind == tempest_core::types::PaneTabKind::Browser {

@@ -131,7 +131,7 @@ const HOST_ITEMS: [(&str, PaneTabKind, bool); 11] = [
 ];
 
 /// The commands that are still local-only on a host folder.
-const LOCAL_ONLY: [&str; 15] = [
+const LOCAL_ONLY: [&str; 13] = [
     "change-review.run",
     "change-review.show-last",
     "session-panel.toggle",
@@ -140,9 +140,7 @@ const LOCAL_ONLY: [&str; 15] = [
     "pr.create",
     "pr.link",
     "pr.review",
-    "run-script",
-    "run-pane.toggle",
-    "find-in-files",
+    "replace-in-files",
     "open-plan",
     "open-workspace-claude-settings",
     "fan-out.start",
@@ -382,6 +380,8 @@ impl AppCore {
     /// status when a machine connects or reconnects.
     fn on_machine_connected(&mut self, machine: &str, cx: &mut Context<Self>) {
         host_fs::clear_codex_host_trust_cache(machine);
+        // A script whose ending could not reach the machine ends now.
+        self.end_left_runs(cx);
         // Clear any tab errors on this host so tabs that hit a transient
         // disconnect retry cleanly now that the host is reachable again.
         let mut host_tab_ids: Vec<String> = self
@@ -1880,12 +1880,22 @@ impl AppView {
     pub(super) fn render_host_toolbar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let path = self.selected.clone()?;
         let (machine_name, there) = self.selected_host()?;
-        let (folder_name, machine, worktree_forwards) = {
+        let (folder_name, machine, worktree_forwards, scripts, scripts_repo) = {
             let core = self.core.read(cx);
+            // Its scripts come from the settings of the repository here
+            // that it is the same project as, when it is linked to one.
+            let scripts_repo = core
+                .host_folders
+                .repo_of(&path)
+                .and_then(|repo| repo.local_repo.as_ref())
+                .and_then(|local| core.repos.iter().find(|repo| repo.path == *local))
+                .cloned();
             (
                 core.host_folders.find(&path).map(|f| f.name.clone()),
                 core.machines.iter().find(|machine| machine.name == machine_name).cloned(),
                 core.port_forwards.for_worktree(&path).cloned().collect::<Vec<_>>(),
+                core.scripts.get(&path).cloned().unwrap_or_default(),
+                scripts_repo,
             )
         };
         let view = cx.entity().downgrade();
@@ -2034,7 +2044,14 @@ impl AppView {
             .child(
                 tool("host-toolbar-split", IconName::Columns2, "Split")
                     .dropdown_menu(menu_of(true)),
-            );
+            )
+            .child(super::run::scripts_button(
+                "host-toolbar-scripts",
+                scripts,
+                &view,
+                &path,
+                scripts_repo,
+            ));
         Some(
             div()
                 .h(px(30.))
@@ -2498,6 +2515,10 @@ impl AppView {
         let (other_affected, next) = self.core.update(cx, |core, cx| {
             core.host_folders.remove(path);
             core.save_host_folders(cx);
+            if let Some(lsp) = core.lsp.clone() {
+                let stop_path = path.to_owned();
+                std::thread::spawn(move || lsp.stop_workspace(&stop_path));
+            }
             core.trees.remove(path);
             let mut close_detached_ids = Vec::new();
             let mut other_affected = Vec::new();
@@ -2524,6 +2545,8 @@ impl AppView {
             }
             core.file_trees.remove(path);
             core.file_lists.remove(path);
+            // Its scripts end with it.
+            core.forget_run_pane(path, cx);
             core.on_worktree_forgotten_forwards(path, cx);
             core.drop_closed_terminals(cx);
             if let Some(session) = &mut core.session {
@@ -2669,6 +2692,19 @@ impl AppView {
                 });
                 return;
             }
+            // Its scripts end before the machine is let go of, while it can
+            // still be reached to end them.
+            let ending = this
+                .update(cx, |this, cx| {
+                    this.core.update(cx, |core, cx| {
+                        let runs = core.host_runs_on(&machine);
+                        core.end_host_runs(runs, cx)
+                    })
+                })
+                .ok();
+            if let Some(ending) = ending {
+                let _ = ending.await;
+            }
             let asked = machine.clone();
             let removed = cx
                 .background_executor()
@@ -2742,6 +2778,7 @@ impl AppView {
                         }
                         core.file_trees.remove(path);
                         core.file_lists.remove(path);
+                        core.forget_run_pane(path, cx);
                         if let Some(session) = &mut core.session {
                             session.forget_worktree(path);
                         }
@@ -2755,6 +2792,10 @@ impl AppView {
                         }
                     }
                     core.host_folders.remove_machine(&machine);
+                    if let Some(lsp) = core.lsp.clone() {
+                        let stop_machine = machine.clone();
+                        std::thread::spawn(move || lsp.stop_machine(&stop_machine));
+                    }
                     if core.moved_worktrees.remove_machine(&machine) {
                         core.save_moved_worktrees(cx);
                     }
@@ -3453,12 +3494,29 @@ mod tests {
             assert_eq!(app.render_hosts(cx).len(), 3, "a heading, the host, the folder");
 
             // What is still local-only is refused, and says so.
-            app.run_command("find-in-files", window, cx);
+            app.run_command("replace-in-files", window, cx);
             assert!(app.notice.as_deref().is_some_and(|notice| notice.contains("another machine")));
+            assert!(app.find.is_none());
+            app.notice = None;
+            app.run_command("pr.create", window, cx);
+            assert!(app.notice.is_some());
+            // Scripts are not: they are found and run there. Without
+            // herdr-core, running one says so.
             app.notice = None;
             app.run_command("run-script", window, cx);
-            assert!(app.notice.is_some());
-            assert!(app.palette.is_none());
+            assert!(app.notice.is_none());
+            assert!(app.palette.is_some());
+            app.palette = None;
+            let choice = crate::palette::ScriptChoice {
+                source: "Custom",
+                name: "dev".to_owned(),
+                script: Some("true".to_owned()),
+                script_path: None,
+                parameters: Vec::new(),
+            };
+            app.start_script(path.clone(), choice, BTreeMap::new(), cx);
+            assert!(app.core.read(cx).notice.as_deref().is_some_and(|n| n.contains("herdr-core")));
+            assert!(!app.core.read(cx).run_panes.contains_key(&path));
             // Without herdr-core, Git says so rather than opening a broken view.
             app.notice = None;
             app.run_command("vcs-view", window, cx);
@@ -5435,5 +5493,198 @@ mod tests {
         );
         eprintln!("[live-linux] SSH reconnect verified: Linux agent survived and reappeared!");
         let _ = scratch;
+    }
+
+    #[gpui_kit::test]
+    fn a_host_folder_supports_language_server_and_external_formatters(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        use super::super::test_support::{app_on_repo, eventually};
+        use crate::editor_view::EditorView;
+        use crate::host_fs::test_support::ScratchHost;
+        use tempest_core::config::{AppConfig, FormattingConfig};
+        use tempest_lsp::remote::HcRemoteHost;
+        use tempest_term::hosted::SessionHost;
+
+        let Some(host) = ScratchHost::start("lsp-fmt") else {
+            eprintln!("skipped: hc is not installed");
+            return;
+        };
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let Some(fake_bin) = crate::lsp::testing::fake_bin_dir(&scratch.config) else {
+            eprintln!("skipped: python3 is not installed");
+            return;
+        };
+        let Some(registry) = crate::lsp::testing::fake_registry(&scratch.config) else {
+            return;
+        };
+        let remote_lsp = std::sync::Arc::new(
+            HcRemoteHost::new(host.client.clone())
+                .with_extra_path(fake_bin.to_string_lossy().into_owned()),
+        );
+        registry.set_remote_host(Some(remote_lsp));
+
+        // Remote folder with `.txt` files (served by `fake-ls`) and `.ts` + Prettier + `.editorconfig`.
+        let remote_dir = tempfile::tempdir().unwrap();
+        let remote_root = remote_dir.path().canonicalize().unwrap();
+        std::fs::write(remote_root.join("first.txt"), "alpha - beta\nsecond line\n").unwrap();
+        std::fs::write(remote_root.join("second.txt"), "more\nsee beta\n").unwrap();
+        std::fs::write(remote_root.join("third.txt"), "disk beta\n").unwrap();
+        std::fs::write(
+            remote_root.join(".editorconfig"),
+            "root = true\n[*]\ntrim_trailing_whitespace = true\ninsert_final_newline = true\n",
+        )
+        .unwrap();
+        std::fs::write(remote_root.join(".prettierrc"), "{}\n").unwrap();
+        std::fs::create_dir_all(remote_root.join("node_modules/.bin")).unwrap();
+        let fake_prettier = remote_root.join("node_modules/.bin/prettier");
+        std::fs::write(
+            &fake_prettier,
+            "#!/bin/sh\n\
+             cat | sed 's/const  x = 1;/const x = 1;/g'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_prettier, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(remote_root.join("app.ts"), "const  x = 1;   ").unwrap();
+
+        let remote_str = remote_root.to_string_lossy().into_owned();
+        let machines = host.client.machines().unwrap();
+        let worktree = view.update_in(cx, |app, window, cx| {
+            let worktree = app.core.update(cx, |core, _| {
+                core.host = Some(SessionHost::from_client(host.client.clone()));
+                core.machines = machines;
+                core.lsp = Some(registry.clone());
+                core.host_folders.add(&host.machine, &remote_str).unwrap()
+            });
+            app.select_worktree(&worktree, window, cx);
+            worktree
+        });
+
+        let front_editor = |view: &gpui_kit::Entity<AppView>,
+                            cx: &mut gpui_kit::VisualTestContext|
+         -> Option<gpui_kit::Entity<EditorView>> {
+            view.read_with(cx, |app, cx| {
+                let tab = app.current_pane(cx)?.selected_tab()?;
+                app.core.read(cx).editors.get(&tab.id).cloned()
+            })
+        };
+
+        let open_remote = |view: &gpui_kit::Entity<AppView>,
+                           host_file: &str,
+                           wait_lsp: bool,
+                           cx: &mut gpui_kit::VisualTestContext|
+         -> gpui_kit::Entity<EditorView> {
+            view.update_in(cx, |app, window, cx| app.open_file(host_file, None, None, window, cx));
+            eventually(cx, "remote editor loads", |cx| {
+                front_editor(view, cx).is_some_and(|ed| {
+                    ed.read_with(cx, |ed, cx| {
+                        ed.path().to_string_lossy() == host_file
+                            && ed.text_for_test(cx).is_some()
+                            && (!wait_lsp || ed.server_ready())
+                    })
+                })
+            });
+            front_editor(view, cx).unwrap()
+        };
+
+        // 1. Open two remote `.txt` files; remote `fake-ls` comes up with host file:// URIs.
+        let first_host = format!("{worktree}/first.txt");
+        let second_host = format!("{worktree}/second.txt");
+        let behind = open_remote(&view, &second_host, true, cx);
+        let editor = open_remote(&view, &first_host, true, cx);
+
+        // Find References (Shift+F12) lists both remote files and jumps across tabs.
+        editor.update(cx, |ed, cx| ed.set_cursor(9, cx));
+        cx.simulate_keystrokes("shift-f12");
+        eventually(cx, "remote references are listed", |cx| {
+            !editor.read_with(cx, |ed, cx| ed.picker_labels(cx)).is_empty()
+        });
+        assert_eq!(
+            editor.read_with(cx, |ed, cx| ed.picker_labels(cx)),
+            ["first.txt:1", "second.txt:2"]
+        );
+        cx.simulate_keystrokes("down enter");
+        eventually(cx, "second remote file comes forward", |cx| {
+            front_editor(&view, cx).as_ref() == Some(&behind)
+        });
+        assert_eq!(behind.read_with(cx, |ed, cx| ed.cursor_line(cx)), Some(1));
+
+        // Rename (F2) updates BOTH open remote editors AND unopened remote `third.txt` on disk!
+        let editor = open_remote(&view, &first_host, true, cx);
+        editor.update(cx, |ed, cx| ed.set_cursor(9, cx));
+        cx.simulate_keystrokes("f2");
+        eventually(cx, "rename box opens on host file", |cx| {
+            editor.read_with(cx, |ed, _| ed.asking_new_name())
+        });
+        cx.simulate_input("gamma");
+        cx.simulate_keystrokes("enter");
+        eventually(cx, "remote rename completes", |cx| {
+            editor.read_with(cx, |ed, _| ed.messages()) != (None, None)
+        });
+        assert_eq!(
+            editor.read_with(cx, |ed, _| ed.messages()),
+            (
+                Some(
+                    "Renamed beta to gamma: 3 places in 3 files, 1 of them changed on disk."
+                        .to_owned()
+                ),
+                None
+            )
+        );
+        assert_eq!(editor.read_with(cx, |ed, cx| ed.text(cx)), "alpha - gamma\nsecond line\n");
+        assert_eq!(behind.read_with(cx, |ed, cx| ed.text(cx)), "more\nsee gamma\n");
+        assert!(editor.read_with(cx, |ed, _| ed.is_dirty()));
+        assert!(behind.read_with(cx, |ed, _| ed.is_dirty()));
+        assert_eq!(
+            std::fs::read_to_string(remote_root.join("third.txt")).unwrap(),
+            "disk gamma\n",
+            "unopened remote file updated on host"
+        );
+
+        // Remote LSP Format Selection (Cmd+Alt+Shift+F) and Format Document (Alt+Shift+F).
+        editor.update(cx, |ed, cx| ed.set_selected_range_for_test(14..20, cx));
+        cx.simulate_keystrokes("cmd-alt-shift-f");
+        eventually(cx, "remote selection formatted via LSP", |cx| {
+            editor.read_with(cx, |ed, cx| ed.text(cx)) == "alpha - gamma\nSECOND line\n"
+        });
+        cx.simulate_keystrokes("alt-shift-f");
+        eventually(cx, "remote document formatted via LSP", |cx| {
+            editor.read_with(cx, |ed, cx| ed.text(cx)) == "ALPHA - GAMMA\nSECOND line\n"
+        });
+
+        // 2. External formatter (Prettier) + `.editorconfig` on the SSH host.
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.config = AppConfig {
+                    formatting: Some(FormattingConfig {
+                        format_on_save: Some(true),
+                        timeout_ms: Some(10_000.0),
+                        ..Default::default()
+                    }),
+                    ..core.config.clone()
+                };
+            });
+        });
+        let ts_host = format!("{worktree}/app.ts");
+        let ts_editor = open_remote(&view, &ts_host, false, cx);
+        // Format Document runs remote `node_modules/.bin/prettier`.
+        cx.simulate_keystrokes("alt-shift-f");
+        eventually(cx, "remote prettier formats app.ts", |cx| {
+            ts_editor.read_with(cx, |ed, cx| ed.text(cx)) == "const x = 1;   "
+        });
+        // Save runs remote `.editorconfig` whitespace tidying + remote Prettier and writes to host.
+        ts_editor.update_in(cx, |ed, window, cx| {
+            ed.set_text_for_test("const  x = 1;   ", window, cx);
+            ed.save(window, cx).detach();
+        });
+        eventually(cx, "remote app.ts saved formatted with editorconfig", |cx| {
+            !ts_editor.read_with(cx, |ed, _| ed.is_dirty())
+                && std::fs::read_to_string(remote_root.join("app.ts")).unwrap() == "const x = 1;\n"
+        });
+
+        registry.stop_all_and_wait();
     }
 }

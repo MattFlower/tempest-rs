@@ -316,8 +316,6 @@ impl AppView {
         };
 
         let (open_in_view, open_in_path) = (view.clone(), path.clone());
-        let (scripts_view, scripts_path) = (view.clone(), path.clone());
-        let refresh_view = view.clone();
 
         let right = div()
             .flex()
@@ -348,59 +346,7 @@ impl AppView {
                     ),
                 )
             })
-            .child(
-                // The worktree's scripts, by where they are declared.
-                Button::new("toolbar-scripts")
-                    .ghost()
-                    .xsmall()
-                    .icon(Icon::new(IconName::Play).text_color(theme::green()))
-                    .label("Run")
-                    .dropdown_caret(true)
-                    .dropdown_menu(move |mut menu, _, _| {
-                        let mut source = None;
-                        for script in scripts.iter() {
-                            if source.is_some_and(|last| last != script.source) {
-                                menu = menu.separator();
-                            }
-                            source = Some(script.source);
-                            let (view, path, script) =
-                                (scripts_view.clone(), scripts_path.clone(), script.clone());
-                            menu = menu.item(PopupMenuItem::new(script.name.clone()).on_click(
-                                move |_, window, cx| {
-                                    let (view, path, script) =
-                                        (view.clone(), path.clone(), script.clone());
-                                    window.defer(cx, move |window, cx| {
-                                        let _ = view.update(cx, |this, cx| {
-                                            this.run_script(path, script, window, cx)
-                                        });
-                                    });
-                                },
-                            ));
-                        }
-                        if !scripts.is_empty() {
-                            menu = menu.separator();
-                        }
-                        let (view, repo) = (scripts_view.clone(), repo.clone());
-                        menu.item(PopupMenuItem::new("Manage Scripts…").on_click(
-                            move |_, window, cx| {
-                                let (view, repo) = (view.clone(), repo.clone());
-                                window.defer(cx, move |window, cx| {
-                                    let _ = view.update(cx, |this, cx| {
-                                        if let Some(repo) = repo {
-                                            this.open_manage_scripts(repo, window, cx);
-                                        }
-                                    });
-                                });
-                            },
-                        ))
-                    })
-                    // Build files change: look again whenever the menu opens.
-                    .on_open_change(move |open, _, cx| {
-                        if *open {
-                            let _ = refresh_view.update(cx, |this, cx| this.refresh_scripts(cx));
-                        }
-                    }),
-            )
+            .child(super::run::scripts_button("toolbar-scripts", scripts, &view, &path, repo))
             .child(
                 Button::new("toolbar-session-panel")
                     .ghost()

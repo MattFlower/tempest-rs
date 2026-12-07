@@ -34,8 +34,8 @@ use super::load;
 use super::{
     AppView, Loaded, PendingScrollback, SAVE_DELAY, SCROLLBACK_LINES, SCROLLBACK_SAVE_INTERVAL,
     SIDEBAR_REFRESH, SessionWrite, agents, browser, connect_session_host, diff_comments, files,
-    hosts, layout, new_worktree_tree, pr_watch, run, running_matches_worktree, tree_without_tab,
-    updates, without_pr_review_tabs,
+    hosts, is_run_terminal, layout, new_worktree_tree, pr_watch, run, running_matches_worktree,
+    tree_without_tab, updates, without_pr_review_tabs,
 };
 use crate::editor_view::EditorView;
 use crate::lsp::LspNotice;
@@ -289,6 +289,7 @@ pub(crate) struct AppCore {
     pub(super) closed_terminals: Vec<String>,
     pub(super) progress: HashMap<String, (ProgressState, u8)>,
     pub(super) lsp: Option<tempest_lsp::registry::Registry>,
+    pub(super) lsp_remote_host: Option<Arc<tempest_lsp::remote::HcRemoteHost>>,
     pub(super) lsp_states: BTreeMap<String, tempest_lsp::registry::ServerState>,
     pub(super) lsp_memory: HashMap<String, String>,
     pub(super) lsp_memory_sampler: Option<Task<()>>,
@@ -492,6 +493,15 @@ pub(crate) struct AppCore {
     pub(super) panel_prs: HashMap<String, Vec<String>>,
     pub(super) pr_viewer: Option<String>,
     pub(super) file_trees: HashMap<String, files::FileTree>,
+    /// Active Find & Replace (or Undo) operations across all windows so two
+    /// windows can never run overlapping replaces on the same worktree or files.
+    pub(super) active_replaces: HashMap<u64, super::find::ActiveReplaceLock>,
+    pub(super) next_replace_lock_id: u64,
+    /// Latest undoable replace batch per worktree (combining on-disk backup id
+    /// with any in-memory dirty-buffer edits applied in the same batch).
+    pub(super) replace_undos: HashMap<String, Arc<super::find::ReplaceUndoRecord>>,
+    #[cfg(test)]
+    pub(super) replace_test_gate: Option<super::find::ReplaceTestGate>,
     /// Transient process-wide notice banner (shown in open windows until dismissed).
     pub(super) notice: Option<String>,
     /// Open Tempest windows, in creation order.
@@ -647,6 +657,7 @@ impl AppCore {
             closed_terminals: Vec::new(),
             progress: HashMap::new(),
             lsp: None,
+            lsp_remote_host: None,
             lsp_states: BTreeMap::new(),
             lsp_memory: HashMap::new(),
             lsp_memory_sampler: None,
@@ -795,6 +806,11 @@ impl AppCore {
             panel_prs: HashMap::new(),
             pr_viewer: None,
             file_trees: HashMap::new(),
+            active_replaces: HashMap::new(),
+            next_replace_lock_id: 0,
+            replace_undos: HashMap::new(),
+            #[cfg(test)]
+            replace_test_gate: None,
             notice: None,
             windows: Vec::new(),
             pending_detached_trees: HashMap::new(),
@@ -2290,6 +2306,12 @@ impl AppCore {
             }
             (Some(_), Some(mut running)) => {
                 running.retain(|_, terminal| SessionHost::valid_remote_ownership(terminal));
+                // A script left running on a host by an earlier run of the
+                // app (one that could not reach the machine as it quit)
+                // belongs to no tab: it is never adopted, and is ended
+                // (now, or when its machine connects).
+                running.retain(|_, terminal| !is_run_terminal(terminal));
+                self.end_left_runs(cx);
                 self.hosted_snapshot_ready = true;
                 self.apply_hosted_snapshot(running.values().cloned().collect(), cx);
                 self.running = running;
@@ -2558,8 +2580,15 @@ impl AppCore {
             let swap = this.update_swap_on_quit();
             let stop_forwards = this.take_port_forwards_for_quit();
             this.shutdown_pr_monitors();
+            // Scripts belong to the app, on a host as here: they end with it.
+            let host_runs = this.host.clone().map(|host| (host, this.host_runs(None)));
             cx.background_executor().spawn(async move {
                 let forwards_thread = std::thread::spawn(stop_forwards);
+                // One whose machine is out of reach is ended when this app
+                // next finds it connected.
+                if let Some((host, runs)) = host_runs {
+                    let _ = run::end_runs(&host, &runs);
+                }
                 if let Some(swap) = swap {
                     let log = tempest_core::update::swap_log();
                     let started = log
@@ -3028,6 +3057,10 @@ impl AppCore {
                 let _ = this.update(cx, |this, cx| {
                     let client = host.client().clone();
                     this.host = Some(host);
+                    this.sync_lsp_remote_host();
+                    if let Some(lsp) = this.lsp.clone() {
+                        std::thread::spawn(move || lsp.restart_errored_remote());
+                    }
                     this.reconnecting = false;
                     for editor in this.editors.values() {
                         editor.read(cx).rebind_host(client.clone());
@@ -3076,8 +3109,13 @@ impl AppCore {
         }
         let known: HashSet<String> =
             self.worktrees.values().flatten().map(|worktree| worktree.path.clone()).collect();
-        let gone: Vec<String> =
-            self.run_panes.keys().filter(|path| !known.contains(*path)).cloned().collect();
+        // A folder on a host is not among them: it goes with the folder.
+        let gone: Vec<String> = self
+            .run_panes
+            .keys()
+            .filter(|path| !tempest_core::hosts::is_host_path(path) && !known.contains(*path))
+            .cloned()
+            .collect();
         for path in gone {
             self.forget_run_pane(&path, cx);
         }
@@ -3133,6 +3171,26 @@ impl AppCore {
         }
     }
 
+    /// Attach or rebind the `herdr-core` remote host backend on `self.lsp`.
+    pub(super) fn sync_lsp_remote_host(&mut self) {
+        let Some(host) = &self.host else {
+            return;
+        };
+        let client = host.client().clone();
+        if let Some(remote) = &self.lsp_remote_host {
+            remote.rebind_client(client);
+            if let Some(lsp) = &self.lsp {
+                lsp.set_remote_host(Some(remote.clone()));
+            }
+        } else {
+            let remote = Arc::new(tempest_lsp::remote::HcRemoteHost::new(client));
+            if let Some(lsp) = &self.lsp {
+                lsp.set_remote_host(Some(remote.clone()));
+            }
+            self.lsp_remote_host = Some(remote);
+        }
+    }
+
     pub(super) fn start_lsp(&mut self, cx: &mut Context<Self>) {
         let (notices, mut heard) = futures::channel::mpsc::unbounded();
         let search_path = PathResolver::default().search_path().to_owned();
@@ -3140,12 +3198,14 @@ impl AppCore {
             self.paths.root().join("lsp"),
             search_path.clone(),
         );
-        self.lsp = Some(tempest_lsp::registry::Registry::new(
+        let registry = tempest_lsp::registry::Registry::new(
             tempest_lsp::recipes::RECIPES,
             installer,
             search_path,
             Box::new(crate::lsp::Notices(notices)),
-        ));
+        );
+        self.lsp = Some(registry);
+        self.sync_lsp_remote_host();
         cx.spawn(async move |this, cx| {
             use futures::StreamExt;
             while let Some(notice) = heard.next().await {
@@ -3219,12 +3279,8 @@ impl AppCore {
                     cx.background_executor()
                         .spawn(async move {
                             perf_trace.measure_sync("lsp.memorySample", None, || {
-                                let live: Vec<_> = registry
-                                    .live_pids()
-                                    .into_iter()
-                                    .filter(|(id, _)| wanted.contains(id))
-                                    .collect();
-                                memory::sample_pids(&live)
+                                registry
+                                    .sample_memory_matching(&wanted)
                                     .into_iter()
                                     .map(|sample| {
                                         (sample.server_id, memory::format_rss(sample.rss_bytes))

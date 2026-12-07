@@ -30,6 +30,100 @@ use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use parking_lot::Mutex;
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, SlavePty, native_pty_system};
 
+/// A scratch terminal that a terminal's stream heard from herdr-core is
+/// played into, piece by piece, to be written back out as text with escape
+/// sequences the way tempest2 serializes its xterm: the normal screen with
+/// its history, then, when a program has the alternate screen up, a switch
+/// to it and its contents, then the modes that are on.
+pub struct Replay {
+    term: Term<alacritty_terminal::event::VoidListener>,
+    processor: Processor,
+    /// Whether the paint's first screen clear has been seen.
+    cleared: bool,
+}
+
+impl Replay {
+    /// A terminal of `size` that keeps `history` lines of scrollback.
+    pub fn new(size: TermSize, history: usize) -> Self {
+        let config = Config { scrolling_history: history, ..Config::default() };
+        Replay {
+            term: Term::new(config, &size, alacritty_terminal::event::VoidListener),
+            processor: Processor::new(),
+            cleared: false,
+        }
+    }
+
+    pub fn feed(&mut self, bytes: &[u8]) {
+        let mut rest = bytes;
+        if !self.cleared {
+            self.cleared = true;
+            // The paint clears the screen before it draws. In a fresh
+            // terminal that pushes a blank row into the history, which the
+            // terminal being read never had: drop it.
+            const CLEAR: &[u8] = b"\x1b[2J";
+            if let Some(at) = rest.windows(CLEAR.len()).position(|window| window == CLEAR) {
+                let (head, tail) = rest.split_at(at + CLEAR.len());
+                self.processor.advance(&mut self.term, head);
+                self.term.grid_mut().clear_history();
+                rest = tail;
+            }
+        }
+        self.processor.advance(&mut self.term, rest);
+    }
+
+    /// The last `max_lines` lines of the normal screen and its history,
+    /// then the alternate screen if it is up, then the modes.
+    pub fn finish(mut self, max_lines: usize) -> String {
+        // An update a program began and has not ended yet is shown, as it
+        // would be once a real terminal gave up waiting for its end.
+        self.processor.stop_sync(&mut self.term);
+        let mode = *self.term.mode();
+        let mut out = String::new();
+        if mode.contains(TermMode::ALT_SCREEN) {
+            let rows = self.term.screen_lines();
+            let alternate = serialize::serialize_lines(&self.term, rows, true);
+            self.term.swap_alt();
+            out.push_str(&serialize::serialize_lines(&self.term, max_lines, true));
+            out.push_str("\x1b[?1049h\x1b[H");
+            out.push_str(&alternate);
+        } else {
+            out.push_str(&serialize::serialize_lines(&self.term, max_lines, true));
+        }
+        let modes = [
+            (TermMode::APP_CURSOR, "\x1b[?1h"),
+            (TermMode::APP_KEYPAD, "\x1b[?66h"),
+            (TermMode::BRACKETED_PASTE, "\x1b[?2004h"),
+            (TermMode::INSERT, "\x1b[4h"),
+            (TermMode::ORIGIN, "\x1b[?6h"),
+            (TermMode::FOCUS_IN_OUT, "\x1b[?1004h"),
+        ];
+        for (flag, sequence) in modes {
+            if mode.contains(flag) {
+                out.push_str(sequence);
+            }
+        }
+        if !mode.contains(TermMode::LINE_WRAP) {
+            out.push_str("\x1b[?7l");
+        }
+        if mode.contains(TermMode::MOUSE_MOTION) {
+            out.push_str("\x1b[?1003h");
+        } else if mode.contains(TermMode::MOUSE_DRAG) {
+            out.push_str("\x1b[?1002h");
+        } else if mode.contains(TermMode::MOUSE_REPORT_CLICK) {
+            out.push_str("\x1b[?1000h");
+        }
+        out
+    }
+}
+
+/// Play `bytes` into a [`Replay`] of `size` keeping `history` lines, and
+/// write out its last `max_lines` lines.
+pub fn replay(bytes: &[u8], size: TermSize, history: usize, max_lines: usize) -> String {
+    let mut replay = Replay::new(size, history);
+    replay.feed(bytes);
+    replay.finish(max_lines)
+}
+
 /// Grid size in cells, with the cell size in pixels for programs that ask.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TermSize {
@@ -1461,6 +1555,46 @@ pub struct Snapshot {
 mod tests {
     use super::*;
     use futures::StreamExt;
+
+    /// What herdr-core sends first on a watch-only stream: cursor moves and
+    /// mode resets around the screen, colours as indexed ones. The replay
+    /// keeps the colours, as the named ones they show as, drops the rest,
+    /// and counts lines from the bottom.
+    #[test]
+    fn replay_keeps_colours_and_takes_the_last_lines() {
+        let paint = "\x1b[?2026l\x1b[H\x1b[2J\x1b[38;5;1mred 1\x1b[0m plain\r\n\
+                     \x1b[1;32mbold 2\x1b[0m\r\nthree\x1b[3;1H\x1b[0m";
+        let text = replay(paint.as_bytes(), TermSize::new(20, 5), 100, 100);
+        assert_eq!(text, "\x1b[0;31mred 1\x1b[0m plain\r\n\x1b[0;1;32mbold 2\x1b[0m\r\nthree");
+        let last = replay(paint.as_bytes(), TermSize::new(20, 5), 100, 1);
+        assert_eq!(last, "three");
+    }
+
+    /// Blank lines the terminal really had above its output stay; only the
+    /// row the paint's own clear pushes into the history goes.
+    #[test]
+    fn replay_keeps_blank_history_but_not_the_clear() {
+        let paint = "\x1b[H\x1b[2J\r\n\r\nA\r\nB\r\nC";
+        assert_eq!(replay(paint.as_bytes(), TermSize::new(10, 3), 100, 10), "\r\n\r\nA\r\nB\r\nC");
+    }
+
+    /// A program on the alternate screen: the normal screen first, then the
+    /// switch, as xterm's serializer writes it; and the modes that are on.
+    #[test]
+    fn replay_writes_the_alternate_screen_after_the_normal_one() {
+        let paint = "\x1b[H\x1b[2Jshell\r\n\x1b[?1049h\x1b[H\x1b[2Jmenu\x1b[?2004h";
+        assert_eq!(
+            replay(paint.as_bytes(), TermSize::new(10, 3), 100, 10),
+            "shell\x1b[?1049h\x1b[Hmenu\x1b[?2004h"
+        );
+    }
+
+    /// An update begun and not ended is shown rather than lost.
+    #[test]
+    fn replay_shows_an_unfinished_synchronized_update() {
+        let paint = "\x1b[H\x1b[2Jbefore\x1b[?2026h\r\nduring";
+        assert_eq!(replay(paint.as_bytes(), TermSize::new(10, 3), 100, 10), "before\r\nduring");
+    }
 
     /// A program that prints and ends at once keeps what it printed for a
     /// reader that is slow to start: macOS throws unread output away about

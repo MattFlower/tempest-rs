@@ -155,6 +155,7 @@ pub(crate) const AVAILABLE_COMMANDS: &[&str] = &[
     "open-settings",
     "run-pane.toggle",
     "find-in-files",
+    "replace-in-files",
     "vcs-view",
     "vcs.refresh",
     "vcs.add-comment",
@@ -410,6 +411,12 @@ fn session_root(session: &SessionStateStore) -> PathBuf {
 /// its `worktree` label matches, remote terminals are bound to the exact SSH
 /// machine named in their core address, and local terminals never match host
 /// paths (nor remote terminals local paths).
+/// Whether a hosted terminal runs a script of a Run pane (on another
+/// machine): it is never a pane's tab.
+fn is_run_terminal(terminal: &HcTerminal) -> bool {
+    terminal.labels.get(tempest_hc::labels::KIND).map(String::as_str) == Some(run::RUN_KIND)
+}
+
 fn running_matches_worktree(terminal: &HcTerminal, worktree_path: &str) -> bool {
     if !SessionHost::valid_remote_ownership(terminal) {
         return false;
@@ -476,6 +483,7 @@ pub struct AppView {
     refocus: bool,
     /// Find in Files, when it is open.
     find: Option<find::FindPanel>,
+    find_searches: find::FindSearches,
     /// The worktrees showing their VCS view in place of their panes.
     vcs_mode: HashSet<String>,
     git_views: HashMap<String, Entity<crate::vcs_view::GitView>>,
@@ -722,6 +730,7 @@ impl AppView {
             notice: None,
             refocus,
             find: None,
+            find_searches: Default::default(),
             vcs_mode: HashSet::new(),
             git_views: HashMap::new(),
             jj_views: HashMap::new(),
@@ -1264,10 +1273,9 @@ impl AppView {
             core.schedule_save(cx);
         });
         self.save_layout(cx);
-        // The file tree follows the worktree. Find in Files is still local-only.
-        if tempest_core::hosts::is_host_path(path) {
-            self.find = None;
-        }
+        // Close Find/Replace on worktree switches so old worktree targets can
+        // never be replaced under the newly selected worktree.
+        self.close_find_panel();
         if self.sidebar_mode == SidebarMode::Files {
             self.show_files(cx);
         }
@@ -1951,6 +1959,7 @@ impl AppView {
             }
             "run-pane.toggle" => self.toggle_run_pane(cx),
             "find-in-files" => self.toggle_find(window, cx),
+            "replace-in-files" => self.toggle_replace(window, cx),
             "vcs-view" if self.selected.is_none() => {}
             // Out of PR Review or the Worktree Manager into a VCS view
             // it was hiding: that is the view asked for, so it stays.
@@ -2878,6 +2887,29 @@ impl AppView {
         page.into_any_element()
     }
 
+    /// Repository settings applying to `worktree_path`: for local worktrees
+    /// its own repository, and for a host worktree belonging to a linked
+    /// `HostRepo`, the linked local repository's settings.
+    fn repo_settings_for_worktree(
+        core: &AppCore,
+        worktree_path: &str,
+    ) -> Option<tempest_core::config::RepoSettings> {
+        if tempest_core::hosts::is_host_path(worktree_path) {
+            let folder = core.host_folders.find(worktree_path)?;
+            let repo_path = folder.repo.as_deref()?;
+            let host_repo = core
+                .host_folders
+                .repos
+                .iter()
+                .find(|r| r.machine == folder.machine && r.path == repo_path)?;
+            let local_repo = host_repo.local_repo.as_deref()?;
+            return Some(core.repo_settings.get(local_repo).cloned().unwrap_or_default());
+        }
+        core.worktrees.values().flatten().find(|worktree| worktree.path == worktree_path).map(
+            |worktree| core.repo_settings.get(&worktree.repo_path).cloned().unwrap_or_default(),
+        )
+    }
+
     /// How an editor in the current worktree reaches language servers:
     /// nothing if they are switched off, globally or for the repository.
     fn lsp_context(&self, cx: &App) -> Option<LspContext> {
@@ -2886,11 +2918,13 @@ impl AppView {
         if core.config.lsp_disabled == Some(true) {
             return None;
         }
-        let worktree =
+        if tempest_core::hosts::is_host_path(&worktree_path) {
+            core.host.as_ref()?;
+            core.host_folders.find(&worktree_path)?;
+        } else {
             core.worktrees.values().flatten().find(|worktree| worktree.path == worktree_path)?;
-        let disabled = core
-            .repo_settings
-            .get(&worktree.repo_path)
+        }
+        let disabled = Self::repo_settings_for_worktree(core, &worktree_path)
             .is_some_and(|settings| settings.disable_lsp == Some(true));
         if disabled {
             return None;
@@ -2985,10 +3019,7 @@ impl AppView {
     fn format_settings(&self, cx: &App) -> Option<FormatSettings> {
         let worktree_path = self.selected.clone()?;
         let core = self.core.read(cx);
-        let repo =
-            core.worktrees.values().flatten().find(|worktree| worktree.path == worktree_path).map(
-                |worktree| core.repo_settings.get(&worktree.repo_path).cloned().unwrap_or_default(),
-            );
+        let repo = Self::repo_settings_for_worktree(core, &worktree_path);
         Some(FormatSettings { config: core.config.clone(), repo, worktree_path })
     }
 
@@ -3064,6 +3095,7 @@ impl AppView {
                 tempest_core::hosts::parse_host_path(&path)
             {
                 let (machine, remote_path) = (machine.to_owned(), remote_path.to_owned());
+                let lsp = self.lsp_context(cx);
                 match host {
                     Some(host) => {
                         let host_fs = crate::host_fs::HostFs::new(host.client().clone(), machine);
@@ -3074,6 +3106,7 @@ impl AppView {
                                 remote_path,
                                 line,
                                 view_state,
+                                lsp,
                                 format,
                                 window,
                                 cx,

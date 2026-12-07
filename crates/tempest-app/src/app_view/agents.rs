@@ -1280,6 +1280,14 @@ impl AppCore {
         terminal: HcTerminal,
         cx: &mut Context<Self>,
     ) {
+        // A script's terminal belongs to its Run pane tab; one no tab has
+        // is ended.
+        if super::is_run_terminal(&terminal) {
+            if let Some(left) = self.left_run(&terminal) {
+                self.end_host_runs(vec![left], cx).detach();
+            }
+            return;
+        }
         if self.locate_terminal_anywhere(terminal_id).is_some() {
             return;
         }

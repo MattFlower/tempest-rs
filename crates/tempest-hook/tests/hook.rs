@@ -276,3 +276,354 @@ fn hooks_on_a_remote_machine_forward_status_turns_and_session_labels() {
         .unwrap();
     assert_eq!(client.get(&address).unwrap().labels["tempest.seen"], now.turn.to_string());
 }
+
+#[test]
+fn antigravity_stays_working_while_subprocesses_and_subagents_run() {
+    let Some(scratch) = Scratch::start() else {
+        eprintln!("skipped: hc is not installed");
+        return;
+    };
+    let client = &scratch.client;
+    let main_session = json!({
+        "conversationId": "main-conv-1",
+        "transcriptPath": "/tmp/main-1.jsonl",
+        "hookEventName": "SessionStart"
+    });
+    let main_prompt = json!({
+        "conversationId": "main-conv-1",
+        "transcriptPath": "/tmp/main-1.jsonl",
+        "hookEventName": "PreInvocation"
+    });
+    let main_stop_busy_explicit = json!({
+        "conversationId": "main-conv-1",
+        "transcriptPath": "/tmp/main-1.jsonl",
+        "hookEventName": "Stop",
+        "terminationReason": "NO_TOOL_CALL",
+        "fullyIdle": false
+    });
+    let main_stop_busy_omitted = json!({
+        "conversationId": "main-conv-1",
+        "transcriptPath": "/tmp/main-1.jsonl",
+        "hookEventName": "Stop",
+        "terminationReason": "NO_TOOL_CALL"
+    });
+    let sub_start = json!({
+        "conversationId": "sub-conv-1",
+        "transcriptPath": "/tmp/sub-1.jsonl",
+        "hookEventName": "SessionStart"
+    });
+    let sub_stop = json!({
+        "conversationId": "sub-conv-1",
+        "transcriptPath": "/tmp/sub-1.jsonl",
+        "hookEventName": "Stop",
+        "terminationReason": "NO_TOOL_CALL",
+        "fullyIdle": true
+    });
+    let main_stop_done = json!({
+        "conversationId": "main-conv-1",
+        "transcriptPath": "/tmp/main-1.jsonl",
+        "hookEventName": "Stop",
+        "terminationReason": "NO_TOOL_CALL",
+        "fullyIdle": true
+    });
+    let new_main_start = json!({
+        "conversationId": "main-conv-2",
+        "transcriptPath": "/tmp/main-2.jsonl",
+        "hookEventName": "SessionStart"
+    });
+
+    let hook = |event: &str, payload: &serde_json::Value| {
+        format!("printf '%s' '{payload}' | {HOOK} {event} antigravity > /dev/null")
+    };
+    let script = format!(
+        "read a; {}; read a; {}; read a; {}; read a; {}; read a; {}; read a; {}; read a; {}; read a; {}; read a; {}; sleep 30",
+        hook("session_start", &main_session),
+        hook("user_prompt", &main_prompt),
+        hook("stop", &main_stop_busy_explicit),
+        hook("stop", &main_stop_busy_omitted),
+        hook("session_start", &sub_start),
+        hook("stop", &sub_stop),
+        hook("user_prompt", &main_prompt),
+        hook("stop", &main_stop_done),
+        hook("session_start", &new_main_start),
+    );
+    let terminal = client
+        .run(RunParams {
+            argv: vec!["/bin/sh".into(), "-c".into(), script],
+            cwd: Some("/tmp".into()),
+            labels: BTreeMap::new(),
+            ..Default::default()
+        })
+        .unwrap();
+    let address = terminal.address.as_str();
+    let press =
+        || client.call("terminal.keys", json!({ "terminal": address, "keys": ["enter"] })).unwrap();
+    let state = |t: &HcTerminal| t.status.as_ref().map(|s| s.state.clone());
+    let msg = |t: &HcTerminal| t.status.as_ref().map(|s| s.msg.clone());
+
+    // 1. Main session starts -> idle, session label recorded.
+    press();
+    let started = wait_until(client, address, "idle + main session", |t| {
+        state(t).as_deref() == Some("idle")
+            && t.labels.get("tempest.session").map(String::as_str) == Some("main-conv-1")
+    });
+    assert_eq!(started.turn, 0);
+
+    // 2. Main session begins working.
+    press();
+    wait_until(client, address, "working", |t| {
+        state(t).as_deref() == Some("working") && msg(t).as_deref() == Some("user_prompt")
+    });
+
+    // 3. Main session yields while background subprocesses run (explicit fullyIdle: false).
+    press();
+    let bg_explicit = wait_until(client, address, "background_tasks status", |t| {
+        state(t).as_deref() == Some("working") && msg(t).as_deref() == Some("background_tasks")
+    });
+    assert_eq!(bg_explicit.turn, 0, "yielding for background tasks must not finish a turn");
+
+    // 4. Main session yields with protojson-omitted fullyIdle.
+    press();
+    // 5. Subagent starts while main session is working -> must be ignored.
+    press();
+    // 6. Subagent finishes with fullyIdle: true while main session is still working -> must be ignored.
+    press();
+    // 7. Main session wakes back up -> msg returns to user_prompt, proving steps 4-6 ran.
+    press();
+    let resumed = wait_until(client, address, "main resumed after subagent", |t| {
+        state(t).as_deref() == Some("working") && msg(t).as_deref() == Some("user_prompt")
+    });
+    assert_eq!(resumed.turn, 0, "subagent start/stop must not leave working or increment turn");
+    assert_eq!(
+        resumed.labels.get("tempest.session").map(String::as_str),
+        Some("main-conv-1"),
+        "subagent hooks must not overwrite the main session id"
+    );
+    assert_eq!(
+        resumed.labels.get("tempest.transcript").map(String::as_str),
+        Some("/tmp/main-1.jsonl"),
+    );
+
+    // 8. Main session finishes with fullyIdle: true -> now done and turn == 1.
+    press();
+    let done = wait_until(client, address, "done", |t| state(t).as_deref() == Some("done"));
+    assert_eq!(done.turn, 1);
+    assert_eq!(done.labels.get("tempest.session").map(String::as_str), Some("main-conv-1"));
+
+    // 9. After the turn is done, `/new` starts a fresh main conversation -> accepted.
+    press();
+    let switched = wait_until(client, address, "new main session", |t| {
+        state(t).as_deref() == Some("idle")
+            && t.labels.get("tempest.session").map(String::as_str) == Some("main-conv-2")
+    });
+    assert_eq!(
+        switched.labels.get("tempest.transcript").map(String::as_str),
+        Some("/tmp/main-2.jsonl")
+    );
+}
+
+/// Runs the real `tempest-hook` binary against an in-process fake herdr-core
+/// Unix socket (with no controlling `/dev/tty`, exercising the label fallback
+/// path and `terminal.get` RPC without requiring `hc` to be installed).
+#[test]
+fn antigravity_label_fallback_keeps_working_while_subprocesses_run() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+    use std::sync::{Arc, Mutex};
+
+    unsafe extern "C" {
+        fn setsid() -> std::ffi::c_int;
+    }
+
+    let dir = tempfile::Builder::new().prefix("th-sock").tempdir_in("/tmp").unwrap();
+    let socket_path = dir.path().join("hc.sock");
+    let listener = UnixListener::bind(&socket_path).unwrap();
+    listener.set_nonblocking(true).unwrap();
+
+    let labels = Arc::new(Mutex::new(BTreeMap::<String, String>::new()));
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let server_labels = Arc::clone(&labels);
+    let server_stop = Arc::clone(&stop);
+
+    let server = std::thread::spawn(move || {
+        while !server_stop.load(std::sync::atomic::Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let mut line = String::new();
+                    if BufReader::new(&stream).read_line(&mut line).is_ok()
+                        && let Ok(req) = serde_json::from_str::<serde_json::Value>(&line)
+                    {
+                        let id = req["id"].clone();
+                        let reply = match req["method"].as_str() {
+                            Some("terminal.get") => {
+                                let current = server_labels.lock().unwrap().clone();
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "address": "t1",
+                                        "state": "live",
+                                        "labels": current
+                                    }
+                                })
+                            }
+                            Some("terminal.label") => {
+                                if let Some(map) = req["params"]["labels"].as_object() {
+                                    let mut guard = server_labels.lock().unwrap();
+                                    for (k, v) in map {
+                                        if let Some(s) = v.as_str() {
+                                            guard.insert(k.clone(), s.to_owned());
+                                        }
+                                    }
+                                }
+                                json!({ "jsonrpc": "2.0", "id": id, "result": {} })
+                            }
+                            _ => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                        };
+                        let _ = stream.write_all(format!("{reply}\n").as_bytes());
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let invoke = |event: &str, payload: serde_json::Value| {
+        let mut cmd = Command::new(HOOK);
+        cmd.args([event, "antigravity"])
+            .env("HC_TERMINAL_SOCKET", &socket_path)
+            .env("HC_TERMINAL_ID", "t1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        // Detach from any controlling tty so the hook uses the label fallback.
+        // SAFETY: `setsid` is async-signal-safe.
+        unsafe {
+            cmd.pre_exec(|| {
+                let _ = setsid();
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn().unwrap();
+        child.stdin.take().unwrap().write_all(payload.to_string().as_bytes()).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"{}\n");
+    };
+
+    // 1. Main session starts -> idle, session recorded.
+    invoke(
+        "session_start",
+        json!({
+            "conversationId": "main-1",
+            "transcriptPath": "/tmp/main-1.jsonl",
+            "hookEventName": "SessionStart"
+        }),
+    );
+    {
+        let map = labels.lock().unwrap();
+        assert_eq!(map.get("tempest.status").map(String::as_str), Some("idle"), "labels={map:?}");
+        assert_eq!(
+            map.get("tempest.session").map(String::as_str),
+            Some("main-1"),
+            "labels={map:?}"
+        );
+    }
+
+    // 2. Main session begins working.
+    invoke("user_prompt", json!({ "conversationId": "main-1", "hookEventName": "PreInvocation" }));
+    assert_eq!(labels.lock().unwrap().get("tempest.status").map(String::as_str), Some("working"));
+
+    // 3. Main session stops with fullyIdle: false -> stays working.
+    invoke(
+        "stop",
+        json!({
+            "conversationId": "main-1",
+            "hookEventName": "Stop",
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": false
+        }),
+    );
+    {
+        let map = labels.lock().unwrap();
+        assert_eq!(map.get("tempest.status").map(String::as_str), Some("working"));
+        assert_eq!(map.get("tempest.status-event").map(String::as_str), Some("background_tasks"));
+    }
+
+    // 4. Main session stops with protojson-omitted fullyIdle -> stays working.
+    invoke(
+        "stop",
+        json!({
+            "conversationId": "main-1",
+            "hookEventName": "Stop",
+            "terminationReason": "NO_TOOL_CALL"
+        }),
+    );
+    assert_eq!(labels.lock().unwrap().get("tempest.status").map(String::as_str), Some("working"));
+
+    // 5. Subagent starts and stops (even with fullyIdle: true) -> completely ignored.
+    invoke(
+        "session_start",
+        json!({
+            "conversationId": "sub-1",
+            "transcriptPath": "/tmp/sub-1.jsonl",
+            "hookEventName": "SessionStart"
+        }),
+    );
+    invoke(
+        "stop",
+        json!({
+            "conversationId": "sub-1",
+            "transcriptPath": "/tmp/sub-1.jsonl",
+            "hookEventName": "Stop",
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": true
+        }),
+    );
+    {
+        let map = labels.lock().unwrap();
+        assert_eq!(map.get("tempest.status").map(String::as_str), Some("working"));
+        assert_eq!(map.get("tempest.session").map(String::as_str), Some("main-1"));
+        assert_eq!(map.get("tempest.transcript").map(String::as_str), Some("/tmp/main-1.jsonl"));
+    }
+
+    // 6. Main session finishes with fullyIdle: true -> now done.
+    invoke(
+        "stop",
+        json!({
+            "conversationId": "main-1",
+            "hookEventName": "Stop",
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": true
+        }),
+    );
+    {
+        let map = labels.lock().unwrap();
+        assert_eq!(map.get("tempest.status").map(String::as_str), Some("done"));
+        assert_eq!(map.get("tempest.status-event").map(String::as_str), Some("stop"));
+    }
+
+    // 7. After done, `/new` switches to a fresh conversation -> accepted.
+    invoke(
+        "session_start",
+        json!({
+            "conversationId": "main-2",
+            "transcriptPath": "/tmp/main-2.jsonl",
+            "hookEventName": "SessionStart"
+        }),
+    );
+    {
+        let map = labels.lock().unwrap();
+        assert_eq!(map.get("tempest.status").map(String::as_str), Some("idle"));
+        assert_eq!(map.get("tempest.session").map(String::as_str), Some("main-2"));
+        assert_eq!(map.get("tempest.transcript").map(String::as_str), Some("/tmp/main-2.jsonl"));
+    }
+
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    server.join().unwrap();
+}

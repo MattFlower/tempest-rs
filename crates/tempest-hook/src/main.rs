@@ -13,7 +13,10 @@ use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use tempest_hook::{carries_details, labels_for, osc_7501, report_for};
+use tempest_hook::{
+    TerminalSnapshot, carries_details, is_foreign_antigravity_conversation, labels_for, osc_7501,
+    payload_is_explicit_subagent, payload_session_id, report_for_event, terminal_snapshot_from_rpc,
+};
 
 const IO_TIMEOUT: Duration = Duration::from_millis(500);
 
@@ -27,6 +30,16 @@ fn core_call(socket: &str, method: &str, params: Value) -> Option<Value> {
     let mut line = String::new();
     BufReader::new(stream).read_line(&mut line).ok()?;
     serde_json::from_str(&line).ok()
+}
+
+fn terminal_snapshot() -> Option<TerminalSnapshot> {
+    let (Ok(socket), Ok(terminal)) =
+        (std::env::var("HC_TERMINAL_SOCKET"), std::env::var("HC_TERMINAL_ID"))
+    else {
+        return None;
+    };
+    let response = core_call(&socket, "terminal.get", json!({ "terminal": terminal }))?;
+    terminal_snapshot_from_rpc(&response)
 }
 
 fn set_labels(labels: Vec<(&'static str, String)>) {
@@ -65,8 +78,21 @@ fn run() -> Option<()> {
     let _ = std::io::stdin().take(256 * 1024).read_to_string(&mut input);
     let payload: Value = serde_json::from_str(&input).unwrap_or(Value::Null);
 
-    if let Some(report) = report_for(&event_type) {
-        let sequence = osc_7501(&report, &agent, &event_type);
+    if agent == "antigravity" {
+        let snapshot =
+            if !payload_is_explicit_subagent(&payload) && payload_session_id(&payload).is_some() {
+                terminal_snapshot()
+            } else {
+                None
+            };
+        if is_foreign_antigravity_conversation(&agent, &payload, snapshot.as_ref()) {
+            return Some(());
+        }
+    }
+
+    let mut pending_labels = Vec::new();
+    if let Some((report, msg_event)) = report_for_event(&event_type, &agent, &payload) {
+        let sequence = osc_7501(&report, &agent, msg_event);
         let written = std::fs::OpenOptions::new()
             .write(true)
             .open("/dev/tty")
@@ -81,16 +107,17 @@ fn run() -> Option<()> {
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |since| since.as_millis());
-            set_labels(vec![
+            pending_labels.extend([
                 ("tempest.status", status),
                 ("tempest.status-at", now.to_string()),
-                ("tempest.status-event", event_type.clone()),
+                ("tempest.status-event", msg_event.to_owned()),
             ]);
         }
     }
     if carries_details(&event_type) {
-        set_labels(labels_for(&payload));
+        pending_labels.extend(labels_for(&payload));
     }
+    set_labels(pending_labels);
     Some(())
 }
 

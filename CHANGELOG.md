@@ -19,6 +19,8 @@ here. `PORTING.md` has the full account of what was carried over and how.
 
 ### Fixed
 
+- Antigravity tabs now stay marked as working while background tasks, workflows, or subagents are still running after the main session yields to wait for them, and child subagent hook events no longer overwrite the main session or prematurely mark the tab done. Before, an Antigravity tab could switch to done and trigger completion notifications while its subprocesses were still working.
+
 ### Changed
 
 - The **Environment** and **Context** sections in the Session panel now start collapsed, and **Context** shows only the percentage of context in use beside its heading until expanded.

@@ -710,11 +710,16 @@ Found by experiment with hc 0.1.22, and pinned by tests in
 Add a Folder (`open_add_host_folder`) fills in the host's `$HOME` and lists,
 under the field, the folders of the folder typed so far
 (`app_view/host_folder_picker.rs`): `hosts::folder_query` splits the field
-at its last `/`, and only a change of that folder asks the machine again
-(`LIST_FOLDERS_SCRIPT` over `exec_argv`; a reply for a folder no longer
-typed is dropped). `matching_folders` filters by what follows the `/`, and
-Tab in the field runs `complete_folder` (`dialog_key` asks it before the
-modal's Tab trap). Adding still checks `test -d` on submit.
+at its last `/`, and only a change of that folder (or a listing that
+failed) asks the machine again (`LIST_FOLDERS_SCRIPT` over `exec_argv`).
+Each listing gets a number from one counter for every dialog, and a reply
+is shown only if it is the number the open dialog last asked for: a late
+reply from another host's dialog, or from an earlier visit to the same
+folder, is dropped. `matching_folders` filters by what follows the `/`
+(case folded a character at a time; trailing spaces are kept), and Tab in
+the field, with the caret at the end, runs `complete_folder` (`dialog_key`
+asks it before the modal's Tab trap). While the dialog is busy adding,
+rows and Tab change nothing. Adding still checks `test -d` on submit.
 
 ## Adding a host
 

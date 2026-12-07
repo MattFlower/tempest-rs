@@ -593,9 +593,13 @@ fi";
 
 /// POSIX `/bin/sh` script (`$1` = folder) that prints the names of the
 /// folders in it (links to folders too), NUL-terminated, for the folder
-/// picker of Add a Folder on a host. Exit code 2: it cannot be entered.
+/// picker of Add a Folder on a host. Exit codes: 2 not found, 3 not a
+/// folder, 4 not to be looked in (no permission to enter or to read it).
 pub const LIST_FOLDERS_SCRIPT: &str = "\
-cd -- \"$1\" 2>/dev/null || exit 2
+[ -e \"$1\" ] || exit 2
+[ -d \"$1\" ] || exit 3
+[ -r \"$1\" ] && [ -x \"$1\" ] || exit 4
+cd -- \"$1\" 2>/dev/null || exit 4
 for f in .* *; do
   [ \"$f\" = \".\" ] || [ \"$f\" = \"..\" ] && continue
   [ -d \"$f\" ] && printf '%s\\0' \"$f\"
@@ -631,12 +635,15 @@ pub fn folder_query(typed: &str) -> Option<(String, &str)> {
 /// exact-case matches first. Hidden folders only once a `.` is typed, as a
 /// shell completes.
 pub fn matching_folders<'a>(names: &'a [String], fragment: &str) -> Vec<&'a str> {
-    let lower = fragment.to_lowercase();
+    // Character by character, so that a letter's lower case does not
+    // depend on where in the word it is (a final sigma).
+    let lower = |text: &str| text.chars().flat_map(char::to_lowercase).collect::<String>();
+    let wanted = lower(fragment);
     let mut found: Vec<&str> = names
         .iter()
         .map(String::as_str)
         .filter(|name| fragment.starts_with('.') || !name.starts_with('.'))
-        .filter(|name| name.to_lowercase().starts_with(&lower))
+        .filter(|name| lower(name).starts_with(&wanted))
         .collect();
     found.sort_by_key(|name| !name.starts_with(fragment));
     found
@@ -1973,7 +1980,30 @@ mod tests {
             .arg(root.join("notes.txt"))
             .output()
             .unwrap();
-        assert_eq!(ran.status.code(), Some(2));
+        assert_eq!(ran.status.code(), Some(3));
+
+        let list = |dir: &std::path::Path| {
+            std::process::Command::new("/bin/sh")
+                .args(["-c", LIST_FOLDERS_SCRIPT, "_"])
+                .arg(dir)
+                .output()
+                .unwrap()
+                .status
+                .code()
+        };
+        assert_eq!(list(&root.join("gone")), Some(2));
+        // Neither entered nor read without permission (unless run as root).
+        use std::os::unix::fs::PermissionsExt;
+        let private = root.join("private");
+        std::fs::create_dir_all(private.join("reports")).unwrap();
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } != 0 {
+            for mode in [0o111, 0o600] {
+                std::fs::set_permissions(&private, std::fs::Permissions::from_mode(mode)).unwrap();
+                assert_eq!(list(&private), Some(4), "mode {mode:o}");
+            }
+        }
+        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
     #[test]
@@ -1992,6 +2022,11 @@ mod tests {
         assert_eq!(matching_folders(&names, "proj"), ["projects-old", "Projects"]);
         assert_eq!(matching_folders(&names, "."), [".cache"]);
         assert!(matching_folders(&names, "zz").is_empty());
+        // A space typed is part of the name; a final sigma is a sigma.
+        let spaced: Vec<String> = ["My Project", "MyStuff", "ΟΣΑ"].map(String::from).into();
+        assert_eq!(matching_folders(&spaced, "My "), ["My Project"]);
+        assert_eq!(matching_folders(&spaced, "ΟΣ"), ["ΟΣΑ"]);
+        assert_eq!(matching_folders(&spaced, "οσ"), ["ΟΣΑ"]);
 
         assert_eq!(folder_choice("/", "srv"), "/srv/");
         assert_eq!(folder_choice("/home/me", "code"), "/home/me/code/");

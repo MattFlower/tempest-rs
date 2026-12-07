@@ -34,7 +34,7 @@ use tempest_core::secrets::{MacKeychain, SecretStore};
 use tempest_core::time::now_ms;
 use tempest_core::types::PaneTabKind;
 
-use super::{InlineComposer, Page, PrReviewEvent, PrReviewView, PreparedDiff};
+use super::{InlineComposer, Page, PrRef, PrReviewEvent, PrReviewView, PreparedDiff};
 use crate::pr_review_guide::{
     self as guide_ui, BriefCallbacks, BriefDepth, InlineDiagram, NoteCallbacks, PostPassCallbacks,
     PostPassTab, QuizProgress,
@@ -56,6 +56,21 @@ pub(super) enum SidebarMode {
 /// A note with the id its card is drawn under.
 pub(super) type PlacedNote = (String, AnchoredNote);
 
+/// Case-insensitive key for per-PR background workbench state, matching the
+/// on-disk guide cache.
+type PrKey = (String, String, u64);
+
+fn pr_key(pr: &PrRef) -> PrKey {
+    (pr.0.to_ascii_lowercase(), pr.1.to_ascii_lowercase(), pr.2)
+}
+
+/// An in-flight user-initiated guide build for one pull request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct GuideBuild {
+    pub id: u64,
+    pub agent: ReviewAgentKind,
+}
+
 /// The workbench's state for the pull request that is chosen. `reset`
 /// puts it back as it is for a pull request seen for the first time.
 pub(super) struct Workbench {
@@ -67,8 +82,18 @@ pub(super) struct Workbench {
     /// Bumped whenever the guide or whether notes show changes, so the
     /// diff list's cached layout places notes again.
     pub notes_gen: u64,
-    pub building_guide: bool,
+    /// In-flight user-initiated guide builds, keyed by pull request so
+    /// switching to another review lets them finish in the background.
+    pub building_guides: HashMap<PrKey, GuideBuild>,
+    pub next_guide_build_id: u64,
+    /// Failure from a background guide build for a pull request that had no
+    /// prior guide, shown if the reviewer returns to it.
+    pub guide_errors: HashMap<PrKey, String>,
+    /// Counts PR switches so stale cached-guide disk loads are ignored.
     pub guide_request: u64,
+    #[cfg(test)]
+    pub guide_build_gates:
+        HashMap<PrKey, std::collections::VecDeque<futures::channel::oneshot::Receiver<()>>>,
     /// The raw unified diff the shown diff was parsed from.
     pub diff_text: Arc<str>,
     pub brief_depth: BriefDepth,
@@ -120,8 +145,12 @@ impl Default for Workbench {
             guide_agent: None,
             guide: None,
             notes_gen: 0,
-            building_guide: false,
+            building_guides: HashMap::new(),
+            next_guide_build_id: 0,
+            guide_errors: HashMap::new(),
             guide_request: 0,
+            #[cfg(test)]
+            guide_build_gates: HashMap::new(),
             diff_text: Arc::from(""),
             brief_depth: BriefDepth::Standard,
             sidebar_mode: SidebarMode::AllFiles,
@@ -166,7 +195,12 @@ impl Workbench {
             agents_resolved: self.agents_resolved,
             guide_agent: self.guide_agent,
             notes_gen: self.notes_gen + 1,
+            building_guides: std::mem::take(&mut self.building_guides),
+            next_guide_build_id: self.next_guide_build_id,
+            guide_errors: std::mem::take(&mut self.guide_errors),
             guide_request: self.guide_request + 1,
+            #[cfg(test)]
+            guide_build_gates: std::mem::take(&mut self.guide_build_gates),
             ask_request: self.ask_request + 1,
             blast_request: self.blast_request + 1,
             diagram_request: self.diagram_request + 1,
@@ -186,6 +220,59 @@ impl Workbench {
             Some(Ok(guide)) => Some(guide),
             _ => None,
         }
+    }
+
+    pub fn guide_build(&self, pr: &PrRef) -> Option<GuideBuild> {
+        self.building_guides.get(&pr_key(pr)).copied()
+    }
+
+    pub fn is_building_guide(&self, pr: &PrRef) -> bool {
+        self.building_guides.contains_key(&pr_key(pr))
+    }
+
+    pub fn start_guide_build(&mut self, pr: &PrRef, agent: ReviewAgentKind) -> GuideBuild {
+        self.next_guide_build_id += 1;
+        let build = GuideBuild { id: self.next_guide_build_id, agent };
+        let key = pr_key(pr);
+        self.building_guides.insert(key.clone(), build);
+        self.guide_errors.remove(&key);
+        if matches!(self.guide, Some(Err(_))) {
+            self.guide = None;
+        }
+        build
+    }
+
+    pub fn guide_error(&self, pr: &PrRef) -> Option<&str> {
+        self.guide_errors.get(&pr_key(pr)).map(String::as_str)
+    }
+
+    pub fn clear_guide_error(&mut self, pr: &PrRef) {
+        self.guide_errors.remove(&pr_key(pr));
+    }
+
+    pub fn mark_guide_ready(&mut self, pr: &PrRef) {
+        self.prebuild_ready.insert(pr_key(pr));
+    }
+
+    pub fn is_guide_ready(&self, pr: &PrRef) -> bool {
+        self.prebuild_ready.contains(&pr_key(pr))
+    }
+
+    #[cfg(test)]
+    pub fn push_guide_build_gate(
+        &mut self,
+        pr: &PrRef,
+        gate: futures::channel::oneshot::Receiver<()>,
+    ) {
+        self.guide_build_gates.entry(pr_key(pr)).or_default().push_back(gate);
+    }
+
+    #[cfg(test)]
+    fn take_guide_build_gate(
+        &mut self,
+        pr: &PrRef,
+    ) -> Option<futures::channel::oneshot::Receiver<()>> {
+        self.guide_build_gates.get_mut(&pr_key(pr)).and_then(|q| q.pop_front())
     }
 
     /// The agents to choose between: those installed, or all of them
@@ -366,7 +453,8 @@ impl PrReviewView {
             self.workbench.selected_chapter = first_chapter;
         }
         if let Some(selected) = self.selected.clone() {
-            self.workbench.prebuild_ready.insert(selected);
+            self.workbench.clear_guide_error(&selected);
+            self.workbench.mark_guide_ready(&selected);
         }
         self.thread_cache = None;
         self.remeasure_diff_all();
@@ -374,10 +462,111 @@ impl PrReviewView {
         cx.notify();
     }
 
+    pub(super) fn active_guide_build(&self) -> Option<GuideBuild> {
+        self.selected.as_ref().and_then(|pr| self.workbench.guide_build(pr))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_guide_build(
+        &mut self,
+        target: PrRef,
+        build_id: u64,
+        agent: ReviewAgentKind,
+        build_started: Instant,
+        incremental: bool,
+        had_guide: bool,
+        built: Result<ReviewGuideV1, String>,
+        cx: &mut Context<Self>,
+    ) {
+        let key = pr_key(&target);
+        if self.workbench.building_guides.get(&key).is_some_and(|b| b.id == build_id) {
+            self.workbench.building_guides.remove(&key);
+        } else {
+            return;
+        }
+
+        let pr_slug = format!("{}/{}#{}", target.0, target.1, target.2);
+        let is_selected = self.selected.as_ref().is_some_and(|sel| pr_key(sel) == key);
+
+        match built {
+            Ok(guide) => {
+                self.workbench.guide_errors.remove(&key);
+                self.workbench.mark_guide_ready(&target);
+                self.record_telemetry(
+                    ReviewTelemetryEvent::GuideBuilt {
+                        pr: pr_slug.clone(),
+                        head_oid: guide.head_oid.clone(),
+                        agent: guide.agent_used.clone(),
+                        chapters: guide.chapters.len(),
+                        grounded: guide.verification.grounded_claims,
+                        ungrounded: guide.verification.ungrounded_claims,
+                        duration_ms: Some(build_started.elapsed().as_millis() as u64),
+                        incremental: incremental || guide.interdiff_update.is_some(),
+                        unplaced_hunks: guide.verification.unplaced_hunks_added,
+                        rejected_quotes: guide.verification.rejected_quotes,
+                        unexplained_files: guide.intent_map.unexplained_files.len(),
+                        has_diagram: guide.diagram.is_some(),
+                        critique_count: guide.post_pass.critique.len(),
+                        quiz_count: guide.post_pass.quiz.len(),
+                        ts_ms: now_ms(),
+                    },
+                    cx,
+                );
+                if is_selected {
+                    if !incremental {
+                        self.workbench.selected_chapter = None;
+                    }
+                    self.set_guide(guide, true, cx);
+                    if !incremental {
+                        self.open_first_chapter_file(cx);
+                    }
+                    let msg =
+                        if incremental { "Guide updated for new commits" } else { "Guide built" };
+                    self.show_toast(msg, false, cx);
+                } else {
+                    let msg = if incremental {
+                        format!("Guide updated for {pr_slug}")
+                    } else {
+                        format!("Guide built for {pr_slug}")
+                    };
+                    self.show_toast(msg, false, cx);
+                }
+            }
+            Err(error) => {
+                self.record_telemetry(
+                    ReviewTelemetryEvent::GuideFailed {
+                        pr: pr_slug.clone(),
+                        agent: agent.display_name().to_owned(),
+                        duration_ms: build_started.elapsed().as_millis() as u64,
+                        error_kind: review_stats::classify_error(&error),
+                        ts_ms: now_ms(),
+                    },
+                    cx,
+                );
+                if is_selected {
+                    if self.workbench.loaded_guide().is_some() {
+                        self.show_toast(error, true, cx);
+                    } else {
+                        self.workbench.guide = Some(Err(error));
+                    }
+                } else {
+                    if !had_guide {
+                        self.workbench.guide_errors.insert(key, error.clone());
+                    }
+                    self.show_toast(format!("Guide for {pr_slug} failed: {error}"), true, cx);
+                }
+            }
+        }
+        cx.notify();
+    }
+
     /// Incrementally update a stale guide for only the files that changed since
     /// the previous guide's commit, preserving untouched chapters.
     pub(super) fn update_guide_interdiff(&mut self, cx: &mut Context<Self>) {
-        if self.workbench.building_guide {
+        let Some(target) = self.selected.clone() else {
+            return;
+        };
+        if self.workbench.is_building_guide(&target) {
             return;
         }
         let Some(previous) = self.workbench.loaded_guide().map(|g| (**g).clone()) else {
@@ -417,13 +606,16 @@ impl PrReviewView {
         };
         let agent = self.workbench.agent();
         let build_started = Instant::now();
-        self.workbench.building_guide = true;
-        self.workbench.guide_request += 1;
-        let request = self.workbench.guide_request;
-        let wanted = self.selected.clone();
+        let build = self.workbench.start_guide_build(&target, agent);
+        #[cfg(test)]
+        let gate = self.workbench.take_guide_build_gate(&target);
         let (tools, config, runner, cwd) =
             (self.tools.clone(), self.config.clone(), self.agent_runner.clone(), self.agent_cwd());
         cx.spawn(async move |this, cx| {
+            #[cfg(test)]
+            if let Some(gate) = gate {
+                let _ = gate.await;
+            }
             let built = cx
                 .background_executor()
                 .spawn(async move {
@@ -471,54 +663,16 @@ impl PrReviewView {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if this.workbench.guide_request != request || this.selected != wanted {
-                    return;
-                }
-                this.workbench.building_guide = false;
-                match built {
-                    Ok(guide) => {
-                        if let Some(pr) = this.current_pr_slug() {
-                            this.record_telemetry(
-                                ReviewTelemetryEvent::GuideBuilt {
-                                    pr,
-                                    head_oid: guide.head_oid.clone(),
-                                    agent: guide.agent_used.clone(),
-                                    chapters: guide.chapters.len(),
-                                    grounded: guide.verification.grounded_claims,
-                                    ungrounded: guide.verification.ungrounded_claims,
-                                    duration_ms: Some(build_started.elapsed().as_millis() as u64),
-                                    incremental: true,
-                                    unplaced_hunks: guide.verification.unplaced_hunks_added,
-                                    rejected_quotes: guide.verification.rejected_quotes,
-                                    unexplained_files: guide.intent_map.unexplained_files.len(),
-                                    has_diagram: guide.diagram.is_some(),
-                                    critique_count: guide.post_pass.critique.len(),
-                                    quiz_count: guide.post_pass.quiz.len(),
-                                    ts_ms: now_ms(),
-                                },
-                                cx,
-                            );
-                        }
-                        this.set_guide(guide, true, cx);
-                        this.show_toast("Guide updated for new commits", false, cx);
-                    }
-                    Err(error) => {
-                        if let Some(pr) = this.current_pr_slug() {
-                            this.record_telemetry(
-                                ReviewTelemetryEvent::GuideFailed {
-                                    pr,
-                                    agent: agent.display_name().to_owned(),
-                                    duration_ms: build_started.elapsed().as_millis() as u64,
-                                    error_kind: review_stats::classify_error(&error),
-                                    ts_ms: now_ms(),
-                                },
-                                cx,
-                            );
-                        }
-                        this.show_toast(error, true, cx);
-                    }
-                }
-                cx.notify();
+                this.finish_guide_build(
+                    target,
+                    build.id,
+                    agent,
+                    build_started,
+                    true,
+                    true,
+                    built,
+                    cx,
+                );
             });
         })
         .detach();
@@ -540,7 +694,8 @@ impl PrReviewView {
             .filter(|pr| !pr.is_draft)
             .map(|pr| (pr.owner.clone(), pr.repo.clone(), pr.number))
             .filter(|key| {
-                !self.workbench.prebuild_ready.contains(key)
+                !self.workbench.is_guide_ready(key)
+                    && !self.workbench.is_building_guide(key)
                     && self.triage.get(key).is_none_or(|triage| triage.is_ready_for_review())
             })
             .take(3)
@@ -564,7 +719,8 @@ impl PrReviewView {
         cx.spawn(async move |this, cx| {
             for (idx, (owner, repo, number)) in candidates.into_iter().enumerate() {
                 // `None` stops; `Some(true)` skips one whose repository was
-                // ignored since the candidates were chosen.
+                // ignored or whose guide is already being built by hand.
+                let key = (owner.clone(), repo.clone(), number);
                 let step = this
                     .update(cx, |this, cx| {
                         if this.workbench.prebuild_gen != gen_id
@@ -574,7 +730,10 @@ impl PrReviewView {
                         }
                         this.workbench.prebuild_progress = Some((idx + 1, total));
                         cx.notify();
-                        Some(this.list_scope().is_ignored(&owner, &repo))
+                        Some(
+                            this.list_scope().is_ignored(&owner, &repo)
+                                || this.workbench.is_building_guide(&key),
+                        )
                     })
                     .ok()
                     .flatten();
@@ -591,7 +750,6 @@ impl PrReviewView {
                     paths.clone(),
                     fallback_cwd.clone(),
                 );
-                let key = (owner.clone(), repo.clone(), number);
                 let built = cx
                     .background_executor()
                     .spawn(async move {
@@ -637,7 +795,7 @@ impl PrReviewView {
                     .await;
                 if let Some(guide) = built {
                     let _ = this.update(cx, |this, cx| {
-                        this.workbench.prebuild_ready.insert(key.clone());
+                        this.workbench.mark_guide_ready(&key);
                         if this.selected.as_ref() == Some(&key)
                             && this.workbench.loaded_guide().is_none()
                         {
@@ -742,7 +900,10 @@ impl PrReviewView {
 
     /// Build (or rebuild) the guide with the chosen agent.
     pub(super) fn build_guide(&mut self, cx: &mut Context<Self>) {
-        if self.workbench.building_guide {
+        let Some(target) = self.selected.clone() else {
+            return;
+        };
+        if self.workbench.is_building_guide(&target) {
             return;
         }
         let Some(Ok(detail)) = &self.detail else {
@@ -766,14 +927,18 @@ impl PrReviewView {
             _ => None,
         };
         let agent = self.workbench.agent();
+        let had_guide = self.workbench.loaded_guide().is_some();
         let build_started = Instant::now();
-        self.workbench.building_guide = true;
-        self.workbench.guide_request += 1;
-        let request = self.workbench.guide_request;
-        let wanted = self.selected.clone();
+        let build = self.workbench.start_guide_build(&target, agent);
+        #[cfg(test)]
+        let gate = self.workbench.take_guide_build_gate(&target);
         let (tools, config, runner, cwd) =
             (self.tools.clone(), self.config.clone(), self.agent_runner.clone(), self.agent_cwd());
         cx.spawn(async move |this, cx| {
+            #[cfg(test)]
+            if let Some(gate) = gate {
+                let _ = gate.await;
+            }
             let built = cx
                 .background_executor()
                 .spawn(async move {
@@ -814,60 +979,16 @@ impl PrReviewView {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if this.workbench.guide_request != request || this.selected != wanted {
-                    return;
-                }
-                this.workbench.building_guide = false;
-                match built {
-                    Ok(guide) => {
-                        if let Some(pr) = this.current_pr_slug() {
-                            this.record_telemetry(
-                                ReviewTelemetryEvent::GuideBuilt {
-                                    pr,
-                                    head_oid: guide.head_oid.clone(),
-                                    agent: guide.agent_used.clone(),
-                                    chapters: guide.chapters.len(),
-                                    grounded: guide.verification.grounded_claims,
-                                    ungrounded: guide.verification.ungrounded_claims,
-                                    duration_ms: Some(build_started.elapsed().as_millis() as u64),
-                                    incremental: guide.interdiff_update.is_some(),
-                                    unplaced_hunks: guide.verification.unplaced_hunks_added,
-                                    rejected_quotes: guide.verification.rejected_quotes,
-                                    unexplained_files: guide.intent_map.unexplained_files.len(),
-                                    has_diagram: guide.diagram.is_some(),
-                                    critique_count: guide.post_pass.critique.len(),
-                                    quiz_count: guide.post_pass.quiz.len(),
-                                    ts_ms: now_ms(),
-                                },
-                                cx,
-                            );
-                        }
-                        this.workbench.selected_chapter = None;
-                        this.set_guide(guide, true, cx);
-                        this.open_first_chapter_file(cx);
-                        this.show_toast("Guide built", false, cx);
-                    }
-                    Err(error) => {
-                        if let Some(pr) = this.current_pr_slug() {
-                            this.record_telemetry(
-                                ReviewTelemetryEvent::GuideFailed {
-                                    pr,
-                                    agent: agent.display_name().to_owned(),
-                                    duration_ms: build_started.elapsed().as_millis() as u64,
-                                    error_kind: review_stats::classify_error(&error),
-                                    ts_ms: now_ms(),
-                                },
-                                cx,
-                            );
-                        }
-                        if this.workbench.loaded_guide().is_some() {
-                            this.show_toast(error, true, cx);
-                        } else {
-                            this.workbench.guide = Some(Err(error));
-                        }
-                    }
-                }
-                cx.notify();
+                this.finish_guide_build(
+                    target,
+                    build.id,
+                    agent,
+                    build_started,
+                    false,
+                    had_guide,
+                    built,
+                    cx,
+                );
             });
         })
         .detach();
@@ -1837,13 +1958,24 @@ impl PrReviewView {
         use gpui_kit::component::{Selectable as _, Sizable as _};
 
         let wb = &self.workbench;
+        let active_build = self.active_guide_build();
+        let building = active_build.is_some();
         let agent = wb.agent();
-        let build_label = if wb.building_guide {
+        let display_agent = active_build.map(|build| build.agent).unwrap_or(agent);
+        let build_label = if building {
             "Building Guide…"
         } else if wb.loaded_guide().is_some() {
             "Rebuild Guide"
         } else {
             "Build Guide"
+        };
+        let build_tooltip = if building {
+            format!(
+                "{} is building the reading guide in the background — you can review other pull requests meanwhile",
+                display_agent.display_name()
+            )
+        } else {
+            format!("Have {} read the pull request and write a reading guide", agent.display_name())
         };
         let choices = wb.agent_choices();
         let view = cx.weak_entity();
@@ -1853,12 +1985,9 @@ impl PrReviewView {
             .button(
                 Button::new("review-build-guide")
                     .icon(IconName::Sparkles)
-                    .label(format!("{build_label} · {}", agent.display_name()))
-                    .loading(wb.building_guide)
-                    .tooltip(format!(
-                        "Have {} read the pull request and write a reading guide",
-                        agent.display_name()
-                    ))
+                    .label(format!("{build_label} · {}", display_agent.display_name()))
+                    .loading(building)
+                    .tooltip(build_tooltip)
                     .debug_selector(|| "review-build-guide".to_owned())
                     .on_click(cx.listener(|this, _, _, cx| this.build_guide(cx))),
             )
@@ -1965,6 +2094,7 @@ impl PrReviewView {
             Some(Err(error)) => Some(
                 div()
                     .id("review-guide-error")
+                    .debug_selector(|| "review-guide-error".to_owned())
                     .rounded_md()
                     .border_1()
                     .border_color(theme::red())
@@ -1982,12 +2112,15 @@ impl PrReviewView {
                     )
                     .child(
                         button("review-guide-retry", "Retry")
+                            .debug_selector(|| "review-guide-retry".to_owned())
                             .on_click(cx.listener(|this, _, _, cx| this.build_guide(cx))),
                     )
                     .into_any_element(),
             ),
-            None if self.workbench.building_guide => Some(
+            None if let Some(build) = self.active_guide_build() => Some(
                 div()
+                    .id("review-guide-building")
+                    .debug_selector(|| "review-guide-building".to_owned())
                     .rounded_md()
                     .border_1()
                     .border_color(theme::surface0())
@@ -1997,7 +2130,7 @@ impl PrReviewView {
                     .text_color(theme::overlay())
                     .child(format!(
                         "{} is reading the pull request and building a guide…",
-                        self.workbench.agent().display_name()
+                        build.agent.display_name()
                     ))
                     .into_any_element(),
             ),

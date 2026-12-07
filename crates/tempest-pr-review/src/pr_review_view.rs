@@ -996,6 +996,11 @@ impl PrReviewView {
         self.pending_scroll_line = None;
         self.pending_critique = None;
         self.workbench.reset();
+        if let Some(pr) = self.selected.as_ref()
+            && let Some(error) = self.workbench.guide_error(pr).map(str::to_owned)
+        {
+            self.workbench.guide = Some(Err(error));
+        }
         if !self.workbench.agents_resolved {
             self.workbench.agents_resolved = true;
             self.resolve_guide_agents(cx);
@@ -3911,7 +3916,29 @@ impl PrReviewView {
                     pills.push(badge(text, theme::red()));
                 }
             }
-            if self.workbench.prebuild_ready.contains(&named) {
+            if self.workbench.is_building_guide(&named) {
+                pills.push(
+                    div()
+                        .id(SharedString::from(format!(
+                            "review-building-{group}-{}/{}#{}",
+                            pr.owner, pr.repo, pr.number
+                        )))
+                        .debug_selector({
+                            let selector = format!(
+                                "review-pr-building-{}/{}#{}",
+                                pr.owner, pr.repo, pr.number
+                            );
+                            move || selector.clone()
+                        })
+                        .px_1()
+                        .rounded_sm()
+                        .bg(theme::yellow().opacity(0.14))
+                        .text_size(px(10.))
+                        .text_color(theme::yellow())
+                        .child("✦ Building…")
+                        .into_any_element(),
+                );
+            } else if self.workbench.is_guide_ready(&named) {
                 pills.push(badge("✦ Guide".into(), theme::blue()));
             }
             (!pills.is_empty())
@@ -7715,7 +7742,7 @@ mod tests {
                 "#!/bin/sh\n\
                  case \"$1 $2\" in\n\
                    'search prs') echo '[]' ;;\n\
-                   'pr view') cat '{}' ;;\n\
+                   'pr view') sed \"s/\\\"number\\\":7/\\\"number\\\":$3/\" '{}' ;;\n\
                    'pr diff') cat '{}' ;;\n\
                    'pr review') {pr_review_behavior} ;;\n\
                    'pr edit') {pr_review_behavior} ;;\n\

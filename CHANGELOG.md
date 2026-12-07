@@ -21,6 +21,8 @@ here. `PORTING.md` has the full account of what was carried over and how.
 
 ### Fixed
 
+- Building or updating a reading guide in PR Review (**Build Guide**, **Rebuild Guide**, or **Update for new commits**) now keeps running in the background when you switch to another pull request. Before, clicking away lost the in-progress state and dropped the finished guide if you returned before it finished. Pull requests with a guide build in progress now show a `✦ Building…` badge in the sidebar, keep showing progress if you return to them, notify you when they finish or fail in the background, and let you build guides for multiple pull requests at once.
+
 ### Changed
 
 - **The Session panel now has an Instructions section above Changes for linked tickets and plan files.** Linear and GitHub issues linked to a worktree move out of **Changes** into **Instructions** directly above it, alongside links to any plan files written for the session (Claude plans under `~/.claude/plans`, Antigravity plan artifacts, and plan Markdown files edited in the session). Click a plan file to open it in the Markdown viewer, or use its **…** menu to **Open in editor** or **Copy path**.

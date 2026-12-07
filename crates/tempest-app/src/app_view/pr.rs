@@ -1128,6 +1128,7 @@ impl AppView {
                             stay_in_review.then(|| format!("Checked out pull request #{number}."))
                         });
                         core.worktrees.insert(repo_id, worktrees);
+                        core.refresh_sidebar_info(cx);
                         // Do NOT store the reviewed PR as a pushable OpenPrState:
                         // review checkouts sit on synthetic `tempest/pr-N` branches
                         // (and may be fork PRs), so offering Push PR would push to

@@ -777,6 +777,7 @@ impl AppView {
                 }
                 if changed {
                     this.host_folders_changed(cx);
+                    this.core.update(cx, |core, cx| core.refresh_sidebar_info(cx));
                     cx.notify();
                 }
             });
@@ -1071,10 +1072,34 @@ impl AppView {
                 )
                 .into_any_element(),
         ];
-        let folders: Vec<_> =
-            self.core.read(cx).host_folders.worktrees_of(repo).into_iter().cloned().collect();
+        let group_key = hosts::host_path(&repo.machine, &repo.path);
+        let (folders, manual_order) = {
+            let core = self.core.read(cx);
+            let paired: Vec<(String, hosts::HostFolder)> = core
+                .host_folders
+                .worktrees_of(repo)
+                .into_iter()
+                .map(|folder| (folder.worktree_path(), folder.clone()))
+                .collect();
+            let ordered: Vec<hosts::HostFolder> = match group_key.as_deref() {
+                Some(key) => core
+                    .ordered_worktree_items_for(key, &paired, |(path, _)| path.as_str())
+                    .into_iter()
+                    .map(|(_, folder)| folder.clone())
+                    .collect(),
+                None => paired.into_iter().map(|(_, folder)| folder).collect(),
+            };
+            (ordered, core.worktree_order() == tempest_core::config::WorktreeOrder::Manual)
+        };
         for folder in &folders {
-            rows.push(self.render_host_folder(folder, false, px(38.), cx));
+            rows.push(self.render_host_folder(
+                folder,
+                false,
+                px(38.),
+                group_key.as_deref(),
+                manual_order,
+                cx,
+            ));
         }
         rows
     }

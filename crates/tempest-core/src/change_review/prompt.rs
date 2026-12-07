@@ -174,6 +174,43 @@ pub fn review_prompt(scope: &ChangeScope, request: Option<&str>) -> String {
     prompt
 }
 
+/// What the focused pass is asked: only to get past the filters the change
+/// adds and to find an output that skips one. The wording is the one
+/// measured (AI_DOCS/change-review.md); it is given no diff and no request,
+/// and reads the change itself.
+pub fn focused_prompt(scope: &ChangeScope) -> String {
+    let base = &scope.base[..scope.base.len().min(12)];
+    format!(
+        "You are doing one focused pass over a code change, not a general review. \
+         The change is everything in this worktree since it left `{}` at commit {base}, committed or not: `git diff {base}` shows it, and `git show {base}:<path>` shows a file as it was before. \
+         Read only: do not modify files, run tests or run builds.\n\n{FOCUSED}",
+        scope.base_name
+    )
+}
+
+const FOCUSED: &str = r#"Look for exactly two things the change adds or alters:
+
+A. A filter: any code meant to stop, hide, redact, sanitise, validate, classify, match, truncate or strip something.
+B. An output path: any code that returns, prints, logs, stores, sends or displays data, to a user, an agent, a file, an API response or another process.
+
+If the change has neither, answer with an empty findings list.
+
+For each filter, first state in one sentence what it must stop. Then act as someone trying to get past it, and try to construct concrete inputs that do. Work through these, in the actual code:
+- the same value in another form: escaped, encoded, quoted, wrapped in formatting or control sequences, different case;
+- a value that is short, partial, or embedded inside other text;
+- a value split across a boundary: chunks of a stream, lines, separate streams, separate calls, a size limit;
+- order of operations: anything cut, joined, transformed or decoded before or after the filter runs;
+- state the filter keeps between calls, and what happens to it at limits and at the end of input;
+- inputs the filter's pattern was not written for but real tools produce.
+
+For each output path, list every field or piece of text it emits, trace where each comes from, and check whether any of it can carry a value that other paths in this codebase pass through a filter (privacy, redaction, credentials, untrusted text) which this path skips or applies too late. Find how the existing paths do it and compare.
+
+Report a finding only when you have a concrete input or stored value and have traced the code that shows the wrong result. Do not report general concerns, style, missing tests, or anything outside A and B.
+
+Answer with one JSON object and nothing else:
+{"filters":["what each filter must stop"],"outputs":["each output path examined"],"findings":[{"title":"","file":"","line":0,"input":"the concrete input or stored value","trace":"file:line steps showing it gets through","consequence":""}]}
+"#;
+
 /// What the checker is asked about a batch of findings: three questions
 /// of fact each. The wording is the one measured on Limitless's dev cases
 /// (AI_DOCS/change-review.md); where a finding goes is worked out from
@@ -270,7 +307,10 @@ const CHECK: &str = r#"Two things go wrong when findings are fixed unread. A fix
 
 1. `holds`: does the code in the worktree do what the finding says, for the input or state it describes? `yes`, `no`, or `unsure`. Trace it; do not take the finding's word.
 
-2. `cause`: `change` if the problem exists because of what this change added or altered (including a requirement of the request above that the change fails to meet). `before` if the code behaved the same way before the change and the request does not ask for it to be dealt with.
+2. `cause`: where the problem comes from. One of:
+   - `change`: the code that is wrong is code this change added or altered (this includes a requirement of the request above that the change fails to meet).
+   - `new_path`: the code that is wrong is older than the change and the change did not alter it, but the change adds a new way to reach it (a command, an endpoint, a tool, a field, a call site), and the problem happens on that new path. Fixing it would mean changing the older code.
+   - `before`: the same input reached the same result by a path that existed before the change, and the request does not ask for it to be dealt with.
 
 3. `intent`: look for a statement that the current behaviour is deliberate. Look at comments at and around the code, the tests that pin the behaviour, the repository's docs and rules (CLAUDE.md, AGENTS.md, README, docs/), and the request above. Then one of:
    - `stated`: something written says this behaviour is intended, accepted, or out of scope. Quote it exactly in `quote` and give its `source` as file:line (or `request`). A test counts only if it asserts the very behaviour the finding objects to.
@@ -278,7 +318,7 @@ const CHECK: &str = r#"Two things go wrong when findings are fixed unread. A fix
    - `required_otherwise`: something written says the behaviour should be what the finding wants. Quote it.
    Your own view that the behaviour is reasonable or harmless is not a stated intent. Without a quote, answer `none`.
 
-Then `hand_off`: `fix` only when holds is `yes`, cause is `change`, and intent is `none` or `required_otherwise`. `ask` when holds is `yes`, cause is `change` and intent is `stated`: the author should decide, and the quote is the reason. `drop` otherwise.
+Then `hand_off`: `fix` only when holds is `yes`, cause is `change`, and intent is `none` or `required_otherwise`. `ask` when holds is `yes` and either cause is `change` with intent `stated` (the quote is the reason) or cause is `new_path` (whether to change older code is the author's decision). `drop` otherwise.
 "#;
 
 const CHECK_OUTPUT: &str = r#"Reply with one JSON object and nothing else, with one entry for each finding, named by its key:

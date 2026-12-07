@@ -30,6 +30,8 @@ here. `PORTING.md` has the full account of what was carried over and how.
 
 ### Changed
 
+- **Change Review looks harder at filters, and asks before widening a change.** When Codex is one of the reviewers of `tempest review`, it also makes a separate pass that only tries to get past whatever the change filters, redacts or validates, and looks for output that skips such a filter: the kind of defect a general review tends to miss. The report's Reviewers line says when it ran. A finding in older code that the change merely adds a new way to reach now goes under **Ask first**, with a line saying so, because fixing it would mean changing code the change did not write. Up to 40 findings are checked against the code, where it was 24.
+
 ### Removed
 
 ## [0.37.0] - 2026-12-06

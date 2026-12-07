@@ -6,12 +6,14 @@ from __future__ import annotations
 import contextlib
 import io
 import os
+import shutil
 import stat
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
@@ -356,6 +358,129 @@ Unreleased entries live as individual files in [`changelog.d/`](changelog.d/) so
 
         code, _, err = self.run_cli("check")
         self.assertEqual(code, 0, err)
+
+    def test_rejects_symlinked_fragments_directory(self) -> None:
+        # F1: changelog.d as a symlink must not be traversed or unlinked through.
+        outside_dir = Path(tempfile.mkdtemp())
+        try:
+            outside_file = outside_dir / "fix.md"
+            outside_file.write_text("### Fixed\n\n- Restore scrolling.\n", encoding="utf-8")
+            shutil.rmtree(self.root / "changelog.d")
+            (self.root / "changelog.d").symlink_to(outside_dir)
+
+            code, _, err = self.run_cli("release", "0.41.0", "--date", "2026-12-08")
+            self.assertEqual(code, 1)
+            self.assertIn("symlinks are not allowed", err)
+            self.assertTrue(outside_file.exists())
+        finally:
+            shutil.rmtree(outside_dir)
+
+    def test_rejects_readme_case_variants_and_collisions(self) -> None:
+        # F2: case variants of README.md must never be silently ignored or bypass collision checks.
+        (self.root / "changelog.d" / "README.md").unlink()
+        self.write_fragment("readme.md", "### Fixed\n\n- Hidden fix.\n")
+        code, _, err = self.run_cli("check")
+        self.assertEqual(code, 1)
+        self.assertIn("reserved filename", err)
+        (self.root / "changelog.d" / "readme.md").unlink()
+
+        # Simulate a case-sensitive filesystem containing both README.md and readme.md.
+        readme_upper = self.root / "changelog.d" / "README.md"
+        readme_upper.write_text("# Docs\n", encoding="utf-8")
+        fake_lower = self.root / "changelog.d" / "readme.md"
+        with mock.patch.object(Path, "iterdir", return_value=[readme_upper, fake_lower]):
+            fragments, errors = changelog.find_fragments(self.root / "changelog.d")
+        self.assertEqual(fragments, [])
+        self.assertTrue(any("collides case-insensitively" in e for e in errors), errors)
+
+    def test_rejects_filename_with_trailing_newline(self) -> None:
+        # F3: $ must not allow a trailing newline in fragment filenames.
+        self.write_fragment("fix.md\n", "### Fixed\n\n- Restore scrolling.\n")
+        code, _, err = self.run_cli("check")
+        self.assertEqual(code, 1)
+        self.assertIn("invalid fragment filename", err)
+        self.assertIn("\\x0a", err)
+
+    def test_rejects_unindented_line_inside_fenced_code_block(self) -> None:
+        # F4: column-zero lines inside a fence could truncate release.yml's awk extraction.
+        self.write_fragment(
+            "fence-col0.md",
+            "### Added\n\n- Example output:\n  ```text\n## [sample]\n  ```\n",
+        )
+        code, _, err = self.run_cli("check")
+        self.assertEqual(code, 1)
+        self.assertIn("indented by at least two spaces", err)
+
+    def test_preserves_markdown_hard_line_breaks(self) -> None:
+        # F5: trailing two-space Markdown hard breaks must survive preview and release.
+        self.write_fragment("hard-break.md", "### Changed\n\n- Before:  \n  After.\n")
+        code, preview, err = self.run_cli("preview", "--require-entries")
+        self.assertEqual(code, 0, err)
+        self.assertIn("- Before:  \n  After.", preview)
+
+        code, _, err = self.run_cli("release", "0.41.0", "--date", "2026-12-08")
+        self.assertEqual(code, 0, err)
+        updated = (self.root / "CHANGELOG.md").read_text(encoding="utf-8")
+        self.assertIn("- Before:  \n  After.", updated)
+
+    def test_rejects_indented_bullet_under_unreleased(self) -> None:
+        # F6: indented bullets under ## Unreleased must also be rejected.
+        (self.root / "CHANGELOG.md").write_text(
+            "# Changelog\n\n## Unreleased\n\n  - Indented bullet.\n\n## [0.40.0] - 2026-12-07\n",
+            encoding="utf-8",
+        )
+        code, _, err = self.run_cli("check")
+        self.assertEqual(code, 1)
+        self.assertIn("unexpected bullet under '## Unreleased'", err)
+
+    def test_indented_release_heading_in_code_example_does_not_block_release(self) -> None:
+        # F7: an indented `## [0.41.0]` inside an earlier release's code example must not block 0.41.0.
+        (self.root / "CHANGELOG.md").write_text(
+            BASE_CHANGELOG
+            + "- Example heading:\n  ```markdown\n  ## [0.41.0] - YYYY-MM-DD\n  ```\n",
+            encoding="utf-8",
+        )
+        self.write_fragment("next.md", "### Added\n\n- Real 0.41.0 feature.\n")
+        code, _, err = self.run_cli("release", "0.41.0", "--date", "2026-12-08")
+        self.assertEqual(code, 0, err)
+        updated = (self.root / "CHANGELOG.md").read_text(encoding="utf-8")
+        self.assertIn("## [0.41.0] - 2026-12-08\n\n### Added\n\n- Real 0.41.0 feature.", updated)
+
+    def test_rejects_and_sanitizes_terminal_control_sequences(self) -> None:
+        # F8: ANSI escape sequences in fragments or diagnostics must never reach stdout/stderr raw.
+        self.write_fragment("ansi.md", "### Fixed\n\n- Status: \x1b[31mred\n")
+        code, out, err = self.run_cli("preview")
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertIn("disallowed control character", err)
+        self.assertNotIn("\x1b", err)
+        (self.root / "changelog.d" / "ansi.md").unlink()
+
+        self.write_fragment("ansi-heading.md", "### Bad\x1b[31m\n\n- Entry.\n")
+        code, _, err = self.run_cli("check")
+        self.assertEqual(code, 1)
+        self.assertNotIn("\x1b", err)
+
+    def test_rejects_cargo_incompatible_and_multiline_versions(self) -> None:
+        # F9: 4-part versions, leading zeros, and trailing newlines must be rejected before deleting fragments.
+        frag = self.write_fragment("tem-99.md", "### Added\n\n- Feature.\n")
+        for bad_version in ("0.41.0.1", "0.41.0\n", "01.0.0", "0.41.0-01", "0.41.0+build", "0.41.0-"):
+            with self.subTest(version=bad_version):
+                code, _, err = self.run_cli("release", bad_version, "--date", "2026-12-08")
+                self.assertEqual(code, 1)
+                self.assertIn("invalid version", err)
+                self.assertNotIn("\n\n", err)
+                self.assertTrue(frag.exists())
+
+        # Valid Cargo-compatible prerelease version is accepted in dry-run.
+        code, out, err = self.run_cli("release", "0.41.0-rc.1", "--date", "2026-12-08", "--dry-run")
+        self.assertEqual(code, 0, err)
+        self.assertIn("## [0.41.0-rc.1] - 2026-12-08", out)
+
+        # Trailing newline in --date is also rejected.
+        code, _, err = self.run_cli("release", "0.41.0", "--date", "2026-12-08\n")
+        self.assertEqual(code, 1)
+        self.assertIn("invalid date", err)
 
 
 if __name__ == "__main__":

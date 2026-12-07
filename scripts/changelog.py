@@ -23,13 +23,29 @@ SECTIONS: Tuple[str, ...] = ("Added", "Fixed", "Changed", "Removed")
 SECTION_HEADERS: Dict[str, str] = {f"### {name}": name for name in SECTIONS}
 
 UNRELEASED_HEADING = "## Unreleased"
-VERSION_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$")
-DATE_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
-RELEASE_HEADING_RE = re.compile(r"^## \[([^\]]+)\](?:\s*-\s*.*)?$")
-FRAGMENT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\.md$")
+# Strict SemVer 2.0.0 (MAJOR.MINOR.PATCH with optional -prerelease) compatible
+# with both Cargo.toml and .github/workflows/release.yml.
+_NUM_ID = r"(?:0|[1-9][0-9]*)"
+_PRE_ID = r"(?:0|[1-9][0-9]*|[0-9]*[A-Za-z][0-9A-Za-z]*)"
+VERSION_RE = re.compile(rf"^{_NUM_ID}\.{_NUM_ID}\.{_NUM_ID}(?:-{_PRE_ID}(?:\.{_PRE_ID})*)?\Z")
+DATE_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}\Z")
+RELEASE_HEADING_RE = re.compile(r"^## \[([^\]]+)\](?:\s*-\s*.*)?\Z")
+FRAGMENT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\.md\Z")
 FENCE_RE = re.compile(r"^ {2,}(`{3,}|~{3,})")
+TOP_LEVEL_FENCE_RE = re.compile(r"^(`{3,}|~{3,})")
+CONTROL_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
 
-IGNORED_NAMES = {"readme.md", ".ds_store"}
+IGNORED_EXACT_NAMES = {"README.md", ".DS_Store"}
+RESERVED_LOWER_NAMES = {name.lower() for name in IGNORED_EXACT_NAMES}
+
+
+def sanitize_terminal_text(text: str) -> str:
+    """Escape ASCII and C1 control characters before emitting text to a terminal."""
+    return re.sub(
+        r"[\x00-\x1f\x7f-\x9f]",
+        lambda match: f"\\x{ord(match.group(0)):02x}",
+        text,
+    )
 
 
 class ChangelogError(Exception):
@@ -47,6 +63,9 @@ def default_repo_root() -> Path:
 def find_fragments(fragments_dir: Path) -> Tuple[List[Path], List[str]]:
     """Return sorted fragment paths and any directory-level validation errors."""
     errors: List[str] = []
+    if fragments_dir.is_symlink():
+        errors.append(f"{fragments_dir}: symlinks are not allowed for changelog.d/")
+        return [], errors
     if not fragments_dir.exists():
         errors.append(f"{fragments_dir}: directory does not exist")
         return [], errors
@@ -58,30 +77,37 @@ def find_fragments(fragments_dir: Path) -> Tuple[List[Path], List[str]]:
     seen_lower: Dict[str, str] = {}
     for entry in sorted(fragments_dir.iterdir(), key=lambda p: (p.name.lower(), p.name)):
         lower = entry.name.lower()
-        if lower in IGNORED_NAMES and entry.is_file() and not entry.is_symlink():
+        safe_name = sanitize_terminal_text(entry.name)
+        if lower in seen_lower:
+            errors.append(
+                f"changelog.d/{safe_name}: filename collides case-insensitively with "
+                f"changelog.d/{sanitize_terminal_text(seen_lower[lower])}"
+            )
+            continue
+        seen_lower[lower] = entry.name
+
+        if entry.name in IGNORED_EXACT_NAMES and entry.is_file() and not entry.is_symlink():
             continue
         if entry.is_symlink():
-            errors.append(f"changelog.d/{entry.name}: symlinks are not allowed in changelog.d/")
+            errors.append(f"changelog.d/{safe_name}: symlinks are not allowed in changelog.d/")
             continue
         if entry.is_dir():
             errors.append(
-                f"changelog.d/{entry.name}/: subdirectories are not allowed; "
+                f"changelog.d/{safe_name}/: subdirectories are not allowed; "
                 "place .md fragment files directly in changelog.d/"
+            )
+            continue
+        if lower in RESERVED_LOWER_NAMES:
+            errors.append(
+                f"changelog.d/{safe_name}: reserved filename; do not add case variants of README.md or .DS_Store"
             )
             continue
         if not FRAGMENT_NAME_RE.match(entry.name) or ".." in entry.name:
             errors.append(
-                f"changelog.d/{entry.name}: invalid fragment filename; "
+                f"changelog.d/{safe_name}: invalid fragment filename; "
                 "use an ASCII slug ending in .md (for example tem-42-fix-resize.md)"
             )
             continue
-        if lower in seen_lower:
-            errors.append(
-                f"changelog.d/{entry.name}: filename collides case-insensitively with "
-                f"changelog.d/{seen_lower[lower]}"
-            )
-            continue
-        seen_lower[lower] = entry.name
         fragments.append(entry)
 
     return fragments, errors
@@ -117,6 +143,12 @@ def parse_fragment(path: Path, display_path: str) -> Tuple[Dict[str, List[str]],
             current_bullet = None
 
     for lineno, line in enumerate(lines, start=1):
+        if CONTROL_CHAR_RE.search(line):
+            errors.append(
+                f"{display_path}:{lineno}: disallowed control character in changelog fragment"
+            )
+            continue
+
         stripped = line.strip()
 
         # Track fenced code blocks indented inside a bullet so `### ` lines
@@ -124,16 +156,28 @@ def parse_fragment(path: Path, display_path: str) -> Tuple[Dict[str, List[str]],
         if current_bullet is not None:
             fence_match = FENCE_RE.match(line)
             if active_fence is not None:
-                if fence_match and fence_match.group(1)[0] == active_fence[0] and len(fence_match.group(1)) >= active_fence[1]:
-                    rest = line[fence_match.end():].strip()
-                    if rest == "":
-                        active_fence = None
-                current_bullet.append(line.rstrip())
+                if stripped == "":
+                    current_bullet.append("")
+                    continue
+                if not line.startswith("  "):
+                    errors.append(
+                        f"{display_path}:{lineno}: lines inside a fenced code block must be "
+                        "indented by at least two spaces"
+                    )
+                    continue
+                if (
+                    fence_match
+                    and fence_match.group(1)[0] == active_fence[0]
+                    and len(fence_match.group(1)) >= active_fence[1]
+                    and line[fence_match.end():].strip() == ""
+                ):
+                    active_fence = None
+                current_bullet.append(line)
                 continue
             elif fence_match:
                 marker = fence_match.group(1)
                 active_fence = (marker[0], len(marker))
-                current_bullet.append(line.rstrip())
+                current_bullet.append(line)
                 continue
 
         if stripped == "":
@@ -156,7 +200,7 @@ def parse_fragment(path: Path, display_path: str) -> Tuple[Dict[str, List[str]],
             else:
                 allowed = ", ".join(SECTION_HEADERS.keys())
                 errors.append(
-                    f"{display_path}:{lineno}: invalid heading '{header}'; "
+                    f"{display_path}:{lineno}: invalid heading '{sanitize_terminal_text(header)}'; "
                     f"expected one of: {allowed}"
                 )
                 current_section = None
@@ -175,7 +219,7 @@ def parse_fragment(path: Path, display_path: str) -> Tuple[Dict[str, List[str]],
                 errors.append(f"{display_path}:{lineno}: empty bullet item")
                 current_bullet = None
             else:
-                current_bullet = [line.rstrip()]
+                current_bullet = [line]
             continue
 
         if line.startswith(("* ", "+ ")):
@@ -185,7 +229,7 @@ def parse_fragment(path: Path, display_path: str) -> Tuple[Dict[str, List[str]],
             continue
 
         if line.startswith("  ") and current_bullet is not None:
-            current_bullet.append(line.rstrip())
+            current_bullet.append(line)
             continue
 
         if current_bullet is None:
@@ -238,7 +282,7 @@ def validate_changelog_md(changelog_path: Path) -> Tuple[str, List[str]]:
 
     unreleased_idx: int | None = None
     for idx, line in enumerate(lines):
-        if line.strip() == UNRELEASED_HEADING:
+        if line.rstrip() == UNRELEASED_HEADING:
             unreleased_idx = idx
             break
 
@@ -254,10 +298,11 @@ def validate_changelog_md(changelog_path: Path) -> Tuple[str, List[str]]:
         stripped = line.lstrip()
         if stripped.startswith("#"):
             errors.append(
-                f"{changelog_path.name}:{lineno}: unexpected heading '{line.strip()}' under "
-                f"'{UNRELEASED_HEADING}'; add unreleased entries as a new file in changelog.d/ instead"
+                f"{changelog_path.name}:{lineno}: unexpected heading "
+                f"'{sanitize_terminal_text(line.strip())}' under '{UNRELEASED_HEADING}'; "
+                "add unreleased entries as a new file in changelog.d/ instead"
             )
-        elif line.startswith(("- ", "* ", "+ ")):
+        elif stripped.startswith(("- ", "* ", "+ ")):
             errors.append(
                 f"{changelog_path.name}:{lineno}: unexpected bullet under '{UNRELEASED_HEADING}'; "
                 "add unreleased entries as a new file in changelog.d/ instead"
@@ -308,14 +353,30 @@ def insert_release_section(changelog_text: str, version: str, release_date: str,
     """Insert `## [VERSION] - YYYY-MM-DD` immediately before the first release heading."""
     lines = changelog_text.split("\n")
 
+    active_fence: Tuple[str, int] | None = None
     for idx, line in enumerate(lines):
-        match = RELEASE_HEADING_RE.match(line.strip())
+        fence_match = TOP_LEVEL_FENCE_RE.match(line)
+        if active_fence is not None:
+            if (
+                fence_match
+                and fence_match.group(1)[0] == active_fence[0]
+                and len(fence_match.group(1)) >= active_fence[1]
+                and line[fence_match.end():].strip() == ""
+            ):
+                active_fence = None
+            continue
+        if fence_match:
+            marker = fence_match.group(1)
+            active_fence = (marker[0], len(marker))
+            continue
+
+        match = RELEASE_HEADING_RE.match(line.rstrip())
         if match and match.group(1) == version:
             raise ChangelogError([f"CHANGELOG.md:{idx + 1}: release '## [{version}]' already exists"])
 
     unreleased_idx: int | None = None
     for idx, line in enumerate(lines):
-        if line.strip() == UNRELEASED_HEADING:
+        if line.rstrip() == UNRELEASED_HEADING:
             unreleased_idx = idx
             break
     if unreleased_idx is None:
@@ -486,7 +547,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return cmd_release(root, version=args.version, release_date=args.date, dry_run=args.dry_run)
     except ChangelogError as exc:
         for err in exc.errors:
-            print(f"error: {err}", file=sys.stderr)
+            print(f"error: {sanitize_terminal_text(err)}", file=sys.stderr)
         return 1
 
     return 2

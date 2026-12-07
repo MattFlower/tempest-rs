@@ -24,6 +24,10 @@ pub const HOOKS: &str = "tempest.hooks";
 pub const HOOKS_REASON: &str = "tempest.hooks-reason";
 /// `1` asks the app to bring the terminal's tab forward when it adopts it.
 pub const FOCUS: &str = "tempest.focus";
+/// `0` suppresses turn-completion notifications (and Dock/Attention badge
+/// counts on completion) for this terminal; permission prompts that need user
+/// input still notify. Absent or any other value keeps normal notifications.
+pub const NOTIFY_ON_COMPLETE: &str = "tempest.notify-on-complete";
 /// The agent's own session id, reported by its hooks.
 pub const SESSION: &str = "tempest.session";
 /// The agent's transcript or session file, reported by its hooks.

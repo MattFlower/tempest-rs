@@ -2573,6 +2573,7 @@ esac
                         session: Some("sess-7".to_owned()),
                         instance: None,
                         created_ms: 1,
+                        notify_on_complete: true,
                     },
                 );
                 core.review_sessions.link(
@@ -3291,6 +3292,7 @@ echo '{{"title":"PR Twelve","headRefName":"pr-12","headRefOid":"{pr_oid}","url":
                         session: None,
                         instance: Some("inst-1".into()),
                         created_ms: 1000,
+                        notify_on_complete: true,
                     },
                 );
                 // Put the agent tab behind the active shell tab in the worktree's pane.
@@ -3523,6 +3525,7 @@ echo '{{"title":"PR Twelve","headRefName":"pr-12","headRefOid":"{pr_oid}","url":
                         session: None,
                         instance: Some("inst-1".into()),
                         created_ms: 1000,
+                        notify_on_complete: true,
                     },
                 );
             });
@@ -3637,6 +3640,7 @@ echo '{{"title":"PR Twelve","headRefName":"pr-12","headRefOid":"{pr_oid}","url":
                         session: None,
                         instance: Some("inst-1".into()),
                         created_ms: 1000,
+                        notify_on_complete: true,
                     },
                 );
                 let w = core.pr_watch.entry(&pr_key);
@@ -3845,6 +3849,7 @@ echo '{{"title":"PR Twelve","headRefName":"pr-12","headRefOid":"{pr_oid}","url":
                         session: None,
                         instance: Some("inst-1".into()),
                         created_ms: 1000,
+                        notify_on_complete: true,
                     },
                 );
                 if let Some(tree) = core.trees.get(&worktree).cloned()
@@ -4009,6 +4014,7 @@ echo '{{"title":"PR Twelve","headRefName":"pr-12","headRefOid":"{pr_oid}","url":
                         session: None,
                         instance: Some("inst-1".into()),
                         created_ms: 1000,
+                        notify_on_complete: true,
                     },
                 );
                 if let Some(tree) = core.trees.get(&worktree).cloned()

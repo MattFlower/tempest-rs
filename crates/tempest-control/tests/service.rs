@@ -3691,3 +3691,72 @@ while True:
     let _ = scratch.client.remove_machine(machine);
     let _ = far_client.stop_server();
 }
+
+#[test]
+fn launch_and_create_worktree_persist_notify_on_complete_label() {
+    use std::collections::BTreeMap;
+    use tempest_hc::labels;
+
+    let Some(scratch) = Scratch::start() else {
+        eprintln!("skipped: hc is not installed");
+        return;
+    };
+    let mut control = scratch.control(None);
+
+    // Default launch keeps completion notifications enabled and omits the label.
+    let loud = control
+        .launch(LaunchAgentParams {
+            agent: Some(AgentKind::Claude),
+            label: Some("Loud".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(loud.notify_on_complete);
+
+    // Explicit `notify_on_complete: Some(false)` stamps `tempest.notify-on-complete = "0"`.
+    let quiet = control
+        .launch(LaunchAgentParams {
+            agent: Some(AgentKind::Codex),
+            label: Some("Code Review".into()),
+            notify_on_complete: Some(false),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(!quiet.notify_on_complete);
+
+    // `create_worktree` forwards `notify_on_complete: Some(false)` to its launched agent.
+    let created = control
+        .create_worktree(CreateWorktreeParams {
+            name: "quiet-review".into(),
+            agent: Some(AgentKind::Claude),
+            notify_on_complete: Some(false),
+            ..Default::default()
+        })
+        .unwrap();
+    let wt_agent = created.agent.expect("agent launched in new worktree");
+    assert!(!wt_agent.notify_on_complete);
+
+    // `list_agents` and herdr-core terminal labels both reflect the flag.
+    let agents = control.agents(None, true).unwrap();
+    let find_agent = |id: &str| agents.iter().find(|a| a.id == id).expect("agent listed");
+    assert!(find_agent(&loud.id).notify_on_complete);
+    assert!(!find_agent(&quiet.id).notify_on_complete);
+    assert!(!find_agent(&wt_agent.id).notify_on_complete);
+
+    let terminals = scratch.client.list(&BTreeMap::new()).unwrap();
+    let find_term = |id: &str| {
+        terminals
+            .iter()
+            .find(|t| t.labels.get(labels::TERMINAL).map(String::as_str) == Some(id))
+            .expect("terminal in hc")
+    };
+    assert_eq!(find_term(&loud.id).labels.get(labels::NOTIFY_ON_COMPLETE), None);
+    assert_eq!(
+        find_term(&quiet.id).labels.get(labels::NOTIFY_ON_COMPLETE).map(String::as_str),
+        Some("0")
+    );
+    assert_eq!(
+        find_term(&wt_agent.id).labels.get(labels::NOTIFY_ON_COMPLETE).map(String::as_str),
+        Some("0")
+    );
+}

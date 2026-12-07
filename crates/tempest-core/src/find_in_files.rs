@@ -1,12 +1,28 @@
 //! Find in Files: searching a worktree's contents with ripgrep.
 
+use std::io::BufRead;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
-use serde_json::Value;
+use serde::Deserialize;
 
 use crate::config::PathResolver;
 use crate::file_tree::DEFAULT_IGNORED_DIRS;
+
+mod replace;
+
+pub use replace::{
+    CompiledQuery, FileReplaceTarget, FileSearchGroup, LineReplaceTarget, MAX_LINES_PER_FILE,
+    MAX_MATCHES_PER_LINE, MAX_PREVIEW_LINE_BYTES, MAX_REPLACE_FILE_BYTES, MAX_STORED_LINE_BYTES,
+    MAX_TOTAL_OCCURRENCES, MatchRangePair, OccurrencePreview, REPLACE_BACKUP_MAX_AGE_SECS,
+    REPLACE_BACKUP_MAX_COUNT, ReplaceBackupFile, ReplaceBackupManifest, ReplaceOptions,
+    ReplaceProgress, ReplaceSummary, ReplacedFile, ReplacementTemplate, SearchLine,
+    SearchWithSnapshots, SkipReason, SkippedFile, UndoSummary, apply_replace_in_memory,
+    apply_replace_with_progress, crop_snippet, list_replace_backups, replace_backup_retention_rule,
+    search_with_snapshots, undo_replace_batch,
+};
 
 /// How many matches a search returns before it is cut short.
 pub const MAX_RESULTS: usize = 500;
@@ -28,6 +44,9 @@ pub struct SearchResult {
     pub matches: Vec<Match>,
     /// There were more matches than were returned.
     pub truncated: bool,
+    /// Files that emitted an oversized ripgrep JSON match event (> 512 KiB) so
+    /// `search_with_snapshots` can still inspect them within the file size budget.
+    pub oversized_files: Vec<String>,
     pub error: Option<String>,
 }
 
@@ -45,49 +64,202 @@ pub struct Query {
     pub case_sensitive: bool,
 }
 
-/// Read the matches out of `rg --json` output.
-pub fn parse_matches(output: &str, max_results: usize) -> SearchResult {
+const MAX_RG_JSON_LINE_BYTES: usize = 512 * 1024;
+const OVERSIZED_PREFIX_BYTES: usize = 8 * 1024;
+const MAX_OVERSIZED_FILES: usize = 50;
+
+#[derive(Deserialize)]
+struct RgEvent {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    data: Option<RgData>,
+}
+
+#[derive(Deserialize)]
+struct RgData {
+    #[serde(default)]
+    path: Option<RgText>,
+    #[serde(default)]
+    line_number: Option<u64>,
+    #[serde(default)]
+    lines: Option<RgText>,
+    #[serde(default)]
+    submatches: Vec<RgSubmatch>,
+}
+
+#[derive(Deserialize)]
+struct RgText {
+    #[serde(default)]
+    text: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RgSubmatch {
+    start: Option<u64>,
+    end: Option<u64>,
+}
+
+fn truncate_utf8_prefix(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_owned()
+}
+
+/// Extract the file path from the leading prefix of an oversized ripgrep `"match"` JSON line.
+fn extract_oversized_match_path(prefix: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(prefix).ok().or_else(|| {
+        // Trim any trailing incomplete UTF-8 sequence from the prefix cut.
+        let mut end = prefix.len();
+        while end > 0 {
+            if let Ok(s) = std::str::from_utf8(&prefix[..end]) {
+                return Some(s);
+            }
+            end -= 1;
+        }
+        None
+    })?;
+    if !text.trim_start().starts_with(r#"{"type":"match""#) {
+        return None;
+    }
+    let after_path = text.split_once(r#""path":{"text":"#)?.1;
+    let path = serde_json::Deserializer::from_str(after_path).into_iter::<String>().next()?.ok()?;
+    (!path.is_empty()).then_some(path)
+}
+
+/// Read one newline-delimited line up to `max_bytes`; if longer, keep only a
+/// small prefix (enough to recover the file path) and drain the rest without
+/// buffering so oversized minified lines cannot OOM discovery.
+fn read_line_capped(
+    reader: &mut impl BufRead,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<(usize, bool)> {
+    buf.clear();
+    let (mut total, mut overflowed) = (0usize, false);
+    loop {
+        let avail = reader.fill_buf()?;
+        if avail.is_empty() {
+            break;
+        }
+        let nl = avail.iter().position(|&b| b == b'\n');
+        let take = nl.map_or(avail.len(), |i| i + 1);
+        total += take;
+        if !overflowed {
+            if buf.len() + take <= max_bytes {
+                buf.extend_from_slice(&avail[..take]);
+            } else {
+                if buf.len() < OVERSIZED_PREFIX_BYTES {
+                    let need = (OVERSIZED_PREFIX_BYTES - buf.len()).min(take);
+                    buf.extend_from_slice(&avail[..need]);
+                } else {
+                    buf.truncate(OVERSIZED_PREFIX_BYTES);
+                }
+                overflowed = true;
+            }
+        }
+        reader.consume(take);
+        if nl.is_some() {
+            break;
+        }
+    }
+    Ok((total, overflowed))
+}
+
+fn parse_matches_streaming(
+    mut reader: impl BufRead,
+    max_results: usize,
+    hit_limit: Option<&AtomicBool>,
+) -> SearchResult {
     let mut result = SearchResult::default();
-    for line in output.lines().map(str::trim).filter(|line| !line.is_empty()) {
-        let Ok(event) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
-        if event["type"] != "match" {
+    let mut total_occurrences = 0usize;
+    let mut buf = Vec::new();
+    while let Ok((n, overflowed)) = read_line_capped(&mut reader, &mut buf, MAX_RG_JSON_LINE_BYTES)
+    {
+        if n == 0 {
+            break;
+        }
+        if overflowed {
+            result.truncated = true;
+            if result.oversized_files.len() < MAX_OVERSIZED_FILES
+                && let Some(path) = extract_oversized_match_path(&buf)
+                && !result.oversized_files.contains(&path)
+            {
+                result.oversized_files.push(path);
+            }
             continue;
         }
-        let data = &event["data"];
+        let Ok(line_str) = std::str::from_utf8(&buf) else { continue };
+        let trimmed = line_str.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(event) = serde_json::from_str::<RgEvent>(trimmed) else { continue };
+        if event.kind != "match" {
+            continue;
+        }
+        let Some(data) = event.data else { continue };
         let (Some(file_path), Some(line_number), Some(text)) = (
-            data["path"]["text"].as_str().filter(|path| !path.is_empty()),
-            data["line_number"].as_u64(),
-            data["lines"]["text"].as_str(),
+            data.path.and_then(|p| p.text).filter(|p| !p.is_empty()),
+            data.line_number,
+            data.lines.and_then(|l| l.text),
         ) else {
             continue;
         };
-        if result.matches.len() >= max_results {
+        if result.matches.len() >= max_results || total_occurrences >= MAX_TOTAL_OCCURRENCES {
             result.truncated = true;
+            if let Some(flag) = hit_limit {
+                flag.store(true, Ordering::Relaxed);
+                break;
+            }
             continue;
         }
-        let text = text.strip_suffix('\n').unwrap_or(text);
-        let submatches = data["submatches"]
-            .as_array()
+        let text = text.strip_suffix('\n').unwrap_or(&text);
+        let text = text.strip_suffix('\r').unwrap_or(text);
+        let remaining = MAX_TOTAL_OCCURRENCES.saturating_sub(total_occurrences);
+        let cap = MAX_MATCHES_PER_LINE.min(remaining);
+        let mut submatches: Vec<(usize, usize)> = data
+            .submatches
             .into_iter()
-            .flatten()
-            .filter_map(|sub| {
-                Some((sub["start"].as_u64()? as usize, sub["end"].as_u64()? as usize))
-            })
+            .filter_map(|s| Some((s.start? as usize, s.end? as usize)))
             .collect();
+        if submatches.len() > cap {
+            submatches.truncate(cap);
+            result.truncated = true;
+        }
+        total_occurrences += submatches.len().max(1);
         result.matches.push(Match {
-            file_path: file_path.to_owned(),
+            file_path,
             line_number: line_number as u32,
-            line_text: text.strip_suffix('\r').unwrap_or(text).to_owned(),
+            line_text: truncate_utf8_prefix(text, MAX_STORED_LINE_BYTES),
             submatches,
         });
     }
     result
 }
 
+/// Read the matches out of `rg --json` output with bounded memory and occurrence caps.
+pub fn parse_matches(output: &str, max_results: usize) -> SearchResult {
+    parse_matches_streaming(std::io::Cursor::new(output.as_bytes()), max_results, None)
+}
+
 /// Search a worktree. Blocks until ripgrep is done; run it off the main thread.
 pub fn search(worktree: &Path, query: &Query, resolver: &PathResolver) -> SearchResult {
+    search_with_cancel(worktree, query, resolver, &AtomicBool::new(false))
+}
+
+/// Search a worktree, aborting and killing ripgrep promptly if `cancel` is set.
+pub fn search_with_cancel(
+    worktree: &Path,
+    query: &Query,
+    resolver: &PathResolver,
+    cancel: &AtomicBool,
+) -> SearchResult {
     if query.text.trim().is_empty() {
         return SearchResult::default();
     }
@@ -98,8 +270,9 @@ pub fn search(worktree: &Path, query: &Query, resolver: &PathResolver) -> Search
         return SearchResult::failed("Worktree path not found");
     }
     let mut command = Command::new(rg);
-    // At most 50 matches from any one file, so one noisy file cannot crowd out the rest.
-    command.args(["--json", "--hidden", "--max-count", "50"]);
+    // Request 51 lines per file so we can distinguish "exactly 50" from "> 50 (truncated)".
+    // Pass --crlf so anchored regexes (e.g. `foo$`) match CRLF disk files like buffers.
+    command.args(["--json", "--hidden", "--crlf", "--max-count", "51"]);
     if !query.is_regex {
         command.arg("-F");
     }
@@ -109,26 +282,77 @@ pub fn search(worktree: &Path, query: &Query, resolver: &PathResolver) -> Search
     for dir in DEFAULT_IGNORED_DIRS {
         command.args(["--glob", &format!("!{dir}")]);
     }
-    command.arg("--").arg(&query.text).arg(worktree).stdin(Stdio::null());
-    let output = match command.output() {
-        Ok(output) => output,
+    command
+        .arg("--")
+        .arg(&query.text)
+        .arg(worktree)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = match command.spawn() {
+        Ok(child) => child,
         Err(error) => return SearchResult::failed(error.to_string()),
     };
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let hit_limit = std::sync::Arc::new(AtomicBool::new(false));
+    let hit_limit_reader = hit_limit.clone();
+    let stdout_thread = std::thread::spawn(move || {
+        use std::io::BufReader;
+        match stdout_pipe.take() {
+            Some(pipe) => {
+                parse_matches_streaming(BufReader::new(pipe), MAX_RESULTS, Some(&hit_limit_reader))
+            }
+            None => SearchResult::default(),
+        }
+    });
+    let stderr_thread = std::thread::spawn(move || {
+        use std::io::Read as _;
+        let mut buf = Vec::new();
+        if let Some(ref mut pipe) = stderr_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = stdout_thread.join();
+            let _ = stderr_thread.join();
+            return SearchResult::default();
+        }
+        if hit_limit.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            break;
+        }
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_thread.join();
+                let _ = stderr_thread.join();
+                return SearchResult::failed(error.to_string());
+            }
+        }
+    }
+    let parsed = stdout_thread.join().unwrap_or_default();
+    let stderr = stderr_thread.join().unwrap_or_default();
+    let stderr = String::from_utf8_lossy(&stderr);
     if stderr.to_lowercase().contains("regex parse error") {
         let first = stderr.lines().find(|line| !line.trim().is_empty()).unwrap_or("Invalid regex");
         return SearchResult::failed(format!("Invalid regex: {}", first.trim()));
     }
-    parse_matches(&String::from_utf8_lossy(&output.stdout), MAX_RESULTS)
+    parsed
 }
 
 /// Lines of output kept from a search on a host: past [`MAX_RESULTS`]
 /// matches however ripgrep spreads them over its JSON lines, and the
 /// search there stops once they are read.
 const HOST_OUTPUT_LINES: usize = 2000;
-
-/// Matches kept from one file, so one noisy file cannot crowd out the rest.
-const MAX_PER_FILE: usize = 50;
 
 /// A POSIX `/bin/sh` script that searches the folder it runs in, on a host.
 /// Its arguments are what [`host_search_args`] gives. It searches with
@@ -167,7 +391,7 @@ else
 fi
 "#,
         lines = HOST_OUTPUT_LINES + 1,
-        per_file = MAX_PER_FILE,
+        per_file = MAX_LINES_PER_FILE,
     )
 }
 
@@ -215,7 +439,7 @@ pub fn parse_host_search(stdout: &[u8], stderr: &[u8], query: &Query) -> SearchR
             in_file = (relative.clone(), 0);
         }
         in_file.1 += 1;
-        if in_file.1 > MAX_PER_FILE {
+        if in_file.1 > MAX_LINES_PER_FILE {
             continue;
         }
         if result.matches.len() >= MAX_RESULTS {
@@ -352,7 +576,7 @@ mod tests {
     use super::*;
 
     fn rg_line(path: &str, line: u32, text: &str, subs: &[(usize, usize)]) -> String {
-        let submatches: Vec<Value> = subs
+        let submatches: Vec<serde_json::Value> = subs
             .iter()
             .map(|(start, end)| serde_json::json!({ "start": start, "end": end }))
             .collect();
@@ -361,6 +585,28 @@ mod tests {
             "data": { "path": { "text": path }, "line_number": line, "lines": { "text": text }, "submatches": submatches },
         })
         .to_string()
+    }
+
+    #[test]
+    fn dense_and_oversized_rg_json_lines_are_bounded_during_discovery() {
+        // 1. Dense single line with 2,500 submatches is capped to MAX_MATCHES_PER_LINE during parsing.
+        let subs: Vec<(usize, usize)> = (0..2_500).map(|i| (i * 2, i * 2 + 1)).collect();
+        let dense = rg_line("/ws/dense.min.js", 7, &"a ".repeat(2_500), &subs);
+        let parsed = parse_matches(&dense, 10);
+        assert!(parsed.truncated);
+        assert_eq!(parsed.matches.len(), 1);
+        assert_eq!(parsed.matches[0].line_number, 7);
+        assert_eq!(parsed.matches[0].submatches.len(), MAX_MATCHES_PER_LINE);
+        assert!(parsed.matches[0].line_text.len() <= MAX_STORED_LINE_BYTES);
+
+        // 2. Single JSON event larger than MAX_RG_JSON_LINE_BYTES is drained without OOM and marks truncated.
+        let huge_text = "x".repeat(700 * 1024);
+        let huge_json = format!(
+            "{{\"type\":\"match\",\"data\":{{\"path\":{{\"text\":\"/ws/huge.min.js\"}},\"lines\":{{\"text\":\"{huge_text}\\n\"}},\"line_number\":42,\"submatches\":[{{\"start\":0,\"end\":716800}}]}}}}\n"
+        );
+        let parsed_huge = parse_matches(&huge_json, 10);
+        assert!(parsed_huge.truncated);
+        assert!(parsed_huge.matches.is_empty());
     }
 
     #[test]
@@ -601,7 +847,7 @@ mod tests {
         let result =
             parse_host_search(format!("grep\n{noisy}{busy}src/b\x001:x\n").as_bytes(), b"", &query);
         let in_a = result.matches.iter().filter(|m| m.file_path == "src/a").count();
-        assert_eq!((in_a, result.matches.len(), result.truncated), (MAX_PER_FILE, 51, false));
+        assert_eq!((in_a, result.matches.len(), result.truncated), (MAX_LINES_PER_FILE, 51, false));
         // Nothing came back but an error.
         let failed = parse_host_search(b"", b"sh: cannot run\n", &query);
         assert_eq!(failed.error.as_deref(), Some("sh: cannot run"));

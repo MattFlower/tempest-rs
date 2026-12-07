@@ -42,8 +42,8 @@ Host worktrees are not in `AppView::worktrees` and have no local repository
 (one may have a repository on its host: see the next section).
 Code that looks a worktree up there finds nothing, which is what keeps
 local-only features away from them; `refused_on_host` turns the commands
-that are still local-only (`LOCAL_ONLY`: scripts, pull requests, the
-Session panel, workspace Claude settings) into a notice. If you
+that are still local-only (`LOCAL_ONLY`: scripts, pull requests, Replace
+in Files, the Session panel, workspace Claude settings) into a notice. If you
 add a command that reads local-only state for the worktree, add it to that
 list. The things that follow the selection by themselves are guarded where
 they start: `refresh_scripts` and the Session panel.
@@ -221,11 +221,15 @@ path form in the file tree, editor tabs, saved session state and layout
   newline), finds the highlights again for the grep tools (with Rust's
   `regex` for a regular expression, so ERE-only syntax is listed but not
   highlighted), drops paths that are absolute, climb out with `..`, or pass
-  through `DEFAULT_IGNORED_DIRS`, and only then applies the 50-per-file and
-  `MAX_RESULTS` caps. Host searches from a window run one at a time behind
-  an async lock (`FindSearches`, kept across panels with the request
-  counter); a later query skips the ones it overtook, so typing never fills
-  herdr-core's `exec` slots. Going to another worktree closes Find.
+  through `DEFAULT_IGNORED_DIRS`, and only then applies the
+  `MAX_LINES_PER_FILE` and `MAX_RESULTS` caps.
+  `SearchWithSnapshots::from_matches` groups the matches by file for the
+  panel without reading them (no snapshot, so nothing to replace against).
+  Host searches from a window run one at a time behind an async lock
+  (`FindSearches`); one whose cancel flag a later query has set skips its
+  turn, so typing never fills herdr-core's `exec` slots. Replace in Files
+  stays local-only: the Show Replace toggle is hidden on a host folder and
+  `replace-in-files` is in `LOCAL_ONLY`.
 - **Git view (`vcs_view.rs`, `host_fs::RemoteGit`)**: shares `GitChanges` via
   the `GitHost` trait. Every Git command runs through `machine.exec` with
   `argv` (`["git", "--literal-pathspecs", ...]`, no shell quoting, `-z`

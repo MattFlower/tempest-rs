@@ -154,6 +154,7 @@ pub(crate) const AVAILABLE_COMMANDS: &[&str] = &[
     "open-settings",
     "run-pane.toggle",
     "find-in-files",
+    "replace-in-files",
     "vcs-view",
     "vcs.refresh",
     "vcs.add-comment",
@@ -1249,10 +1250,6 @@ impl AppView {
         self.file_menu = None;
         self.tab_menu = None;
         self.ensure_worktree_tree(path, cx);
-        // Find's results are another worktree's.
-        if self.selected.as_deref() != Some(path) {
-            self.find = None;
-        }
         self.selected = Some(path.to_owned());
         let win_id = self.window_id.clone();
         self.core.update(cx, |core, cx| {
@@ -1268,7 +1265,9 @@ impl AppView {
             core.schedule_save(cx);
         });
         self.save_layout(cx);
-        // The file tree follows the worktree.
+        // Close Find/Replace on worktree switches so old worktree targets can
+        // never be replaced under the newly selected worktree.
+        self.close_find_panel();
         if self.sidebar_mode == SidebarMode::Files {
             self.show_files(cx);
         }
@@ -1952,6 +1951,7 @@ impl AppView {
             }
             "run-pane.toggle" => self.toggle_run_pane(cx),
             "find-in-files" => self.toggle_find(window, cx),
+            "replace-in-files" => self.toggle_replace(window, cx),
             "vcs-view" if self.selected.is_none() => {}
             // Out of PR Review or the Worktree Manager into a VCS view
             // it was hiding: that is the view asked for, so it stays.

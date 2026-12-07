@@ -1619,9 +1619,7 @@ impl AppView {
                 names.push(folder.machine.clone());
             }
         }
-        if names.is_empty() {
-            return rows;
-        }
+        // The heading is there with no hosts too, for its + button.
         rows.push(
             div()
                 .mt_3()
@@ -3482,12 +3480,10 @@ mod tests {
     #[gpui_kit::test]
     fn the_hosts_heading_has_a_button_that_adds_a_host(cx: &mut gpui_kit::TestAppContext) {
         use super::super::test_support::app_on_repo;
+        // It is there before any host has been added.
         let (_scratch, view, cx) = app_on_repo(cx);
-        view.update(cx, |app, cx| {
-            app.core.update(cx, |core, _| core.host_folders.add("box", "/srv/app").unwrap());
-            cx.notify();
-        });
         cx.run_until_parked();
+        view.update(cx, |app, cx| assert_eq!(app.render_hosts(cx).len(), 1, "only the heading"));
         let bounds = cx.debug_bounds("hosts-add-host").expect("the heading has a + button");
         cx.simulate_click(bounds.center(), gpui_kit::Modifiers::default());
         cx.run_until_parked();

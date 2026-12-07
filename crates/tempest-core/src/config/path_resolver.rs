@@ -44,14 +44,9 @@ fn capture_login_shell_path() -> String {
     // A login shell runs the user's start-up files, which can take as long
     // as they like, or wait for something. The first caller may be the
     // main thread: it is given a few seconds, then the usual places.
-    let shell = if cfg!(target_os = "macos") {
-        "/bin/zsh".to_owned()
-    } else {
-        std::env::var("SHELL")
-            .ok()
-            .filter(|s| !s.trim().is_empty() && Path::new(s).is_file())
-            .unwrap_or_else(|| "/bin/sh".to_owned())
-    };
+    // A shell that reads POSIX syntax: fish, say, would print its PATH
+    // as a list.
+    let shell = crate::shell::login_shell().to_owned();
     let command = [shell, "-l".to_owned(), "-c".to_owned(), "echo $PATH".to_owned()];
     let captured = crate::process::run_with_timeout(
         &command,
@@ -113,6 +108,29 @@ impl PathResolver {
             .find(|candidate| is_executable(candidate))
             .ok_or_else(|| ResolveError::NotFound(binary.to_owned()))
     }
+}
+
+/// For tests whose agents are stand-ins in `bin`: a search path of `bin`
+/// and a directory beside it holding links to only `tools` and the everyday
+/// utilities stand-in scripts use, found on this process's `PATH`. A system
+/// directory such as `/usr/bin` may hold the real `claude` or `codex` (as
+/// Linux packages install them), which a test must never run.
+#[cfg(test)]
+pub(crate) fn stand_in_search_path(bin: &Path, tools: &[&str]) -> String {
+    const EVERYDAY: &[&str] = &[
+        "sh", "bash", "cat", "printf", "echo", "env", "sed", "grep", "head", "tail", "tr", "wc",
+        "cut", "sort", "awk", "sleep", "mkdir", "rm", "cp", "mv", "touch", "ls", "chmod",
+        "dirname", "basename", "mktemp", "date", "tee", "test", "true", "false",
+    ];
+    let tools_dir = bin.with_file_name("tools");
+    std::fs::create_dir_all(&tools_dir).unwrap();
+    let system = PathResolver::with_search_path(std::env::var("PATH").unwrap_or_default());
+    for tool in EVERYDAY.iter().chain(tools) {
+        if let Ok(found) = system.resolve(tool, None) {
+            let _ = std::os::unix::fs::symlink(found, tools_dir.join(tool));
+        }
+    }
+    format!("{}:{}", bin.display(), tools_dir.display())
 }
 
 #[cfg(test)]

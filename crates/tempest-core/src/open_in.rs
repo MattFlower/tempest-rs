@@ -52,7 +52,8 @@ pub const APPS: &[App] = &[
     app("neovim", "Neovim", Editor, &[], &["nvim"]),
     app("vscode", "VS Code", Editor, &["/Applications/Visual Studio Code.app"], &["code"]),
     app("xcode", "Xcode", Editor, &["/Applications/Xcode.app"], &[]),
-    app("zed", "Zed", Editor, &["/Applications/Zed.app"], &["zed"]),
+    // Linux packages name it `zeditor`.
+    app("zed", "Zed", Editor, &["/Applications/Zed.app"], &["zed", "zeditor"]),
     app("alacritty", "Alacritty", Terminal, &["/Applications/Alacritty.app"], &["alacritty"]),
     app(
         "apple-terminal",
@@ -68,6 +69,8 @@ pub const APPS: &[App] = &[
     app("wezterm", "WezTerm", Terminal, &["/Applications/WezTerm.app"], &["wezterm"]),
     app("dolphin", "Dolphin", FileManager, &[], &["dolphin"]),
     app("explorer", "Explorer", FileManager, &[], &["explorer.exe"]),
+    // The desktop's own file manager, whichever it is, on Linux.
+    app("file-manager", "File Manager", FileManager, &[], &["xdg-open"]),
     app("finder", "Finder", FileManager, &["/System/Library/CoreServices/Finder.app"], &[]),
     app("nautilus", "Files (Nautilus)", FileManager, &[], &["nautilus"]),
 ];
@@ -98,16 +101,70 @@ pub enum Open {
 /// The command that opens `dir` in the app with this id. The directory is
 /// always an argument of its own, never part of a script.
 pub fn open_command(id: &str, dir: &str) -> Option<Open> {
+    if cfg!(target_os = "macos") {
+        open_command_macos(id, dir)
+    } else {
+        open_command_linux(id, dir)
+    }
+}
+
+/// The program to run for a [`Open::Spawn`] command: `program` as found on
+/// the search path, or else another of the names its app goes by (Zed is
+/// `zeditor` in Linux packages). Looks at the disk, so off the main thread.
+pub fn spawn_program(program: &str, resolver: &PathResolver) -> std::path::PathBuf {
+    if program.starts_with('/') {
+        return program.into();
+    }
+    let names = APPS
+        .iter()
+        .find(|app| app.binaries.first() == Some(&program))
+        .map_or(&[][..], |app| app.binaries);
+    std::iter::once(program)
+        .chain(names.iter().copied())
+        .find_map(|name| resolver.resolve(name, None).ok())
+        .unwrap_or_else(|| program.into())
+}
+
+fn open_command_linux(id: &str, dir: &str) -> Option<Open> {
+    let spawn =
+        |parts: &[&str]| Some(Open::Spawn(parts.iter().map(|part| part.to_string()).collect()));
+    match id {
+        "cursor" => spawn(&["cursor", dir]),
+        "intellij" => spawn(&["idea", dir]),
+        "neovim" => open_command_macos(id, dir),
+        "vscode" => spawn(&["code", dir]),
+        "zed" => spawn(&["zed", dir]),
+        "alacritty" => spawn(&["alacritty", "--working-directory", dir]),
+        "ghostty" => spawn(&["ghostty", &format!("--working-directory={dir}")]),
+        "gnome-terminal" => spawn(&["gnome-terminal", &format!("--working-directory={dir}")]),
+        "kitty" => spawn(&["kitty", "-d", dir]),
+        "wezterm" => spawn(&["wezterm", "start", "--cwd", dir]),
+        "dolphin" => spawn(&["dolphin", dir]),
+        "explorer" => spawn(&["explorer.exe", dir]),
+        "file-manager" => spawn(&["xdg-open", dir]),
+        "nautilus" => spawn(&["nautilus", dir]),
+        // Mac applications.
+        _ => None,
+    }
+}
+
+fn open_command_macos(id: &str, dir: &str) -> Option<Open> {
     let spawn =
         |parts: &[&str]| Some(Open::Spawn(parts.iter().map(|part| part.to_string()).collect()));
     match id {
         "cursor" => spawn(&["open", "-a", "Cursor", dir]),
         "intellij" => spawn(&["open", "-a", "IntelliJ IDEA", dir]),
         "neovim" => Some(Open::InTerminal(
-            ["/bin/zsh", "-lic", r#"target_dir="$1"; cd "$target_dir" && exec nvim ."#, "_", dir]
-                .iter()
-                .map(|part| part.to_string())
-                .collect(),
+            [
+                crate::shell::login_shell(),
+                "-lic",
+                r#"target_dir="$1"; cd "$target_dir" && exec nvim ."#,
+                "_",
+                dir,
+            ]
+            .iter()
+            .map(|part| part.to_string())
+            .collect(),
         )),
         "vscode" => spawn(&["open", "-a", "Visual Studio Code", dir]),
         "xcode" => spawn(&["open", "-a", "Xcode", dir]),
@@ -129,6 +186,7 @@ pub fn open_command(id: &str, dir: &str) -> Option<Open> {
         }
         "dolphin" => spawn(&["dolphin", dir]),
         "explorer" => spawn(&["explorer.exe", dir]),
+        "file-manager" => spawn(&["xdg-open", dir]),
         "finder" => spawn(&["open", dir]),
         "nautilus" => spawn(&["nautilus", dir]),
         _ => None,
@@ -145,7 +203,7 @@ mod tests {
         let Some(Open::InTerminal(command)) = open_command("neovim", dir) else {
             panic!("neovim runs in a terminal");
         };
-        assert_eq!(command[..2], ["/bin/zsh", "-lic"]);
+        assert_eq!(command[..2], [crate::shell::login_shell(), "-lic"]);
         assert!(!command[2].contains("rm -rf"), "the directory is not part of the script");
         assert_eq!(command.last().map(String::as_str), Some(dir));
     }
@@ -153,6 +211,11 @@ mod tests {
     #[test]
     fn every_app_has_a_command_and_unknown_ids_have_none() {
         for app in APPS {
+            // A Mac application, found by its bundle only, has none elsewhere.
+            if !cfg!(target_os = "macos") && app.binaries.is_empty() {
+                assert_eq!(open_command(app.id, "/ws/app"), None, "{}", app.id);
+                continue;
+            }
             let command = open_command(app.id, "/ws/app")
                 .unwrap_or_else(|| panic!("{} has no command", app.id));
             let parts = match command {
@@ -165,10 +228,17 @@ mod tests {
             );
         }
         assert_eq!(open_command("emacs-deluxe", "/ws"), None);
-        assert_eq!(
-            open_command("finder", "/ws/app"),
-            Some(Open::Spawn(vec!["open".into(), "/ws/app".into()]))
-        );
+        if cfg!(target_os = "macos") {
+            assert_eq!(
+                open_command("finder", "/ws/app"),
+                Some(Open::Spawn(vec!["open".into(), "/ws/app".into()]))
+            );
+        } else {
+            assert_eq!(
+                open_command("zed", "/ws/app"),
+                Some(Open::Spawn(vec!["zed".into(), "/ws/app".into()]))
+            );
+        }
         let ids: std::collections::HashSet<&str> = APPS.iter().map(|app| app.id).collect();
         assert_eq!(ids.len(), APPS.len(), "ids are unique");
     }
@@ -194,5 +264,21 @@ mod tests {
             assert!(names.contains(&"Finder"));
         }
         assert!(!names.contains(&"GNOME Terminal") || cfg!(not(target_os = "macos")));
+    }
+
+    #[test]
+    fn a_program_is_found_by_any_of_its_names() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let zeditor = dir.path().join("zeditor");
+        std::fs::write(&zeditor, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&zeditor, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let resolver = PathResolver::with_search_path(dir.path().to_string_lossy());
+        assert_eq!(spawn_program("zed", &resolver), zeditor);
+        assert_eq!(spawn_program("code", &resolver), std::path::PathBuf::from("code"));
+        assert_eq!(
+            spawn_program("/usr/bin/open", &resolver),
+            std::path::PathBuf::from("/usr/bin/open")
+        );
     }
 }

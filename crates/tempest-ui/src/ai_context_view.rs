@@ -648,7 +648,7 @@ fn item_row<V: 'static>(
             } else {
                 div()
                     .bg(theme::base())
-                    .font_family("Menlo")
+                    .font_family(crate::theme::mono_font())
                     .children(rows.iter().map(plain_unified_row))
             };
             div()

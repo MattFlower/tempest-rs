@@ -2509,6 +2509,10 @@ mod tests {
 
     #[gpui_kit::test]
     fn run_pane_login_shell_sources_zprofile(cx: &mut TestAppContext) {
+        if !tempest_core::shell::is_zsh(tempest_core::shell::login_shell()) {
+            eprintln!("skipped: the login shell is not zsh, which ZDOTDIR is for");
+            return;
+        }
         let (scratch, view, cx) = app_on_repo(cx);
         let worktree = scratch.worktree.clone();
         let zdotdir = scratch.config.join("zdotdir");

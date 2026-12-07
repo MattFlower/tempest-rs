@@ -1405,11 +1405,13 @@ mod tests {
                 tempest_hc::ScratchCore::watch_far(&hc, &session, state.path(), &scratch._core);
             let far = Far { _core, state, session };
             let dir = far.state.path().display();
+            let socket = tempest_hc::scratch_socket(far.state.path(), &far.session);
+            let socket = socket.display();
             std::fs::write(
                 far.state.path().join("link.sh"),
                 format!(
                     "[ -e {dir}/down ] && exit 1\necho $$ > {dir}/link.pid\nunset XDG_RUNTIME_DIR HC_SOCKET HC_SESSION\n\
-                     XDG_STATE_HOME={dir} exec sh -c \"$1\"\n"
+                     XDG_STATE_HOME={dir} HC_SOCKET={socket} exec sh -c \"$1\"\n"
                 ),
             )
             .unwrap();
@@ -1583,7 +1585,11 @@ mod tests {
             return;
         };
         let host = &scratch.host;
-        let script = "trap 'stty size' WINCH; echo ready; read line; exit 3";
+        // Polled rather than trapped: bash 5 (Linux's /bin/sh) runs a WINCH
+        // trap only once `read` returns.
+        let script = "s=$(stty size); echo ready; \
+                      while [ \"$(stty size)\" = \"$s\" ]; do sleep 0.05; done; \
+                      stty size; read line; exit 3";
         let (terminal, events) = host.open(spec(ID, script), TermSize::new(100, 30));
         wait_for(&terminal, "ready");
         terminal.resize(TermSize::new(132, 50));

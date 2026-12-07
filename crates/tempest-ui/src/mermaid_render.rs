@@ -8,7 +8,7 @@
 
 use std::sync::Arc;
 
-use gpui_kit::{App, Image, ImageFormat, Task};
+use gpui_kit::{App, Image, Task};
 
 /// A rasterized Mermaid diagram ready for GPUI `img(...)` rendering.
 #[derive(Clone)]
@@ -44,6 +44,7 @@ pub fn render_mermaid_inline(
 }
 
 /// Convert raw WebKit TIFF bytes into a compact PNG `gpui_kit::Image`.
+#[cfg(target_os = "macos")]
 fn tiff_to_png_image(tiff: &[u8]) -> Result<Arc<Image>, String> {
     let decoded = image::load_from_memory_with_format(tiff, image::ImageFormat::Tiff)
         .map_err(|e| format!("Could not decode diagram snapshot: {e}"))?;
@@ -52,7 +53,7 @@ fn tiff_to_png_image(tiff: &[u8]) -> Result<Arc<Image>, String> {
     decoded
         .write_to(&mut cursor, image::ImageFormat::Png)
         .map_err(|e| format!("Could not encode diagram PNG: {e}"))?;
-    Ok(Arc::new(Image::from_bytes(ImageFormat::Png, png)))
+    Ok(Arc::new(Image::from_bytes(gpui_kit::ImageFormat::Png, png)))
 }
 
 #[cfg(target_os = "macos")]

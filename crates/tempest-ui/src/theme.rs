@@ -1,9 +1,10 @@
 //! Colours: tempest2's dark and light themes. The terminal is dark in
 //! both, as it is in tempest2.
 
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use gpui_kit::{Hsla, rgb};
+use gpui_kit::{Hsla, SharedString, rgb};
 
 /// Whether the light theme is the one in use.
 static LIGHT: AtomicBool = AtomicBool::new(false);
@@ -18,8 +19,25 @@ pub fn set_light(light: bool, cx: &mut gpui_kit::App) {
     use gpui_kit::component::{Theme, ThemeMode};
     LIGHT.store(light, Ordering::Relaxed);
     Theme::change(if light { ThemeMode::Light } else { ThemeMode::Dark }, None, cx);
+    MONO.get_or_init(|| Theme::global(cx).mono_font_family.clone());
     apply_to_components(cx);
     cx.refresh_windows();
+}
+
+static MONO: OnceLock<SharedString> = OnceLock::new();
+
+/// The monospace family for code, paths and figures: Menlo on macOS;
+/// elsewhere one that is installed, as the component library chose it
+/// when the theme was first set (DejaVu Sans Mono, Noto Sans Mono and the
+/// like). A family that is not installed would be drawn proportional.
+pub fn mono_font() -> SharedString {
+    MONO.get().cloned().unwrap_or_else(|| {
+        SharedString::new_static(if cfg!(target_os = "macos") {
+            "Menlo"
+        } else {
+            "DejaVu Sans Mono"
+        })
+    })
 }
 
 fn color(dark: u32, light: u32) -> Hsla {

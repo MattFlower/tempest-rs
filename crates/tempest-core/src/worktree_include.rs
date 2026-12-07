@@ -505,6 +505,8 @@ struct DirPerm {
 }
 
 impl DirPerm {
+    // `st_mode` is a u16 on macOS and a u32 on Linux.
+    #[allow(clippy::unnecessary_cast)]
     fn from_stat(st: &libc::stat) -> Self {
         Self { mode: (st.st_mode as u32) & 0o777, uid: st.st_uid, gid: st.st_gid }
     }
@@ -4589,12 +4591,14 @@ mod tests {
 
     #[test]
     fn refuses_copy_from_private_source_parent_to_shared_destination_parent() {
-        // Place the test root under `/private/tmp` (world-traversable ancestors)
-        // so `private_home (0700)` vs `shared_root (0755)` is the actual
-        // controlling ancestor restriction above the two 0755 checkouts.
+        // Place the test root under `/tmp` (`/private/tmp` on macOS), whose
+        // ancestors are world-traversable, so `private_home (0700)` vs
+        // `shared_root (0755)` is the actual controlling ancestor restriction
+        // above the two 0755 checkouts.
         let pid = std::process::id();
         let ts = crate::time::now_ms();
-        let base = PathBuf::from(format!("/private/tmp/tempest-anc-{pid}-{ts}"));
+        let tmp = if cfg!(target_os = "macos") { "/private/tmp" } else { "/tmp" };
+        let base = PathBuf::from(format!("{tmp}/tempest-anc-{pid}-{ts}"));
         fs::create_dir_all(&base).unwrap();
         struct Cleanup(PathBuf);
         impl Drop for Cleanup {

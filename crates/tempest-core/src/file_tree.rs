@@ -178,20 +178,38 @@ pub fn create_directory(dir: &Path, name: &str) -> Result<PathBuf, FsError> {
 /// Move a file or directory to the Trash, where it can be recovered.
 pub fn move_to_trash(target: &Path) -> Result<(), FsError> {
     target.symlink_metadata()?;
-    // Finder does the moving, directories included. The path is handed
-    // over as an argument, never written into the script.
-    let output = std::process::Command::new("/usr/bin/osascript")
-        .args([
-            "-e",
-            "on run argv",
-            "-e",
-            "tell application \"Finder\" to delete POSIX file (item 1 of argv)",
-            "-e",
-            "end run",
-        ])
-        .arg(target)
-        .output()
-        .map_err(|error| FsError::Other(error.to_string()))?;
+    let output = if cfg!(target_os = "macos") {
+        // Finder does the moving, directories included. The path is handed
+        // over as an argument, never written into the script.
+        std::process::Command::new("/usr/bin/osascript")
+            .args([
+                "-e",
+                "on run argv",
+                "-e",
+                "tell application \"Finder\" to delete POSIX file (item 1 of argv)",
+                "-e",
+                "end run",
+            ])
+            .arg(target)
+            .output()
+    } else {
+        // The desktop's trash (the freedesktop.org one), through GLib's
+        // `gio`, which nearly every desktop has, or trash-cli's `trash-put`.
+        match std::process::Command::new("gio").arg("trash").arg("--").arg(target).output() {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                std::process::Command::new("trash-put").arg("--").arg(target).output().map_err(
+                    |error| match error.kind() {
+                        std::io::ErrorKind::NotFound => std::io::Error::other(
+                            "Moving to the trash needs gio (GLib) or trash-put (trash-cli)",
+                        ),
+                        _ => error,
+                    },
+                )
+            }
+            other => other,
+        }
+    }
+    .map_err(|error| FsError::Other(error.to_string()))?;
     if output.status.success() {
         return Ok(());
     }

@@ -4281,10 +4281,11 @@ pub mod test_support {
             std::fs::write(
                 &script,
                 format!(
-                    "[ -e {0}.down ] && exit 1\necho $$ > {0}\nunset XDG_RUNTIME_DIR HC_SOCKET HC_SESSION\n{2}XDG_STATE_HOME={1} exec sh -c \"$1\"\n",
+                    "[ -e {0}.down ] && exit 1\necho $$ > {0}\nunset XDG_RUNTIME_DIR HC_SOCKET HC_SESSION\n{2}XDG_STATE_HOME={1} HC_SOCKET={3} exec sh -c \"$1\"\n",
                     noted.display(),
                     far_state.path().display(),
                     home_env,
+                    tempest_hc::scratch_socket(far_state.path(), &far_session).display(),
                 ),
             )
             .unwrap();
@@ -5373,9 +5374,10 @@ mod tests {
         std::fs::write(
             &far2_link,
             format!(
-                "unset XDG_RUNTIME_DIR HC_SOCKET HC_SESSION\ntee -a {} | XDG_STATE_HOME={} sh -c \"$1\"\n",
+                "unset XDG_RUNTIME_DIR HC_SOCKET HC_SESSION\ntee -a {} | XDG_STATE_HOME={} HC_SOCKET={} sh -c \"$1\"\n",
                 far2_wire_log.display(),
                 far2_state.path().display(),
+                tempest_hc::scratch_socket(far2_state.path(), &far2_session).display(),
             ),
         )
         .unwrap();

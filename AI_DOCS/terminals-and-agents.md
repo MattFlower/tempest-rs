@@ -193,7 +193,8 @@ same as one launched from a tab; the app adopts a terminal it did not start
 when it sees it in herdr-core's events.
 
 Keys for Pi, Codex and Antigravity (Settings, Environment) are named in
-`config.json` and kept in the Keychain (service `AGENT_ENV_SERVICE`). They
+`config.json` and kept in the Keychain (service `AGENT_ENV_SERVICE`; on
+Linux the Secret Service, through `secret-tool`). They
 reach the agent in its environment, never on a command line, together with
 `TEMPEST_AGENT_ENV_NAMES` listing them. The `tempest` binary removes those
 names from its own environment before doing anything, so a prepare script

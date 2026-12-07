@@ -25,8 +25,9 @@ use tempest_term::osc::ProgressState;
 use tempest_term::{
     Cell, ScrollAmount, SelectionKind, Snapshot, TermSize, Terminal, TerminalEvent, palette,
 };
+use tempest_ui::keys::{TerminalCommand, terminal_command_label};
 
-actions!(terminal, [SendTab, SendBackTab]);
+actions!(terminal, [SendTab, SendBackTab, SendControlQ]);
 
 /// The key context of a terminal, for the keys it binds over the window's.
 pub const KEY_CONTEXT: &str = "Terminal";
@@ -39,6 +40,10 @@ pub fn key_bindings() -> Vec<KeyBinding> {
     vec![
         KeyBinding::new("tab", SendTab, context),
         KeyBinding::new("shift-tab", SendBackTab, context),
+        // Off macOS, Ctrl+Q quits the window's way; in a terminal it is the
+        // program's (Emacs's quoted insert, flow control).
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-q", SendControlQ, context),
     ]
 }
 
@@ -384,33 +389,51 @@ impl TerminalView {
                 .child(div().h(px(1.)).mx_2().my_1().bg(theme::surface1()));
         }
         let list = list
-            .child(item("terminal-menu-copy", "Copy", "⌘C", can_copy).on_click(cx.listener(
-                |this, _, _, cx| {
+            .child(
+                item(
+                    "terminal-menu-copy",
+                    "Copy",
+                    terminal_command_label(TerminalCommand::Copy),
+                    can_copy,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
                     this.menu = None;
                     if let Some(text) = this.terminal.selection_text() {
                         cx.write_to_clipboard(ClipboardItem::new_string(text));
                     }
                     cx.notify();
-                },
-            )))
-            .child(item("terminal-menu-paste", "Paste", "⌘V", true).on_click(cx.listener(
-                |this, _, window, cx| {
+                })),
+            )
+            .child(
+                item(
+                    "terminal-menu-paste",
+                    "Paste",
+                    terminal_command_label(TerminalCommand::Paste),
+                    true,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
                     this.menu = None;
                     if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
                         this.terminal.paste(&text);
                     }
                     this.focus.focus(window, cx);
                     cx.notify();
-                },
-            )))
+                })),
+            )
             .child(div().h(px(1.)).mx_2().my_1().bg(theme::surface1()))
-            .child(item("terminal-menu-find", "Find…", "⌘F", true).on_click(cx.listener(
-                |this, _, window, cx| {
+            .child(
+                item(
+                    "terminal-menu-find",
+                    "Find…",
+                    terminal_command_label(TerminalCommand::Find),
+                    true,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
                     this.menu = None;
                     this.open_search(window, cx);
                     cx.notify();
-                },
-            )));
+                })),
+            );
         Some(
             gpui_kit::deferred(gpui_kit::anchored().position(position).child(list))
                 .with_priority(2)
@@ -483,26 +506,29 @@ impl TerminalView {
             return;
         }
         // Once the process has exited, any key closes the tab.
-        if self.exit_code.is_some() && !modifiers.platform {
+        if self.exit_code.is_some() && !tempest_ui::keys::command_held(&modifiers) {
             cx.emit(TerminalViewEvent::CloseRequested);
             cx.stop_propagation();
             return;
         }
-        if modifiers.platform {
-            match keystroke.key.as_str() {
-                "v" => {
+        if let Some(command) = tempest_ui::keys::terminal_command(keystroke) {
+            match command {
+                TerminalCommand::Paste => {
                     if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
                         self.terminal.paste(&text);
                     }
                 }
-                "f" => self.open_search(window, cx),
-                "c" => match self.terminal.selection_text() {
+                TerminalCommand::Find => self.open_search(window, cx),
+                TerminalCommand::Copy => match self.terminal.selection_text() {
                     Some(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
                     None => return,
                 },
-                _ => return,
             }
             cx.stop_propagation();
+            return;
+        }
+        // Other ⌘ keys are the window's, never the program's.
+        if modifiers.platform {
             return;
         }
         // Shift with the paging keys reads the scrollback, as in most terminals.
@@ -570,6 +596,23 @@ impl TerminalView {
             key: "tab",
             text: Some("\t"),
             mods: Mods { control: false, alt: false, shift: back, platform: false },
+        };
+        self.terminal.send_key(key);
+        cx.notify();
+    }
+
+    /// Ctrl+Q to the program, which the window would otherwise take for
+    /// Quit. Only for the terminal itself, as with Tab.
+    fn send_control_q(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.focus.is_focused(window) || !self.composing.borrow().is_empty() {
+            cx.propagate();
+            return;
+        }
+        self.terminal.clear_selection();
+        let key = Key {
+            key: "q",
+            text: Some("q"),
+            mods: Mods { control: true, alt: false, shift: false, platform: false },
         };
         self.terminal.send_key(key);
         cx.notify();
@@ -766,17 +809,25 @@ impl TerminalView {
     }
 }
 
-/// The first installed font from tempest2's terminal font list.
+/// The first installed font from tempest2's terminal font list; on Linux
+/// the desktop's own monospace font (fontconfig's), as other terminals
+/// use, ahead of it. Else the monospace family the rest of the app uses.
 fn terminal_font_family(cx: &App) -> SharedString {
-    static FAMILY: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
-    let family = FAMILY.get_or_init(|| {
-        let installed = cx.text_system().all_font_names();
-        ["MesloLGS Nerd Font", "SF Mono", "Menlo", "Monaco", "Courier New"]
-            .into_iter()
-            .find(|family| installed.iter().any(|name| name == family))
-            .unwrap_or("Menlo")
-    });
-    SharedString::from(*family)
+    static FAMILY: std::sync::OnceLock<SharedString> = std::sync::OnceLock::new();
+    FAMILY
+        .get_or_init(|| {
+            let installed = cx.text_system().all_font_names();
+            let system = crate::native::system_monospace_family();
+            system
+                .as_deref()
+                .into_iter()
+                .chain(["MesloLGS Nerd Font", "SF Mono", "Menlo", "Monaco"])
+                .chain(["DejaVu Sans Mono", "Noto Sans Mono", "Liberation Mono", "Courier New"])
+                .find(|family| installed.iter().any(|name| name == family))
+                .map(|family| SharedString::from(family.to_owned()))
+                .unwrap_or_else(tempest_ui::theme::mono_font)
+        })
+        .clone()
 }
 
 fn color(rgb_value: u32) -> Hsla {
@@ -993,6 +1044,9 @@ impl Render for TerminalView {
             )
             .on_action(
                 cx.listener(|this, _: &SendBackTab, window, cx| this.send_tab(true, window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &SendControlQ, window, cx| this.send_control_q(window, cx)),
             )
             .on_key_down(cx.listener(Self::key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
@@ -1329,6 +1383,39 @@ mod tests {
         assert!(text.contains("a\tb^[[Z"), "not one Tab between a and b: {text:?}");
         let still_focused = cx.update(|window, cx| view.read(cx).focus_handle().is_focused(window));
         assert!(still_focused, "Tab moved the focus away from the terminal");
+    }
+
+    /// Off macOS, Ctrl+Q is the window's Quit everywhere but in a
+    /// terminal, and Ctrl+Shift+V and Ctrl+Shift+F are the terminal's
+    /// Paste and Find, as in Linux terminals.
+    #[cfg(not(target_os = "macos"))]
+    #[gpui_kit::test]
+    fn ctrl_keys_are_the_programs_and_ctrl_shift_the_terminals(cx: &mut TestAppContext) {
+        gpui_kit::actions!(terminal_test, [QuitForTest]);
+        let quit = std::rc::Rc::new(std::cell::Cell::new(false));
+        let quitting = quit.clone();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            // In the order the app binds them.
+            cx.bind_keys([KeyBinding::new("ctrl-q", QuitForTest, None)]);
+            cx.bind_keys(key_bindings());
+            cx.on_action(move |_: &QuitForTest, _| quitting.set(true));
+        });
+        // `-ixon`: with flow control on, the line discipline would eat Ctrl+Q.
+        let (terminal, view, cx, _windows) =
+            terminal_running("stty -ixon; printf 'flow-off\\n'; cat -v", cx);
+        wait_for(&terminal, cx, "flow-off");
+        cx.simulate_keystrokes("ctrl-q");
+        cx.run_until_parked();
+        assert!(!quit.get(), "Ctrl+Q in a terminal quit instead of reaching the program");
+        cx.simulate_keystrokes("ctrl-r enter");
+        wait_for(&terminal, cx, "^Q^R");
+
+        cx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("pasted".into())));
+        cx.simulate_keystrokes("ctrl-shift-v enter");
+        wait_for(&terminal, cx, "pasted");
+        cx.simulate_keystrokes("ctrl-shift-f");
+        view.read_with(cx, |view, _| assert!(view.search.is_some()));
     }
 
     #[gpui_kit::test]

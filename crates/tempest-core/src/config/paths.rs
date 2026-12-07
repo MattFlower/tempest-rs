@@ -15,6 +15,18 @@ pub fn is_release() -> bool {
     CHANNEL == "stable"
 }
 
+/// The app's identifier: its bundle's on macOS (`scripts/bundle.sh`); on
+/// Linux its windows' app id, which the desktop matches to a `.desktop`
+/// file of the same name for the icon and name it shows.
+pub fn app_id() -> &'static str {
+    if is_release() { "com.tempest.app" } else { "com.tempest.app.dev" }
+}
+
+/// The app's name as the desktop shows it.
+pub fn app_name() -> &'static str {
+    if is_release() { "Tempest" } else { "Tempest Dev" }
+}
+
 /// Directory name under `~/.config`. A released build uses `tempest`, the
 /// directory every Tempest before it used; a development build keeps to
 /// its own so that it cannot touch the real installation's config,

@@ -22,9 +22,9 @@ use gpui_kit::{
     Context, Entity, EventEmitter, Focusable, Hsla, KeyBinding, KeyDownEvent, Subscription, Window,
     actions, div, px, rgb,
 };
-use tempest_core::browser::console::{
-    ConsoleBuffer, ConsoleFilter, ConsoleLevel, MAX_MESSAGES_PER_SECOND,
-};
+#[cfg(target_os = "macos")]
+use tempest_core::browser::console::MAX_MESSAGES_PER_SECOND;
+use tempest_core::browser::console::{ConsoleBuffer, ConsoleFilter, ConsoleLevel};
 use tempest_core::browser::control::{ControlState, worktree_store_uuid};
 use tempest_core::browser::pick::{
     Attachments, PICKER_SCRIPT, Pick, PickMessage, Rect, STOP_PICKER_SCRIPT, expired_captures,
@@ -1206,8 +1206,8 @@ impl BrowserView {
             self.navigation.set(self.navigation.get().wrapping_add(1));
             self.state.url = "about:blank".to_owned();
             self.committed_url.clear();
-            let disposed = self.page.take();
-            drop(disposed);
+            // Dropped now: on macOS that takes the WKWebView down.
+            self.page = None;
             self.pending_disposed_reload = Some("about:blank".to_owned());
         }
         self.console.push_system_entry(
@@ -1258,8 +1258,8 @@ impl BrowserView {
             self.state.loading = false;
             self.state.url = "about:blank".to_owned();
             self.committed_url.clear();
-            let disposed = self.page.take();
-            drop(disposed);
+            // Dropped now: on macOS that takes the WKWebView down.
+            self.page = None;
             self.pending_disposed_reload = Some("about:blank".to_owned());
         }
     }
@@ -2822,10 +2822,14 @@ impl Render for BrowserView {
                     )
             })
             .child(
-                tool("browser-pick", IconName::Crosshair, "Pick an Element or Region (⌘⇧E)")
-                    .selected(self.picking)
-                    .disabled(self.state.url.is_empty())
-                    .on_click(cx.listener(|this, _, window, cx| this.toggle_pick(window, cx))),
+                tool(
+                    "browser-pick",
+                    IconName::Crosshair,
+                    tempest_core::keystroke::shortcut_label("Pick an Element or Region (⌘⇧E)"),
+                )
+                .selected(self.picking)
+                .disabled(self.state.url.is_empty())
+                .on_click(cx.listener(|this, _, window, cx| this.toggle_pick(window, cx))),
             )
             .when(show_downloads_button, |toolbar| {
                 toolbar.child(
@@ -3519,7 +3523,7 @@ impl BrowserView {
                                 .ghost()
                                 .xsmall()
                                 .icon(IconName::FolderOpen)
-                                .tooltip("Reveal in Finder")
+                                .tooltip(tempest_ui::native::REVEAL_LABEL)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.open_download(entry_id, true, cx);
                                 })),
@@ -3727,9 +3731,8 @@ impl BrowserView {
         self.next_ref_id = self.next_ref_id.saturating_add(1);
 
         // Synchronously detach and drop the old WKWebView before enabling input.
-        let disposed_page = self.page.take();
-        let had_page = disposed_page.is_some();
-        drop(disposed_page);
+        let had_page = self.page.is_some();
+        self.page = None;
 
         #[cfg(any(test, feature = "test-support"))]
         {
@@ -4790,6 +4793,7 @@ const MAX_CAPTURE_DIM_CSS: f64 = 4096.0;
 /// Maximum CSS pixel area accepted for a screenshot capture (16 MP).
 const MAX_CAPTURE_PIXELS: f64 = 16_000_000.0;
 /// Maximum raw TIFF byte size copied from native WebKit `NSData` (64 MiB).
+#[cfg(target_os = "macos")]
 const MAX_NATIVE_TIFF_BYTES: usize = 64 * 1024 * 1024;
 
 /// Validate and bound a caller-supplied screenshot rectangle.

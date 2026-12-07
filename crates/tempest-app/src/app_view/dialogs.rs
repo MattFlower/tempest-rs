@@ -486,8 +486,8 @@ impl AppView {
                 self.close_dialog(window, cx);
                 true
             }
-            "s" if modifiers.platform
-                && !modifiers.control
+            "s" if tempest_ui::keys::command_held(&modifiers)
+                && (!cfg!(target_os = "macos") || !modifiers.control)
                 && !modifiers.alt
                 && !modifiers.shift =>
             {
@@ -2508,7 +2508,7 @@ impl AppView {
                                                 .child(
                                                     div()
                                                         .truncate()
-                                                        .font_family("Menlo")
+                                                        .font_family(tempest_ui::theme::mono_font())
                                                         .text_color(theme::overlay())
                                                         .child(preview),
                                                 )
@@ -2625,7 +2625,10 @@ impl AppView {
                                 .items_center()
                                 .gap_2()
                                 .child(
-                                    div().flex_1().font_family("Menlo").child(field(&editor.file)),
+                                    div()
+                                        .flex_1()
+                                        .font_family(tempest_ui::theme::mono_font())
+                                        .child(field(&editor.file)),
                                 )
                                 .child(
                                     Button::new("repo-script-browse")
@@ -2653,7 +2656,7 @@ impl AppView {
                                 .border_1()
                                 .border_color(theme::surface1())
                                 .overflow_hidden()
-                                .font_family("Menlo")
+                                .font_family(tempest_ui::theme::mono_font())
                                 .child(Textarea::new(&editor.command).appearance(false).h(px(88.)))
                                 .into_any_element()
                         };
@@ -2685,37 +2688,39 @@ impl AppView {
                             ));
                         }
                         for (param_index, row) in editor.parameters.iter().enumerate() {
-                            params_section = params_section.child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .child(div().flex_1().child(field(&row.display_name)))
-                                    .child(
-                                        div().flex_1().font_family("Menlo").child(field(&row.name)),
-                                    )
-                                    .child(
-                                        Button::new(SharedString::from(format!(
-                                            "repo-script-param-remove-{param_index}"
-                                        )))
-                                        .debug_selector(move || {
-                                            format!("repo-script-param-remove-{param_index}")
-                                        })
-                                        .ghost()
-                                        .xsmall()
-                                        .disabled(busy)
-                                        .icon(IconName::X)
-                                        .tooltip("Remove parameter")
-                                        .on_click(
-                                            cx.listener(move |this, _, _, cx| {
+                            params_section =
+                                params_section.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(div().flex_1().child(field(&row.display_name)))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .font_family(tempest_ui::theme::mono_font())
+                                                .child(field(&row.name)),
+                                        )
+                                        .child(
+                                            Button::new(SharedString::from(format!(
+                                                "repo-script-param-remove-{param_index}"
+                                            )))
+                                            .debug_selector(move || {
+                                                format!("repo-script-param-remove-{param_index}")
+                                            })
+                                            .ghost()
+                                            .xsmall()
+                                            .disabled(busy)
+                                            .icon(IconName::X)
+                                            .tooltip("Remove parameter")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.remove_custom_script_parameter(
                                                     param_index,
                                                     cx,
                                                 );
-                                            }),
+                                            })),
                                         ),
-                                    ),
-                            );
+                                );
                         }
 
                         let test_status: Option<AnyElement> = match &editor.test_run {
@@ -3196,7 +3201,7 @@ impl AppView {
                             .gap_2()
                             .text_size(px(12.))
                             .child(div().w(px(12.)).text_color(colour).child(mark))
-                            .child(div().font_family("Menlo").child(*name))
+                            .child(div().font_family(tempest_ui::theme::mono_font()).child(*name))
                             .child(div().flex_1())
                             .child(div().text_color(colour).child(note)),
                     );

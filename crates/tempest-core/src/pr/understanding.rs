@@ -2685,7 +2685,7 @@ Binary files a/assets/logo.png and b/assets/logo.png differ
         fn new() -> Self {
             let dir = tempfile::tempdir().unwrap();
             std::fs::create_dir_all(dir.path().join("bin")).unwrap();
-            let search = format!("{}:/usr/bin:/bin", dir.path().join("bin").display());
+            let search = crate::config::stand_in_search_path(&dir.path().join("bin"), &["git"]);
             Self {
                 resolver: PathResolver::with_search_path(search),
                 config: AppConfig::default(),

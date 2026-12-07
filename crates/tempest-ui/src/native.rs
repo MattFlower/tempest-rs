@@ -16,6 +16,10 @@ use std::process::{Command, Stdio};
 
 use gpui_kit::{App, SystemNotification};
 
+/// What showing a file in the file manager is called here.
+pub const REVEAL_LABEL: &str =
+    if cfg!(target_os = "macos") { "Reveal in Finder" } else { "Show in File Manager" };
+
 /// Run a short helper program without waiting on the calling thread.
 fn run_detached(mut command: Command) {
     command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
@@ -232,13 +236,13 @@ enum Route {
     Centre,
     /// `osascript`, for a run outside a bundle.
     Osascript,
-    /// Nowhere: not macOS.
-    None,
+    /// The desktop's notification service (XDG, over D-Bus): not macOS.
+    Desktop,
 }
 
 fn route_for(macos: bool, bundle_identifier: Option<&str>) -> Route {
     match (macos, bundle_identifier) {
-        (false, _) => Route::None,
+        (false, _) => Route::Desktop,
         (true, Some(identifier)) if !identifier.is_empty() => Route::Centre,
         (true, _) => Route::Osascript,
     }
@@ -433,19 +437,19 @@ pub async fn delivered_notifications() -> Vec<tempest_core::attention::Delivered
 /// back, and a click on it is reported with it.
 pub fn post_notification(identifier: &str, title: &str, body: &str, cx: &App) {
     match route() {
-        Route::Centre => cx.show_system_notification(SystemNotification {
+        Route::Centre | Route::Desktop => cx.show_system_notification(SystemNotification {
             tag: identifier.to_owned().into(),
             title: title.to_owned().into(),
             body: body.to_owned().into(),
             actions: Vec::new(),
         }),
         Route::Osascript => post_with_osascript(title, body),
-        Route::None => {}
     }
 }
 
 /// Take back a banner, delivered or not yet shown. Banners posted through
-/// `osascript` cannot be taken back.
+/// `osascript` cannot be taken back, nor can those on a Linux desktop,
+/// whose notification service closes them by an id only it knows.
 pub fn withdraw_notification(identifier: &str, cx: &App) {
     if route() == Route::Centre {
         cx.dismiss_system_notification(identifier).detach();
@@ -456,8 +460,15 @@ pub fn withdraw_notification(identifier: &str, cx: &App) {
 /// notification centre, for at most `limit`: quitting straight after
 /// posting would lose the banner.
 pub async fn notifications_posted(cx: &gpui_kit::AsyncApp, limit: std::time::Duration) {
-    if route() != Route::Centre {
-        return;
+    match route() {
+        Route::Centre => {}
+        Route::Osascript => return,
+        // Each banner is handed to the session bus from a thread of its
+        // own, which nothing reports on: give them a moment.
+        Route::Desktop => {
+            cx.background_executor().timer(limit.min(DESKTOP_POST_WAIT)).await;
+            return;
+        }
     }
     // Requests are carried out in order, so once this one is done the
     // earlier ones are too. Nothing is posted under this identifier.
@@ -465,6 +476,9 @@ pub async fn notifications_posted(cx: &gpui_kit::AsyncApp, limit: std::time::Dur
     let timer = cx.background_executor().timer(limit);
     futures::future::select(std::pin::pin!(done), std::pin::pin!(timer)).await;
 }
+
+/// How long a Linux desktop is given to take banners before quitting.
+const DESKTOP_POST_WAIT: std::time::Duration = std::time::Duration::from_millis(400);
 
 fn post_with_osascript(title: &str, body: &str) {
     // The text travels as arguments, never as script source.
@@ -482,9 +496,16 @@ fn post_with_osascript(title: &str, body: &str) {
     run_detached(command);
 }
 
+/// Whether `name` could name a sound: letters, digits, spaces and dashes,
+/// so that it can never climb out of a sounds folder.
+fn plausible_sound_name(name: &str) -> bool {
+    !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == ' ' || c == '-')
+}
+
 /// Where a named system sound lives, if there is one by that name.
+#[cfg(target_os = "macos")]
 fn sound_file(name: &str) -> Option<std::path::PathBuf> {
-    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == ' ') {
+    if !plausible_sound_name(name) {
         return None;
     }
     let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
@@ -500,20 +521,118 @@ fn sound_file(name: &str) -> Option<std::path::PathBuf> {
         .find(|file| file.is_file())
 }
 
+/// The freedesktop sound-theme event that stands in for one of the macOS
+/// alert sounds the settings offer, so that a config written on a Mac
+/// still makes a sound on Linux. Any other name is looked up as it is.
+#[cfg(not(target_os = "macos"))]
+fn desktop_sound_event(name: &str) -> &str {
+    match name {
+        "Basso" => "dialog-error",
+        "Blow" => "window-attention",
+        "Bottle" => "bell",
+        "Frog" => "dialog-warning",
+        "Funk" => "device-removed",
+        "Glass" => "message-new-instant",
+        "Hero" => "complete",
+        "Morse" => "dialog-information",
+        "Ping" => "message",
+        "Pop" => "device-added",
+        "Purr" => "service-login",
+        "Sosumi" => "window-question",
+        "Submarine" => "service-logout",
+        "Tink" => "audio-volume-change",
+        other => other,
+    }
+}
+
+/// Where a named system sound lives, if there is one by that name: the
+/// freedesktop sound theme, in the user's data folder and then the
+/// system's (`XDG_DATA_HOME`, `XDG_DATA_DIRS`).
+#[cfg(not(target_os = "macos"))]
+fn sound_file(name: &str) -> Option<std::path::PathBuf> {
+    use std::path::PathBuf;
+
+    if !plausible_sound_name(name) {
+        return None;
+    }
+    let event = desktop_sound_event(name);
+    let data_home = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")));
+    let data_dirs = std::env::var("XDG_DATA_DIRS")
+        .ok()
+        .filter(|dirs| !dirs.is_empty())
+        .unwrap_or_else(|| "/usr/local/share:/usr/share".to_owned());
+    let folders = data_home
+        .into_iter()
+        .chain(data_dirs.split(':').map(PathBuf::from).filter(|path| path.is_absolute()))
+        .map(|data| data.join("sounds/freedesktop/stereo"));
+    folders
+        .flat_map(|folder| {
+            ["oga", "ogg", "wav"].map(|extension| folder.join(format!("{event}.{extension}")))
+        })
+        .find(|file| file.is_file())
+}
+
+/// Play a sound file and wait for it: `afplay` on macOS; on Linux the
+/// first of PipeWire's and PulseAudio's players that is installed.
+fn play_file(file: &std::path::Path) {
+    let players: &[&str] =
+        if cfg!(target_os = "macos") { &["/usr/bin/afplay"] } else { &["pw-play", "paplay"] };
+    for player in players {
+        let mut command = Command::new(player);
+        command.arg(file).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        match command.status() {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            _ => return,
+        }
+    }
+}
+
 /// Play a system sound by name, such as "Glass". Both the file lookup and
-/// `afplay` run off the main thread.
+/// the player run off the main thread.
 pub fn play_sound(name: &str) {
-    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == ' ') {
+    if !plausible_sound_name(name) {
         return;
     }
     let name = name.to_owned();
     std::thread::spawn(move || {
         if let Some(file) = sound_file(&name) {
-            let mut command = Command::new("/usr/bin/afplay");
-            command.arg(file).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-            let _ = command.status();
+            play_file(&file);
         }
     });
+}
+
+/// The family fontconfig gives for `monospace`: the font the user chose for
+/// terminals on a Linux desktop. Asked once (`fc-match`) and kept; start
+/// it early off the main thread ([`prefetch_system_monospace_family`]) so
+/// that the first terminal does not wait on it. Always `None` on macOS.
+pub fn system_monospace_family() -> Option<String> {
+    static FAMILY: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    FAMILY
+        .get_or_init(|| {
+            if cfg!(target_os = "macos") {
+                return None;
+            }
+            let output = Command::new("fc-match")
+                .args(["--format", "%{family[0]}", "monospace"])
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+                .ok()
+                .filter(|output| output.status.success())?;
+            let family = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+            (!family.is_empty()).then_some(family)
+        })
+        .clone()
+}
+
+/// Look up [`system_monospace_family`] on a thread of its own.
+pub fn prefetch_system_monospace_family() {
+    if !cfg!(target_os = "macos") {
+        std::thread::spawn(system_monospace_family);
+    }
 }
 
 /// Global top-left display rectangles `(x, y, width, height)` keyed by display
@@ -618,12 +737,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_notification_centre_is_used_only_from_a_bundle() {
+    fn the_notification_centre_is_used_only_from_a_bundle_and_the_desktop_service_off_macos() {
         assert_eq!(route_for(true, Some("com.tempest.app")), Route::Centre);
         assert_eq!(route_for(true, Some("com.tempest.app.dev")), Route::Centre);
         assert_eq!(route_for(true, None), Route::Osascript);
         assert_eq!(route_for(true, Some("")), Route::Osascript);
-        assert_eq!(route_for(false, Some("com.tempest.app")), Route::None);
+        assert_eq!(route_for(false, Some("com.tempest.app")), Route::Desktop);
+        assert_eq!(route_for(false, None), Route::Desktop);
         // `cargo test` runs outside any bundle.
         if cfg!(target_os = "macos") {
             assert_eq!(route(), Route::Osascript);
@@ -633,9 +753,13 @@ mod tests {
 
     #[test]
     fn sounds_are_found_by_name_only() {
-        if cfg!(target_os = "macos") {
+        if cfg!(target_os = "macos")
+            || std::path::Path::new("/usr/share/sounds/freedesktop/stereo/message-new-instant.oga")
+                .is_file()
+        {
             assert!(sound_file("Glass").is_some());
         }
+        assert_eq!(sound_file("../etc/passwd"), None);
         assert_eq!(sound_file("../../etc/passwd"), None);
         assert_eq!(sound_file(""), None);
         assert_eq!(sound_file("No Such Sound Anywhere"), None);

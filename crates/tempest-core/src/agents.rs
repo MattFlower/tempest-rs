@@ -67,7 +67,11 @@ fn shell_escape_if_needed(text: &str) -> String {
 /// sourced, replacing the shell with the program.
 fn through_login_shell(parts: &[String]) -> Vec<String> {
     let quoted: Vec<String> = parts.iter().map(|part| shell_quote(part)).collect();
-    vec!["/bin/zsh".to_owned(), "-lic".to_owned(), format!("exec {}", quoted.join(" "))]
+    vec![
+        crate::shell::login_shell().to_owned(),
+        "-lic".to_owned(),
+        format!("exec {}", quoted.join(" ")),
+    ]
 }
 
 /// A TOML basic string. JSON's string escapes are a subset of TOML's.
@@ -946,7 +950,8 @@ pub struct AgentLauncher<'a> {
     /// directory unless set.
     pub antigravity_root: Option<&'a Path>,
     /// Wrap the command via POSIX `hosts::login_line_with_path` (works with
-    /// bash, zsh, fish, and sh on Linux and macOS) instead of `/bin/zsh -lic`.
+    /// bash, zsh, fish, and sh on Linux and macOS) instead of the login
+    /// shell's `-lic`. For SSH hosts, whose shell is not known here.
     pub use_posix_login_shell: bool,
     /// Directory to prepend to `PATH` inside the login shell wrapper (used on
     /// SSH hosts so `~/.local/share/tempest/bin` is on `PATH`).
@@ -970,7 +975,7 @@ impl<'a> AgentLauncher<'a> {
     }
 
     fn wrap_command(&self, parts: &[String]) -> Vec<String> {
-        if (self.use_posix_login_shell || cfg!(not(target_os = "macos")))
+        if self.use_posix_login_shell
             && let Some((program, args)) = parts.split_first()
         {
             let prepend = self.prepend_path.map(|p| p.to_string_lossy().into_owned());
@@ -1393,7 +1398,7 @@ mod tests {
 
     /// The command line as the login shell will see it.
     fn shell_line(command: &AgentCommand) -> &str {
-        assert_eq!(&command.command[..2], ["/bin/zsh", "-lic"]);
+        assert_eq!(&command.command[..2], [crate::shell::login_shell(), "-lic"]);
         &command.command[2]
     }
 

@@ -428,7 +428,9 @@ fn start_local_pty(options: SpawnOptions, size: TermSize) -> std::io::Result<Sta
             command
         }
         None => {
-            let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
+            let shell = std::env::var("SHELL").unwrap_or_else(|_| {
+                if cfg!(target_os = "macos") { "/bin/zsh" } else { "/bin/sh" }.into()
+            });
             let mut command = CommandBuilder::new(shell);
             command.arg("-l");
             command

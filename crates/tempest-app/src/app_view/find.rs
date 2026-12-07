@@ -1513,7 +1513,7 @@ fn preview_code_row(
 ) -> gpui_kit::Div {
     hbox()
         .gap_1()
-        .font_family("Menlo")
+        .font_family(tempest_ui::theme::mono_font())
         .text_size(px(11.5))
         .text_color(text_color)
         .child(div().flex_none().text_color(sign_color).child(sign))
@@ -2058,11 +2058,13 @@ impl AppView {
                         .text_color(theme::subtext())
                         .child(loc),
                 )
-                .child(div().flex_1().truncate().font_family("Menlo").child(highlighted_line(
-                    trimmed,
-                    hl,
-                    style(theme::blue()),
-                )));
+                .child(
+                    div()
+                        .flex_1()
+                        .truncate()
+                        .font_family(tempest_ui::theme::mono_font())
+                        .child(highlighted_line(trimmed, hl, style(theme::blue()))),
+                );
         }
 
         let included = panel.is_included(item.file_idx, item.line_idx, item.submatch_idx);

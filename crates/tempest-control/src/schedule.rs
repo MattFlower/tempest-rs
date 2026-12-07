@@ -75,7 +75,13 @@ impl FailureNotifier for SystemFailureNotifier {
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = (title, body);
+            // The desktop's notification service, if `notify-send` is there.
+            let _ = std::process::Command::new("notify-send")
+                .args(["--app-name=Tempest", "--", title, body])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
         }
     }
 }

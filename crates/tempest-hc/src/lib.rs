@@ -531,6 +531,14 @@ pub fn socket_path(session: &str) -> PathBuf {
     state_dir(session).join(name)
 }
 
+/// Where a test's own core for `session` listens: inside its scratch
+/// state directory (`XDG_STATE_HOME=state_home`). Tests give core this as
+/// `HC_SOCKET`, since without it core would choose `/run/user/<uid>` on
+/// Linux, beside the user's own sessions, whatever `XDG_STATE_HOME` says.
+pub fn scratch_socket(state_home: &Path, session: &str) -> PathBuf {
+    state_home.join("herdr-core").join(session).join(format!("{session}.sock"))
+}
+
 /// A herdr-core of a test's own, in a scratch state directory, that is
 /// stopped when this is dropped: when the test ends, and also when it
 /// panics. A core is a daemon, so one that is not stopped outlives the
@@ -608,10 +616,7 @@ impl ScratchCore {
 
     /// Where the core listens.
     pub fn socket(&self) -> PathBuf {
-        self.state_home
-            .join("herdr-core")
-            .join(&self.session)
-            .join(format!("{}.sock", self.session))
+        scratch_socket(&self.state_home, &self.session)
     }
 
     /// A new connection to the core.
@@ -657,7 +662,7 @@ impl ScratchCore {
             .env("HC_SESSION", &self.session)
             .env("XDG_STATE_HOME", &self.state_home)
             .env_remove("XDG_RUNTIME_DIR")
-            .env_remove("HC_SOCKET")
+            .env("HC_SOCKET", self.socket())
             .stdin(Stdio::null());
         command
     }

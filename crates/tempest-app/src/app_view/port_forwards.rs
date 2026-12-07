@@ -2497,7 +2497,7 @@ pub(super) fn port_forwards_field(view: &WeakEntity<AppView>, cx: &App) -> AnyEl
                             )
                             .child(
                                 div()
-                                    .font_family("Menlo")
+                                    .font_family(tempest_ui::theme::mono_font())
                                     .text_size(px(11.))
                                     .text_color(theme::subtext())
                                     .truncate()

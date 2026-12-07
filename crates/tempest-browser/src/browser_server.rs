@@ -672,6 +672,7 @@ mod tests {
         let mode = std::fs::metadata(&sock).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
 
+        #[cfg(target_os = "macos")]
         let my_pid = std::process::id();
         let responder = std::thread::spawn(move || {
             let incoming = futures::executor::block_on(async {

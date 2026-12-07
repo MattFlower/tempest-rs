@@ -171,8 +171,9 @@ fn hooks_on_a_remote_machine_forward_status_turns_and_session_labels() {
     std::fs::write(
         &link,
         format!(
-            "unset XDG_RUNTIME_DIR HC_SOCKET HC_SESSION\nXDG_STATE_HOME={} exec sh -c \"$1\"\n",
-            far_state.path().display()
+            "unset XDG_RUNTIME_DIR HC_SOCKET HC_SESSION\nXDG_STATE_HOME={} HC_SOCKET={} exec sh -c \"$1\"\n",
+            far_state.path().display(),
+            tempest_hc::scratch_socket(far_state.path(), &far_session).display(),
         ),
     )
     .unwrap();

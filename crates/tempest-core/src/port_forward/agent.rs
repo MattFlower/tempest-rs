@@ -533,14 +533,23 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&link).unwrap(), "not a socket");
     }
 
+    /// The script is written by a short-lived `sh`, never by this process:
+    /// on Linux, a test thread that forks while this one holds the file
+    /// open for writing would leave a copy of that handle in its child
+    /// until it execs, and running the script then fails with "Text file
+    /// busy".
     fn fake_ssh(dir: &std::path::Path, body: &str) -> PathBuf {
+        use std::io::Write as _;
+
         let path = dir.join("ssh");
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        let mut writer = std::process::Command::new("/bin/sh")
+            .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+            .arg(&path)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        writer.stdin.take().unwrap().write_all(format!("#!/bin/sh\n{body}\n").as_bytes()).unwrap();
+        assert!(writer.wait().unwrap().success());
         path
     }
 

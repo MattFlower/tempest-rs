@@ -893,10 +893,15 @@ impl ScheduledWorkView {
     }
 
     fn render_header(&self, cx: &mut Context<Self>) -> AnyElement {
-        let subtitle = format!(
-            "Runs via macOS launchd with Tempest closed ({} channel).",
-            tempest_core::config::CHANNEL
-        );
+        let subtitle = if cfg!(target_os = "macos") {
+            format!(
+                "Runs via macOS launchd with Tempest closed ({} channel).",
+                tempest_core::config::CHANNEL
+            )
+        } else {
+            "Schedules are kept but do not run on this system yet: they need macOS launchd."
+                .to_owned()
+        };
         div()
             .flex_none()
             .px_5()

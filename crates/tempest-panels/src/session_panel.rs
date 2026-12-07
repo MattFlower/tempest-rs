@@ -906,11 +906,11 @@ impl SessionPanel {
             }
             // A click opens it in a browser tab, ⌘-click in the system's browser.
             if let Some(address) = address {
+                let open_externally =
+                    tempest_core::keystroke::shortcut_label("⌘-click to open in your browser");
                 let tip = match artifact.kind {
-                    ArtifactKind::Published => {
-                        format!("{address}\n⌘-click to open in your browser")
-                    }
-                    _ => "⌘-click to open in your browser".to_owned(),
+                    ArtifactKind::Published => format!("{address}\n{open_externally}"),
+                    _ => open_externally.to_owned(),
                 };
                 row = row
                     .cursor_pointer()
@@ -918,7 +918,7 @@ impl SessionPanel {
                         gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
                     })
                     .on_click(cx.listener(move |_, event: &gpui_kit::ClickEvent, _, cx| {
-                        cx.emit(if event.modifiers().platform {
+                        cx.emit(if tempest_ui::keys::command_held(&event.modifiers()) {
                             SessionPanelEvent::OpenExternally(address.clone())
                         } else {
                             SessionPanelEvent::OpenUrl(address.clone())

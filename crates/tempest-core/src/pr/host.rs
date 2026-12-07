@@ -17,8 +17,10 @@ use std::path::Path;
 use super::{Defaults, NewPr, Tools, parse_github_remote};
 use crate::host_worktrees::{HostRunner, NETWORK, QUICK, SLOW};
 
-/// Run git in `folder` on the host and return what it printed, trimmed
-/// of the newline at its end. A failure carries what git said.
+/// Run git in `folder` on the host and return what it printed, less
+/// the one newline git ends a record with. A failure carries what git
+/// said; an answer cut short or not valid UTF-8 is refused, since what is
+/// read here names the refs that are pushed.
 fn git(
     runner: &dyn HostRunner,
     folder: &str,
@@ -36,17 +38,21 @@ fn git(
             said
         });
     }
-    if out.truncated {
-        return Err(format!("The host's answer to git {} was cut short.", args.join(" ")));
+    if !out.is_complete_utf8() {
+        return Err(format!(
+            "The host's answer to git {} was cut short or not UTF-8.",
+            args.join(" ")
+        ));
     }
-    Ok(out.stdout.trim_end_matches(['\n', '\r']).to_owned())
+    let stdout = out.stdout.strip_suffix('\n').unwrap_or(&out.stdout);
+    Ok(stdout.to_owned())
 }
 
 /// `owner/repo` of the host folder's `origin`, read there.
 pub fn origin_slug(runner: &dyn HostRunner, folder: &str) -> Result<String, String> {
     // Out of reach is said as such; a git that answers "no" is no origin.
     let out = runner.run(&["git", "remote", "get-url", "origin"], Some(folder), QUICK)?;
-    if !out.succeeded() || out.truncated {
+    if !out.succeeded() || !out.is_complete_utf8() {
         return Err("Could not get git remote 'origin'.".to_owned());
     }
     let remote = out.stdout.trim();
@@ -54,23 +60,36 @@ pub fn origin_slug(runner: &dyn HostRunner, folder: &str) -> Result<String, Stri
         .ok_or_else(|| format!("Could not parse GitHub remote from '{remote}'"))
 }
 
+/// Refuse when `origin` pushes to another GitHub repository than the one
+/// its pull requests are asked of (a fork as the push address): the
+/// branch would be published in one and looked for in the other.
+fn check_push_urls(runner: &dyn HostRunner, folder: &str, owner_repo: &str) -> Result<(), String> {
+    let urls = git(runner, folder, &["remote", "get-url", "--push", "--all", "origin"], QUICK)?;
+    for url in urls.lines().map(str::trim).filter(|url| !url.is_empty()) {
+        if let Some(slug) = parse_github_remote(url)
+            && !slug.eq_ignore_ascii_case(owner_repo)
+        {
+            return Err(format!(
+                "origin pushes to {slug} but fetches from {owner_repo}; Tempest opens pull requests only when both are the same repository. Nothing was pushed."
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// The branch the host folder is on. `None` with a detached HEAD, or
 /// when the host could not be asked.
 pub fn current_branch(runner: &dyn HostRunner, folder: &str) -> Option<String> {
-    git(runner, folder, &["rev-parse", "--abbrev-ref", "HEAD"], QUICK)
-        .ok()
-        .map(|branch| branch.trim().to_owned())
-        .filter(|branch| !branch.is_empty() && branch != "HEAD")
+    branch_for_pr(runner, folder).ok()
 }
 
 /// The branch, or why a pull request cannot be opened from it.
 fn branch_for_pr(runner: &dyn HostRunner, folder: &str) -> Result<String, String> {
     let branch = git(runner, folder, &["rev-parse", "--abbrev-ref", "HEAD"], QUICK)?;
-    let branch = branch.trim();
     if branch.is_empty() || branch == "HEAD" {
         return Err("This worktree is not on a branch.".to_owned());
     }
-    Ok(branch.to_owned())
+    Ok(branch)
 }
 
 /// The title and body a pull request for the host folder would start
@@ -100,15 +119,30 @@ pub fn uncommitted_files(runner: &dyn HostRunner, folder: &str) -> Result<usize,
     Ok(files)
 }
 
-/// Push the host folder's branch to `origin`, from the host.
-fn push(runner: &dyn HostRunner, folder: &str) -> Result<(), String> {
-    git(runner, folder, &["push", "-u", "origin", "HEAD"], NETWORK).map(|_| ())
+/// Push `branch` to the branch of the same name on `origin`, from the
+/// host. The branch is named, not HEAD, so a checkout made meanwhile
+/// cannot send another branch than the one GitHub is told about; as a
+/// full ref, it can never be read as an option.
+fn push(runner: &dyn HostRunner, folder: &str, branch: &str) -> Result<(), String> {
+    let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
+    git(runner, folder, &["push", "-u", "origin", &refspec], NETWORK).map(|_| ())
+}
+
+/// Run `gh` here and return what it printed, trimmed.
+fn gh(tools: &Tools, args: &[&str], cwd: &Path) -> Result<String, String> {
+    super::run(&tools.gh, args, cwd).map_err(|error| error.0)
 }
 
 /// Push the host folder's work from the host and open a pull request
 /// for it from here. `gh_cwd` is where `gh` runs on this Mac; the
 /// repository is named, so it need not be a checkout. Returns the pull
 /// request's address.
+///
+/// Everything that can refuse is asked before the push, so a refusal
+/// leaves the remote as it was: a remote that is not GitHub or pushes to
+/// another repository, a detached HEAD, the repository's default branch
+/// (the push would land on it directly), and a branch that already has
+/// an open pull request.
 pub fn open_pr(
     tools: &Tools,
     runner: &dyn HostRunner,
@@ -116,18 +150,110 @@ pub fn open_pr(
     new: &NewPr,
     gh_cwd: &Path,
 ) -> Result<String, String> {
-    // Both before pushing, so that a remote that is not GitHub, or a
-    // detached HEAD, fails before the remote is changed.
     let owner_repo = origin_slug(runner, folder)?;
+    check_push_urls(runner, folder, &owner_repo)?;
     let head = branch_for_pr(runner, folder)?;
-    push(runner, folder)?;
-    super::create_on_github(tools, &owner_repo, &head, new, gh_cwd).map_err(|error| error.0)
+    let base = gh(
+        tools,
+        &[
+            "repo",
+            "view",
+            &owner_repo,
+            "--json",
+            "defaultBranchRef",
+            "--jq",
+            ".defaultBranchRef.name",
+        ],
+        gh_cwd,
+    )?;
+    if base.is_empty() {
+        return Err(format!("GitHub did not say what {owner_repo}'s default branch is."));
+    }
+    if head == base {
+        return Err(format!(
+            "This worktree is on {base}, the repository's default branch: make a branch for the pull request first. Nothing was pushed."
+        ));
+    }
+    let head_arg = format!("--head={head}");
+    let existing = gh(
+        tools,
+        &[
+            "pr",
+            "list",
+            &head_arg,
+            "--state=open",
+            "--limit=1",
+            "--repo",
+            &owner_repo,
+            "--json",
+            "url",
+            "--jq",
+            ".[0].url // empty",
+        ],
+        gh_cwd,
+    )?;
+    if !existing.is_empty() {
+        return Err(format!(
+            "{head} already has a pull request: {existing}. Link it with Link Existing Pull Request…, then Create Pull Request pushes to it."
+        ));
+    }
+    push(runner, folder, &head)?;
+    let mut args = vec!["pr", "create"];
+    if new.draft {
+        args.push("--draft");
+    }
+    args.extend([
+        "--repo",
+        &owner_repo,
+        "--base",
+        &base,
+        "--head",
+        &head,
+        "--title",
+        &new.title,
+        "--body",
+        &new.body,
+    ]);
+    gh(tools, &args, gh_cwd)
 }
 
-/// Push more work from the host folder to the pull request it has.
-pub fn update_pr(runner: &dyn HostRunner, folder: &str) -> Result<(), String> {
-    branch_for_pr(runner, folder)?;
-    push(runner, folder)
+/// Push more work from the host folder to the pull request `pr_url`,
+/// once it is shown to be this folder's: in the repository `origin`
+/// names, from that repository (not a fork), and from the branch the
+/// folder is on. Otherwise nothing is pushed.
+pub fn update_pr(
+    tools: &Tools,
+    runner: &dyn HostRunner,
+    folder: &str,
+    pr_url: &str,
+    gh_cwd: &Path,
+) -> Result<(), String> {
+    let owner_repo = origin_slug(runner, folder)?;
+    check_push_urls(runner, folder, &owner_repo)?;
+    let head = branch_for_pr(runner, folder)?;
+    let (owner, repo, number) = super::review::parse_pr_reference(pr_url)
+        .ok_or_else(|| format!("Not a pull request's address: {pr_url}"))?;
+    let linked = format!("{owner}/{repo}");
+    if !linked.eq_ignore_ascii_case(&owner_repo) {
+        return Err(format!(
+            "The linked pull request is in {linked}, but this folder's origin is {owner_repo}. Nothing was pushed."
+        ));
+    }
+    let number = number.to_string();
+    let viewed = gh(
+        tools,
+        &["pr", "view", &number, "--repo", &owner_repo, "--json", "headRefName,isCrossRepository"],
+        gh_cwd,
+    )?;
+    let viewed: serde_json::Value = serde_json::from_str(&viewed)
+        .map_err(|_| "Could not read the pull request from GitHub CLI output.".to_owned())?;
+    let their_head = viewed["headRefName"].as_str().unwrap_or_default();
+    if viewed["isCrossRepository"].as_bool() != Some(false) || their_head != head {
+        return Err(format!(
+            "Pull request #{number} is from {their_head}, not from {head} in {owner_repo}, the branch this folder is on. Nothing was pushed."
+        ));
+    }
+    push(runner, folder, &head)
 }
 
 /// The address of the pull request the host folder's branch has, and
@@ -210,15 +336,29 @@ mod tests {
     }
 
     impl Fixture {
-        fn new(gh_script: &str) -> Self {
+        /// `gh` notes each call's arguments by its subcommand
+        /// (`gh-pr-create.log`), and answers from files set with
+        /// [`Self::answer`]: `default` (the default branch, `main`),
+        /// `existing` (an open pull request's address) and `view`.
+        fn new() -> Self {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path().to_path_buf();
             let gh = root.join("gh");
             let script = format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\npwd > '{}'\n{gh_script}\n",
-                root.join("gh.log").display(),
-                root.join("gh.cwd").display(),
+                r#"#!/bin/sh
+d='{}'
+printf '%s\n' "$@" > "$d/gh-$1-$2.log"
+pwd > "$d/gh.cwd"
+case "$1 $2" in
+"repo view") cat "$d/default" ;;
+"pr list") cat "$d/existing" 2>/dev/null || true ;;
+"pr view") cat "$d/view" ;;
+"pr create") echo https://github.com/owner/repo/pull/7 ;;
+esac
+"#,
+                root.display(),
             );
+            std::fs::write(root.join("default"), "main\n").unwrap();
             std::fs::write(&gh, script).unwrap();
             std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
             let config = AppConfig {
@@ -283,12 +423,23 @@ mod tests {
             self.git(Path::new(&work), &["commit", "-q", "-m", message]);
         }
 
-        fn gh_args(&self) -> Vec<String> {
-            std::fs::read_to_string(self.dir.path().join("gh.log"))
+        fn answer(&self, name: &str, text: &str) {
+            std::fs::write(self.dir.path().join(name), text).unwrap();
+        }
+
+        /// The arguments of the last `gh <kind>` call, e.g. `pr-create`.
+        fn gh_args(&self, kind: &str) -> Vec<String> {
+            std::fs::read_to_string(self.dir.path().join(format!("gh-{kind}.log")))
                 .unwrap_or_default()
                 .lines()
                 .map(str::to_owned)
                 .collect()
+        }
+
+        fn nothing_pushed(&self) {
+            let bare = self.dir.path().join("origin.git");
+            let refs = self.git(&bare, &["for-each-ref"]);
+            assert!(refs.is_empty(), "nothing was pushed: {refs}");
         }
 
         fn pushed(&self, branch: &str) -> String {
@@ -305,7 +456,7 @@ mod tests {
 
     #[test]
     fn a_pull_request_is_pushed_from_the_host_and_opened_from_here() {
-        let fixture = Fixture::new("echo https://github.com/owner/repo/pull/7");
+        let fixture = Fixture::new();
         let folder = fixture.folder();
         fixture.commit("a.txt", "base");
         fixture.git(Path::new(&folder), &["checkout", "-q", "-b", "feature/a;touch${IFS}x"]);
@@ -332,13 +483,15 @@ mod tests {
         let url = open_pr(&fixture.tools, &fixture.host, &folder, &new, &gh_cwd).unwrap();
         assert_eq!(url, "https://github.com/owner/repo/pull/7");
         assert_eq!(
-            fixture.gh_args(),
+            fixture.gh_args("pr-create"),
             [
                 "pr",
                 "create",
                 "--draft",
                 "--repo",
                 "owner/repo",
+                "--base",
+                "main",
                 "--head",
                 "feature/a;touch${IFS}x",
                 "--title",
@@ -360,19 +513,50 @@ mod tests {
         // Every command on the host went as arguments, git's own.
         let ran = fixture.host.ran.lock().unwrap().clone();
         assert!(ran.iter().all(|argv| argv[0] == "git"), "{ran:?}");
-        assert!(ran.contains(&["git", "push", "-u", "origin", "HEAD"].map(str::to_owned).to_vec()));
+        let refspec = "refs/heads/feature/a;touch${IFS}x:refs/heads/feature/a;touch${IFS}x";
+        assert!(
+            ran.contains(&["git", "push", "-u", "origin", refspec].map(str::to_owned).to_vec())
+        );
         assert!(!Path::new(&folder).join("x").exists());
 
-        // More work goes to the same branch.
+        // More work goes to the same branch, once GitHub says the
+        // pull request is that branch's.
         fixture.commit("c.txt", "More");
-        update_pr(&fixture.host, &folder).unwrap();
+        let url = "https://github.com/owner/repo/pull/7";
+        fixture.answer(
+            "view",
+            r#"{"headRefName": "feature/a;touch${IFS}x", "isCrossRepository": false}"#,
+        );
+        update_pr(&fixture.tools, &fixture.host, &folder, url, &gh_cwd).unwrap();
         let head = fixture.git(Path::new(&folder), &["rev-parse", "HEAD"]);
         assert_eq!(fixture.pushed("feature/a;touch${IFS}x"), head);
+        assert_eq!(
+            fixture.gh_args("pr-view"),
+            ["pr", "view", "7", "--repo", "owner/repo", "--json", "headRefName,isCrossRepository"]
+        );
+
+        // Not when it is another branch's, a fork's, or another repository's.
+        fixture.commit("d.txt", "Even more");
+        let pushed = fixture.pushed("feature/a;touch${IFS}x");
+        fixture.answer("view", r#"{"headRefName": "other", "isCrossRepository": false}"#);
+        let error = update_pr(&fixture.tools, &fixture.host, &folder, url, &gh_cwd).unwrap_err();
+        assert!(error.contains("is from other"), "{error}");
+        fixture.answer(
+            "view",
+            r#"{"headRefName": "feature/a;touch${IFS}x", "isCrossRepository": true}"#,
+        );
+        assert!(update_pr(&fixture.tools, &fixture.host, &folder, url, &gh_cwd).is_err());
+        let elsewhere = "https://github.com/someone/else/pull/7";
+        let error =
+            update_pr(&fixture.tools, &fixture.host, &folder, elsewhere, &gh_cwd).unwrap_err();
+        assert!(error.contains("someone/else"), "{error}");
+        assert_eq!(fixture.pushed("feature/a;touch${IFS}x"), pushed, "nothing more pushed");
     }
 
     #[test]
     fn a_branchs_pull_request_is_found_from_here() {
-        let fixture = Fixture::new("echo '{\"url\": \"https://github.com/owner/repo/pull/12\"}'");
+        let fixture = Fixture::new();
+        fixture.answer("view", r#"{"url": "https://github.com/owner/repo/pull/12"}"#);
         let folder = fixture.folder();
         fixture.commit("a.txt", "base");
         fixture.git(Path::new(&folder), &["checkout", "-q", "-b", "feature/x"]);
@@ -381,16 +565,17 @@ mod tests {
         assert_eq!(url, "https://github.com/owner/repo/pull/12");
         assert_eq!(head, "feature/x");
         assert_eq!(
-            fixture.gh_args(),
+            fixture.gh_args("pr-view"),
             ["pr", "view", "feature/x", "--repo", "owner/repo", "--json", "url"]
         );
     }
 
     #[test]
     fn what_cannot_be_done_says_why_before_anything_is_pushed() {
-        let fixture = Fixture::new("echo https://github.com/owner/repo/pull/1");
+        let fixture = Fixture::new();
         let folder = fixture.folder();
         fixture.commit("a.txt", "base");
+        let url = "https://github.com/owner/repo/pull/1";
         let new =
             NewPr { title: "T".into(), body: String::new(), draft: false, bookmark_name: None };
         let gh_cwd = fixture.gh_cwd();
@@ -404,10 +589,33 @@ mod tests {
             "This worktree is not on a branch."
         );
         assert_eq!(
-            update_pr(&fixture.host, &folder).unwrap_err(),
+            update_pr(&fixture.tools, &fixture.host, &folder, url, &gh_cwd).unwrap_err(),
             "This worktree is not on a branch."
         );
         fixture.git(Path::new(&folder), &["checkout", "-q", "main"]);
+
+        // The default branch: the push would land on it directly.
+        let error = open_pr(&fixture.tools, &fixture.host, &folder, &new, &gh_cwd).unwrap_err();
+        assert!(error.contains("default branch"), "{error}");
+        fixture.git(Path::new(&folder), &["checkout", "-q", "-b", "topic"]);
+
+        // A branch that already has an open pull request.
+        fixture.answer("existing", url);
+        let error = open_pr(&fixture.tools, &fixture.host, &folder, &new, &gh_cwd).unwrap_err();
+        assert!(error.contains("already has a pull request"), "{error}");
+        std::fs::remove_file(fixture.dir.path().join("existing")).unwrap();
+
+        // origin pushes to a fork.
+        fixture.git(
+            Path::new(&folder),
+            &["remote", "set-url", "--push", "origin", "git@github.com:me/repo.git"],
+        );
+        let error = open_pr(&fixture.tools, &fixture.host, &folder, &new, &gh_cwd).unwrap_err();
+        assert!(error.contains("pushes to me/repo"), "{error}");
+        let error = update_pr(&fixture.tools, &fixture.host, &folder, url, &gh_cwd).unwrap_err();
+        assert!(error.contains("pushes to me/repo"), "{error}");
+        assert!(fixture.gh_args("pr-create").is_empty(), "no pull request was asked for");
+        fixture.nothing_pushed();
 
         // Not GitHub.
         fixture.git(
@@ -424,10 +632,7 @@ mod tests {
             lookup_pr_url(&fixture.tools, &fixture.host, &folder, &gh_cwd).unwrap_err(),
             "Could not get git remote 'origin'."
         );
-        assert!(fixture.gh_args().is_empty(), "gh was never asked");
-        let bare = fixture.dir.path().join("origin.git");
-        let refs = fixture.git(&bare, &["for-each-ref"]);
-        assert!(refs.is_empty(), "nothing was pushed: {refs}");
+        fixture.nothing_pushed();
 
         // Out of reach.
         assert!(
@@ -436,12 +641,16 @@ mod tests {
                 .contains("out of reach")
         );
         assert_eq!(current_branch(&Unreachable, &folder), None);
-        assert!(update_pr(&Unreachable, &folder).unwrap_err().contains("out of reach"));
+        assert!(
+            update_pr(&fixture.tools, &Unreachable, &folder, url, &gh_cwd)
+                .unwrap_err()
+                .contains("out of reach")
+        );
     }
 
     #[test]
     fn renames_count_once_among_uncommitted_files() {
-        let fixture = Fixture::new("true");
+        let fixture = Fixture::new();
         let folder = fixture.folder();
         fixture.commit("a.txt", "base");
         fixture.git(Path::new(&folder), &["mv", "a.txt", "b.txt"]);

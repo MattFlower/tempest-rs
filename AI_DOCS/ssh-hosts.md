@@ -369,8 +369,8 @@ deferred pull requests for hosts, so this split is Tempest 3's own:
 | Operation | Where | Why |
 | --- | --- | --- |
 | The branch (`git rev-parse --abbrev-ref HEAD`), `origin`'s address (`git remote get-url origin`, parsed to `owner/repo` here), the last commit's subject and body, uncommitted files (`git status --porcelain=v1 -z`) | host | The work is there. |
-| `git push -u origin HEAD` (Create, and pushing more) | host | From the host's clone with the host's own access, as placement's clones are made; with **Forward SSH agent**, this Mac's keys (`HcRunner` passes `host_fs::agent_env`). No commit is copied through this Mac. |
-| `gh pr create --repo owner/repo --head <branch>`, `gh pr view` / `pr list --head` to find a branch's pull request, the PR detail and the PR watch's polls | this Mac | They need only `owner/repo` and a branch name, and `gh` is signed in here; the host needs no `gh` or token. `gh` runs in `std::env::temp_dir()` (`gh_cwd_here`), since the folder is not here and `--repo` names the repository. |
+| `git push -u origin refs/heads/<branch>:refs/heads/<branch>` (Create, and pushing more) | host | From the host's clone with the host's own access, as placement's clones are made; with **Forward SSH agent**, this Mac's keys (`HcRunner` passes `host_fs::agent_env`). No commit is copied through this Mac. |
+| `gh repo view` (the default branch), `gh pr list --head --state=open` (an open pull request already there), `gh pr create --repo owner/repo --base <default> --head <branch>`, `gh pr view` (finding a branch's pull request, and checking a linked one before pushing to it), the PR detail and the PR watch's polls | this Mac | They need only `owner/repo` and a branch name, and `gh` is signed in here; the host needs no `gh` or token. `gh` runs in `std::env::temp_dir()` (`gh_cwd_here`), since the folder is not here and `--repo` names the repository. |
 
 - Every value goes to the host as an argument (`HostRunner`, argv through
   `machine.exec`, no shell): the branch name, which may hold `;` or
@@ -381,9 +381,27 @@ deferred pull requests for hosts, so this split is Tempest 3's own:
   an error in words. `pr_worktree` lets a host folder stand as a worktree
   of itself (`repo_path` = its own path, Git), so the dialog and
   `OpenPrState` (keyed by the `ssh://` path) are the local ones.
-- Checks before the push: `origin` must be GitHub and HEAD on a branch,
-  so a refusal never leaves the remote changed. A host out of reach is
-  said as such, not as "no origin".
+- Checks before the push, so a refusal never leaves the remote changed:
+  `origin` is GitHub; none of its push addresses is another GitHub
+  repository (a fork as push address would publish the branch where the
+  pull request is not looked for; a non-GitHub push address is let be,
+  as for a local worktree); HEAD is on a branch; that branch is not the
+  default branch (the push would land on it); and it has no open pull
+  request yet (Create refuses and names it, rather than push and then
+  fail). The branch is pushed by name, not as HEAD, so a checkout made
+  between reading the branch and pushing cannot send another one.
+- Pushing more (`update_pr`) first asks GitHub about the linked pull
+  request: it must be in `origin`'s repository, not from a fork, and
+  from the branch the folder is on now; otherwise nothing is pushed.
+- With no Session panel in a host folder, **Create Pull Request…**
+  (`pr.create`) goes through `open_or_update_pr` there: it pushes to the
+  linked open pull request, or opens the form.
+- What git prints on the host must arrive whole and as UTF-8 (`git`
+  refuses otherwise), and only git's final newline is taken off, so the
+  branch named to `gh` is the one pushed. The form says when the host's
+  uncommitted files could not be counted, rather than show none.
+- A host out of reach, or no herdr-core, is said as such (also by Open
+  Repo in Browser), not as "no origin".
 - Jujutsu is not offered: a host folder is taken as Git.
 - Still local-only: **Check Out Pull Request for Review…** (`pr.review`;
   it makes a worktree on this Mac), the Session panel (so the PR panel,

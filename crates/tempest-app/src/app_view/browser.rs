@@ -1281,36 +1281,40 @@ impl AppView {
                 Some(PathBuf::from(&worktree.repo_path))
             });
             // A folder on a host: its remote is read there.
-            let place = self
-                .selected_host()
-                .and_then(|_| self.selected.as_deref().and_then(|path| core.pr_place(path).ok()));
+            let place =
+                self.selected_host().and(self.selected.as_deref()).map(|path| core.pr_place(path));
             (repo_path, pr::Tools::new(&core.config, &PathResolver::default()), place)
         };
         if repo_path.is_none() && place.is_none() {
             return;
         }
+        let no_remote = || "This repository has no GitHub remote.".to_owned();
         cx.spawn_in(window, async move |this, cx| {
             let slug = cx
                 .background_executor()
                 .spawn(async move {
                     match (place, repo_path) {
-                        (Some(super::pr::PrPlace::Host { runner, folder }), _) => {
-                            pr::host::origin_slug(&runner, &folder).ok()
-                        }
-                        (_, Some(repo_path)) => {
-                            pr::review::repo_slugs(&tools, &repo_path).into_iter().next()
-                        }
-                        _ => None,
+                        (Some(place), _) => match place? {
+                            super::pr::PrPlace::Host { runner, folder } => {
+                                pr::host::origin_slug(&runner, &folder)
+                            }
+                            super::pr::PrPlace::Here => Err(no_remote()),
+                        },
+                        (None, Some(repo_path)) => pr::review::repo_slugs(&tools, &repo_path)
+                            .into_iter()
+                            .next()
+                            .ok_or_else(no_remote),
+                        (None, None) => Err(no_remote()),
                     }
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| match slug {
-                Some(slug) => {
+                Ok(slug) => {
                     this.open_in_browser_tab(&format!("https://github.com/{slug}"), window, cx)
                 }
-                None => {
+                Err(error) => {
                     this.core.update(cx, |core, cx| {
-                        core.notice = Some("This repository has no GitHub remote.".to_owned());
+                        core.notice = Some(error);
                         cx.notify();
                     });
                 }

@@ -255,9 +255,13 @@ impl AppView {
                                 pr::update_pr(&tools, &path, vcs, known.bookmark_name.as_deref())
                                     .map_err(|error| error.0)
                             }
-                            PrPlace::Host { runner, folder } => {
-                                pr::host::update_pr(&runner, &folder)
-                            }
+                            PrPlace::Host { runner, folder } => pr::host::update_pr(
+                                &tools,
+                                &runner,
+                                &folder,
+                                &known.pr_url,
+                                &gh_cwd_here(),
+                            ),
                         }
                     })
                     .await;
@@ -310,10 +314,16 @@ impl AppView {
         self.open_dialog(dialog, window, cx);
         // Fill the form in from the work itself when the tools answer.
         cx.spawn_in(window, async move |this, cx| {
-            let (defaults, uncommitted) = cx
+            let (defaults, uncommitted, warning) = cx
                 .background_executor()
                 .spawn(async move {
-                    if let Ok(PrPlace::Host { runner, folder }) = &place {
+                    // A folder on a host: its git is asked there. What
+                    // cannot be read is said, not taken for "clean".
+                    let place = match place {
+                        Ok(place) => place,
+                        Err(error) => return (Default::default(), 0, Some(error)),
+                    };
+                    if let PrPlace::Host { runner, folder } = &place {
                         let mut defaults =
                             pr::host::default_title_and_body(runner, folder).unwrap_or_default();
                         if let Some(issue) = linked_issue {
@@ -324,8 +334,16 @@ impl AppView {
                                 origin_slug.as_deref(),
                             );
                         }
-                        let uncommitted = pr::host::uncommitted_files(runner, folder).unwrap_or(0);
-                        return (defaults, uncommitted);
+                        return match pr::host::uncommitted_files(runner, folder) {
+                            Ok(count) => (defaults, count, None),
+                            Err(error) => (
+                                defaults,
+                                0,
+                                Some(format!(
+                                    "Could not tell whether the host has uncommitted changes: {error}"
+                                )),
+                            ),
+                        };
                     }
                     let mut defaults =
                         pr::default_title_and_body(&tools, &path, vcs).unwrap_or_default();
@@ -350,7 +368,7 @@ impl AppView {
                         }
                         VcsType::Jj => 0,
                     };
-                    (defaults, uncommitted)
+                    (defaults, uncommitted, None)
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
@@ -365,6 +383,11 @@ impl AppView {
                     return;
                 }
                 *count = uncommitted;
+                if let Some(warning) = warning
+                    && state.error.is_none()
+                {
+                    state.error = Some(warning);
+                }
                 // What was typed while waiting is kept.
                 if title.read(cx).value().is_empty() {
                     title.update(cx, |input, cx| input.set_value(defaults.title, window, cx));
@@ -2015,14 +2038,24 @@ mod tests {
         std::fs::write(work.join("loose.txt"), "uncommitted").unwrap();
         let there = work.to_string_lossy().into_owned();
 
-        // `gh` here, noting its arguments.
+        // `gh` here, noting its calls one to a line, and answering each
+        // as GitHub would for this repository.
         let gh_dir = tempfile::tempdir().unwrap();
         let gh = gh_dir.path().join("gh");
         let log = gh_dir.path().join("gh.log");
         std::fs::write(
             &gh,
             format!(
-                "#!/bin/sh\nprintf '%s|' \"$@\" >> '{}'\necho >> '{0}'\necho https://github.com/owner/repo/pull/5\n",
+                r#"#!/bin/sh
+printf '%s|' "$@" >> '{0}'
+echo >> '{0}'
+case "$1 $2" in
+"repo view") echo main ;;
+"pr list") ;;
+"pr view") echo '{{"headRefName": "feature/far", "isCrossRepository": false}}' ;;
+"pr create") echo https://github.com/owner/repo/pull/5 ;;
+esac
+"#,
                 log.display()
             ),
         )
@@ -2068,7 +2101,9 @@ mod tests {
             gh_calls.lines().filter(|call| call.starts_with("pr|create|")).collect();
         assert_eq!(
             created,
-            ["pr|create|--repo|owner/repo|--head|feature/far|--title|Do it there|--body|Because.|"]
+            [
+                "pr|create|--repo|owner/repo|--base|main|--head|feature/far|--title|Do it there|--body|Because.|"
+            ]
         );
         let rev = |dir: &std::path::Path, what: &str| {
             let out = std::process::Command::new("git")
@@ -2080,9 +2115,10 @@ mod tests {
         };
         assert_eq!(rev(&bare, "feature/far"), rev(&work, "HEAD"), "pushed from the host");
 
-        // More work: pushed to the same pull request from there.
+        // More work: Create Pull Request again pushes it to the same
+        // pull request from there, once GitHub says it is this branch's.
         commit("c.txt", "More");
-        view.update_in(cx, |app, window, cx| app.open_or_update_pr(false, window, cx));
+        view.update_in(cx, |app, window, cx| app.run_command("pr.create", window, cx));
         eventually(cx, "pushed again", |cx| {
             view.read_with(cx, |app, cx| {
                 app.core.read(cx).notice.as_deref() == Some("Pushed to the pull request.")

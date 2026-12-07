@@ -29,6 +29,7 @@ impl AppView {
         // Other full-window overlays cover the same place: one at a time.
         self.fan_out_view = None;
         self.scheduled_work = None;
+        self.claude_cloud = None;
         let own = self.core.read(cx).host.as_ref().map(|host| host.client().clone());
         let links = self.session_links(cx);
         let name = tempest_hc::session_name();

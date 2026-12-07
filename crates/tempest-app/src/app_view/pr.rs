@@ -595,6 +595,7 @@ impl AppView {
             self.fan_out_view = None;
             self.managing = None;
             self.scheduled_work = None;
+            self.claude_cloud = None;
             // Out of the tab behind, which would go on taking the keys.
             self.focus.focus(window, cx);
         } else {

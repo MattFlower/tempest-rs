@@ -13,6 +13,8 @@ here. `PORTING.md` has the full account of what was carried over and how.
 
 ### Added
 
+- **View, create, follow, and steer Claude Cloud and Managed Agents sessions in Tempest.** Click the **Claude Cloud Sessions** cloud icon in the activity bar — or run **Claude Cloud Sessions** from the command palette — to browse and interact with both **Claude Code Cloud** (`claude.ai/code` / `claude --cloud`) sessions and **Anthropic Managed Agents** sessions side by side. Claude Code Cloud reuses your existing `claude` CLI OAuth sign-in (`CLAUDE_CODE_OAUTH_TOKEN`, `~/.claude/.credentials.json`, or Keychain) automatically; Managed Agents uses an Anthropic API key stored in Keychain under **Settings → Claude Cloud** (or `ANTHROPIC_API_KEY`). From **Claude Cloud Sessions**, click **New Session** to start either kind (prefilling the active worktree's GitHub repository and branch), follow running sessions live (real-time event streaming for Managed Agents and live polling for Claude Code Cloud), send follow-up messages, **Allow** or **Deny** pending tool approvals, **Interrupt** a running Managed Agent, **Archive** finished sessions, click **Open in Browser** to view a Claude Code Cloud session at `claude.ai/code` in a Tempest browser tab, click **Teleport Here** to pull a cloud session into a local Claude tab (`claude --teleport`) with Tempest's hooks and MCP tools, or click **Connect Terminal** to attach via `ant beta:sessions connect`. The same workflows are also available from the command line through `tempest cloud status|list|show|events|create|send|approve|deny|interrupt|archive|agents|environments` (with `--json`).
+
 ### Fixed
 
 ### Changed

@@ -1,6 +1,7 @@
 //! The `tempest` command line: turning arguments into a [`Command`].
 //! Flags, defaults and messages match Tempest 2.
 
+use tempest_claude_cloud::SessionSource;
 use tempest_core::agents::PermissionMode;
 use tempest_core::browser::console::ConsoleFilter;
 use tempest_core::browser::protocol::{CaptureRect, NavigateTarget};
@@ -247,6 +248,56 @@ pub enum Command {
     BrowserForwards,
     BrowserUnforward {
         port: u16,
+    },
+    CloudStatus,
+    CloudList {
+        source: Option<SessionSource>,
+        archived: bool,
+    },
+    CloudShow {
+        id: String,
+        source: Option<SessionSource>,
+    },
+    CloudEvents {
+        id: String,
+        source: Option<SessionSource>,
+    },
+    CloudCreate {
+        source: Option<SessionSource>,
+        prompt: Option<String>,
+        prompt_file: Option<String>,
+        title: Option<String>,
+        repo: Option<String>,
+        branch: Option<String>,
+        repo_token_env: Option<String>,
+        model: Option<String>,
+        agent_id: Option<String>,
+        environment_id: Option<String>,
+    },
+    CloudSend {
+        id: String,
+        message: Option<String>,
+        source: Option<SessionSource>,
+    },
+    CloudApprove {
+        id: String,
+        tool_use_id: String,
+    },
+    CloudDeny {
+        id: String,
+        tool_use_id: String,
+        reason: Option<String>,
+    },
+    CloudInterrupt {
+        id: String,
+    },
+    CloudArchive {
+        id: String,
+        source: Option<SessionSource>,
+    },
+    CloudAgents,
+    CloudEnvironments {
+        source: Option<SessionSource>,
     },
 }
 
@@ -1766,10 +1817,215 @@ pub fn parse(args: &[String]) -> Result<Parsed, ArgError> {
             verb.unwrap_or_default()
         )),
 
+        ("cloud", Some("status")) => {
+            let mut flags = parse_flags(rest, &[JSON])?;
+            let json = flags.has("json");
+            no_extra(&flags.positionals, json)?;
+            done(Command::CloudStatus, json)
+        }
+        ("cloud", Some("list") | None) => {
+            let mut flags = parse_flags(
+                rest,
+                &[Flag("source", Some('s'), true), Flag("archived", None, false), JSON],
+            )?;
+            let json = flags.has("json");
+            no_extra(&flags.positionals, json)?;
+            let source = parse_cloud_source(flags.take("source"), json)?;
+            done(Command::CloudList { source, archived: flags.has("archived") }, json)
+        }
+        ("cloud", Some("show")) => {
+            let mut flags = parse_flags(rest, &[Flag("source", Some('s'), true), JSON])?;
+            let json = flags.has("json");
+            let Some(id) = flags.positionals.first().cloned() else {
+                return Err(ArgError {
+                    message:
+                        "Usage: tempest cloud show <session_id> [--source cloud|managed] [--json]"
+                            .into(),
+                    json,
+                });
+            };
+            no_extra(&flags.positionals[1..], json)?;
+            let source = parse_cloud_source(flags.take("source"), json)?;
+            done(Command::CloudShow { id, source }, json)
+        }
+        ("cloud", Some("events")) => {
+            let mut flags = parse_flags(rest, &[Flag("source", Some('s'), true), JSON])?;
+            let json = flags.has("json");
+            let Some(id) = flags.positionals.first().cloned() else {
+                return Err(ArgError {
+                    message:
+                        "Usage: tempest cloud events <session_id> [--source cloud|managed] [--json]"
+                            .into(),
+                    json,
+                });
+            };
+            no_extra(&flags.positionals[1..], json)?;
+            let source = parse_cloud_source(flags.take("source"), json)?;
+            done(Command::CloudEvents { id, source }, json)
+        }
+        ("cloud", Some("create")) => {
+            let mut flags = parse_flags(
+                rest,
+                &[
+                    Flag("source", Some('s'), true),
+                    Flag("prompt", Some('p'), true),
+                    Flag("prompt-file", None, true),
+                    Flag("title", None, true),
+                    Flag("repo", None, true),
+                    Flag("branch", None, true),
+                    Flag("repo-token-env", None, true),
+                    Flag("model", Some('m'), true),
+                    Flag("agent", None, true),
+                    Flag("env", None, true),
+                    Flag("environment", None, true),
+                    JSON,
+                ],
+            )?;
+            let json = flags.has("json");
+            let source = parse_cloud_source(flags.take("source"), json)?;
+            let mut prompt = flags.take("prompt");
+            let prompt_file = flags.take("prompt-file");
+            if prompt.is_some() && prompt_file.is_some() {
+                return Err(ArgError { message: ONE_PROMPT.to_owned(), json });
+            }
+            if prompt.is_none() && prompt_file.is_none() && !flags.positionals.is_empty() {
+                prompt = Some(flags.positionals.join(" "));
+            } else if !flags.positionals.is_empty() {
+                no_extra(&flags.positionals, json)?;
+            }
+            let environment_id = flags.take("env").or_else(|| flags.take("environment"));
+            done(
+                Command::CloudCreate {
+                    source,
+                    prompt,
+                    prompt_file,
+                    title: flags.take("title"),
+                    repo: flags.take("repo"),
+                    branch: flags.take("branch"),
+                    repo_token_env: flags.take("repo-token-env"),
+                    model: flags.take("model"),
+                    agent_id: flags.take("agent"),
+                    environment_id,
+                },
+                json,
+            )
+        }
+        ("cloud", Some("send")) => {
+            let mut flags = parse_flags(
+                rest,
+                &[Flag("source", Some('s'), true), Flag("stdin", None, false), JSON],
+            )?;
+            let json = flags.has("json");
+            let Some(id) = flags.positionals.first().cloned() else {
+                return Err(ArgError {
+                    message: "Usage: tempest cloud send <session_id> [message] [--source cloud|managed] [--stdin] [--json]".into(),
+                    json,
+                });
+            };
+            let source = parse_cloud_source(flags.take("source"), json)?;
+            let message = if flags.has("stdin") {
+                no_extra(&flags.positionals[1..], json)?;
+                None
+            } else if flags.positionals.len() > 1 {
+                Some(flags.positionals[1..].join(" "))
+            } else {
+                None
+            };
+            done(Command::CloudSend { id, message, source }, json)
+        }
+        ("cloud", Some("approve")) => {
+            let mut flags = parse_flags(rest, &[JSON])?;
+            let json = flags.has("json");
+            if flags.positionals.len() != 2 {
+                return Err(ArgError {
+                    message: "Usage: tempest cloud approve <session_id> <tool_use_id> [--json]"
+                        .into(),
+                    json,
+                });
+            }
+            done(
+                Command::CloudApprove {
+                    id: flags.positionals[0].clone(),
+                    tool_use_id: flags.positionals[1].clone(),
+                },
+                json,
+            )
+        }
+        ("cloud", Some("deny")) => {
+            let mut flags = parse_flags(rest, &[Flag("reason", None, true), JSON])?;
+            let json = flags.has("json");
+            if flags.positionals.len() != 2 {
+                return Err(ArgError {
+                    message: "Usage: tempest cloud deny <session_id> <tool_use_id> [--reason <text>] [--json]".into(),
+                    json,
+                });
+            }
+            done(
+                Command::CloudDeny {
+                    id: flags.positionals[0].clone(),
+                    tool_use_id: flags.positionals[1].clone(),
+                    reason: flags.take("reason"),
+                },
+                json,
+            )
+        }
+        ("cloud", Some("interrupt")) => {
+            let mut flags = parse_flags(rest, &[JSON])?;
+            let json = flags.has("json");
+            let Some(id) = flags.positionals.first().cloned() else {
+                return Err(ArgError {
+                    message: "Usage: tempest cloud interrupt <session_id> [--json]".into(),
+                    json,
+                });
+            };
+            no_extra(&flags.positionals[1..], json)?;
+            done(Command::CloudInterrupt { id }, json)
+        }
+        ("cloud", Some("archive")) => {
+            let mut flags = parse_flags(rest, &[Flag("source", Some('s'), true), JSON])?;
+            let json = flags.has("json");
+            let Some(id) = flags.positionals.first().cloned() else {
+                return Err(ArgError {
+                    message: "Usage: tempest cloud archive <session_id> [--source cloud|managed] [--json]".into(),
+                    json,
+                });
+            };
+            no_extra(&flags.positionals[1..], json)?;
+            let source = parse_cloud_source(flags.take("source"), json)?;
+            done(Command::CloudArchive { id, source }, json)
+        }
+        ("cloud", Some("agents")) => {
+            let mut flags = parse_flags(rest, &[JSON])?;
+            let json = flags.has("json");
+            no_extra(&flags.positionals, json)?;
+            done(Command::CloudAgents, json)
+        }
+        ("cloud", Some("environments")) => {
+            let mut flags = parse_flags(rest, &[Flag("source", Some('s'), true), JSON])?;
+            let json = flags.has("json");
+            no_extra(&flags.positionals, json)?;
+            let source = parse_cloud_source(flags.take("source"), json)?;
+            done(Command::CloudEnvironments { source }, json)
+        }
+        ("cloud", verb) => fail(format!(
+            "Unknown cloud command '{}'. Expected: status, list, show, events, create, send, approve, deny, interrupt, archive, agents, environments",
+            verb.unwrap_or_default()
+        )),
+
         (other, _) => fail(format!(
             "Unknown command '{other}'. Run `tempest --help` for usage or `tempest --skill` for the agent manual."
         )),
     }
+}
+
+fn parse_cloud_source(raw: Option<String>, json: bool) -> Result<Option<SessionSource>, ArgError> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    SessionSource::parse(&raw).map(Some).ok_or_else(|| ArgError {
+        message: format!("Invalid --source '{raw}'. Expected one of: cloud, managed"),
+        json,
+    })
 }
 
 fn parse_port_arg(raw: &str, json: bool) -> Result<u16, ArgError> {

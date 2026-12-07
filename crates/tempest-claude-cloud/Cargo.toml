@@ -1,0 +1,27 @@
+[package]
+name = "tempest-claude-cloud"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+doctest = false
+
+[features]
+# `fake`: a stand-in Anthropic Cloud + Managed Agents API server on loopback, for tests.
+test-support = []
+
+[dependencies]
+form_urlencoded = "1.2.3"
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+tempest-core = { path = "../tempest-core" }
+thiserror = "2.0.21"
+ureq = { version = "3.3.0", default-features = false, features = ["rustls-no-provider", "platform-verifier", "json"] }
+uuid = { version = "1.29.3", features = ["v4"] }
+
+[dev-dependencies]
+tempest-claude-cloud = { path = ".", features = ["test-support"] }
+tempfile = "3.27.0"

@@ -17,7 +17,7 @@ use tempest_core::commands::{COMMANDS, Command, CommandCategory, Keymap, effecti
 use tempest_core::config::{
     AppConfig, ChangeReviewMode, DEFAULT_EVENT_LOOP_LAG_THRESHOLD_MS,
     DEFAULT_SLOW_TASK_THRESHOLD_MS, MAX_PERF_THRESHOLD_MS, McpToolConfig, NotificationsConfig,
-    PerformanceLoggingConfig, PrDefaultsConfig, SessionsOnQuit,
+    PerformanceLoggingConfig, PrDefaultsConfig, SessionsOnQuit, WorktreeOrder,
 };
 use tempest_core::formatters::{self, FormatterOption, LspFormattingSupport};
 use tempest_core::keystroke::format_keystroke;
@@ -57,7 +57,13 @@ impl AppCore {
         let updates_were = (self.config.check_for_updates, self.config.install_updates_on_quit);
         let perf_was = self.config.performance_logging.clone();
         let browser_auto_was = self.config.browser_automation.clone();
+        let worktree_order_was = self.config.worktree_order.unwrap_or_default();
         change(&mut self.config);
+        if worktree_order_was != self.config.worktree_order.unwrap_or_default()
+            && self.config.worktree_order.unwrap_or_default() != WorktreeOrder::Manual
+        {
+            self.refresh_sidebar_info(cx);
+        }
         if browser_auto_was != self.config.browser_automation {
             let next = self.config.browser_automation.clone();
             for browser in self.browsers.values() {
@@ -692,6 +698,26 @@ fn pages(view: &WeakEntity<AppView>, app: &AppCore) -> Vec<SettingPage> {
                     )
                     .description(
                         "Copy gitignored files matched by .worktreeinclude into new worktrees before the prepare script runs.",
+                    ),
+                )
+                .item(
+                    SettingItem::new(
+                        "Worktree order",
+                        choice(
+                            view,
+                            &[
+                                ("created", "Creation date"),
+                                ("lastModified", "Last modified"),
+                                ("manual", "Manual"),
+                            ],
+                            |config| config.worktree_order.unwrap_or_default().key().into(),
+                            |config, value| {
+                                config.worktree_order = WorktreeOrder::from_key(value.as_ref());
+                            },
+                        ),
+                    )
+                    .description(
+                        "How worktrees under each repository are ordered in the sidebar. Drag and drop to reorder when set to Manual.",
                     ),
                 ),
         )

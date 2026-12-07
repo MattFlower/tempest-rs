@@ -19,7 +19,9 @@ use parking_lot::Mutex;
 use tempest_core::agents::AgentCommand;
 use tempest_core::attention::Attention;
 use tempest_core::commands::KeybindingOverrides;
-use tempest_core::config::{AppConfig, PathResolver, Paths, SessionsOnQuit, write_atomic};
+use tempest_core::config::{
+    AppConfig, PathResolver, Paths, SessionsOnQuit, WorktreeOrder, write_atomic,
+};
 use tempest_core::pane::{EditorType, Pane, PaneNode, PaneTab};
 use tempest_core::scrollback_store::{ScrollbackRecord, ScrollbackStore};
 use tempest_core::session_state::{SessionStateStore, WindowFrameState, WindowSessionState};
@@ -41,6 +43,12 @@ use crate::editor_view::EditorView;
 use crate::lsp::LspNotice;
 use crate::terminal_view::{TerminalView, TerminalViewEvent};
 use crate::theme;
+
+/// Background sidebar refresh result for a single worktree.
+pub(super) enum SidebarInfoUpdate {
+    Full(SidebarInfo),
+    TimestampsOnly { created_at_ms: Option<i64>, last_modified_at_ms: Option<i64> },
+}
 
 /// One additional window queued for restoration on startup: carries its
 /// original persisted `WindowSessionState` so detached trees and scrollback
@@ -2524,10 +2532,22 @@ impl AppCore {
                                 let mut manager = manager.lock();
                                 (manager.check_for_worktree_changes(), manager.sidebar_targets())
                             };
-                            let infos: Vec<(String, SidebarInfo)> = targets
+                            let infos: Vec<(String, SidebarInfoUpdate)> = targets
                                 .into_iter()
-                                .filter_map(|target| {
-                                    Some((target.worktree_path.clone(), target.info()?))
+                                .map(|target| {
+                                    let path = target.worktree_path.clone();
+                                    let entry = match target.info() {
+                                        Some(info) => SidebarInfoUpdate::Full(info),
+                                        None => {
+                                            let (created_at_ms, last_modified_at_ms) =
+                                                target.timestamps();
+                                            SidebarInfoUpdate::TimestampsOnly {
+                                                created_at_ms,
+                                                last_modified_at_ms,
+                                            }
+                                        }
+                                    };
+                                    (path, entry)
                                 })
                                 .collect();
                             let issue_links =
@@ -2541,7 +2561,7 @@ impl AppCore {
                         this.reload_fan_out_runs(cx);
                     }
                     this.apply_worktree_changes(changes, cx);
-                    this.sidebar_info.extend(infos);
+                    this.apply_sidebar_infos(infos);
                     if this.issue_links != issue_links {
                         this.issue_links = issue_links;
                     }
@@ -2864,6 +2884,7 @@ impl AppCore {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 let mut changed = !changes.is_empty();
+                let had_changes = changed;
                 for (repo_id, worktrees) in changes {
                     this.worktrees.insert(repo_id, worktrees);
                 }
@@ -2871,6 +2892,9 @@ impl AppCore {
                 if this.issue_links != issue_links {
                     this.issue_links = issue_links;
                     changed = true;
+                }
+                if had_changes {
+                    this.refresh_sidebar_info(cx);
                 }
                 if changed {
                     cx.notify();
@@ -3338,6 +3362,133 @@ impl AppCore {
         }
         self.schedule_save(cx);
         cx.notify();
+    }
+
+    pub(super) fn apply_sidebar_infos(&mut self, infos: Vec<(String, SidebarInfoUpdate)>) {
+        for (path, entry) in infos {
+            match entry {
+                SidebarInfoUpdate::Full(info) => {
+                    self.sidebar_info.insert(path, info);
+                }
+                SidebarInfoUpdate::TimestampsOnly { created_at_ms, last_modified_at_ms } => {
+                    let info = self.sidebar_info.entry(path).or_default();
+                    if created_at_ms.is_some() {
+                        info.created_at_ms = created_at_ms;
+                    }
+                    if last_modified_at_ms.is_some() {
+                        info.last_modified_at_ms = last_modified_at_ms;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Re-read branch, diff and timestamp info for every worktree off the main thread.
+    pub(super) fn refresh_sidebar_info(&mut self, cx: &mut Context<Self>) {
+        let Some(manager) = self.manager.clone() else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let infos = cx
+                .background_executor()
+                .spawn(async move {
+                    let targets = manager.lock().sidebar_targets();
+                    targets
+                        .into_iter()
+                        .map(|target| {
+                            let path = target.worktree_path.clone();
+                            let entry = match target.info() {
+                                Some(info) => SidebarInfoUpdate::Full(info),
+                                None => {
+                                    let (created_at_ms, last_modified_at_ms) = target.timestamps();
+                                    SidebarInfoUpdate::TimestampsOnly {
+                                        created_at_ms,
+                                        last_modified_at_ms,
+                                    }
+                                }
+                            };
+                            (path, entry)
+                        })
+                        .collect()
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.apply_sidebar_infos(infos);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn worktree_order(&self) -> WorktreeOrder {
+        self.config.worktree_order.unwrap_or_default()
+    }
+
+    pub(super) fn manual_worktree_order(&self, repo_path: &str) -> &[String] {
+        self.session.as_ref().map_or(&[], |session| session.worktree_order(repo_path))
+    }
+
+    pub(super) fn ordered_worktrees_for<'a>(
+        &self,
+        repo_path: &str,
+        worktrees: &'a [Worktree],
+    ) -> Vec<&'a Worktree> {
+        tempest_core::worktree::ordered_worktrees(
+            worktrees,
+            self.worktree_order(),
+            self.manual_worktree_order(repo_path),
+            |path| {
+                self.sidebar_info
+                    .get(path)
+                    .map_or((None, None), |info| (info.created_at_ms, info.last_modified_at_ms))
+            },
+        )
+    }
+
+    /// Reorder a dragged worktree inside its repository when manual ordering is active.
+    pub(super) fn reorder_worktree(
+        &mut self,
+        repo_id: &str,
+        repo_path: &str,
+        dragged_path: &str,
+        target_path: &str,
+        place_after: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.worktree_order() != WorktreeOrder::Manual {
+            return false;
+        }
+        let Some(worktrees) = self.worktrees.get(repo_id) else {
+            return false;
+        };
+        if !worktrees.iter().any(|w| w.path == dragged_path && w.repo_path == repo_path)
+            || !worktrees.iter().any(|w| w.path == target_path && w.repo_path == repo_path)
+        {
+            return false;
+        }
+        let current_order: Vec<String> = tempest_core::worktree::ordered_worktrees(
+            worktrees,
+            WorktreeOrder::Manual,
+            self.manual_worktree_order(repo_path),
+            |_| (None, None),
+        )
+        .into_iter()
+        .map(|w| w.path.clone())
+        .collect();
+        let Some(next) = tempest_core::worktree::reorder_worktree_paths(
+            &current_order,
+            dragged_path,
+            target_path,
+            place_after,
+        ) else {
+            return false;
+        };
+        if let Some(session) = &mut self.session {
+            session.set_worktree_order(repo_path, next);
+        }
+        self.schedule_save(cx);
+        cx.notify();
+        true
     }
 
     pub(super) fn toggle_repo(&mut self, repo_id: &str, cx: &mut Context<Self>) {

@@ -29,6 +29,45 @@ pub enum SessionsOnQuit {
     Stop,
 }
 
+/// How worktrees under each repository are ordered in the sidebar.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WorktreeOrder {
+    /// User-defined order via drag and drop.
+    #[default]
+    Manual,
+    /// Most recently created worktree first.
+    Created,
+    /// Most recently modified worktree first.
+    LastModified,
+}
+
+impl WorktreeOrder {
+    pub const ALL: [WorktreeOrder; 3] = [Self::Created, Self::LastModified, Self::Manual];
+
+    /// As written in `config.json`.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::Created => "created",
+            Self::LastModified => "lastModified",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|order| order.key() == key)
+    }
+
+    /// As Settings and the sidebar name it.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Manual => "Manual",
+            Self::Created => "Creation date",
+            Self::LastModified => "Last modified",
+        }
+    }
+}
+
 /// When agents review a change before a pull request (`tempest review`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -541,6 +580,10 @@ pub struct AppConfig {
     /// newly created worktrees.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worktree_include_disabled: Option<bool>,
+    /// How worktrees under each repository are ordered in the sidebar.
+    /// Unset means manual ordering.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worktree_order: Option<WorktreeOrder>,
     /// What new pull requests are watched for.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pr_defaults: Option<PrDefaultsConfig>,
@@ -597,6 +640,7 @@ impl Default for AppConfig {
             pr_review_recent_only: None,
             max_concurrent_agents: None,
             worktree_include_disabled: None,
+            worktree_order: None,
             pr_defaults: None,
             change_review: None,
             placement: None,
@@ -655,6 +699,7 @@ const KNOWN_KEYS: &[&str] = &[
     "prReviewRecentOnly",
     "maxConcurrentAgents",
     "worktreeIncludeDisabled",
+    "worktreeOrder",
     "prDefaults",
     "changeReview",
     "placement",
@@ -918,6 +963,8 @@ pub fn normalize_config(raw: &Value) -> AppConfig {
         .and_then(|n| usize::try_from(n).ok())
         .filter(|&n| n >= 1);
     config.worktree_include_disabled = boolean(raw, "worktreeIncludeDisabled");
+    config.worktree_order =
+        raw.get("worktreeOrder").and_then(Value::as_str).and_then(WorktreeOrder::from_key);
     config.pr_defaults = section(raw, "prDefaults").and_then(normalize_pr_defaults);
     config.change_review =
         raw.get("changeReview").and_then(Value::as_str).and_then(ChangeReviewMode::from_key);
@@ -1444,5 +1491,33 @@ mod tests {
         assert!(load_repo_paths(&paths).is_empty());
         save_repo_paths(&paths, &["/a".into(), "/b".into()]).unwrap();
         assert_eq!(load_repo_paths(&paths), ["/a", "/b"]);
+    }
+
+    #[test]
+    fn worktree_order_round_trips_and_drops_invalid_values() {
+        assert_eq!(normalize_config(&json!({})).worktree_order, None);
+        assert_eq!(
+            normalize_config(&json!({ "worktreeOrder": "created" })).worktree_order,
+            Some(WorktreeOrder::Created)
+        );
+        assert_eq!(
+            normalize_config(&json!({ "worktreeOrder": "lastModified" })).worktree_order,
+            Some(WorktreeOrder::LastModified)
+        );
+        assert_eq!(
+            normalize_config(&json!({ "worktreeOrder": "manual" })).worktree_order,
+            Some(WorktreeOrder::Manual)
+        );
+        assert_eq!(normalize_config(&json!({ "worktreeOrder": "bogus" })).worktree_order, None);
+        assert_eq!(normalize_config(&json!({ "worktreeOrder": 42 })).worktree_order, None);
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path());
+        let config =
+            AppConfig { worktree_order: Some(WorktreeOrder::LastModified), ..AppConfig::default() };
+        config.save(&paths).unwrap();
+        let on_disk = read_json(&paths.config_file()).unwrap();
+        assert_eq!(on_disk["worktreeOrder"], "lastModified");
+        assert_eq!(AppConfig::load(&paths).worktree_order, Some(WorktreeOrder::LastModified));
     }
 }

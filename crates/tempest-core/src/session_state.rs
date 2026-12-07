@@ -157,6 +157,37 @@ fn lenient_windows<'de, D: Deserializer<'de>>(
     }
 }
 
+/// Read manual worktree order leniently: a malformed value under
+/// `worktreeOrderByRepo` is ignored rather than failing whole-file load, and
+/// non-string or duplicate paths inside each repo list are dropped.
+fn lenient_worktree_order<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<BTreeMap<String, Vec<String>>>, D::Error> {
+    let raw = Option::<Value>::deserialize(deserializer)?;
+    let Some(Value::Object(map)) = raw else {
+        return Ok(None);
+    };
+    let mut result = BTreeMap::new();
+    for (repo_path, value) in map {
+        if repo_path.is_empty() {
+            continue;
+        }
+        let Some(items) = value.as_array() else {
+            continue;
+        };
+        let mut unique = Vec::new();
+        for path in items.iter().filter_map(Value::as_str) {
+            if !path.is_empty() && !unique.iter().any(|existing| existing == path) {
+                unique.push(path.to_owned());
+            }
+        }
+        if !unique.is_empty() {
+            result.insert(repo_path, unique);
+        }
+    }
+    Ok((!result.is_empty()).then_some(result))
+}
+
 /// Read worktrees one by one, so one unreadable layout does not lose the rest.
 fn lenient_worktrees<'de, D: Deserializer<'de>>(
     deserializer: D,
@@ -182,6 +213,13 @@ pub struct SessionState {
     pub collapsed_repo_ids: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none", rename = "hiddenWorkspacePaths")]
     pub hidden_worktree_paths: Option<Vec<String>>,
+    /// Manual sidebar ordering of worktrees per repository (`repo_path -> [worktree_path, ...]`).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_worktree_order"
+    )]
+    pub worktree_order_by_repo: Option<BTreeMap<String, Vec<String>>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_tree: Option<FileTreeSessionState>,
     /// Most recently opened files per worktree, newest first. Kept outside
@@ -228,6 +266,20 @@ impl SessionState {
             hidden.retain(|path| exists(path));
             cleaned |= hidden.len() != before;
         }
+        if let Some(orders) = &mut self.worktree_order_by_repo {
+            let before_repos = orders.len();
+            let mut mutated = false;
+            orders.retain(|_, paths| {
+                let before = paths.len();
+                paths.retain(|path| exists(path));
+                mutated |= paths.len() != before;
+                !paths.is_empty()
+            });
+            cleaned |= mutated || orders.len() != before_repos;
+            if orders.is_empty() {
+                self.worktree_order_by_repo = None;
+            }
+        }
         if let Some(windows) = &mut self.windows {
             let before = windows.len();
             let mut mutated = false;
@@ -256,6 +308,7 @@ impl SessionState {
             worktrees: BTreeMap::new(),
             collapsed_repo_ids: None,
             hidden_worktree_paths: None,
+            worktree_order_by_repo: None,
             file_tree: None,
             recent_files_by_worktree: None,
             windows: None,
@@ -294,6 +347,15 @@ impl SessionState {
             filtered.selected_worktree_path.filter(|path| known.contains(path.as_str()));
         if let Some(hidden) = &mut filtered.hidden_worktree_paths {
             hidden.retain(|path| known.contains(path.as_str()));
+        }
+        if let Some(orders) = &mut filtered.worktree_order_by_repo {
+            orders.retain(|_, paths| {
+                paths.retain(|path| known.contains(path.as_str()));
+                !paths.is_empty()
+            });
+            if orders.is_empty() {
+                filtered.worktree_order_by_repo = None;
+            }
         }
         if let Some(file_tree) = &mut filtered.file_tree {
             if let Some(expanded) = &mut file_tree.expanded_worktree_paths {
@@ -512,6 +574,20 @@ impl SessionStateStore {
         if let Some(recent) = &mut state.recent_files_by_worktree {
             changed |= recent.remove(worktree_path).is_some();
         }
+        if let Some(orders) = &mut state.worktree_order_by_repo {
+            let before_repos = orders.len();
+            let mut mutated = false;
+            orders.retain(|_, paths| {
+                let before = paths.len();
+                paths.retain(|path| path != worktree_path);
+                mutated |= paths.len() != before;
+                !paths.is_empty()
+            });
+            changed |= mutated || orders.len() != before_repos;
+            if orders.is_empty() {
+                state.worktree_order_by_repo = None;
+            }
+        }
         if state.selected_worktree_path.as_deref() == Some(worktree_path) {
             state.selected_worktree_path = None;
             changed = true;
@@ -539,6 +615,51 @@ impl SessionStateStore {
         let changed =
             Self::set_membership(&mut self.ensure().hidden_worktree_paths, worktree_path, hidden);
         self.dirty = was_dirty || changed;
+    }
+
+    /// Manual worktree order saved for `repo_path`, if any.
+    pub fn worktree_order(&self, repo_path: &str) -> &[String] {
+        self.state
+            .as_ref()
+            .and_then(|state| state.worktree_order_by_repo.as_ref())
+            .and_then(|orders| orders.get(repo_path))
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+
+    /// Save the manual worktree order for `repo_path`.
+    pub fn set_worktree_order(&mut self, repo_path: &str, paths: Vec<String>) {
+        let mut unique = Vec::with_capacity(paths.len());
+        for path in paths {
+            if !path.is_empty() && !unique.iter().any(|existing| existing == &path) {
+                unique.push(path);
+            }
+        }
+        if self.worktree_order(repo_path) == unique.as_slice() {
+            return;
+        }
+        let orders = self.ensure().worktree_order_by_repo.get_or_insert_with(BTreeMap::new);
+        if unique.is_empty() {
+            orders.remove(repo_path);
+            if orders.is_empty() {
+                self.ensure().worktree_order_by_repo = None;
+            }
+        } else {
+            orders.insert(repo_path.to_owned(), unique);
+        }
+        self.dirty = true;
+    }
+
+    /// Drop any saved manual worktree order for a removed repository.
+    pub fn forget_repo_worktree_order(&mut self, repo_path: &str) {
+        let Some(state) = &mut self.state else { return };
+        let Some(orders) = &mut state.worktree_order_by_repo else { return };
+        if orders.remove(repo_path).is_some() {
+            if orders.is_empty() {
+                state.worktree_order_by_repo = None;
+            }
+            self.dirty = true;
+        }
     }
 
     /// The session id of the first Claude tab saved for a worktree.
@@ -640,6 +761,21 @@ impl SessionStateStore {
         for path in state.hidden_worktree_paths.iter_mut().flatten() {
             if path == old_path {
                 *path = new_path.to_owned();
+            }
+        }
+        if let Some(orders) = &mut state.worktree_order_by_repo {
+            for paths in orders.values_mut() {
+                let mut replaced = false;
+                for path in paths.iter_mut() {
+                    if path == old_path {
+                        *path = new_path.to_owned();
+                        replaced = true;
+                    }
+                }
+                if replaced {
+                    let mut seen = HashSet::new();
+                    paths.retain(|path| seen.insert(path.clone()));
+                }
             }
         }
         for window in state.windows.iter_mut().flatten() {
@@ -1200,5 +1336,58 @@ mod tests {
         )
         .unwrap();
         assert_eq!(raw["windows"][0]["futureWindowField"], "keep-me");
+    }
+
+    #[test]
+    fn worktree_order_round_trips_migrates_forgets_and_loads_leniently() {
+        let fixture = Fixture::new();
+        let repo = fixture.worktree("repo");
+        let w1 = fixture.worktree("w1");
+        let w2 = fixture.worktree("w2");
+        let w2_renamed = fixture.worktree("w2-renamed");
+
+        let mut store = fixture.store();
+        store.set_worktree_order(&repo, vec![w2.clone(), w1.clone(), w2.clone()]);
+        assert_eq!(store.worktree_order(&repo), &[w2.clone(), w1.clone()]);
+        store.flush().unwrap();
+
+        let mut reloaded = fixture.reloaded();
+        assert_eq!(reloaded.worktree_order(&repo), &[w2.clone(), w1.clone()]);
+
+        // Rename keeps the worktree at its manual slot.
+        reloaded.migrate_worktree_path(&w2, &w2_renamed);
+        assert_eq!(reloaded.worktree_order(&repo), &[w2_renamed.clone(), w1.clone()]);
+
+        // Filtering drops unknown worktrees.
+        let filtered = reloaded.state().unwrap().filtered_for_known_worktrees([w1.as_str()]);
+        assert_eq!(
+            filtered.worktree_order_by_repo.as_ref().and_then(|m| m.get(&repo)),
+            Some(&vec![w1.clone()])
+        );
+
+        // Forget removes a single worktree; forget_repo clears the whole repo.
+        reloaded.forget_worktree(&w2_renamed);
+        assert_eq!(reloaded.worktree_order(&repo), std::slice::from_ref(&w1));
+        reloaded.forget_repo_worktree_order(&repo);
+        assert!(reloaded.worktree_order(&repo).is_empty());
+
+        // Missing worktree directories are dropped on reload.
+        reloaded.set_worktree_order(&repo, vec![w1.clone(), "/nonexistent/wt".into()]);
+        reloaded.flush().unwrap();
+        let reloaded = fixture.reloaded();
+        assert_eq!(reloaded.worktree_order(&repo), std::slice::from_ref(&w1));
+
+        // Malformed worktreeOrderByRepo never corrupts the rest of session-state.json.
+        let bad = json!({
+            "version": 1,
+            "workspaces": {
+                &w1: { "workspacePath": &w1, "paneTree": leaf(json!([shell("t1")])) },
+            },
+            "worktreeOrderByRepo": "not-an-object",
+        });
+        std::fs::write(fixture.dir.path().join("session-state.json"), bad.to_string()).unwrap();
+        let recovered = fixture.reloaded();
+        assert!(recovered.pane_state(&w1).is_some());
+        assert!(recovered.worktree_order(&repo).is_empty());
     }
 }

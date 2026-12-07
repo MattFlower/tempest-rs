@@ -54,6 +54,8 @@ gpui_kit::assets::icon_assets!(
         CircleDot,
         Timer,
         MessageSquare,
+        // Sidebar worktree ordering.
+        ArrowUpDown,
     ]
 );
 

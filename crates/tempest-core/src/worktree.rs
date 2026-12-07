@@ -17,13 +17,13 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::config::{
-    AppConfig, PathResolver, Paths, RepoSettings, RepoSettingsStore, home_dir, load_repo_paths,
-    save_repo_paths,
+    AppConfig, PathResolver, Paths, RepoSettings, RepoSettingsStore, WorktreeOrder, home_dir,
+    load_repo_paths, save_repo_paths,
 };
 use crate::types::VcsType;
 use crate::vcs::{
     BaseSpec, BranchHealth, DiffStats, ResolvedBase, Tool, VcsError, VcsProvider, detect_vcs,
-    detect_vcs_type,
+    detect_vcs_type, path_created_ms,
 };
 use crate::worktree_include::{
     CopyLimits, DirIdentity, ExpectedWorktreeIdentity, PinnedDir, WORKTREE_INCLUDE_FILE,
@@ -74,6 +74,86 @@ pub struct SidebarInfo {
     pub diff_stats: Option<DiffStats>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub branch_health: Option<BranchHealth>,
+    /// When the worktree directory was created, in milliseconds since Unix epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at_ms: Option<i64>,
+    /// When the worktree was last modified, in milliseconds since Unix epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_modified_at_ms: Option<i64>,
+}
+
+/// Order a repository's worktrees for display in the sidebar according to `order`.
+///
+/// - [`WorktreeOrder::Manual`]: follows `manual_order`; worktrees not yet listed
+///   in `manual_order` appear after the listed ones in their original VCS order.
+/// - [`WorktreeOrder::Created`]: newest creation timestamp first; ties and
+///   unknown timestamps keep their original VCS order.
+/// - [`WorktreeOrder::LastModified`]: most recently modified first; ties fall
+///   back to creation timestamp descending, then original VCS order.
+pub fn ordered_worktrees<'a>(
+    worktrees: &'a [Worktree],
+    order: WorktreeOrder,
+    manual_order: &[String],
+    timestamps: impl Fn(&str) -> (Option<i64>, Option<i64>),
+) -> Vec<&'a Worktree> {
+    let mut indexed: Vec<(usize, &'a Worktree)> = worktrees.iter().enumerate().collect();
+    match order {
+        WorktreeOrder::Manual => {
+            if !manual_order.is_empty() {
+                let positions: HashMap<&str, usize> = manual_order
+                    .iter()
+                    .enumerate()
+                    .map(|(index, path)| (path.as_str(), index))
+                    .collect();
+                indexed.sort_by_key(|(orig_idx, wt)| {
+                    match positions.get(wt.path.as_str()).copied() {
+                        Some(pos) => (0u8, pos, *orig_idx),
+                        None => (1u8, *orig_idx, *orig_idx),
+                    }
+                });
+            }
+        }
+        WorktreeOrder::Created => {
+            indexed.sort_by_key(|(orig_idx, wt)| {
+                let (created, _) = timestamps(&wt.path);
+                (std::cmp::Reverse(created), *orig_idx)
+            });
+        }
+        WorktreeOrder::LastModified => {
+            indexed.sort_by_key(|(orig_idx, wt)| {
+                let (created, modified) = timestamps(&wt.path);
+                (std::cmp::Reverse(modified), std::cmp::Reverse(created), *orig_idx)
+            });
+        }
+    }
+    indexed.into_iter().map(|(_, wt)| wt).collect()
+}
+
+/// Move `dragged_path` before (`place_after == false`) or after
+/// (`place_after == true`) `target_path` inside `current_order`.
+///
+/// Returns `None` when either path is absent, they are identical, or the move
+/// would leave the order unchanged.
+pub fn reorder_worktree_paths(
+    current_order: &[String],
+    dragged_path: &str,
+    target_path: &str,
+    place_after: bool,
+) -> Option<Vec<String>> {
+    if dragged_path == target_path {
+        return None;
+    }
+    if !current_order.iter().any(|p| p == dragged_path)
+        || !current_order.iter().any(|p| p == target_path)
+    {
+        return None;
+    }
+    let mut next: Vec<String> =
+        current_order.iter().filter(|p| p.as_str() != dragged_path).cloned().collect();
+    let target_index = next.iter().position(|p| p == target_path)?;
+    let insert_at = if place_after { target_index + 1 } else { target_index };
+    next.insert(insert_at, dragged_path.to_owned());
+    (next != current_order).then_some(next)
 }
 
 /// A worktree paired with its provider, for work done outside the manager's lock.
@@ -96,14 +176,24 @@ impl SidebarTarget {
         self.provider.last_commit_time(Path::new(&self.worktree_path))
     }
 
+    /// Creation and last-modified timestamps (in ms since Unix epoch), asked
+    /// without the manager's lock.
+    pub fn timestamps(&self) -> (Option<i64>, Option<i64>) {
+        let path = Path::new(&self.worktree_path);
+        (path_created_ms(path), self.provider.last_modified_time_ms(path))
+    }
+
     /// Ask the VCS. `None` if the branch or the diff could not be read, in
     /// which case whatever was shown before should stay.
     pub fn info(&self) -> Option<SidebarInfo> {
         let path = Path::new(&self.worktree_path);
+        let (created_at_ms, last_modified_at_ms) = self.timestamps();
         Some(SidebarInfo {
             bookmark_name: self.provider.bookmark_name(path).ok()?,
             diff_stats: Some(self.provider.diff_stats(path).ok()?),
             branch_health: self.provider.branch_health(path),
+            created_at_ms,
+            last_modified_at_ms,
         })
     }
 
@@ -2746,5 +2836,84 @@ mod tests {
             "unexpected PR skipped: {:?}",
             pr_report.skipped
         );
+    }
+
+    #[test]
+    fn ordered_worktrees_supports_manual_created_and_last_modified() {
+        let wt = |name: &str, path: &str| Worktree {
+            id: stable_id(path),
+            name: name.to_owned(),
+            path: path.to_owned(),
+            repo_path: "/repo".to_owned(),
+            title: None,
+        };
+        let list = vec![
+            wt("default", "/repo"),
+            wt("alpha", "/wt/alpha"),
+            wt("beta", "/wt/beta"),
+            wt("gamma", "/wt/gamma"),
+        ];
+        let stamps = |path: &str| match path {
+            "/repo" => (Some(1000), Some(2000)),
+            "/wt/alpha" => (Some(3000), Some(3000)),
+            "/wt/beta" => (Some(2000), Some(5000)),
+            "/wt/gamma" => (None, None),
+            _ => (None, None),
+        };
+        fn names(ordered: Vec<&Worktree>) -> Vec<&str> {
+            ordered.into_iter().map(|w| w.name.as_str()).collect()
+        }
+
+        // Manual with no saved order keeps original VCS order.
+        assert_eq!(
+            names(ordered_worktrees(&list, WorktreeOrder::Manual, &[], stamps)),
+            ["default", "alpha", "beta", "gamma"]
+        );
+
+        // Manual with partial saved order puts saved items first, new ones after in VCS order,
+        // and ignores stale paths.
+        let manual = vec!["/wt/beta".into(), "/stale/gone".into(), "/repo".into()];
+        assert_eq!(
+            names(ordered_worktrees(&list, WorktreeOrder::Manual, &manual, stamps)),
+            ["beta", "default", "alpha", "gamma"]
+        );
+
+        // Creation date: newest first, unknown last.
+        assert_eq!(
+            names(ordered_worktrees(&list, WorktreeOrder::Created, &manual, stamps)),
+            ["alpha", "beta", "default", "gamma"]
+        );
+
+        // Last modified: most recently modified first, unknown last.
+        assert_eq!(
+            names(ordered_worktrees(&list, WorktreeOrder::LastModified, &manual, stamps)),
+            ["beta", "alpha", "default", "gamma"]
+        );
+    }
+
+    #[test]
+    fn reorder_worktree_paths_handles_before_after_and_noops() {
+        let cur: Vec<String> = vec!["a".into(), "b".into(), "c".into()];
+        // Drag c before a -> [c, a, b]
+        assert_eq!(
+            reorder_worktree_paths(&cur, "c", "a", false),
+            Some(vec!["c".into(), "a".into(), "b".into()])
+        );
+        // Drag a after c -> [b, c, a]
+        assert_eq!(
+            reorder_worktree_paths(&cur, "a", "c", true),
+            Some(vec!["b".into(), "c".into(), "a".into()])
+        );
+        // Drag a after b -> [b, a, c]
+        assert_eq!(
+            reorder_worktree_paths(&cur, "a", "b", true),
+            Some(vec!["b".into(), "a".into(), "c".into()])
+        );
+        // No-ops: onto self, a before b (already there), b after a (already there), missing path.
+        assert_eq!(reorder_worktree_paths(&cur, "a", "a", false), None);
+        assert_eq!(reorder_worktree_paths(&cur, "a", "b", false), None);
+        assert_eq!(reorder_worktree_paths(&cur, "b", "a", true), None);
+        assert_eq!(reorder_worktree_paths(&cur, "x", "a", false), None);
+        assert_eq!(reorder_worktree_paths(&cur, "a", "x", true), None);
     }
 }

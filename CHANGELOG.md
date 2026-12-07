@@ -13,6 +13,7 @@ here. `PORTING.md` has the full account of what was carried over and how.
 
 ### Added
 
+- **Order worktrees by creation date, last modified, or manually with drag and drop.** The **WORKTREES** heading at the top of the sidebar now has an ordering menu (also under **Settings → General → Worktrees → Worktree order**, `worktreeOrder` in `config.json`) to sort each repository's worktrees by **Creation date** (newest first), **Last modified** (most recently committed or edited first), or **Manual** (the default). When set to **Manual**, drag any worktree row onto the top or bottom half of another worktree in the same repository to place it above or below; your order is saved per repository in `session-state.json`, stays intact across renames and when temporarily switching to another ordering mode, and syncs across open windows.
 - The sidebar always shows a **HOSTS** heading, even before you add a host, with a **+** button that opens **Add SSH Host…**. Before, the heading appeared only once you had a host, and adding one meant going through the **…** menu beside **Add repository**.
 
 ### Fixed

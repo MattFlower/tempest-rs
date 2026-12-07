@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 
 use super::{
     BaseSpec, BranchHealth, BranchOption, DIRTY_WORKTREE_ERROR, DiffStats, ResolvedBase, Tool,
-    VcsError, VcsProvider, WorktreeEntry, is_commit_id, parse_diff_stat_summary,
+    VcsError, VcsProvider, WorktreeEntry, is_commit_id, max_timestamp, parse_diff_stat_summary,
+    path_modified_ms, symlink_modified_ms,
 };
 use crate::types::VcsType;
 
@@ -516,6 +517,18 @@ impl VcsProvider for GitProvider {
         output.trim().parse().ok()
     }
 
+    fn last_modified_time_ms(&self, worktree_path: &Path) -> Option<i64> {
+        let mut latest = self.last_commit_time(worktree_path).and_then(|s| s.checked_mul(1000));
+        latest = max_timestamp(latest, path_modified_ms(worktree_path));
+        if let Ok((0, stdout, _)) = self.run_raw(
+            &["--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=normal"],
+            worktree_path,
+        ) {
+            latest = max_timestamp(latest, latest_dirty_mtime_ms(worktree_path, &stdout));
+        }
+        latest
+    }
+
     fn diff_stats(&self, worktree_path: &Path) -> Result<DiffStats, VcsError> {
         let base = self.base_branch(worktree_path);
         self.run(&["diff", "--stat", base], worktree_path).map(|out| parse_diff_stat_summary(&out))
@@ -578,6 +591,45 @@ impl VcsProvider for GitProvider {
     }
 }
 
+/// Latest modification timestamp among changed/untracked paths reported by
+/// `git status --porcelain=v1 -z`, capped so huge dirty trees stay fast.
+fn latest_dirty_mtime_ms(worktree_path: &Path, raw: &[u8]) -> Option<i64> {
+    const MAX_STAT_ENTRIES: usize = 256;
+    let mut latest: Option<i64> = None;
+    let mut iter = raw.split(|&b| b == 0);
+    let mut checked = 0usize;
+    while let Some(entry) = iter.next() {
+        if entry.len() < 4 || entry[2] != b' ' {
+            continue;
+        }
+        let (x, y) = (entry[0], entry[1]);
+        let path_bytes = &entry[3..];
+        // Rename/copy entries emit the original path as the next NUL token.
+        if matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C') {
+            let _ = iter.next();
+        }
+        if path_bytes.is_empty() {
+            continue;
+        }
+        checked += 1;
+        if checked > MAX_STAT_ENTRIES {
+            break;
+        }
+        #[cfg(unix)]
+        let rel = {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+            Path::new(OsStr::from_bytes(path_bytes)).to_path_buf()
+        };
+        #[cfg(not(unix))]
+        let rel = PathBuf::from(String::from_utf8_lossy(path_bytes).as_ref());
+        let full = worktree_path.join(&rel);
+        let mtime = symlink_modified_ms(&full).or_else(|| full.parent().and_then(path_modified_ms));
+        latest = max_timestamp(latest, mtime);
+    }
+    latest
+}
+
 /// Parse `git worktree list --porcelain`. The first block is the main
 /// worktree, named "default". The rest are named after their directory, so
 /// worktree names do not depend on branch names.
@@ -635,6 +687,25 @@ mod tests {
         );
         assert_eq!(git.last_commit_time(&repo), Some(981_173_106));
         assert_eq!(git.last_commit_time(&root.join("missing")), None);
+    }
+
+    #[test]
+    fn last_modified_time_ms_reflects_uncommitted_file_edits() {
+        let (_guard, root) = scratch();
+        let repo = git_repo(&root, "app");
+        let git = GitProvider::new(&repo, tool("git"));
+        std::fs::create_dir_all(repo.join("sub")).unwrap();
+        std::fs::write(repo.join("sub/file.txt"), "v1\n").unwrap();
+        sh(&repo, "git add sub/file.txt && git commit -qm nested");
+        let before = git.last_modified_time_ms(&repo).expect("has modified time");
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        std::fs::write(repo.join("sub/file.txt"), "v2 edited\n").unwrap();
+        let after = git.last_modified_time_ms(&repo).expect("has modified time");
+        assert!(
+            after > before,
+            "nested file edit should advance last_modified_time_ms ({after} > {before})"
+        );
+        assert_eq!(git.last_modified_time_ms(&root.join("missing")), None);
     }
 
     #[test]

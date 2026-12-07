@@ -71,8 +71,11 @@ pub(super) struct Workbench {
     pub building_guide: bool,
     /// Human-readable live status while a guide build is in flight.
     pub guide_progress: Option<String>,
-    /// True while a progressive guide has orientation/chapters ready but the
-    /// post-pass (critique & quiz) is still finishing in the background.
+    /// True during a fresh build until the orientation brief pass finishes, so
+    /// Summary does not render a placeholder orientation if chapters arrive first.
+    pub brief_building: bool,
+    /// True during a fresh build while the post-pass (critique & quiz) is still
+    /// finishing in the background.
     pub post_pass_building: bool,
     pub guide_request: u64,
     /// The raw unified diff the shown diff was parsed from.
@@ -97,6 +100,12 @@ pub(super) struct Workbench {
     pub ask_status: AskStatus,
     pub ask_request: u64,
     pub blast_radius: Option<PrBlastRadius>,
+    /// Head commit OID that `blast_radius` was computed for, so a moved head
+    /// never feeds stale callers/tests into a newer guide.
+    pub blast_radius_head: Option<String>,
+    /// True while `load_blast_radius` is scanning the checkout, so `build_guide`
+    /// avoids starting a competing duplicate `git grep`.
+    pub blast_radius_loading: bool,
     pub blast_request: u64,
     pub blast_expanded: bool,
     /// File indices whose blast radius a language server has refined.
@@ -128,6 +137,7 @@ impl Default for Workbench {
             notes_gen: 0,
             building_guide: false,
             guide_progress: None,
+            brief_building: false,
             post_pass_building: false,
             guide_request: 0,
             diff_text: Arc::from(""),
@@ -147,6 +157,8 @@ impl Default for Workbench {
             ask_status: AskStatus::Idle,
             ask_request: 0,
             blast_radius: None,
+            blast_radius_head: None,
+            blast_radius_loading: false,
             blast_request: 0,
             blast_expanded: false,
             lsp_blast_loaded: HashSet::new(),
@@ -281,7 +293,7 @@ fn raw_row_for_line(rows: &[Row], side: DiffSide, line: usize) -> Option<usize> 
 /// Live messages streamed from a background guide build back to the view.
 pub(super) enum GuideBuildMessage {
     Stage(String),
-    BlastRadius(PrBlastRadius),
+    BlastRadius { head_oid: String, radius: PrBlastRadius },
     Progress(understanding::GuideProgress),
     Done(Result<ReviewGuideV1, String>),
 }
@@ -315,8 +327,9 @@ fn progress_status_label(
     }
 }
 
-/// Fetch head OID, unified diff, and commit messages in parallel when the diff
-/// has not yet been loaded into the view.
+/// Fetch head OID and commit messages in parallel first, then fetch the
+/// unified diff after the head is known so the diff can never be older than
+/// the head OID stamped onto the cached guide.
 #[allow(clippy::type_complexity)]
 fn fetch_pr_inputs_parallel(
     tools: &tempest_core::pr::Tools,
@@ -334,18 +347,16 @@ fn fetch_pr_inputs_parallel(
     ),
     String,
 > {
-    let (head_res, diff_res, commits) = std::thread::scope(|scope| {
+    let (head_res, commits) = std::thread::scope(|scope| {
         let head_t = scope.spawn(|| review::fetch_head_oid(tools, owner, repo, number));
-        let diff_t = scope.spawn(|| review::fetch_diff(tools, owner, repo, number));
         let commits_t = scope.spawn(|| review::fetch_commit_messages(tools, owner, repo, number));
         (
             head_t.join().unwrap_or_else(|_| Err("Head fetch panicked.".to_owned())),
-            diff_t.join().unwrap_or_else(|_| Err("Diff fetch panicked.".to_owned())),
             commits_t.join().unwrap_or_default(),
         )
     });
     let head = head_res?;
-    let text = diff_res?;
+    let text = review::fetch_diff(tools, owner, repo, number)?;
     let files = parse_unified_diff_raw(&text);
     let digests = files.iter().map(review_state::digest_file).collect();
     let signals = signals::analyze_diff(&files);
@@ -504,11 +515,18 @@ impl PrReviewView {
         self.workbench.building_guide = true;
         self.workbench.guide_progress =
             Some(format!("{} is updating the guide for new commits…", agent.display_name()));
+        self.workbench.brief_building = false;
         self.workbench.post_pass_building = false;
         self.workbench.guide_request += 1;
         let request = self.workbench.guide_request;
         let wanted = self.selected.clone();
-        let existing_blast = self.workbench.blast_radius.clone();
+        let existing_blast = if shown.is_some()
+            && self.workbench.blast_radius_head.as_deref() == Some(detail.head_ref_oid.as_str())
+        {
+            self.workbench.blast_radius.clone()
+        } else {
+            None
+        };
         let (tools, config, runner, cwd) =
             (self.tools.clone(), self.config.clone(), self.agent_runner.clone(), self.agent_cwd());
         cx.spawn(async move |this, cx| {
@@ -884,11 +902,21 @@ impl PrReviewView {
         } else {
             "Fetching pull request diff and commits…".to_owned()
         });
-        self.workbench.post_pass_building = true;
+        // On a rebuild we keep the previous complete guide visible until the new
+        // build finishes, so neither Brief nor Post-Pass is replaced by a placeholder.
+        self.workbench.brief_building = !rebuilding;
+        self.workbench.post_pass_building = !rebuilding;
         self.workbench.guide_request += 1;
         let request = self.workbench.guide_request;
         let wanted = self.selected.clone();
-        let existing_blast = self.workbench.blast_radius.clone();
+        let existing_blast = if shown.is_some()
+            && self.workbench.blast_radius_head.as_deref() == Some(detail.head_ref_oid.as_str())
+        {
+            self.workbench.blast_radius.clone()
+        } else {
+            None
+        };
+        let blast_already_loading = shown.is_some() && self.workbench.blast_radius_loading;
         let local_repo_path = self.local_repo_path();
         let (tools, config, runner, cwd) =
             (self.tools.clone(), self.config.clone(), self.agent_runner.clone(), self.agent_cwd());
@@ -905,7 +933,7 @@ impl PrReviewView {
                                     review::fetch_commit_messages(&tools, &owner, &repo, number)
                                 });
                                 let blast_t = scope.spawn(|| {
-                                    if existing_blast.is_some() {
+                                    if existing_blast.is_some() || blast_already_loading {
                                         return None;
                                     }
                                     local_repo_path.as_deref().map(|repo_path| {
@@ -938,7 +966,10 @@ impl PrReviewView {
                         }
                     };
                 if let Some(radius) = computed_blast.clone() {
-                    let _ = tx.unbounded_send(GuideBuildMessage::BlastRadius(radius));
+                    let _ = tx.unbounded_send(GuideBuildMessage::BlastRadius {
+                        head_oid: detail.head_ref_oid.clone(),
+                        radius,
+                    });
                 }
                 let blast_ref = existing_blast.as_ref().or(computed_blast.as_ref());
                 let _ = tx.unbounded_send(GuideBuildMessage::Stage(format!(
@@ -1023,22 +1054,30 @@ impl PrReviewView {
                 cx.notify();
                 false
             }
-            GuideBuildMessage::BlastRadius(radius) => {
-                if self.workbench.blast_radius.is_none() {
+            GuideBuildMessage::BlastRadius { head_oid, radius } => {
+                let current_head = self.current_head_oid();
+                let matches_head = current_head.is_empty() || current_head == head_oid;
+                if matches_head
+                    && (self.workbench.blast_radius.is_none()
+                        || self.workbench.blast_radius_head.as_deref() != Some(head_oid.as_str()))
+                {
                     self.workbench.blast_radius = Some(radius);
+                    self.workbench.blast_radius_head = Some(head_oid);
                     cx.notify();
                 }
                 false
             }
             GuideBuildMessage::Progress(progress) => {
                 self.workbench.guide_progress = Some(progress_status_label(agent, &progress));
+                if rebuilding {
+                    // Preserve the existing complete guide, selected chapter, and quiz
+                    // answers until the rebuilt guide finishes cleanly.
+                    cx.notify();
+                    return false;
+                }
+                self.workbench.brief_building = !progress.brief_done;
                 self.workbench.post_pass_building = !progress.post_pass_done;
-                let show_partial = if rebuilding {
-                    progress.chapters_done
-                } else {
-                    progress.brief_done || progress.chapters_done
-                };
-                if show_partial {
+                if progress.brief_done || progress.chapters_done {
                     let enter_guided = progress.chapters_done && !*chapters_opened;
                     if enter_guided {
                         self.workbench.selected_chapter = None;
@@ -1056,6 +1095,7 @@ impl PrReviewView {
             GuideBuildMessage::Done(built) => {
                 self.workbench.building_guide = false;
                 self.workbench.guide_progress = None;
+                self.workbench.brief_building = false;
                 self.workbench.post_pass_building = false;
                 match built {
                     Ok(guide) => {
@@ -1104,15 +1144,17 @@ impl PrReviewView {
                                 cx,
                             );
                         }
-                        if let Some(previous) = previous_guide.clone() {
-                            self.workbench.guide = Some(Ok(previous));
-                            self.workbench.notes_gen += 1;
-                            self.thread_cache = None;
-                            self.remeasure_diff_all();
-                            self.sync_diagram_render(cx);
+                        if previous_guide.is_some() {
                             self.show_toast(error, true, cx);
                         } else {
                             self.workbench.guide = Some(Err(error));
+                            self.workbench.notes_gen += 1;
+                            self.workbench.selected_chapter = None;
+                            self.workbench.sidebar_mode = SidebarMode::AllFiles;
+                            self.workbench.sidebar_settled = false;
+                            self.thread_cache = None;
+                            self.remeasure_diff_all();
+                            self.sync_diagram_render(cx);
                         }
                     }
                 }
@@ -1965,7 +2007,9 @@ impl PrReviewView {
             return;
         };
         self.workbench.blast_request += 1;
+        self.workbench.blast_radius_loading = true;
         let request = self.workbench.blast_request;
+        let head_oid = shown.head_oid.clone();
         let wanted = self.selected.clone();
         let tools = self.tools.clone();
         let files: Vec<DiffFile> = shown.files.iter().map(|f| (**f).clone()).collect();
@@ -1981,7 +2025,9 @@ impl PrReviewView {
                 if this.workbench.blast_request != request || this.selected != wanted {
                     return;
                 }
+                this.workbench.blast_radius_loading = false;
                 this.workbench.blast_radius = Some(radius);
+                this.workbench.blast_radius_head = Some(head_oid);
                 this.workbench.lsp_blast_loaded.clear();
                 this.workbench.lsp_blast_loading = None;
                 this.upgrade_blast_with_lsp(cx);
@@ -2157,6 +2203,29 @@ impl PrReviewView {
     /// The orientation brief (or why there is none) for the Summary page.
     pub(super) fn render_guide_summary(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         match &self.workbench.guide {
+            Some(Ok(_)) if self.workbench.building_guide && self.workbench.brief_building => {
+                // Chapters finished before Brief on a fresh build: show live
+                // status instead of rendering a fabricated default orientation.
+                Some(
+                    div()
+                        .id("review-guide-building-status")
+                        .debug_selector(|| "review-guide-building-status".to_owned())
+                        .rounded_md()
+                        .border_1()
+                        .border_color(theme::blue().opacity(0.35))
+                        .bg(theme::blue().opacity(0.08))
+                        .p_3()
+                        .text_size(px(12.))
+                        .text_color(theme::subtext1())
+                        .child(self.workbench.guide_progress.clone().unwrap_or_else(|| {
+                            format!(
+                                "{} is building the orientation brief…",
+                                self.workbench.agent().display_name()
+                            )
+                        }))
+                        .into_any_element(),
+                )
+            }
             Some(Ok(guide)) => {
                 let view = cx.weak_entity();
                 let callbacks = BriefCallbacks {
@@ -2633,6 +2702,7 @@ impl PrReviewView {
                     self.workbench.post_pass_tab,
                     &self.workbench.quiz_progress,
                     &self.changed_hunk_hashes(),
+                    self.workbench.post_pass_building,
                     &callbacks,
                 ))
                 .into_any_element(),

@@ -1180,25 +1180,54 @@ fn prompt_diff(diff_text: &str, signals: &DiffSignals) -> String {
     prompt_diff_with_truncation(diff_text, signals).0
 }
 
-/// Format Tempest's deterministic 1-hop blast radius (external callers and
-/// reaching tests) as a compact, bounded block so single-turn guide passes
+/// Format Tempest's local 1-hop blast radius (external callers and reaching
+/// tests) as a compact, strictly bounded block so single-turn guide passes
 /// get cross-file context without running shell or grep tool calls.
+///
+/// Preserves each hit's [`HitProvenance`] label (`EXACT (LSP)` vs `TEXT MATCH`)
+/// and explicitly notes that text matches are heuristic guesses from the local
+/// checkout (which may not be at the PR head).
 fn format_blast_radius(radius: &PrBlastRadius) -> String {
     if radius.by_file.is_empty() && radius.unchanged_affected_files.is_empty() {
         return String::new();
     }
-    let mut out = String::from("Deterministic blast radius (trusted, 1-hop callers & tests):\n");
-    let _ = writeln!(
-        out,
-        "- Changed symbols: {} ({} reached by tests); unchanged affected files: {}",
-        radius.total_symbols,
-        radius.tested_symbols,
-        if radius.unchanged_affected_files.is_empty() {
-            "none".to_owned()
-        } else {
-            radius.unchanged_affected_files.iter().take(12).cloned().collect::<Vec<_>>().join(", ")
-        }
+    const OMISSION: &str = "- (additional blast-radius entries omitted)\n";
+    let body_limit = MAX_PROMPT_BLAST_CHARS.saturating_sub(OMISSION.len() + 1);
+    let mut out = String::from(
+        "Local checkout blast radius (1-hop reference hints; TEXT MATCH entries are heuristic \
+         whole-word guesses and the local checkout may not be at the PR head):\n",
     );
+    let _ = write!(
+        out,
+        "- Changed symbols: {} ({} with matching test references); unchanged affected files: ",
+        radius.total_symbols, radius.tested_symbols,
+    );
+    if radius.unchanged_affected_files.is_empty() {
+        out.push_str("none\n");
+    } else {
+        let mut added_any = false;
+        let mut truncated_files = false;
+        for path in radius.unchanged_affected_files.iter().take(12) {
+            let sep = if added_any { ", " } else { "" };
+            // Reserve room for `, ...` + newline.
+            if out.len() + sep.len() + path.len() + 6 > body_limit {
+                truncated_files = true;
+                break;
+            }
+            out.push_str(sep);
+            out.push_str(path);
+            added_any = true;
+        }
+        if truncated_files {
+            if added_any {
+                out.push_str(", ...");
+            } else {
+                out.push_str("(omitted)");
+            }
+        }
+        out.push('\n');
+    }
+
     let mut paths: Vec<&String> = radius.by_file.keys().collect();
     paths.sort();
     for path in paths {
@@ -1212,7 +1241,15 @@ fn format_blast_radius(radius: &PrBlastRadius) -> String {
                 .external_callers
                 .iter()
                 .take(4)
-                .map(|hit| format!("{}:{} (`{}`)", hit.file_path, hit.line, hit.symbol))
+                .map(|hit| {
+                    format!(
+                        "{}:{} (`{}`, {})",
+                        hit.file_path,
+                        hit.line,
+                        hit.symbol,
+                        hit.provenance.label()
+                    )
+                })
                 .collect();
             let _ = write!(line, " callers: {}", callers.join(", "));
         }
@@ -1221,7 +1258,15 @@ fn format_blast_radius(radius: &PrBlastRadius) -> String {
                 .reaching_tests
                 .iter()
                 .take(3)
-                .map(|hit| format!("{}:{} (`{}`)", hit.file_path, hit.line, hit.symbol))
+                .map(|hit| {
+                    format!(
+                        "{}:{} (`{}`, {})",
+                        hit.file_path,
+                        hit.line,
+                        hit.symbol,
+                        hit.provenance.label()
+                    )
+                })
                 .collect();
             if !entry.external_callers.is_empty() {
                 line.push(';');
@@ -1229,8 +1274,8 @@ fn format_blast_radius(radius: &PrBlastRadius) -> String {
             let _ = write!(line, " tests: {}", tests.join(", "));
         }
         line.push('\n');
-        if out.len() + line.len() > MAX_PROMPT_BLAST_CHARS {
-            out.push_str("- (additional blast-radius entries omitted)\n");
+        if out.len() + line.len() > body_limit {
+            out.push_str(OMISSION);
             break;
         }
         out.push_str(&line);
@@ -1410,7 +1455,7 @@ fn build_chapters_prompt_from_context(shared_prefix: &str, allow_diagram: bool) 
          Rules:\n\
          1. Describe, do not judge: critique is produced in a separate pass. Focus on helping the reviewer understand the code.\n\
          2. Chapters group hunks by semantic concern, not by file. Order them so callees come before their callers, and put tests in the same chapter as the code they test. Refer to hunks by the `[hunk N]` markers (0-based within each file); an empty `hunk_indices` means the whole file. Every hunk of every file that is not marked mechanical belongs in some chapter.\n\
-         3. Each chapter has 2-5 `notes`, each anchored to a line shown in the diff (`path`, `line`, `side`: \"RIGHT\" for added or context lines by their new number, \"LEFT\" for removed lines by their old number). Notes say what the diff does not: why (`why`), what it relies on (`invariant`), what it gave up (`tradeoff`), or what nothing shows (`unproven`). Never restate the code. `provenance` is \"verified\" only if directly shown in the diff or deterministic signals/blast radius above, \"author\" if it comes from the PR's own words, otherwise \"inferred\".\n\
+         3. Each chapter has 2-5 `notes`, each anchored to a line shown in the diff (`path`, `line`, `side`: \"RIGHT\" for added or context lines by their new number, \"LEFT\" for removed lines by their old number). Notes say what the diff does not: why (`why`), what it relies on (`invariant`), what it gave up (`tradeoff`), or what nothing shows (`unproven`). Never restate the code. `provenance` is \"verified\" only if directly shown in the diff above, \"author\" if it comes from the PR's own words, otherwise \"inferred\" (treat `TEXT MATCH` blast-radius hints as \"inferred\").\n\
          4. `attention` (scrutinize | review | skim) is how closely to read; `risk` (high | medium | low) is the damage if it is wrong. Judge them separately. `on_critical_path` marks the chapters the change's behaviour hinges on. At most 2 `unproven` bullets per chapter: what the change needs to be true that neither its code nor its tests demonstrate.\n\
          5. `traced_example` (optional, for the chapter with the core behaviour) walks one concrete input through the changed code, each step at a `path` and `line`, with the output before and after.\n\
          {diagram_rule}\
@@ -1593,9 +1638,6 @@ const ENVELOPE_KEYS: &[&str] = &["result", "response", "text", "output", "conten
 /// json` prints `{"type":"result","result":"..."}`), `None` if `map` is
 /// not one, or the error the envelope reports.
 fn envelope_text(map: &Map<String, Value>) -> Result<Option<String>, String> {
-    if PAYLOAD_KEYS.iter().any(|key| map.contains_key(*key)) {
-        return Ok(None);
-    }
     let text = ENVELOPE_KEYS.iter().find_map(|key| map.get(*key).and_then(Value::as_str));
     if map.get("is_error").and_then(Value::as_bool) == Some(true) {
         let said = text.or_else(|| map.get("subtype").and_then(Value::as_str));
@@ -1603,6 +1645,9 @@ fn envelope_text(map: &Map<String, Value>) -> Result<Option<String>, String> {
             Some(said) if !said.trim().is_empty() => format!("The agent reported an error: {said}"),
             _ => "The agent reported an error.".to_owned(),
         });
+    }
+    if PAYLOAD_KEYS.iter().any(|key| map.contains_key(*key)) {
+        return Ok(None);
     }
     Ok(text.map(str::to_owned))
 }
@@ -2112,6 +2157,12 @@ fn parse_brief_json(raw: &str) -> Result<RawBriefReply, String> {
     let mut value: Value = serde_json::from_str(&json)
         .map_err(|e| format!("The guide brief is not valid JSON: {e}"))?;
     strip_nulls(&mut value);
+    let has_stage_key = value
+        .as_object()
+        .is_some_and(|map| map.contains_key("orientation") || map.contains_key("intent_map"));
+    if !has_stage_key {
+        return Err("The guide brief reply is missing orientation and intent_map.".to_owned());
+    }
     serde_json::from_value(value)
         .map_err(|e| format!("The guide brief does not match the schema: {e}"))
 }
@@ -2121,6 +2172,10 @@ fn parse_chapters_json(raw: &str) -> Result<RawChaptersReply, String> {
     let mut value: Value = serde_json::from_str(&json)
         .map_err(|e| format!("The guide chapters are not valid JSON: {e}"))?;
     strip_nulls(&mut value);
+    let has_stage_key = value.as_object().is_some_and(|map| map.contains_key("chapters"));
+    if !has_stage_key {
+        return Err("The guide chapters reply is missing chapters.".to_owned());
+    }
     serde_json::from_value(value)
         .map_err(|e| format!("The guide chapters do not match the schema: {e}"))
 }
@@ -2130,6 +2185,14 @@ fn parse_post_pass_json(raw: &str) -> Result<PostPass, String> {
     let mut value: Value = serde_json::from_str(&json)
         .map_err(|e| format!("The guide post-pass is not valid JSON: {e}"))?;
     strip_nulls(&mut value);
+    let has_stage_key = value.as_object().is_some_and(|map| {
+        map.contains_key("post_pass") || map.contains_key("critique") || map.contains_key("quiz")
+    });
+    if !has_stage_key {
+        return Err(
+            "The guide post-pass reply is missing post_pass, critique, and quiz.".to_owned()
+        );
+    }
     let parsed: RawPostPassEnvelope = serde_json::from_value(value)
         .map_err(|e| format!("The guide post-pass does not match the schema: {e}"))?;
     Ok(parsed.post_pass.unwrap_or(PostPass { critique: parsed.critique, quiz: parsed.quiz }))
@@ -2176,6 +2239,17 @@ pub fn generate_guide_with_progress<F>(
 where
     F: FnMut(GuideProgress),
 {
+    generate_guide_impl(context, agent, paths, cwd, request, Some(&mut on_progress))
+}
+
+fn generate_guide_impl(
+    context: &AgentContext<'_>,
+    agent: ReviewAgentKind,
+    paths: &Paths,
+    cwd: &Path,
+    request: &GuideRequest<'_>,
+    mut on_progress: Option<&mut dyn FnMut(GuideProgress)>,
+) -> Result<ReviewGuideV1, String> {
     let detail = request.detail;
     let (shared_prefix, truncated) = build_shared_pr_context(
         detail,
@@ -2187,7 +2261,9 @@ where
     let mode = if truncated { GuideRunMode::ReadOnlyFast } else { GuideRunMode::SingleTurn };
     let non_mechanical_count =
         (0..request.files.len()).filter(|&i| !request.signals.is_mechanical(i)).count();
-    let allow_diagram = non_mechanical_count >= 2;
+    // Even a single-file PR can span multiple semantic chapters (and `verify_guide`
+    // keeps diagrams whenever `non_mechanical >= 3 || authored_chapters >= 2`).
+    let allow_diagram = non_mechanical_count >= 1;
 
     let brief_prompt = build_brief_prompt_from_context(&shared_prefix);
     let chapters_prompt = build_chapters_prompt_from_context(&shared_prefix, allow_diagram);
@@ -2270,9 +2346,11 @@ where
                     continue;
                 }
             }
-            // Emit intermediate verified snapshots for the UI; wait until all
-            // three stages finish before final verification and caching.
-            if !(brief_done && chapters_done && post_pass_done) {
+            // Emit intermediate verified snapshots only when a progress consumer
+            // is attached (avoids wasted diff indexing during background prebuild).
+            if let Some(callback) = on_progress.as_deref_mut()
+                && !(brief_done && chapters_done && post_pass_done)
+            {
                 let snapshot = verify_guide_inner(
                     assembled.clone(),
                     request.files,
@@ -2282,7 +2360,7 @@ where
                     brief_done,
                     chapters_done,
                 );
-                on_progress(GuideProgress {
+                callback(GuideProgress {
                     guide: snapshot,
                     completed: stage,
                     brief_done,
@@ -2311,7 +2389,7 @@ pub fn generate_guide(
     cwd: &Path,
     request: &GuideRequest<'_>,
 ) -> Result<ReviewGuideV1, String> {
-    generate_guide_with_progress(context, agent, paths, cwd, request, |_| {})
+    generate_guide_impl(context, agent, paths, cwd, request, None)
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -2336,15 +2414,72 @@ pub fn build_interdiff_prompt(
     changed_paths: &HashSet<String>,
     commit_messages: &[String],
 ) -> String {
+    build_interdiff_prompt_with_truncation(detail, previous, files, changed_paths, commit_messages)
+        .0
+}
+
+fn build_interdiff_prompt_with_truncation(
+    detail: &Detail,
+    previous: &ReviewGuideV1,
+    files: &[DiffFile],
+    changed_paths: &HashSet<String>,
+    commit_messages: &[String],
+) -> (String, bool) {
     let slug = format!("{}/{}#{}", detail.owner, detail.repo, detail.number);
     let prev_short: String = previous.head_oid.chars().take(8).collect();
     let curr_short: String = detail.head_ref_oid.chars().take(8).collect();
 
+    let mut diff_section = String::from("\nChanged files since last guide (current diff hunks):\n");
+    let mut budget = 100_000usize;
+    let mut truncated = false;
+    for file in files {
+        if !changed_paths.contains(&file.path) {
+            continue;
+        }
+        let header = format!("\n--- {} (+{} -{}) ---\n", file.path, file.additions, file.deletions);
+        if header.len() >= budget {
+            truncated = true;
+            diff_section.push_str("… (remaining changed files truncated)\n");
+            break;
+        }
+        diff_section.push_str(&header);
+        budget -= header.len();
+        let mut hunk_index = 0usize;
+        for row in &file.rows {
+            let line = match row.kind {
+                crate::diff::RowKind::Gap if row.text.starts_with("@@") => {
+                    let s = format!("[hunk {hunk_index}] {}\n", row.text);
+                    hunk_index += 1;
+                    s
+                }
+                crate::diff::RowKind::Gap => format!("{}\n", row.text),
+                crate::diff::RowKind::Context => format!(" {}\n", row.text),
+                crate::diff::RowKind::Added => format!("+{}\n", row.text),
+                crate::diff::RowKind::Removed => format!("-{}\n", row.text),
+            };
+            if line.len() > budget {
+                truncated = true;
+                diff_section.push_str("… (truncated)\n");
+                budget = 0;
+                break;
+            }
+            diff_section.push_str(&line);
+            budget -= line.len();
+        }
+    }
+
+    let tool_rule = if truncated {
+        "Some changed hunks or files were truncated for length; you may inspect those omitted files \
+         read-only in this checkout or with `gh pr diff`, but do not edit files or comment on GitHub."
+    } else {
+        "Do not edit files, call tools, read files from disk, run shell commands, or comment on \
+         GitHub — answer directly in a single turn from the diff below."
+    };
+
     let mut prompt = format!(
         "You are updating an existing reviewer's guide for pull request {slug} after new commits \
          moved head from `{prev_short}` to `{curr_short}`.\n\
-         This is a fresh, read-only pass. Do not edit files, call tools, read files from disk, \
-         run shell commands, or comment on GitHub — answer directly in a single turn from the diff below.\n\
+         This is a fresh, read-only pass. {tool_rule}\n\
          Focus ONLY on the files that changed since `{prev_short}` so the reviewer can catch up quickly.\n\n\
          Previous guide chapters:\n"
     );
@@ -2370,41 +2505,7 @@ pub fn build_interdiff_prompt(
         prompt.push_str("END UNTRUSTED COMMITS\n");
     }
 
-    prompt.push_str("\nChanged files since last guide (current diff hunks):\n");
-    let mut budget = 100_000usize;
-    for file in files {
-        if !changed_paths.contains(&file.path) {
-            continue;
-        }
-        let header = format!("\n--- {} (+{} -{}) ---\n", file.path, file.additions, file.deletions);
-        if header.len() >= budget {
-            break;
-        }
-        prompt.push_str(&header);
-        budget -= header.len();
-        let mut hunk_index = 0usize;
-        for row in &file.rows {
-            let line = match row.kind {
-                crate::diff::RowKind::Gap if row.text.starts_with("@@") => {
-                    let s = format!("[hunk {hunk_index}] {}\n", row.text);
-                    hunk_index += 1;
-                    s
-                }
-                crate::diff::RowKind::Gap => format!("{}\n", row.text),
-                crate::diff::RowKind::Context => format!(" {}\n", row.text),
-                crate::diff::RowKind::Added => format!("+{}\n", row.text),
-                crate::diff::RowKind::Removed => format!("-{}\n", row.text),
-            };
-            if line.len() > budget {
-                prompt.push_str("… (truncated)\n");
-                budget = 0;
-                break;
-            }
-            prompt.push_str(&line);
-            budget -= line.len();
-        }
-    }
-
+    prompt.push_str(&diff_section);
     prompt.push_str(
         "\nRespond with a single JSON object (no markdown prose outside the JSON):\n\
          {\n\
@@ -2416,7 +2517,7 @@ pub fn build_interdiff_prompt(
            \"updated_quiz\": [ /* 1-2 QuizQuestion items focused on the changed hunks */ ]\n\
          }\n",
     );
-    prompt
+    (prompt, truncated)
 }
 
 /// Merge an incremental interdiff reply into `previous`, preserving untouched
@@ -2505,15 +2606,15 @@ pub fn generate_interdiff_guide(
     } else {
         changed_paths.clone()
     };
-    let prompt = build_interdiff_prompt(
+    let (prompt, truncated) = build_interdiff_prompt_with_truncation(
         request.detail,
         previous,
         request.files,
         &effective_changed,
         request.commit_messages,
     );
-    let raw =
-        context.run_for_guide(agent, cwd, &prompt, GUIDE_TIMEOUT, GuideRunMode::SingleTurn)?;
+    let mode = if truncated { GuideRunMode::ReadOnlyFast } else { GuideRunMode::SingleTurn };
+    let raw = context.run_for_guide(agent, cwd, &prompt, GUIDE_TIMEOUT, mode)?;
     let guide = merge_interdiff_guide(previous, &raw, request, &effective_changed, agent.as_str())?;
     save_cached_guide(paths, &guide)?;
     Ok(guide)
@@ -4052,9 +4153,9 @@ diff --git a/src/b.rs b/src/b.rs
             .collect();
         assert_eq!(prefixes[0], prefixes[1], "Brief and Chapters share an identical prefix");
         assert_eq!(prefixes[1], prefixes[2], "Chapters and PostPass share an identical prefix");
-        assert!(prefixes[0].contains("Deterministic blast radius (trusted"));
-        assert!(prefixes[0].contains("src/worker.rs:19 (`cache`)"));
-        assert!(prefixes[0].contains("tests/cache_test.rs:8 (`cache`)"));
+        assert!(prefixes[0].contains("Local checkout blast radius"));
+        assert!(prefixes[0].contains("src/worker.rs:19 (`cache`, TEXT MATCH)"));
+        assert!(prefixes[0].contains("tests/cache_test.rs:8 (`cache`, TEXT MATCH)"));
 
         // Progressive snapshots arrived before completion without bogus placeholders.
         assert_eq!(snapshots.len(), 2);
@@ -4190,5 +4291,132 @@ diff --git a/src/b.rs b/src/b.rs
                 "fast startup flags still apply"
             );
         }
+    }
+
+    #[test]
+    fn blast_radius_formatter_respects_budget_even_with_long_paths() {
+        let radius = PrBlastRadius {
+            unchanged_affected_files: (0..12)
+                .map(|i| format!("packages/{}/src/file_{i}.rs", "nested/".repeat(50)))
+                .collect(),
+            total_symbols: 3,
+            tested_symbols: 1,
+            ..Default::default()
+        };
+        let formatted = format_blast_radius(&radius);
+        assert!(
+            formatted.len() <= MAX_PROMPT_BLAST_CHARS,
+            "blast radius exceeded budget: {} > {}",
+            formatted.len(),
+            MAX_PROMPT_BLAST_CHARS
+        );
+        assert!(formatted.contains("TEXT MATCH"));
+        assert!(!formatted.contains("trusted"));
+    }
+
+    #[test]
+    fn wrong_stage_replies_and_error_envelopes_with_payload_keys_are_rejected() {
+        // Explicit CLI error envelope must not be masked by a payload-looking key.
+        let masked_err = serde_json::json!({
+            "is_error": true,
+            "result": "generation failed",
+            "diagram": null
+        })
+        .to_string();
+        assert!(extract_json_object(&masked_err).unwrap_err().contains("generation failed"));
+
+        // Stage parsers must reject objects that belong to a different stage.
+        assert!(parse_brief_json(r#"{"chapters": []}"#).is_err());
+        assert!(parse_chapters_json(r#"{"orientation": {"one_liner": "x"}}"#).is_err());
+        assert!(parse_post_pass_json(r#"{"orientation": {"one_liner": "x"}}"#).is_err());
+
+        // Single-file PRs still permit a diagram in the Chapters prompt.
+        let single_diff = "diff --git a/src/only.rs b/src/only.rs\n--- a/src/only.rs\n+++ b/src/only.rs\n@@ -1,1 +1,1 @@\n-a\n+b\n";
+        let files = parse_unified_diff_raw(single_diff);
+        let digests: Vec<FileDigest> = files.iter().map(digest_file).collect();
+        let signals = analyze_diff(&files);
+        let bin = Bin::new();
+        bin.script("claude", "", 0);
+        let runner = Recording(Mutex::new(Vec::new()), agent_guide_json());
+        let context = AgentContext { runner: &runner, ..bin.context(None) };
+        let data = tempfile::tempdir().unwrap();
+        let paths = Paths::new(data.path());
+        let detail = detail();
+        let request = GuideRequest {
+            detail: &detail,
+            diff_text: single_diff,
+            files: &files,
+            digests: &digests,
+            signals: &signals,
+            commit_messages: &[],
+            blast_radius: None,
+        };
+        generate_guide(&context, ReviewAgentKind::Claude, &paths, bin.dir.path(), &request)
+            .unwrap();
+        let calls = runner.0.lock().unwrap();
+        let chapters_prompt = calls
+            .iter()
+            .filter_map(|c| c.stdin.as_deref())
+            .find(|p| p.contains("Task: produce ONLY the guided `chapters`"))
+            .unwrap();
+        assert!(
+            !chapters_prompt.contains("Set `diagram` to null"),
+            "single-file PR with multiple potential chapters should not forbid a diagram"
+        );
+    }
+
+    #[test]
+    fn truncated_interdiff_keeps_read_only_tools_enabled() {
+        let mut huge = String::from(
+            "diff --git a/src/big.rs b/src/big.rs\n--- a/src/big.rs\n+++ b/src/big.rs\n@@ -1,1 +1,2 @@\n line\n+",
+        );
+        huge.push_str(&"x".repeat(100_050));
+        huge.push('\n');
+        let files = parse_unified_diff_raw(&huge);
+        let digests: Vec<FileDigest> = files.iter().map(digest_file).collect();
+        let signals = analyze_diff(&files);
+        let bin = Bin::new();
+        bin.script("claude", "", 0);
+        let reply = serde_json::json!({
+            "headline": "Updated big.rs",
+            "what_changed": ["Large line"],
+            "updated_chapters": []
+        })
+        .to_string();
+        let runner = Recording(Mutex::new(Vec::new()), reply);
+        let context = AgentContext { runner: &runner, ..bin.context(None) };
+        let data = tempfile::tempdir().unwrap();
+        let paths = Paths::new(data.path());
+        let detail = detail();
+        let previous = ReviewGuideV1 { head_oid: "old".into(), ..Default::default() };
+        let changed: HashSet<String> = ["src/big.rs".to_owned()].into();
+        let request = GuideRequest {
+            detail: &detail,
+            diff_text: &huge,
+            files: &files,
+            digests: &digests,
+            signals: &signals,
+            commit_messages: &[],
+            blast_radius: None,
+        };
+        generate_interdiff_guide(
+            &context,
+            ReviewAgentKind::Claude,
+            &paths,
+            bin.dir.path(),
+            &request,
+            &previous,
+            &changed,
+        )
+        .unwrap();
+        let calls = runner.0.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert!(
+            !calls[0].command.iter().any(|a| a == "--tools"),
+            "truncated interdiff must keep read-only tools enabled"
+        );
+        let stdin = calls[0].stdin.as_deref().unwrap();
+        assert!(stdin.contains("truncated"));
+        assert!(!stdin.contains("Do not edit files, call tools"));
     }
 }

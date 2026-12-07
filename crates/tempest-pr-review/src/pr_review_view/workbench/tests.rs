@@ -574,7 +574,15 @@ fn stale_guide_updates_incrementally_via_interdiff_and_prebuild_caches_ready_prs
             "title": "Uppercase five (updated)",
             "summary": "Updated constant in src/b.rs",
             "files": [{ "path": "src/b.rs" }]
-        }]
+        }],
+        "orientation": { "one_liner": "Prebuilt guide summary" },
+        "chapters": [{
+            "id": "c2",
+            "title": "Uppercase five (updated)",
+            "summary": "Updated constant in src/b.rs",
+            "files": [{ "path": "src/b.rs" }]
+        }],
+        "post_pass": { "critique": [], "quiz": [] }
     })
     .to_string();
     let runner = Arc::new(CannedAgent { reply, prompts: Mutex::new(Vec::new()) });
@@ -1171,8 +1179,59 @@ fn building_a_guide_streams_orientation_before_chapters_and_post_pass_finish(
         })
     });
 
-    // 1. Progressive UI rendering: Orientation Brief appears with live status while
-    // Chapters and Post-Pass are still running, and a failure clears partial state.
+    // 1. Progressive UI rendering:
+    // 1a. If Chapters arrives before Brief on a fresh build, Summary shows live
+    // status rather than rendering a fabricated default orientation, and an open
+    // Finish Pass drawer shows a loading state instead of "No issues flagged".
+    let partial_chapters = ReviewGuideV1 {
+        schema_version: understanding::GUIDE_SCHEMA_VERSION,
+        owner: "o".into(),
+        repo: "r".into(),
+        number: 7,
+        head_oid: HEAD.into(),
+        chapters: vec![GuideChapter {
+            id: "caps".into(),
+            title: "Uppercase constants".into(),
+            files: vec![ChapterFile { path: "src/a.rs".into(), ..Default::default() }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let mut chapters_opened = false;
+    view.update(cx, |view, cx| {
+        view.workbench.building_guide = true;
+        view.workbench.brief_building = true;
+        view.workbench.post_pass_building = true;
+        view.apply_guide_build_message(
+            GuideBuildMessage::Progress(GuideProgress {
+                guide: partial_chapters,
+                completed: GuideStage::Chapters,
+                brief_done: false,
+                chapters_done: true,
+                post_pass_done: false,
+            }),
+            ReviewAgentKind::Claude,
+            Instant::now(),
+            false,
+            &None,
+            &mut chapters_opened,
+            cx,
+        );
+        view.workbench.post_pass_open = true;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("guide-brief").is_none(),
+        "must not draw placeholder orientation before Brief finishes"
+    );
+    assert!(cx.debug_bounds("review-guide-building-status").is_some());
+    assert!(
+        cx.debug_bounds("guide-post-pass-loading").is_some(),
+        "open Finish Pass shows loading while Post-Pass is still running"
+    );
+
+    // 1b. When Brief arrives, Orientation Brief renders with the status banner.
     let partial_brief = ReviewGuideV1 {
         schema_version: understanding::GUIDE_SCHEMA_VERSION,
         owner: "o".into(),
@@ -1185,10 +1244,8 @@ fn building_a_guide_streams_orientation_before_chapters_and_post_pass_finish(
         },
         ..Default::default()
     };
-    let mut chapters_opened = false;
     view.update(cx, |view, cx| {
-        view.workbench.building_guide = true;
-        view.workbench.post_pass_building = true;
+        view.workbench.post_pass_open = false;
         view.apply_guide_build_message(
             GuideBuildMessage::Progress(GuideProgress {
                 guide: partial_brief,
@@ -1208,12 +1265,14 @@ fn building_a_guide_streams_orientation_before_chapters_and_post_pass_finish(
     cx.run_until_parked();
     assert!(cx.debug_bounds("guide-brief").is_some());
     assert!(cx.debug_bounds("review-guide-building-status").is_some());
-    view.read_with(cx, |view, _| {
+    let notes_gen_before_err = view.read_with(cx, |view, _| {
         assert!(view.workbench.post_pass_building);
         assert!(view.workbench.loaded_guide().unwrap().chapters.is_empty());
+        view.workbench.notes_gen
     });
 
-    // If a subsequent stage fails on a fresh build, partial guide is replaced with an error.
+    // 1c. If a subsequent stage fails on a fresh build, partial state and cached
+    // diff notes are invalidated and replaced with an error.
     view.update(cx, |view, cx| {
         view.apply_guide_build_message(
             GuideBuildMessage::Done(Err("transient error".into())),
@@ -1230,6 +1289,8 @@ fn building_a_guide_streams_orientation_before_chapters_and_post_pass_finish(
     view.read_with(cx, |view, _| {
         assert!(matches!(view.workbench.guide, Some(Err(_))));
         assert!(!view.workbench.building_guide);
+        assert!(view.workbench.notes_gen > notes_gen_before_err);
+        assert_eq!(view.workbench.sidebar_mode, SidebarMode::AllFiles);
     });
 
     // 2. End-to-end click Build Guide: runs all three parallel passes, renders
@@ -1243,14 +1304,63 @@ fn building_a_guide_streams_orientation_before_chapters_and_post_pass_finish(
     assert!(cx.debug_bounds("guide-brief").is_some());
     assert!(cx.debug_bounds("review-guide-building-status").is_none());
     assert_eq!(runner.prompts.lock().unwrap().len(), 3);
-    view.read_with(cx, |view, _| {
+    let built_guide = view.read_with(cx, |view, _| {
         assert!(!view.workbench.post_pass_building);
-        let guide = view.workbench.loaded_guide().unwrap();
+        let guide = view.workbench.loaded_guide().unwrap().clone();
         assert_eq!(guide.orientation.one_liner, "Uppercase two constants across a and b.");
         assert_eq!(guide.chapters.len(), 1);
         assert_eq!(guide.chapters[0].id, "caps");
         assert_eq!(guide.post_pass.critique.len(), 1);
         assert_eq!(guide.post_pass.quiz.len(), 1);
+        guide
     });
     assert!(understanding::load_cached_guide(&paths, "o", "r", 7, HEAD).is_some());
+
+    // 3. Rebuilding an existing guide keeps its orientation, chapters, and quiz
+    // answers intact during partial progress and on failure.
+    let mut rebuild_chapters_opened = false;
+    view.update(cx, |view, cx| {
+        view.workbench.quiz_progress.answers.insert("q1".into(), 0);
+        view.workbench.building_guide = true;
+        view.apply_guide_build_message(
+            GuideBuildMessage::Progress(GuideProgress {
+                guide: ReviewGuideV1 { head_oid: "new-head".into(), ..Default::default() },
+                completed: GuideStage::Chapters,
+                brief_done: false,
+                chapters_done: true,
+                post_pass_done: false,
+            }),
+            ReviewAgentKind::Claude,
+            Instant::now(),
+            true,
+            &Some(built_guide.clone()),
+            &mut rebuild_chapters_opened,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |view, _| {
+        assert_eq!(
+            view.workbench.loaded_guide().unwrap().orientation.one_liner,
+            "Uppercase two constants across a and b."
+        );
+        assert_eq!(view.workbench.quiz_progress.answers.get("q1"), Some(&0));
+    });
+    view.update(cx, |view, cx| {
+        view.apply_guide_build_message(
+            GuideBuildMessage::Done(Err("rebuild failed".into())),
+            ReviewAgentKind::Claude,
+            Instant::now(),
+            true,
+            &Some(built_guide.clone()),
+            &mut rebuild_chapters_opened,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |view, _| {
+        assert!(!view.workbench.building_guide);
+        assert_eq!(view.workbench.loaded_guide().unwrap().head_oid, HEAD);
+        assert_eq!(view.workbench.quiz_progress.answers.get("q1"), Some(&0));
+    });
 }

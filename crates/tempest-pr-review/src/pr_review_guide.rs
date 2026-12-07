@@ -1333,6 +1333,7 @@ pub fn render_post_pass_drawer(
     active_tab: PostPassTab,
     quiz: &QuizProgress,
     changed_hunk_hashes: &HashSet<String>,
+    loading: bool,
     callbacks: &PostPassCallbacks,
 ) -> AnyElement {
     let questions = visible_questions(&guide.post_pass.quiz, quiz, changed_hunk_hashes);
@@ -1377,8 +1378,10 @@ pub fn render_post_pass_drawer(
         );
 
     let content = match active_tab {
-        PostPassTab::Critique => critique_tab(guide, callbacks),
-        PostPassTab::Quiz => quiz_tab(&questions, score, quiz, changed_hunk_hashes, callbacks),
+        PostPassTab::Critique => critique_tab(guide, loading, callbacks),
+        PostPassTab::Quiz => {
+            quiz_tab(&questions, score, quiz, changed_hunk_hashes, loading, callbacks)
+        }
     };
 
     div()
@@ -1406,9 +1409,23 @@ pub fn render_post_pass_drawer(
         .into_any_element()
 }
 
-fn critique_tab(guide: &ReviewGuideV1, callbacks: &PostPassCallbacks) -> gpui_kit::Div {
+fn critique_tab(
+    guide: &ReviewGuideV1,
+    loading: bool,
+    callbacks: &PostPassCallbacks,
+) -> gpui_kit::Div {
     let findings = ranked_critique(&guide.post_pass.critique);
     if findings.is_empty() {
+        if loading {
+            return div().child(
+                div()
+                    .id("guide-post-pass-loading")
+                    .debug_selector(|| "guide-post-pass-loading".to_owned())
+                    .text_size(px(12.))
+                    .text_color(theme::overlay())
+                    .child("Building critique…"),
+            );
+        }
         return div().text_size(px(12.)).text_color(theme::overlay()).child("No issues flagged");
     }
     div().flex().flex_col().gap_2().children(findings.into_iter().enumerate().map(
@@ -1516,6 +1533,7 @@ fn quiz_tab(
     score: QuizScore,
     progress: &QuizProgress,
     changed_hunk_hashes: &HashSet<String>,
+    loading: bool,
     callbacks: &PostPassCallbacks,
 ) -> gpui_kit::Div {
     let mut tab = div().flex().flex_col().gap_3().child(
@@ -1543,6 +1561,16 @@ fn quiz_tab(
     );
 
     if questions.is_empty() {
+        if loading {
+            return tab.child(
+                div()
+                    .id("guide-post-pass-loading")
+                    .debug_selector(|| "guide-post-pass-loading".to_owned())
+                    .text_size(px(12.))
+                    .text_color(theme::overlay())
+                    .child("Building self-check quiz…"),
+            );
+        }
         return tab.child(div().text_size(px(12.)).text_color(theme::overlay()).child(
             if progress.interdiff_only {
                 "No questions about the hunks that changed"

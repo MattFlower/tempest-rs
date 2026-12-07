@@ -4,6 +4,7 @@
 //!
 //! Every call here runs a subprocess and blocks; keep them off the main thread.
 
+pub mod diff_filter;
 mod git;
 pub mod git_changes;
 pub mod git_patch;
@@ -414,6 +415,17 @@ impl Tool {
         self.run_with_env(args, cwd, env, Some(input))
     }
 
+    /// Run with `input` on standard input, returning raw stdout bytes without
+    /// lossy UTF-8 conversion.
+    pub(crate) fn output_raw_with_stdin(
+        &self,
+        args: &[&str],
+        cwd: &Path,
+        input: &[u8],
+    ) -> Result<(i32, Vec<u8>, String), VcsError> {
+        self.run_with_env_raw(args, cwd, &[], Some(input))
+    }
+
     fn run_with_env(
         &self,
         args: &[&str],
@@ -421,6 +433,17 @@ impl Tool {
         env: &[(&str, &str)],
         input: Option<&[u8]>,
     ) -> Result<Output, VcsError> {
+        let (code, stdout, stderr) = self.run_with_env_raw(args, cwd, env, input)?;
+        Ok(Output { code, stdout: String::from_utf8_lossy(&stdout).into_owned(), stderr })
+    }
+
+    fn run_with_env_raw(
+        &self,
+        args: &[&str],
+        cwd: &Path,
+        env: &[(&str, &str)],
+        input: Option<&[u8]>,
+    ) -> Result<(i32, Vec<u8>, String), VcsError> {
         use std::io::Write;
         let program = self
             .resolver
@@ -481,11 +504,7 @@ impl Tool {
                 args.join(" ")
             )));
         }
-        Ok(Output {
-            code,
-            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        })
+        Ok((code, output.stdout, String::from_utf8_lossy(&output.stderr).into_owned()))
     }
 
     /// Run with the child's working directory bound directly to a pinned open

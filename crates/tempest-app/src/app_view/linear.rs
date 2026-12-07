@@ -504,6 +504,7 @@ fn auto_pickup_field(view: &WeakEntity<AppView>, cx: &App) -> AnyElement {
             if cfg.should_move_to_done() { cfg.effective_done_status() } else { "unchanged" };
         let summary = format!("{team} · {avail} → {in_prog} → {done}");
         let error = status.as_ref().and_then(|s| s.last_error.clone());
+        let waiting = status.as_ref().and_then(|s| s.waiting.clone());
         let repo_path = repo.path.clone();
         let check_core = core_entity.clone();
         body = body.child(
@@ -553,6 +554,11 @@ fn auto_pickup_field(view: &WeakEntity<AppView>, cx: &App) -> AnyElement {
                 .child(note(summary))
                 .children(
                     error.map(|err| div().text_size(px(11.)).text_color(theme::red()).child(err)),
+                )
+                .children(
+                    waiting.map(|wait| {
+                        div().text_size(px(11.)).text_color(theme::yellow()).child(wait)
+                    }),
                 ),
         );
     }

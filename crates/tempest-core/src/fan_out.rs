@@ -26,7 +26,8 @@ pub const MIN_CONTESTANTS: usize = 2;
 /// Maximum contestants allowed in one fan-out run.
 pub const MAX_CONTESTANTS: usize = 5;
 
-/// Default global cap on concurrently running agents when starting a fan-out run.
+/// Default global cap on concurrently active agents (see [`counts_toward_agent_cap`])
+/// when starting a fan-out run or picking up a Linear ticket.
 pub const DEFAULT_MAX_CONCURRENT_AGENTS: usize = 8;
 
 /// Maximum runs retained in `fan-out-runs.json`.
@@ -52,6 +53,15 @@ const MAX_CONTESTANT_SLUG_LEN: usize = 24;
 /// to be refused rather than silently raising the user's cap).
 pub fn effective_agent_cap(configured: Option<usize>) -> usize {
     configured.unwrap_or(DEFAULT_MAX_CONCURRENT_AGENTS)
+}
+
+/// Whether a live agent with this reported status word counts toward the
+/// global concurrent-agent cap. Agents that are working or waiting at a prompt
+/// count, and so does one that has reported nothing yet (just launched, or
+/// without hooks). Idle and finished agents do not: they spend no quota until
+/// someone sends them more work.
+pub fn counts_toward_agent_cap(reported_state: Option<&str>) -> bool {
+    matches!(reported_state, None | Some("working" | "blocked"))
 }
 
 /// Creation-specific filesystem identity of a worktree directory so revisiting
@@ -214,7 +224,7 @@ pub enum FanOutError {
     #[error("Run name contains invalid characters: '{0}'")]
     InvalidRunName(String),
     #[error(
-        "Starting {requested} agents would exceed the global limit of {cap} concurrent agents ({running} already running or reserved)"
+        "Starting {requested} agents would exceed the global limit of {cap} concurrent agents ({running} already active or reserved)"
     )]
     GlobalCapExceeded { running: usize, requested: usize, cap: usize },
     #[error("Could not coordinate capacity reservation: {0}")]
@@ -1917,6 +1927,16 @@ mod tests {
             plan_run("Fix bug", None, BaseSpec::Trunk, two, &[], &[], 3, Some(4)),
             Err(FanOutError::GlobalCapExceeded { running: 3, requested: 2, cap: 4 })
         );
+    }
+
+    #[test]
+    fn only_busy_or_unreported_agents_count_toward_the_cap() {
+        assert!(counts_toward_agent_cap(Some("working")));
+        assert!(counts_toward_agent_cap(Some("blocked")));
+        // Just launched, or an agent without hooks: assume it is busy.
+        assert!(counts_toward_agent_cap(None));
+        assert!(!counts_toward_agent_cap(Some("idle")));
+        assert!(!counts_toward_agent_cap(Some("done")));
     }
 
     #[test]

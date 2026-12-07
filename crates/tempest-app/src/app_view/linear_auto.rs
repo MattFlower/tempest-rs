@@ -41,6 +41,9 @@ pub(super) struct RepoPickupStatus {
     pub last_checked_ms: Option<u64>,
     pub last_error: Option<String>,
     pub last_picked_up: Option<String>,
+    /// Why pickup is holding back although the repository has room, such as
+    /// the global limit on active agents being reached. Not an error.
+    pub waiting: Option<String>,
     pub active_count: usize,
     pub max_concurrent: usize,
 }
@@ -118,6 +121,14 @@ impl Default for LinearAutoState {
             has_pending_launches: HashSet::new(),
         }
     }
+}
+
+/// What Settings → Linear shows while the global limit on active agents
+/// keeps pickup from starting another agent.
+fn agent_cap_wait_message(active: usize, cap: usize) -> String {
+    format!(
+        "Waiting for a free agent slot: {active} of {cap} allowed agents are active. Idle agents don't count; maxConcurrentAgents in config.json sets the limit."
+    )
 }
 
 /// Durable record of a newly created Linear worktree whose agent has not yet
@@ -306,6 +317,8 @@ struct PollOutcome {
     worktrees: Option<Vec<Worktree>>,
     failed_issues: Vec<(String, String)>,
     error: Option<String>,
+    /// Set when the global agent limit stopped this poll from picking up more.
+    waiting: Option<String>,
 }
 
 impl AppCore {
@@ -487,7 +500,7 @@ impl AppCore {
         let max_concurrent = linear_cfg.effective_max_concurrent();
         let global_cap =
             tempest_core::fan_out::effective_agent_cap(self.config.max_concurrent_agents);
-        let live_agents = self.live_agent_count();
+        let active_agents = self.active_agent_count();
         {
             let status = self.linear_auto.status.entry(repo.path.clone()).or_default();
             status.active_count = active_links.len();
@@ -514,6 +527,7 @@ impl AppCore {
             let status = self.linear_auto.status.entry(repo.path.clone()).or_default();
             status.last_checked_ms = Some(now_ms());
             status.last_error = None;
+            status.waiting = None;
             self.linear_auto.last_poll.insert(repo.path, Instant::now());
             return;
         }
@@ -535,11 +549,17 @@ impl AppCore {
         }
 
         let reserved_by_others: usize = self.linear_auto.in_flight_slots.values().sum();
-        let global_room = global_cap.saturating_sub(live_agents.saturating_add(reserved_by_others));
+        let global_room =
+            global_cap.saturating_sub(active_agents.saturating_add(reserved_by_others));
         let repo_room = max_concurrent.saturating_sub(active_links.len());
         let slots = repo_room.min(global_room);
+        // The global limit on active agents, not this repository's own cap,
+        // is what keeps pickup from starting another agent.
+        let cap_wait = (repo_room > 0 && global_room == 0).then(|| {
+            agent_cap_wait_message(active_agents.saturating_add(reserved_by_others), global_cap)
+        });
         if slots == 0 {
-            if repo_room > 0 && reserved_by_others > 0 && live_agents < global_cap {
+            if repo_room > 0 && reserved_by_others > 0 && active_agents < global_cap {
                 // Blocked only because another repository's in-flight poll
                 // reserved the remaining global slot(s). Queue this repository
                 // to run as soon as that poll releases its unused reservation
@@ -550,7 +570,12 @@ impl AppCore {
             if !needs_pending_check {
                 let status = self.linear_auto.status.entry(repo.path.clone()).or_default();
                 status.last_checked_ms = Some(now_ms());
+                let changed = status.waiting != cap_wait;
+                status.waiting = cap_wait;
                 self.linear_auto.last_poll.insert(repo.path, Instant::now());
+                if changed {
+                    cx.notify();
+                }
                 return;
             }
         }
@@ -670,7 +695,7 @@ impl AppCore {
                                         paths_for_cap.clone(),
                                         caller,
                                     );
-                                    control.live_agent_count().map_err(|err| err.message)
+                                    control.active_agent_count().map_err(|err| err.message)
                                 },
                             ) else {
                                 has_remaining_pending = true;
@@ -748,6 +773,7 @@ impl AppCore {
                             worktrees: None,
                             failed_issues,
                             error: None,
+                            waiting: cap_wait,
                         };
                     }
 
@@ -768,6 +794,7 @@ impl AppCore {
                                     "Not connected to Linear. Connect in Settings → Linear."
                                         .to_owned(),
                                 ),
+                                waiting: None,
                             };
                         }
                         Err(err) => {
@@ -782,6 +809,7 @@ impl AppCore {
                                 worktrees: None,
                                 failed_issues,
                                 error: Some(err.to_string()),
+                                waiting: None,
                             };
                         }
                     };
@@ -816,6 +844,7 @@ impl AppCore {
                     let mut picked = Vec::new();
                     let mut bad_teams: HashSet<String> = HashSet::new();
                     let mut fatal_error = None;
+                    let mut cap_wait = None;
 
                     for candidate in candidates {
                         if picked.len() >= slots
@@ -895,10 +924,18 @@ impl AppCore {
                                         paths_clone.clone(),
                                         caller,
                                     );
-                                    control.live_agent_count().map_err(|err| err.message)
+                                    control.active_agent_count().map_err(|err| err.message)
                                 },
                             ) {
                                 Ok(guard) => Some(guard),
+                                Err(tempest_core::fan_out::FanOutError::GlobalCapExceeded {
+                                    running,
+                                    cap,
+                                    ..
+                                }) => {
+                                    cap_wait = Some(agent_cap_wait_message(running, cap));
+                                    break;
+                                }
                                 Err(_) => break,
                             }
                         } else {
@@ -1185,6 +1222,7 @@ impl AppCore {
                         worktrees,
                         failed_issues,
                         error: fatal_error,
+                        waiting: cap_wait,
                     }
                 })
                 .await;
@@ -1269,6 +1307,7 @@ impl AppCore {
                 status.active_count = active_count;
                 status.max_concurrent = max_concurrent;
                 status.last_error = new_error.clone();
+                status.waiting = outcome.waiting;
                 if let Some(label) = last_picked {
                     status.last_picked_up = Some(label);
                 }
@@ -1379,6 +1418,78 @@ mod tests {
             app.core.update(cx, |core, _| {
                 core.linear = LinearIssueProvider::new(LinearClient::new(auth));
             });
+        });
+    }
+
+    fn hosted_agent(state: Option<&str>) -> crate::app_view::agents::Hosted {
+        crate::app_view::agents::Hosted {
+            address: "t1".into(),
+            worktree: "/nowhere".into(),
+            kind: "claude".into(),
+            pid: None,
+            state: state.map(str::to_owned),
+            labelled_at: 0,
+            turn: 1,
+            seen_turn: 1,
+            session: None,
+            instance: None,
+            created_ms: 0,
+        }
+    }
+
+    #[gpui_kit::test]
+    fn global_agent_limit_counts_only_active_agents_and_says_why_pickup_waits(
+        cx: &mut TestAppContext,
+    ) {
+        let (_scratch, view, cx) = app_on_repo_in_root(cx);
+        let fake = FakeLinear::start();
+        fake.add_issue(issue_json("TEM-1", "Task", "Fix it", "me/tem-1"));
+        connect_fake_linear(&fake, &view, cx);
+        let repo = view.read_with(cx, |app, cx| app.core.read(cx).repos[0].clone());
+
+        // Two busy agents fill a limit of 2; idle and finished ones do not count.
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| {
+                core.hosted.insert("a".into(), hosted_agent(Some("working")));
+                core.hosted.insert("b".into(), hosted_agent(Some("blocked")));
+                core.hosted.insert("c".into(), hosted_agent(Some("idle")));
+                core.hosted.insert("d".into(), hosted_agent(Some("done")));
+                assert_eq!(core.active_agent_count(), 2);
+                core.config.max_concurrent_agents = Some(2);
+                core.repo_settings.entry(repo.path.clone()).or_default().linear =
+                    Some(LinearRepoConfig { auto_pickup: Some(true), ..Default::default() });
+                core.trigger_linear_pickup_for_repo(&repo.path, false, cx);
+            });
+        });
+        eventually(cx, "pickup reports it is waiting for an agent slot", |cx| {
+            view.read_with(cx, |app, cx| {
+                let core = app.core.read(cx);
+                !core.linear_auto.in_flight_repos.contains(&repo.path)
+                    && core.linear_auto.status.get(&repo.path).is_some_and(|s| {
+                        s.waiting.as_deref().is_some_and(|w| w.contains("2 of 2"))
+                            && s.last_error.is_none()
+                    })
+            })
+        });
+        assert_eq!(fake.issue_state("TEM-1").as_deref(), Some("Todo"), "nothing claimed");
+
+        // Once one busy agent goes idle there is room, and the note clears.
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| {
+                core.hosted.insert("a".into(), hosted_agent(Some("idle")));
+                core.trigger_linear_pickup_for_repo(&repo.path, false, cx);
+            });
+        });
+        eventually(cx, "ticket picked up once a slot frees", |cx| {
+            view.read_with(cx, |app, cx| {
+                let core = app.core.read(cx);
+                !core.linear_auto.in_flight_repos.contains(&repo.path)
+                    && core.active_linear_identifiers(&repo.id).contains("TEM-1")
+            })
+        });
+        view.read_with(cx, |app, cx| {
+            let status = app.core.read(cx).linear_auto.status.get(&repo.path).cloned().unwrap();
+            assert_eq!(status.waiting, None);
         });
     }
 

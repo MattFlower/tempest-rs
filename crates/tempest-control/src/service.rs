@@ -1007,9 +1007,20 @@ impl Control {
         (!terminal.is_live(), terminal.address.contains('/'), terminal.created_ms)
     }
 
-    /// Number of currently live coding-agent terminals across this core.
-    pub fn live_agent_count(&self) -> Result<usize, ControlError> {
-        Ok(self.all_agents()?.iter().filter(|agent| agent.terminal.is_live()).count())
+    /// Number of live coding agents across this core that count toward the
+    /// global concurrent-agent cap: idle and finished agents are left out
+    /// (see [`tempest_core::fan_out::counts_toward_agent_cap`]).
+    pub fn active_agent_count(&self) -> Result<usize, ControlError> {
+        Ok(self
+            .all_agents()?
+            .iter()
+            .filter(|agent| {
+                agent.terminal.is_live()
+                    && tempest_core::fan_out::counts_toward_agent_cap(
+                        agent.terminal.reported_state(),
+                    )
+            })
+            .count())
     }
 
     /// True if any live **local** coding-agent terminal in `worktree_path` is
@@ -2020,7 +2031,7 @@ impl Control {
 
         let mut reservation =
             reserve_agent_slots(&self.paths, plan.contestants.len(), max_concurrent_agents, || {
-                self.live_agent_count().map_err(|err| err.message)
+                self.active_agent_count().map_err(|err| err.message)
             })
             .map_err(Self::map_fan_out_error)?;
 

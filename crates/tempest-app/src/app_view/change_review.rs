@@ -13,7 +13,7 @@ use std::sync::{LazyLock, Mutex};
 
 use gpui_kit::prelude::*;
 use gpui_kit::{Context, Window};
-use tempest_core::change_review::{ReviewReport, Tier, page};
+use tempest_core::change_review::{ReviewReport, Tier, page, scope};
 use tempest_core::config::Paths;
 
 use super::AppView;
@@ -110,11 +110,7 @@ impl AppView {
             (core.paths.clone(), core.repos.clone(), core.worktrees.clone())
         };
         let view = cx.new(|cx| {
-            let mut v = ChangeReviewView::new(paths, target_wt.clone(), &repos, &worktrees, cx);
-            if review_id.is_some() {
-                v.focus_worktree(target_wt, review_id, cx);
-            }
-            v
+            ChangeReviewView::new(paths, target_wt.clone(), review_id, &repos, &worktrees, cx)
         });
         cx.subscribe_in(
             &view,
@@ -124,45 +120,13 @@ impl AppView {
                     this.review_changes_for(worktree.clone(), window, cx);
                 }
                 ChangeReviewViewEvent::OpenCurrentFile { worktree, path, line } => {
-                    this.close_change_reviews(window, cx);
-                    if this.selected.as_deref() != Some(worktree.as_str())
-                        && this
-                            .core
-                            .read(cx)
-                            .worktrees
-                            .values()
-                            .flatten()
-                            .any(|w| w.path == *worktree)
-                    {
-                        this.select_worktree(&worktree.clone(), window, cx);
-                    }
-                    let full = PathBuf::from(worktree).join(path);
-                    let full_str = full.to_string_lossy().into_owned();
-                    this.open_file(&full_str, *line, None, window, cx);
+                    this.open_change_review_live_file(worktree, path, *line, window, cx);
                 }
                 ChangeReviewViewEvent::OpenMarkdownReport { report } => {
-                    let paths = this.core.read(cx).paths.clone();
-                    let worktree = report.worktree.clone();
-                    this.close_change_reviews(window, cx);
-                    if this.selected.as_deref() != Some(worktree.as_str())
-                        && this
-                            .core
-                            .read(cx)
-                            .worktrees
-                            .values()
-                            .flatten()
-                            .any(|w| w.path == worktree)
-                    {
-                        this.select_worktree(&worktree, window, cx);
-                    }
-                    match page::save_page(&paths, report) {
-                        Ok(file) => this.open_in_viewer(&file.to_string_lossy(), window, cx),
-                        Err(err) => this.say(err, cx),
-                    }
+                    this.open_change_review_markdown(report.as_ref().clone(), window, cx);
                 }
                 ChangeReviewViewEvent::OpenWorktree(path) => {
-                    this.close_change_reviews(window, cx);
-                    this.select_worktree(&path.clone(), window, cx);
+                    this.open_change_review_worktree(path, window, cx);
                 }
                 ChangeReviewViewEvent::Close => this.close_change_reviews(window, cx),
             },
@@ -191,9 +155,221 @@ impl AppView {
         view.update(cx, |view, cx| view.set_repos(&repos, &worktrees, cx));
     }
 
-    /// Start a review of the selected worktree's change.
+    /// Resolve a worktree path from a review report against currently registered
+    /// local worktrees (matching exact or canonicalized paths off the main thread).
+    fn resolve_registered_worktree_sync(&self, path: &str, cx: &gpui_kit::App) -> Option<String> {
+        let trimmed = path.trim_end_matches('/');
+        self.core
+            .read(cx)
+            .worktrees
+            .values()
+            .flatten()
+            .filter(|w| !tempest_core::hosts::is_host_path(&w.path))
+            .find(|w| w.path.trim_end_matches('/') == trimmed)
+            .map(|w| w.path.clone())
+    }
+
+    /// Route an action to the primary window that owns `registered_worktree`
+    /// (or select it in this window if no other primary window owns it).
+    fn run_in_worktree_window(
+        &mut self,
+        registered_worktree: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        action: impl FnOnce(&mut AppView, &mut Window, &mut Context<AppView>) + 'static,
+    ) {
+        let other_owner = self
+            .core
+            .read(cx)
+            .primary_window_for(&registered_worktree)
+            .filter(|w| w.id != self.window_id)
+            .map(|w| (w.handle, w.view.clone()));
+        self.close_change_reviews(window, cx);
+        if let Some((handle, view)) = other_owner {
+            cx.defer(move |cx| {
+                let _ = handle.update(cx, |_, other_window, cx| {
+                    other_window.activate_window();
+                    let _ = view.update(cx, |app, cx| {
+                        app.close_change_reviews(other_window, cx);
+                        action(app, other_window, cx);
+                    });
+                });
+            });
+            return;
+        }
+        if self.selected.as_deref() != Some(registered_worktree.as_str()) {
+            self.select_worktree(&registered_worktree, window, cx);
+        }
+        if self.selected.as_deref() == Some(registered_worktree.as_str()) {
+            action(self, window, cx);
+        }
+    }
+
+    fn open_change_review_worktree(
+        &mut self,
+        path: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(reg) = self.resolve_registered_worktree_sync(path, cx) {
+            self.close_change_reviews(window, cx);
+            self.select_worktree(&reg, window, cx);
+            return;
+        }
+        // Fallback: resolve symlinks off the main thread in case the report
+        // recorded a canonicalized spelling of a registered worktree.
+        let candidates: Vec<String> = self
+            .core
+            .read(cx)
+            .worktrees
+            .values()
+            .flatten()
+            .filter(|w| !tempest_core::hosts::is_host_path(&w.path))
+            .map(|w| w.path.clone())
+            .collect();
+        let wanted = path.to_owned();
+        let wanted_for_msg = wanted.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let matched = cx
+                .background_executor()
+                .spawn(async move {
+                    candidates.into_iter().find(|cand| {
+                        tempest_core::change_review::progress::same_worktree(cand, &wanted)
+                    })
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| match matched {
+                Some(reg) => {
+                    this.close_change_reviews(window, cx);
+                    this.select_worktree(&reg, window, cx);
+                }
+                None => this.say(
+                    format!(
+                        "Worktree {} is no longer registered in Tempest.",
+                        Self::worktree_name(&wanted_for_msg)
+                    ),
+                    cx,
+                ),
+            });
+        })
+        .detach();
+    }
+
+    fn open_change_review_live_file(
+        &mut self,
+        worktree: &str,
+        path: &str,
+        line: Option<u32>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(rel) = scope::relative_path(std::path::Path::new(worktree), path) else {
+            return self.say("Refused to open file outside the reviewed worktree.".to_owned(), cx);
+        };
+        if let Some(reg) = self.resolve_registered_worktree_sync(worktree, cx) {
+            let full_str = PathBuf::from(&reg).join(&rel).to_string_lossy().into_owned();
+            self.run_in_worktree_window(reg, window, cx, move |app, window, cx| {
+                app.open_file(&full_str, line, None, window, cx);
+            });
+            return;
+        }
+        let candidates: Vec<String> = self
+            .core
+            .read(cx)
+            .worktrees
+            .values()
+            .flatten()
+            .filter(|w| !tempest_core::hosts::is_host_path(&w.path))
+            .map(|w| w.path.clone())
+            .collect();
+        let wanted = worktree.to_owned();
+        let wanted_for_msg = wanted.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let matched = cx
+                .background_executor()
+                .spawn(async move {
+                    candidates.into_iter().find(|cand| {
+                        tempest_core::change_review::progress::same_worktree(cand, &wanted)
+                    })
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| match matched {
+                Some(reg) => {
+                    let full_str = PathBuf::from(&reg).join(&rel).to_string_lossy().into_owned();
+                    this.run_in_worktree_window(reg, window, cx, move |app, window, cx| {
+                        app.open_file(&full_str, line, None, window, cx);
+                    });
+                }
+                None => this.say(
+                    format!(
+                        "Cannot open live file: worktree {} is no longer registered in Tempest.",
+                        Self::worktree_name(&wanted_for_msg)
+                    ),
+                    cx,
+                ),
+            });
+        })
+        .detach();
+    }
+
+    fn open_change_review_markdown(
+        &mut self,
+        report: ReviewReport,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let paths = self.core.read(cx).paths.clone();
+        let candidates: Vec<String> = self
+            .core
+            .read(cx)
+            .worktrees
+            .values()
+            .flatten()
+            .filter(|w| !tempest_core::hosts::is_host_path(&w.path))
+            .map(|w| w.path.clone())
+            .collect();
+        let report_wt = report.worktree.clone();
+        let report_wt_for_msg = report_wt.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    let matched = candidates.into_iter().find(|cand| {
+                        tempest_core::change_review::progress::same_worktree(cand, &report_wt)
+                    });
+                    let saved = page::save_page(&paths, &report);
+                    (matched, saved)
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| match outcome {
+                (_, Err(err)) => this.say(err, cx),
+                (Some(reg), Ok(file)) => {
+                    let file_str = file.to_string_lossy().into_owned();
+                    this.run_in_worktree_window(reg, window, cx, move |app, window, cx| {
+                        app.open_in_viewer(&file_str, window, cx);
+                    });
+                }
+                (None, Ok(_)) => this.say(
+                    format!(
+                        "Cannot open Markdown tab: worktree {} is no longer registered in Tempest.",
+                        Self::worktree_name(&report_wt_for_msg)
+                    ),
+                    cx,
+                ),
+            });
+        })
+        .detach();
+    }
+
+    /// Start a review of the selected worktree's change (or the worktree currently
+    /// targeted in the Change Reviews screen when it is open).
     pub(super) fn review_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(worktree) = self.selected.clone() else {
+        let worktree = if let Some(view) = self.change_reviews.as_ref() {
+            view.read(cx).target_worktree_for_review()
+        } else {
+            self.selected.clone()
+        };
+        let Some(worktree) = worktree else {
             return self.say("Select a worktree to review its changes.".to_owned(), cx);
         };
         self.review_changes_for(worktree, window, cx);
@@ -580,5 +756,65 @@ mod tests {
                 app.change_reviews.as_ref().is_some_and(|v| v.read(cx).active_count() == 1)
             })
         });
+
+        // Opening an explicit older active review id selects THAT run, not a newer one.
+        save_progress(
+            &paths,
+            &ReviewProgress {
+                id: "cr-sidebar-newer".to_owned(),
+                worktree: scratch.worktree.clone(),
+                pid: std::process::id(),
+                started_at_ms: now.saturating_sub(1_000),
+                updated_at_ms: now,
+                stage: ReviewStage::Reviewing,
+                invoked_by: Some("mcp".to_owned()),
+                base_name: Some("main".to_owned()),
+                files_changed: 1,
+                additions: 1,
+                deletions: 0,
+                reviewers: Vec::new(),
+                check_total: 0,
+                check_completed: 0,
+                findings_so_far: 0,
+                detail: None,
+            },
+        )
+        .unwrap();
+        view.update_in(cx, |app, window, cx| {
+            app.close_change_reviews(window, cx);
+            app.open_change_reviews(
+                Some(scratch.worktree.clone()),
+                Some("cr-sidebar-run".to_owned()),
+                window,
+                cx,
+            );
+        });
+        eventually(cx, "explicit active review id stays selected after async load", |cx| {
+            view.read_with(cx, |app, cx| {
+                app.change_reviews.as_ref().is_some_and(|v| {
+                    v.read(cx).active_count() == 2
+                        && v.read(cx).selected_active_id() == Some("cr-sidebar-run")
+                })
+            })
+        });
+
+        // OpenCurrentFile refuses paths escaping the reviewed worktree.
+        view.update_in(cx, |app, window, cx| {
+            app.open_change_review_live_file(&scratch.worktree, "/etc/hosts", Some(1), window, cx);
+        });
+        let notice = view.read_with(cx, |app, _| app.notice.clone().unwrap_or_default());
+        assert!(notice.contains("outside the reviewed worktree"), "{notice}");
+
+        // OpenWorktree refuses unregistered/archived worktrees instead of selecting them.
+        let before = view.read_with(cx, |app, _| app.selected.clone());
+        view.update_in(cx, |app, window, cx| {
+            app.open_change_review_worktree("/nonexistent/archived-wt", window, cx);
+        });
+        eventually(cx, "archived worktree is rejected with notice", |cx| {
+            view.read_with(cx, |app, _| {
+                app.notice.as_deref().is_some_and(|n| n.contains("no longer registered"))
+            })
+        });
+        assert_eq!(view.read_with(cx, |app, _| app.selected.clone()), before);
     }
 }

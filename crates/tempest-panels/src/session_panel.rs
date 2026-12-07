@@ -1045,10 +1045,15 @@ impl SessionPanel {
         let count = self.recent_reviews.len();
         let fix = latest.in_tier(Tier::Fix).count();
         let ask = latest.in_tier(Tier::Ask).count();
+        let partial = latest.reviewers.iter().any(|r| r.error.is_some());
         let (icon_color, status_text) = if fix > 0 {
-            (theme::red(), format!("{fix} fix, {ask} ask"))
+            let suffix = if partial { " (partial)" } else { "" };
+            (theme::red(), format!("{fix} fix, {ask} ask{suffix}"))
         } else if ask > 0 {
-            (theme::yellow(), format!("{ask} ask first"))
+            let suffix = if partial { " (partial)" } else { "" };
+            (theme::yellow(), format!("{ask} ask first{suffix}"))
+        } else if partial {
+            (theme::yellow(), "Partial (0 found)".to_owned())
         } else {
             (theme::green(), "Clean".to_owned())
         };

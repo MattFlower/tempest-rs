@@ -756,13 +756,18 @@ pub fn run_review(
     request: &ReviewRequest<'_>,
 ) -> Result<ReviewReport, String> {
     let review_id = request.id.filter(|id| valid_id(id)).map_or_else(new_review_id, str::to_owned);
-    let tracker =
-        progress::ProgressTracker::start(paths, review_id.clone(), worktree, request.invoked_by);
-
     let git = context
         .resolver
         .resolve("git", context.config.git_path.as_deref())
         .map_err(|e| format!("git is not available: {e}"))?;
+    let tracker_root = scope::repo_root(worktree, &git).unwrap_or_else(|| worktree.to_path_buf());
+    let tracker = progress::ProgressTracker::start(
+        paths,
+        review_id.clone(),
+        &tracker_root,
+        request.invoked_by,
+    );
+
     let scope = ChangeScope::collect(worktree, &git, request.base)?;
     let mut review_snapshot = snapshot::capture_initial_snapshot(&review_id, &scope);
     let agents = choose_reviewers(context, &request.reviewers)?;

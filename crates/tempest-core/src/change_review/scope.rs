@@ -128,6 +128,13 @@ fn touched(file: &DiffFile) -> Touched {
     touched
 }
 
+/// Resolve the repository root for `worktree` (which may be a subdirectory).
+pub(super) fn repo_root(worktree: &Path, git_binary: &Path) -> Option<PathBuf> {
+    let root = git(worktree, git_binary, &["rev-parse", "--show-toplevel"]).ok()?;
+    let trimmed = root.trim_end_matches(['\r', '\n']);
+    (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+}
+
 impl ChangeScope {
     /// Read the change in `worktree` against `base` (trunk when `None`):
     /// everything since the two parted, committed or not.

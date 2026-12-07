@@ -568,13 +568,86 @@ fn review_saves_point_in_time_file_snapshots_and_cleans_up_live_progress() {
     assert!(fallback.content.contains("line twenty"), "{}", fallback.content);
     assert!(!fallback.content.contains("completely rewritten later"));
 
-    // Source location parser accepts file:line and ignores request or escaping paths.
+    // Source location parser accepts file:line, `file (symbol)`, and ignores request or escaping paths.
     assert_eq!(
         snapshot::parse_source_location(repo.path(), "src/lib.rs:20-25"),
         Some(("src/lib.rs".to_owned(), Some(20)))
     );
+    assert_eq!(
+        snapshot::parse_source_location(repo.path(), "src/lib.rs (some_function)"),
+        Some(("src/lib.rs".to_owned(), None))
+    );
     assert_eq!(snapshot::parse_source_location(repo.path(), "request"), None);
+    assert_eq!(snapshot::parse_source_location(repo.path(), "request (paragraph 2)"), None);
     assert_eq!(snapshot::parse_source_location(repo.path(), "../secrets:1"), None);
+}
+
+#[test]
+fn snapshot_rejects_symlinks_and_binary_git_fallback_and_preserves_deleted_diff() {
+    use std::collections::BTreeMap;
+
+    let repo = repository();
+    let outside = tempfile::tempdir().unwrap();
+    let secret = outside.path().join("secret.txt");
+    std::fs::write(&secret, "TOP SECRET\n").unwrap();
+
+    // Add a symlink pointing outside the worktree, a binary file, and delete a tracked file.
+    std::os::unix::fs::symlink(&secret, repo.path().join("leak.txt")).unwrap();
+    std::fs::write(repo.path().join("data.bin"), b"\x00\x01\x02binary").unwrap();
+    super::scope::tests::sh(
+        repo.path(),
+        "git add leak.txt data.bin && git rm -q src/new.rs && git commit -q -m 'link bin del'",
+    );
+
+    let scope = super::scope::tests::scope(repo.path());
+    let snap = snapshot::capture_initial_snapshot("cr-sec-1", &scope);
+    // Symlink target must NEVER be archived into the snapshot, nor the binary file.
+    assert!(!snap.files.contains_key("leak.txt"), "symlink should be skipped");
+    assert!(!snap.files.contains_key("data.bin"), "binary file should be skipped");
+
+    let paths = Paths::new(outside.path().join("data"));
+    let report = ReviewReport {
+        schema_version: REPORT_SCHEMA_VERSION,
+        id: "cr-sec-1".to_owned(),
+        worktree: scope.worktree.to_string_lossy().into_owned(),
+        base_name: scope.base_name.clone(),
+        base: scope.base.clone(),
+        head: scope.head.clone(),
+        created_at_ms: 1,
+        files_changed: scope.files.len(),
+        additions: scope.additions(),
+        deletions: scope.deletions(),
+        reviewers: Vec::new(),
+        focused: None,
+        checker: None,
+        request: None,
+        invoked_by: None,
+        findings: Vec::new(),
+        notes: Vec::new(),
+    };
+    snapshot::save_snapshot(&paths, &snap).unwrap();
+
+    // Binary file is also rejected by the git show fallback.
+    let bin_err = snapshot::load_file_at_review(&paths, &report, "data.bin").unwrap_err();
+    assert!(bin_err.contains("binary"), "{bin_err}");
+
+    // Deleted file retains its saved deletion diff instead of failing.
+    let deleted_snap = snapshot::ReviewSnapshot {
+        review_id: "cr-del-1".to_owned(),
+        worktree: report.worktree.clone(),
+        base: report.base.clone(),
+        head: report.head.clone(),
+        diff_text: "diff --git a/removed.rs b/removed.rs\ndeleted file mode 100644\n--- a/removed.rs\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-fn gone() {}\n-fn also_gone() {}\n".to_owned(),
+        diff_truncated: true,
+        files: BTreeMap::new(),
+    };
+    snapshot::save_snapshot(&paths, &deleted_snap).unwrap();
+    let del_report = ReviewReport { id: "cr-del-1".to_owned(), ..report };
+    let resolved = snapshot::load_file_at_review(&paths, &del_report, "removed.rs").unwrap();
+    assert_eq!(resolved.origin, snapshot::FileSnapshotOrigin::DeletedInReview);
+    assert!(resolved.file_missing);
+    assert!(resolved.diff_truncated);
+    assert!(resolved.diff.is_some());
 }
 
 #[test]

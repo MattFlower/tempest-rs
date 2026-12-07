@@ -6,7 +6,7 @@
 //! All disk reads, git lookups, and tree-sitter syntax highlighting run off
 //! the main thread.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -25,9 +25,9 @@ use tempest_core::change_review::page::{
     asked_about, found_by, reviewers_line, serious_if_left, written_at,
 };
 use tempest_core::change_review::progress::{
-    ReviewProgress, ReviewStage, ReviewerTaskProgress, TaskState, list_active_reviews,
-    list_reports, same_worktree,
+    ReviewProgress, ReviewStage, ReviewerTaskProgress, TaskState, list_active_reviews, list_reports,
 };
+use tempest_core::change_review::scope::relative_path;
 use tempest_core::change_review::snapshot::{
     FileSnapshotOrigin, ResolvedReviewFile, load_file_at_review, parse_source_location,
 };
@@ -37,7 +37,7 @@ use tempest_core::diff::{RowKind, expand_tabs_text};
 use tempest_core::time::now_ms;
 use tempest_core::worktree::{SourceRepo, Worktree};
 
-use tempest_ui::diff_render::colour_lines;
+use tempest_ui::diff_render::{DiffScroll, colour_lines, wrap_diff_h_scroll};
 use tempest_ui::theme;
 
 const POLL_IDLE: Duration = Duration::from_secs(3);
@@ -102,8 +102,12 @@ struct PreparedDiffLine {
 struct PreparedPreview {
     origin: FileSnapshotOrigin,
     truncated: bool,
+    diff_truncated: bool,
+    file_missing: bool,
     file_lines: Arc<Vec<PreparedCodeLine>>,
+    file_max_cols: usize,
     diff_lines: Option<Arc<Vec<PreparedDiffLine>>>,
+    diff_max_cols: usize,
     diff_target_index: Option<usize>,
 }
 
@@ -123,6 +127,7 @@ struct FilePreview {
     mode: PreviewMode,
     state: PreviewState,
     scroll: UniformListScrollHandle,
+    h_scroll: DiffScroll,
 }
 
 /// Worktree choice listed in the selector dropdown.
@@ -143,7 +148,16 @@ pub struct ChangeReviewView {
     selected_worktree: Option<String>,
     active: Vec<ReviewProgress>,
     reports: Vec<ReviewReport>,
+    /// Precomputed off-thread canonical keys (raw path -> canonical key) so
+    /// main-thread filtering/rendering never calls `std::fs::canonicalize`.
+    canonical_paths: HashMap<String, String>,
+    /// Precomputed off-thread set of canonical keys whose directory exists on
+    /// disk so rendering never calls `Path::is_dir`.
+    existing_dirs: HashSet<String>,
     selected: Option<SelectedReview>,
+    /// Review id requested before async loading finished; resolved against
+    /// both `active` and `reports` once `refresh` completes.
+    pending_select_id: Option<String>,
     tier_filter: TierFilter,
     preview: Option<FilePreview>,
     loading: bool,
@@ -220,54 +234,63 @@ fn prepare_preview(resolved: ResolvedReviewFile, target_line: Option<usize>) -> 
         }
     }
 
-    let file_lines: Vec<PreparedCodeLine> = resolved
-        .content
-        .split('\n')
-        .enumerate()
-        .map(|(idx, raw_line)| {
-            let line_no = idx + 1;
-            let trimmed_cr = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-            let expanded = expand_tabs_text(trimmed_cr);
-            let runs = syntax
-                .get(idx)
-                .map(|cols| {
-                    cols.iter()
-                        .filter(|(range, _)| {
-                            range.start < range.end
-                                && range.end <= expanded.len()
-                                && expanded.is_char_boundary(range.start)
-                                && expanded.is_char_boundary(range.end)
-                        })
-                        .map(|(range, colour)| {
-                            (
-                                range.clone(),
-                                HighlightStyle { color: Some(*colour), ..Default::default() },
-                            )
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            PreparedCodeLine {
-                line_number: line_no,
-                text: SharedString::from(expanded),
-                runs,
-                changed: changed_lines.contains(&line_no),
-            }
-        })
-        .collect();
+    let mut file_max_cols = 0usize;
+    let file_lines: Vec<PreparedCodeLine> = if resolved.file_missing {
+        Vec::new()
+    } else {
+        resolved
+            .content
+            .split('\n')
+            .enumerate()
+            .map(|(idx, raw_line)| {
+                let line_no = idx + 1;
+                let trimmed_cr = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+                let expanded = expand_tabs_text(trimmed_cr);
+                file_max_cols = file_max_cols.max(expanded.chars().count());
+                let runs = syntax
+                    .get(idx)
+                    .map(|cols| {
+                        cols.iter()
+                            .filter(|(range, _)| {
+                                range.start < range.end
+                                    && range.end <= expanded.len()
+                                    && expanded.is_char_boundary(range.start)
+                                    && expanded.is_char_boundary(range.end)
+                            })
+                            .map(|(range, colour)| {
+                                (
+                                    range.clone(),
+                                    HighlightStyle { color: Some(*colour), ..Default::default() },
+                                )
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                PreparedCodeLine {
+                    line_number: line_no,
+                    text: SharedString::from(expanded),
+                    runs,
+                    changed: changed_lines.contains(&line_no),
+                }
+            })
+            .collect()
+    };
 
+    let mut diff_max_cols = 0usize;
     let (diff_lines, diff_target_index) = match &resolved.diff {
         Some(diff_file) if !diff_file.rows.is_empty() => {
             let mut target_idx = None;
             let mut rows = Vec::with_capacity(diff_file.rows.len());
             for (i, row) in diff_file.rows.iter().enumerate() {
-                if let (Some(want), Some(new_l)) = (target_line, row.new_line)
-                    && new_l == want
+                if let Some(want) = target_line
                     && target_idx.is_none()
+                    && (row.new_line == Some(want)
+                        || (resolved.file_missing && row.old_line == Some(want)))
                 {
                     target_idx = Some(i);
                 }
                 let expanded = expand_tabs_text(&row.text);
+                diff_max_cols = diff_max_cols.max(expanded.chars().count());
                 let runs = match row.kind {
                     RowKind::Added | RowKind::Context => row
                         .new_line
@@ -311,8 +334,12 @@ fn prepare_preview(resolved: ResolvedReviewFile, target_line: Option<usize>) -> 
     PreparedPreview {
         origin: resolved.origin,
         truncated: resolved.truncated,
+        diff_truncated: resolved.diff_truncated,
+        file_missing: resolved.file_missing,
         file_lines: Arc::new(file_lines),
+        file_max_cols,
         diff_lines,
+        diff_max_cols,
         diff_target_index,
     }
 }
@@ -321,6 +348,7 @@ impl ChangeReviewView {
     pub fn new(
         paths: Paths,
         selected_worktree: Option<String>,
+        initial_review_id: Option<String>,
         repos: &[SourceRepo],
         worktrees: &HashMap<String, Vec<Worktree>>,
         cx: &mut Context<Self>,
@@ -332,7 +360,10 @@ impl ChangeReviewView {
             selected_worktree,
             active: Vec::new(),
             reports: Vec::new(),
+            canonical_paths: HashMap::new(),
+            existing_dirs: HashSet::new(),
             selected: None,
+            pending_select_id: initial_review_id,
             tier_filter: TierFilter::Shown,
             preview: None,
             loading: true,
@@ -370,14 +401,59 @@ impl ChangeReviewView {
         }
     }
 
+    /// The worktree currently targeted by this screen for starting a new review
+    /// (matches the header's "Run Review" button).
+    pub fn target_worktree_for_review(&self) -> Option<String> {
+        self.selected_worktree.clone().or_else(|| match &self.selected {
+            Some(SelectedReview::Report(id)) => {
+                self.reports.iter().find(|r| r.id == *id).map(|r| r.worktree.clone())
+            }
+            Some(SelectedReview::Active(id)) => {
+                self.active.iter().find(|a| a.id == *id).map(|a| a.worktree.clone())
+            }
+            None => None,
+        })
+    }
+
+    /// Pure in-memory canonical lookup (zero filesystem syscalls on main thread).
+    fn canonical_key<'a>(&'a self, path: &'a str) -> &'a str {
+        let trimmed = path.trim_end_matches('/');
+        self.canonical_paths
+            .get(path)
+            .or_else(|| self.canonical_paths.get(trimmed))
+            .map(String::as_str)
+            .unwrap_or(trimmed)
+    }
+
+    fn same_key(&self, a: &str, b: &str) -> bool {
+        let a_trim = a.trim_end_matches('/');
+        let b_trim = b.trim_end_matches('/');
+        a_trim == b_trim || self.canonical_key(a_trim) == self.canonical_key(b_trim)
+    }
+
+    fn is_existing_dir(&self, path: &str) -> bool {
+        self.existing_dirs.contains(self.canonical_key(path))
+    }
+
+    fn is_registered_worktree(&self, path: &str) -> bool {
+        self.worktrees
+            .values()
+            .flatten()
+            .any(|wt| !tempest_core::hosts::is_host_path(&wt.path) && self.same_key(&wt.path, path))
+    }
+
     pub fn set_repos(
         &mut self,
         repos: &[SourceRepo],
         worktrees: &HashMap<String, Vec<Worktree>>,
         cx: &mut Context<Self>,
     ) {
+        let changed = self.repos != repos || self.worktrees != *worktrees;
         self.repos = repos.to_vec();
         self.worktrees = worktrees.clone();
+        if changed {
+            self.refresh(cx);
+        }
         cx.notify();
     }
 
@@ -389,11 +465,16 @@ impl ChangeReviewView {
         cx: &mut Context<Self>,
     ) {
         self.selected_worktree = worktree;
+        self.pending_select_id = review_id.clone();
         if let Some(id) = review_id {
             if self.active.iter().any(|a| a.id == id) {
                 self.selected = Some(SelectedReview::Active(id));
-            } else {
+                self.pending_select_id = None;
+            } else if self.reports.iter().any(|r| r.id == id) {
                 self.selected = Some(SelectedReview::Report(id));
+                self.pending_select_id = None;
+            } else {
+                self.selected = None;
             }
             self.preview = None;
         } else {
@@ -409,13 +490,54 @@ impl ChangeReviewView {
         self.refresh_gen = self.refresh_gen.wrapping_add(1);
         let generation = self.refresh_gen;
         let paths = self.paths.clone();
+        let mut known_paths: Vec<String> = self
+            .worktrees
+            .values()
+            .flatten()
+            .filter(|wt| !tempest_core::hosts::is_host_path(&wt.path))
+            .map(|wt| wt.path.clone())
+            .collect();
+        if let Some(sel) = &self.selected_worktree {
+            known_paths.push(sel.clone());
+        }
         cx.spawn(async move |this, cx| {
-            let (active, reports) = cx
+            let (active, reports, canonical_paths, existing_dirs) = cx
                 .background_executor()
                 .spawn(async move {
                     let active = list_active_reviews(&paths, None);
                     let reports = list_reports(&paths, None);
-                    (active, reports)
+                    let mut canonical_paths = HashMap::new();
+                    let mut existing_dirs = HashSet::new();
+                    let mut resolve_path = |raw: &str| {
+                        let trimmed = raw.trim_end_matches('/');
+                        if canonical_paths.contains_key(trimmed) {
+                            return;
+                        }
+                        let key = match std::fs::canonicalize(trimmed) {
+                            Ok(canon) => {
+                                let s = canon.to_string_lossy().into_owned();
+                                if canon.is_dir() {
+                                    existing_dirs.insert(s.clone());
+                                }
+                                s
+                            }
+                            Err(_) => trimmed.to_owned(),
+                        };
+                        canonical_paths.insert(trimmed.to_owned(), key.clone());
+                        if raw != trimmed {
+                            canonical_paths.insert(raw.to_owned(), key);
+                        }
+                    };
+                    for p in &known_paths {
+                        resolve_path(p);
+                    }
+                    for run in &active {
+                        resolve_path(&run.worktree);
+                    }
+                    for report in &reports {
+                        resolve_path(&report.worktree);
+                    }
+                    (active, reports, canonical_paths, existing_dirs)
                 })
                 .await;
             let _ = this.update(cx, |view, cx| {
@@ -423,16 +545,30 @@ impl ChangeReviewView {
                     return;
                 }
                 let prev_selected = view.selected.clone();
-                let changed = view.loading || view.active != active || view.reports != reports;
+                let changed = view.loading
+                    || view.active != active
+                    || view.reports != reports
+                    || view.canonical_paths != canonical_paths
+                    || view.existing_dirs != existing_dirs;
                 view.loading = false;
                 view.active = active;
                 view.reports = reports;
-                // If an active review just finished and became a saved report,
-                // seamlessly keep it selected as the finished report!
-                if let Some(SelectedReview::Active(id)) = &prev_selected
+                view.canonical_paths = canonical_paths;
+                view.existing_dirs = existing_dirs;
+                // Resolve any pending explicit review id against both active runs
+                // and completed reports (preferring active while it is still running).
+                if let Some(wanted_id) = view.pending_select_id.take() {
+                    if view.visible_active().iter().any(|a| a.id == wanted_id) {
+                        view.selected = Some(SelectedReview::Active(wanted_id));
+                    } else if view.visible_reports().iter().any(|r| r.id == wanted_id) {
+                        view.selected = Some(SelectedReview::Report(wanted_id));
+                    }
+                } else if let Some(SelectedReview::Active(id)) = &prev_selected
                     && !view.active.iter().any(|a| a.id == *id)
                     && view.reports.iter().any(|r| r.id == *id)
                 {
+                    // If an active review just finished and became a saved report,
+                    // seamlessly keep it selected as the finished report.
                     view.selected = Some(SelectedReview::Report(id.clone()));
                 }
                 view.ensure_selection();
@@ -448,7 +584,7 @@ impl ChangeReviewView {
         self.active
             .iter()
             .filter(|a| {
-                self.selected_worktree.as_deref().is_none_or(|wt| same_worktree(&a.worktree, wt))
+                self.selected_worktree.as_deref().is_none_or(|wt| self.same_key(&a.worktree, wt))
             })
             .collect()
     }
@@ -457,7 +593,7 @@ impl ChangeReviewView {
         self.reports
             .iter()
             .filter(|r| {
-                self.selected_worktree.as_deref().is_none_or(|wt| same_worktree(&r.worktree, wt))
+                self.selected_worktree.as_deref().is_none_or(|wt| self.same_key(&r.worktree, wt))
             })
             .collect()
     }
@@ -485,13 +621,15 @@ impl ChangeReviewView {
 
     fn worktree_choices(&self) -> Vec<WorktreeChoice> {
         let mut choices: Vec<WorktreeChoice> = Vec::new();
+        let mut seen_keys: HashSet<String> = HashSet::new();
         let mut add_choice = |path: String, label: String, repo_name: Option<String>| {
-            if choices.iter().any(|c| same_worktree(&c.path, &path)) {
+            let key = self.canonical_key(&path).to_owned();
+            if !seen_keys.insert(key) {
                 return;
             }
             let review_count =
-                self.reports.iter().filter(|r| same_worktree(&r.worktree, &path)).count();
-            let running = self.active.iter().any(|a| same_worktree(&a.worktree, &path));
+                self.reports.iter().filter(|r| self.same_key(&r.worktree, &path)).count();
+            let running = self.active.iter().any(|a| self.same_key(&a.worktree, &path));
             choices.push(WorktreeChoice { path, label, repo_name, review_count, running });
         };
 
@@ -519,7 +657,7 @@ impl ChangeReviewView {
     fn worktree_display_label(&self, path: &str) -> String {
         for repo in &self.repos {
             if let Some(wts) = self.worktrees.get(&repo.id)
-                && let Some(wt) = wts.iter().find(|wt| same_worktree(&wt.path, path))
+                && let Some(wt) = wts.iter().find(|wt| self.same_key(&wt.path, path))
             {
                 return format!("{} / {}", repo.name, wt.label());
             }
@@ -550,6 +688,7 @@ impl ChangeReviewView {
             mode: PreviewMode::File,
             state: PreviewState::Loading,
             scroll,
+            h_scroll: DiffScroll::default(),
         });
         cx.notify();
 
@@ -571,10 +710,16 @@ impl ChangeReviewView {
                 if let Some(preview) = &mut view.preview {
                     match outcome {
                         Ok(prepared) => {
-                            let target_idx = preview
-                                .target_line
-                                .and_then(|ln| ln.checked_sub(1))
-                                .filter(|&idx| idx < prepared.file_lines.len());
+                            let use_diff = prepared.file_missing && prepared.diff_lines.is_some();
+                            let target_idx = if use_diff {
+                                preview.mode = PreviewMode::Diff;
+                                prepared.diff_target_index
+                            } else {
+                                preview
+                                    .target_line
+                                    .and_then(|ln| ln.checked_sub(1))
+                                    .filter(|&idx| idx < prepared.file_lines.len())
+                            };
                             preview.state = PreviewState::Ready(prepared);
                             if let Some(idx) = target_idx {
                                 preview.scroll.scroll_to_item(idx, ScrollStrategy::Center);
@@ -597,6 +742,7 @@ impl ChangeReviewView {
                 return;
             }
             preview.mode = mode;
+            preview.h_scroll.reset();
             if let PreviewState::Ready(prepared) = &preview.state {
                 match mode {
                     PreviewMode::File => {
@@ -638,6 +784,14 @@ impl ChangeReviewView {
     }
 
     #[cfg(any(test, feature = "test-support"))]
+    pub fn selected_active_id(&self) -> Option<&str> {
+        match &self.selected {
+            Some(SelectedReview::Active(id)) => Some(id.as_str()),
+            _ => None,
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     pub fn preview_summary(&self) -> Option<(String, Option<usize>, Option<String>)> {
         let preview = self.preview.as_ref()?;
         let origin = match &preview.state {
@@ -651,17 +805,9 @@ impl ChangeReviewView {
 
     fn render_header(&self, cx: &mut Context<Self>) -> AnyElement {
         let active_total = self.active.len();
-        let review_worktree = self.selected_worktree.clone().or_else(|| match &self.selected {
-            Some(SelectedReview::Report(id)) => {
-                self.reports.iter().find(|r| r.id == *id).map(|r| r.worktree.clone())
-            }
-            Some(SelectedReview::Active(id)) => {
-                self.active.iter().find(|a| a.id == *id).map(|a| a.worktree.clone())
-            }
-            None => None,
-        });
+        let review_worktree = self.target_worktree_for_review();
         let can_start = review_worktree.as_ref().is_some_and(|wt| {
-            !self.active.iter().any(|a| same_worktree(&a.worktree, wt)) && Path::new(wt).is_dir()
+            !self.active.iter().any(|a| self.same_key(&a.worktree, wt)) && self.is_existing_dir(wt)
         });
 
         let mut left = div()
@@ -746,7 +892,13 @@ impl ChangeReviewView {
         };
         let total_reports = self.reports.len();
         let view = cx.entity().downgrade();
-        let selected_wt = self.selected_worktree.clone();
+        let selected_wt_key =
+            self.selected_worktree.as_deref().map(|wt| self.canonical_key(wt).to_owned());
+        let choice_checked: Vec<bool> = choices
+            .iter()
+            .map(|c| selected_wt_key.as_deref().is_some_and(|k| self.canonical_key(&c.path) == k))
+            .collect();
+        let selected_wt_none = self.selected_worktree.is_none();
 
         div()
             .px_3()
@@ -769,7 +921,7 @@ impl ChangeReviewView {
                         let all_view = view.clone();
                         menu = menu.item(
                             PopupMenuItem::new(format!("All worktrees ({total_reports})"))
-                                .checked(selected_wt.is_none())
+                                .checked(selected_wt_none)
                                 .on_click(move |_, window, cx| {
                                     let all_view = all_view.clone();
                                     window.defer(cx, move |_, cx| {
@@ -786,7 +938,7 @@ impl ChangeReviewView {
                         if !choices.is_empty() {
                             menu = menu.separator();
                         }
-                        for choice in &choices {
+                        for (choice, &checked) in choices.iter().zip(choice_checked.iter()) {
                             let label = match &choice.repo_name {
                                 Some(repo) => format!("{repo} / {}", choice.label),
                                 None => choice.label.clone(),
@@ -797,9 +949,6 @@ impl ChangeReviewView {
                                 (false, 0) => String::new(),
                                 (false, n) => format!(" ({n})"),
                             };
-                            let checked = selected_wt
-                                .as_deref()
-                                .is_some_and(|s| same_worktree(s, &choice.path));
                             let path = choice.path.clone();
                             let item_view = view.clone();
                             menu = menu.item(
@@ -999,17 +1148,30 @@ impl ChangeReviewView {
                     );
                 }
 
+                let partial = report.reviewers.iter().any(|r| r.error.is_some());
                 let mut badges = div().mt_1().flex().items_center().flex_wrap().gap_1p5();
                 if fix == 0 && ask == 0 {
-                    badges = badges.child(
-                        div()
-                            .px_1p5()
-                            .rounded_sm()
-                            .bg(theme::green().opacity(0.16))
-                            .text_size(px(10.))
-                            .text_color(theme::green())
-                            .child("Clean"),
-                    );
+                    if partial {
+                        badges = badges.child(
+                            div()
+                                .px_1p5()
+                                .rounded_sm()
+                                .bg(theme::yellow().opacity(0.18))
+                                .text_size(px(10.))
+                                .text_color(theme::yellow())
+                                .child("Partial (0 found)"),
+                        );
+                    } else {
+                        badges = badges.child(
+                            div()
+                                .px_1p5()
+                                .rounded_sm()
+                                .bg(theme::green().opacity(0.16))
+                                .text_size(px(10.))
+                                .text_color(theme::green())
+                                .child("Clean"),
+                        );
+                    }
                 } else {
                     if fix > 0 {
                         badges = badges.child(
@@ -1031,6 +1193,17 @@ impl ChangeReviewView {
                                 .text_size(px(10.))
                                 .text_color(theme::yellow())
                                 .child(format!("{ask} ask")),
+                        );
+                    }
+                    if partial {
+                        badges = badges.child(
+                            div()
+                                .px_1p5()
+                                .rounded_sm()
+                                .bg(theme::yellow().opacity(0.18))
+                                .text_size(px(10.))
+                                .text_color(theme::yellow())
+                                .child("Partial"),
                         );
                     }
                 }
@@ -1360,17 +1533,20 @@ impl ChangeReviewView {
                     });
                 })),
         );
-        let wt_for_open = report.worktree.clone();
-        header_actions = header_actions.child(
-            Button::new("cr-open-worktree")
-                .ghost()
-                .xsmall()
-                .icon(IconName::Folder)
-                .label("Go to Worktree")
-                .on_click(cx.listener(move |_, _, _, cx| {
-                    cx.emit(ChangeReviewViewEvent::OpenWorktree(wt_for_open.clone()));
-                })),
-        );
+        if self.is_registered_worktree(&report.worktree) {
+            let wt_for_open = report.worktree.clone();
+            header_actions = header_actions.child(
+                Button::new("cr-open-worktree")
+                    .debug_selector(|| "cr-open-worktree".to_owned())
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Folder)
+                    .label("Go to Worktree")
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        cx.emit(ChangeReviewViewEvent::OpenWorktree(wt_for_open.clone()));
+                    })),
+            );
+        }
 
         let mut meta_pills = div().flex().items_center().flex_wrap().gap_2().text_size(px(11.));
         if let Some(src) = source_badge(report.invoked_by.as_deref()) {
@@ -1737,43 +1913,42 @@ impl ChangeReviewView {
         let snap_fid = Some(finding.id.clone());
         let snap_title = Some(finding.title.clone());
 
+        let safe_live_rel = relative_path(Path::new(&report.worktree), &finding.file);
         let live_wt = report.worktree.clone();
-        let live_file = finding.file.clone();
         let live_line = (finding.line > 0).then_some(finding.line as u32);
+        let can_open_live =
+            safe_live_rel.is_some() && self.is_registered_worktree(&report.worktree);
 
-        let file_row = div()
-            .flex()
-            .items_center()
-            .gap_1p5()
-            .child(
-                div()
-                    .id(SharedString::from(format!("cr-finding-link-{idx}")))
-                    .debug_selector(move || format!("cr-finding-link-{idx}"))
-                    .px_2()
-                    .py_0p5()
-                    .rounded_sm()
-                    .bg(theme::surface0())
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .text_size(px(11.))
-                    .text_color(theme::blue())
-                    .hover(|s| s.bg(theme::surface1()).underline())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.open_file_preview(
-                            &report_for_snap,
-                            snap_file.clone(),
-                            snap_line,
-                            snap_fid.clone(),
-                            snap_title.clone(),
-                            cx,
-                        );
-                    }))
-                    .child(Icon::new(IconName::FileCode).with_size(px(12.)))
-                    .child(place),
-            )
-            .child(
+        let mut file_row = div().flex().items_center().gap_1p5().child(
+            div()
+                .id(SharedString::from(format!("cr-finding-link-{idx}")))
+                .debug_selector(move || format!("cr-finding-link-{idx}"))
+                .px_2()
+                .py_0p5()
+                .rounded_sm()
+                .bg(theme::surface0())
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .gap_1()
+                .text_size(px(11.))
+                .text_color(theme::blue())
+                .hover(|s| s.bg(theme::surface1()).underline())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.open_file_preview(
+                        &report_for_snap,
+                        snap_file.clone(),
+                        snap_line,
+                        snap_fid.clone(),
+                        snap_title.clone(),
+                        cx,
+                    );
+                }))
+                .child(Icon::new(IconName::FileCode).with_size(px(12.)))
+                .child(place),
+        );
+        if can_open_live && let Some(live_file) = safe_live_rel {
+            file_row = file_row.child(
                 Button::new(SharedString::from(format!("cr-finding-live-{idx}")))
                     .debug_selector(move || format!("cr-finding-live-{idx}"))
                     .ghost()
@@ -1788,6 +1963,7 @@ impl ChangeReviewView {
                         });
                     })),
             );
+        }
 
         let mut card = div()
             .id(SharedString::from(format!("cr-finding-card-{idx}")))
@@ -1914,24 +2090,42 @@ impl ChangeReviewView {
             Some(line) => format!("{}:{line}", preview.path),
             None => preview.path.clone(),
         };
-        let (origin_label, origin_color, has_diff, truncated) = match &preview.state {
-            PreviewState::Ready(ready) => {
-                let color = match ready.origin {
-                    FileSnapshotOrigin::ReviewSnapshot => theme::green(),
-                    FileSnapshotOrigin::GitCommit(_) => theme::blue(),
-                    FileSnapshotOrigin::CurrentWorktree => theme::yellow(),
-                };
-                (Some(ready.origin.label()), color, ready.diff_lines.is_some(), ready.truncated)
-            }
-            _ => (None, theme::overlay(), false, false),
-        };
+        let (origin_label, origin_color, has_diff, file_missing, truncation_note) =
+            match &preview.state {
+                PreviewState::Ready(ready) => {
+                    let color = match ready.origin {
+                        FileSnapshotOrigin::ReviewSnapshot => theme::green(),
+                        FileSnapshotOrigin::GitCommit(_) => theme::blue(),
+                        FileSnapshotOrigin::CurrentWorktree => theme::yellow(),
+                        FileSnapshotOrigin::DeletedInReview => theme::red(),
+                    };
+                    let note = match preview.mode {
+                        PreviewMode::File if ready.truncated => Some("File truncated (large file)"),
+                        PreviewMode::Diff if ready.diff_truncated => {
+                            Some("Diff truncated (snapshot size cap)")
+                        }
+                        _ => None,
+                    };
+                    (
+                        Some(ready.origin.label()),
+                        color,
+                        ready.diff_lines.is_some(),
+                        ready.file_missing,
+                        note,
+                    )
+                }
+                _ => (None, theme::overlay(), false, false, None),
+            };
 
+        let safe_live_rel = relative_path(Path::new(&preview.worktree), &preview.path);
         let live_wt = preview.worktree.clone();
-        let live_path = preview.path.clone();
         let live_line = preview.target_line.map(|l| l as u32);
+        let can_open_live = !file_missing
+            && safe_live_rel.is_some()
+            && self.is_registered_worktree(&preview.worktree);
 
         let mut header_controls = div().flex().items_center().gap_1().flex_none();
-        if has_diff {
+        if has_diff && !file_missing {
             let file_on = preview.mode == PreviewMode::File;
             let diff_on = preview.mode == PreviewMode::Diff;
             header_controls = header_controls
@@ -1968,8 +2162,8 @@ impl ChangeReviewView {
                         .child("Diff"),
                 );
         }
-        header_controls = header_controls
-            .child(
+        if can_open_live && let Some(live_path) = safe_live_rel {
+            header_controls = header_controls.child(
                 Button::new("cr-preview-open-live")
                     .debug_selector(|| "cr-preview-open-live".to_owned())
                     .ghost()
@@ -1984,19 +2178,20 @@ impl ChangeReviewView {
                             line: live_line,
                         });
                     })),
-            )
-            .child(
-                Button::new("cr-preview-close")
-                    .debug_selector(|| "cr-preview-close".to_owned())
-                    .ghost()
-                    .xsmall()
-                    .icon(IconName::X)
-                    .tooltip("Close file preview")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.preview = None;
-                        cx.notify();
-                    })),
             );
+        }
+        header_controls = header_controls.child(
+            Button::new("cr-preview-close")
+                .debug_selector(|| "cr-preview-close".to_owned())
+                .ghost()
+                .xsmall()
+                .icon(IconName::X)
+                .tooltip("Close file preview")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.preview = None;
+                    cx.notify();
+                })),
+        );
 
         let mut header = div()
             .px_3()
@@ -2048,9 +2243,8 @@ impl ChangeReviewView {
                     .child(label),
             );
         }
-        if truncated {
-            sub_row =
-                sub_row.child(div().text_color(theme::yellow()).child("Truncated (large file)"));
+        if let Some(note) = truncation_note {
+            sub_row = sub_row.child(div().text_color(theme::yellow()).child(note));
         }
         if let (Some(fid), Some(ftitle)) = (&preview.finding_id, &preview.finding_title) {
             sub_row = sub_row.child(
@@ -2085,163 +2279,203 @@ impl ChangeReviewView {
                 PreviewMode::Diff if ready.diff_lines.is_some() => {
                     let rows = ready.diff_lines.clone().unwrap();
                     let target_line = preview.target_line;
-                    uniform_list("cr-preview-diff-lines", rows.len(), move |range, _, _| {
-                        range
-                            .map(|idx| {
-                                let row = &rows[idx];
-                                let is_target = target_line.is_some()
-                                    && row.new_line == target_line
-                                    && row.kind != RowKind::Removed;
-                                let row_bg = if is_target {
-                                    theme::yellow().opacity(0.22)
-                                } else {
-                                    match row.kind {
-                                        RowKind::Added => theme::green().opacity(0.12),
-                                        RowKind::Removed => theme::red().opacity(0.12),
-                                        RowKind::Gap => theme::mantle(),
-                                        RowKind::Context => theme::base(),
-                                    }
-                                };
-                                let prefix = match row.kind {
-                                    RowKind::Added => "+",
-                                    RowKind::Removed => "−",
-                                    RowKind::Gap => "…",
-                                    RowKind::Context => " ",
-                                };
-                                let prefix_color = match row.kind {
-                                    RowKind::Added => theme::green(),
-                                    RowKind::Removed => theme::red(),
-                                    _ => theme::overlay(),
-                                };
-                                let old_s = row.old_line.map(|n| n.to_string()).unwrap_or_default();
-                                let new_s = row.new_line.map(|n| n.to_string()).unwrap_or_default();
-                                let text = if row.runs.is_empty() {
-                                    div().child(row.text.clone()).into_any_element()
-                                } else {
-                                    StyledText::new(row.text.clone())
-                                        .with_highlights(row.runs.clone())
-                                        .into_any_element()
-                                };
-                                div()
-                                    .h(px(CODE_ROW_HEIGHT))
-                                    .w_full()
-                                    .bg(row_bg)
-                                    .flex()
-                                    .items_center()
-                                    .font_family("Menlo")
-                                    .text_size(px(11.5))
-                                    .child(
-                                        div()
-                                            .w(px(38.))
-                                            .pr_1()
-                                            .flex_none()
-                                            .text_right()
-                                            .text_color(theme::overlay())
-                                            .child(old_s),
-                                    )
-                                    .child(
-                                        div()
-                                            .w(px(38.))
-                                            .pr_1()
-                                            .flex_none()
-                                            .text_right()
-                                            .text_color(if is_target {
-                                                theme::yellow()
-                                            } else {
-                                                theme::overlay()
-                                            })
-                                            .child(new_s),
-                                    )
-                                    .child(
-                                        div()
-                                            .w(px(16.))
-                                            .flex_none()
-                                            .text_center()
-                                            .text_color(prefix_color)
-                                            .child(prefix),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
-                                            .child(text),
-                                    )
-                            })
-                            .collect::<Vec<_>>()
-                    })
-                    .track_scroll(&preview.scroll)
-                    .flex_1()
-                    .size_full()
-                    .into_any_element()
+                    let deleted_file = ready.file_missing;
+                    let h_offset = preview.h_scroll.offset();
+                    let mut list =
+                        uniform_list("cr-preview-diff-lines", rows.len(), move |range, _, _| {
+                            range
+                                .map(|idx| {
+                                    let row = &rows[idx];
+                                    let is_target = target_line.is_some()
+                                        && ((row.new_line == target_line
+                                            && row.kind != RowKind::Removed)
+                                            || (deleted_file && row.old_line == target_line));
+                                    let row_bg = if is_target {
+                                        theme::yellow().opacity(0.22)
+                                    } else {
+                                        match row.kind {
+                                            RowKind::Added => theme::green().opacity(0.12),
+                                            RowKind::Removed => theme::red().opacity(0.12),
+                                            RowKind::Gap => theme::mantle(),
+                                            RowKind::Context => theme::base(),
+                                        }
+                                    };
+                                    let prefix = match row.kind {
+                                        RowKind::Added => "+",
+                                        RowKind::Removed => "−",
+                                        RowKind::Gap => "…",
+                                        RowKind::Context => " ",
+                                    };
+                                    let prefix_color = match row.kind {
+                                        RowKind::Added => theme::green(),
+                                        RowKind::Removed => theme::red(),
+                                        _ => theme::overlay(),
+                                    };
+                                    let old_s =
+                                        row.old_line.map(|n| n.to_string()).unwrap_or_default();
+                                    let new_s =
+                                        row.new_line.map(|n| n.to_string()).unwrap_or_default();
+                                    let text = if row.runs.is_empty() {
+                                        div().child(row.text.clone()).into_any_element()
+                                    } else {
+                                        StyledText::new(row.text.clone())
+                                            .with_highlights(row.runs.clone())
+                                            .into_any_element()
+                                    };
+                                    div()
+                                        .h(px(CODE_ROW_HEIGHT))
+                                        .w_full()
+                                        .bg(row_bg)
+                                        .flex()
+                                        .items_center()
+                                        .font_family("Menlo")
+                                        .text_size(px(11.5))
+                                        .child(
+                                            div()
+                                                .w(px(38.))
+                                                .pr_1()
+                                                .flex_none()
+                                                .text_right()
+                                                .text_color(if is_target && deleted_file {
+                                                    theme::yellow()
+                                                } else {
+                                                    theme::overlay()
+                                                })
+                                                .child(old_s),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(38.))
+                                                .pr_1()
+                                                .flex_none()
+                                                .text_right()
+                                                .text_color(if is_target && !deleted_file {
+                                                    theme::yellow()
+                                                } else {
+                                                    theme::overlay()
+                                                })
+                                                .child(new_s),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(16.))
+                                                .flex_none()
+                                                .text_center()
+                                                .text_color(prefix_color)
+                                                .child(prefix),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .h_full()
+                                                .flex()
+                                                .items_center()
+                                                .overflow_hidden()
+                                                .child(
+                                                    div()
+                                                        .flex_none()
+                                                        .whitespace_nowrap()
+                                                        .ml(px(-h_offset))
+                                                        .child(text),
+                                                ),
+                                        )
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                        .track_scroll(&preview.scroll)
+                        .size_full();
+                    list.style().restrict_scroll_to_axis = Some(true);
+                    wrap_diff_h_scroll(
+                        list.into_any_element(),
+                        preview.h_scroll.clone(),
+                        ready.diff_max_cols,
+                        false,
+                        0.,
+                    )
                 }
                 _ => {
                     let lines = ready.file_lines.clone();
                     let target_line = preview.target_line;
-                    uniform_list("cr-preview-file-lines", lines.len(), move |range, _, _| {
-                        range
-                            .map(|idx| {
-                                let line = &lines[idx];
-                                let is_target = target_line == Some(line.line_number);
-                                let bg = if is_target {
-                                    theme::yellow().opacity(0.22)
-                                } else if line.changed {
-                                    theme::green().opacity(0.08)
-                                } else {
-                                    theme::base()
-                                };
-                                let gutter_mark = if is_target {
-                                    theme::yellow()
-                                } else if line.changed {
-                                    theme::green()
-                                } else {
-                                    theme::base().opacity(0.0)
-                                };
-                                let text = if line.runs.is_empty() {
-                                    div().child(line.text.clone()).into_any_element()
-                                } else {
-                                    StyledText::new(line.text.clone())
-                                        .with_highlights(line.runs.clone())
-                                        .into_any_element()
-                                };
-                                div()
-                                    .h(px(CODE_ROW_HEIGHT))
-                                    .w_full()
-                                    .bg(bg)
-                                    .flex()
-                                    .items_center()
-                                    .font_family("Menlo")
-                                    .text_size(px(11.5))
-                                    .child(div().w(px(3.)).h_full().flex_none().bg(gutter_mark))
-                                    .child(
-                                        div()
-                                            .w(px(46.))
-                                            .pr_2()
-                                            .flex_none()
-                                            .text_right()
-                                            .text_color(if is_target {
-                                                theme::yellow()
-                                            } else {
-                                                theme::overlay()
-                                            })
-                                            .child(line.line_number.to_string()),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
-                                            .child(text),
-                                    )
-                            })
-                            .collect::<Vec<_>>()
-                    })
-                    .track_scroll(&preview.scroll)
-                    .flex_1()
-                    .size_full()
-                    .into_any_element()
+                    let h_offset = preview.h_scroll.offset();
+                    let mut list =
+                        uniform_list("cr-preview-file-lines", lines.len(), move |range, _, _| {
+                            range
+                                .map(|idx| {
+                                    let line = &lines[idx];
+                                    let is_target = target_line == Some(line.line_number);
+                                    let bg = if is_target {
+                                        theme::yellow().opacity(0.22)
+                                    } else if line.changed {
+                                        theme::green().opacity(0.08)
+                                    } else {
+                                        theme::base()
+                                    };
+                                    let gutter_mark = if is_target {
+                                        theme::yellow()
+                                    } else if line.changed {
+                                        theme::green()
+                                    } else {
+                                        theme::base().opacity(0.0)
+                                    };
+                                    let text = if line.runs.is_empty() {
+                                        div().child(line.text.clone()).into_any_element()
+                                    } else {
+                                        StyledText::new(line.text.clone())
+                                            .with_highlights(line.runs.clone())
+                                            .into_any_element()
+                                    };
+                                    div()
+                                        .h(px(CODE_ROW_HEIGHT))
+                                        .w_full()
+                                        .bg(bg)
+                                        .flex()
+                                        .items_center()
+                                        .font_family("Menlo")
+                                        .text_size(px(11.5))
+                                        .child(div().w(px(3.)).h_full().flex_none().bg(gutter_mark))
+                                        .child(
+                                            div()
+                                                .w(px(46.))
+                                                .pr_2()
+                                                .flex_none()
+                                                .text_right()
+                                                .text_color(if is_target {
+                                                    theme::yellow()
+                                                } else {
+                                                    theme::overlay()
+                                                })
+                                                .child(line.line_number.to_string()),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .h_full()
+                                                .flex()
+                                                .items_center()
+                                                .overflow_hidden()
+                                                .child(
+                                                    div()
+                                                        .flex_none()
+                                                        .whitespace_nowrap()
+                                                        .ml(px(-h_offset))
+                                                        .child(text),
+                                                ),
+                                        )
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                        .track_scroll(&preview.scroll)
+                        .size_full();
+                    list.style().restrict_scroll_to_axis = Some(true);
+                    wrap_diff_h_scroll(
+                        list.into_any_element(),
+                        preview.h_scroll.clone(),
+                        ready.file_max_cols,
+                        false,
+                        0.,
+                    )
                 }
             },
         };
@@ -2258,7 +2492,7 @@ impl ChangeReviewView {
             .border_l_1()
             .border_color(theme::surface0())
             .child(header)
-            .child(content)
+            .child(div().flex_1().min_h_0().w_full().child(content))
             .into_any_element()
     }
 }
@@ -2301,7 +2535,8 @@ impl Render for ChangeReviewView {
                             "Run a review from here, via `tempest review`, or through an agent's MCP tool.",
                         ),
                     );
-                if let Some(wt) = self.selected_worktree.clone().filter(|w| Path::new(w).is_dir()) {
+                if let Some(wt) = self.selected_worktree.clone().filter(|w| self.is_existing_dir(w))
+                {
                     empty = empty.child(
                         div().pt_2().child(
                             Button::new("cr-empty-run")

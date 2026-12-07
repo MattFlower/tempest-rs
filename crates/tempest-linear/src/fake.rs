@@ -95,6 +95,7 @@ pub fn comment_json(id: &str, author: &str, body: &str, created_at: &str) -> Val
     json!({
         "id": id,
         "body": body,
+        "quotedText": null,
         "createdAt": created_at,
         "resolvedAt": null,
         "user": { "name": author },

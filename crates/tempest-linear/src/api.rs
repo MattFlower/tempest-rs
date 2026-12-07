@@ -82,6 +82,9 @@ pub struct CommentParent {
 pub struct Comment {
     pub id: String,
     pub body: String,
+    /// Highlighted passage referenced by an inline comment, if any.
+    #[serde(default)]
+    pub quoted_text: Option<String>,
     #[serde(default)]
     pub created_at: String,
     #[serde(default)]
@@ -104,7 +107,7 @@ impl Comment {
             .into_iter()
             .flatten()
             .filter_map(|actor| actor.name.as_deref().map(str::trim))
-            .find(|name| name.chars().any(|c| !c.is_control() && !c.is_whitespace()))
+            .find(|name| !tempest_core::markdown::sanitize_terminal_text(name).trim().is_empty())
     }
 }
 
@@ -368,7 +371,7 @@ const SUMMARY_FIELDS: &str = "id identifier number title url updatedAt priority 
      state { id name type } team { id key name } assignee { name } creator { name } \
      labels { nodes { name } }";
 
-const COMMENT_FIELDS: &str = "id body createdAt resolvedAt \
+const COMMENT_FIELDS: &str = "id body quotedText createdAt resolvedAt \
      user { name } externalUser { name } botActor { name } parent { id }";
 
 const VIEWER_QUERY: &str = "query Viewer { viewer { id name email organization { name urlKey } } }";

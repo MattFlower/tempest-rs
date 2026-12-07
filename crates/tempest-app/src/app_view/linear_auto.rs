@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use gpui_kit::Context;
 use tempest_control::service::{Caller, Control};
 use tempest_control::types::LaunchAgentParams;
-use tempest_core::config::{LinearRepoConfig, Paths, write_atomic};
+use tempest_core::config::{LinearRepoConfig, Paths, write_atomic_private_under};
 use tempest_core::fan_out::reserve_agent_slots;
 use tempest_core::issue::{IssueDetail, IssueLinkStore, IssueSource, auto_pickup_agent_prompt};
 use tempest_core::pane::{Pane, PaneNode, PaneTab, default_worktree_tab};
@@ -174,8 +174,10 @@ impl PendingLinearLaunch {
 
 static PENDING_LAUNCH_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
+const PENDING_LAUNCHES_FILE: &str = "linear-pending-launches.json";
+
 fn pending_launches_path(paths: &Paths) -> PathBuf {
-    paths.root().join("linear-pending-launches.json")
+    paths.root().join(PENDING_LAUNCHES_FILE)
 }
 
 fn load_pending_launches_unlocked(paths: &Paths) -> BTreeMap<String, PendingLinearLaunch> {
@@ -211,7 +213,7 @@ fn update_pending_launches(
         let obj: serde_json::Map<String, serde_json::Value> =
             map.into_iter().map(|(k, v)| (k, v.to_json())).collect();
         if let Ok(bytes) = serde_json::to_vec_pretty(&serde_json::Value::Object(obj)) {
-            let _ = write_atomic(&path, &bytes);
+            let _ = write_atomic_private_under(paths.root(), &[], PENDING_LAUNCHES_FILE, &bytes);
         }
     }
 }
@@ -2130,6 +2132,16 @@ mod tests {
                         },
                     );
                 });
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mode = std::fs::metadata(super::pending_launches_path(&core.paths))
+                        .unwrap()
+                        .permissions()
+                        .mode()
+                        & 0o777;
+                    assert_eq!(mode, 0o600, "pending launches file must be 0600, got {mode:o}");
+                }
                 core.first_prompts.clear();
                 core.linear_auto.recovered_on_startup.remove(&repo2.path);
                 core.trigger_linear_pickup_for_repo(&repo2.path, false, cx);

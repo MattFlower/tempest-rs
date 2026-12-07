@@ -56,6 +56,7 @@ fn comment(comment: &api::Comment) -> IssueComment {
         id: comment.id.clone(),
         author: comment.author_name().unwrap_or_default().to_owned(),
         body: comment.body.clone(),
+        quoted_text: comment.quoted_text.clone(),
         created_at: comment.created_at.clone(),
         parent_id: comment.parent.as_ref().map(|p| p.id.clone()),
         resolved: comment.resolved_at.is_some(),

@@ -639,10 +639,12 @@ fn fetches_paginated_comments_on_issue_and_claim_and_handles_comment_errors() {
     assert!(issue_205.comments.iter().any(|c| c.body == "Entry #205"));
     assert!(!issue_205.comments.iter().any(|c| c.body == "Entry #1"));
 
-    // F6: An ESC-only user.name falls through to externalUser.name.
+    // F6 & F14: An ANSI-only user.name falls through to externalUser.name, and
+    // inline comment quotedText is preserved on IssueDetail.
     fake.add_issue(issue_json("TEM-74", "Esc author", "Body", "me/tem-74"));
-    let mut esc_comment = comment_json("esc-1", "\x1b", "Hello", "2026-12-01T10:00:00Z");
+    let mut esc_comment = comment_json("esc-1", "\x1b[31m", "Defer this.", "2026-12-01T10:00:00Z");
     esc_comment["externalUser"] = serde_json::json!({ "name": "Rae" });
+    esc_comment["quotedText"] = serde_json::json!("Proposed change B");
     fake.add_comment("TEM-74", esc_comment);
     let esc_detail = provider
         .fetch_issue(
@@ -651,6 +653,7 @@ fn fetches_paginated_comments_on_issue_and_claim_and_handles_comment_errors() {
         )
         .unwrap();
     assert_eq!(esc_detail.comments[0].author, "Rae");
+    assert_eq!(esc_detail.comments[0].quoted_text.as_deref(), Some("Proposed change B"));
 
     // F2, F3 & F5: A page-2 error containing "not found" must NOT disguise the
     // issue as missing, must NOT block `client.issue`, must NOT report complete,

@@ -5895,16 +5895,7 @@ impl AppCore {
         if let Some(issue) = self.issue_links.remove(old_path) {
             self.issue_links.insert(new_path.to_owned(), issue);
         }
-        if let Some(pr) = self.discovered_pr_states.remove(old_path) {
-            self.discovered_pr_states.insert(new_path.to_owned(), pr);
-        }
-        if let Some(urls) = self.panel_prs.remove(old_path) {
-            self.panel_prs.insert(new_path.to_owned(), urls);
-        }
-        if let Some(detail) = self.pr_details.remove(old_path) {
-            self.pr_details.insert(new_path.to_owned(), detail);
-        }
-        self.pr_work.rename_worktree(old_path, new_path);
+        self.rename_pr_watch_worktree(old_path, new_path, cx);
         if self.moved_worktrees.rename_local(old_path, new_path) {
             self.save_moved_worktrees(cx);
         }
@@ -6826,10 +6817,7 @@ impl AppCore {
         self.forget_run_pane(path, cx);
         self.on_worktree_forgotten_forwards(path, cx);
         self.stop_pr_monitor(path, cx);
-        self.panel_prs.remove(path);
-        self.discovered_pr_states.remove(path);
-        self.pr_details.remove(path);
-        self.pr_work.forget_worktree(path);
+        self.forget_pr_worktree_state(path);
         self.sidebar_info.remove(path);
         self.issue_links.remove(path);
         if self.moved_worktrees.remove(path) {
@@ -6883,10 +6871,7 @@ impl AppCore {
         self.forget_run_pane(path, cx);
         self.on_worktree_forgotten_forwards(path, cx);
         self.stop_pr_monitor(path, cx);
-        self.panel_prs.remove(path);
-        self.discovered_pr_states.remove(path);
-        self.pr_details.remove(path);
-        self.pr_work.forget_worktree(path);
+        self.forget_pr_worktree_state(path);
         self.sidebar_info.remove(path);
         self.issue_links.remove(path);
         if self.moved_worktrees.remove(path) {

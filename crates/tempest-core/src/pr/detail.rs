@@ -200,8 +200,9 @@ pub struct BranchPr {
 
 /// How many of a repository's latest pull requests are asked for at once.
 const BRANCH_PR_LIMIT: &str = "500";
-/// How many open pull requests are asked for during background discovery.
-const OPEN_BRANCH_PR_LIMIT: &str = "100";
+/// How many open pull requests are asked for in one page during background discovery.
+const OPEN_BRANCH_PR_LIMIT: usize = 500;
+const OPEN_BRANCH_PR_LIMIT_STR: &str = "500";
 
 /// The pull request of each branch, from one `gh pr list` over the
 /// repository's latest pull requests rather than one call per branch.
@@ -209,24 +210,31 @@ const OPEN_BRANCH_PR_LIMIT: &str = "100";
 /// Pull requests from forks are left out: their branch names say nothing
 /// about this repository's branches.
 pub fn branch_prs(tools: &Tools, repo_path: &Path) -> Result<HashMap<String, BranchPr>, String> {
-    let remote = run(&tools.git, &["remote", "get-url", "origin"], repo_path)
-        .map_err(|error| format!("No origin remote: {error}"))?;
-    let owner_repo = parse_github_remote(&remote)
-        .ok_or_else(|| "The origin remote is not on GitHub.".to_owned())?;
-    list_branch_prs(tools, &owner_repo, "all", BRANCH_PR_LIMIT, repo_path)
+    let owner_repo = super::origin_slug_result(tools, repo_path)?;
+    let (prs, _) = list_branch_prs(tools, &owner_repo, "all", BRANCH_PR_LIMIT, None, repo_path)?;
+    Ok(prs)
+}
+
+/// Result of querying open pull requests for a repository.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenBranchPrs {
+    /// Same-repository open (including draft) pull requests keyed by `headRefName`.
+    pub prs: HashMap<String, BranchPr>,
+    /// Resolved `owner/repo` slug used for the query (for per-head fallback if truncated).
+    pub owner_repo: String,
+    /// `true` when GitHub returned a full page of [`OPEN_BRANCH_PR_LIMIT`] PRs
+    /// (before filtering cross-repository fork PRs), meaning older open PRs may
+    /// exist outside the page and unmatched branches should use
+    /// [`open_branch_pr_for_head`].
+    pub truncated: bool,
 }
 
 /// The open (including draft) pull request of each branch in `repo_path`,
-/// from one `gh pr list --state open` call. Used for background PR discovery
-/// across all worktrees of a repository without one `gh` call per worktree.
-pub fn open_branch_prs(
-    tools: &Tools,
-    repo_path: &Path,
-) -> Result<HashMap<String, BranchPr>, String> {
-    let remote = run(&tools.git, &["remote", "get-url", "origin"], repo_path)
-        .map_err(|error| format!("No origin remote: {error}"))?;
-    let owner_repo = parse_github_remote(&remote)
-        .ok_or_else(|| "The origin remote is not on GitHub.".to_owned())?;
+/// from one `gh pr list --state open` call. Supports Git as well as colocated
+/// and non-colocated Jujutsu repositories without escaping to an enclosing Git
+/// checkout.
+pub fn open_branch_prs(tools: &Tools, repo_path: &Path) -> Result<OpenBranchPrs, String> {
+    let owner_repo = super::origin_slug_result(tools, repo_path)?;
     open_branch_prs_in(tools, &owner_repo, repo_path)
 }
 
@@ -236,8 +244,36 @@ pub fn open_branch_prs_in(
     tools: &Tools,
     owner_repo: &str,
     cwd: &Path,
-) -> Result<HashMap<String, BranchPr>, String> {
-    list_branch_prs(tools, owner_repo, "open", OPEN_BRANCH_PR_LIMIT, cwd)
+) -> Result<OpenBranchPrs, String> {
+    open_branch_prs_in_with_limit(tools, owner_repo, cwd, OPEN_BRANCH_PR_LIMIT)
+}
+
+fn open_branch_prs_in_with_limit(
+    tools: &Tools,
+    owner_repo: &str,
+    cwd: &Path,
+    limit: usize,
+) -> Result<OpenBranchPrs, String> {
+    let limit_str = if limit == OPEN_BRANCH_PR_LIMIT {
+        OPEN_BRANCH_PR_LIMIT_STR.to_owned()
+    } else {
+        limit.to_string()
+    };
+    let (prs, raw_count) = list_branch_prs(tools, owner_repo, "open", &limit_str, None, cwd)?;
+    Ok(OpenBranchPrs { prs, owner_repo: owner_repo.to_owned(), truncated: raw_count >= limit })
+}
+
+/// Targeted fallback lookup for a single branch `head` when [`open_branch_prs`]
+/// hit its page limit, filtering by `--head` server-side so fork PRs or large
+/// open PR backlogs cannot hide a same-repository branch's open PR.
+pub fn open_branch_pr_for_head(
+    tools: &Tools,
+    owner_repo: &str,
+    head: &str,
+    cwd: &Path,
+) -> Result<Option<BranchPr>, String> {
+    let (mut prs, _) = list_branch_prs(tools, owner_repo, "open", "20", Some(head), cwd)?;
+    Ok(prs.remove(head))
 }
 
 fn list_branch_prs(
@@ -245,26 +281,31 @@ fn list_branch_prs(
     owner_repo: &str,
     state: &str,
     limit: &str,
+    head: Option<&str>,
     cwd: &Path,
-) -> Result<HashMap<String, BranchPr>, String> {
-    let listed = run(
-        &tools.gh,
-        &[
-            "pr",
-            "list",
-            "--repo",
-            owner_repo,
-            "--state",
-            state,
-            "--limit",
-            limit,
-            "--json",
-            "number,url,title,state,isDraft,headRefName,isCrossRepository",
-        ],
-        cwd,
-    )
-    .map_err(|error| error.0)?;
-    Ok(parse_branch_prs(&listed))
+) -> Result<(HashMap<String, BranchPr>, usize), String> {
+    let mut args = vec![
+        "pr",
+        "list",
+        "--repo",
+        owner_repo,
+        "--state",
+        state,
+        "--limit",
+        limit,
+        "--json",
+        "number,url,title,state,isDraft,headRefName,isCrossRepository",
+    ];
+    if let Some(head) = head {
+        args.push("--head");
+        args.push(head);
+    }
+    let listed = run(&tools.gh, &args, cwd).map_err(|error| error.0)?;
+    let raw_count = serde_json::from_str::<Value>(&listed)
+        .ok()
+        .and_then(|v| v.as_array().map(Vec::len))
+        .unwrap_or(0);
+    Ok((parse_branch_prs(&listed), raw_count))
 }
 
 /// Read the answer to the `gh pr list` of [`branch_prs`], newest first.
@@ -455,13 +496,24 @@ JSON
                 Default::default(),
             ),
         };
-        let prs = open_branch_prs_in(&tools, "acme/demo", &repo).unwrap();
-        assert_eq!(prs.len(), 1);
-        assert_eq!(prs["feat/bg"].number, 12);
-        assert_eq!(prs["feat/bg"].state, PrState::Draft);
-        assert!(!prs.contains_key("main"));
+        let open = open_branch_prs_in(&tools, "acme/demo", &repo).unwrap();
+        assert!(!open.truncated);
+        assert_eq!(open.owner_repo, "acme/demo");
+        assert_eq!(open.prs.len(), 1);
+        assert_eq!(open.prs["feat/bg"].number, 12);
+        assert_eq!(open.prs["feat/bg"].state, PrState::Draft);
+        assert!(!open.prs.contains_key("main"));
 
         let called = std::fs::read_to_string(&log).unwrap();
         assert!(called.contains("--repo acme/demo --state open"), "unexpected gh args: {called}");
+
+        // When the raw JSON page (including fork PRs) reaches the page limit,
+        // `truncated` is true so callers can fall back to `--head` per branch.
+        let truncated = open_branch_prs_in_with_limit(&tools, "acme/demo", &repo, 2).unwrap();
+        assert!(truncated.truncated);
+        let targeted = open_branch_pr_for_head(&tools, "acme/demo", "feat/bg", &repo).unwrap();
+        assert_eq!(targeted.unwrap().number, 12);
+        let called = std::fs::read_to_string(&log).unwrap();
+        assert!(called.contains("--head feat/bg"), "expected --head fallback in: {called}");
     }
 }

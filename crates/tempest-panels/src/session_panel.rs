@@ -119,11 +119,10 @@ impl EventEmitter<SessionPanelEvent> for SessionPanel {}
 
 /// How full a context window is, as a rounded whole-number percentage
 /// (halves rounded up).
-fn context_percent(context: &ContextUsage) -> u64 {
+fn context_percent(context: &ContextUsage) -> u128 {
     let window = u128::from(context.window_tokens.max(1));
     let used = u128::from(context.used_tokens);
-    let rounded = (used * 100 + window / 2) / window;
-    u64::try_from(rounded).unwrap_or(u64::MAX)
+    (used * 100 + window / 2) / window
 }
 
 /// A token count in few characters: `950`, `1.5k`, `42k`, `1.2M`.
@@ -1438,6 +1437,7 @@ mod tests {
         assert_eq!(context_percent(&usage(2, 3)), 67);
         assert_eq!(context_percent(&usage(200_000, 200_000)), 100);
         assert_eq!(context_percent(&usage(0, 0)), 0);
+        assert_eq!(context_percent(&usage(288_230_376_151_711_744, 1)), 28_823_037_615_171_174_400);
     }
 
     #[gpui_kit::test]

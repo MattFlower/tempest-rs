@@ -1,8 +1,12 @@
 //! Jujutsu: workspaces are jj workspaces.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+use super::diff_filter::{
+    LinguistAttrOverride, encode_nul_paths, parse_linguist_check_attr_z,
+    should_include_in_diff_stats,
+};
 use super::{
     BaseSpec, BranchHealth, BranchOption, DiffStats, ResolvedBase, Tool, VcsError, VcsProvider,
     WorktreeEntry, is_commit_id, max_timestamp, parse_diff_stat_summary, path_modified_ms,
@@ -29,6 +33,218 @@ fn io_error(action: &str, path: &Path, error: std::io::Error) -> VcsError {
 }
 
 impl JjProvider {
+    fn linguist_overrides(
+        &self,
+        workspace_path: &Path,
+        from_commit: &str,
+        paths: &[&str],
+    ) -> Option<HashMap<String, LinguistAttrOverride>> {
+        if paths.is_empty() {
+            return None;
+        }
+        let ws_git = workspace_path.join(".git");
+        let repo_git = self.repo_path.join(".git");
+        let store_git = self.repo_path.join(".jj").join("repo").join("store").join("git");
+        let external_git_dir = if ws_git.exists() {
+            None
+        } else if repo_git.exists() {
+            Some(repo_git)
+        } else if store_git.exists() {
+            Some(store_git)
+        } else {
+            return None;
+        };
+        let git = Tool::new("git", None, self.jj.resolver.clone());
+        let run_check_attr = |extra_args: &[&str], stdin: &[u8]| -> Option<Vec<u8>> {
+            let (code, stdout, _) = match &external_git_dir {
+                None => {
+                    let mut args = vec!["check-attr"];
+                    args.extend_from_slice(extra_args);
+                    args.extend_from_slice(&[
+                        "--stdin",
+                        "-z",
+                        "linguist-generated",
+                        "linguist-vendored",
+                    ]);
+                    git.output_raw_with_stdin(&args, workspace_path, stdin).ok()?
+                }
+                Some(git_dir_path) => {
+                    let git_dir = git_dir_path.to_str()?;
+                    let work_tree = workspace_path.to_str()?;
+                    let mut args =
+                        vec!["--git-dir", git_dir, "--work-tree", work_tree, "check-attr"];
+                    args.extend_from_slice(extra_args);
+                    args.extend_from_slice(&[
+                        "--stdin",
+                        "-z",
+                        "linguist-generated",
+                        "linguist-vendored",
+                    ]);
+                    git.output_raw_with_stdin(&args, workspace_path, stdin).ok()?
+                }
+            };
+            (code == 0).then_some(stdout)
+        };
+
+        let stdin = encode_nul_paths(paths.iter().copied());
+        let stdout = run_check_attr(&[], &stdin)?;
+        let mut map = parse_linguist_check_attr_z(&stdout);
+
+        let missing_unspecified: Vec<&str> = paths
+            .iter()
+            .copied()
+            .filter(|p| {
+                matches!(map.get(*p), None | Some(LinguistAttrOverride::Unspecified))
+                    && std::fs::symlink_metadata(workspace_path.join(p)).is_err()
+            })
+            .collect();
+        if !missing_unspecified.is_empty() {
+            let base_stdin = encode_nul_paths(missing_unspecified);
+            if let Some(base_out) = run_check_attr(&["--source", from_commit], &base_stdin) {
+                for (path, val) in parse_linguist_check_attr_z(&base_out) {
+                    map.entry(path).or_insert(val);
+                }
+            }
+        }
+        Some(map)
+    }
+
+    fn changed_paths_between(
+        &self,
+        workspace_path: &Path,
+        from_rev: &str,
+        to_rev: &str,
+        ignore_working_copy: bool,
+    ) -> Result<Vec<String>, VcsError> {
+        let mut args = Vec::with_capacity(9);
+        args.push("diff");
+        if ignore_working_copy {
+            args.push("--ignore-working-copy");
+        }
+        args.extend_from_slice(&[
+            "--color=never",
+            "--from",
+            from_rev,
+            "--to",
+            to_rev,
+            "-T",
+            super::jj_changes::CHANGED_FILES_TEMPLATE,
+        ]);
+        let out = self.jj.run(&args, workspace_path)?;
+        let mut files = BTreeSet::new();
+        for changed in super::jj_changes::parse_changed_files_template(&out) {
+            if !changed.path.is_empty() {
+                files.insert(changed.path);
+            }
+        }
+        Ok(files.into_iter().collect())
+    }
+
+    /// Snapshot the working copy once and pin both `from_rev` and `@` to exact
+    /// immutable commit IDs so path enumeration and `--stat` always inspect the
+    /// identical trees even if another `jj` process runs concurrently.
+    fn resolve_diff_endpoints(
+        &self,
+        workspace_path: &Path,
+        from_rev: &str,
+    ) -> Result<(String, String), VcsError> {
+        let revset = format!("@ | ({from_rev})");
+        let out = self.jj.run(
+            &[
+                "log",
+                "--no-graph",
+                "-r",
+                &revset,
+                "-T",
+                r#"if(self.current_working_copy(), "@:", "from:") ++ commit_id ++ "\n""#,
+            ],
+            workspace_path,
+        )?;
+        let mut at_id: Option<String> = None;
+        let mut from_id: Option<String> = None;
+        for line in out.lines() {
+            if let Some(id) = line.strip_prefix("@:").map(str::trim).filter(|s| is_commit_id(s)) {
+                at_id = Some(id.to_owned());
+            } else if let Some(id) =
+                line.strip_prefix("from:").map(str::trim).filter(|s| is_commit_id(s))
+                && from_id.is_none()
+            {
+                from_id = Some(id.to_owned());
+            }
+        }
+        let to_commit =
+            at_id.ok_or_else(|| VcsError::new("Could not resolve working-copy commit `@`"))?;
+        // When `from_rev` resolves to `@` itself (e.g. `@` is on trunk), the
+        // union `@ | (from_rev)` emits only the `@:` line.
+        let from_commit = from_id.unwrap_or_else(|| to_commit.clone());
+        Ok((from_commit, to_commit))
+    }
+
+    /// Compute filtered [`DiffStats`] from `from_rev` to `@`, excluding package
+    /// directories, compilation outputs, lockfiles, and (when colocated with
+    /// Git) `.gitattributes` `linguist-generated` / `linguist-vendored` paths.
+    fn diff_stats_rev(&self, workspace_path: &Path, from_rev: &str) -> Result<DiffStats, VcsError> {
+        let (from_commit, to_commit) = self.resolve_diff_endpoints(workspace_path, from_rev)?;
+        if from_commit == to_commit {
+            return Ok(DiffStats::default());
+        }
+        let all_paths =
+            self.changed_paths_between(workspace_path, &from_commit, &to_commit, true)?;
+        if all_paths.is_empty() {
+            return Ok(DiffStats::default());
+        }
+        let all_refs: Vec<&str> = all_paths.iter().map(String::as_str).collect();
+        let overrides = self.linguist_overrides(workspace_path, &from_commit, &all_refs);
+        let kept: Vec<&str> = all_paths
+            .iter()
+            .map(String::as_str)
+            .filter(|path| should_include_in_diff_stats(path, overrides.as_ref()))
+            .collect();
+        if kept.is_empty() {
+            return Ok(DiffStats::default());
+        }
+        if kept.len() == all_paths.len() {
+            return self
+                .jj
+                .run(
+                    &[
+                        "diff",
+                        "--ignore-working-copy",
+                        "--stat",
+                        "--from",
+                        &from_commit,
+                        "--to",
+                        &to_commit,
+                    ],
+                    workspace_path,
+                )
+                .map(|output| parse_diff_stat_summary(&output));
+        }
+
+        let mut total = DiffStats::default();
+        for chunk in kept.chunks(200) {
+            let exact: Vec<String> =
+                chunk.iter().map(|path| super::jj_changes::exact_file(path)).collect();
+            let mut args: Vec<&str> = vec![
+                "diff",
+                "--ignore-working-copy",
+                "--stat",
+                "--from",
+                &from_commit,
+                "--to",
+                &to_commit,
+                "--",
+            ];
+            args.extend(exact.iter().map(String::as_str));
+            let out = self.jj.run(&args, workspace_path)?;
+            let part = parse_diff_stat_summary(&out);
+            total.additions = total.additions.saturating_add(part.additions);
+            total.deletions = total.deletions.saturating_add(part.deletions);
+            total.files_changed = total.files_changed.saturating_add(part.files_changed);
+        }
+        Ok(total)
+    }
+
     /// Whether a directory is a workspace of this repository: a jj
     /// workspace's `.jj/repo` is a file naming the repository's store.
     fn is_own_workspace(&self, path: &Path) -> bool {
@@ -213,9 +429,7 @@ impl VcsProvider for JjProvider {
         if !is_commit_id(base_commit) {
             return Err(VcsError::new(format!("Invalid base commit: {base_commit}")));
         }
-        self.jj
-            .run(&["diff", "--stat", "--from", base_commit, "--to", "@"], workspace_path)
-            .map(|output| parse_diff_stat_summary(&output))
+        self.diff_stats_rev(workspace_path, base_commit)
     }
 
     fn changed_files_from(
@@ -226,26 +440,7 @@ impl VcsProvider for JjProvider {
         if !is_commit_id(base_commit) {
             return Err(VcsError::new(format!("Invalid base commit: {base_commit}")));
         }
-        let out = self.jj.run(
-            &[
-                "diff",
-                "--color=never",
-                "--from",
-                base_commit,
-                "--to",
-                "@",
-                "-T",
-                super::jj_changes::CHANGED_FILES_TEMPLATE,
-            ],
-            workspace_path,
-        )?;
-        let mut files = std::collections::BTreeSet::new();
-        for changed in super::jj_changes::parse_changed_files_template(&out) {
-            if !changed.path.is_empty() {
-                files.insert(changed.path);
-            }
-        }
-        Ok(files.into_iter().collect())
+        self.changed_paths_between(workspace_path, base_commit, "@", false)
     }
 
     fn has_uncommitted_changes(&self, workspace_path: &Path) -> Result<bool, VcsError> {
@@ -468,9 +663,10 @@ impl VcsProvider for JjProvider {
     }
 
     fn diff_stats(&self, workspace_path: &Path) -> Result<DiffStats, VcsError> {
-        self.jj
-            .run(&["diff", "--stat", "--from", "roots(trunk()..@)-"], workspace_path)
-            .map(|output| parse_diff_stat_summary(&output))
+        self.diff_stats_rev(
+            workspace_path,
+            r#"latest(heads(::@ & ::coalesce(trunk() ~ root(), bookmarks(exact:"main"), bookmarks(exact:"master"), bookmarks(exact:"trunk"), root())))"#,
+        )
     }
 
     fn branch_health(&self, workspace_path: &Path) -> Option<BranchHealth> {
@@ -883,5 +1079,121 @@ mod tests {
         // Dirty-confirmed archive removes it.
         jj.archive_worktree_checked("fan-1", &ws1, true).unwrap();
         assert!(!ws1.exists());
+    }
+
+    #[test]
+    fn jj_diff_stats_handles_on_trunk_merged_trunk_and_excludes_packages_build_and_lockfiles() {
+        if !has("jj") {
+            eprintln!("skipped: jj is not installed");
+            return;
+        }
+        let (_guard, root) = scratch();
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        sh(
+            &repo,
+            "jj --quiet git init --colocate && printf 'gen.ts linguist-generated\\n' > .gitattributes && echo base > base.txt && jj --quiet describe -m initial && jj --quiet bookmark create main -r @",
+        );
+        let jj = JjProvider::new(&repo, tool("jj"));
+
+        // When `@` IS `trunk()`, `diff_stats` succeeds with 0 changes instead of failing
+        // on an empty `roots(trunk()..@)-` revset.
+        assert_eq!(jj.diff_stats(&repo).unwrap(), DiffStats::default());
+
+        let m1 = tool("jj")
+            .run(&["log", "-r", "main", "--no-graph", "-T", "commit_id"], &repo)
+            .unwrap()
+            .trim()
+            .to_owned();
+
+        // Create a feature workspace from `m1` with real code + auto-snapshotted noise.
+        let workspaces = root.join("workspaces");
+        std::fs::create_dir_all(&workspaces).unwrap();
+        let feat = workspaces.join("feat");
+        jj.create_worktree_at("feat", &feat, "feat-bm", &m1).unwrap();
+
+        let huge = "x\n".repeat(4_000);
+        std::fs::create_dir_all(feat.join("node_modules/pkg")).unwrap();
+        std::fs::write(feat.join("node_modules/pkg/index.js"), &huge).unwrap();
+        std::fs::create_dir_all(feat.join("dist")).unwrap();
+        std::fs::write(feat.join("dist/bundle.js"), &huge).unwrap();
+        std::fs::write(feat.join("package-lock.json"), &huge).unwrap();
+        std::fs::write(feat.join("gen.ts"), &huge).unwrap();
+        std::fs::write(feat.join("build.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(feat.join("src.rs"), "pub fn f() {}\npub fn g() {}\n").unwrap();
+
+        assert_eq!(
+            jj.diff_stats(&feat).unwrap(),
+            DiffStats { additions: 3, deletions: 0, files_changed: 2 }
+        );
+        assert_eq!(
+            jj.diff_stats_from(&feat, &m1).unwrap(),
+            DiffStats { additions: 3, deletions: 0, files_changed: 2 }
+        );
+        assert!(
+            jj.changed_files_from(&feat, &m1).unwrap().contains(&"package-lock.json".to_owned())
+        );
+
+        // When a custom `trunk()` is configured (`release`), a secondary local
+        // bookmark named `main` on `@` must NOT shadow `trunk()` and zero out stats.
+        sh(&repo, &format!("jj --quiet bookmark create release -r {m1}"));
+        sh(&feat, "jj --quiet bookmark set main -r @");
+        let custom_out = tool("jj")
+            .run(
+                &[
+                    "--config",
+                    r#"revset-aliases."trunk()"="release""#,
+                    "log",
+                    "-r",
+                    r#"latest(heads(::@ & ::coalesce(trunk() ~ root(), bookmarks(exact:"main"), bookmarks(exact:"master"), bookmarks(exact:"trunk"), root())))"#,
+                    "--no-graph",
+                    "-T",
+                    "commit_id",
+                ],
+                &feat,
+            )
+            .unwrap();
+        assert_eq!(custom_out.trim(), m1);
+        sh(&feat, &format!("jj --quiet bookmark set --allow-backwards main -r {m1}"));
+
+        // Advance `main` with 2,000 lines, then merge `main` into `feat`: the 2,000
+        // trunk lines must NOT be counted in `feat`'s diff stats!
+        sh(&repo, &format!("jj --quiet new {m1} -m 'trunk advance'"));
+        std::fs::write(repo.join("trunk_only.txt"), "t\n".repeat(2_000)).unwrap();
+        sh(&repo, "jj --quiet bookmark set main -r @");
+        let f_commit = tool("jj")
+            .run(&["log", "-r", "@", "--no-graph", "-T", "commit_id"], &feat)
+            .unwrap()
+            .trim()
+            .to_owned();
+        sh(&feat, &format!("jj --quiet new {f_commit} main -m 'merge main'"));
+        std::fs::write(feat.join("src.rs"), "pub fn f() {}\npub fn g() {}\npub fn h() {}\n")
+            .unwrap();
+        assert_eq!(
+            jj.diff_stats(&feat).unwrap(),
+            DiffStats { additions: 4, deletions: 0, files_changed: 2 }
+        );
+
+        // Non-colocated `jj git init --no-colocate` repositories still honor
+        // `.gitattributes` (including retired generated files whose rule was
+        // removed in `@`) via `.jj/repo/store/git`.
+        let non_coloc = root.join("non-coloc");
+        std::fs::create_dir_all(&non_coloc).unwrap();
+        sh(
+            &non_coloc,
+            "jj --quiet git init --no-colocate && printf 'gen.ts linguist-generated\\nretired.ts linguist-generated\\n' > .gitattributes && yes x | head -n 500 > retired.ts && jj --quiet describe -m base && jj --quiet bookmark create main -r @ && jj --quiet new",
+        );
+        assert!(!non_coloc.join(".git").exists(), "expected non-colocated jj repo");
+        std::fs::remove_file(non_coloc.join("retired.ts")).unwrap();
+        std::fs::write(non_coloc.join(".gitattributes"), "gen.ts linguist-generated\n").unwrap();
+        std::fs::write(non_coloc.join("gen.ts"), "g\n".repeat(1_000)).unwrap();
+        std::fs::write(non_coloc.join("real.rs"), "pub fn ok() {}\n").unwrap();
+        let jj_nc = JjProvider::new(&non_coloc, tool("jj"));
+        // Only `.gitattributes` (-1 line) and `real.rs` (+1 line) count; both
+        // `gen.ts` (+1,000) and deleted `retired.ts` (-500) are excluded!
+        assert_eq!(
+            jj_nc.diff_stats(&non_coloc).unwrap(),
+            DiffStats { additions: 1, deletions: 1, files_changed: 2 }
+        );
     }
 }

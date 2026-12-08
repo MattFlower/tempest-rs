@@ -17,7 +17,7 @@ use std::time::Instant;
 
 use futures::StreamExt as _;
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, App, Context, SharedString, Task, Window, div, px};
+use gpui_kit::{AnyElement, App, Context, ScrollHandle, SharedString, Task, Window, div, px};
 use tempest_core::config::{PathResolver, Paths};
 use tempest_core::diff::{Row, RowKind};
 use tempest_core::pr::blast_radius::{self, PrBlastRadius};
@@ -35,10 +35,10 @@ use tempest_core::secrets::{MacKeychain, SecretStore};
 use tempest_core::time::now_ms;
 use tempest_core::types::PaneTabKind;
 
-use super::{InlineComposer, Page, PrReviewEvent, PrReviewView, PreparedDiff};
+use super::{InlineComposer, Page, PrRef, PrReviewEvent, PrReviewView, PreparedDiff};
 use crate::pr_review_guide::{
-    self as guide_ui, BriefCallbacks, BriefDepth, InlineDiagram, NoteCallbacks, PostPassCallbacks,
-    PostPassTab, QuizProgress,
+    self as guide_ui, BriefCallbacks, BriefDepth, DiagramViewState, DiagramZoom, InlineDiagram,
+    NoteCallbacks, PostPassCallbacks, PostPassTab, QuizProgress,
 };
 use crate::pr_review_panels::{self as panels, AskCallbacks, AskStatus, AskTarget, BlastCallbacks};
 use tempest_ui::mermaid_render;
@@ -57,6 +57,29 @@ pub(super) enum SidebarMode {
 /// A note with the id its card is drawn under.
 pub(super) type PlacedNote = (String, AnchoredNote);
 
+/// Case-insensitive key for per-PR background workbench state, matching the
+/// on-disk guide cache.
+type PrKey = (String, String, u64);
+
+fn pr_key(pr: &PrRef) -> PrKey {
+    (pr.0.to_ascii_lowercase(), pr.1.to_ascii_lowercase(), pr.2)
+}
+
+/// An in-flight user-initiated guide build for one pull request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct GuideBuild {
+    pub id: u64,
+    pub agent: ReviewAgentKind,
+    /// Human-readable live status while a guide build is in flight.
+    pub progress: Option<String>,
+    /// True during a fresh build until the orientation brief pass finishes, so
+    /// Summary does not render a placeholder orientation if chapters arrive first.
+    pub brief_building: bool,
+    /// True during a fresh build while the post-pass (critique & quiz) is still
+    /// finishing in the background.
+    pub post_pass_building: bool,
+}
+
 /// The workbench's state for the pull request that is chosen. `reset`
 /// puts it back as it is for a pull request seen for the first time.
 pub(super) struct Workbench {
@@ -68,16 +91,18 @@ pub(super) struct Workbench {
     /// Bumped whenever the guide or whether notes show changes, so the
     /// diff list's cached layout places notes again.
     pub notes_gen: u64,
-    pub building_guide: bool,
-    /// Human-readable live status while a guide build is in flight.
-    pub guide_progress: Option<String>,
-    /// True during a fresh build until the orientation brief pass finishes, so
-    /// Summary does not render a placeholder orientation if chapters arrive first.
-    pub brief_building: bool,
-    /// True during a fresh build while the post-pass (critique & quiz) is still
-    /// finishing in the background.
-    pub post_pass_building: bool,
+    /// In-flight user-initiated guide builds, keyed by pull request so
+    /// switching to another review lets them finish in the background.
+    pub building_guides: HashMap<PrKey, GuideBuild>,
+    pub next_guide_build_id: u64,
+    /// Failure from a background guide build for a pull request that had no
+    /// prior guide, shown if the reviewer returns to it.
+    pub guide_errors: HashMap<PrKey, String>,
+    /// Counts PR switches so stale cached-guide disk loads are ignored.
     pub guide_request: u64,
+    #[cfg(test)]
+    pub guide_build_gates:
+        HashMap<PrKey, std::collections::VecDeque<futures::channel::oneshot::Receiver<()>>>,
     /// The raw unified diff the shown diff was parsed from.
     pub diff_text: Arc<str>,
     pub brief_depth: BriefDepth,
@@ -118,6 +143,8 @@ pub(super) struct Workbench {
     /// `(hash(mermaid), is_light)` key for the current `diagram_render`.
     pub diagram_key: Option<(u64, bool)>,
     pub diagram_expanded: bool,
+    pub diagram_zoom: DiagramZoom,
+    pub diagram_scroll: ScrollHandle,
     pub diagram_request: u64,
     pub diagram_task: Option<Task<()>>,
     /// Background pre-build state (survives switching between PRs).
@@ -135,11 +162,12 @@ impl Default for Workbench {
             guide_agent: None,
             guide: None,
             notes_gen: 0,
-            building_guide: false,
-            guide_progress: None,
-            brief_building: false,
-            post_pass_building: false,
+            building_guides: HashMap::new(),
+            next_guide_build_id: 0,
+            guide_errors: HashMap::new(),
             guide_request: 0,
+            #[cfg(test)]
+            guide_build_gates: HashMap::new(),
             diff_text: Arc::from(""),
             brief_depth: BriefDepth::Standard,
             sidebar_mode: SidebarMode::AllFiles,
@@ -167,6 +195,8 @@ impl Default for Workbench {
             diagram_render: InlineDiagram::Loading,
             diagram_key: None,
             diagram_expanded: false,
+            diagram_zoom: DiagramZoom::default(),
+            diagram_scroll: ScrollHandle::new(),
             diagram_request: 0,
             diagram_task: None,
             prebuild_running: false,
@@ -186,7 +216,12 @@ impl Workbench {
             agents_resolved: self.agents_resolved,
             guide_agent: self.guide_agent,
             notes_gen: self.notes_gen + 1,
+            building_guides: std::mem::take(&mut self.building_guides),
+            next_guide_build_id: self.next_guide_build_id,
+            guide_errors: std::mem::take(&mut self.guide_errors),
             guide_request: self.guide_request + 1,
+            #[cfg(test)]
+            guide_build_gates: std::mem::take(&mut self.guide_build_gates),
             ask_request: self.ask_request + 1,
             blast_request: self.blast_request + 1,
             diagram_request: self.diagram_request + 1,
@@ -206,6 +241,72 @@ impl Workbench {
             Some(Ok(guide)) => Some(guide),
             _ => None,
         }
+    }
+
+    pub fn guide_build(&self, pr: &PrRef) -> Option<GuideBuild> {
+        self.building_guides.get(&pr_key(pr)).cloned()
+    }
+
+    pub fn is_building_guide(&self, pr: &PrRef) -> bool {
+        self.building_guides.contains_key(&pr_key(pr))
+    }
+
+    pub fn start_guide_build(
+        &mut self,
+        pr: &PrRef,
+        agent: ReviewAgentKind,
+        progress: Option<String>,
+        brief_building: bool,
+        post_pass_building: bool,
+    ) -> GuideBuild {
+        self.next_guide_build_id += 1;
+        let build = GuideBuild {
+            id: self.next_guide_build_id,
+            agent,
+            progress,
+            brief_building,
+            post_pass_building,
+        };
+        let key = pr_key(pr);
+        self.building_guides.insert(key.clone(), build.clone());
+        self.guide_errors.remove(&key);
+        if matches!(self.guide, Some(Err(_))) {
+            self.guide = None;
+        }
+        build
+    }
+
+    pub fn guide_error(&self, pr: &PrRef) -> Option<&str> {
+        self.guide_errors.get(&pr_key(pr)).map(String::as_str)
+    }
+
+    pub fn clear_guide_error(&mut self, pr: &PrRef) {
+        self.guide_errors.remove(&pr_key(pr));
+    }
+
+    pub fn mark_guide_ready(&mut self, pr: &PrRef) {
+        self.prebuild_ready.insert(pr_key(pr));
+    }
+
+    pub fn is_guide_ready(&self, pr: &PrRef) -> bool {
+        self.prebuild_ready.contains(&pr_key(pr))
+    }
+
+    #[cfg(test)]
+    pub fn push_guide_build_gate(
+        &mut self,
+        pr: &PrRef,
+        gate: futures::channel::oneshot::Receiver<()>,
+    ) {
+        self.guide_build_gates.entry(pr_key(pr)).or_default().push_back(gate);
+    }
+
+    #[cfg(test)]
+    fn take_guide_build_gate(
+        &mut self,
+        pr: &PrRef,
+    ) -> Option<futures::channel::oneshot::Receiver<()>> {
+        self.guide_build_gates.get_mut(&pr_key(pr)).and_then(|q| q.pop_front())
     }
 
     /// The agents to choose between: those installed, or all of them
@@ -458,10 +559,11 @@ impl PrReviewView {
         {
             self.workbench.selected_chapter = first_chapter;
         }
-        if !self.workbench.building_guide
-            && let Some(selected) = self.selected.clone()
-        {
-            self.workbench.prebuild_ready.insert(selected);
+        if let Some(selected) = self.selected.clone() {
+            self.workbench.clear_guide_error(&selected);
+            if !self.workbench.is_building_guide(&selected) {
+                self.workbench.mark_guide_ready(&selected);
+            }
         }
         self.thread_cache = None;
         self.remeasure_diff_all();
@@ -469,10 +571,148 @@ impl PrReviewView {
         cx.notify();
     }
 
+    pub(super) fn active_guide_build(&self) -> Option<GuideBuild> {
+        self.selected.as_ref().and_then(|pr| self.workbench.guide_build(pr))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_guide_build(
+        &mut self,
+        target: PrRef,
+        build_id: u64,
+        agent: ReviewAgentKind,
+        build_started: Instant,
+        incremental: bool,
+        had_guide: bool,
+        chapters_opened: bool,
+        built: Result<ReviewGuideV1, String>,
+        cx: &mut Context<Self>,
+    ) {
+        let key = pr_key(&target);
+        if self.workbench.building_guides.get(&key).is_some_and(|b| b.id == build_id) {
+            self.workbench.building_guides.remove(&key);
+        } else {
+            return;
+        }
+
+        let pr_slug = format!("{}/{}#{}", target.0, target.1, target.2);
+        let is_selected = self.selected.as_ref().is_some_and(|sel| pr_key(sel) == key);
+
+        match built {
+            Ok(guide) => {
+                self.workbench.guide_errors.remove(&key);
+                self.workbench.mark_guide_ready(&target);
+                self.record_telemetry(
+                    ReviewTelemetryEvent::GuideBuilt {
+                        pr: pr_slug.clone(),
+                        head_oid: guide.head_oid.clone(),
+                        agent: guide.agent_used.clone(),
+                        chapters: guide.chapters.len(),
+                        grounded: guide.verification.grounded_claims,
+                        ungrounded: guide.verification.ungrounded_claims,
+                        duration_ms: Some(build_started.elapsed().as_millis() as u64),
+                        incremental: incremental || guide.interdiff_update.is_some(),
+                        unplaced_hunks: guide.verification.unplaced_hunks_added,
+                        rejected_quotes: guide.verification.rejected_quotes,
+                        unexplained_files: guide.intent_map.unexplained_files.len(),
+                        has_diagram: guide.diagram.is_some(),
+                        critique_count: guide.post_pass.critique.len(),
+                        quiz_count: guide.post_pass.quiz.len(),
+                        ts_ms: now_ms(),
+                    },
+                    cx,
+                );
+                if is_selected {
+                    let current_head = self.current_head_oid();
+                    let matches_current_head =
+                        !current_head.is_empty() && guide.head_oid == current_head;
+                    let already_has_current_guide = !current_head.is_empty()
+                        && self
+                            .workbench
+                            .loaded_guide()
+                            .is_some_and(|shown| shown.head_oid == current_head);
+                    if !already_has_current_guide || matches_current_head {
+                        let enter_guided = matches_current_head
+                            && (!chapters_opened || self.workbench.loaded_guide().is_none());
+                        if !incremental && enter_guided && self.composer.is_none() {
+                            self.workbench.selected_chapter = None;
+                        }
+                        self.set_guide(guide, enter_guided, cx);
+                        if matches_current_head {
+                            if self.composer.is_some() {
+                                if let Some(path) = self.current_diff_file_path() {
+                                    self.sync_chapter_to_file(&path);
+                                }
+                            } else if !incremental && enter_guided {
+                                self.open_first_chapter_file(cx);
+                            }
+                        }
+                        let msg = if incremental {
+                            "Guide updated for new commits"
+                        } else {
+                            "Guide built"
+                        };
+                        self.show_toast(msg, false, cx);
+                    }
+                } else {
+                    let msg = if incremental {
+                        format!("Guide updated for {pr_slug}")
+                    } else {
+                        format!("Guide built for {pr_slug}")
+                    };
+                    self.show_toast(msg, false, cx);
+                }
+            }
+            Err(error) => {
+                self.record_telemetry(
+                    ReviewTelemetryEvent::GuideFailed {
+                        pr: pr_slug.clone(),
+                        agent: agent.display_name().to_owned(),
+                        duration_ms: build_started.elapsed().as_millis() as u64,
+                        error_kind: review_stats::classify_error(&error),
+                        ts_ms: now_ms(),
+                    },
+                    cx,
+                );
+                if is_selected {
+                    if had_guide && self.workbench.loaded_guide().is_some() {
+                        self.show_toast(error, true, cx);
+                    } else {
+                        self.workbench.guide_errors.insert(key, error.clone());
+                        if self.page != Page::Summary {
+                            self.show_toast(
+                                format!("The guide could not be built: {error}"),
+                                true,
+                                cx,
+                            );
+                        }
+                        self.workbench.guide = Some(Err(error));
+                        self.workbench.notes_gen += 1;
+                        self.workbench.selected_chapter = None;
+                        self.workbench.sidebar_mode = SidebarMode::AllFiles;
+                        self.workbench.sidebar_settled = false;
+                        self.thread_cache = None;
+                        self.remeasure_diff_all();
+                        self.sync_diagram_render(cx);
+                    }
+                } else {
+                    if !had_guide {
+                        self.workbench.guide_errors.insert(key, error.clone());
+                    }
+                    self.show_toast(format!("Guide for {pr_slug} failed: {error}"), true, cx);
+                }
+            }
+        }
+        cx.notify();
+    }
+
     /// Incrementally update a stale guide for only the files that changed since
     /// the previous guide's commit, preserving untouched chapters.
     pub(super) fn update_guide_interdiff(&mut self, cx: &mut Context<Self>) {
-        if self.workbench.building_guide {
+        let Some(target) = self.selected.clone() else {
+            return;
+        };
+        if self.workbench.is_building_guide(&target) {
             return;
         }
         let Some(previous) = self.workbench.loaded_guide().map(|g| (**g).clone()) else {
@@ -512,14 +752,13 @@ impl PrReviewView {
         };
         let agent = self.workbench.agent();
         let build_started = Instant::now();
-        self.workbench.building_guide = true;
-        self.workbench.guide_progress =
-            Some(format!("{} is updating the guide for new commits…", agent.display_name()));
-        self.workbench.brief_building = false;
-        self.workbench.post_pass_building = false;
-        self.workbench.guide_request += 1;
-        let request = self.workbench.guide_request;
-        let wanted = self.selected.clone();
+        let build = self.workbench.start_guide_build(
+            &target,
+            agent,
+            Some(format!("{} is updating the guide for new commits…", agent.display_name())),
+            false,
+            false,
+        );
         let existing_blast = if shown.is_some()
             && self.workbench.blast_radius_head.as_deref() == Some(detail.head_ref_oid.as_str())
         {
@@ -527,9 +766,15 @@ impl PrReviewView {
         } else {
             None
         };
+        #[cfg(test)]
+        let gate = self.workbench.take_guide_build_gate(&target);
         let (tools, config, runner, cwd) =
             (self.tools.clone(), self.config.clone(), self.agent_runner.clone(), self.agent_cwd());
         cx.spawn(async move |this, cx| {
+            #[cfg(test)]
+            if let Some(gate) = gate {
+                let _ = gate.await;
+            }
             let built = cx
                 .background_executor()
                 .spawn(async move {
@@ -577,56 +822,17 @@ impl PrReviewView {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if this.workbench.guide_request != request || this.selected != wanted {
-                    return;
-                }
-                this.workbench.building_guide = false;
-                this.workbench.guide_progress = None;
-                this.workbench.post_pass_building = false;
-                match built {
-                    Ok(guide) => {
-                        if let Some(pr) = this.current_pr_slug() {
-                            this.record_telemetry(
-                                ReviewTelemetryEvent::GuideBuilt {
-                                    pr,
-                                    head_oid: guide.head_oid.clone(),
-                                    agent: guide.agent_used.clone(),
-                                    chapters: guide.chapters.len(),
-                                    grounded: guide.verification.grounded_claims,
-                                    ungrounded: guide.verification.ungrounded_claims,
-                                    duration_ms: Some(build_started.elapsed().as_millis() as u64),
-                                    incremental: true,
-                                    unplaced_hunks: guide.verification.unplaced_hunks_added,
-                                    rejected_quotes: guide.verification.rejected_quotes,
-                                    unexplained_files: guide.intent_map.unexplained_files.len(),
-                                    has_diagram: guide.diagram.is_some(),
-                                    critique_count: guide.post_pass.critique.len(),
-                                    quiz_count: guide.post_pass.quiz.len(),
-                                    ts_ms: now_ms(),
-                                },
-                                cx,
-                            );
-                        }
-                        this.set_guide(guide, true, cx);
-                        this.show_toast("Guide updated for new commits", false, cx);
-                    }
-                    Err(error) => {
-                        if let Some(pr) = this.current_pr_slug() {
-                            this.record_telemetry(
-                                ReviewTelemetryEvent::GuideFailed {
-                                    pr,
-                                    agent: agent.display_name().to_owned(),
-                                    duration_ms: build_started.elapsed().as_millis() as u64,
-                                    error_kind: review_stats::classify_error(&error),
-                                    ts_ms: now_ms(),
-                                },
-                                cx,
-                            );
-                        }
-                        this.show_toast(error, true, cx);
-                    }
-                }
-                cx.notify();
+                this.finish_guide_build(
+                    target,
+                    build.id,
+                    agent,
+                    build_started,
+                    true,
+                    true,
+                    false,
+                    built,
+                    cx,
+                );
             });
         })
         .detach();
@@ -648,7 +854,8 @@ impl PrReviewView {
             .filter(|pr| !pr.is_draft)
             .map(|pr| (pr.owner.clone(), pr.repo.clone(), pr.number))
             .filter(|key| {
-                !self.workbench.prebuild_ready.contains(key)
+                !self.workbench.is_guide_ready(key)
+                    && !self.workbench.is_building_guide(key)
                     && self.triage.get(key).is_none_or(|triage| triage.is_ready_for_review())
             })
             .take(3)
@@ -672,7 +879,8 @@ impl PrReviewView {
         cx.spawn(async move |this, cx| {
             for (idx, (owner, repo, number)) in candidates.into_iter().enumerate() {
                 // `None` stops; `Some(true)` skips one whose repository was
-                // ignored since the candidates were chosen.
+                // ignored or whose guide is already being built by hand.
+                let key = (owner.clone(), repo.clone(), number);
                 let step = this
                     .update(cx, |this, cx| {
                         if this.workbench.prebuild_gen != gen_id
@@ -682,7 +890,10 @@ impl PrReviewView {
                         }
                         this.workbench.prebuild_progress = Some((idx + 1, total));
                         cx.notify();
-                        Some(this.list_scope().is_ignored(&owner, &repo))
+                        Some(
+                            this.list_scope().is_ignored(&owner, &repo)
+                                || this.workbench.is_building_guide(&key),
+                        )
                     })
                     .ok()
                     .flatten();
@@ -699,7 +910,6 @@ impl PrReviewView {
                     paths.clone(),
                     fallback_cwd.clone(),
                 );
-                let key = (owner.clone(), repo.clone(), number);
                 let built = cx
                     .background_executor()
                     .spawn(async move {
@@ -779,7 +989,7 @@ impl PrReviewView {
                     .await;
                 if let Some(guide) = built {
                     let _ = this.update(cx, |this, cx| {
-                        this.workbench.prebuild_ready.insert(key.clone());
+                        this.workbench.mark_guide_ready(&key);
                         if this.selected.as_ref() == Some(&key)
                             && this.workbench.loaded_guide().is_none()
                         {
@@ -813,6 +1023,9 @@ impl PrReviewView {
             self.workbench.diagram_key = None;
             self.workbench.diagram_task = None;
             self.workbench.diagram_render = InlineDiagram::Loading;
+            self.workbench.diagram_zoom = DiagramZoom::default();
+            self.workbench.diagram_expanded = false;
+            self.workbench.diagram_scroll = ScrollHandle::new();
             return;
         };
         let is_light = theme::is_light();
@@ -822,7 +1035,13 @@ impl PrReviewView {
         if self.workbench.diagram_key == Some(key) {
             return;
         }
+        let mermaid_changed = self.workbench.diagram_key.is_some_and(|(h, _)| h != key.0);
         self.workbench.diagram_key = Some(key);
+        if mermaid_changed {
+            self.workbench.diagram_zoom = DiagramZoom::default();
+            self.workbench.diagram_expanded = false;
+            self.workbench.diagram_scroll = ScrollHandle::new();
+        }
         self.workbench.diagram_render = InlineDiagram::Loading;
         self.workbench.diagram_request += 1;
         let request = self.workbench.diagram_request;
@@ -884,7 +1103,10 @@ impl PrReviewView {
 
     /// Build (or rebuild) the guide with the chosen agent.
     pub(super) fn build_guide(&mut self, cx: &mut Context<Self>) {
-        if self.workbench.building_guide {
+        let Some(target) = self.selected.clone() else {
+            return;
+        };
+        if self.workbench.is_building_guide(&target) {
             return;
         }
         let Some(Ok(detail)) = &self.detail else {
@@ -908,22 +1130,24 @@ impl PrReviewView {
             _ => None,
         };
         let agent = self.workbench.agent();
+        let had_guide = self.workbench.loaded_guide().is_some();
         let build_started = Instant::now();
-        let previous_guide = self.workbench.loaded_guide().cloned();
-        let rebuilding = previous_guide.is_some();
-        self.workbench.building_guide = true;
-        self.workbench.guide_progress = Some(if shown.is_some() {
+        let initial_progress = Some(if shown.is_some() {
             format!("{} is preparing the pull request context…", agent.display_name())
         } else {
             "Fetching pull request diff and commits…".to_owned()
         });
         // On a rebuild we keep the previous complete guide visible until the new
         // build finishes, so neither Brief nor Post-Pass is replaced by a placeholder.
-        self.workbench.brief_building = !rebuilding;
-        self.workbench.post_pass_building = !rebuilding;
-        self.workbench.guide_request += 1;
-        let request = self.workbench.guide_request;
-        let wanted = self.selected.clone();
+        let build = self.workbench.start_guide_build(
+            &target,
+            agent,
+            initial_progress,
+            !had_guide,
+            !had_guide,
+        );
+        #[cfg(test)]
+        let gate = self.workbench.take_guide_build_gate(&target);
         let existing_blast = if shown.is_some()
             && self.workbench.blast_radius_head.as_deref() == Some(detail.head_ref_oid.as_str())
         {
@@ -936,113 +1160,114 @@ impl PrReviewView {
             self.local_worktree_path().map(PathBuf::from).or_else(|| self.local_repo_path());
         let (tools, config, runner, cwd) =
             (self.tools.clone(), self.config.clone(), self.agent_runner.clone(), self.agent_cwd());
-        let (tx, mut rx) = futures::channel::mpsc::unbounded::<GuideBuildMessage>();
-        let bg = cx.background_executor().spawn(async move {
-            let result = (|| -> Result<ReviewGuideV1, String> {
-                let (owner, repo, number) =
-                    (detail.owner.clone(), detail.repo.clone(), detail.number);
-                let (diff_text, files, digests, signals, commit_messages, computed_blast) =
-                    match shown {
-                        Some((diff_text, files, digests, signals)) => {
-                            let head_oid = detail.head_ref_oid.as_str();
-                            let (commits, blast) = std::thread::scope(|scope| {
-                                let commits_t = scope.spawn(|| {
-                                    review::fetch_commit_messages(&tools, &owner, &repo, number)
+        cx.spawn(async move |this, cx| {
+            #[cfg(test)]
+            if let Some(gate) = gate {
+                let _ = gate.await;
+            }
+            let (tx, mut rx) = futures::channel::mpsc::unbounded::<GuideBuildMessage>();
+            let bg = cx.background_executor().spawn(async move {
+                let result = (|| -> Result<ReviewGuideV1, String> {
+                    let (owner, repo, number) =
+                        (detail.owner.clone(), detail.repo.clone(), detail.number);
+                    let (diff_text, files, digests, signals, commit_messages, computed_blast) =
+                        match shown {
+                            Some((diff_text, files, digests, signals)) => {
+                                let head_oid = detail.head_ref_oid.as_str();
+                                let (commits, blast) = std::thread::scope(|scope| {
+                                    let commits_t = scope.spawn(|| {
+                                        review::fetch_commit_messages(&tools, &owner, &repo, number)
+                                    });
+                                    let blast_t = scope.spawn(|| {
+                                        if existing_blast.is_some() || blast_already_loading {
+                                            return None;
+                                        }
+                                        blast_scan_path.as_deref().map(|scan_path| {
+                                            blast_radius::compute_text_blast_radius_at_commit(
+                                                &tools, scan_path, head_oid, &files, &signals,
+                                            )
+                                        })
+                                    });
+                                    (
+                                        commits_t.join().unwrap_or_default(),
+                                        blast_t.join().ok().flatten(),
+                                    )
                                 });
-                                let blast_t = scope.spawn(|| {
-                                    if existing_blast.is_some() || blast_already_loading {
-                                        return None;
-                                    }
+                                (diff_text, files, digests, signals, commits, blast)
+                            }
+                            None => {
+                                let (head, diff_text, files, digests, signals, commits) =
+                                    fetch_pr_inputs_parallel(&tools, &owner, &repo, number)?;
+                                detail.head_ref_oid = head;
+                                let blast = if existing_blast.is_none() {
                                     blast_scan_path.as_deref().map(|scan_path| {
                                         blast_radius::compute_text_blast_radius_at_commit(
-                                            &tools, scan_path, head_oid, &files, &signals,
+                                            &tools,
+                                            scan_path,
+                                            &detail.head_ref_oid,
+                                            &files,
+                                            &signals,
                                         )
                                     })
-                                });
-                                (
-                                    commits_t.join().unwrap_or_default(),
-                                    blast_t.join().ok().flatten(),
-                                )
-                            });
-                            (diff_text, files, digests, signals, commits, blast)
-                        }
-                        None => {
-                            let (head, diff_text, files, digests, signals, commits) =
-                                fetch_pr_inputs_parallel(&tools, &owner, &repo, number)?;
-                            detail.head_ref_oid = head;
-                            let blast = if existing_blast.is_none() {
-                                blast_scan_path.as_deref().map(|scan_path| {
-                                    blast_radius::compute_text_blast_radius_at_commit(
-                                        &tools,
-                                        scan_path,
-                                        &detail.head_ref_oid,
-                                        &files,
-                                        &signals,
-                                    )
-                                })
-                            } else {
-                                None
-                            };
-                            (diff_text, files, digests, signals, commits, blast)
-                        }
+                                } else {
+                                    None
+                                };
+                                (diff_text, files, digests, signals, commits, blast)
+                            }
+                        };
+                    if let Some(radius) = computed_blast.clone() {
+                        let _ = tx.unbounded_send(GuideBuildMessage::BlastRadius {
+                            head_oid: detail.head_ref_oid.clone(),
+                            radius,
+                        });
+                    }
+                    let blast_ref = existing_blast.as_ref().or(computed_blast.as_ref());
+                    let _ = tx.unbounded_send(GuideBuildMessage::Stage(format!(
+                        "{} is building orientation, chapters & post-pass in parallel…",
+                        agent.display_name()
+                    )));
+                    let resolver = PathResolver::default();
+                    let secrets = agent_secrets();
+                    let context = AgentContext {
+                        config: &config,
+                        resolver: &resolver,
+                        secrets: secrets.as_ref().map(|s| s as &dyn SecretStore),
+                        runner: runner.as_ref(),
                     };
-                if let Some(radius) = computed_blast.clone() {
-                    let _ = tx.unbounded_send(GuideBuildMessage::BlastRadius {
-                        head_oid: detail.head_ref_oid.clone(),
-                        radius,
-                    });
-                }
-                let blast_ref = existing_blast.as_ref().or(computed_blast.as_ref());
-                let _ = tx.unbounded_send(GuideBuildMessage::Stage(format!(
-                    "{} is building orientation, chapters & post-pass in parallel…",
-                    agent.display_name()
-                )));
-                let resolver = PathResolver::default();
-                let secrets = agent_secrets();
-                let context = AgentContext {
-                    config: &config,
-                    resolver: &resolver,
-                    secrets: secrets.as_ref().map(|s| s as &dyn SecretStore),
-                    runner: runner.as_ref(),
-                };
-                let guide_request = GuideRequest {
-                    detail: &detail,
-                    diff_text: &diff_text,
-                    files: &files,
-                    digests: &digests,
-                    signals: &signals,
-                    commit_messages: &commit_messages,
-                    blast_radius: blast_ref,
-                };
-                understanding::generate_guide_with_progress(
-                    &context,
-                    agent,
-                    &paths,
-                    &cwd,
-                    &guide_request,
-                    |progress| {
-                        let _ = tx.unbounded_send(GuideBuildMessage::Progress(progress));
-                    },
-                )
-            })();
-            let _ = tx.unbounded_send(GuideBuildMessage::Done(result));
-        });
-        cx.spawn(async move |this, cx| {
+                    let guide_request = GuideRequest {
+                        detail: &detail,
+                        diff_text: &diff_text,
+                        files: &files,
+                        digests: &digests,
+                        signals: &signals,
+                        commit_messages: &commit_messages,
+                        blast_radius: blast_ref,
+                    };
+                    understanding::generate_guide_with_progress(
+                        &context,
+                        agent,
+                        &paths,
+                        &cwd,
+                        &guide_request,
+                        |progress| {
+                            let _ = tx.unbounded_send(GuideBuildMessage::Progress(progress));
+                        },
+                    )
+                })();
+                let _ = tx.unbounded_send(GuideBuildMessage::Done(result));
+            });
             let _bg = bg;
             let mut chapters_opened = false;
             while let Some(msg) = rx.next().await {
                 let mut stop = false;
                 let _ = this.update(cx, |this, cx| {
-                    if this.workbench.guide_request != request || this.selected != wanted {
-                        stop = true;
-                        return;
-                    }
                     stop = this.apply_guide_build_message(
+                        &target,
+                        build.id,
                         msg,
                         agent,
                         build_started,
-                        rebuilding,
-                        &previous_guide,
+                        had_guide,
                         &mut chapters_opened,
                         cx,
                     );
@@ -1061,52 +1286,79 @@ impl PrReviewView {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn apply_guide_build_message(
         &mut self,
+        target: &PrRef,
+        build_id: u64,
         msg: GuideBuildMessage,
         agent: ReviewAgentKind,
         build_started: Instant,
-        rebuilding: bool,
-        previous_guide: &Option<Rc<ReviewGuideV1>>,
+        had_guide: bool,
         chapters_opened: &mut bool,
         cx: &mut Context<Self>,
     ) -> bool {
+        let key = pr_key(target);
+        if !self.workbench.building_guides.get(&key).is_some_and(|b| b.id == build_id) {
+            return true;
+        }
+        let is_selected = self.selected.as_ref().is_some_and(|sel| pr_key(sel) == key);
         match msg {
             GuideBuildMessage::Stage(label) => {
-                self.workbench.guide_progress = Some(label);
-                cx.notify();
+                if let Some(build) = self.workbench.building_guides.get_mut(&key) {
+                    build.progress = Some(label);
+                }
+                if is_selected {
+                    cx.notify();
+                }
                 false
             }
             GuideBuildMessage::BlastRadius { head_oid, radius } => {
-                let current_head = self.current_head_oid();
-                let matches_head = current_head.is_empty() || current_head == head_oid;
-                if matches_head
-                    && (self.workbench.blast_radius.is_none()
-                        || self.workbench.blast_radius_head.as_deref() != Some(head_oid.as_str()))
-                {
-                    self.workbench.blast_radius = Some(radius);
-                    self.workbench.blast_radius_head = Some(head_oid);
-                    cx.notify();
+                if is_selected {
+                    let current_head = self.current_head_oid();
+                    let matches_head = current_head.is_empty() || current_head == head_oid;
+                    if matches_head
+                        && (self.workbench.blast_radius.is_none()
+                            || self.workbench.blast_radius_head.as_deref()
+                                != Some(head_oid.as_str()))
+                    {
+                        self.workbench.blast_radius = Some(radius);
+                        self.workbench.blast_radius_head = Some(head_oid);
+                        cx.notify();
+                    }
                 }
                 false
             }
             GuideBuildMessage::Progress(progress) => {
-                self.workbench.guide_progress = Some(progress_status_label(agent, &progress));
-                if rebuilding {
-                    // Preserve the existing complete guide, selected chapter, and quiz
-                    // answers until the rebuilt guide finishes cleanly.
-                    cx.notify();
+                let status = progress_status_label(agent, &progress);
+                if let Some(build) = self.workbench.building_guides.get_mut(&key) {
+                    build.progress = Some(status);
+                    if !had_guide {
+                        build.brief_building = !progress.brief_done;
+                        build.post_pass_building = !progress.post_pass_done;
+                    }
+                }
+                if !is_selected || had_guide {
+                    if is_selected {
+                        cx.notify();
+                    }
                     return false;
                 }
-                self.workbench.brief_building = !progress.brief_done;
-                self.workbench.post_pass_building = !progress.post_pass_done;
-                if progress.brief_done || progress.chapters_done {
+                let current_head = self.current_head_oid();
+                let matches_current_head =
+                    !current_head.is_empty() && progress.guide.head_oid == current_head;
+                if (progress.brief_done || progress.chapters_done) && matches_current_head {
                     let enter_guided = progress.chapters_done && !*chapters_opened;
-                    if enter_guided {
+                    if enter_guided && self.composer.is_none() {
                         self.workbench.selected_chapter = None;
                     }
                     self.set_guide(progress.guide, enter_guided, cx);
                     if enter_guided {
                         *chapters_opened = true;
-                        self.open_first_chapter_file(cx);
+                        if self.composer.is_some() {
+                            if let Some(path) = self.current_diff_file_path() {
+                                self.sync_chapter_to_file(&path);
+                            }
+                        } else {
+                            self.open_first_chapter_file(cx);
+                        }
                     }
                 } else {
                     cx.notify();
@@ -1114,75 +1366,28 @@ impl PrReviewView {
                 false
             }
             GuideBuildMessage::Done(built) => {
-                self.workbench.building_guide = false;
-                self.workbench.guide_progress = None;
-                self.workbench.brief_building = false;
-                self.workbench.post_pass_building = false;
-                match built {
-                    Ok(guide) => {
-                        if let Some(pr) = self.current_pr_slug() {
-                            self.record_telemetry(
-                                ReviewTelemetryEvent::GuideBuilt {
-                                    pr,
-                                    head_oid: guide.head_oid.clone(),
-                                    agent: guide.agent_used.clone(),
-                                    chapters: guide.chapters.len(),
-                                    grounded: guide.verification.grounded_claims,
-                                    ungrounded: guide.verification.ungrounded_claims,
-                                    duration_ms: Some(build_started.elapsed().as_millis() as u64),
-                                    incremental: guide.interdiff_update.is_some(),
-                                    unplaced_hunks: guide.verification.unplaced_hunks_added,
-                                    rejected_quotes: guide.verification.rejected_quotes,
-                                    unexplained_files: guide.intent_map.unexplained_files.len(),
-                                    has_diagram: guide.diagram.is_some(),
-                                    critique_count: guide.post_pass.critique.len(),
-                                    quiz_count: guide.post_pass.quiz.len(),
-                                    ts_ms: now_ms(),
-                                },
-                                cx,
-                            );
-                        }
-                        let enter_guided = !*chapters_opened;
-                        if enter_guided {
-                            self.workbench.selected_chapter = None;
-                        }
-                        self.set_guide(guide, enter_guided, cx);
-                        if enter_guided {
-                            self.open_first_chapter_file(cx);
-                        }
-                        self.show_toast("Guide built", false, cx);
-                    }
-                    Err(error) => {
-                        if let Some(pr) = self.current_pr_slug() {
-                            self.record_telemetry(
-                                ReviewTelemetryEvent::GuideFailed {
-                                    pr,
-                                    agent: agent.display_name().to_owned(),
-                                    duration_ms: build_started.elapsed().as_millis() as u64,
-                                    error_kind: review_stats::classify_error(&error),
-                                    ts_ms: now_ms(),
-                                },
-                                cx,
-                            );
-                        }
-                        if previous_guide.is_some() {
-                            self.show_toast(error, true, cx);
-                        } else {
-                            self.workbench.guide = Some(Err(error));
-                            self.workbench.notes_gen += 1;
-                            self.workbench.selected_chapter = None;
-                            self.workbench.sidebar_mode = SidebarMode::AllFiles;
-                            self.workbench.sidebar_settled = false;
-                            self.thread_cache = None;
-                            self.remeasure_diff_all();
-                            self.sync_diagram_render(cx);
-                        }
-                    }
-                }
-                cx.notify();
+                self.finish_guide_build(
+                    target.clone(),
+                    build_id,
+                    agent,
+                    build_started,
+                    false,
+                    had_guide,
+                    *chapters_opened,
+                    built,
+                    cx,
+                );
                 true
             }
         }
+    }
+
+    /// The path of the diff file currently shown, if any.
+    fn current_diff_file_path(&self) -> Option<String> {
+        let Some(Ok(shown)) = &self.diff else {
+            return None;
+        };
+        shown.files.get(shown.selected).map(|file| file.path.clone())
     }
 
     /// The index of a diff file by its path.
@@ -2157,13 +2362,25 @@ impl PrReviewView {
         use gpui_kit::component::{Selectable as _, Sizable as _};
 
         let wb = &self.workbench;
+        let active_build = self.active_guide_build();
+        let building = active_build.is_some();
+        let post_pass_building = active_build.as_ref().is_some_and(|b| b.post_pass_building);
         let agent = wb.agent();
-        let build_label = if wb.building_guide {
+        let display_agent = active_build.as_ref().map(|build| build.agent).unwrap_or(agent);
+        let build_label = if building {
             "Building Guide…"
         } else if wb.loaded_guide().is_some() {
             "Rebuild Guide"
         } else {
             "Build Guide"
+        };
+        let build_tooltip = if building {
+            format!(
+                "{} is building the reading guide in the background — you can review other pull requests meanwhile",
+                display_agent.display_name()
+            )
+        } else {
+            format!("Have {} read the pull request and write a reading guide", agent.display_name())
         };
         let choices = wb.agent_choices();
         let view = cx.weak_entity();
@@ -2173,12 +2390,9 @@ impl PrReviewView {
             .button(
                 Button::new("review-build-guide")
                     .icon(IconName::Sparkles)
-                    .label(format!("{build_label} · {}", agent.display_name()))
-                    .loading(wb.building_guide)
-                    .tooltip(format!(
-                        "Have {} read the pull request and write a reading guide",
-                        agent.display_name()
-                    ))
+                    .label(format!("{build_label} · {}", display_agent.display_name()))
+                    .loading(building)
+                    .tooltip(build_tooltip)
                     .debug_selector(|| "review-build-guide".to_owned())
                     .on_click(cx.listener(|this, _, _, cx| this.build_guide(cx))),
             )
@@ -2206,7 +2420,7 @@ impl PrReviewView {
             .gap_1()
             .child(build)
             .when(wb.loaded_guide().is_some(), |row| {
-                let tooltip = if wb.post_pass_building {
+                let tooltip = if post_pass_building {
                     "Preparing post-pass critique and comprehension quiz…"
                 } else {
                     "Verify and critique: check what you understood before you submit"
@@ -2218,7 +2432,7 @@ impl PrReviewView {
                         Some("Finish Pass"),
                         tooltip,
                     )
-                    .loading(wb.post_pass_building)
+                    .loading(post_pass_building)
                     .selected(wb.post_pass_open)
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_post_pass(cx))),
                 )
@@ -2228,8 +2442,10 @@ impl PrReviewView {
 
     /// The orientation brief (or why there is none) for the Summary page.
     pub(super) fn render_guide_summary(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let active_build = self.active_guide_build();
         match &self.workbench.guide {
-            Some(Ok(_)) if self.workbench.building_guide && self.workbench.brief_building => {
+            Some(Ok(_)) if active_build.as_ref().is_some_and(|b| b.brief_building) => {
+                let build = active_build.as_ref().unwrap();
                 // Chapters finished before Brief on a fresh build: show live
                 // status instead of rendering a fabricated default orientation.
                 Some(
@@ -2243,10 +2459,10 @@ impl PrReviewView {
                         .p_3()
                         .text_size(px(12.))
                         .text_color(theme::subtext1())
-                        .child(self.workbench.guide_progress.clone().unwrap_or_else(|| {
+                        .child(build.progress.clone().unwrap_or_else(|| {
                             format!(
                                 "{} is building the orientation brief…",
-                                self.workbench.agent().display_name()
+                                build.agent.display_name()
                             )
                         }))
                         .into_any_element(),
@@ -2292,6 +2508,15 @@ impl PrReviewView {
                             });
                         }
                     }),
+                    on_set_diagram_zoom: Rc::new({
+                        let view = view.clone();
+                        move |zoom, _, cx: &mut App| {
+                            let _ = view.update(cx, |this, cx| {
+                                this.workbench.diagram_zoom = zoom;
+                                cx.notify();
+                            });
+                        }
+                    }),
                     on_open_diagram: Rc::new(move |title, diagram, _, cx: &mut App| {
                         let _ = view.update(cx, |_, cx| {
                             cx.emit(PrReviewEvent::OpenMermaid { title, diagram })
@@ -2306,13 +2531,15 @@ impl PrReviewView {
                     &self.current_head_oid(),
                     self.workbench.brief_depth,
                     mostly_familiar,
-                    &self.workbench.diagram_render,
-                    self.workbench.diagram_expanded,
+                    DiagramViewState {
+                        render: &self.workbench.diagram_render,
+                        expanded: self.workbench.diagram_expanded,
+                        zoom: self.workbench.diagram_zoom,
+                        scroll: &self.workbench.diagram_scroll,
+                    },
                     &callbacks,
                 );
-                if self.workbench.building_guide
-                    && let Some(status) = &self.workbench.guide_progress
-                {
+                if let Some(status) = active_build.as_ref().and_then(|b| b.progress.as_deref()) {
                     Some(
                         div()
                             .flex()
@@ -2330,7 +2557,7 @@ impl PrReviewView {
                                     .py_1p5()
                                     .text_size(px(11.5))
                                     .text_color(theme::subtext1())
-                                    .child(status.clone()),
+                                    .child(status.to_owned()),
                             )
                             .child(brief)
                             .into_any_element(),
@@ -2342,6 +2569,7 @@ impl PrReviewView {
             Some(Err(error)) => Some(
                 div()
                     .id("review-guide-error")
+                    .debug_selector(|| "review-guide-error".to_owned())
                     .rounded_md()
                     .border_1()
                     .border_color(theme::red())
@@ -2359,11 +2587,12 @@ impl PrReviewView {
                     )
                     .child(
                         button("review-guide-retry", "Retry")
+                            .debug_selector(|| "review-guide-retry".to_owned())
                             .on_click(cx.listener(|this, _, _, cx| this.build_guide(cx))),
                     )
                     .into_any_element(),
             ),
-            None if self.workbench.building_guide => Some(
+            None if let Some(build) = active_build => Some(
                 div()
                     .id("review-guide-building")
                     .debug_selector(|| "review-guide-building".to_owned())
@@ -2374,10 +2603,10 @@ impl PrReviewView {
                     .p_3()
                     .text_size(px(12.))
                     .text_color(theme::overlay())
-                    .child(self.workbench.guide_progress.clone().unwrap_or_else(|| {
+                    .child(build.progress.unwrap_or_else(|| {
                         format!(
                             "{} is reading the pull request and building a guide…",
-                            self.workbench.agent().display_name()
+                            build.agent.display_name()
                         )
                     }))
                     .into_any_element(),
@@ -2728,7 +2957,7 @@ impl PrReviewView {
                     self.workbench.post_pass_tab,
                     &self.workbench.quiz_progress,
                     &self.changed_hunk_hashes(),
-                    self.workbench.post_pass_building,
+                    self.active_guide_build().is_some_and(|b| b.post_pass_building),
                     &callbacks,
                 ))
                 .into_any_element(),

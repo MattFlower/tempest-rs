@@ -455,7 +455,11 @@ impl AppView {
             return;
         }
         if self.dialog.take().is_some() {
-            self.focus_current_tab(window, cx);
+            if self.settings_open {
+                self.focus.focus(window, cx);
+            } else {
+                self.focus_current_tab(window, cx);
+            }
             cx.notify();
         }
     }
@@ -3067,9 +3071,17 @@ impl AppView {
                     self.core.read(cx).config.worktree_include_disabled == Some(true);
                 let linear_section = (!*scripts).then(|| {
                     let linear_cfg = draft.linear.clone().unwrap_or_default();
-                    let (teams_result, teams_loading) = {
+                    let (teams_result, teams_loading, has_global_linear_instructions) = {
                         let core = self.core.read(cx);
-                        (core.linear_auto.teams.clone(), core.linear_auto.teams_loading)
+                        (
+                            core.linear_auto.teams.clone(),
+                            core.linear_auto.teams_loading,
+                            core.config
+                                .linear_auto_pickup_instructions
+                                .as_deref()
+                                .and_then(tempest_core::issue::sanitize_instructions)
+                                .is_some(),
+                        )
                     };
                     let (teams, teams_error): (Vec<tempest_linear::TeamWithStates>, Option<String>) =
                         match &teams_result {
@@ -3542,8 +3554,21 @@ impl AppView {
                                             }
                                         })),
                                 )
-                                .child(label("Extra instructions (optional)"))
-                                .child(area(&linear.extra_prompt, 48.))
+                                .child(label("Additional instructions (optional)"))
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(theme::overlay())
+                                        .child(if has_global_linear_instructions {
+                                            "Appended to the initial agent prompt for tickets picked up automatically in this repository, after your global instructions from Settings → Linear."
+                                        } else {
+                                            "Appended to the initial agent prompt for tickets picked up automatically in this repository."
+                                        }),
+                                )
+                                .child(
+                                    area(&linear.extra_prompt, 96.)
+                                        .debug_selector(|| "repo-linear-extra-prompt".to_owned()),
+                                )
                                 .when(!move_in_progress, |s| {
                                     let warning = if !move_done {
                                         "Moving to In Progress and Done are both disabled: tickets stay in Available after pickup and archive, so another machine—or Tempest after a restart—will pick them up again."
@@ -4505,7 +4530,7 @@ impl AppView {
             ),
             extra_prompt: area(
                 linear_cfg.and_then(|l| l.extra_prompt.as_deref()).unwrap_or_default(),
-                "Optional instructions for automatically picked-up tickets",
+                "e.g. Run cargo test before committing, or follow repository guidelines.",
                 window,
                 cx,
             ),
@@ -5922,6 +5947,7 @@ impl AppCore {
         if let Some(issue) = self.issue_links.remove(old_path) {
             self.issue_links.insert(new_path.to_owned(), issue);
         }
+        self.rename_pr_watch_worktree(old_path, new_path, cx);
         if self.moved_worktrees.rename_local(old_path, new_path) {
             self.save_moved_worktrees(cx);
         }
@@ -6843,6 +6869,7 @@ impl AppCore {
         self.forget_run_pane(path, cx);
         self.on_worktree_forgotten_forwards(path, cx);
         self.stop_pr_monitor(path, cx);
+        self.forget_pr_worktree_state(path);
         self.sidebar_info.remove(path);
         self.issue_links.remove(path);
         if self.moved_worktrees.remove(path) {
@@ -6896,6 +6923,7 @@ impl AppCore {
         self.forget_run_pane(path, cx);
         self.on_worktree_forgotten_forwards(path, cx);
         self.stop_pr_monitor(path, cx);
+        self.forget_pr_worktree_state(path);
         self.sidebar_info.remove(path);
         self.issue_links.remove(path);
         if self.moved_worktrees.remove(path) {

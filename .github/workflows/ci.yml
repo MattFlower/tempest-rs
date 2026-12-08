@@ -15,6 +15,15 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  changelog:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate changelog fragments
+        run: scripts/changelog.py check
+      - name: Test changelog script
+        run: python3 -m unittest -v scripts/test_changelog.py
+
   # Picks self-hosted Apple Silicon Tart runners for trusted events when
   # `vars.ENABLE_SELF_HOSTED_MACOS == 'true'` and an idle `tempest-macos`
   # runner is online; otherwise falls back automatically to `macos-latest`.

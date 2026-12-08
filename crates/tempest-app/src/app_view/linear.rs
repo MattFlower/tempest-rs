@@ -8,11 +8,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::setting::{SettingGroup, SettingItem, SettingPage};
 use gpui_kit::component::{Disableable, Icon, Sizable};
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, App, Context, Entity, SharedString, WeakEntity, Window, div, px};
+use tempest_core::config::AppConfig;
 use tempest_linear::oauth::{SIGN_IN_TIMEOUT, SignIn};
 use tempest_linear::{Connection, Credentials, LinearClient};
 
@@ -239,8 +240,34 @@ pub(super) fn key_input(window: &mut Window, cx: &mut Context<AppView>) -> Entit
     cx.new(|cx| InputState::new(window, cx).placeholder("lin_api_…").masked(true))
 }
 
+/// Global additional custom instructions for automatically picked-up Linear tickets.
+pub(super) fn instructions_input(
+    config: &AppConfig,
+    window: &mut Window,
+    cx: &mut Context<AppView>,
+) -> Entity<TextareaState> {
+    let initial = config.linear_auto_pickup_instructions.clone().unwrap_or_default();
+    let input = cx.new(|cx| {
+        let mut state = TextareaState::new(window, cx).placeholder(
+            "e.g. Run tempest review before committing, or open a draft PR when done.",
+        );
+        if !initial.is_empty() {
+            state.set_value(initial, window, cx);
+        }
+        state
+    });
+    cx.subscribe(&input, |this, _, event: &InputEvent, cx| {
+        if matches!(event, InputEvent::Blur) {
+            this.save_linear_instructions(cx);
+        }
+    })
+    .detach();
+    input
+}
+
 pub(super) fn linear_page(view: &WeakEntity<AppView>) -> SettingPage {
-    let (account_view, key_view, auto_view) = (view.clone(), view.clone(), view.clone());
+    let (account_view, key_view, auto_view, instructions_view) =
+        (view.clone(), view.clone(), view.clone(), view.clone());
     SettingPage::new("Linear")
         .icon(Icon::new(IconName::CircleDot))
         .description(
@@ -267,7 +294,7 @@ pub(super) fn linear_page(view: &WeakEntity<AppView>) -> SettingPage {
             SettingGroup::new()
                 .title("Automatic ticket pickup")
                 .description(
-                    "Configure status names, concurrency limits, and automatic pickup per repository in Repository Settings (right-click a repository in the sidebar).",
+                    "Configure status names, concurrency limits, per-repository instructions, and automatic pickup in Repository Settings (right-click a repository in the sidebar).",
                 )
                 .item(
                     SettingItem::render(move |_, _, cx| auto_pickup_field(&auto_view, cx))
@@ -282,6 +309,23 @@ pub(super) fn linear_page(view: &WeakEntity<AppView>) -> SettingPage {
                             "pr",
                             "pull request",
                         ]),
+                )
+                .item(
+                    SettingItem::render(move |_, _, cx| {
+                        instructions_field(&instructions_view, cx)
+                    })
+                    .keywords([
+                        "linear",
+                        "auto",
+                        "automatic",
+                        "automatic ticket pickup",
+                        "pickup",
+                        "worktree",
+                        "additional instructions",
+                        "extra instructions",
+                        "custom instructions",
+                        "prompt",
+                    ]),
                 ),
         )
 }
@@ -468,7 +512,7 @@ fn auto_pickup_field(view: &WeakEntity<AppView>, cx: &App) -> AnyElement {
             .into_any_element();
     }
 
-    let toggle_pause = core_entity.clone();
+    let toggle_view = view.clone();
     let mut body = div().w_full().flex().flex_col().gap_2().child(
         div()
             .flex()
@@ -487,8 +531,14 @@ fn auto_pickup_field(view: &WeakEntity<AppView>, cx: &App) -> AnyElement {
                     .xsmall()
                     .label(if paused { "Resume" } else { "Pause" })
                     .on_click(move |_, _, cx| {
-                        toggle_pause
-                            .update(cx, |core, cx| core.set_linear_auto_paused(!paused, cx));
+                        let _ = toggle_view.update(cx, |app, cx| {
+                            if paused {
+                                app.save_linear_instructions(cx);
+                            }
+                            app.core.update(cx, |core, cx| {
+                                core.set_linear_auto_paused(!paused, cx);
+                            });
+                        });
                     }),
             ),
     );
@@ -504,15 +554,24 @@ fn auto_pickup_field(view: &WeakEntity<AppView>, cx: &App) -> AnyElement {
         };
         let done =
             if cfg.should_move_to_done() { cfg.effective_done_status() } else { "unchanged" };
-        let summary = if cfg.should_request_pr() {
-            format!("{team} · {avail} → {in_prog} → {done} · Requests PR")
-        } else {
-            format!("{team} · {avail} → {in_prog} → {done}")
-        };
+        let has_repo_instructions = cfg
+            .extra_prompt
+            .as_deref()
+            .and_then(tempest_core::issue::sanitize_instructions)
+            .is_some();
+        let mut summary = format!("{team} · {avail} → {in_prog} → {done}");
+        if cfg.should_request_pr() {
+            summary.push_str(" · Requests PR");
+        }
+        if has_repo_instructions {
+            summary.push_str(" · Custom instructions");
+        }
         let error = status.as_ref().and_then(|s| s.last_error.clone());
         let waiting = status.as_ref().and_then(|s| s.waiting.clone());
+        let repo_for_settings = repo.clone();
+        let settings_view = view.clone();
         let repo_path = repo.path.clone();
-        let check_core = core_entity.clone();
+        let check_view = view.clone();
         body = body.child(
             div()
                 .flex()
@@ -544,6 +603,20 @@ fn auto_pickup_field(view: &WeakEntity<AppView>, cx: &App) -> AnyElement {
                                 .child(format!("{active}/{max} active")),
                         )
                         .child(
+                            Button::new(SharedString::from(format!("linear-auto-settings-{idx}")))
+                                .debug_selector(move || format!("linear-auto-settings-{idx}"))
+                                .outline()
+                                .xsmall()
+                                .label("Settings…")
+                                .on_click(move |_, window, cx| {
+                                    let repo = repo_for_settings.clone();
+                                    let _ = settings_view.update(cx, |app, cx| {
+                                        app.save_linear_instructions(cx);
+                                        app.open_repo_settings(repo, window, cx);
+                                    });
+                                }),
+                        )
+                        .child(
                             Button::new(SharedString::from(format!("linear-auto-check-{idx}")))
                                 .outline()
                                 .xsmall()
@@ -551,8 +624,11 @@ fn auto_pickup_field(view: &WeakEntity<AppView>, cx: &App) -> AnyElement {
                                 .label(if in_flight { "Checking…" } else { "Check Now" })
                                 .on_click(move |_, _, cx| {
                                     let path = repo_path.clone();
-                                    check_core.update(cx, |core, cx| {
-                                        core.trigger_linear_pickup_for_repo(&path, true, cx);
+                                    let _ = check_view.update(cx, |app, cx| {
+                                        app.save_linear_instructions(cx);
+                                        app.core.update(cx, |core, cx| {
+                                            core.trigger_linear_pickup_for_repo(&path, true, cx);
+                                        });
                                     });
                                 }),
                         ),
@@ -570,6 +646,40 @@ fn auto_pickup_field(view: &WeakEntity<AppView>, cx: &App) -> AnyElement {
     }
 
     body.into_any_element()
+}
+
+fn instructions_field(view: &WeakEntity<AppView>, cx: &App) -> AnyElement {
+    let Some(app) = view.upgrade() else {
+        return div().into_any_element();
+    };
+    let Some(input) = app.read(cx).linear_instructions_input.clone() else {
+        return div().into_any_element();
+    };
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap_1p5()
+        .child(
+            div()
+                .text_size(px(12.))
+                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                .child("Additional instructions"),
+        )
+        .child(note(
+            "Appended to the initial agent prompt for every Linear ticket picked up automatically across all repositories, before any repository-specific instructions in Repository Settings.",
+        ))
+        .child(
+            div()
+                .debug_selector(|| "linear-global-instructions".to_owned())
+                .h(px(100.))
+                .rounded_md()
+                .border_1()
+                .border_color(theme::surface1())
+                .overflow_hidden()
+                .child(Textarea::new(&input).appearance(false).h(px(100.))),
+        )
+        .into_any_element()
 }
 
 fn key_field(view: &WeakEntity<AppView>, cx: &App) -> AnyElement {
@@ -610,6 +720,16 @@ fn key_field(view: &WeakEntity<AppView>, cx: &App) -> AnyElement {
 }
 
 impl AppView {
+    pub(super) fn save_linear_instructions(&mut self, cx: &mut Context<Self>) {
+        let Some(input) = self.linear_instructions_input.clone() else {
+            return;
+        };
+        let next = tempest_core::issue::sanitize_instructions(&input.read(cx).value());
+        if next != self.core.read(cx).config.linear_auto_pickup_instructions {
+            self.change_config(|config| config.linear_auto_pickup_instructions = next, cx);
+        }
+    }
+
     fn save_linear_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(input) = self.linear_key_input.clone() else {
             return;
@@ -736,6 +856,142 @@ mod tests {
             view.read_with(cx, |app, cx| {
                 matches!(connection(app, cx), Some(Ok(Connection::ApiKey(Some(_)))))
             })
+        });
+    }
+
+    #[gpui_kit::test]
+    fn settings_linear_additional_instructions_save_on_blur_and_close(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        view.update_in(cx, |app, window, cx| {
+            app.run_command("open-settings", window, cx);
+        });
+        let input = view.read_with(cx, |app, _| {
+            app.linear_instructions_input.clone().expect("linear instructions textarea")
+        });
+
+        let paths = view.read_with(cx, |app, cx| app.core.read(cx).paths.clone());
+
+        // Typing alone does not commit half-written instructions to config.
+        input.update_in(cx, |state, window, cx| {
+            state.set_value("Deploy", window, cx);
+            cx.emit(InputEvent::Change);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |app, cx| {
+            assert_eq!(app.core.read(cx).config.linear_auto_pickup_instructions, None);
+        });
+
+        // Blurring commits the finished instructions to config.json.
+        input.update_in(cx, |state, window, cx| {
+            state.set_value("  Run tempest review.\nOpen a draft PR.  ", window, cx);
+            cx.emit(InputEvent::Blur);
+        });
+        eventually(cx, "global linear instructions saved on blur", |cx| {
+            view.read_with(cx, |app, cx| {
+                app.core.read(cx).config.linear_auto_pickup_instructions.as_deref()
+                    == Some("Run tempest review.\nOpen a draft PR.")
+            }) && tempest_core::config::AppConfig::load(&paths)
+                .linear_auto_pickup_instructions
+                .as_deref()
+                == Some("Run tempest review.\nOpen a draft PR.")
+        });
+        assert_eq!(
+            input.read_with(cx, |state, _| state.value().to_string()),
+            "  Run tempest review.\nOpen a draft PR.  "
+        );
+
+        // Editing without blur and closing Settings commits the update before closing.
+        input.update_in(cx, |state, window, cx| {
+            state.set_value("Deploy only after approval.", window, cx);
+            cx.emit(InputEvent::Change);
+        });
+        view.update(cx, |app, cx| app.close_settings(cx));
+        eventually(cx, "global linear instructions saved on close", |cx| {
+            view.read_with(cx, |app, cx| {
+                app.core.read(cx).config.linear_auto_pickup_instructions.as_deref()
+                    == Some("Deploy only after approval.")
+            }) && tempest_core::config::AppConfig::load(&paths)
+                .linear_auto_pickup_instructions
+                .as_deref()
+                == Some("Deploy only after approval.")
+        });
+
+        // Re-opening Settings syncs any config change made while Settings was closed.
+        view.update_in(cx, |app, window, cx| {
+            app.core.update(cx, |core, _| {
+                core.config.linear_auto_pickup_instructions = Some("Updated externally.".into());
+            });
+            app.run_command("open-settings", window, cx);
+        });
+        assert_eq!(
+            input.read_with(cx, |state, _| state.value().to_string()),
+            "Updated externally."
+        );
+
+        // Clearing to whitespace and blurring removes the setting cleanly.
+        input.update_in(cx, |state, window, cx| {
+            state.set_value("   \n  ", window, cx);
+            cx.emit(InputEvent::Blur);
+        });
+        eventually(cx, "cleared linear instructions removed from config.json", |cx| {
+            view.read_with(cx, |app, cx| {
+                app.core.read(cx).config.linear_auto_pickup_instructions.is_none()
+            }) && tempest_core::config::AppConfig::load(&paths)
+                .linear_auto_pickup_instructions
+                .is_none()
+        });
+        let _ = scratch;
+    }
+
+    #[gpui_kit::test]
+    fn closing_repo_settings_from_settings_does_not_focus_tab_behind_settings(
+        cx: &mut TestAppContext,
+    ) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let file = std::path::Path::new(&scratch.worktree).join("notes.txt");
+        std::fs::write(&file, "hello\n").unwrap();
+        let file_str = file.to_string_lossy().into_owned();
+        let repo = view.read_with(cx, |app, cx| app.core.read(cx).repos[0].clone());
+
+        // Open an editor tab in the workspace behind Settings.
+        view.update_in(cx, |app, window, cx| {
+            app.open_file(&file_str, None, None, window, cx);
+        });
+        eventually(cx, "editor opened and focused", |cx| {
+            let has_editor = view.read_with(cx, |app, cx| !app.core.read(cx).editors.is_empty());
+            let app_focus = view.read_with(cx, |app, _| app.focus.clone());
+            has_editor
+                && cx
+                    .update(|window, cx| window.focused(cx).is_some_and(|focus| focus != app_focus))
+        });
+        let editor_focus =
+            cx.update(|window, cx| window.focused(cx)).expect("editor starts focused");
+
+        // Open Settings, then open Repository Settings over it and dismiss the dialog.
+        view.update_in(cx, |app, window, cx| {
+            app.run_command("open-settings", window, cx);
+            app.open_repo_settings(repo, window, cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+
+        cx.update(|window, cx| {
+            let app = view.read(cx);
+            assert!(app.dialog.is_none(), "Repository Settings dismissed");
+            assert!(app.settings_open, "Settings remains open");
+            assert!(
+                !editor_focus.is_focused(window),
+                "underlying editor must not receive focus behind Settings"
+            );
+            assert!(app.focus.is_focused(window), "AppView holds focus so Escape still works");
+        });
+
+        // A second Escape closes Settings cleanly.
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        view.read_with(cx, |app, _| {
+            assert!(!app.settings_open, "Settings closed by Escape");
         });
     }
 }

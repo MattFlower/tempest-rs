@@ -311,24 +311,7 @@ pub fn classify_mechanical(file: &DiffFile) -> Option<MechanicalKind> {
     let lower = file.path.to_ascii_lowercase();
     let file_name = lower.rsplit('/').next().unwrap_or(&lower);
 
-    if matches!(
-        file_name,
-        "cargo.lock"
-            | "package-lock.json"
-            | "yarn.lock"
-            | "pnpm-lock.yaml"
-            | "bun.lock"
-            | "bun.lockb"
-            | "poetry.lock"
-            | "pipfile.lock"
-            | "gemfile.lock"
-            | "go.sum"
-            | "flake.lock"
-            | "composer.lock"
-            | "podfile.lock"
-            | "package.resolved"
-            | "uv.lock"
-    ) {
+    if crate::vcs::diff_filter::is_lockfile_name(file_name) {
         return Some(MechanicalKind::Lockfile);
     }
 
@@ -340,11 +323,7 @@ pub fn classify_mechanical(file: &DiffFile) -> Option<MechanicalKind> {
         return Some(MechanicalKind::Snapshot);
     }
 
-    if lower.ends_with(".pb.go")
-        || lower.ends_with(".pb.rs")
-        || lower.ends_with(".g.dart")
-        || lower.ends_with(".min.js")
-        || lower.ends_with(".min.css")
+    if crate::vcs::diff_filter::is_generated_or_compiled_file_name(file_name)
         || lower.contains(".generated.")
         || lower.contains("_generated.")
         || has_generated_marker(file)
@@ -1059,5 +1038,64 @@ diff --git a/Cargo.lock b/Cargo.lock
                 + b.generated.total_lines(),
             b.total.total_lines()
         );
+    }
+
+    #[test]
+    fn classifies_compiled_bundles_sourcemaps_and_lockfiles_as_generated_without_flagging_build_dirs()
+     {
+        let diff = "\
+diff --git a/npm-shrinkwrap.json b/npm-shrinkwrap.json
+new file mode 100644
+--- /dev/null
++++ b/npm-shrinkwrap.json
+@@ -0,0 +1,2 @@
++{
++}
+diff --git a/static/app.bundle.js b/static/app.bundle.js
+new file mode 100644
+--- /dev/null
++++ b/static/app.bundle.js
+@@ -0,0 +1 @@
++console.log(1);
+diff --git a/static/app.js.map b/static/app.js.map
+new file mode 100644
+--- /dev/null
++++ b/static/app.js.map
+@@ -0,0 +1 @@
++{}
+diff --git a/api.generated.v2/client.ts b/api.generated.v2/client.ts
+new file mode 100644
+--- /dev/null
++++ b/api.generated.v2/client.ts
+@@ -0,0 +1 @@
++export const client = 1;
+diff --git a/assets/triangle.obj b/assets/triangle.obj
+new file mode 100644
+--- /dev/null
++++ b/assets/triangle.obj
+@@ -0,0 +1 @@
++v 1 0 0
+diff --git a/src/build/scheduler.rs b/src/build/scheduler.rs
+new file mode 100644
+--- /dev/null
++++ b/src/build/scheduler.rs
+@@ -0,0 +1 @@
++pub fn schedule() {}
+";
+        let files = parse_unified_diff_raw(diff);
+        let signals = analyze_diff(&files);
+        assert_eq!(
+            signals.categories,
+            vec![
+                FileCategory::Generated,
+                FileCategory::Generated,
+                FileCategory::Generated,
+                FileCategory::Generated,
+                FileCategory::Implementation,
+                FileCategory::Implementation,
+            ]
+        );
+        assert_eq!(signals.breakdown.implementation.files, 2);
+        assert_eq!(signals.breakdown.generated.files, 4);
     }
 }

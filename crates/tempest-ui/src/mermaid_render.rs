@@ -78,9 +78,32 @@ mod macos {
     use super::{RenderedDiagram, tiff_to_png_image};
 
     const HANDLER_NAME: &str = "tempestMermaid";
-    const INITIAL_WIDTH: f64 = 960.;
-    const INITIAL_HEIGHT: f64 = 640.;
+    const INITIAL_WIDTH: f64 = 2400.;
+    const INITIAL_HEIGHT: f64 = 1600.;
+    const MAX_WIDTH: f64 = 4096.;
+    const MAX_HEIGHT: f64 = 4096.;
+    const MAX_NATURAL_DIM: f64 = 8192.;
+    /// Target pixel density so inline diagrams stay sharp when zoomed up to 300%.
+    const TARGET_SNAPSHOT_PX_PER_PT: f64 = 3.;
+    /// Hard per-axis cap on snapshot pixels (safe for all macOS GPU textures).
+    const MAX_SNAPSHOT_DIM_PX: f64 = 8192.;
+    /// Total pixel-area budget (~16 MP) to keep rasterization fast and memory bounded
+    /// while giving wide flowcharts up to 8,192 px of crisp horizontal resolution.
+    const MAX_SNAPSHOT_PIXELS: f64 = 16_000_000.;
     const RENDER_TIMEOUT: Duration = Duration::from_secs(12);
+
+    /// Compute the `WKSnapshotConfiguration.snapshotWidth` (in points) so the
+    /// captured bitmap reaches `TARGET_SNAPSHOT_PX_PER_PT` when possible and
+    /// respects both `MAX_SNAPSHOT_DIM_PX` and `MAX_SNAPSHOT_PIXELS` on every display.
+    pub(super) fn snapshot_width_points(width: f64, height: f64, backing: f64) -> f64 {
+        let backing = if backing.is_finite() && backing >= 1. { backing } else { 1. };
+        let w = width.max(1.);
+        let h = height.max(1.);
+        let dim_cap = MAX_SNAPSHOT_DIM_PX / w.max(h);
+        let area_cap = (MAX_SNAPSHOT_PIXELS / (w * h)).sqrt();
+        let desired_px_per_pt = TARGET_SNAPSHOT_PX_PER_PT.min(dim_cap).min(area_cap);
+        width * (desired_px_per_pt / backing)
+    }
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -113,7 +136,7 @@ mod macos {
     }
 
     enum BridgeMessage {
-        Measured { width: f64, height: f64 },
+        Measured { width: f64, height: f64, natural_width: f64, natural_height: f64 },
         Ready,
         Error { message: String },
     }
@@ -122,10 +145,21 @@ mod macos {
         fn parse(text: &str) -> Option<Self> {
             let value: serde_json::Value = serde_json::from_str(text).ok()?;
             match value.get("kind")?.as_str()? {
-                "measured" => Some(Self::Measured {
-                    width: value.get("width")?.as_f64()?,
-                    height: value.get("height")?.as_f64()?,
-                }),
+                "measured" => {
+                    let width = value.get("width")?.as_f64()?;
+                    let height = value.get("height")?.as_f64()?;
+                    let natural_width = value
+                        .get("naturalWidth")
+                        .and_then(serde_json::Value::as_f64)
+                        .filter(|v| v.is_finite() && *v > 0.)
+                        .unwrap_or(width);
+                    let natural_height = value
+                        .get("naturalHeight")
+                        .and_then(serde_json::Value::as_f64)
+                        .filter(|v| v.is_finite() && *v > 0.)
+                        .unwrap_or(height);
+                    Some(Self::Measured { width, height, natural_width, natural_height })
+                }
                 "ready" => Some(Self::Ready),
                 "error" => Some(Self::Error {
                     message: value
@@ -147,7 +181,10 @@ mod macos {
         /// cleared before teardown in `OffscreenWebView::drop`.
         web_view: Cell<*mut AnyObject>,
         window: Cell<*mut AnyObject>,
+        /// Capture frame size `(width, height)` in points.
         measured: Cell<(f64, f64)>,
+        /// True natural logical size `(width, height)` before capture capping.
+        natural: Cell<(f64, f64)>,
     }
 
     define_class!(
@@ -185,10 +222,18 @@ mod macos {
                         BridgeMessage::Error { message } => {
                             self.finish(Err(format!("Mermaid render failed: {message}")));
                         }
-                        BridgeMessage::Measured { width, height } => {
-                            let width = width.clamp(160., 1400.);
-                            let height = height.clamp(80., 1200.);
+                        BridgeMessage::Measured { width, height, natural_width, natural_height } => {
+                            let width = width.clamp(160., MAX_WIDTH);
+                            let height = height.clamp(80., MAX_HEIGHT);
+                            let natural_width = natural_width.max(width);
+                            let natural_height = natural_height.max(height);
+                            let cap_scale =
+                                (MAX_NATURAL_DIM / natural_width.max(natural_height).max(1.))
+                                    .min(1.);
+                            let natural_width = (natural_width * cap_scale).max(width);
+                            let natural_height = (natural_height * cap_scale).max(height);
                             self.ivars().measured.set((width, height));
+                            self.ivars().natural.set((natural_width, natural_height));
                             let web_view = self.ivars().web_view.get();
                             let ns_window = self.ivars().window.get();
                             if web_view.is_null() || ns_window.is_null() {
@@ -222,6 +267,7 @@ mod macos {
                                 return;
                             }
                             let (width, height) = self.ivars().measured.get();
+                            let (natural_width, natural_height) = self.ivars().natural.get();
                             let Some(tx) = self.ivars().sender.borrow_mut().take() else {
                                 return;
                             };
@@ -261,7 +307,11 @@ mod macos {
                                     };
                                     match tiff {
                                         Some(bytes) => {
-                                            let _ = tx.send(Ok((bytes, width as f32, height as f32)));
+                                            let _ = tx.send(Ok((
+                                                bytes,
+                                                natural_width as f32,
+                                                natural_height as f32,
+                                            )));
                                         }
                                         None => {
                                             let _ = tx.send(Err(
@@ -271,12 +321,23 @@ mod macos {
                                     }
                                 });
                             let area = CgRect { x: 0., y: 0., width, height };
+                            let ns_window = self.ivars().window.get();
                             // SAFETY: WebKit snapshot API on the main thread.
                             unsafe {
                                 let cfg: Retained<AnyObject> =
                                     msg_send![class!(WKSnapshotConfiguration), new];
                                 let _: () = msg_send![&*cfg, setRect: area];
                                 let _: () = msg_send![&*cfg, setAfterScreenUpdates: Bool::YES];
+                                let backing = if ns_window.is_null() {
+                                    1.
+                                } else {
+                                    let scale: f64 = msg_send![ns_window, backingScaleFactor];
+                                    if scale.is_finite() && scale >= 1. { scale } else { 1. }
+                                };
+                                let snap_w = snapshot_width_points(width, height, backing);
+                                let num: Retained<AnyObject> =
+                                    msg_send![class!(NSNumber), numberWithDouble: snap_w];
+                                let _: () = msg_send![&*cfg, setSnapshotWidth: &*num];
                                 let _: () = msg_send![
                                     web_view,
                                     takeSnapshotWithConfiguration: &*cfg,
@@ -297,6 +358,7 @@ mod macos {
                 web_view: Cell::new(std::ptr::null_mut()),
                 window: Cell::new(std::ptr::null_mut()),
                 measured: Cell::new((INITIAL_WIDTH, INITIAL_HEIGHT)),
+                natural: Cell::new((INITIAL_WIDTH, INITIAL_HEIGHT)),
             });
             // SAFETY: NSObject's `init` initializes the allocated subclass.
             unsafe { msg_send![super(this), init] }
@@ -444,5 +506,35 @@ mod macos {
                 .await?;
             Ok(RenderedDiagram { image, width, height })
         })
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::macos::snapshot_width_points;
+
+    #[test]
+    fn snapshot_width_respects_pixel_and_dimension_caps_on_retina_and_1x() {
+        // Typical wide 2400x600 diagram on 2x Retina gets full 3x sharpness (7200x1800 = 12.96 MP).
+        let w = snapshot_width_points(2400., 600., 2.);
+        let w_px = w * 2.;
+        let h_px = w_px * (600. / 2400.);
+        assert!((w_px - 7200.).abs() < 1., "got {w_px} px");
+        assert!(w_px * h_px <= 16_000_001.);
+
+        // Ultra-wide 4096x640 capture on 2x Retina caps at 8192px wide (~10.5 MP),
+        // keeping 6000pt flowcharts sharp instead of stretching a 4096px bitmap.
+        let w = snapshot_width_points(4096., 640., 2.);
+        assert!((w * 2. - 8192.).abs() < 1., "got {} px", w * 2.);
+
+        // Smaller 800x400 diagram on 2x or 1x captures at 3x (2400px wide).
+        assert!((snapshot_width_points(800., 400., 2.) * 2. - 2400.).abs() < 0.5);
+        assert!((snapshot_width_points(800., 400., 1.) - 2400.).abs() < 0.5);
+
+        // Giant 4000x4000 square diagram stays within the 16 MP area budget (4000x4000 px).
+        let w = snapshot_width_points(4000., 4000., 2.);
+        let px = w * 2.;
+        assert!((px - 4000.).abs() < 1., "got {px} px");
+        assert!(px * px <= 16_000_001.);
     }
 }

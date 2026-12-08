@@ -260,21 +260,9 @@ pub fn load_checked_git_file_diff_remote(
                 .unwrap_or_default();
         (original, modified)
     } else if scope_key == "since-trunk" {
-        let base = match remote.run_git(&["rev-parse", "--verify", "main"]) {
-            Ok(out) if out.code == 0 => "main",
-            Ok(_) => "master",
-            Err(e) => return Err(e.0),
-        };
-        let merge_base = remote.run_git(&["merge-base", "HEAD", base]).map_err(|e| e.0)?;
-        if merge_base.code != 0 {
-            let err = merge_base.stderr.trim();
-            return Err(if err.is_empty() {
-                format!("Could not find merge-base with {base}.")
-            } else {
-                err.to_owned()
-            });
-        }
-        let merge_base = merge_base.stdout.trim();
+        let (merge_base, _) = tempest_core::vcs::git_changes::GitChanges::on_host(remote)
+            .trunk_merge_base()
+            .map_err(|e| e.0)?;
         let original = remote_git_show_bounded(
             remote,
             &format!("{merge_base}:{file_path}"),
@@ -411,27 +399,10 @@ pub fn load_checked_git_file_diff_local(
         .unwrap_or_default();
         (original, modified)
     } else if scope_key == "since-trunk" {
-        let base = match git_tool.output_bounded(
-            &["rev-parse", "--verify", "main"],
-            worktree_path,
-            4096,
-        ) {
-            Ok(out) if out.code == 0 => "main",
-            Ok(_) => "master",
-            Err(e) => return Err(e.0),
-        };
-        let merge_base = git_tool
-            .output_bounded(&["merge-base", "HEAD", base], worktree_path, 4096)
-            .map_err(|e| e.0)?;
-        if merge_base.code != 0 {
-            let err = merge_base.stderr.trim();
-            return Err(if err.is_empty() {
-                "could not find trunk merge-base".to_owned()
-            } else {
-                err.to_owned()
-            });
-        }
-        let merge_base = merge_base.stdout.trim();
+        let (merge_base, _) =
+            tempest_core::vcs::git_changes::GitChanges::new(git_tool, worktree_path)
+                .trunk_merge_base()
+                .map_err(|e| e.0)?;
         let original = git_show_bounded(
             git_tool,
             worktree_path,

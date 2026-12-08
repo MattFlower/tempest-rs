@@ -8,6 +8,7 @@
 #
 # Usage:
 #   scripts/tart-runner.sh init-base         # one-time: pull & provision golden VM image
+#   scripts/tart-runner.sh provision-base    # update git, Rust, sccache and the runner in the existing image
 #   scripts/tart-runner.sh run [--once]      # start ephemeral runner loop (Ctrl-C to stop)
 #   scripts/tart-runner.sh cleanup           # delete any leftover ephemeral run VMs
 #
@@ -15,7 +16,7 @@
 set -euo pipefail
 
 REPO="${TEMPEST_RUNNER_REPO:-MattFlower/tempest-rs}"
-BASE_IMAGE="${TEMPEST_TART_SOURCE:-ghcr.io/cirruslabs/macos-sequoia-xcode:latest}"
+BASE_IMAGE="${TEMPEST_TART_SOURCE:-ghcr.io/cirruslabs/macos-tahoe-xcode:latest}"
 BASE_VM="${TEMPEST_TART_BASE_VM:-tempest-ci-base}"
 VM_USER="${TEMPEST_TART_USER:-admin}"
 VM_PASS="${TEMPEST_TART_PASS:-admin}"
@@ -26,6 +27,10 @@ CACHE_DIR="${TEMPEST_TART_CACHE_DIR:-$HOME/.cache/tempest-ci-runner}"
 RUNNER_LABEL="${TEMPEST_RUNNER_LABEL:-tempest-macos}"
 RUNNER_PREFIX="${TEMPEST_RUNNER_NAME:-$(scutil --get LocalHostName 2>/dev/null || hostname -s)}"
 SLOT="${TEMPEST_RUNNER_SLOT:-1}"
+# Oldest git the test suite is known to pass with. Apple's git (2.39 on the
+# Sequoia image) fails several tempest-core tests, so the image carries
+# Homebrew's git and a job refuses to start on anything older.
+MIN_GIT="${TEMPEST_RUNNER_MIN_GIT:-2.54}"
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -65,27 +70,20 @@ wait_for_vm_ssh() {
   return 1
 }
 
-init_base() {
-  need tart
-  need sshpass
-  need curl
-  need jq
+# Boots the existing base VM, brings its tools up to date and stops it again.
+# Safe to run repeatedly: each step installs or upgrades in place.
+provision_vm() {
+  local vm="$1"
+  local run_pid=""
 
-  echo "==> Cloning $BASE_IMAGE into $BASE_VM..."
-  if tart list -q | grep -Fxq "$BASE_VM"; then
-    echo "error: VM '$BASE_VM' already exists. Delete it first with: tart delete $BASE_VM" >&2
-    exit 1
-  fi
-  tart clone "$BASE_IMAGE" "$BASE_VM"
-  tart set "$BASE_VM" --cpu "$VM_CPUS" --memory "$VM_MEM_MB" --disk-size "$VM_DISK_GB"
-
-  echo "==> Starting $BASE_VM to install Rust ($RUST_CHANNEL), sccache, and actions-runner..."
-  tart run "$BASE_VM" --no-graphics &
-  INIT_RUN_PID=$!
-  trap 'tart stop "$BASE_VM" >/dev/null 2>&1 || true; [ -n "${INIT_RUN_PID:-}" ] && wait "$INIT_RUN_PID" 2>/dev/null || true' EXIT
+  echo "==> Starting $vm to install git, Rust ($RUST_CHANNEL), sccache, and actions-runner..."
+  tart run "$vm" --no-graphics &
+  run_pid=$!
+  # shellcheck disable=SC2064
+  trap "tart stop '$vm' >/dev/null 2>&1 || true; wait $run_pid 2>/dev/null || true" EXIT
 
   local ip
-  ip="$(wait_for_vm_ssh "$BASE_VM")"
+  ip="$(wait_for_vm_ssh "$vm")"
   echo "==> VM reachable at $ip; provisioning..."
 
   # Fetch latest GitHub Actions macOS ARM64 runner URL on the host so the VM
@@ -99,14 +97,26 @@ init_base() {
     exit 1
   fi
 
-  vm_ssh "$ip" "bash -euo pipefail -s" "$RUST_CHANNEL" "$runner_url" <<'EOF'
+  vm_ssh "$ip" "bash -euo pipefail -s" "$RUST_CHANNEL" "$runner_url" "$MIN_GIT" <<'EOF'
 RUST_CHANNEL="$1"
 RUNNER_URL="$2"
+MIN_GIT="$3"
 export PATH="/opt/homebrew/bin:$HOME/.cargo/bin:$PATH"
 
-# 1. Install sccache + jq via Homebrew if not present.
-if ! command -v sccache >/dev/null 2>&1; then
-  brew install sccache
+# 1. Homebrew's git (the job's PATH puts /opt/homebrew/bin ahead of Apple's
+#    /usr/bin/git) and sccache, installed or upgraded to the latest.
+brew update
+for formula in git sccache; do
+  if brew list --formula "$formula" >/dev/null 2>&1; then
+    brew upgrade "$formula" || true
+  else
+    brew install "$formula"
+  fi
+done
+git_version="$(git --version | awk '{print $3}')"
+if [ "$(printf '%s\n%s\n' "$MIN_GIT" "$git_version" | sort -t. -k1,1n -k2,2n -k3,3n | head -1)" != "$MIN_GIT" ]; then
+  echo "error: git on PATH is $git_version ($(command -v git)), need $MIN_GIT or later" >&2
+  exit 1
 fi
 
 # 2. Install rustup and the pinned workspace toolchain + Intel cross-target.
@@ -126,15 +136,46 @@ curl -sSfL "$RUNNER_URL" -o runner.tar.gz
 tar -xzf runner.tar.gz
 rm -f runner.tar.gz
 
-echo "Provisioned: $(rustc --version), $(sccache --version), runner $(./config.sh --version)"
+echo "Provisioned: $(sw_vers -productName) $(sw_vers -productVersion), $(git --version), $(rustc --version), $(sccache --version), runner $(./config.sh --version)"
 EOF
 
-  echo "==> Stopping $BASE_VM cleanly..."
-  tart stop "$BASE_VM"
-  wait "$INIT_RUN_PID" 2>/dev/null || true
-  INIT_RUN_PID=""
+  echo "==> Stopping $vm cleanly..."
+  tart stop "$vm"
+  wait "$run_pid" 2>/dev/null || true
   trap - EXIT
+}
+
+init_base() {
+  need tart
+  need sshpass
+  need curl
+  need jq
+
+  echo "==> Cloning $BASE_IMAGE into $BASE_VM..."
+  if tart list -q | grep -Fxq "$BASE_VM"; then
+    echo "error: VM '$BASE_VM' already exists. Delete it first with: tart delete $BASE_VM" >&2
+    echo "       (or run 'provision-base' to update the tools in it without changing its macOS)" >&2
+    exit 1
+  fi
+  tart clone "$BASE_IMAGE" "$BASE_VM"
+  tart set "$BASE_VM" --cpu "$VM_CPUS" --memory "$VM_MEM_MB" --disk-size "$VM_DISK_GB"
+
+  provision_vm "$BASE_VM"
   echo "==> Base image '$BASE_VM' is ready."
+}
+
+provision_base() {
+  need tart
+  need sshpass
+  need curl
+  need jq
+
+  if ! tart list -q | grep -Fxq "$BASE_VM"; then
+    echo "error: base VM '$BASE_VM' not found. Run: scripts/tart-runner.sh init-base" >&2
+    exit 1
+  fi
+  provision_vm "$BASE_VM"
+  echo "==> Base image '$BASE_VM' is up to date. Runners pick it up from their next job."
 }
 
 run_one_job() {
@@ -193,14 +234,25 @@ run_one_job() {
   ip="$(wait_for_vm_ssh "$vm")" || return 1
   echo "==> Registering ephemeral runner '$runner_name' (label: $RUNNER_LABEL) on $ip..."
 
-  vm_ssh "$ip" "bash -euo pipefail -s" "$REPO" "$runner_name" "$RUNNER_LABEL" "$reg_token" "$SLOT" <<'EOF' || return 1
+  local job_status=0
+  vm_ssh "$ip" "bash -euo pipefail -s" "$REPO" "$runner_name" "$RUNNER_LABEL" "$reg_token" "$SLOT" "$MIN_GIT" <<'EOF' || job_status=$?
 REPO="$1"
 RUNNER_NAME="$2"
 RUNNER_LABEL="$3"
 REG_TOKEN="$4"
 SLOT="$5"
+MIN_GIT="$6"
 
 export PATH="/opt/homebrew/bin:$HOME/.cargo/bin:$PATH"
+
+# Refuse to take jobs from an image whose git is too old for the test suite:
+# better a clear message here than failing tests in CI.
+git_version="$(git --version | awk '{print $3}')"
+if [ "$(printf '%s\n%s\n' "$MIN_GIT" "$git_version" | sort -t. -k1,1n -k2,2n -k3,3n | head -1)" != "$MIN_GIT" ]; then
+  echo "error: git in the base image is $git_version ($(command -v git)), need $MIN_GIT or later." >&2
+  echo "       Run: scripts/tart-runner.sh provision-base" >&2
+  exit 78
+fi
 SHARED_CACHE="/Volumes/My Shared Files/tempest-cache"
 if [ -d "$SHARED_CACHE" ]; then
   mkdir -p "$SHARED_CACHE/sccache" "$SHARED_CACHE/cargo-slot-${SLOT}"
@@ -221,6 +273,9 @@ cd "$HOME/actions-runner"
 
 ./run.sh
 EOF
+  if [ "$job_status" -ne 0 ]; then
+    return "$job_status"
+  fi
   echo "==> Job complete on $runner_name; destroying ephemeral VM $vm..."
   [ "$interrupted" = 0 ]
 }
@@ -249,7 +304,11 @@ run_loop() {
   while true; do
     local status=0
     run_one_job || status=$?
-    if [ "$status" -ne 0 ]; then
+    if [ "$status" -eq 78 ]; then
+      # The base image is unfit (git too old): retrying would only fail again.
+      echo "error: stopping the runner loop until the base image is updated." >&2
+      exit 78
+    elif [ "$status" -ne 0 ]; then
       echo "warning: runner iteration exited with status $status; retrying in 10s..." >&2
       sleep 10
     else
@@ -278,10 +337,11 @@ cleanup_all() {
 
 case "${1:-}" in
   init-base) init_base ;;
+  provision-base) provision_base ;;
   run) shift; run_loop "$@" ;;
   cleanup) cleanup_all ;;
   *)
-    echo "Usage: $0 {init-base|run [--once]|cleanup}" >&2
+    echo "Usage: $0 {init-base|provision-base|run [--once]|cleanup}" >&2
     exit 2
     ;;
 esac

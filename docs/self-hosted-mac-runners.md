@@ -84,9 +84,24 @@ From a checkout of `tempest-rs`:
 TEMPEST_TART_CPUS=6 TEMPEST_TART_MEM_MB=12288 scripts/tart-runner.sh init-base
 ```
 
-This pulls `ghcr.io/cirruslabs/macos-sequoia-xcode:latest`, installs the pinned
-Rust toolchain from `rust-toolchain.toml` (plus `rustfmt`, `clippy`, and
+This pulls `ghcr.io/cirruslabs/macos-tahoe-xcode:latest` (override with
+`TEMPEST_TART_SOURCE`), installs Homebrew's `git`, the pinned Rust toolchain
+from `rust-toolchain.toml` (plus `rustfmt`, `clippy`, and
 `x86_64-apple-darwin`), `sccache`, and the GitHub Actions ARM64 runner binary.
+
+The host must run the same macOS as the image or a later one: Tart cannot
+boot a guest newer than its host.
+
+Release builds run on these VMs, so the image's Xcode is the SDK the shipped
+app links against. Keep it current with the macOS you develop on; the
+deployment target (`LSMinimumSystemVersion` in `scripts/bundle.sh`) does not
+depend on it.
+
+**Why Homebrew's git:** Apple's `/usr/bin/git` (2.39 on the Sequoia image)
+fails several `tempest-core` tests. The job's `PATH` puts `/opt/homebrew/bin`
+first, and each job refuses to register if `git` is older than 2.54
+(`TEMPEST_RUNNER_MIN_GIT`), with a message telling you to run
+`provision-base`.
 
 ### 3. Run an ephemeral runner
 
@@ -113,10 +128,18 @@ Rust toolchain from `rust-toolchain.toml` (plus `rustfmt`, `clippy`, and
   scripts/tart-runner.sh cleanup
   ```
 
-### Updating the base image after a Rust toolchain bump
+### Updating the base image
 
-When `rust-toolchain.toml` changes, rebuild the golden image so jobs don't
-download the new toolchain on every ephemeral run:
+When `rust-toolchain.toml` changes, or to bring git, `sccache` and the runner
+binary up to date, update the golden image in place (jobs already running keep
+their own clone; new jobs get the update):
+
+```sh
+scripts/tart-runner.sh provision-base
+```
+
+To move to a newer macOS or Xcode image (or after changing
+`TEMPEST_TART_SOURCE`), rebuild it from scratch:
 
 ```sh
 tart delete tempest-ci-base

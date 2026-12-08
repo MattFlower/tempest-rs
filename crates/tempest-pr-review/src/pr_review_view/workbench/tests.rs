@@ -2255,6 +2255,30 @@ fn long_critique_titles_wrap_and_long_file_chips_stay_within_card(cx: &mut TestA
         "huge path tooltip {huge_tip:?} did not wrap taller than short tooltip {short_tip:?}"
     );
 
+    // A malformed path full of newlines flattens them so the tooltip stays within the viewport.
+    cx.simulate_mouse_move(
+        gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(0.)),
+        None,
+        Modifiers::default(),
+    );
+    draw(cx);
+    let multiline_path = format!("missing.rs{}tail.rs", "\n".repeat(100));
+    edit_finding(&view, cx, |finding| {
+        finding.path = multiline_path;
+        finding.line = 17;
+        finding.grounded = false;
+    });
+    draw(cx);
+    let multiline_chip = cx.debug_bounds("guide-critique-0").expect("multiline chip");
+    hover(cx, multiline_chip.center());
+    let multiline_tip =
+        cx.debug_bounds("guide-critique-0-tooltip").expect("multiline tooltip rendered");
+    assert!(
+        multiline_tip.bottom() <= viewport.height,
+        "multiline path tooltip {multiline_tip:?} overflows viewport height {:?}",
+        viewport.height
+    );
+
     // Long path without a line number also stays within the card and omits the line suffix.
     edit_finding(&view, cx, |finding| {
         finding.path = long_path.into();

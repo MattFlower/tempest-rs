@@ -501,15 +501,17 @@ fn choice_pill(
 
 const UNGROUNDED_ANCHOR_NOTE: &str = "This anchor could not be found in the diff";
 
-/// Parts of a file-location chip tooltip: the full `path:line` and an optional
-/// warning note when the anchor is ungrounded. Kept separate so a path cannot
-/// spoof the ungrounded warning.
+/// Parts of a file-location chip tooltip: the full `path:line` (with line
+/// breaks flattened so a malformed path cannot push the line suffix or
+/// ungrounded warning offscreen) and an optional warning note when the anchor
+/// is ungrounded. Kept separate so a path cannot spoof the ungrounded warning.
 pub fn file_chip_tooltip_parts(
     path: &str,
     line: usize,
     grounded: bool,
 ) -> (String, Option<&'static str>) {
-    (location_label(path, line), (!grounded).then_some(UNGROUNDED_ANCHOR_NOTE))
+    let location = location_label(path, line).replace(['\r', '\n'], " ");
+    (location, (!grounded).then_some(UNGROUNDED_ANCHOR_NOTE))
 }
 
 /// Maximum tooltip width for a file chip, clamped to fit inside the viewport.
@@ -586,8 +588,9 @@ fn file_chip(
     div()
         .id(id)
         .debug_selector(move || selector)
+        .flex_none()
         .min_w_0()
-        .max_w_full()
+        .max_w(px(320.))
         .h(px(20.))
         .px(px(6.))
         .flex()
@@ -1540,23 +1543,16 @@ pub fn render_chapter_header(
                                 .child(format!("{}.", i + 1)),
                         )
                         .when(!step.path.is_empty(), |row| {
-                            row.child(
-                                file_chip(
-                                    format!("guide-trace-{id}-{i}"),
-                                    &step.path,
-                                    step.line,
-                                    step.grounded,
-                                    &on_jump_file,
-                                )
-                                .max_w(px(320.)),
-                            )
+                            row.child(file_chip(
+                                format!("guide-trace-{id}-{i}"),
+                                &step.path,
+                                step.line,
+                                step.grounded,
+                                &on_jump_file,
+                            ))
                         })
                         .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_color(theme::subtext1())
-                                .child(step.detail.clone()),
+                            div().flex_1().text_color(theme::subtext1()).child(step.detail.clone()),
                         ),
                 );
             }
@@ -1766,13 +1762,17 @@ fn critique_tab(
                                 }),
                         )
                         .when(!finding.path.is_empty(), |row| {
-                            row.child(file_chip(
-                                format!("guide-critique-{i}"),
-                                &finding.path,
-                                finding.line,
-                                finding.grounded,
-                                &callbacks.on_jump_file,
-                            ))
+                            row.child(
+                                file_chip(
+                                    format!("guide-critique-{i}"),
+                                    &finding.path,
+                                    finding.line,
+                                    finding.grounded,
+                                    &callbacks.on_jump_file,
+                                )
+                                .flex_shrink(1.)
+                                .max_w_full(),
+                            )
                         }),
                 )
                 .child(
@@ -2183,6 +2183,10 @@ mod tests {
         assert_eq!(
             file_chip_tooltip_parts("src/a.rs", 12, false),
             ("src/a.rs:12".into(), Some(UNGROUNDED_ANCHOR_NOTE))
+        );
+        assert_eq!(
+            file_chip_tooltip_parts("missing.rs\n\ntail.rs", 17, false),
+            ("missing.rs  tail.rs:17".into(), Some(UNGROUNDED_ANCHOR_NOTE))
         );
         assert_eq!(jump_line(0), None);
         assert_eq!(jump_line(4), Some(4));

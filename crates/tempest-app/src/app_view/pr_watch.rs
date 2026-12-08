@@ -23,7 +23,7 @@ use tempest_core::attention::Activity;
 use tempest_core::config::PrDefaultsConfig;
 use tempest_core::hosts;
 use tempest_core::pr::detail::{self, BranchPr, OpenBranchPrs, PrState};
-use tempest_core::pr::review::{self, Detail, DetailState};
+use tempest_core::pr::review::{self, Detail, DetailState, Mergeable};
 use tempest_core::pr::watch::{self, Action, Delivery, Feedback, Watch, WatchStore};
 use tempest_core::pr::{self, host as pr_host};
 use tempest_core::session_state::OpenPrState;
@@ -45,6 +45,11 @@ const TICK: Duration = Duration::from_secs(5);
 const SELECTED_EVERY: Duration = Duration::from_secs(20);
 /// Watched pull requests anywhere else (unfocused worktrees, closed panel, etc.).
 const WATCHED_EVERY: Duration = Duration::from_secs(30);
+/// Fast retry interval when an open pull request's mergeability is `Unknown`
+/// (right after our REST probe wakes GitHub's background calculation worker).
+const UNKNOWN_MERGEABLE_EVERY: Duration = Duration::from_secs(5);
+/// Maximum consecutive fast `Unknown` retries before falling back to normal cadence.
+const MAX_FAST_UNKNOWN_POLLS: u32 = 4;
 /// Backoff for pull requests `gh` could not read at the last ask.
 const UNREADABLE_EVERY: Duration = Duration::from_secs(120);
 /// How often background agent transcripts are scanned for newly opened PRs.
@@ -55,6 +60,8 @@ const BRANCH_SCAN_EVERY: Duration = Duration::from_secs(60);
 /// (for example in truncated >500-PR repositories or linked fork PRs) so merged
 /// or closed PRs never stay stuck open in the sidebar indefinitely.
 const BACKGROUND_OPEN_EVERY: Duration = Duration::from_secs(180);
+/// Minimum gap between turn-completion nudged PR discovery scans.
+const MIN_DISCOVERY_NUDGE_GAP: Duration = Duration::from_secs(10);
 /// Merges tried at one head before giving up on it.
 const MERGE_TRIES: u32 = 3;
 
@@ -168,6 +175,18 @@ pub(super) struct PrWork {
     scanning_branches: usize,
     /// When the last background branch-based PR discovery scan started.
     last_branch_scan: Option<Instant>,
+    /// Consecutive polls that returned `Mergeable::Unknown` for an open/draft PR.
+    unknown_mergeable_polls: HashMap<String, u32>,
+    /// PR URLs for which `gh pr merge` succeeded (direct merge or merge-queue
+    /// enqueue) and whose transition to `DetailState::Merged` is awaited before
+    /// refreshing sibling open PRs in the same repository.
+    pending_merge_confirm: HashSet<String>,
+    /// PR URLs whose confirmed transition to `DetailState::Merged` has already
+    /// triggered a sibling open-PR refresh.
+    merged_siblings_polled: HashSet<String>,
+    /// Set when an agent finishes a turn in a worktree without a known open PR so
+    /// the next tick discovers any newly opened PR promptly.
+    nudge_discovery: bool,
 }
 
 impl PrWork {
@@ -331,9 +350,40 @@ impl AppCore {
     }
 
     fn tick_pr_watch(&mut self, cx: &mut Context<Self>) {
+        if self.pr_work.nudge_discovery {
+            if !self.pr_work.scanning_transcripts
+                && self
+                    .pr_work
+                    .last_transcript_scan
+                    .is_none_or(|at| at.elapsed() >= MIN_DISCOVERY_NUDGE_GAP)
+            {
+                self.discover_session_prs(cx);
+            }
+            if self.pr_work.scanning_branches == 0
+                && self
+                    .pr_work
+                    .last_branch_scan
+                    .is_none_or(|at| at.elapsed() >= MIN_DISCOVERY_NUDGE_GAP)
+            {
+                self.pr_work.nudge_discovery = false;
+                self.discover_branch_prs(cx);
+            }
+        }
         self.maybe_discover_session_prs(cx);
         self.maybe_discover_branch_prs(cx);
         self.poll_prs(cx);
+    }
+
+    /// Nudge background PR discovery when an agent finishes a turn in a worktree
+    /// that does not yet have a known open pull request.
+    pub(super) fn nudge_pr_discovery_for_worktree(&mut self, worktree: &str) {
+        if worktree.is_empty() || !self.is_known_worktree(worktree) {
+            return;
+        }
+        if self.worktree_pr_state(worktree).is_some_and(|known| !self.pr_is_done(&known.pr_url)) {
+            return;
+        }
+        self.pr_work.nudge_discovery = true;
     }
 
     /// Merge `pr-watch.json` loaded from disk by replaying any per-option
@@ -355,6 +405,7 @@ impl AppCore {
         for url in pending_polls {
             let watch = self.pr_watch.prs.get(&url);
             let should_poll = watch.is_some_and(Watch::is_active)
+                || self.pr_work.pending_merge_confirm.contains(&url)
                 || (defaults_on && watch.is_none_or(Watch::is_receipt_only));
             if should_poll {
                 self.poll_pr(url, cx);
@@ -1435,15 +1486,20 @@ impl AppCore {
             .map(|(url, _)| url.clone())
             .collect();
         let background = self.background_known_prs();
+        let pending_merges: Vec<String> =
+            self.pr_work.pending_merge_confirm.iter().cloned().collect();
         let mut due: Vec<String> = Vec::new();
         let defaults_on = self.config.pr_defaults.as_ref().is_some_and(PrDefaultsConfig::any_on);
-        for url in shown.iter().chain(&rest).chain(&watched).chain(&background) {
+        for url in
+            shown.iter().chain(&rest).chain(&watched).chain(&background).chain(&pending_merges)
+        {
             // Coalesce periodic polls while one is already in flight so a slow
             // fetch finishes instead of being repeatedly superseded.
             if due.contains(url) || self.pr_work.is_polling(url) {
                 continue;
             }
             let on_show = shown.contains(url);
+            let awaiting_merge = self.pr_work.pending_merge_confirm.contains(url);
             let watch = self.pr_watch.prs.get(url);
             let needs_initial_poll = !watch.is_some_and(|w| w.dismissed || w.finished)
                 && (self.pr_statuses.get(url).and_then(|(_, detail)| detail.as_ref()).is_none()
@@ -1451,7 +1507,18 @@ impl AppCore {
                         && defaults_on
                         && !self.pr_is_done(url)
                         && watch.is_none_or(Watch::is_receipt_only)));
-            let every = if watch.is_some_and(Watch::is_active) {
+            let has_fast_unknown_retry = (watch.is_some_and(Watch::is_active) || on_show)
+                && self.pr_statuses.get(url).and_then(|(_, d)| d.as_ref()).is_some_and(|d| {
+                    matches!(d.state, DetailState::Open | DetailState::Draft)
+                        && d.mergeable == Mergeable::Unknown
+                })
+                && self.pr_work.unknown_mergeable_polls.get(url).copied().unwrap_or(0)
+                    <= MAX_FAST_UNKNOWN_POLLS;
+            let every = if has_fast_unknown_retry {
+                Some(UNKNOWN_MERGEABLE_EVERY)
+            } else if watch.is_some_and(Watch::is_active)
+                || (awaiting_merge && !self.pr_is_done(url))
+            {
                 Some(if on_show { SELECTED_EVERY } else { WATCHED_EVERY })
             } else if on_show && !self.pr_is_done(url) {
                 Some(SELECTED_EVERY)
@@ -1496,6 +1563,7 @@ impl AppCore {
 
     /// Ask GitHub about one pull request now, and act on the answer.
     pub(super) fn poll_pr(&mut self, url: String, cx: &mut Context<Self>) {
+        let url = pr_key(&url);
         let Some((owner, repo, number)) = review::parse_pr_reference(&url) else {
             return;
         };
@@ -1528,9 +1596,36 @@ impl AppCore {
                 // about less often.
                 match fetched {
                     Ok((detail, feedback)) => {
+                        let was_previously_open =
+                            this.pr_statuses.get(&url).and_then(|(_, d)| d.as_ref()).is_some_and(
+                                |d| matches!(d.state, DetailState::Open | DetailState::Draft),
+                            );
+                        this.record_unknown_mergeable_count(&url, &detail);
                         this.pr_work.unreadable.remove(&url);
                         this.pr_statuses
                             .insert(url.clone(), (Instant::now(), Some(detail.clone())));
+                        match detail.state {
+                            DetailState::Merged => {
+                                let merge_requested =
+                                    this.pr_work.pending_merge_confirm.remove(&url);
+                                if (merge_requested || was_previously_open)
+                                    && this.pr_work.merged_siblings_polled.insert(url.clone())
+                                {
+                                    this.poll_sibling_open_prs(
+                                        &detail.owner,
+                                        &detail.repo,
+                                        detail.number,
+                                        cx,
+                                    );
+                                }
+                            }
+                            DetailState::Closed => {
+                                this.pr_work.pending_merge_confirm.remove(&url);
+                            }
+                            DetailState::Open | DetailState::Draft => {
+                                this.pr_work.merged_siblings_polled.remove(&url);
+                            }
+                        }
                         if !this.pr_work.loaded {
                             if this.pr_watch.prs.get(&url).is_some_and(Watch::is_active)
                                 || this
@@ -1570,6 +1665,150 @@ impl AppCore {
             });
         })
         .detach();
+    }
+
+    fn record_unknown_mergeable_count(&mut self, url: &str, detail: &Detail) {
+        if matches!(detail.state, DetailState::Open | DetailState::Draft)
+            && detail.mergeable == Mergeable::Unknown
+        {
+            *self.pr_work.unknown_mergeable_polls.entry(url.to_owned()).or_insert(0) += 1;
+        } else {
+            self.pr_work.unknown_mergeable_polls.remove(url);
+        }
+    }
+
+    /// Notice an actionable status change observed by PR Review (such as a
+    /// newly seen merge conflict or terminal state on a watched/worktree PR) by
+    /// routing through the sequenced [`Self::poll_pr`] pipeline so older PR
+    /// Review snapshots never overwrite newer watch polls or bypass review
+    /// feedback fetches.
+    pub(super) fn on_pr_detail_observed(&mut self, detail: Detail, cx: &mut Context<Self>) {
+        let raw_url = if detail.url.is_empty() {
+            format!("https://github.com/{}/{}/pull/{}", detail.owner, detail.repo, detail.number)
+        } else {
+            detail.url.clone()
+        };
+        let url = pr_key(&raw_url);
+        if url.is_empty() || self.pr_watch.get(&url).dismissed {
+            return;
+        }
+        let is_watched = self.pr_watch.prs.get(&url).is_some_and(Watch::is_active);
+        let is_known_worktree_pr = self.pr_worktree_path(&url).is_some();
+        if !is_watched && !is_known_worktree_pr {
+            return;
+        }
+        let cached = self.pr_statuses.get(&url).and_then(|(_, d)| d.as_ref());
+        let needs_poll = match cached {
+            None => true,
+            Some(prev) => {
+                let new_conflict = detail.mergeable == Mergeable::Conflicting
+                    && !(prev.mergeable == Mergeable::Conflicting
+                        && prev.head_ref_oid == detail.head_ref_oid
+                        && prev.base_ref_name == detail.base_ref_name);
+                let newly_closed_or_merged =
+                    matches!(detail.state, DetailState::Merged | DetailState::Closed)
+                        && matches!(prev.state, DetailState::Open | DetailState::Draft);
+                new_conflict || newly_closed_or_merged
+            }
+        };
+        if needs_poll {
+            self.pr_work.unknown_mergeable_polls.remove(&url);
+            self.poll_pr_or_queue(url, cx);
+        }
+    }
+
+    /// Record that `gh pr merge` succeeded for `owner/repo#merged_number` and
+    /// poll it immediately; once GitHub confirms `DetailState::Merged` (whether
+    /// immediately or after a merge queue), [`Self::poll_sibling_open_prs`]
+    /// re-polls sibling open pull requests in the same repository.
+    pub(super) fn on_pr_merge_requested(
+        &mut self,
+        owner: &str,
+        repo: &str,
+        merged_number: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let merged_url = pr_key(&format!("https://github.com/{owner}/{repo}/pull/{merged_number}"));
+        if merged_url.is_empty() {
+            return;
+        }
+        self.pr_work.pending_merge_confirm.insert(merged_url.clone());
+        if self.pr_work.loaded {
+            self.poll_pr(merged_url, cx);
+        } else {
+            self.pr_work.poll_after_load.insert(merged_url);
+        }
+    }
+
+    /// Re-poll sibling open pull requests in `owner/repo` right after
+    /// `merged_number` is confirmed merged, superseding any pre-merge in-flight
+    /// polls so newly created merge conflicts are detected immediately.
+    fn poll_sibling_open_prs(
+        &mut self,
+        owner: &str,
+        repo: &str,
+        merged_number: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let merged_url = pr_key(&format!("https://github.com/{owner}/{repo}/pull/{merged_number}"));
+        let mut siblings: Vec<String> = Vec::new();
+        let mut consider = |candidate: &str| {
+            let key = pr_key(candidate);
+            if key.is_empty() || key == merged_url || siblings.contains(&key) {
+                return;
+            }
+            let Some((c_owner, c_repo, c_num)) = review::parse_pr_reference(&key) else {
+                return;
+            };
+            if c_num == merged_number
+                || !c_owner.eq_ignore_ascii_case(owner)
+                || !c_repo.eq_ignore_ascii_case(repo)
+            {
+                return;
+            }
+            siblings.push(key);
+        };
+        for (url, watch) in &self.pr_watch.prs {
+            if watch.is_active() {
+                consider(url);
+            }
+        }
+        for (url, (_, detail)) in &self.pr_statuses {
+            if detail
+                .as_ref()
+                .is_none_or(|d| matches!(d.state, DetailState::Open | DetailState::Draft))
+            {
+                consider(url);
+            }
+        }
+        for url in self.background_known_prs() {
+            consider(&url);
+        }
+        for sibling in siblings {
+            if self.pr_watch.get(&sibling).dismissed || self.pr_is_done(&sibling) {
+                continue;
+            }
+            self.pr_work.unknown_mergeable_polls.remove(&sibling);
+            self.poll_pr_or_queue(sibling, cx);
+        }
+    }
+
+    /// Immediately poll `owner/repo#number` (superseding any pre-conflict poll)
+    /// when `gh pr merge` fails with a git merge conflict.
+    pub(super) fn on_pr_merge_conflict(
+        &mut self,
+        owner: &str,
+        repo: &str,
+        number: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let url = pr_key(&format!("https://github.com/{owner}/{repo}/pull/{number}"));
+        if self.pr_watch.get(&url).dismissed {
+            return;
+        }
+        self.pr_work.unknown_mergeable_polls.remove(&url);
+        self.poll_pr_or_queue(url, cx);
+        cx.notify();
     }
 
     /// Watch a pull request seen for the first time as Settings → Agents
@@ -1828,6 +2067,8 @@ impl AppCore {
         feedback: Option<&Feedback>,
         cx: &mut Context<Self>,
     ) {
+        let canonical = pr_key(url);
+        let url = canonical.as_str();
         if !self.pr_work.loaded {
             // Gate automated actions until `pr-watch.json` finishes loading and
             // replaying queued options so saved receipts are never missed and
@@ -1839,6 +2080,9 @@ impl AppCore {
         }
         if !self.pr_watch.prs.get(url).is_some_and(Watch::is_active) {
             return;
+        }
+        if detail.mergeable == Mergeable::Conflicting {
+            self.pr_work.merge_failures.remove(url);
         }
         let viewer = self.pr_viewer.clone();
         let watch = self.pr_watch.entry(url);
@@ -2071,7 +2315,7 @@ impl AppCore {
         self.notice = Some(format!("Merging #{number}: its checks pass…"));
         cx.spawn(async move |this, cx| {
             let merged = {
-                let head_oid = head_oid.clone();
+                let (owner, repo, head_oid) = (owner.clone(), repo.clone(), head_oid.clone());
                 cx.background_executor()
                     .spawn(async move {
                         let method = watch::merge_method(&tools, &owner, &repo);
@@ -2084,8 +2328,12 @@ impl AppCore {
                     Ok(()) => {
                         this.pr_work.merge_failures.remove(&url);
                         this.notice = Some(format!("Merged #{number}."));
+                        this.on_pr_merge_requested(&owner, &repo, number, cx);
+                        cx.notify();
+                        return;
                     }
                     Err(error) => {
+                        let is_conflict = review::is_merge_conflict_error(&error);
                         let failures = this.pr_work.merge_failures.entry(url.clone()).or_default();
                         if failures.0 != head_oid {
                             *failures = (head_oid.clone(), 0);
@@ -2093,20 +2341,27 @@ impl AppCore {
                         failures.1 += 1;
                         let again = failures.1 < MERGE_TRIES;
                         if again {
-                            // Tried again at a later poll.
+                            // Tried again at a later poll (including if a base-branch
+                            // update resolves a conflict without moving this PR's head).
                             let watch = this.pr_watch.entry(&url);
                             if watch.merge_tried.as_deref() == Some(head_oid.as_str()) {
                                 watch.merge_tried = None;
                             }
                             this.save_pr_watch(cx);
                         }
-                        this.notice = Some(if again {
+                        this.notice = Some(if is_conflict {
+                            format!("Could not merge #{number}: it has merge conflicts.")
+                        } else if again {
                             format!("Could not merge #{number} (it will try again): {error}")
                         } else {
                             format!(
                                 "Could not merge #{number}, and gave up on this commit: {error}"
                             )
                         });
+                        if is_conflict {
+                            this.on_pr_merge_conflict(&owner, &repo, number, cx);
+                            return;
+                        }
                     }
                 }
                 // Seen merged, or as it is now, at once.
@@ -2282,6 +2537,7 @@ impl AppView {
             if on {
                 core.pr_work.archive_put_off.remove(&url);
                 core.pr_work.merge_failures.remove(&url);
+                core.pr_work.unknown_mergeable_polls.remove(&url);
             }
             if !core.pr_work.loaded {
                 core.pr_work.pending_ops.push((url.clone(), op.clone()));
@@ -3906,6 +4162,301 @@ esac
             core.read_with(cx, |core, _| {
                 core.pr_is_done(fork_url) && core.sidebar_open_prs(&scratch.worktree).is_empty()
             })
+        });
+    }
+
+    #[gpui_kit::test]
+    fn unknown_mergeability_probes_rest_retries_fast_and_autofixes_conflict(
+        cx: &mut TestAppContext,
+    ) {
+        use std::sync::Arc;
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        eventually(cx, "pr-watch.json read", |cx| {
+            core.read_with(cx, |core, _| core.pr_work.loaded)
+        });
+
+        let pr_url = "https://github.com/o/r/pull/30";
+        let state_file = scratch.config.join("rest-probe-count");
+        let gh = scratch.config.join("fake-gh-unknown-conflict");
+        // Simulates GitHub after `main` advances:
+        // - `gh pr view` (GraphQL) stays stuck returning `"mergeable": "UNKNOWN"`.
+        // - First `gh api repos/o/r/pulls/30` returns `mergeable: null` (enqueuing
+        //   GitHub's background worker).
+        // - Second `gh api repos/o/r/pulls/30` returns `mergeable: false, mergeable_state: "dirty"`.
+        write_executable(
+            &gh,
+            &format!(
+                r#"#!/bin/sh
+case "$*" in
+  "api user --jq .login")
+    printf 'me\n'
+    ;;
+  "pr view 30 "*)
+    cat <<'JSON'
+{{"number":30,"title":"Conflicting after main moved","body":"","state":"OPEN","isDraft":false,"author":{{"login":"me"}},"url":"https://github.com/o/r/pull/30","headRefName":"feat/30","headRefOid":"3030303030303030303030303030303030303030","baseRefName":"main","isCrossRepository":false,"createdAt":"2026-12-07T10:05:00Z","updatedAt":"2026-12-07T10:05:00Z","additions":4,"deletions":1,"changedFiles":1,"mergeable":"UNKNOWN","mergeStateStatus":"UNKNOWN","reviewDecision":null,"statusCheckRollup":[],"labels":[]}}
+JSON
+    ;;
+  "api repos/o/r/pulls/30")
+    if [ ! -f '{}' ]; then
+      printf '1' > '{}'
+      printf '{{"state":"open","mergeable":null,"mergeable_state":"unknown","head":{{"sha":"3030303030303030303030303030303030303030"}},"base":{{"ref":"main"}}}}\n'
+    else
+      printf '{{"state":"open","mergeable":false,"mergeable_state":"dirty","head":{{"sha":"3030303030303030303030303030303030303030"}},"base":{{"ref":"main"}}}}\n'
+    fi
+    ;;
+  "api graphql "*)
+    printf '{{"data":{{"repository":{{"pullRequest":{{"reviewThreads":{{"nodes":[]}},"comments":{{"nodes":[]}},"reviews":{{"nodes":[]}}}}}}}}}}\n'
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+"#,
+                state_file.display(),
+                state_file.display(),
+            ),
+        );
+
+        let recorder = Arc::new(RecordingAgentPost { sent: parking_lot::Mutex::new(Vec::new()) });
+        let worktree = scratch.worktree.clone();
+        core.update(cx, |core, cx| {
+            core.config.gh_path = Some(gh.to_string_lossy().into_owned());
+            core.pick_post = Some(recorder.clone());
+            core.pr_viewer = Some("me".into());
+            core.hosted.insert(
+                "agent-30".into(),
+                crate::app_view::agents::Hosted {
+                    address: "t30".into(),
+                    worktree: worktree.clone(),
+                    kind: "antigravity".into(),
+                    pid: None,
+                    state: Some("idle".into()),
+                    labelled_at: 0,
+                    turn: 1,
+                    seen_turn: 0,
+                    session: None,
+                    instance: None,
+                    created_ms: 1000,
+                    notify_on_complete: true,
+                },
+            );
+            let watch = core.pr_watch.entry(pr_url);
+            watch.enable_auto_fix(Some("agent-30".into()), "2026-12-07T10:00:00Z".into());
+            watch.worktree_path = Some(worktree.clone());
+            core.poll_pr(pr_url.into(), cx);
+        });
+
+        // First poll probed REST (creating `state_file`) and observed `Unknown`.
+        eventually(cx, "first poll completed with Unknown mergeability", |cx| {
+            core.read_with(cx, |core, _| {
+                !core.pr_work.is_polling(pr_url)
+                    && core.pr_work.unknown_mergeable_polls.get(pr_url) == Some(&1)
+            })
+        });
+        assert!(state_file.exists(), "first poll must probe REST endpoint on Unknown");
+        assert!(recorder.sent.lock().is_empty());
+
+        // Age status by just over UNKNOWN_MERGEABLE_EVERY (6s < WATCHED_EVERY 30s)
+        // and verify `poll_prs` re-polls on the fast 5s cadence rather than waiting 30s.
+        core.update(cx, |core, cx| {
+            let detail = core.pr_statuses.get(pr_url).and_then(|(_, d)| d.clone());
+            core.pr_statuses.insert(
+                pr_url.into(),
+                (
+                    std::time::Instant::now()
+                        - super::UNKNOWN_MERGEABLE_EVERY
+                        - std::time::Duration::from_secs(1),
+                    detail,
+                ),
+            );
+            core.poll_prs(cx);
+        });
+
+        eventually(cx, "fast retry resolves REST dirty state and tells agent", |cx| {
+            recorder.sent.lock().len() == 1
+                && core.read_with(cx, |core, _| {
+                    core.pr_watch.get(pr_url).reported_conflict.is_some()
+                        && !core.pr_work.unknown_mergeable_polls.contains_key(pr_url)
+                })
+        });
+
+        let sent = recorder.sent.lock();
+        assert_eq!(sent[0].0, "agent-30");
+        assert!(
+            sent[0].1.contains("has merge conflicts with `main`"),
+            "unexpected auto-fix message: {}",
+            sent[0].1
+        );
+    }
+
+    #[gpui_kit::test]
+    fn sibling_merge_and_pr_review_conflict_observation_immediately_trigger_autofix(
+        cx: &mut TestAppContext,
+    ) {
+        use std::sync::Arc;
+        use tempest_core::pr::review::Mergeable;
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let core = view.read_with(cx, |app, _| app.core.clone());
+        eventually(cx, "pr-watch.json read", |cx| {
+            core.read_with(cx, |core, _| core.pr_work.loaded)
+        });
+
+        let pr_sibling = "https://github.com/o/r/pull/31";
+        let pr_observed = "https://github.com/o/r/pull/32";
+        let gh = scratch.config.join("fake-gh-sibling");
+        write_executable(
+            &gh,
+            r#"#!/bin/sh
+case "$*" in
+  "api user --jq .login")
+    printf 'me\n'
+    ;;
+  "pr view 29 "*)
+    printf '{"number":29,"title":"Merged PR","body":"","state":"MERGED","isDraft":false,"author":{"login":"me"},"url":"https://github.com/o/r/pull/29","headRefName":"feat/29","headRefOid":"2929292929292929292929292929292929292929","baseRefName":"main","isCrossRepository":false,"createdAt":"2026-12-07T10:05:00Z","updatedAt":"2026-12-07T10:10:00Z","additions":1,"deletions":0,"changedFiles":1,"mergeable":"UNKNOWN","reviewDecision":null,"statusCheckRollup":[],"labels":[]}\n'
+    ;;
+  "pr view 31 "*)
+    printf '{"number":31,"title":"Sibling PR","body":"","state":"OPEN","isDraft":false,"author":{"login":"me"},"url":"https://github.com/o/r/pull/31","headRefName":"feat/31","headRefOid":"3131313131313131313131313131313131313131","baseRefName":"main","isCrossRepository":false,"createdAt":"2026-12-07T10:05:00Z","updatedAt":"2026-12-07T10:10:00Z","additions":2,"deletions":1,"changedFiles":1,"mergeable":"UNKNOWN","mergeStateStatus":"DIRTY","reviewDecision":null,"statusCheckRollup":[],"labels":[]}\n'
+    ;;
+  "pr view 32 "*)
+    printf '{"number":32,"title":"Observed PR","body":"","state":"OPEN","isDraft":false,"author":{"login":"me"},"url":"https://github.com/o/r/pull/32","headRefName":"feat/32","headRefOid":"3232323232323232323232323232323232323232","baseRefName":"main","isCrossRepository":false,"createdAt":"2026-12-07T10:05:00Z","updatedAt":"2026-12-07T10:10:00Z","additions":2,"deletions":1,"changedFiles":1,"mergeable":"CONFLICTING","mergeStateStatus":"DIRTY","reviewDecision":null,"statusCheckRollup":[],"labels":[]}\n'
+    ;;
+  "api graphql "*)
+    printf '{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]},"comments":{"nodes":[]},"reviews":{"nodes":[]}}}}}\n'
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+"#,
+        );
+
+        let recorder = Arc::new(RecordingAgentPost { sent: parking_lot::Mutex::new(Vec::new()) });
+        let worktree = scratch.worktree.clone();
+        core.update(cx, |core, cx| {
+            core.config.gh_path = Some(gh.to_string_lossy().into_owned());
+            core.pick_post = Some(recorder.clone());
+            core.pr_viewer = Some("me".into());
+            for (url, agent) in [(pr_sibling, "agent-31"), (pr_observed, "agent-32")] {
+                let w = core.pr_watch.entry(url);
+                w.enable_auto_fix(Some(agent.into()), "2026-12-07T10:00:00Z".into());
+                w.worktree_path = Some(worktree.clone());
+            }
+            // PR #31 was polled 1 second ago as clean before PR #29 merged.
+            let mut clean_31 = pr(31, "me", "2026-12-07T10:05:00Z");
+            clean_31.head_ref_oid = "3131313131313131313131313131313131313131".into();
+            clean_31.base_ref_name = "main".into();
+            clean_31.mergeable = Mergeable::Mergeable;
+            core.pr_statuses.insert(pr_sibling.into(), (std::time::Instant::now(), Some(clean_31)));
+
+            // Merging PR #29 in `o/r` (even when #29 itself was previously dismissed
+            // from the Session panel) confirms #29's MERGED state and supersedes an
+            // in-flight pre-merge poll on watched sibling PR #31!
+            core.pr_watch.entry("https://github.com/o/r/pull/29").dismissed = true;
+            let _stale_inflight = core.pr_work.start_poll(pr_sibling);
+            core.on_pr_merge_requested("o", "r", 29, cx);
+
+            // Observing a conflicting detail in PR Review for PR #32 triggers a
+            // sequenced poll that notifies agent-32!
+            let mut observed_32 = pr(32, "me", "2026-12-07T10:05:00Z");
+            observed_32.head_ref_oid = "3232323232323232323232323232323232323232".into();
+            observed_32.base_ref_name = "main".into();
+            observed_32.mergeable = Mergeable::Conflicting;
+            core.on_pr_detail_observed(observed_32, cx);
+        });
+
+        eventually(cx, "both sibling merge and PR Review observation notified agents", |cx| {
+            recorder.sent.lock().len() == 2
+                && core.read_with(cx, |core, _| {
+                    core.pr_watch.get(pr_sibling).reported_conflict.is_some()
+                        && core.pr_watch.get(pr_observed).reported_conflict.is_some()
+                })
+        });
+
+        // A late, stale clean PR Review observation must NOT overwrite a newer
+        // conflicting watch status or clear `reported_conflict`.
+        core.update(cx, |core, cx| {
+            let mut stale_clean_32 = pr(32, "me", "2026-12-07T10:05:00Z");
+            stale_clean_32.head_ref_oid = "3232323232323232323232323232323232323232".into();
+            stale_clean_32.base_ref_name = "main".into();
+            stale_clean_32.mergeable = Mergeable::Mergeable;
+            core.on_pr_detail_observed(stale_clean_32, cx);
+        });
+        core.read_with(cx, |core, _| {
+            assert!(
+                core.pr_watch.get(pr_observed).reported_conflict.is_some(),
+                "stale clean PR Review detail must not clear reported_conflict"
+            );
+            assert_eq!(
+                core.pr_statuses
+                    .get(pr_observed)
+                    .and_then(|(_, d)| d.as_ref())
+                    .map(|d| d.mergeable),
+                Some(Mergeable::Conflicting)
+            );
+        });
+
+        let sent = recorder.sent.lock();
+        assert!(sent.iter().any(|(id, msg)| id == "agent-31" && msg.contains("#31")));
+        assert!(sent.iter().any(|(id, msg)| id == "agent-32" && msg.contains("#32")));
+        drop(sent);
+
+        // If `gh pr merge` fails with a conflict at head H and `main` resolves the
+        // conflict before a `Conflicting` poll is observed, `merge_tried` is cleared
+        // so Merge when ready retries and merges the same head H.
+        let pr_retry = "https://github.com/o/r/pull/33";
+        let merge_flag = scratch.config.join("merge-33-tried");
+        let merged_done = scratch.config.join("merge-33-succeeded");
+        let gh_retry = scratch.config.join("fake-gh-merge-retry");
+        write_executable(
+            &gh_retry,
+            &format!(
+                r#"#!/bin/sh
+case "$*" in
+  "api user --jq .login")
+    printf 'me\n'
+    ;;
+  "repo view o/r "*)
+    printf '{{"squashMergeAllowed":true}}\n'
+    ;;
+  "pr merge 33 "*)
+    if [ ! -f '{}' ]; then
+      printf '1' > '{}'
+      printf 'GraphQL: Merge conflict (mergePullRequest)\n' >&2
+      exit 1
+    fi
+    printf '1' > '{}'
+    exit 0
+    ;;
+  "pr view 33 "*)
+    if [ -f '{}' ]; then
+      printf '{{"number":33,"title":"Retry merge","body":"","state":"MERGED","isDraft":false,"author":{{"login":"me"}},"url":"https://github.com/o/r/pull/33","headRefName":"feat/33","headRefOid":"3333333333333333333333333333333333333333","baseRefName":"main","isCrossRepository":false,"createdAt":"2026-12-07T10:05:00Z","updatedAt":"2026-12-07T10:10:00Z","additions":1,"deletions":0,"changedFiles":1,"mergeable":"UNKNOWN","reviewDecision":null,"statusCheckRollup":[],"labels":[]}}\n'
+    else
+      printf '{{"number":33,"title":"Retry merge","body":"","state":"OPEN","isDraft":false,"author":{{"login":"me"}},"url":"https://github.com/o/r/pull/33","headRefName":"feat/33","headRefOid":"3333333333333333333333333333333333333333","baseRefName":"main","isCrossRepository":false,"createdAt":"2026-12-07T10:05:00Z","updatedAt":"2026-12-07T10:10:00Z","additions":1,"deletions":0,"changedFiles":1,"mergeable":"MERGEABLE","mergeStateStatus":"CLEAN","reviewDecision":null,"statusCheckRollup":[{{"__typename":"CheckRun","name":"ci","status":"COMPLETED","conclusion":"SUCCESS"}}],"labels":[]}}\n'
+    fi
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+"#,
+                merge_flag.display(),
+                merge_flag.display(),
+                merged_done.display(),
+                merged_done.display(),
+            ),
+        );
+        core.update(cx, |core, cx| {
+            core.config.gh_path = Some(gh_retry.to_string_lossy().into_owned());
+            let w = core.pr_watch.entry(pr_retry);
+            w.merge_when_ready = true;
+            core.poll_pr(pr_retry.into(), cx);
+        });
+        eventually(cx, "same-head merge retried and succeeded after transient conflict", |cx| {
+            merged_done.exists()
+                && core.read_with(cx, |core, _| core.pr_watch.get(pr_retry).finished)
         });
     }
 }

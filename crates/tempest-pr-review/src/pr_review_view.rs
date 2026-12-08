@@ -143,7 +143,7 @@ pub enum PrReviewEvent {
     /// worktree agents into this PR Review view (e.g. after `detail` loads).
     SyncCheckContext,
     /// Open a file from the PR's local worktree in Tempest's editor.
-    OpenFile { worktree: String, path: String, line: Option<usize> },
+    OpenFile { worktree: String, path: String, line: Option<usize>, builtin_only: bool },
     /// Show a Mermaid diagram (the guide's) in a browser tab.
     OpenMermaid { title: String, diagram: String },
     /// Persist the opt-in background guide pre-build setting in `config.json`.
@@ -2714,7 +2714,12 @@ impl PrReviewView {
                 cx,
             );
         }
-        cx.emit(PrReviewEvent::OpenFile { worktree, path: file.path.clone(), line });
+        cx.emit(PrReviewEvent::OpenFile {
+            worktree,
+            path: file.path.clone(),
+            line,
+            builtin_only: false,
+        });
     }
 
     fn recompute_diff_search(&mut self, cx: &mut Context<Self>) {
@@ -5265,8 +5270,42 @@ impl PrReviewView {
             .children(ask_drawer)
             .into_any_element();
         let diff_area: AnyElement = if self.show_ai_context {
-            ai_context_view::column(body, &self.ai, cx, |view| &mut view.ai, |_, _, _| {})
-                .into_any_element()
+            ai_context_view::column(
+                body,
+                &self.ai,
+                cx,
+                |view| &mut view.ai,
+                |_, _, _| {},
+                |view, link, modifiers, cx| match link {
+                    tempest_core::file_links::ChatLink::Web(url) => {
+                        if let Some(safe) = safe_http_url(&url) {
+                            cx.open_url(safe);
+                        }
+                    }
+                    tempest_core::file_links::ChatLink::File(file) => {
+                        let raw_rel = view
+                            .local_worktree_path()
+                            .and_then(|wt| {
+                                tempest_core::change_review::scope::relative_path(
+                                    std::path::Path::new(&wt),
+                                    &file.path,
+                                )
+                            })
+                            .unwrap_or_else(|| file.path.clone());
+                        if let Some(rel) =
+                            crate::pr_review_panels::sanitize_repo_relative_path(&raw_rel)
+                        {
+                            view.open_chat_file(
+                                &rel,
+                                file.line.unwrap_or(0) as usize,
+                                modifiers.alt,
+                                cx,
+                            );
+                        }
+                    }
+                },
+            )
+            .into_any_element()
         } else {
             div()
                 .flex_1()

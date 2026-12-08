@@ -825,13 +825,77 @@ impl AppView {
                             };
                             this.ask_about_pr(ask, window, cx);
                         }
-                        PrReviewEvent::OpenFile { worktree, path, line } => {
-                            let full = PathBuf::from(worktree).join(path);
+                        PrReviewEvent::OpenFile { worktree, path, line, builtin_only } => {
                             let worktree = worktree.clone();
+                            let raw_path = path.clone();
                             let line = line.map(|n| n as u32);
-                            this.set_pr_review_open(false, window, cx);
-                            this.select_worktree(&worktree, window, cx);
-                            this.open_file(&full.to_string_lossy(), line, None, window, cx);
+                            let builtin_only = *builtin_only;
+                            let file_ref = tempest_core::file_links::FileRef::new(raw_path.clone(), line);
+                            cx.spawn_in(window, async move |this, cx| {
+                                let resolved = cx
+                                    .background_executor()
+                                    .spawn({
+                                        let wt = worktree.clone();
+                                        async move {
+                                            use tempest_core::file_links::{ResolvedFile, resolve_local_file};
+                                            match resolve_local_file(&file_ref, std::slice::from_ref(&wt), false) {
+                                                ResolvedFile::Found(found) => {
+                                                    let valid = std::fs::canonicalize(&wt)
+                                                        .ok()
+                                                        .zip(std::fs::canonicalize(&found).ok())
+                                                        .and_then(|(canon_wt, canon_file)| {
+                                                            let rel = canon_file
+                                                                .strip_prefix(&canon_wt)
+                                                                .ok()?;
+                                                            let enters_vcs_meta = rel
+                                                                .components()
+                                                                .any(|c| {
+                                                                    let s = c
+                                                                        .as_os_str()
+                                                                        .to_string_lossy();
+                                                                    s.eq_ignore_ascii_case(".git")
+                                                                        || s.eq_ignore_ascii_case(
+                                                                            ".jj",
+                                                                        )
+                                                                });
+                                                            (!enters_vcs_meta).then_some(())
+                                                        })
+                                                        .is_some();
+                                                    if valid {
+                                                        Ok(found)
+                                                    } else {
+                                                        Err("Refused to open file outside the checked-out worktree or inside VCS metadata.".to_owned())
+                                                    }
+                                                }
+                                                ResolvedFile::Directory(dir) => {
+                                                    Err(format!("“{dir}” is a folder, not a file."))
+                                                }
+                                                ResolvedFile::Ambiguous { name, count } => Err(format!(
+                                                    "“{name}” matches {count} files in this worktree; use Go to File (⌘P) to choose one."
+                                                )),
+                                                ResolvedFile::NotFound(_) => {
+                                                    Err(format!("File not found: {raw_path}"))
+                                                }
+                                                ResolvedFile::Error(msg) => Err(msg),
+                                            }
+                                        }
+                                    })
+                                    .await;
+                                let _ = this.update_in(cx, |this, window, cx| match resolved {
+                                    Ok(full_path) => {
+                                        let editor = builtin_only
+                                            .then_some(tempest_core::pane::EditorType::BuiltIn);
+                                        this.set_pr_review_open(false, window, cx);
+                                        this.select_worktree(&worktree, window, cx);
+                                        this.open_file(&full_path, line, editor, window, cx);
+                                    }
+                                    Err(msg) => {
+                                        this.notice = Some(msg);
+                                        cx.notify();
+                                    }
+                                });
+                            })
+                            .detach();
                         }
                         PrReviewEvent::OpenMermaid { title, diagram } => {
                             // Written off the main thread, then shown as

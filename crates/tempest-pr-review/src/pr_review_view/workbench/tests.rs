@@ -717,7 +717,15 @@ fn stale_guide_updates_incrementally_via_interdiff_and_prebuild_caches_ready_prs
             "title": "Uppercase five (updated)",
             "summary": "Updated constant in src/b.rs",
             "files": [{ "path": "src/b.rs" }]
-        }]
+        }],
+        "orientation": { "one_liner": "Prebuilt guide summary" },
+        "chapters": [{
+            "id": "c2",
+            "title": "Uppercase five (updated)",
+            "summary": "Updated constant in src/b.rs",
+            "files": [{ "path": "src/b.rs" }]
+        }],
+        "post_pass": { "critique": [], "quiz": [] }
     })
     .to_string();
     let runner = Arc::new(CannedAgent { reply, prompts: Mutex::new(Vec::new()) });
@@ -1226,6 +1234,17 @@ impl ScriptedAgent {
         Arc::new(Self { replies: Mutex::new(replies.into()), prompts: Mutex::new(Vec::new()) })
     }
 
+    /// Script one outcome per full guide build (each build runs 3 parallel passes).
+    fn for_guide_builds(builds: Vec<Result<String, String>>) -> Arc<Self> {
+        let mut expanded = Vec::with_capacity(builds.len() * 3);
+        for outcome in builds {
+            for _ in 0..3 {
+                expanded.push(outcome.clone());
+            }
+        }
+        Self::new(expanded)
+    }
+
     fn call_count(&self) -> usize {
         self.prompts.lock().unwrap().len()
     }
@@ -1260,7 +1279,8 @@ fn guide_reply(one_liner: &str) -> String {
             "summary": "Renames the constant.",
             "on_critical_path": true,
             "files": [{ "path": "src/a.rs" }]
-        }]
+        }],
+        "post_pass": { "critique": [], "quiz": [] }
     })
     .to_string()
 }
@@ -1318,7 +1338,7 @@ fn building_guide_continues_in_background_when_switching_reviews(cx: &mut TestAp
     let gh = FakeGh::new(false);
     let data = tempfile::tempdir().unwrap();
     let paths = Paths::new(data.path());
-    let runner = ScriptedAgent::new(vec![Ok(guide_reply("Built while away"))]);
+    let runner = ScriptedAgent::for_guide_builds(vec![Ok(guide_reply("Built while away"))]);
     let (view, cx) = open_empty_view(cx, &gh, &paths, runner.clone());
 
     let pr7 = ("o".to_owned(), "r".to_owned(), 7);
@@ -1393,7 +1413,7 @@ fn returning_to_a_pr_while_its_guide_is_still_building_shows_progress_and_applie
     let gh = FakeGh::new(false);
     let data = tempfile::tempdir().unwrap();
     let paths = Paths::new(data.path());
-    let runner = ScriptedAgent::new(vec![Ok(guide_reply("Finished after returning"))]);
+    let runner = ScriptedAgent::for_guide_builds(vec![Ok(guide_reply("Finished after returning"))]);
     let (view, cx) = open_empty_view(cx, &gh, &paths, runner.clone());
 
     let pr7 = ("o".to_owned(), "r".to_owned(), 7);
@@ -1445,7 +1465,7 @@ fn returning_to_a_pr_while_its_guide_is_still_building_shows_progress_and_applie
                 .is_some_and(|g| g.orientation.one_liner == "Finished after returning")
         })
     });
-    assert_eq!(runner.call_count(), 1, "clicking Build Guide while in flight starts no duplicate");
+    assert_eq!(runner.call_count(), 3, "clicking Build Guide while in flight starts no duplicate");
     assert!(cx.debug_bounds("guide-brief").is_some());
     assert!(cx.debug_bounds("review-guide-building").is_none());
     view.read_with(cx, |view, _| {
@@ -1460,7 +1480,7 @@ fn multiple_prs_build_concurrently_and_background_errors_persist(cx: &mut TestAp
     let gh = FakeGh::new(false);
     let data = tempfile::tempdir().unwrap();
     let paths = Paths::new(data.path());
-    let runner = ScriptedAgent::new(vec![
+    let runner = ScriptedAgent::for_guide_builds(vec![
         Err("agent exited with status 1".into()),
         Ok(guide_reply("PR twelve guide")),
         Ok(guide_reply("PR seven recovered")),
@@ -1540,7 +1560,7 @@ fn multiple_prs_build_concurrently_and_background_errors_persist(cx: &mut TestAp
                 .is_some_and(|g| g.orientation.one_liner == "PR seven recovered")
         })
     });
-    assert_eq!(runner.call_count(), 3);
+    assert_eq!(runner.call_count(), 9);
 }
 
 #[gpui_kit::test]
@@ -1612,7 +1632,7 @@ fn stale_background_build_does_not_activate_guided_mode_or_overwrite_newer_guide
     let gh = FakeGh::new(false);
     let data = tempfile::tempdir().unwrap();
     let paths = Paths::new(data.path());
-    let runner = ScriptedAgent::new(vec![
+    let runner = ScriptedAgent::for_guide_builds(vec![
         Ok(guide_reply("Built for head A")),
         Ok(guide_reply("Built for head A again")),
     ]);
@@ -1719,7 +1739,7 @@ fn finishing_guide_build_preserves_open_inline_composer_draft(cx: &mut TestAppCo
     let data = tempfile::tempdir().unwrap();
     let paths = Paths::new(data.path());
     // Guide's first chapter points at src/a.rs while reviewer drafts a comment on src/b.rs.
-    let runner = ScriptedAgent::new(vec![Ok(guide_reply("Guide on src/a.rs"))]);
+    let runner = ScriptedAgent::for_guide_builds(vec![Ok(guide_reply("Guide on src/a.rs"))]);
     let (view, cx) = open_empty_view(cx, &gh, &paths, runner.clone());
 
     let pr7 = ("o".to_owned(), "r".to_owned(), 7);
@@ -1760,9 +1780,10 @@ fn finishing_guide_build_preserves_open_inline_composer_draft(cx: &mut TestAppCo
     // Finish the guide build while the composer is open on src/b.rs.
     gate_tx.send(()).unwrap();
     eventually(cx, "guide build finishes on PR #7", |cx| {
-        view.read_with(cx, |view, _| view.workbench.loaded_guide().is_some())
+        view.read_with(cx, |view, _| !view.workbench.is_building_guide(&pr7))
     });
     view.read_with(cx, |view, cx| {
+        assert!(view.workbench.loaded_guide().is_some());
         assert_eq!(view.diff.as_ref().unwrap().as_ref().unwrap().selected, 1);
         assert_eq!(
             view.composer,
@@ -1784,7 +1805,7 @@ fn first_build_failure_on_changes_page_notifies_and_persists_across_switches(
     let gh = FakeGh::new(false);
     let data = tempfile::tempdir().unwrap();
     let paths = Paths::new(data.path());
-    let runner = ScriptedAgent::new(vec![Err("network error".into())]);
+    let runner = ScriptedAgent::for_guide_builds(vec![Err("network error".into())]);
     let (view, cx) = open_empty_view(cx, &gh, &paths, runner.clone());
 
     let pr7 = ("o".to_owned(), "r".to_owned(), 7);
@@ -1826,5 +1847,297 @@ fn first_build_failure_on_changes_page_notifies_and_persists_across_switches(
     view.update(cx, |view, cx| view.select(pr7.clone(), cx));
     eventually(cx, "PR #7 still shows the failure card after switching away and back", |cx| {
         cx.debug_bounds("review-guide-error").is_some()
+    });
+}
+
+#[gpui_kit::test]
+fn building_a_guide_streams_orientation_before_chapters_and_post_pass_finish(
+    cx: &mut TestAppContext,
+) {
+    use super::GuideBuildMessage;
+    use std::time::Instant;
+    use tempest_core::pr::understanding::{GuideProgress, GuideStage};
+
+    struct ThreeStageRunner {
+        prompts: Mutex<Vec<String>>,
+    }
+
+    impl CommandRunner for ThreeStageRunner {
+        fn run(
+            &self,
+            invocation: &AgentInvocation,
+            _cwd: &Path,
+            _timeout: Duration,
+        ) -> Result<String, String> {
+            let prompt = invocation.stdin.clone().unwrap_or_default();
+            self.prompts.lock().unwrap().push(prompt.clone());
+            if prompt.contains("Task: produce ONLY the `orientation` brief") {
+                Ok(serde_json::json!({
+                    "orientation": {
+                        "one_liner": "Uppercase two constants across a and b.",
+                        "narrow_background": "Normalizes constant casing."
+                    },
+                    "intent_map": {"claims": []}
+                })
+                .to_string())
+            } else if prompt.contains("Task: produce ONLY the guided `chapters`") {
+                Ok(serde_json::json!({
+                    "chapters": [{
+                        "id": "caps",
+                        "title": "Uppercase constants",
+                        "summary": "Uppercases two and five.",
+                        "attention": "review",
+                        "risk": "low",
+                        "on_critical_path": true,
+                        "files": [{"path": "src/a.rs"}, {"path": "src/b.rs"}],
+                        "notes": [{"path": "src/a.rs", "line": 2, "side": "RIGHT", "body": "Intentional casing"}]
+                    }],
+                    "diagram": null
+                })
+                .to_string())
+            } else {
+                Ok(serde_json::json!({
+                    "post_pass": {
+                        "critique": [{
+                            "severity": "low",
+                            "title": "Verify constant callers",
+                            "path": "src/a.rs",
+                            "line": 2,
+                            "explanation": "Check string comparisons."
+                        }],
+                        "quiz": [{
+                            "id": "q1",
+                            "layer": "output_prediction",
+                            "question": "What does line 2 become?",
+                            "options": ["TWO", "two"],
+                            "correct_index": 0,
+                            "explanations": ["Uppercased", "Old value"],
+                            "cite_path": "src/a.rs",
+                            "cite_line": 2
+                        }]
+                    }
+                })
+                .to_string())
+            }
+        }
+    }
+
+    cx.update(gpui_kit::init);
+    let gh = FakeGh::new(false);
+    std::fs::write(gh.dir.path().join("pr.diff"), TWO_FILE_DIFF).unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let paths = Paths::new(data.path());
+    let runner = Arc::new(ThreeStageRunner { prompts: Mutex::new(Vec::new()) });
+    let gh_path = gh.dir.path().join("gh").to_string_lossy().into_owned();
+    let (tools, view_paths) = (gh.tools.clone(), paths.clone());
+    let runner_for_view: Arc<dyn CommandRunner> = runner.clone();
+    let (view, cx) = cx.add_window_view(move |window, cx| {
+        let config =
+            tempest_core::config::AppConfig { claude_path: Some(gh_path), ..Default::default() };
+        let mut view = PrReviewView::new(tools, Vec::new(), window, cx)
+            .with_paths(view_paths)
+            .with_config(config);
+        view.agent_runner = runner_for_view;
+        view.workbench.guide_agent = Some(ReviewAgentKind::Claude);
+        view
+    });
+
+    let pr7 = ("o".to_owned(), "r".to_owned(), 7);
+    view.update(cx, |view, cx| view.select(pr7.clone(), cx));
+    eventually(cx, "PR detail loads on Summary without a cached guide", |cx| {
+        view.read_with(cx, |view, _| {
+            matches!(view.detail, Some(Ok(_))) && view.workbench.loaded_guide().is_none()
+        })
+    });
+
+    // 1. Progressive UI rendering:
+    // 1a. If Chapters arrives before Brief on a fresh build, Summary shows live
+    // status rather than rendering a fabricated default orientation, and an open
+    // Finish Pass drawer shows a loading state instead of "No issues flagged".
+    let partial_chapters = ReviewGuideV1 {
+        schema_version: understanding::GUIDE_SCHEMA_VERSION,
+        owner: "o".into(),
+        repo: "r".into(),
+        number: 7,
+        head_oid: HEAD.into(),
+        chapters: vec![GuideChapter {
+            id: "caps".into(),
+            title: "Uppercase constants".into(),
+            files: vec![ChapterFile { path: "src/a.rs".into(), ..Default::default() }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let mut chapters_opened = false;
+    let build_id = view.update(cx, |view, cx| {
+        let build =
+            view.workbench.start_guide_build(&pr7, ReviewAgentKind::Claude, None, true, true);
+        view.apply_guide_build_message(
+            &pr7,
+            build.id,
+            GuideBuildMessage::Progress(GuideProgress {
+                guide: partial_chapters,
+                completed: GuideStage::Chapters,
+                brief_done: false,
+                chapters_done: true,
+                post_pass_done: false,
+            }),
+            ReviewAgentKind::Claude,
+            Instant::now(),
+            false,
+            &mut chapters_opened,
+            cx,
+        );
+        view.workbench.post_pass_open = true;
+        cx.notify();
+        build.id
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("guide-brief").is_none(),
+        "must not draw placeholder orientation before Brief finishes"
+    );
+    assert!(cx.debug_bounds("review-guide-building-status").is_some());
+    assert!(
+        cx.debug_bounds("guide-post-pass-loading").is_some(),
+        "open Finish Pass shows loading while Post-Pass is still running"
+    );
+
+    // 1b. When Brief arrives, Orientation Brief renders with the status banner.
+    let partial_brief = ReviewGuideV1 {
+        schema_version: understanding::GUIDE_SCHEMA_VERSION,
+        owner: "o".into(),
+        repo: "r".into(),
+        number: 7,
+        head_oid: HEAD.into(),
+        orientation: OrientationBrief {
+            one_liner: "Partial orientation preview".into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    view.update(cx, |view, cx| {
+        view.workbench.post_pass_open = false;
+        view.apply_guide_build_message(
+            &pr7,
+            build_id,
+            GuideBuildMessage::Progress(GuideProgress {
+                guide: partial_brief,
+                completed: GuideStage::Brief,
+                brief_done: true,
+                chapters_done: false,
+                post_pass_done: false,
+            }),
+            ReviewAgentKind::Claude,
+            Instant::now(),
+            false,
+            &mut chapters_opened,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("guide-brief").is_some());
+    assert!(cx.debug_bounds("review-guide-building-status").is_some());
+    let notes_gen_before_err = view.read_with(cx, |view, _| {
+        assert!(view.active_guide_build().is_some_and(|b| b.post_pass_building));
+        assert!(view.workbench.loaded_guide().unwrap().chapters.is_empty());
+        view.workbench.notes_gen
+    });
+
+    // 1c. If a subsequent stage fails on a fresh build, partial state and cached
+    // diff notes are invalidated and replaced with an error.
+    view.update(cx, |view, cx| {
+        view.apply_guide_build_message(
+            &pr7,
+            build_id,
+            GuideBuildMessage::Done(Err("transient error".into())),
+            ReviewAgentKind::Claude,
+            Instant::now(),
+            false,
+            &mut chapters_opened,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("review-guide-building-status").is_none());
+    view.read_with(cx, |view, _| {
+        assert!(matches!(view.workbench.guide, Some(Err(_))));
+        assert!(!view.workbench.is_building_guide(&pr7));
+        assert!(view.workbench.notes_gen > notes_gen_before_err);
+        assert_eq!(view.workbench.sidebar_mode, SidebarMode::AllFiles);
+    });
+
+    // 2. End-to-end click Build Guide: runs all three parallel passes, renders
+    // complete guide, and caches it on disk.
+    click(cx, "review-build-guide");
+    eventually(cx, "all three passes finish and complete guide is cached", |cx| {
+        view.read_with(cx, |view, _| {
+            !view.workbench.is_building_guide(&pr7) && view.workbench.loaded_guide().is_some()
+        })
+    });
+    assert!(cx.debug_bounds("guide-brief").is_some());
+    assert!(cx.debug_bounds("review-guide-building-status").is_none());
+    assert_eq!(runner.prompts.lock().unwrap().len(), 3);
+    view.read_with(cx, |view, _| {
+        assert!(view.active_guide_build().is_none());
+        let guide = view.workbench.loaded_guide().unwrap();
+        assert_eq!(guide.orientation.one_liner, "Uppercase two constants across a and b.");
+        assert_eq!(guide.chapters.len(), 1);
+        assert_eq!(guide.chapters[0].id, "caps");
+        assert_eq!(guide.post_pass.critique.len(), 1);
+        assert_eq!(guide.post_pass.quiz.len(), 1);
+    });
+    assert!(understanding::load_cached_guide(&paths, "o", "r", 7, HEAD).is_some());
+
+    // 3. Rebuilding an existing guide keeps its orientation, chapters, and quiz
+    // answers intact during partial progress and on failure.
+    let mut rebuild_chapters_opened = false;
+    let rebuild_id = view.update(cx, |view, cx| {
+        view.workbench.quiz_progress.answers.insert("q1".into(), 0);
+        let build =
+            view.workbench.start_guide_build(&pr7, ReviewAgentKind::Claude, None, false, false);
+        view.apply_guide_build_message(
+            &pr7,
+            build.id,
+            GuideBuildMessage::Progress(GuideProgress {
+                guide: ReviewGuideV1 { head_oid: "new-head".into(), ..Default::default() },
+                completed: GuideStage::Chapters,
+                brief_done: false,
+                chapters_done: true,
+                post_pass_done: false,
+            }),
+            ReviewAgentKind::Claude,
+            Instant::now(),
+            true,
+            &mut rebuild_chapters_opened,
+            cx,
+        );
+        build.id
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |view, _| {
+        assert_eq!(
+            view.workbench.loaded_guide().unwrap().orientation.one_liner,
+            "Uppercase two constants across a and b."
+        );
+        assert_eq!(view.workbench.quiz_progress.answers.get("q1"), Some(&0));
+    });
+    view.update(cx, |view, cx| {
+        view.apply_guide_build_message(
+            &pr7,
+            rebuild_id,
+            GuideBuildMessage::Done(Err("rebuild failed".into())),
+            ReviewAgentKind::Claude,
+            Instant::now(),
+            true,
+            &mut rebuild_chapters_opened,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |view, _| {
+        assert!(!view.workbench.is_building_guide(&pr7));
+        assert_eq!(view.workbench.loaded_guide().unwrap().head_oid, HEAD);
+        assert_eq!(view.workbench.quiz_progress.answers.get("q1"), Some(&0));
     });
 }

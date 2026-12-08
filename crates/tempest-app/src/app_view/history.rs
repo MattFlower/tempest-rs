@@ -69,20 +69,86 @@ impl AppView {
                 self.core.update(cx, |core, core_cx| {
                     core_cx
                         .subscribe(&view, move |core, _, event: &HistoryViewEvent, cx| {
-                            let HistoryViewEvent::Resume(provider, id) = event;
                             let target = core
                                 .window_for_tab(&tab_for_resume)
                                 .or_else(|| core.active_or_first_window())
                                 .map(|w| (w.handle, w.view.clone()));
-                            let (provider, id) = (*provider, id.clone());
-                            if let Some((handle, view)) = target {
-                                cx.defer(move |cx| {
-                                    let _ = handle.update(cx, |_, window, cx| {
-                                        let _ = view.update(cx, |app, cx| {
-                                            app.resume_session(provider, id, window, cx)
+                            match event {
+                                HistoryViewEvent::Resume(provider, id) => {
+                                    let (provider, id) = (*provider, id.clone());
+                                    if let Some((handle, view)) = target {
+                                        cx.defer(move |cx| {
+                                            let _ = handle.update(cx, |_, window, cx| {
+                                                let _ = view.update(cx, |app, cx| {
+                                                    app.resume_session(provider, id, window, cx)
+                                                });
+                                            });
                                         });
-                                    });
-                                });
+                                    }
+                                }
+                                HistoryViewEvent::OpenLink {
+                                    link,
+                                    session_cwd,
+                                    open_externally,
+                                    builtin_only,
+                                } => {
+                                    let link = link.clone();
+                                    let session_cwd = session_cwd.clone();
+                                    let open_externally = *open_externally;
+                                    let builtin_only = *builtin_only;
+                                    let source_tab = tab_for_resume.clone();
+                                    match link {
+                                        tempest_core::file_links::ChatLink::Web(url) => {
+                                            let Some(safe) =
+                                                tempest_core::pr::checks::safe_http_url(&url)
+                                            else {
+                                                return;
+                                            };
+                                            if open_externally {
+                                                cx.open_url(safe);
+                                            } else if let Some((handle, view)) = target {
+                                                let safe = safe.to_owned();
+                                                cx.defer(move |cx| {
+                                                    let _ = handle.update(cx, |_, window, cx| {
+                                                        let _ = view.update(cx, |app, cx| {
+                                                            app.open_in_browser_tab(
+                                                                &safe, window, cx,
+                                                            );
+                                                        });
+                                                    });
+                                                });
+                                            } else {
+                                                cx.open_url(safe);
+                                            }
+                                        }
+                                        tempest_core::file_links::ChatLink::File(file) => {
+                                            if let Some((handle, view)) = target {
+                                                let roots: Vec<String> = session_cwd
+                                                    .into_iter()
+                                                    .filter(|c| !c.is_empty())
+                                                    .collect();
+                                                cx.defer(move |cx| {
+                                                    let _ = handle.update(cx, |_, window, cx| {
+                                                        let _ = view.update(cx, |app, cx| {
+                                                            app.open_clicked_file(
+                                                                file,
+                                                                roots,
+                                                                None,
+                                                                Some(source_tab),
+                                                                false,
+                                                                false,
+                                                                builtin_only,
+                                                                false,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        });
+                                                    });
+                                                });
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         })
                         .detach();
@@ -590,6 +656,318 @@ mod tests {
                     && tab.markdown_file_path.as_deref() == Some(expected_path.as_str())
             });
             assert!(found, "expected a MarkdownViewer tab for {expected_path}");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn clickable_files_open_from_terminal_history_vcs_and_cloud_chats(cx: &mut TestAppContext) {
+        use crate::terminal_view::TerminalViewEvent;
+        use tempest_core::file_links::{ChatLink, FileRef};
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let nested_dir = scratch.repo.join("src/nested");
+        std::fs::create_dir_all(&nested_dir).unwrap();
+        let widget_path = nested_dir.join("widget.rs");
+        std::fs::write(&widget_path, "line 1\nline 2\nline 3\nline 4\nline 5\n").unwrap();
+        let readme_path = scratch.repo.join("README.md");
+        std::fs::write(&readme_path, "# Project\nDetails here.\n").unwrap();
+        let outside_secret = scratch._dir.path().join("outside-secret.txt");
+        std::fs::write(&outside_secret, "top secret\n").unwrap();
+
+        let widget_str = widget_path.to_string_lossy().into_owned();
+        let readme_str = readme_path.to_string_lossy().into_owned();
+
+        // Configure built-in editor and split the pane so we have left (terminal) + right pane.
+        let (left_pane_id, right_pane_id, term_id) = view.update_in(cx, |app, window, cx| {
+            app.core.update(cx, |core, _| {
+                core.config.editor = Some("monaco".to_owned());
+            });
+            app.run_command("split-pane", window, cx);
+            let (_, tree) = app.current_tree(cx).unwrap();
+            let panes = tree.all_panes();
+            assert_eq!(panes.len(), 2);
+            let left_id = panes[0].id.clone();
+            let right_id = panes[1].id.clone();
+            let tid = panes[0].tabs[0].terminal_id.clone().expect("shell terminal id");
+            // Focus back on the left terminal pane.
+            let left_tab_id = panes[0].tabs[0].id.clone();
+            app.select_tab(&left_id, &left_tab_id, window, cx);
+            (left_id, right_id, tid)
+        });
+        cx.run_until_parked();
+
+        // 1. Terminal file click on bare filename `widget.rs:3` resolves unique basename
+        //    off-thread, opens in the sibling right pane (leaving terminal visible on left),
+        //    and jumps the editor cursor to line 3 (0-based row 2).
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| {
+                core.on_terminal_event(
+                    &scratch.worktree,
+                    &term_id,
+                    &TerminalViewEvent::OpenFile {
+                        file: FileRef::new("widget.rs", Some(3)),
+                        builtin_only: false,
+                    },
+                    cx,
+                );
+            });
+        });
+
+        eventually(cx, "widget.rs opens in sibling pane at line 3", |cx| {
+            view.read_with(cx, |app, cx| {
+                let Some((_, tree)) = app.current_tree(cx) else {
+                    return false;
+                };
+                let right = tree.find_pane(&right_pane_id).unwrap();
+                let Some(ed_tab) = right
+                    .tabs
+                    .iter()
+                    .find(|t| t.editor_file_path.as_deref() == Some(widget_str.as_str()))
+                else {
+                    return false;
+                };
+                // Left pane still shows the terminal tab.
+                let left = tree.find_pane(&left_pane_id).unwrap();
+                assert!(
+                    left.tabs
+                        .iter()
+                        .all(|t| t.editor_file_path.as_deref() != Some(widget_str.as_str()))
+                );
+                app.core
+                    .read(cx)
+                    .editors
+                    .get(&ed_tab.id)
+                    .and_then(|ed| ed.read(cx).state_entity())
+                    .is_some_and(|st| st.read(cx).cursor_position().line == 2)
+            })
+        });
+
+        // 2. Clicking a missing file reports a clear notice without opening a broken tab.
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| {
+                core.on_terminal_event(
+                    &scratch.worktree,
+                    &term_id,
+                    &TerminalViewEvent::OpenFile {
+                        file: FileRef::new("does_not_exist.rs", Some(1)),
+                        builtin_only: false,
+                    },
+                    cx,
+                );
+            });
+        });
+        eventually(cx, "missing file sets notice", |cx| {
+            view.read_with(cx, |app, _| {
+                app.notice.as_deref() == Some("File not found: does_not_exist.rs")
+            })
+        });
+
+        // 3. Option-click (`builtin_only: true`) on `README.md` opens it in the
+        //    Built-in Editor even when `config.editor` is `"nvim"` and no line is given.
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| {
+                core.config.editor = Some("nvim".to_owned());
+                core.on_terminal_event(
+                    &scratch.worktree,
+                    &term_id,
+                    &TerminalViewEvent::OpenFile {
+                        file: FileRef::new("README.md", None),
+                        builtin_only: true,
+                    },
+                    cx,
+                );
+            });
+        });
+        eventually(cx, "README.md opens in Built-in Editor on Option-click", |cx| {
+            view.read_with(cx, |app, cx| {
+                let (_, tree) = app.current_tree(cx).unwrap();
+                tree.all_panes().into_iter().flat_map(|p| p.tabs.iter()).any(|t| {
+                    t.kind == PaneTabKind::Editor
+                        && t.editor_type == Some(EditorType::BuiltIn)
+                        && t.editor_file_path.as_deref() == Some(readme_str.as_str())
+                })
+            })
+        });
+
+        // 4. AI Context link click inside VCS view leaves VCS mode and jumps to line 5.
+        view.update_in(cx, |app, window, cx| {
+            app.core.update(cx, |core, _| {
+                core.config.editor = Some("monaco".to_owned());
+            });
+            app.vcs_mode.insert(scratch.worktree.clone());
+            app.open_chat_link_from_vcs(
+                &scratch.worktree.clone(),
+                ChatLink::File(FileRef::new("src/nested/widget.rs", Some(5))),
+                false,
+                false,
+                window,
+                cx,
+            );
+        });
+        eventually(cx, "VCS AI Context click leaves vcs_mode and jumps to line 5", |cx| {
+            view.read_with(cx, |app, cx| {
+                if app.vcs_mode.contains(&scratch.worktree) {
+                    return false;
+                }
+                let (_, tree) = app.current_tree(cx).unwrap();
+                let Some(tab_id) = tree
+                    .all_panes()
+                    .into_iter()
+                    .flat_map(|p| p.tabs.iter())
+                    .find(|t| t.editor_file_path.as_deref() == Some(widget_str.as_str()))
+                    .map(|t| t.id.clone())
+                else {
+                    return false;
+                };
+                app.core
+                    .read(cx)
+                    .editors
+                    .get(&tab_id)
+                    .and_then(|ed| ed.read(cx).state_entity())
+                    .is_some_and(|st| st.read(cx).cursor_position().line == 4)
+            })
+        });
+
+        // 5. Claude Cloud session file click strips `/workspace/` sandbox mount prefix
+        //    to open `<worktree>/src/nested/widget.rs` at line 2, while refusing any
+        //    file outside the local repository worktree.
+        view.update_in(cx, |app, window, cx| {
+            app.open_cloud_session_file(
+                FileRef::new("/workspace/repo/src/nested/widget.rs", Some(2)),
+                None,
+                None,
+                None,
+                true,
+                window,
+                cx,
+            );
+        });
+        eventually(cx, "Cloud /workspace/ path opens local worktree file at line 2", |cx| {
+            view.read_with(cx, |app, cx| {
+                let (_, tree) = app.current_tree(cx).unwrap();
+                let Some(tab_id) = tree
+                    .all_panes()
+                    .into_iter()
+                    .flat_map(|p| p.tabs.iter())
+                    .find(|t| t.editor_file_path.as_deref() == Some(widget_str.as_str()))
+                    .map(|t| t.id.clone())
+                else {
+                    return false;
+                };
+                app.core
+                    .read(cx)
+                    .editors
+                    .get(&tab_id)
+                    .and_then(|ed| ed.read(cx).state_entity())
+                    .is_some_and(|st| st.read(cx).cursor_position().line == 1)
+            })
+        });
+
+        let outside_str = outside_secret.to_string_lossy().into_owned();
+        view.update_in(cx, |app, window, cx| {
+            app.open_cloud_session_file(
+                FileRef::new(&outside_str, None),
+                None,
+                None,
+                None,
+                true,
+                window,
+                cx,
+            );
+        });
+        eventually(cx, "Cloud session refuses file outside worktree", |cx| {
+            view.read_with(cx, |app, cx| {
+                let not_opened = app.current_tree(cx).is_some_and(|(_, tree)| {
+                    tree.all_panes()
+                        .into_iter()
+                        .flat_map(|p| p.tabs.iter())
+                        .all(|t| t.editor_file_path.as_deref() != Some(outside_str.as_str()))
+                });
+                not_opened
+                    && app.notice.as_deref()
+                        == Some("Refused to open a file outside the local repository worktree.")
+            })
+        });
+        // 6. Chat History tab emits `HistoryViewEvent::OpenLink` and opens a file at its line.
+        let history_entity = view.update_in(cx, |app, window, cx| {
+            app.run_command("history", window, cx);
+            app.sync_history(window, cx);
+            app.core.read(cx).history_views.values().next().cloned().expect("history view created")
+        });
+        history_entity.update(cx, |_, cx| {
+            cx.emit(HistoryViewEvent::OpenLink {
+                link: ChatLink::File(FileRef::new("src/nested/widget.rs", Some(4))),
+                session_cwd: Some(scratch.worktree.clone()),
+                open_externally: false,
+                builtin_only: true,
+            });
+        });
+        eventually(cx, "HistoryView link click jumps widget.rs to line 4", |cx| {
+            view.read_with(cx, |app, cx| {
+                let (_, tree) = app.current_tree(cx).unwrap();
+                let Some(tab_id) = tree
+                    .all_panes()
+                    .into_iter()
+                    .flat_map(|p| p.tabs.iter())
+                    .find(|t| t.editor_file_path.as_deref() == Some(widget_str.as_str()))
+                    .map(|t| t.id.clone())
+                else {
+                    return false;
+                };
+                app.core
+                    .read(cx)
+                    .editors
+                    .get(&tab_id)
+                    .and_then(|ed| ed.read(cx).state_entity())
+                    .is_some_and(|st| st.read(cx).cursor_position().line == 3)
+            })
+        });
+
+        // 7. History session from a DIFFERENT directory (`other_proj`) does NOT
+        //    silently substitute `scratch.worktree`'s file when missing in `other_proj` (F4).
+        let other_proj = scratch._dir.path().join("other-project");
+        std::fs::create_dir_all(&other_proj).unwrap();
+        history_entity.update(cx, |_, cx| {
+            cx.emit(HistoryViewEvent::OpenLink {
+                link: ChatLink::File(FileRef::new("src/nested/widget.rs", Some(1))),
+                session_cwd: Some(other_proj.to_string_lossy().into_owned()),
+                open_externally: false,
+                builtin_only: true,
+            });
+        });
+        eventually(
+            cx,
+            "HistoryView missing file in other project does not open selected project's copy",
+            |cx| {
+                view.read_with(cx, |app, _| {
+                    app.notice.as_deref() == Some("File not found: src/nested/widget.rs")
+                })
+            },
+        );
+
+        // 8. Non-local `file://host/...` authority refuses unconnected host instead of
+        //    opening a same-named local file (F8).
+        view.update_in(cx, |app, window, cx| {
+            app.open_clicked_file(
+                FileRef::with_host("unconnected-box.corp", &widget_str, Some(1)),
+                vec![scratch.worktree.clone()],
+                None,
+                None,
+                false,
+                false,
+                true,
+                false,
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |app, _| {
+            let notice = app.notice.as_deref().unwrap_or("");
+            assert!(
+                notice.contains("unconnected-box.corp") && notice.contains("not connected"),
+                "unexpected notice: {notice}"
+            );
         });
     }
 }

@@ -14,6 +14,7 @@ pub mod diff_comments;
 pub mod disk_usage;
 pub mod editorconfig;
 pub mod fan_out;
+pub mod file_links;
 pub mod file_tree;
 pub mod files;
 pub mod find_in_files;

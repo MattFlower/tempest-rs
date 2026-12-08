@@ -15,6 +15,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
+use futures::StreamExt as _;
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, App, Context, ScrollHandle, SharedString, Task, Window, div, px};
 use tempest_core::config::{PathResolver, Paths};
@@ -65,10 +66,18 @@ fn pr_key(pr: &PrRef) -> PrKey {
 }
 
 /// An in-flight user-initiated guide build for one pull request.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct GuideBuild {
     pub id: u64,
     pub agent: ReviewAgentKind,
+    /// Human-readable live status while a guide build is in flight.
+    pub progress: Option<String>,
+    /// True during a fresh build until the orientation brief pass finishes, so
+    /// Summary does not render a placeholder orientation if chapters arrive first.
+    pub brief_building: bool,
+    /// True during a fresh build while the post-pass (critique & quiz) is still
+    /// finishing in the background.
+    pub post_pass_building: bool,
 }
 
 /// The workbench's state for the pull request that is chosen. `reset`
@@ -116,6 +125,12 @@ pub(super) struct Workbench {
     pub ask_status: AskStatus,
     pub ask_request: u64,
     pub blast_radius: Option<PrBlastRadius>,
+    /// Head commit OID that `blast_radius` was computed for, so a moved head
+    /// never feeds stale callers/tests into a newer guide.
+    pub blast_radius_head: Option<String>,
+    /// True while `load_blast_radius` is scanning the checkout, so `build_guide`
+    /// avoids starting a competing duplicate `git grep`.
+    pub blast_radius_loading: bool,
     pub blast_request: u64,
     pub blast_expanded: bool,
     /// File indices whose blast radius a language server has refined.
@@ -170,6 +185,8 @@ impl Default for Workbench {
             ask_status: AskStatus::Idle,
             ask_request: 0,
             blast_radius: None,
+            blast_radius_head: None,
+            blast_radius_loading: false,
             blast_request: 0,
             blast_expanded: false,
             lsp_blast_loaded: HashSet::new(),
@@ -227,18 +244,31 @@ impl Workbench {
     }
 
     pub fn guide_build(&self, pr: &PrRef) -> Option<GuideBuild> {
-        self.building_guides.get(&pr_key(pr)).copied()
+        self.building_guides.get(&pr_key(pr)).cloned()
     }
 
     pub fn is_building_guide(&self, pr: &PrRef) -> bool {
         self.building_guides.contains_key(&pr_key(pr))
     }
 
-    pub fn start_guide_build(&mut self, pr: &PrRef, agent: ReviewAgentKind) -> GuideBuild {
+    pub fn start_guide_build(
+        &mut self,
+        pr: &PrRef,
+        agent: ReviewAgentKind,
+        progress: Option<String>,
+        brief_building: bool,
+        post_pass_building: bool,
+    ) -> GuideBuild {
         self.next_guide_build_id += 1;
-        let build = GuideBuild { id: self.next_guide_build_id, agent };
+        let build = GuideBuild {
+            id: self.next_guide_build_id,
+            agent,
+            progress,
+            brief_building,
+            post_pass_building,
+        };
         let key = pr_key(pr);
-        self.building_guides.insert(key.clone(), build);
+        self.building_guides.insert(key.clone(), build.clone());
         self.guide_errors.remove(&key);
         if matches!(self.guide, Some(Err(_))) {
             self.guide = None;
@@ -361,6 +391,79 @@ fn raw_row_for_line(rows: &[Row], side: DiffSide, line: usize) -> Option<usize> 
     })
 }
 
+/// Live messages streamed from a background guide build back to the view.
+pub(super) enum GuideBuildMessage {
+    Stage(String),
+    BlastRadius { head_oid: String, radius: PrBlastRadius },
+    Progress(understanding::GuideProgress),
+    Done(Result<ReviewGuideV1, String>),
+}
+
+/// Human-readable progress message for a partially completed parallel build.
+fn progress_status_label(
+    agent: ReviewAgentKind,
+    progress: &understanding::GuideProgress,
+) -> String {
+    let name = agent.display_name();
+    match (progress.brief_done, progress.chapters_done, progress.post_pass_done) {
+        (true, false, false) => {
+            format!("{name}: orientation ready — building chapters & post-pass…")
+        }
+        (true, false, true) => {
+            format!("{name}: orientation & post-pass ready — building chapters…")
+        }
+        (false, true, false) => {
+            format!("{name}: chapters ready — building orientation & post-pass…")
+        }
+        (false, true, true) => {
+            format!("{name}: chapters & post-pass ready — building orientation…")
+        }
+        (true, true, false) => {
+            format!("{name}: orientation & chapters ready — finishing critique & quiz…")
+        }
+        (false, false, true) => {
+            format!("{name}: critique & quiz ready — building orientation & chapters…")
+        }
+        _ => format!("{name} is finishing the guide…"),
+    }
+}
+
+/// Fetch head OID and commit messages in parallel first, then fetch the
+/// unified diff after the head is known so the diff can never be older than
+/// the head OID stamped onto the cached guide.
+#[allow(clippy::type_complexity)]
+fn fetch_pr_inputs_parallel(
+    tools: &tempest_core::pr::Tools,
+    owner: &str,
+    repo: &str,
+    number: u64,
+) -> Result<
+    (
+        String,
+        Arc<str>,
+        Vec<DiffFile>,
+        Vec<review_state::FileDigest>,
+        signals::DiffSignals,
+        Vec<String>,
+    ),
+    String,
+> {
+    let (head_res, commits) = std::thread::scope(|scope| {
+        let head_t = scope.spawn(|| review::fetch_head_oid(tools, owner, repo, number));
+        let commits_t = scope.spawn(|| review::fetch_commit_messages(tools, owner, repo, number));
+        (
+            head_t.join().unwrap_or_else(|_| Err("Head fetch panicked.".to_owned())),
+            commits_t.join().unwrap_or_default(),
+        )
+    });
+    let head = head_res?;
+    let text = review::fetch_diff(tools, owner, repo, number)?;
+    let files = parse_unified_diff_raw(&text);
+    let digests = files.iter().map(review_state::digest_file).collect();
+    let signals = signals::analyze_diff(&files);
+    Ok((head, Arc::from(text.as_str()), files, digests, signals, commits))
+}
+
 fn agent_secrets() -> Option<MacKeychain> {
     MacKeychain::from_env().ok()
 }
@@ -458,7 +561,9 @@ impl PrReviewView {
         }
         if let Some(selected) = self.selected.clone() {
             self.workbench.clear_guide_error(&selected);
-            self.workbench.mark_guide_ready(&selected);
+            if !self.workbench.is_building_guide(&selected) {
+                self.workbench.mark_guide_ready(&selected);
+            }
         }
         self.thread_cache = None;
         self.remeasure_diff_all();
@@ -479,6 +584,7 @@ impl PrReviewView {
         build_started: Instant,
         incremental: bool,
         had_guide: bool,
+        chapters_opened: bool,
         built: Result<ReviewGuideV1, String>,
         cx: &mut Context<Self>,
     ) {
@@ -526,16 +632,18 @@ impl PrReviewView {
                             .loaded_guide()
                             .is_some_and(|shown| shown.head_oid == current_head);
                     if !already_has_current_guide || matches_current_head {
-                        if !incremental && matches_current_head && self.composer.is_none() {
+                        let enter_guided = matches_current_head
+                            && (!chapters_opened || self.workbench.loaded_guide().is_none());
+                        if !incremental && enter_guided && self.composer.is_none() {
                             self.workbench.selected_chapter = None;
                         }
-                        self.set_guide(guide, matches_current_head, cx);
+                        self.set_guide(guide, enter_guided, cx);
                         if matches_current_head {
                             if self.composer.is_some() {
                                 if let Some(path) = self.current_diff_file_path() {
                                     self.sync_chapter_to_file(&path);
                                 }
-                            } else if !incremental {
+                            } else if !incremental && enter_guided {
                                 self.open_first_chapter_file(cx);
                             }
                         }
@@ -567,7 +675,7 @@ impl PrReviewView {
                     cx,
                 );
                 if is_selected {
-                    if self.workbench.loaded_guide().is_some() {
+                    if had_guide && self.workbench.loaded_guide().is_some() {
                         self.show_toast(error, true, cx);
                     } else {
                         self.workbench.guide_errors.insert(key, error.clone());
@@ -579,6 +687,13 @@ impl PrReviewView {
                             );
                         }
                         self.workbench.guide = Some(Err(error));
+                        self.workbench.notes_gen += 1;
+                        self.workbench.selected_chapter = None;
+                        self.workbench.sidebar_mode = SidebarMode::AllFiles;
+                        self.workbench.sidebar_settled = false;
+                        self.thread_cache = None;
+                        self.remeasure_diff_all();
+                        self.sync_diagram_render(cx);
                     }
                 } else {
                     if !had_guide {
@@ -637,7 +752,20 @@ impl PrReviewView {
         };
         let agent = self.workbench.agent();
         let build_started = Instant::now();
-        let build = self.workbench.start_guide_build(&target, agent);
+        let build = self.workbench.start_guide_build(
+            &target,
+            agent,
+            Some(format!("{} is updating the guide for new commits…", agent.display_name())),
+            false,
+            false,
+        );
+        let existing_blast = if shown.is_some()
+            && self.workbench.blast_radius_head.as_deref() == Some(detail.head_ref_oid.as_str())
+        {
+            self.workbench.blast_radius.clone()
+        } else {
+            None
+        };
         #[cfg(test)]
         let gate = self.workbench.take_guide_build_gate(&target);
         let (tools, config, runner, cwd) =
@@ -652,20 +780,19 @@ impl PrReviewView {
                 .spawn(async move {
                     let (owner, repo, number) =
                         (detail.owner.clone(), detail.repo.clone(), detail.number);
-                    let (diff_text, files, digests, signals) = match shown {
-                        Some(shown) => shown,
+                    let (diff_text, files, digests, signals, commit_messages) = match shown {
+                        Some((diff_text, files, digests, signals)) => {
+                            let commits =
+                                review::fetch_commit_messages(&tools, &owner, &repo, number);
+                            (diff_text, files, digests, signals, commits)
+                        }
                         None => {
-                            let head = review::fetch_head_oid(&tools, &owner, &repo, number)?;
-                            let text = review::fetch_diff(&tools, &owner, &repo, number)?;
+                            let (head, diff_text, files, digests, signals, commits) =
+                                fetch_pr_inputs_parallel(&tools, &owner, &repo, number)?;
                             detail.head_ref_oid = head;
-                            let files = parse_unified_diff_raw(&text);
-                            let digests = files.iter().map(review_state::digest_file).collect();
-                            let signals = signals::analyze_diff(&files);
-                            (Arc::from(text.as_str()), files, digests, signals)
+                            (diff_text, files, digests, signals, commits)
                         }
                     };
-                    let commit_messages =
-                        review::fetch_commit_messages(&tools, &owner, &repo, number);
                     let resolver = PathResolver::default();
                     let secrets = agent_secrets();
                     let context = AgentContext {
@@ -681,6 +808,7 @@ impl PrReviewView {
                         digests: &digests,
                         signals: &signals,
                         commit_messages: &commit_messages,
+                        blast_radius: existing_blast.as_ref(),
                     };
                     understanding::generate_interdiff_guide(
                         &context,
@@ -701,6 +829,7 @@ impl PrReviewView {
                     build_started,
                     true,
                     true,
+                    false,
                     built,
                     cx,
                 );
@@ -790,15 +919,48 @@ impl PrReviewView {
                         {
                             return Some(existing);
                         }
-                        let mut detail =
-                            review::fetch_detail(&tools, &repos, &owner, &repo, number).ok()?;
+                        let (detail_res, diff_res, commit_messages) = std::thread::scope(|scope| {
+                            let detail_t = scope.spawn(|| {
+                                review::fetch_detail(&tools, &repos, &owner, &repo, number)
+                            });
+                            let diff_t =
+                                scope.spawn(|| review::fetch_diff(&tools, &owner, &repo, number));
+                            let commits_t = scope.spawn(|| {
+                                review::fetch_commit_messages(&tools, &owner, &repo, number)
+                            });
+                            (
+                                detail_t.join().ok().and_then(Result::ok),
+                                diff_t.join().ok().and_then(Result::ok),
+                                commits_t.join().unwrap_or_default(),
+                            )
+                        });
+                        let mut detail = detail_res?;
                         detail.head_ref_oid = head;
-                        let diff_text = review::fetch_diff(&tools, &owner, &repo, number).ok()?;
+                        let diff_text = diff_res?;
                         let files = parse_unified_diff_raw(&diff_text);
                         let digests: Vec<_> = files.iter().map(review_state::digest_file).collect();
                         let signals = signals::analyze_diff(&files);
-                        let commit_messages =
-                            review::fetch_commit_messages(&tools, &owner, &repo, number);
+                        let scan_path = detail
+                            .local
+                            .as_ref()
+                            .and_then(|l| l.worktree_path.as_ref().map(PathBuf::from))
+                            .or_else(|| {
+                                detail.local.as_ref().and_then(|l| {
+                                    repos
+                                        .iter()
+                                        .find(|r| r.id == l.repo_id)
+                                        .map(|r| PathBuf::from(&r.path))
+                                })
+                            });
+                        let blast_radius = scan_path.as_deref().map(|path| {
+                            blast_radius::compute_text_blast_radius_at_commit(
+                                &tools,
+                                path,
+                                &detail.head_ref_oid,
+                                &files,
+                                &signals,
+                            )
+                        });
                         let cwd = detail
                             .local
                             .as_ref()
@@ -820,6 +982,7 @@ impl PrReviewView {
                             digests: &digests,
                             signals: &signals,
                             commit_messages: &commit_messages,
+                            blast_radius: blast_radius.as_ref(),
                         };
                         understanding::generate_guide(&context, agent, &paths, &cwd, &req).ok()
                     })
@@ -969,9 +1132,32 @@ impl PrReviewView {
         let agent = self.workbench.agent();
         let had_guide = self.workbench.loaded_guide().is_some();
         let build_started = Instant::now();
-        let build = self.workbench.start_guide_build(&target, agent);
+        let initial_progress = Some(if shown.is_some() {
+            format!("{} is preparing the pull request context…", agent.display_name())
+        } else {
+            "Fetching pull request diff and commits…".to_owned()
+        });
+        // On a rebuild we keep the previous complete guide visible until the new
+        // build finishes, so neither Brief nor Post-Pass is replaced by a placeholder.
+        let build = self.workbench.start_guide_build(
+            &target,
+            agent,
+            initial_progress,
+            !had_guide,
+            !had_guide,
+        );
         #[cfg(test)]
         let gate = self.workbench.take_guide_build_gate(&target);
+        let existing_blast = if shown.is_some()
+            && self.workbench.blast_radius_head.as_deref() == Some(detail.head_ref_oid.as_str())
+        {
+            self.workbench.blast_radius.clone()
+        } else {
+            None
+        };
+        let blast_already_loading = shown.is_some() && self.workbench.blast_radius_loading;
+        let blast_scan_path =
+            self.local_worktree_path().map(PathBuf::from).or_else(|| self.local_repo_path());
         let (tools, config, runner, cwd) =
             (self.tools.clone(), self.config.clone(), self.agent_runner.clone(), self.agent_cwd());
         cx.spawn(async move |this, cx| {
@@ -979,26 +1165,67 @@ impl PrReviewView {
             if let Some(gate) = gate {
                 let _ = gate.await;
             }
-            let built = cx
-                .background_executor()
-                .spawn(async move {
+            let (tx, mut rx) = futures::channel::mpsc::unbounded::<GuideBuildMessage>();
+            let bg = cx.background_executor().spawn(async move {
+                let result = (|| -> Result<ReviewGuideV1, String> {
                     let (owner, repo, number) =
                         (detail.owner.clone(), detail.repo.clone(), detail.number);
-                    let (diff_text, files, digests, signals) = match shown {
-                        Some(shown) => shown,
-                        None => {
-                            let head = review::fetch_head_oid(&tools, &owner, &repo, number)?;
-                            let text = review::fetch_diff(&tools, &owner, &repo, number)?;
-                            detail.head_ref_oid = head;
-                            let files = parse_unified_diff_raw(&text);
-                            let digests = files.iter().map(review_state::digest_file).collect();
-                            let signals = signals::analyze_diff(&files);
-                            (Arc::from(text.as_str()), files, digests, signals)
-                        }
-                    };
-                    // The author's own words, which intent quotes are checked against.
-                    let commit_messages =
-                        review::fetch_commit_messages(&tools, &owner, &repo, number);
+                    let (diff_text, files, digests, signals, commit_messages, computed_blast) =
+                        match shown {
+                            Some((diff_text, files, digests, signals)) => {
+                                let head_oid = detail.head_ref_oid.as_str();
+                                let (commits, blast) = std::thread::scope(|scope| {
+                                    let commits_t = scope.spawn(|| {
+                                        review::fetch_commit_messages(&tools, &owner, &repo, number)
+                                    });
+                                    let blast_t = scope.spawn(|| {
+                                        if existing_blast.is_some() || blast_already_loading {
+                                            return None;
+                                        }
+                                        blast_scan_path.as_deref().map(|scan_path| {
+                                            blast_radius::compute_text_blast_radius_at_commit(
+                                                &tools, scan_path, head_oid, &files, &signals,
+                                            )
+                                        })
+                                    });
+                                    (
+                                        commits_t.join().unwrap_or_default(),
+                                        blast_t.join().ok().flatten(),
+                                    )
+                                });
+                                (diff_text, files, digests, signals, commits, blast)
+                            }
+                            None => {
+                                let (head, diff_text, files, digests, signals, commits) =
+                                    fetch_pr_inputs_parallel(&tools, &owner, &repo, number)?;
+                                detail.head_ref_oid = head;
+                                let blast = if existing_blast.is_none() {
+                                    blast_scan_path.as_deref().map(|scan_path| {
+                                        blast_radius::compute_text_blast_radius_at_commit(
+                                            &tools,
+                                            scan_path,
+                                            &detail.head_ref_oid,
+                                            &files,
+                                            &signals,
+                                        )
+                                    })
+                                } else {
+                                    None
+                                };
+                                (diff_text, files, digests, signals, commits, blast)
+                            }
+                        };
+                    if let Some(radius) = computed_blast.clone() {
+                        let _ = tx.unbounded_send(GuideBuildMessage::BlastRadius {
+                            head_oid: detail.head_ref_oid.clone(),
+                            radius,
+                        });
+                    }
+                    let blast_ref = existing_blast.as_ref().or(computed_blast.as_ref());
+                    let _ = tx.unbounded_send(GuideBuildMessage::Stage(format!(
+                        "{} is building orientation, chapters & post-pass in parallel…",
+                        agent.display_name()
+                    )));
                     let resolver = PathResolver::default();
                     let secrets = agent_secrets();
                     let context = AgentContext {
@@ -1014,25 +1241,145 @@ impl PrReviewView {
                         digests: &digests,
                         signals: &signals,
                         commit_messages: &commit_messages,
+                        blast_radius: blast_ref,
                     };
-                    understanding::generate_guide(&context, agent, &paths, &cwd, &guide_request)
-                })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                this.finish_guide_build(
-                    target,
-                    build.id,
+                    understanding::generate_guide_with_progress(
+                        &context,
+                        agent,
+                        &paths,
+                        &cwd,
+                        &guide_request,
+                        |progress| {
+                            let _ = tx.unbounded_send(GuideBuildMessage::Progress(progress));
+                        },
+                    )
+                })();
+                let _ = tx.unbounded_send(GuideBuildMessage::Done(result));
+            });
+            let _bg = bg;
+            let mut chapters_opened = false;
+            while let Some(msg) = rx.next().await {
+                let mut stop = false;
+                let _ = this.update(cx, |this, cx| {
+                    stop = this.apply_guide_build_message(
+                        &target,
+                        build.id,
+                        msg,
+                        agent,
+                        build_started,
+                        had_guide,
+                        &mut chapters_opened,
+                        cx,
+                    );
+                });
+                if stop {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Apply one streamed message from a running guide build. Returns `true`
+    /// once the build has reached a terminal state.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn apply_guide_build_message(
+        &mut self,
+        target: &PrRef,
+        build_id: u64,
+        msg: GuideBuildMessage,
+        agent: ReviewAgentKind,
+        build_started: Instant,
+        had_guide: bool,
+        chapters_opened: &mut bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let key = pr_key(target);
+        if !self.workbench.building_guides.get(&key).is_some_and(|b| b.id == build_id) {
+            return true;
+        }
+        let is_selected = self.selected.as_ref().is_some_and(|sel| pr_key(sel) == key);
+        match msg {
+            GuideBuildMessage::Stage(label) => {
+                if let Some(build) = self.workbench.building_guides.get_mut(&key) {
+                    build.progress = Some(label);
+                }
+                if is_selected {
+                    cx.notify();
+                }
+                false
+            }
+            GuideBuildMessage::BlastRadius { head_oid, radius } => {
+                if is_selected {
+                    let current_head = self.current_head_oid();
+                    let matches_head = current_head.is_empty() || current_head == head_oid;
+                    if matches_head
+                        && (self.workbench.blast_radius.is_none()
+                            || self.workbench.blast_radius_head.as_deref()
+                                != Some(head_oid.as_str()))
+                    {
+                        self.workbench.blast_radius = Some(radius);
+                        self.workbench.blast_radius_head = Some(head_oid);
+                        cx.notify();
+                    }
+                }
+                false
+            }
+            GuideBuildMessage::Progress(progress) => {
+                let status = progress_status_label(agent, &progress);
+                if let Some(build) = self.workbench.building_guides.get_mut(&key) {
+                    build.progress = Some(status);
+                    if !had_guide {
+                        build.brief_building = !progress.brief_done;
+                        build.post_pass_building = !progress.post_pass_done;
+                    }
+                }
+                if !is_selected || had_guide {
+                    if is_selected {
+                        cx.notify();
+                    }
+                    return false;
+                }
+                let current_head = self.current_head_oid();
+                let matches_current_head =
+                    !current_head.is_empty() && progress.guide.head_oid == current_head;
+                if (progress.brief_done || progress.chapters_done) && matches_current_head {
+                    let enter_guided = progress.chapters_done && !*chapters_opened;
+                    if enter_guided && self.composer.is_none() {
+                        self.workbench.selected_chapter = None;
+                    }
+                    self.set_guide(progress.guide, enter_guided, cx);
+                    if enter_guided {
+                        *chapters_opened = true;
+                        if self.composer.is_some() {
+                            if let Some(path) = self.current_diff_file_path() {
+                                self.sync_chapter_to_file(&path);
+                            }
+                        } else {
+                            self.open_first_chapter_file(cx);
+                        }
+                    }
+                } else {
+                    cx.notify();
+                }
+                false
+            }
+            GuideBuildMessage::Done(built) => {
+                self.finish_guide_build(
+                    target.clone(),
+                    build_id,
                     agent,
                     build_started,
                     false,
                     had_guide,
+                    *chapters_opened,
                     built,
                     cx,
                 );
-            });
-        })
-        .detach();
-        cx.notify();
+                true
+            }
+        }
     }
 
     /// The path of the diff file currently shown, if any.
@@ -1158,17 +1505,67 @@ impl PrReviewView {
                 }
                 self.jump_to_file_line(index, line, cx);
             }
-            None => self.open_outside_diff(path, line, cx),
+            None => self.open_outside_diff(path, line, false, cx),
         }
     }
 
-    fn open_outside_diff(&mut self, path: &str, line: Option<usize>, cx: &mut Context<Self>) {
+    fn open_outside_diff(
+        &mut self,
+        path: &str,
+        line: Option<usize>,
+        builtin_only: bool,
+        cx: &mut Context<Self>,
+    ) {
         match self.local_worktree_path() {
-            Some(worktree) => {
-                cx.emit(PrReviewEvent::OpenFile { worktree, path: path.to_owned(), line })
+            Some(worktree) => cx.emit(PrReviewEvent::OpenFile {
+                worktree,
+                path: path.to_owned(),
+                line,
+                builtin_only,
+            }),
+            None => {
+                let msg = if builtin_only {
+                    "Check out this pull request locally to open files in the built-in editor"
+                        .to_owned()
+                } else {
+                    format!("{path} is not in this pull request's diff")
+                };
+                self.show_toast(msg, true, cx);
             }
-            None => self.show_toast(format!("{path} is not in this pull request's diff"), true, cx),
         }
+    }
+
+    /// Open a file link clicked in an Ask answer, pinned note, or AI Context
+    /// message: when `builtin_only` (`⌥-click`) is true, open directly in
+    /// Tempest's built-in editor even for files in the PR diff; otherwise jump
+    /// to the PR diff if changed, or open in the configured editor.
+    pub(super) fn open_chat_file(
+        &mut self,
+        path: &str,
+        line: usize,
+        builtin_only: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !builtin_only {
+            self.open_place(path, line, cx);
+            return;
+        }
+        let opt_line = (line > 0).then_some(line);
+        let resolved_path = if !path.contains('/')
+            && self.file_index(path).is_none()
+            && let Some(Ok(shown)) = &self.diff
+        {
+            let matches: Vec<String> = shown
+                .files
+                .iter()
+                .filter(|f| f.path.rsplit('/').next() == Some(path))
+                .map(|f| f.path.clone())
+                .collect();
+            if matches.len() == 1 { matches.into_iter().next().unwrap() } else { path.to_owned() }
+        } else {
+            path.to_owned()
+        };
+        self.open_outside_diff(&resolved_path, opt_line, true, cx);
     }
 
     /// A blast-radius hit or a cited place: in the diff if it is there,
@@ -1177,9 +1574,25 @@ impl PrReviewView {
         let line = (line > 0).then_some(line);
         if self.file_index(path).is_some() {
             self.jump_to_path_line(path, line, cx);
-        } else {
-            self.open_outside_diff(path, line, cx);
+            return;
         }
+        // Bare single-segment filename: if it uniquely matches a file in the PR diff,
+        // jump directly to that diff file.
+        if !path.contains('/')
+            && let Some(Ok(shown)) = &self.diff
+        {
+            let matches: Vec<String> = shown
+                .files
+                .iter()
+                .filter(|f| f.path.rsplit('/').next() == Some(path))
+                .map(|f| f.path.clone())
+                .collect();
+            if matches.len() == 1 {
+                self.jump_to_path_line(&matches[0], line, cx);
+                return;
+            }
+        }
+        self.open_outside_diff(path, line, false, cx);
     }
 
     /// Show the place asked for before the diff had loaded.
@@ -1879,14 +2292,19 @@ impl PrReviewView {
 
     /// Work out, with one `git grep`, what the changed symbols are used by.
     pub(super) fn load_blast_radius(&mut self, cx: &mut Context<Self>) {
-        let Some(repo_path) = self.local_repo_path() else {
+        let Some(repo_path) =
+            self.local_worktree_path().map(PathBuf::from).or_else(|| self.local_repo_path())
+        else {
             return;
         };
         let Some(Ok(shown)) = &self.diff else {
             return;
         };
         self.workbench.blast_request += 1;
+        self.workbench.blast_radius_loading = true;
         let request = self.workbench.blast_request;
+        let head_oid = shown.head_oid.clone();
+        let scan_head = head_oid.clone();
         let wanted = self.selected.clone();
         let tools = self.tools.clone();
         let files: Vec<DiffFile> = shown.files.iter().map(|f| (**f).clone()).collect();
@@ -1895,14 +2313,18 @@ impl PrReviewView {
             let radius = cx
                 .background_executor()
                 .spawn(async move {
-                    blast_radius::compute_text_blast_radius(&tools, &repo_path, &files, &signals)
+                    blast_radius::compute_text_blast_radius_at_commit(
+                        &tools, &repo_path, &scan_head, &files, &signals,
+                    )
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if this.workbench.blast_request != request || this.selected != wanted {
                     return;
                 }
+                this.workbench.blast_radius_loading = false;
                 this.workbench.blast_radius = Some(radius);
+                this.workbench.blast_radius_head = Some(head_oid);
                 this.workbench.lsp_blast_loaded.clear();
                 this.workbench.lsp_blast_loading = None;
                 this.upgrade_blast_with_lsp(cx);
@@ -2008,8 +2430,9 @@ impl PrReviewView {
         let wb = &self.workbench;
         let active_build = self.active_guide_build();
         let building = active_build.is_some();
+        let post_pass_building = active_build.as_ref().is_some_and(|b| b.post_pass_building);
         let agent = wb.agent();
-        let display_agent = active_build.map(|build| build.agent).unwrap_or(agent);
+        let display_agent = active_build.as_ref().map(|build| build.agent).unwrap_or(agent);
         let build_label = if building {
             "Building Guide…"
         } else if wb.loaded_guide().is_some() {
@@ -2063,13 +2486,19 @@ impl PrReviewView {
             .gap_1()
             .child(build)
             .when(wb.loaded_guide().is_some(), |row| {
+                let tooltip = if post_pass_building {
+                    "Preparing post-pass critique and comprehension quiz…"
+                } else {
+                    "Verify and critique: check what you understood before you submit"
+                };
                 row.child(
                     super::chrome::tool_button(
                         "review-finish-pass",
                         IconName::CircleCheck,
                         Some("Finish Pass"),
-                        "Verify and critique: check what you understood before you submit",
+                        tooltip,
                     )
+                    .loading(post_pass_building)
                     .selected(wb.post_pass_open)
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_post_pass(cx))),
                 )
@@ -2079,7 +2508,32 @@ impl PrReviewView {
 
     /// The orientation brief (or why there is none) for the Summary page.
     pub(super) fn render_guide_summary(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let active_build = self.active_guide_build();
         match &self.workbench.guide {
+            Some(Ok(_)) if active_build.as_ref().is_some_and(|b| b.brief_building) => {
+                let build = active_build.as_ref().unwrap();
+                // Chapters finished before Brief on a fresh build: show live
+                // status instead of rendering a fabricated default orientation.
+                Some(
+                    div()
+                        .id("review-guide-building-status")
+                        .debug_selector(|| "review-guide-building-status".to_owned())
+                        .rounded_md()
+                        .border_1()
+                        .border_color(theme::blue().opacity(0.35))
+                        .bg(theme::blue().opacity(0.08))
+                        .p_3()
+                        .text_size(px(12.))
+                        .text_color(theme::subtext1())
+                        .child(build.progress.clone().unwrap_or_else(|| {
+                            format!(
+                                "{} is building the orientation brief…",
+                                build.agent.display_name()
+                            )
+                        }))
+                        .into_any_element(),
+                )
+            }
             Some(Ok(guide)) => {
                 let view = cx.weak_entity();
                 let callbacks = BriefCallbacks {
@@ -2138,7 +2592,7 @@ impl PrReviewView {
                 let mostly_familiar = self.familiarity.as_ref().is_some_and(|fam| {
                     !fam.by_path.is_empty() && fam.unfamiliar_count * 2 < fam.by_path.len()
                 });
-                Some(guide_ui::render_orientation_brief(
+                let brief = guide_ui::render_orientation_brief(
                     guide,
                     &self.current_head_oid(),
                     self.workbench.brief_depth,
@@ -2150,7 +2604,33 @@ impl PrReviewView {
                         scroll: &self.workbench.diagram_scroll,
                     },
                     &callbacks,
-                ))
+                );
+                if let Some(status) = active_build.as_ref().and_then(|b| b.progress.as_deref()) {
+                    Some(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("review-guide-building-status")
+                                    .debug_selector(|| "review-guide-building-status".to_owned())
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(theme::blue().opacity(0.35))
+                                    .bg(theme::blue().opacity(0.08))
+                                    .px_3()
+                                    .py_1p5()
+                                    .text_size(px(11.5))
+                                    .text_color(theme::subtext1())
+                                    .child(status.to_owned()),
+                            )
+                            .child(brief)
+                            .into_any_element(),
+                    )
+                } else {
+                    Some(brief)
+                }
             }
             Some(Err(error)) => Some(
                 div()
@@ -2178,7 +2658,7 @@ impl PrReviewView {
                     )
                     .into_any_element(),
             ),
-            None if let Some(build) = self.active_guide_build() => Some(
+            None if let Some(build) = active_build => Some(
                 div()
                     .id("review-guide-building")
                     .debug_selector(|| "review-guide-building".to_owned())
@@ -2189,10 +2669,12 @@ impl PrReviewView {
                     .p_3()
                     .text_size(px(12.))
                     .text_color(theme::overlay())
-                    .child(format!(
-                        "{} is reading the pull request and building a guide…",
-                        build.agent.display_name()
-                    ))
+                    .child(build.progress.unwrap_or_else(|| {
+                        format!(
+                            "{} is reading the pull request and building a guide…",
+                            build.agent.display_name()
+                        )
+                    }))
                     .into_any_element(),
             ),
             None => None,
@@ -2369,6 +2851,7 @@ impl PrReviewView {
             let notes = state.pinned_notes_for_file(file_path);
             let unpin_view = view.clone();
             let jump_view = view.clone();
+            let place_view = view.clone();
             if let Some(strip) = panels::render_pinned_notes(
                 &notes,
                 Rc::new(move |id, _, cx: &mut App| {
@@ -2381,6 +2864,10 @@ impl PrReviewView {
                             this.jump_to_file_line(selected, Some(line), cx);
                         }
                     });
+                }),
+                Arc::new(move |path, line, builtin_only, _, cx: &mut App| {
+                    let _ = place_view
+                        .update(cx, |this, cx| this.open_chat_file(&path, line, builtin_only, cx));
                 }),
             ) {
                 above.push(
@@ -2417,7 +2904,7 @@ impl PrReviewView {
                 on_toggle: Rc::new(move |_, cx: &mut App| {
                     let _ = toggle_view.update(cx, |this, cx| this.toggle_blast(cx));
                 }),
-                on_open_hit: Rc::new(move |path, line, _, cx: &mut App| {
+                on_open_hit: Arc::new(move |path, line, _, cx: &mut App| {
                     let _ = open_view.update(cx, |this, cx| this.open_place(&path, line, cx));
                 }),
             },
@@ -2438,8 +2925,8 @@ impl PrReviewView {
     pub(super) fn render_ask_below_diff(&self, can_comment: bool) -> Option<AnyElement> {
         let target = self.workbench.ask_target.as_ref()?;
         let view = self.weak_self.clone();
-        let (submit, close, cite, pin, draft) =
-            (view.clone(), view.clone(), view.clone(), view.clone(), view);
+        let (submit, close, cite, chat_link, pin, draft) =
+            (view.clone(), view.clone(), view.clone(), view.clone(), view.clone(), view);
         let callbacks = AskCallbacks {
             on_submit: Rc::new(move |_, cx: &mut App| {
                 let _ = submit.update(cx, |this, cx| this.submit_ask(cx));
@@ -2447,8 +2934,12 @@ impl PrReviewView {
             on_close: Rc::new(move |_, cx: &mut App| {
                 let _ = close.update(cx, |this, cx| this.close_ask(cx));
             }),
-            on_jump_citation: Rc::new(move |path, line, _, cx: &mut App| {
+            on_jump_citation: Arc::new(move |path, line, _, cx: &mut App| {
                 let _ = cite.update(cx, |this, cx| this.open_place(&path, line, cx));
+            }),
+            on_open_chat_file: Arc::new(move |path, line, builtin_only, _, cx: &mut App| {
+                let _ = chat_link
+                    .update(cx, |this, cx| this.open_chat_file(&path, line, builtin_only, cx));
             }),
             on_pin_answer: Rc::new(move |target, question, answer, _, cx: &mut App| {
                 let _ = pin.update(cx, |this, cx| this.pin_answer(target, question, answer, cx));
@@ -2541,6 +3032,7 @@ impl PrReviewView {
                     self.workbench.post_pass_tab,
                     &self.workbench.quiz_progress,
                     &self.changed_hunk_hashes(),
+                    self.active_guide_build().is_some_and(|b| b.post_pass_building),
                     &callbacks,
                 ))
                 .into_any_element(),

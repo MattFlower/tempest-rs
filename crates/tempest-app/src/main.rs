@@ -26,7 +26,8 @@ pub(crate) use tempest_vcs_ui::{jj_view, vcs_view};
 
 use std::time::Duration;
 
-use gpui_kit::{Action, App, AppContext, KeyBinding, Menu, MenuItem, actions};
+use gpui_kit::component::input;
+use gpui_kit::{Action, App, AppContext, KeyBinding, Menu, MenuItem, OsAction, actions};
 use tempest_core::commands::{COMMANDS, CommandCategory};
 
 actions!(tempest, [Quit]);
@@ -36,59 +37,106 @@ actions!(tempest, [Quit]);
 #[action(namespace = tempest, no_json)]
 struct RunCommand(&'static str);
 
-/// The menu bar: the commands this build can run, grouped as the palette
-/// groups them. Shortcuts are not shown beside the items yet: they live in
-/// Tempest's own keymap, which the system menu does not read.
+/// The menu bar: Tempest's available commands grouped by macOS menu bar
+/// conventions. Shortcuts are not shown beside custom command items yet: they
+/// live in Tempest's own keymap, which the system menu does not read (standard
+/// Edit actions like Cut, Copy and Paste use GPUI's keymap and show theirs).
 fn menus() -> Vec<Menu> {
+    let available = |id: &str| {
+        tempest_core::commands::get_command(id)
+            .filter(|command| app_view::AVAILABLE_COMMANDS.contains(&command.id))
+    };
+    let items_for_ids = |ids: &[&str]| -> Vec<MenuItem> {
+        ids.iter()
+            .filter_map(|id| available(id))
+            .map(|command| MenuItem::action(command.label, RunCommand(command.id)))
+            .collect()
+    };
+    let items_for_categories =
+        |categories: &[CommandCategory], exclude: &[&str]| -> Vec<MenuItem> {
+            COMMANDS
+                .iter()
+                .filter(|command| categories.contains(&command.category))
+                .filter(|command| !exclude.contains(&command.id))
+                .filter(|command| app_view::AVAILABLE_COMMANDS.contains(&command.id))
+                .map(|command| MenuItem::action(command.label, RunCommand(command.id)))
+                .collect()
+        };
     let group = |name: &'static str, categories: &[CommandCategory]| Menu {
         name: name.into(),
-        items: COMMANDS
-            .iter()
-            .filter(|command| categories.contains(&command.category))
-            .filter(|command| {
-                !matches!(command.id, "about" | "check-for-updates" | "window.new" | "window.close")
-            })
-            .filter(|command| app_view::AVAILABLE_COMMANDS.contains(&command.id))
-            .map(|command| MenuItem::action(command.label, RunCommand(command.id)))
-            .collect(),
+        items: items_for_categories(categories, &[]),
         disabled: false,
     };
-    let mut app = group("Tempest", &[CommandCategory::App, CommandCategory::Palette]);
-    let mut top: Vec<MenuItem> = ["about", "check-for-updates"]
-        .into_iter()
-        .filter_map(|id| {
-            tempest_core::commands::get_command(id)
-                .filter(|command| app_view::AVAILABLE_COMMANDS.contains(&command.id))
-        })
-        .map(|command| MenuItem::action(command.label, RunCommand(command.id)))
-        .collect();
-    if !top.is_empty() {
-        top.push(MenuItem::separator());
-        app.items.splice(0..0, top);
+
+    let mut app_items = items_for_ids(&["about", "check-for-updates"]);
+    let app_middle = items_for_categories(
+        &[CommandCategory::App],
+        &[
+            "about",
+            "check-for-updates",
+            "window.new",
+            "window.close",
+            "review-stats.export",
+            "toggle-sidebar",
+        ],
+    );
+    if !app_items.is_empty() && !app_middle.is_empty() {
+        app_items.push(MenuItem::separator());
     }
-    app.items.extend([MenuItem::separator(), MenuItem::action("Quit Tempest", Quit)]);
-    let file = Menu {
-        name: "File".into(),
-        items: ["window.new", "window.close"]
-            .into_iter()
-            .filter_map(|id| {
-                tempest_core::commands::get_command(id)
-                    .filter(|command| app_view::AVAILABLE_COMMANDS.contains(&command.id))
-            })
-            .map(|command| MenuItem::action(command.label, RunCommand(command.id)))
-            .collect(),
-        disabled: false,
-    };
+    app_items.extend(app_middle);
+    app_items.extend([MenuItem::separator(), MenuItem::action("Quit Tempest", Quit)]);
+    let app = Menu { name: "Tempest".into(), items: app_items, disabled: false };
+
+    // File menu: window lifecycle and file-opening commands. Find in Files is
+    // paired with Replace in Files in Edit rather than duplicated here.
+    let mut file_items = items_for_ids(&["window.new", "window.close"]);
+    let file_open_items = items_for_ids(&[
+        "palette.files",
+        "palette.recent-files",
+        "open-with-neovim",
+        "open-with-monaco",
+    ]);
+    if !file_items.is_empty() && !file_open_items.is_empty() {
+        file_items.push(MenuItem::separator());
+    }
+    file_items.extend(file_open_items);
+    let file = Menu { name: "File".into(), items: file_items, disabled: false };
+
+    // Edit menu: standard Cut/Copy/Paste (via OsAction so native views like
+    // WKWebView and OS panels handle them natively, and GPUI inputs, editors
+    // and terminals receive the actions) plus Find/Replace in Files.
+    let mut edit_items = vec![
+        MenuItem::os_action("Cut", input::Cut, OsAction::Cut),
+        MenuItem::os_action("Copy", input::Copy, OsAction::Copy),
+        MenuItem::os_action("Paste", input::Paste, OsAction::Paste),
+    ];
+    let edit_find_items = items_for_ids(&["find-in-files", "replace-in-files"]);
+    if !edit_find_items.is_empty() {
+        edit_items.push(MenuItem::separator());
+        edit_items.extend(edit_find_items);
+    }
+    let edit = Menu { name: "Edit".into(), items: edit_items, disabled: false };
+
+    // Tools menu: Command Palette, Review Statistics, and all Editor commands.
+    let mut tools_items = items_for_ids(&["palette.toggle", "review-stats.export"]);
+    let editor_items = items_for_categories(&[CommandCategory::Editor], &[]);
+    if !tools_items.is_empty() && !editor_items.is_empty() {
+        tools_items.push(MenuItem::separator());
+    }
+    tools_items.extend(editor_items);
+    let tools = Menu { name: "Tools".into(), items: tools_items, disabled: false };
+
     let rest = [
         file,
+        edit,
         group("Tabs", &[CommandCategory::Tabs]),
         group("Panes", &[CommandCategory::Panes]),
-        group("Editor", &[CommandCategory::Editor]),
         group("View", &[CommandCategory::View]),
         group(
             "Repository",
             &[CommandCategory::Repo, CommandCategory::Worktree, CommandCategory::Github],
         ),
+        tools,
         group("Help", &[CommandCategory::Help]),
     ];
     std::iter::once(app).chain(rest.into_iter().filter(|menu| !menu.items.is_empty())).collect()
@@ -313,20 +361,187 @@ mod tests {
         ));
     }
 
+    fn menu_labels(menu: &Menu) -> Vec<&str> {
+        menu.items
+            .iter()
+            .map(|item| match item {
+                MenuItem::Separator => "---",
+                MenuItem::Action { name, .. } => name.as_ref(),
+                MenuItem::Submenu(sub) => sub.name.as_ref(),
+                MenuItem::SystemMenu(os) => os.name.as_ref(),
+            })
+            .collect()
+    }
+
     #[test]
-    fn file_menu_has_new_and_close_window() {
+    fn menu_bar_order_and_removed_editor_menu() {
+        let bar = menus();
+        let names: Vec<&str> = bar.iter().map(|m| m.name.as_ref()).collect();
+        assert_eq!(
+            names,
+            ["Tempest", "File", "Edit", "Tabs", "Panes", "View", "Repository", "Tools", "Help"]
+        );
+        assert!(!names.contains(&"Editor"), "Editor menu moved into Tools");
+    }
+
+    #[test]
+    fn tempest_menu_keeps_only_app_items_without_toggle_sidebar() {
+        let bar = menus();
+        let app = &bar[0];
+        assert_eq!(app.name.as_ref(), "Tempest");
+        assert_eq!(
+            menu_labels(app),
+            [
+                "About Tempest",
+                "Check for Updates…",
+                "---",
+                "Toggle Silence All Notifications",
+                "Install herdr-core…",
+                "Settings…",
+                "---",
+                "Quit Tempest",
+            ]
+        );
+        assert!(!bar.iter().flat_map(|m| &m.items).any(|item| matches!(
+            item,
+            MenuItem::Action { action, .. } if action.partial_eq(&RunCommand("toggle-sidebar"))
+        )));
+    }
+
+    #[test]
+    fn file_menu_has_window_and_file_commands() {
         let bar = menus();
         let file = bar.iter().find(|m| m.name.as_ref() == "File").expect("File menu");
-        assert!(file.items.iter().any(|item| matches!(
-            item,
+        assert_eq!(
+            menu_labels(file),
+            [
+                "New Window",
+                "Close Window",
+                "---",
+                "Go to File",
+                "Open Recent File",
+                "Open with Neovim",
+                "Open with Built-in Editor",
+            ]
+        );
+        let expected_ids = [
+            "window.new",
+            "window.close",
+            "palette.files",
+            "palette.recent-files",
+            "open-with-neovim",
+            "open-with-monaco",
+        ];
+        for id in expected_ids {
+            assert!(
+                file.items.iter().any(|item| matches!(
+                    item,
+                    MenuItem::Action { action, .. } if action.partial_eq(&RunCommand(id))
+                )),
+                "File menu should contain {id}"
+            );
+        }
+    }
+
+    #[test]
+    fn edit_menu_has_cut_copy_paste_and_find_replace() {
+        let bar = menus();
+        let edit = bar.iter().find(|m| m.name.as_ref() == "Edit").expect("Edit menu");
+        assert_eq!(
+            menu_labels(edit),
+            ["Cut", "Copy", "Paste", "---", "Find in Files", "Replace in Files"]
+        );
+        assert!(matches!(
+            &edit.items[0],
+            MenuItem::Action { name, action, os_action, .. }
+                if name.as_ref() == "Cut"
+                    && action.partial_eq(&input::Cut)
+                    && *os_action == Some(OsAction::Cut)
+        ));
+        assert!(matches!(
+            &edit.items[1],
+            MenuItem::Action { name, action, os_action, .. }
+                if name.as_ref() == "Copy"
+                    && action.partial_eq(&input::Copy)
+                    && *os_action == Some(OsAction::Copy)
+        ));
+        assert!(matches!(
+            &edit.items[2],
+            MenuItem::Action { name, action, os_action, .. }
+                if name.as_ref() == "Paste"
+                    && action.partial_eq(&input::Paste)
+                    && *os_action == Some(OsAction::Paste)
+        ));
+        assert!(matches!(edit.items[3], MenuItem::Separator));
+        assert!(matches!(
+            &edit.items[4],
             MenuItem::Action { name, action, .. }
-                if name.as_ref() == "New Window" && action.partial_eq(&RunCommand("window.new"))
-        )));
-        assert!(file.items.iter().any(|item| matches!(
-            item,
+                if name.as_ref() == "Find in Files"
+                    && action.partial_eq(&RunCommand("find-in-files"))
+        ));
+        assert!(matches!(
+            &edit.items[5],
             MenuItem::Action { name, action, .. }
-                if name.as_ref() == "Close Window" && action.partial_eq(&RunCommand("window.close"))
-        )));
+                if name.as_ref() == "Replace in Files"
+                    && action.partial_eq(&RunCommand("replace-in-files"))
+        ));
+    }
+
+    #[test]
+    fn tools_menu_has_palette_review_stats_and_all_editor_commands() {
+        let bar = menus();
+        let tools = bar.iter().find(|m| m.name.as_ref() == "Tools").expect("Tools menu");
+        assert_eq!(
+            menu_labels(tools),
+            [
+                "Show Command Palette",
+                "Export Review Statistics",
+                "---",
+                "Find References",
+                "Rename Symbol",
+                "Go to Symbol",
+                "Signature Help",
+                "Format Document",
+                "Format Selection",
+            ]
+        );
+        for id in [
+            "palette.toggle",
+            "review-stats.export",
+            "editor.find-references",
+            "editor.rename",
+            "editor.go-to-symbol",
+            "editor.signature-help",
+            "editor.format-document",
+            "editor.format-selection",
+        ] {
+            assert!(
+                tools.items.iter().any(|item| matches!(
+                    item,
+                    MenuItem::Action { action, .. } if action.partial_eq(&RunCommand(id))
+                )),
+                "Tools menu should contain {id}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_command_is_duplicated_across_the_menu_bar() {
+        let bar = menus();
+        let mut seen = std::collections::HashSet::new();
+        for menu in &bar {
+            for item in &menu.items {
+                if let MenuItem::Action { name, action, .. } = item
+                    && let Some(cmd) = action.as_any().downcast_ref::<RunCommand>()
+                {
+                    assert!(
+                        seen.insert(cmd.0),
+                        "command {} ({name}) appeared more than once in the menu bar",
+                        cmd.0
+                    );
+                }
+            }
+        }
     }
 
     #[gpui_kit::test]

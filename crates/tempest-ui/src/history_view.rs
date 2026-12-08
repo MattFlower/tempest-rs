@@ -22,7 +22,8 @@ use tempest_history::{ProviderId, Scope, SessionMessage, SessionSummary, ToolCal
 
 use crate::ai_context_view::History;
 use crate::theme;
-use crate::widgets::button;
+use crate::widgets::{button, interactive_chat_text};
+use tempest_core::file_links::{ChatLink, linkify_markdown, parse_markdown_link};
 
 /// How long typing must pause before the search runs.
 const DEBOUNCE: Duration = Duration::from_millis(300);
@@ -66,6 +67,14 @@ type MarkdownCache = Rc<RefCell<HashMap<usize, Entity<HighlightedMarkdown>>>>;
 pub enum HistoryViewEvent {
     /// Continue a session in a new tab: the agent, and what it resumes from.
     Resume(ProviderId, String),
+    /// Open a web URL (`open_externally` on ⌘-click) or file link/path
+    /// (`builtin_only` on ⌥-click) clicked in a chat message.
+    OpenLink {
+        link: ChatLink,
+        session_cwd: Option<String>,
+        open_externally: bool,
+        builtin_only: bool,
+    },
 }
 
 const PROVIDERS: [(ProviderId, &str); 4] = [
@@ -724,6 +733,7 @@ impl HistoryView {
         let markdown_states = self.markdown_states.clone();
         let match_set = self.match_set.clone();
         let view = cx.weak_entity();
+        let session_cwd = summary.cwd.clone();
         let query: Rc<str> = self.search.read(cx).value().trim().into();
         let stream = list(self.message_list.clone(), move |index, _, cx| {
             message_row(
@@ -734,6 +744,7 @@ impl HistoryView {
                 &prepared,
                 &markdown_states,
                 &view,
+                session_cwd.as_deref(),
                 &query,
                 cx,
             )
@@ -809,10 +820,11 @@ impl HistoryView {
     }
 }
 
-/// A markdown message's `TextViewState`, with what was searched for
-/// painted behind its matches in the rendered text.
+/// A markdown message's `TextViewState`, with file paths linkified and what
+/// was searched for painted behind its matches in the rendered text.
 struct HighlightedMarkdown {
     state: Entity<TextViewState>,
+    raw_text: String,
     /// The parse the current highlights were computed for.
     rendered: Option<RenderedText>,
     /// The search text and highlight colour those highlights were computed for.
@@ -823,21 +835,33 @@ struct HighlightedMarkdown {
 
 impl HighlightedMarkdown {
     fn new(text: &str, query: &str, color: Hsla, cx: &mut Context<Self>) -> Self {
-        let state = cx.new(|cx| TextViewState::markdown(text, cx));
+        let linked = linkify_markdown(text);
+        let state = cx.new(|cx| TextViewState::markdown(&linked, cx));
         // A message longer than TextViewState's synchronous limit parses off
         // the main thread and notifies when that parse lands; apply the
         // search highlights again once it does.
         let _observe = cx.observe(&state, |this, state, cx| {
             this.apply_if_needed(&state, cx);
         });
-        let mut this =
-            Self { state: state.clone(), rendered: None, query: query.to_owned(), color, _observe };
+        let mut this = Self {
+            state: state.clone(),
+            raw_text: text.to_owned(),
+            rendered: None,
+            query: query.to_owned(),
+            color,
+            _observe,
+        };
         this.apply_if_needed(&state, cx);
         this
     }
 
     fn sync(&mut self, text: &str, query: &str, color: Hsla, cx: &mut Context<Self>) {
-        self.state.update(cx, |state, cx| state.set_text(text, cx));
+        if self.raw_text != text {
+            self.raw_text.clear();
+            self.raw_text.push_str(text);
+            let linked = linkify_markdown(text);
+            self.state.update(cx, |state, cx| state.set_text(&linked, cx));
+        }
         if self.query != query || self.color != color {
             self.query.clear();
             self.query.push_str(query);
@@ -874,6 +898,8 @@ fn highlighted_markdown(
     text: &str,
     query: &str,
     cache: &MarkdownCache,
+    view: &gpui_kit::WeakEntity<HistoryView>,
+    session_cwd: Option<&str>,
     cx: &mut App,
 ) -> TextView {
     let color = theme::yellow().opacity(0.35);
@@ -889,7 +915,24 @@ fn highlighted_markdown(
     };
     holder.update(cx, |this, cx| this.sync(text, query, color, cx));
     let state = holder.read(cx).state.clone();
-    TextView::new(&state).selectable(true)
+    let view = view.clone();
+    let cwd = session_cwd.map(str::to_owned);
+    TextView::new(&state).selectable(true).on_link_click(move |url, event, _, cx| {
+        if let Some(link) = parse_markdown_link(url.as_ref()) {
+            let mods = event.modifiers();
+            let open_externally = crate::keys::command_held(&mods);
+            let builtin_only = mods.alt;
+            let cwd = cwd.clone();
+            let _ = view.update(cx, |_, cx| {
+                cx.emit(HistoryViewEvent::OpenLink {
+                    link,
+                    session_cwd: cwd,
+                    open_externally,
+                    builtin_only,
+                });
+            });
+        }
+    })
 }
 
 /// Which messages in a session match `query` (in text or any tool call's name,
@@ -1097,9 +1140,11 @@ fn message_row(
     prepared: &Rc<HashMap<(usize, usize), CallPreview>>,
     markdown_states: &MarkdownCache,
     view: &gpui_kit::WeakEntity<HistoryView>,
+    session_cwd: Option<&str>,
     query: &str,
     cx: &mut App,
 ) -> gpui_kit::Div {
+    let effective_cwd = message.cwd.as_deref().filter(|c| !c.is_empty()).or(session_cwd);
     let (who, color) = match message.kind.as_str() {
         "user" => ("You", theme::green()),
         "assistant" => ("Agent", theme::blue()),
@@ -1127,10 +1172,18 @@ fn message_row(
                     bubble.border_1().border_color(theme::surface1()).bg(theme::surface0())
                 })
                 // An agent writes markdown; what the user typed is shown
-                // as it was typed.
+                // as it was typed, with file paths and URLs clickable.
                 .map(|bubble| {
                     if message.kind == "assistant" {
-                        bubble.child(highlighted_markdown(index, &text, query, markdown_states, cx))
+                        bubble.child(highlighted_markdown(
+                            index,
+                            &text,
+                            query,
+                            markdown_states,
+                            view,
+                            effective_cwd,
+                            cx,
+                        ))
                     } else {
                         // What was searched for is picked out in what was typed.
                         let found = occurrences(&text, query);
@@ -1138,8 +1191,27 @@ fn message_row(
                             background_color: Some(theme::yellow().opacity(0.35)),
                             ..Default::default()
                         };
-                        bubble.child(gpui_kit::StyledText::new(text).with_highlights(
-                            found.into_iter().map(|range| (range, style)).collect::<Vec<_>>(),
+                        let search_highlights =
+                            found.into_iter().map(|range| (range, style)).collect::<Vec<_>>();
+                        let click_view = view.clone();
+                        let cwd = effective_cwd.map(str::to_owned);
+                        bubble.child(interactive_chat_text(
+                            SharedString::from(format!("history-user-msg-{index}")),
+                            text,
+                            search_highlights,
+                            move |link, modifiers, _, cx| {
+                                let open_externally = crate::keys::command_held(&modifiers);
+                                let builtin_only = modifiers.alt;
+                                let cwd = cwd.clone();
+                                let _ = click_view.update(cx, |_, cx| {
+                                    cx.emit(HistoryViewEvent::OpenLink {
+                                        link,
+                                        session_cwd: cwd,
+                                        open_externally,
+                                        builtin_only,
+                                    });
+                                });
+                            },
                         ))
                     }
                 }),
@@ -1471,8 +1543,9 @@ mod tests {
         let seen = resumed.clone();
         cx.update(|_, cx| {
             cx.subscribe(&view, move |_, event: &HistoryViewEvent, _| {
-                let HistoryViewEvent::Resume(provider, id) = event;
-                *seen.borrow_mut() = Some((*provider, id.clone()));
+                if let HistoryViewEvent::Resume(provider, id) = event {
+                    *seen.borrow_mut() = Some((*provider, id.clone()));
+                }
             })
             .detach();
         });
@@ -1894,5 +1967,30 @@ mod tests {
         let prompts: Vec<String> =
             view.read_with(cx, |v, _| v.sessions.iter().map(|s| s.first_prompt.clone()).collect());
         assert_eq!(prompts, ["Freshly indexed", "Initial"]);
+    }
+
+    #[gpui_kit::test]
+    fn linkified_markdown_preserves_rendered_text_for_search_highlights(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let text = "Updated `crates/tempest-ui/src/history_view.rs:42` and PLAN.md.";
+        let holder = cx.new(|cx| {
+            HighlightedMarkdown::new(text, "history_view.rs", theme::yellow().opacity(0.35), cx)
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let state = holder.read(cx).state.clone();
+            let rendered = state.read(cx).rendered_text();
+            assert!(
+                rendered.as_str().contains("crates/tempest-ui/src/history_view.rs:42"),
+                "rendered text must keep full path and line: {}",
+                rendered.as_str()
+            );
+            assert!(rendered.as_str().contains("PLAN.md"), "{}", rendered.as_str());
+            let ranges = occurrences(rendered.as_str(), "history_view.rs");
+            assert_eq!(ranges.len(), 1);
+            assert_eq!(&rendered.as_str()[ranges[0].clone()], "history_view.rs");
+        });
     }
 }

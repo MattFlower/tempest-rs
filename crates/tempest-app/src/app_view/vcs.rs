@@ -50,6 +50,48 @@ impl AppView {
         self.show_vcs_view(&path, window, cx);
     }
 
+    /// Open a web URL or file link/path clicked in the AI Context panel inside
+    /// a Git or jj view, leaving VCS mode first when opening in-app.
+    pub(super) fn open_chat_link_from_vcs(
+        &mut self,
+        worktree: &str,
+        link: tempest_core::file_links::ChatLink,
+        open_externally: bool,
+        builtin_only: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match link {
+            tempest_core::file_links::ChatLink::Web(url) => {
+                let Some(safe) = tempest_core::pr::checks::safe_http_url(&url) else {
+                    return;
+                };
+                if open_externally {
+                    cx.open_url(safe);
+                } else {
+                    if let Some(path) = self.selected.clone() {
+                        self.vcs_mode.remove(&path);
+                    }
+                    self.open_in_browser_tab(safe, window, cx);
+                }
+            }
+            tempest_core::file_links::ChatLink::File(file) => {
+                self.open_clicked_file(
+                    file,
+                    vec![worktree.to_owned()],
+                    None,
+                    None,
+                    false,
+                    true,
+                    builtin_only,
+                    false,
+                    window,
+                    cx,
+                );
+            }
+        }
+    }
+
     /// Leave the VCS view to show a file from it in the editor.
     fn open_from_vcs(&mut self, file: &str, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(path) = self.selected.clone() {
@@ -117,6 +159,16 @@ impl AppView {
                         window,
                         move |this, _, event: &GitViewEvent, window, cx| match event {
                             GitViewEvent::OpenFile(file) => this.open_from_vcs(file, window, cx),
+                            GitViewEvent::OpenChatLink { link, open_externally, builtin_only } => {
+                                this.open_chat_link_from_vcs(
+                                    &wt_for_events,
+                                    link.clone(),
+                                    *open_externally,
+                                    *builtin_only,
+                                    window,
+                                    cx,
+                                );
+                            }
                             GitViewEvent::OpenPatchFile(file) => {
                                 this.open_patch_from_vcs(file, window, cx)
                             }
@@ -211,6 +263,16 @@ impl AppView {
                         window,
                         move |this, _, event: &GitViewEvent, window, cx| match event {
                             GitViewEvent::OpenFile(file) => this.open_from_vcs(file, window, cx),
+                            GitViewEvent::OpenChatLink { link, open_externally, builtin_only } => {
+                                this.open_chat_link_from_vcs(
+                                    &wt_for_events,
+                                    link.clone(),
+                                    *open_externally,
+                                    *builtin_only,
+                                    window,
+                                    cx,
+                                );
+                            }
                             GitViewEvent::OpenPatchFile(file) => {
                                 this.open_patch_from_vcs(file, window, cx)
                             }
@@ -276,6 +338,16 @@ impl AppView {
                         window,
                         move |this, _, event: &JjViewEvent, window, cx| match event {
                             JjViewEvent::OpenFile(file) => this.open_from_vcs(file, window, cx),
+                            JjViewEvent::OpenChatLink { link, open_externally, builtin_only } => {
+                                this.open_chat_link_from_vcs(
+                                    &wt_for_events,
+                                    link.clone(),
+                                    *open_externally,
+                                    *builtin_only,
+                                    window,
+                                    cx,
+                                );
+                            }
                             JjViewEvent::ListWidth(width) => {
                                 let w = *width;
                                 this.core.update(cx, |core, cx| {

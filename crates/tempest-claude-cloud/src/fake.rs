@@ -25,6 +25,7 @@ struct FakeSession {
     environment_id: String,
     repo_url: Option<String>,
     branch: Option<String>,
+    mount_path: Option<String>,
     model: Option<String>,
     created_at: String,
     updated_at: String,
@@ -99,6 +100,7 @@ impl FakeAnthropicServer {
                 environment_id: "env_01ccr".into(),
                 repo_url: Some("https://github.com/acme/tempest".into()),
                 branch: Some("fix/flaky-auth".into()),
+                mount_path: None,
                 model: Some("claude-opus-4-6".into()),
                 created_at: "2026-12-06T20:00:00Z".into(),
                 updated_at: "2026-12-06T21:00:00Z".into(),
@@ -140,6 +142,7 @@ impl FakeAnthropicServer {
                 environment_id: "env_01managed".into(),
                 repo_url: Some("https://github.com/acme/tempest".into()),
                 branch: Some("main".into()),
+                mount_path: Some("/workspace/repo".into()),
                 model: Some("claude-sonnet-4-6".into()),
                 created_at: "2026-12-06T20:30:00Z".into(),
                 updated_at: "2026-12-06T21:30:00Z".into(),
@@ -322,6 +325,13 @@ impl FakeAnthropicServer {
                     .and_then(|c| c.get("name"))
                     .and_then(Value::as_str)
                     .map(str::to_owned);
+                let mount_path = body_json
+                    .get("resources")
+                    .and_then(Value::as_array)
+                    .and_then(|arr| arr.first())
+                    .and_then(|r| r.get("mount_path"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
                 let sess = FakeSession {
                     id: id.clone(),
                     is_ccr: false,
@@ -332,6 +342,7 @@ impl FakeAnthropicServer {
                     environment_id: env_id,
                     repo_url,
                     branch,
+                    mount_path,
                     model: Some(model),
                     created_at: "2026-12-06T22:00:00Z".into(),
                     updated_at: "2026-12-06T22:00:00Z".into(),
@@ -465,6 +476,7 @@ impl FakeAnthropicServer {
                     environment_id: env_id,
                     repo_url,
                     branch,
+                    mount_path: None,
                     model,
                     created_at: "2026-12-06T22:02:00Z".into(),
                     updated_at: "2026-12-06T22:02:00Z".into(),
@@ -587,6 +599,9 @@ fn session_to_managed_json(s: &FakeSession) -> Value {
     let mut resources = Vec::new();
     if let Some(url) = &s.repo_url {
         let mut r = json!({ "type": "github_repository", "url": url });
+        if let Some(mp) = &s.mount_path {
+            r["mount_path"] = Value::String(mp.clone());
+        }
         if let Some(b) = &s.branch {
             r["checkout"] = json!({ "type": "branch", "name": b });
         }

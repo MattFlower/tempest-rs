@@ -118,6 +118,7 @@ pub fn parse_session(v: &Value) -> Option<CloudSession> {
         environment_id,
         repo_url,
         branch,
+        mount_path: None,
         created_at: str_field(v, &["created_at"]).map(str::to_owned),
         updated_at: str_field(v, &["updated_at"]).map(str::to_owned),
         archived_at,

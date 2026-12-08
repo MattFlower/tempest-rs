@@ -1661,6 +1661,200 @@ impl HostFs {
         hosts::parse_remote_file_list(&out.stdout, MAX_FILES)
     }
 
+    /// Resolve a clicked file link or file path on this SSH host without
+    /// truncating basename scans at `MAX_FILES` or accepting deleted Git index
+    /// entries, reporting transport/timeout failures via [`ResolvedFile::Error`].
+    pub fn resolve_file_link(
+        &self,
+        file: &tempest_core::file_links::FileRef,
+        remote_cwd: Option<&str>,
+        remote_worktree: &str,
+    ) -> tempest_core::file_links::ResolvedFile {
+        use tempest_core::file_links::{ResolvedFile, remote_candidate_paths};
+
+        const PROBE_SCRIPT: &str = "\
+resolve_abs() {
+  d=$(dirname -- \"$1\")
+  b=$(basename -- \"$1\")
+  (cd -P -- \"$d\" 2>/dev/null && printf '%s/%s' \"$(pwd -P)\" \"$b\")
+}
+for p in \"$@\"; do
+  case \"$p\" in
+    \"~\") p=\"$HOME\" ;;
+    \"~/\"*) p=\"$HOME/${p#\"~/\"}\" ;;
+  esac
+  if [ -f \"$p\" ]; then
+    case \"$p\" in
+      *\"/..\"*|*\"/..\") resolve_abs \"$p\" || printf '%s' \"$p\" ;;
+      *) printf '%s' \"$p\" ;;
+    esac
+    exit 0
+  fi
+done
+for p in \"$@\"; do
+  case \"$p\" in
+    \"~\") p=\"$HOME\" ;;
+    \"~/\"*) p=\"$HOME/${p#\"~/\"}\" ;;
+  esac
+  if [ -d \"$p\" ]; then
+    case \"$p\" in
+      *\"/..\"*|*\"/..\") (cd -P -- \"$p\" 2>/dev/null && printf '%s' \"$(pwd -P)\") || printf '%s' \"$p\" ;;
+      *) printf '%s' \"$p\" ;;
+    esac
+    exit 21
+  fi
+done
+exit 2";
+
+        const FILTER_REGULAR_FILES_SCRIPT: &str = "\
+for p in \"$@\"; do
+  if [ -f \"$p\" ]; then
+    printf '%s\\0' \"$p\"
+  fi
+done";
+
+        let candidates = remote_candidate_paths(file, remote_cwd, remote_worktree);
+        if !candidates.is_empty() {
+            let refs: Vec<&str> = candidates.iter().map(String::as_str).collect();
+            let cwd = (!remote_worktree.is_empty()).then_some(remote_worktree);
+            match self.exec_sh(PROBE_SCRIPT, &refs, cwd) {
+                Err(err) => {
+                    return ResolvedFile::Error(format!(
+                        "Could not check file on {}: {err}",
+                        self.machine
+                    ));
+                }
+                Ok(out) if out.timed_out => {
+                    return ResolvedFile::Error(format!(
+                        "Timed out checking file on {}.",
+                        self.machine
+                    ));
+                }
+                Ok(out) => {
+                    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+                    match out.code {
+                        Some(0) if !text.is_empty() => {
+                            let norm = tempest_core::file_links::normalize_posix_path(&text);
+                            if tempest_core::file_links::is_device_path(&norm) {
+                                return ResolvedFile::NotFound(file.path.clone());
+                            }
+                            if let Some(hp) = hosts::host_path(&self.machine, &norm) {
+                                return ResolvedFile::Found(hp);
+                            }
+                        }
+                        Some(21) if !text.is_empty() => {
+                            let norm = tempest_core::file_links::normalize_posix_path(&text);
+                            let hp = hosts::host_path(&self.machine, &norm).unwrap_or(norm);
+                            return ResolvedFile::Directory(hp);
+                        }
+                        Some(2) => {}
+                        _ => {
+                            let detail = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                            let msg = if detail.is_empty() {
+                                format!("Could not check file on {}.", self.machine)
+                            } else {
+                                format!("Could not check file on {}: {detail}", self.machine)
+                            };
+                            return ResolvedFile::Error(msg);
+                        }
+                    }
+                }
+            }
+        }
+
+        let raw = file.path.trim();
+        if !raw.is_empty()
+            && !raw.contains('/')
+            && raw != "."
+            && raw != ".."
+            && !remote_worktree.is_empty()
+        {
+            let list_out = match self.exec_sh(LIST_FILES_SCRIPT, &[], Some(remote_worktree)) {
+                Err(err) => {
+                    return ResolvedFile::Error(format!(
+                        "Could not search files on {}: {err}",
+                        self.machine
+                    ));
+                }
+                Ok(out) if out.timed_out => {
+                    return ResolvedFile::Error(format!(
+                        "Timed out searching files on {}.",
+                        self.machine
+                    ));
+                }
+                Ok(out) if out.truncated => {
+                    return ResolvedFile::Error(format!(
+                        "Repository on {} has too many files to disambiguate “{raw}” by name alone; include its folder path.",
+                        self.machine
+                    ));
+                }
+                Ok(out) if !out.succeeded() => {
+                    return ResolvedFile::Error(format!(
+                        "Could not search files on {}.",
+                        self.machine
+                    ));
+                }
+                Ok(out) => out,
+            };
+
+            let candidates: Vec<String> =
+                hosts::parse_remote_file_list(&list_out.stdout, usize::MAX)
+                    .into_iter()
+                    .filter(|rel| rel.rsplit('/').next().unwrap_or(rel) == raw)
+                    .collect();
+
+            if candidates.len() > 512 {
+                return ResolvedFile::Ambiguous { name: raw.to_owned(), count: candidates.len() };
+            }
+            if !candidates.is_empty() {
+                // Verify each basename candidate is an existing regular file on disk
+                // (excluding deleted `git ls-files --cached` entries, gitlinks, and
+                // directory symlinks).
+                let full_candidates: Vec<String> = candidates
+                    .iter()
+                    .map(|rel| hosts::join_remote_path(remote_worktree, rel))
+                    .collect();
+                let refs: Vec<&str> = full_candidates.iter().map(String::as_str).collect();
+                match self.exec_sh(FILTER_REGULAR_FILES_SCRIPT, &refs, Some(remote_worktree)) {
+                    Err(err) => {
+                        return ResolvedFile::Error(format!(
+                            "Could not check file on {}: {err}",
+                            self.machine
+                        ));
+                    }
+                    Ok(out) if out.timed_out || !out.succeeded() => {
+                        return ResolvedFile::Error(format!(
+                            "Could not check file on {}.",
+                            self.machine
+                        ));
+                    }
+                    Ok(out) => {
+                        let existing: Vec<String> = out
+                            .stdout
+                            .split(|&b| b == 0)
+                            .filter(|s| !s.is_empty())
+                            .filter_map(|s| std::str::from_utf8(s).ok())
+                            .map(tempest_core::file_links::normalize_posix_path)
+                            .filter(|p| !tempest_core::file_links::is_device_path(p))
+                            .collect();
+                        if existing.len() == 1 {
+                            if let Some(hp) = hosts::host_path(&self.machine, &existing[0]) {
+                                return ResolvedFile::Found(hp);
+                            }
+                        } else if existing.len() > 1 {
+                            return ResolvedFile::Ambiguous {
+                                name: raw.to_owned(),
+                                count: existing.len(),
+                            };
+                        }
+                    }
+                }
+            }
+        }
+
+        ResolvedFile::NotFound(file.path.clone())
+    }
+
     /// The build files scripts are found from, in a folder on the host: one
     /// call to learn which are there, then one read of each build file.
     pub fn build_files(&self, remote_worktree: &str) -> Result<BuildFiles, String> {
@@ -5967,5 +6161,104 @@ mod tests {
         assert!(rebind_err.left_changed.is_empty());
         let restore_left = pinned.restore_workspace_edits(&wt_str, &edits);
         assert_eq!(restore_left, vec!["src/a.rs".to_owned(), "src/b.rs".to_owned()]);
+    }
+
+    #[test]
+    fn resolve_file_link_expands_tilde_follows_symlinks_skips_deleted_index_and_reports_errors() {
+        use tempest_core::file_links::{FileRef, ResolvedFile};
+
+        let Some(host) = test_support::ScratchHost::start("file-link") else {
+            eprintln!("skipped: hc is not installed");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let wt = root.join("repo");
+        let shared = root.join("shared");
+        std::fs::create_dir_all(wt.join("src")).unwrap();
+        std::fs::create_dir_all(shared.join("manual")).unwrap();
+        let live = wt.join("src/live.rs");
+        let deleted = wt.join("src/deleted.rs");
+        std::fs::write(&live, "pub fn live() {}\n").unwrap();
+        std::fs::write(&deleted, "pub fn gone() {}\n").unwrap();
+        std::fs::write(wt.join("notes.md"), "repo notes\n").unwrap();
+        let shared_notes = shared.join("notes.md");
+        std::fs::write(&shared_notes, "shared notes\n").unwrap();
+        std::os::unix::fs::symlink(shared.join("manual"), wt.join("docs")).unwrap();
+
+        // Initialize git index and delete `src/deleted.rs` from disk without staging removal
+        // so `git ls-files --cached` still lists `src/deleted.rs`.
+        let git_ok = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&wt)
+            .status()
+            .is_ok_and(|s| s.success());
+        if git_ok {
+            let _ = std::process::Command::new("git")
+                .args(["add", "src/live.rs", "src/deleted.rs"])
+                .current_dir(&wt)
+                .status();
+        }
+        std::fs::remove_file(&deleted).unwrap();
+
+        let host_fs = HostFs::new(host.client.clone(), host.machine.clone());
+        let wt_str = wt.to_string_lossy().into_owned();
+
+        // 1. Directory symlink + `..` resolves to `shared/notes.md`, not `repo/notes.md`.
+        assert_eq!(
+            host_fs.resolve_file_link(&FileRef::new("docs/../notes.md", None), None, &wt_str),
+            ResolvedFile::Found(
+                hosts::host_path(&host.machine, &shared_notes.to_string_lossy()).unwrap()
+            )
+        );
+
+        // 2. `~/` tilde stripping works in POSIX `/bin/sh` (`${p#"~/"}`).
+        if let Ok(home) = std::env::var("HOME") {
+            let home_path = std::path::Path::new(&home);
+            if let Ok(rel_to_home) = live.strip_prefix(home_path) {
+                let tilde_ref = format!("~/{}", rel_to_home.to_string_lossy());
+                assert_eq!(
+                    host_fs.resolve_file_link(&FileRef::new(&tilde_ref, None), None, &wt_str),
+                    ResolvedFile::Found(
+                        hosts::host_path(&host.machine, &live.to_string_lossy()).unwrap()
+                    )
+                );
+            }
+        }
+        // Directly verify the POSIX `/bin/sh` `${p#"~/"}` expansion against a scratch HOME.
+        let fake_home = root.join("fake_home");
+        std::fs::create_dir_all(fake_home.join("notes")).unwrap();
+        let todo = fake_home.join("notes/todo.md");
+        std::fs::write(&todo, "ok\n").unwrap();
+        let sh_out = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                "p=\"$1\"; case \"$p\" in \"~/\"*) p=\"$HOME/${p#\"~/\"}\" ;; esac; [ -f \"$p\" ] && printf '%s' \"$p\"",
+                "sh",
+                "~/notes/todo.md",
+            ])
+            .env("HOME", &fake_home)
+            .output()
+            .unwrap();
+        assert!(sh_out.status.success());
+        assert_eq!(String::from_utf8_lossy(&sh_out.stdout), todo.to_string_lossy());
+
+        // 3. Bare basename finds existing `live.rs`, while deleted tracked `deleted.rs`
+        //    returns `NotFound` rather than `Found`.
+        assert_eq!(
+            host_fs.resolve_file_link(&FileRef::new("live.rs", None), None, &wt_str),
+            ResolvedFile::Found(hosts::host_path(&host.machine, &live.to_string_lossy()).unwrap())
+        );
+        assert_eq!(
+            host_fs.resolve_file_link(&FileRef::new("deleted.rs", None), None, &wt_str),
+            ResolvedFile::NotFound("deleted.rs".into())
+        );
+
+        // 4. Disconnected/removed machine reports `ResolvedFile::Error`, not `NotFound`.
+        host.client.remove_machine(&host.machine).unwrap();
+        assert!(matches!(
+            host_fs.resolve_file_link(&FileRef::new("src/live.rs", None), None, &wt_str),
+            ResolvedFile::Error(_)
+        ));
     }
 }

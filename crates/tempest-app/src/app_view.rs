@@ -7226,14 +7226,20 @@ mod tests {
         // Once alpha has an open PR, the PR badge replaces its diff stats.
         let pr_url = "https://github.com/acme/demo/pull/42";
         core.update(cx, |core, cx| {
+            core.sidebar_info.entry(alpha.clone()).or_default().bookmark_name =
+                Some("alpha".into());
             core.discovered_branch_prs.insert(
                 alpha.clone(),
-                vec![BranchPr {
-                    number: 42,
-                    url: pr_url.into(),
-                    title: "Fix sidebar PR indicator".into(),
-                    state: PrState::Open,
-                }],
+                pr_watch::DiscoveredBranchPrs {
+                    head: Some("alpha".into()),
+                    scanned_at: std::time::Instant::now(),
+                    prs: vec![BranchPr {
+                        number: 42,
+                        url: pr_url.into(),
+                        title: "Fix sidebar PR indicator".into(),
+                        state: PrState::Open,
+                    }],
+                },
             );
             cx.notify();
         });
@@ -7351,16 +7357,21 @@ mod tests {
         .unwrap();
 
         core.update(cx, |core, cx| {
-            core.sidebar_info.entry(wt.clone()).or_default().diff_stats =
-                Some(DiffStats { additions: 5, deletions: 1, files_changed: 1 });
+            let info = core.sidebar_info.entry(wt.clone()).or_default();
+            info.diff_stats = Some(DiffStats { additions: 5, deletions: 1, files_changed: 1 });
+            info.bookmark_name = Some("main".into());
             core.discovered_branch_prs.insert(
                 wt.clone(),
-                vec![BranchPr {
-                    number: 101,
-                    url: url_101.into(),
-                    title: "Main open PR".into(),
-                    state: PrState::Open,
-                }],
+                pr_watch::DiscoveredBranchPrs {
+                    head: Some("main".into()),
+                    scanned_at: std::time::Instant::now(),
+                    prs: vec![BranchPr {
+                        number: 101,
+                        url: url_101.into(),
+                        title: "Main open PR".into(),
+                        state: PrState::Open,
+                    }],
+                },
             );
             core.panel_prs.insert(wt.clone(), vec![url_102.into(), url_99.into()]);
             core.pr_statuses.insert(url_102.into(), (std::time::Instant::now(), Some(detail_102)));
@@ -7459,14 +7470,20 @@ mod tests {
         });
         let pr_url = "https://github.com/acme/demo/pull/77";
         core.update(cx1, |core, cx| {
+            core.sidebar_info.entry(alpha.clone()).or_default().bookmark_name =
+                Some("alpha".into());
             core.discovered_branch_prs.insert(
                 alpha.clone(),
-                vec![BranchPr {
-                    number: 77,
-                    url: pr_url.into(),
-                    title: "Multi-window PR".into(),
-                    state: PrState::Open,
-                }],
+                pr_watch::DiscoveredBranchPrs {
+                    head: Some("alpha".into()),
+                    scanned_at: std::time::Instant::now(),
+                    prs: vec![BranchPr {
+                        number: 77,
+                        url: pr_url.into(),
+                        title: "Multi-window PR".into(),
+                        state: PrState::Open,
+                    }],
+                },
             );
             cx.notify();
         });

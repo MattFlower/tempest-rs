@@ -450,12 +450,28 @@ impl AppView {
                     this.core.update(cx, |core, cx| {
                         core.pr_details.remove(&worktree.path);
                         if let Some((_, _, number)) = pr::review::parse_pr_reference(&url) {
+                            let head = bookmark_name.clone().or_else(|| {
+                                core.sidebar_info
+                                    .get(&worktree.path)
+                                    .and_then(|info| info.bookmark_name.clone())
+                            });
                             let entry = core
                                 .discovered_branch_prs
                                 .entry(worktree.path.clone())
-                                .or_default();
-                            entry.retain(|existing| super::pr_watch::pr_key(&existing.url) != url);
-                            entry.insert(
+                                .or_insert_with(|| super::pr_watch::DiscoveredBranchPrs {
+                                    head: head.clone(),
+                                    scanned_at: std::time::Instant::now(),
+                                    prs: Vec::new(),
+                                });
+                            if entry.head != head {
+                                entry.head = head;
+                                entry.prs.clear();
+                            }
+                            entry.scanned_at = std::time::Instant::now();
+                            entry
+                                .prs
+                                .retain(|existing| super::pr_watch::pr_key(&existing.url) != url);
+                            entry.prs.insert(
                                 0,
                                 pr::detail::BranchPr {
                                     number,

@@ -40,6 +40,8 @@ pub struct PrDetail {
     pub url: String,
     pub state: PrState,
     pub title: String,
+    pub head_ref_name: String,
+    pub is_cross_repository: bool,
     /// ISO 8601.
     pub opened_at: String,
     pub merged_at: Option<String>,
@@ -87,6 +89,8 @@ pub fn transform(raw: &Value, comments: CommentCounts) -> PrDetail {
         url: text("url"),
         state,
         title: text("title"),
+        head_ref_name: text("headRefName"),
+        is_cross_repository: raw["isCrossRepository"].as_bool().unwrap_or(false),
         opened_at: text("createdAt"),
         merged_at: raw["mergedAt"].as_str().filter(|at| !at.is_empty()).map(str::to_owned),
         reviews: ReviewSummary {
@@ -143,7 +147,7 @@ pub fn fetch(tools: &Tools, repo_path: &Path, branch: &str) -> Option<PrDetail> 
 pub fn fetch_in(tools: &Tools, owner_repo: &str, branch: &str, cwd: &Path) -> Option<PrDetail> {
     let repo_path = cwd;
     let (owner, repo) = owner_repo.split_once('/')?;
-    let fields = "number,url,state,title,createdAt,mergedAt,isDraft,reviews,statusCheckRollup";
+    let fields = "number,url,state,title,headRefName,isCrossRepository,createdAt,mergedAt,isDraft,reviews,statusCheckRollup";
     let arguments = super::view_by_branch(branch, owner_repo, fields);
     let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
     let viewed = run(&tools.gh, &arguments, repo_path).ok()?;
@@ -279,7 +283,8 @@ pub fn open_branch_prs_for_head(
     head: &str,
     cwd: &Path,
 ) -> Result<Vec<BranchPr>, String> {
-    let (listed, _) = list_branch_prs_raw(tools, owner_repo, "open", "20", Some(head), cwd)?;
+    let (listed, _) =
+        list_branch_prs_raw(tools, owner_repo, "open", OPEN_BRANCH_PR_LIMIT_STR, Some(head), cwd)?;
     Ok(parse_open_branch_prs(&listed).remove(head).unwrap_or_default())
 }
 
@@ -556,7 +561,10 @@ JSON
         assert_eq!(targeted.len(), 1);
         assert_eq!(targeted[0].number, 12);
         let called = std::fs::read_to_string(&log).unwrap();
-        assert!(called.contains("--head feat/bg"), "expected --head fallback in: {called}");
+        assert!(
+            called.contains("--limit 500") && called.contains("--head feat/bg"),
+            "expected --limit 500 and --head fallback in: {called}"
+        );
     }
 
     #[test]

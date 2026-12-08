@@ -1101,7 +1101,7 @@ impl AppCore {
                 let _ = handle.update(cx, |_, other_win, cx| {
                     other_win.activate_window();
                     let _ = view.update(cx, |app, cx| {
-                        app.select_tab(&pane_id, &tab_id, other_win, cx);
+                        app.reveal_tab(&pane_id, &tab_id, other_win, cx);
                     });
                     if let Some(editor) = editor {
                         if let Some(line) = line {
@@ -1591,6 +1591,149 @@ impl AppCore {
 
     pub(super) fn builtin_editor_is_default(&self) -> bool {
         self.config.editor.as_deref() == Some("monaco")
+    }
+
+    /// Find any live open window (other than `exclude_window_id`) that already
+    /// holds an open `Editor` tab for `path` (matching `builtin`), across all
+    /// worktrees and detached windows, so clicking an absolute file link never
+    /// opens a second editor buffer for a file already open in another window.
+    pub(super) fn find_other_window_with_open_file(
+        &self,
+        exclude_window_id: &str,
+        path: &str,
+        builtin: bool,
+    ) -> Option<(gpui_kit::AnyWindowHandle, gpui_kit::WeakEntity<AppView>, String, String)> {
+        let matches = |tab: &PaneTab| {
+            tab.kind == PaneTabKind::Editor
+                && self.is_builtin_editor(tab) == builtin
+                && tab.editor_file_path.as_deref() == Some(path)
+        };
+        for w in &self.windows {
+            if w.id == exclude_window_id {
+                continue;
+            }
+            let tree = if w.detached {
+                w.detached_tree.as_ref()
+            } else {
+                w.worktree.as_deref().and_then(|wt| self.trees.get(wt))
+            };
+            let Some(tree) = tree else {
+                continue;
+            };
+            if let Some((pane_id, tab_id)) = tree.all_panes().into_iter().find_map(|pane| {
+                let tab = pane.tabs.iter().find(|tab| matches(tab))?;
+                Some((pane.id.clone(), tab.id.clone()))
+            }) {
+                return Some((w.handle, w.view.clone(), pane_id, tab_id));
+            }
+        }
+        None
+    }
+
+    /// Find the most specific registered local worktree whose directory
+    /// contains `local_path` (or fallback to the first local worktree).
+    pub(super) fn local_worktree_for_path(&self, local_path: &str) -> Option<String> {
+        let target = std::path::Path::new(local_path);
+        self.worktrees
+            .values()
+            .flatten()
+            .filter(|w| !tempest_core::hosts::is_host_path(&w.path))
+            .filter(|w| target.starts_with(&w.path))
+            .max_by_key(|w| w.path.len())
+            .map(|w| w.path.clone())
+            .or_else(|| {
+                self.worktrees
+                    .values()
+                    .flatten()
+                    .find(|w| !tempest_core::hosts::is_host_path(&w.path))
+                    .map(|w| w.path.clone())
+            })
+    }
+
+    /// Find the most specific registered SSH host worktree on the same machine
+    /// as `host_file_path` (`ssh://<machine>/...`), preferring one containing
+    /// `host_file_path`, then `preferred_wt` if on that machine, then the first
+    /// registered folder on that machine.
+    pub(super) fn host_worktree_for_path(
+        &self,
+        host_file_path: &str,
+        preferred_wt: Option<&str>,
+    ) -> Option<String> {
+        let (machine, _) = tempest_core::hosts::parse_host_path(host_file_path)?;
+        let on_same_machine =
+            |wt: &str| tempest_core::hosts::parse_host_path(wt).is_some_and(|(m, _)| m == machine);
+        self.worktrees
+            .values()
+            .flatten()
+            .filter(|w| on_same_machine(&w.path))
+            .filter(|w| tempest_core::hosts::host_relative_path(&w.path, host_file_path).is_some())
+            .max_by_key(|w| w.path.len())
+            .map(|w| w.path.clone())
+            .or_else(|| preferred_wt.filter(|wt| on_same_machine(wt)).map(str::to_owned))
+            .or_else(|| {
+                self.worktrees
+                    .values()
+                    .flatten()
+                    .find(|w| on_same_machine(&w.path))
+                    .map(|w| w.path.clone())
+            })
+    }
+
+    /// Match a non-local `file://<uri_host>/...` authority to a known Tempest
+    /// SSH machine name (checking `hint_machine` first, then `Machine::name`,
+    /// `Machine::host`, the hostname in `Machine::target`, and registered host
+    /// worktrees).
+    pub(super) fn resolve_uri_host_machine(
+        &self,
+        uri_host: &str,
+        hint_machine: Option<&str>,
+    ) -> Option<String> {
+        fn clean(s: &str) -> &str {
+            let t = s.trim().trim_end_matches('.');
+            if t.len() > 6 && t[t.len() - 6..].eq_ignore_ascii_case(".local") {
+                &t[..t.len() - 6]
+            } else {
+                t
+            }
+        }
+        let wanted = clean(uri_host);
+        if wanted.is_empty() {
+            return None;
+        }
+        fn target_host(target: &str) -> Option<&str> {
+            let t = target.trim();
+            if t.is_empty() || t.contains(char::is_whitespace) {
+                return None;
+            }
+            let after_at = t.rsplit_once('@').map_or(t, |(_, h)| h);
+            let before_port = after_at.split_once(':').map_or(after_at, |(h, _)| h);
+            (!before_port.is_empty()).then_some(before_port)
+        }
+        let machine_matches = |m: &tempest_hc::Machine| {
+            clean(&m.name).eq_ignore_ascii_case(wanted)
+                || (!m.host.is_empty() && clean(&m.host).eq_ignore_ascii_case(wanted))
+                || target_host(&m.target).is_some_and(|th| clean(th).eq_ignore_ascii_case(wanted))
+        };
+
+        if let Some(hint) = hint_machine {
+            if clean(hint).eq_ignore_ascii_case(wanted) {
+                return Some(hint.to_owned());
+            }
+            if let Some(m) = self.machines.iter().find(|m| m.name == hint)
+                && machine_matches(m)
+            {
+                return Some(m.name.clone());
+            }
+        }
+        if let Some(m) = self.machines.iter().find(|m| machine_matches(m)) {
+            return Some(m.name.clone());
+        }
+        self.worktrees
+            .values()
+            .flatten()
+            .filter_map(|w| tempest_core::hosts::parse_host_path(&w.path).map(|(m, _)| m))
+            .find(|m| clean(m).eq_ignore_ascii_case(wanted))
+            .map(str::to_owned)
     }
 
     pub(super) fn is_builtin_editor(&self, tab: &PaneTab) -> bool {
@@ -2277,7 +2420,103 @@ impl AppCore {
             TerminalViewEvent::OpenUrl { url, in_pane: true } => {
                 self.open_terminal_url_in_tab(worktree_path, Some(terminal_id), url, cx);
             }
+            TerminalViewEvent::OpenFile { file, builtin_only } => {
+                self.open_terminal_file_in_tab(
+                    worktree_path,
+                    Some(terminal_id),
+                    file.clone(),
+                    *builtin_only,
+                    cx,
+                );
+            }
         }
+    }
+
+    fn terminal_tab_and_cwd(
+        &self,
+        worktree_path: &str,
+        terminal_id: &str,
+    ) -> Option<(String, Option<String>)> {
+        if let Some(tree) = self.trees.get(worktree_path)
+            && let Some(found) = tree.all_panes().into_iter().find_map(|pane| {
+                let tab =
+                    pane.tabs.iter().find(|tab| tab.terminal_id.as_deref() == Some(terminal_id))?;
+                Some((tab.id.clone(), tab.shell_cwd.clone()))
+            })
+        {
+            return Some(found);
+        }
+        for w in &self.windows {
+            if w.detached
+                && w.worktree.as_deref() == Some(worktree_path)
+                && let Some(tree) = &w.detached_tree
+                && let Some(found) = tree.all_panes().into_iter().find_map(|pane| {
+                    let tab = pane
+                        .tabs
+                        .iter()
+                        .find(|tab| tab.terminal_id.as_deref() == Some(terminal_id))?;
+                    Some((tab.id.clone(), tab.shell_cwd.clone()))
+                })
+            {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    /// Route a file link or file path clicked in a terminal (main pane or Run
+    /// pane) to the window that owns it, resolving relative paths against the
+    /// terminal's working directory and worktree off the main thread.
+    pub(super) fn open_terminal_file_in_tab(
+        &self,
+        worktree_path: &str,
+        terminal_id: Option<&str>,
+        file: tempest_core::file_links::FileRef,
+        builtin_only: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let (tab_id, shell_cwd) =
+            match terminal_id.and_then(|id| self.terminal_tab_and_cwd(worktree_path, id)) {
+                Some((id, cwd)) => (Some(id), cwd),
+                None => (None, None),
+            };
+        let target = tab_id
+            .as_deref()
+            .and_then(|id| self.window_owning_tab(id))
+            .or_else(|| self.window_for_worktree(worktree_path))
+            .or_else(|| self.active_or_first_window())
+            .map(|w| (w.handle, w.view.clone()));
+        let Some((handle, owner_view)) = target else {
+            return;
+        };
+        let is_host = tempest_core::hosts::is_host_path(worktree_path);
+        let mut roots = Vec::new();
+        if !is_host && let Some(cwd) = shell_cwd.as_ref().filter(|c| !c.is_empty()) {
+            roots.push(cwd.clone());
+        }
+        if !worktree_path.is_empty() && !roots.iter().any(|r| r == worktree_path) {
+            roots.push(worktree_path.to_owned());
+        }
+        let remote_cwd = is_host.then_some(shell_cwd).flatten();
+        let leave_vcs = tab_id.is_none();
+        cx.defer(move |cx| {
+            let _ = handle.update(cx, |_, window, cx| {
+                let _ = owner_view.update(cx, |app, cx| {
+                    app.open_clicked_file(
+                        file,
+                        roots,
+                        remote_cwd,
+                        tab_id,
+                        true,
+                        leave_vcs,
+                        builtin_only,
+                        false,
+                        window,
+                        cx,
+                    );
+                });
+            });
+        });
     }
 
     /// Route a URL clicked in a terminal (main pane or Run pane) to a new

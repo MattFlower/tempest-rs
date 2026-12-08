@@ -31,6 +31,49 @@ pub fn list_files(root: &Path) -> Vec<String> {
     list_files_with_limit(root, MAX_FILES)
 }
 
+/// Find every regular file under `root` whose exact basename equals `basename`
+/// (as paths relative to `root`), skipping [`IGNORED_DIRS`] and not following
+/// directory symlinks, without stopping at [`MAX_FILES`] non-matching files.
+/// Returns `None` only if the safety ceiling (`250_000` directory entries) is
+/// exceeded so callers never treat a truncated listing as proof of uniqueness.
+pub fn find_files_by_basename(root: &Path, basename: &str) -> Option<Vec<String>> {
+    const MAX_SCANNED_ENTRIES: usize = 250_000;
+    let mut matches = Vec::new();
+    let mut scanned = 0usize;
+    let mut pending = vec![root.to_owned()];
+    while let Some(dir) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut entries: Vec<_> = entries.flatten().collect();
+        entries.sort_by_key(|entry| entry.file_name());
+        let mut subdirs = Vec::new();
+        for entry in entries {
+            scanned += 1;
+            if scanned > MAX_SCANNED_ENTRIES {
+                return None;
+            }
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let name = entry.file_name();
+            let path = entry.path();
+            if kind.is_dir() {
+                if !IGNORED_DIRS.iter().any(|ignored| name == *ignored) {
+                    subdirs.push(path);
+                }
+            } else if kind.is_file()
+                && name.to_str() == Some(basename)
+                && let Ok(relative) = path.strip_prefix(root)
+            {
+                matches.push(relative.to_string_lossy().into_owned());
+            }
+        }
+        pending.extend(subdirs.into_iter().rev());
+    }
+    Some(matches)
+}
+
 fn list_files_with_limit(root: &Path, limit: usize) -> Vec<String> {
     let mut files = Vec::new();
     let mut pending = vec![root.to_owned()];

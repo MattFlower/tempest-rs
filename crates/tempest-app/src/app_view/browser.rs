@@ -1186,6 +1186,40 @@ impl AppView {
         self.add_tab(&pane_id, tab, window, cx);
     }
 
+    /// Prefer a visible sibling pane beside `source_tab_id` (so the source tab
+    /// stays visible in a split layout), falling back to `source_tab_id`'s own
+    /// pane or the currently focused pane. When a pane is maximized, returns
+    /// that maximized pane so the newly opened tab is visible on screen.
+    pub(super) fn preferred_pane_beside_tab(
+        &self,
+        source_tab_id: Option<&str>,
+        cx: &gpui_kit::App,
+    ) -> Option<String> {
+        self.current_tree(cx)
+            .and_then(|(path, tree)| {
+                if let Some(maximized) =
+                    self.maximized_panes.get(path).filter(|id| tree.find_pane(id).is_some())
+                {
+                    return Some(maximized.clone());
+                }
+                let panes = tree.all_panes();
+                if let Some(tab_id) = source_tab_id {
+                    let beside = panes
+                        .iter()
+                        .find(|pane| !pane.tabs.iter().any(|tab| tab.id == tab_id))
+                        .map(|pane| pane.id.clone());
+                    let same = panes
+                        .iter()
+                        .find(|pane| pane.tabs.iter().any(|tab| tab.id == tab_id))
+                        .map(|pane| pane.id.clone());
+                    beside.or(same)
+                } else {
+                    None
+                }
+            })
+            .or_else(|| self.current_pane(cx).map(|pane| pane.id.clone()))
+    }
+
     /// Open an address clicked in a terminal in a new browser tab. When
     /// the window has another visible pane beside the terminal's own, open
     /// the tab there so the terminal stays visible; otherwise open it in
@@ -1202,31 +1236,7 @@ impl AppView {
             // the panes brings the panes back so the new tab is visible.
             self.vcs_mode.remove(&path);
         }
-        let pane_id = self
-            .current_tree(cx)
-            .and_then(|(path, tree)| {
-                if let Some(maximized) =
-                    self.maximized_panes.get(path).filter(|id| tree.find_pane(id).is_some())
-                {
-                    return Some(maximized.clone());
-                }
-                let panes = tree.all_panes();
-                if let Some(tab_id) = terminal_tab_id {
-                    let beside = panes
-                        .iter()
-                        .find(|pane| !pane.tabs.iter().any(|tab| tab.id == tab_id))
-                        .map(|pane| pane.id.clone());
-                    let same = panes
-                        .iter()
-                        .find(|pane| pane.tabs.iter().any(|tab| tab.id == tab_id))
-                        .map(|pane| pane.id.clone());
-                    beside.or(same)
-                } else {
-                    None
-                }
-            })
-            .or_else(|| self.current_pane(cx).map(|pane| pane.id.clone()));
-        let Some(pane_id) = pane_id else {
+        let Some(pane_id) = self.preferred_pane_beside_tab(terminal_tab_id, cx) else {
             if !url.is_empty() {
                 cx.open_url(url);
             }
@@ -1986,7 +1996,19 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((_, tree)) = self.current_tree(cx) else {
+        self.open_in_viewer_in_pane(path, None, window, cx);
+    }
+
+    pub(super) fn open_in_viewer_in_pane(
+        &mut self,
+        path: &str,
+        preferred_pane: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((worktree_path, tree)) =
+            self.current_tree(cx).map(|(p, t)| (p.to_owned(), t.clone()))
+        else {
             return;
         };
         let shows = |tab: &PaneTab| {
@@ -1998,6 +2020,9 @@ impl AppView {
             Some((pane.id.clone(), tab.id.clone()))
         });
         if let Some((pane_id, tab_id)) = existing {
+            if self.maximized_panes.get(&worktree_path).is_some_and(|max| max != &pane_id) {
+                self.maximized_panes.remove(&worktree_path);
+            }
             return self.select_tab(&pane_id, &tab_id, window, cx);
         }
         // Check if another window (e.g. a detached window) already owns this viewer tab.
@@ -2028,7 +2053,11 @@ impl AppView {
             });
             return;
         }
-        let Some(pane_id) = self.current_pane(cx).map(|pane| pane.id.clone()) else {
+        let pane_id = preferred_pane
+            .filter(|id| tree.find_pane(id).is_some())
+            .map(str::to_owned)
+            .or_else(|| self.current_pane(cx).map(|pane| pane.id.clone()));
+        let Some(pane_id) = pane_id else {
             return;
         };
         let name = path.rsplit('/').next().unwrap_or(path).to_owned();

@@ -998,6 +998,20 @@ impl Terminal {
     /// The same, with where on the screen the address is, for showing
     /// that it can be clicked.
     pub fn link_span_at(&self, cell: Cell) -> Option<LinkSpan> {
+        let (url, cells) = self.span_at(cell, |uri| Some(uri.to_owned()), url_span_at)?;
+        Some(LinkSpan { url, cells })
+    }
+
+    /// Inspect the cell (and its unwrapped logical line) with caller-supplied
+    /// classifiers for OSC 8 hyperlinks and plain printed text, returning the
+    /// matched target and the visible screen cell stretches `(row, start_col, end_col)`
+    /// to underline.
+    pub fn span_at<T>(
+        &self,
+        cell: Cell,
+        match_osc8: impl FnOnce(&str) -> Option<T>,
+        match_text: impl FnOnce(&[char], usize) -> Option<(std::ops::Range<usize>, T)>,
+    ) -> Option<(T, ScreenRuns)> {
         let term = self.term.lock();
         let point = Self::grid_point(&term, cell);
         let grid = term.grid();
@@ -1019,20 +1033,6 @@ impl Terminal {
             }
             cells
         };
-        if let Some(link) = grid[point].hyperlink() {
-            // The cells of this row that carry the same link.
-            let same = |column: usize| {
-                grid[Point::new(point.line, Column(column))]
-                    .hyperlink()
-                    .is_some_and(|other| other.uri() == link.uri())
-            };
-            let points: Vec<Point> = (0..term.columns())
-                .filter(|column| same(*column))
-                .map(|column| Point::new(point.line, Column(column)))
-                .collect();
-            return Some(LinkSpan { url: link.uri().to_owned(), cells: on_screen(&points) });
-        }
-        // The whole of the line as the program printed it.
         let last = Column(term.columns().saturating_sub(1));
         let wraps = |line: Line| grid[Point::new(line, last)].flags.contains(Flags::WRAPLINE);
         let (mut first, mut final_line) = (point.line, point.line);
@@ -1042,6 +1042,35 @@ impl Terminal {
         while final_line < grid.bottommost_line() && wraps(final_line) {
             final_line += 1;
         }
+        if let Some(link) = grid[point].hyperlink() {
+            let target = match_osc8(link.uri())?;
+            let mut all_cells = Vec::new();
+            let mut clicked_pos = 0usize;
+            let mut line = first;
+            while line <= final_line {
+                for column in 0..term.columns() {
+                    let here = Point::new(line, Column(column));
+                    if here == point {
+                        clicked_pos = all_cells.len();
+                    }
+                    let same =
+                        grid[here].hyperlink().is_some_and(|other| other.uri() == link.uri());
+                    all_cells.push((here, same));
+                }
+                line += 1;
+            }
+            let mut start = clicked_pos;
+            while start > 0 && all_cells[start - 1].1 {
+                start -= 1;
+            }
+            let mut end = clicked_pos;
+            while end < all_cells.len() && all_cells[end].1 {
+                end += 1;
+            }
+            let points: Vec<Point> = all_cells[start..end].iter().map(|(p, _)| *p).collect();
+            return Some((target, on_screen(&points)));
+        }
+        // The whole of the line as the program printed it.
         let mut text = Vec::new();
         // Where each character of the text is on the grid.
         let mut places = Vec::new();
@@ -1071,8 +1100,8 @@ impl Terminal {
             }
             line += 1;
         }
-        let (span, url) = url_span_at(&text, clicked?)?;
-        Some(LinkSpan { url, cells: on_screen(&places[span]) })
+        let (span, target) = match_text(&text, clicked?)?;
+        Some((target, on_screen(&places[span])))
     }
 
     /// Find the next place some text appears, or the one before; select
@@ -1451,13 +1480,16 @@ pub struct Cursor {
     pub shape: CursorKind,
 }
 
+/// Screen cell stretches `(row, start_col, end_col)` covering a span of text.
+pub type ScreenRuns = Vec<(u16, u16, u16)>;
+
 /// A web address on the screen.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LinkSpan {
     pub url: String,
     /// Where it is: a row, and the columns from the first up to, not
     /// including, the second. More than one where it wraps.
-    pub cells: Vec<(u16, u16, u16)>,
+    pub cells: ScreenRuns,
 }
 
 /// Whether a match is a word on its own: no letter, digit or underscore

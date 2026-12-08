@@ -514,9 +514,68 @@ pub fn file_chip_tooltip_parts(
     (location, (!grounded).then_some(UNGROUNDED_ANCHOR_NOTE))
 }
 
-/// Maximum tooltip width for a file chip, clamped to fit inside the viewport.
-fn file_chip_tooltip_max_width(viewport_width: gpui_kit::Pixels) -> gpui_kit::Pixels {
-    (viewport_width - px(48.)).max(px(0.)).min(px(560.))
+/// Display-width units for conservative tooltip budgeting (ASCII = 1, wider
+/// Unicode scalars = 2).
+fn char_display_units(ch: char) -> usize {
+    if ch.is_ascii() { 1 } else { 2 }
+}
+
+/// Fits a flattened `path:line` string into `max_units` display cells. Returns
+/// it unchanged when it fits; otherwise middle-truncates with `…`, favouring
+/// the tail so the filename and `:line` suffix stay visible.
+fn fit_tooltip_location(location: &str, max_units: usize) -> String {
+    let total_units: usize = location.chars().map(char_display_units).sum();
+    if total_units <= max_units || max_units == 0 {
+        return location.to_owned();
+    }
+    let ellipsis_units = char_display_units('…');
+    if max_units <= ellipsis_units {
+        return "…".to_owned();
+    }
+    let available = max_units - ellipsis_units;
+    let head_budget = available / 3;
+    let tail_budget = available - head_budget;
+
+    let mut head = String::new();
+    let mut used_head = 0;
+    for ch in location.chars() {
+        let w = char_display_units(ch);
+        if used_head + w > head_budget {
+            break;
+        }
+        head.push(ch);
+        used_head += w;
+    }
+
+    let mut tail_rev = Vec::new();
+    let mut used_tail = 0;
+    for ch in location.chars().rev() {
+        let w = char_display_units(ch);
+        if used_tail + w > tail_budget {
+            break;
+        }
+        tail_rev.push(ch);
+        used_tail += w;
+    }
+    tail_rev.reverse();
+    let tail: String = tail_rev.into_iter().collect();
+    format!("{head}…{tail}")
+}
+
+/// Maximum tooltip size and display-unit budget for a file chip, clamped to
+/// fit inside the viewport both horizontally and vertically.
+fn file_chip_tooltip_limits(
+    viewport: gpui_kit::Size<gpui_kit::Pixels>,
+    grounded: bool,
+) -> (gpui_kit::Pixels, gpui_kit::Pixels, usize) {
+    let max_w = (viewport.width - px(48.)).max(px(0.)).min(px(560.));
+    let max_h = (viewport.height - px(48.)).max(px(0.));
+    let inner_w = (f32::from(max_w) - 24.).max(0.);
+    let warning_h = if grounded { 0. } else { 24. };
+    let inner_h = (f32::from(max_h) - 16. - warning_h).max(0.);
+    let units_per_line = (inner_w / 10.).floor().max(1.) as usize;
+    let max_lines = (inner_h / 20.).floor().max(1.) as usize;
+    (max_w, max_h, units_per_line.saturating_mul(max_lines))
 }
 
 fn file_chip_tooltip(
@@ -526,23 +585,29 @@ fn file_chip_tooltip(
     grounded: bool,
 ) -> impl Fn(&mut Window, &mut App) -> gpui_kit::AnyView + 'static {
     move |window, cx| {
-        let max_w = file_chip_tooltip_max_width(window.viewport_size().width);
+        let (max_w, max_h, max_units) = file_chip_tooltip_limits(window.viewport_size(), grounded);
         let (location, note) = file_chip_tooltip_parts(&path, line, grounded);
+        let location = fit_tooltip_location(&location, max_units);
         let tooltip_selector = format!("{selector}-tooltip");
+        let warning_selector = format!("{selector}-tooltip-warning");
         gpui_kit::component::tooltip::Tooltip::element(move |_, _| {
             let location = location.clone();
             let tooltip_selector = tooltip_selector.clone();
+            let warning_selector = warning_selector.clone();
             div()
                 .debug_selector(move || tooltip_selector)
                 .min_w_0()
                 .w_full()
+                .max_h_full()
                 .flex()
                 .flex_col()
                 .gap_0p5()
                 .child(
                     div()
                         .min_w_0()
+                        .min_h_0()
                         .w_full()
+                        .overflow_hidden()
                         .font_family(tempest_ui::theme::mono_font())
                         .text_size(px(11.5))
                         .child(location),
@@ -550,6 +615,8 @@ fn file_chip_tooltip(
                 .when_some(note, |col, note| {
                     col.child(
                         div()
+                            .debug_selector(move || warning_selector)
+                            .flex_none()
                             .min_w_0()
                             .w_full()
                             .flex()
@@ -567,6 +634,7 @@ fn file_chip_tooltip(
                 })
         })
         .max_w(max_w)
+        .max_h(max_h)
         .build(window, cx)
     }
 }
@@ -2188,6 +2256,17 @@ mod tests {
             file_chip_tooltip_parts("missing.rs\n\ntail.rs", 17, false),
             ("missing.rs  tail.rs:17".into(), Some(UNGROUNDED_ANCHOR_NOTE))
         );
+        assert_eq!(fit_tooltip_location("src/a.rs:12", 50), "src/a.rs:12");
+        let giant = format!("src/{}target.rs:2109", "nested/".repeat(500));
+        let fitted = fit_tooltip_location(&giant, 60);
+        assert!(fitted.starts_with("src/"), "{fitted}");
+        assert!(fitted.contains('…'), "{fitted}");
+        assert!(fitted.ends_with("target.rs:2109"), "{fitted}");
+        assert!(fitted.chars().map(char_display_units).sum::<usize>() <= 60, "{fitted}");
+        let cjk = format!("src/{}/end.rs:9", "漢".repeat(100));
+        let fitted_cjk = fit_tooltip_location(&cjk, 40);
+        assert!(fitted_cjk.ends_with("/end.rs:9"), "{fitted_cjk}");
+        assert!(fitted_cjk.chars().map(char_display_units).sum::<usize>() <= 40, "{fitted_cjk}");
         assert_eq!(jump_line(0), None);
         assert_eq!(jump_line(4), Some(4));
     }

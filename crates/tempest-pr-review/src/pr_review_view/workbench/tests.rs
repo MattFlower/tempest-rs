@@ -2279,6 +2279,41 @@ fn long_critique_titles_wrap_and_long_file_chips_stay_within_card(cx: &mut TestA
         viewport.height
     );
 
+    // A multi-thousand-character ungrounded path stays within viewport height with warning visible.
+    cx.simulate_mouse_move(
+        gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(0.)),
+        None,
+        Modifiers::default(),
+    );
+    draw(cx);
+    let giant_path = format!("src/{}final_target.rs", "segment/".repeat(600));
+    edit_finding(&view, cx, |finding| {
+        finding.path = giant_path;
+        finding.line = 2109;
+        finding.grounded = false;
+    });
+    draw(cx);
+    let giant_chip = cx.debug_bounds("guide-critique-0").expect("giant chip");
+    hover(cx, giant_chip.center());
+    let giant_tip = cx.debug_bounds("guide-critique-0-tooltip").expect("giant tooltip rendered");
+    let giant_warn =
+        cx.debug_bounds("guide-critique-0-tooltip-warning").expect("giant warning rendered");
+    assert!(
+        giant_tip.left() >= gpui_kit::px(0.) && giant_tip.right() <= viewport.width,
+        "giant path tooltip {giant_tip:?} overflows viewport width {:?}",
+        viewport.width
+    );
+    assert!(
+        giant_tip.top() >= gpui_kit::px(0.) && giant_tip.bottom() <= viewport.height,
+        "giant path tooltip {giant_tip:?} overflows viewport height {:?}",
+        viewport.height
+    );
+    assert!(
+        giant_warn.bottom() <= viewport.height,
+        "giant path warning {giant_warn:?} overflows viewport height {:?}",
+        viewport.height
+    );
+
     // Long path without a line number also stays within the card and omits the line suffix.
     edit_finding(&view, cx, |finding| {
         finding.path = long_path.into();

@@ -7,6 +7,7 @@ pub mod assets;
 pub mod diff_comments_ui;
 pub mod diff_render;
 pub mod history_view;
+pub mod html_preview_view;
 pub mod keys;
 pub mod lsp;
 pub mod markdown_diff_view;

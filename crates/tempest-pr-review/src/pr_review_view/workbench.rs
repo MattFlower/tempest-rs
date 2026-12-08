@@ -2051,6 +2051,11 @@ impl PrReviewView {
         if self.page != Page::Changes {
             self.show_page(Page::Changes, cx);
         }
+        // An inline comment lives on a diff row, so leave Rendered mode if active for this file.
+        if self.rendered_preview && self.is_file_rendered_at(index) {
+            self.rendered_preview = false;
+            self.clear_html_surfaces();
+        }
         // Scrolled to once the file is ready, if it is still being prepared.
         self.pending_scroll_line = Some((index, line, Some(side)));
         if !matches!(&self.diff, Some(Ok(shown)) if shown.selected == index)

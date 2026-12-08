@@ -1105,13 +1105,22 @@ impl SessionPanel {
             );
         }
         header_right = header_right
-            .child(div().text_size(px(10.5)).text_color(theme::overlay()).child(elapsed_text));
+            .child(div().text_size(px(10.5)).text_color(theme::overlay()).child(elapsed_text))
+            .child(
+                div()
+                    .text_color(theme::overlay())
+                    .group_hover("panel-change-review-active", |style| {
+                        style.text_color(theme::text())
+                    })
+                    .child(Icon::new(IconName::ChevronRight).with_size(px(11.))),
+            );
 
         let wt = run.worktree.clone();
         let review_id = Some(run.id.clone());
         let mut card = div()
             .id("panel-change-review-active")
             .debug_selector(|| "panel-change-review-active".to_owned())
+            .group("panel-change-review-active")
             .mx_2()
             .mt_2()
             .p_2p5()
@@ -1121,6 +1130,10 @@ impl SessionPanel {
             .border_color(theme::blue().opacity(0.45))
             .cursor_pointer()
             .hover(|s| s.bg(theme::surface0()))
+            .tooltip(|window, cx| {
+                gpui_kit::component::tooltip::Tooltip::new("Open in Change Reviews")
+                    .build(window, cx)
+            })
             .on_click(cx.listener(move |_, _, _, cx| {
                 cx.emit(SessionPanelEvent::OpenChangeReviews {
                     worktree_path: wt.clone(),
@@ -1148,6 +1161,9 @@ impl SessionPanel {
                                     .text_size(px(11.5))
                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                     .truncate()
+                                    .group_hover("panel-change-review-active", |style| {
+                                        style.text_color(theme::blue())
+                                    })
                                     .child("Change Review"),
                             ),
                     )
@@ -1274,6 +1290,7 @@ impl SessionPanel {
             div()
                 .id("panel-change-review-summary")
                 .debug_selector(|| "panel-change-review-summary".to_owned())
+                .group("panel-change-review-summary")
                 .mx_1()
                 .px_2()
                 .py_1()
@@ -1284,6 +1301,10 @@ impl SessionPanel {
                 .text_size(px(12.))
                 .cursor_pointer()
                 .hover(|style| style.bg(theme::surface0()))
+                .tooltip(|window, cx| {
+                    gpui_kit::component::tooltip::Tooltip::new("Open in Change Reviews")
+                        .build(window, cx)
+                })
                 .on_click(cx.listener(move |_, _, _, cx| {
                     cx.emit(SessionPanelEvent::OpenChangeReviews {
                         worktree_path: wt.clone(),
@@ -1299,7 +1320,14 @@ impl SessionPanel {
                         .min_w_0()
                         .flex()
                         .flex_col()
-                        .child(div().truncate().child("Change Reviews"))
+                        .child(
+                            div()
+                                .truncate()
+                                .group_hover("panel-change-review-summary", |style| {
+                                    style.text_color(theme::blue())
+                                })
+                                .child("Change Reviews"),
+                        )
                         .child(
                             div()
                                 .text_size(px(11.))
@@ -1307,6 +1335,16 @@ impl SessionPanel {
                                 .truncate()
                                 .child(subtitle),
                         ),
+                )
+                .child(
+                    div()
+                        .pt(px(2.))
+                        .flex_none()
+                        .text_color(theme::overlay())
+                        .group_hover("panel-change-review-summary", |style| {
+                            style.text_color(theme::text())
+                        })
+                        .child(Icon::new(IconName::ChevronRight).with_size(px(12.))),
                 )
                 .into_any_element(),
         )

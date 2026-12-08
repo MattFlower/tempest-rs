@@ -774,9 +774,104 @@ pub struct ChangesSince {
     pub uncommitted: bool,
 }
 
-/// Counts every line of the untracked, not-ignored files in a working copy.
-const UNTRACKED_LINES_SCRIPT: &str =
-    "git ls-files --others --exclude-standard -z | xargs -0 cat -- 2>/dev/null | wc -l";
+/// Like [`git_ok`], refusing truncated responses while tolerating non-UTF-8
+/// filename bytes (`stdout_lossy`) in NUL-delimited Git output so a single
+/// non-UTF-8 path does not abort the whole hosted query.
+fn git_ok_allow_lossy(
+    runner: &dyn HostRunner,
+    cwd: &str,
+    args: &[&str],
+    within: Duration,
+) -> Result<String, String> {
+    let out = git(runner, cwd, args, within)?;
+    let sub = args.first().copied().unwrap_or_default();
+    if out.succeeded() {
+        if out.truncated {
+            return Err(format!("output from 'git {sub}' on the host was truncated"));
+        }
+        return Ok(out.stdout);
+    }
+    let reason = out.reason();
+    Err(match (out.code, reason.is_empty()) {
+        (None, _) => format!("git {sub} took too long"),
+        (_, true) => format!("git {sub} failed"),
+        (_, false) => reason,
+    })
+}
+
+/// Counts lines across the relative file paths passed as positional arguments
+/// (`"$@"`), skipping symlinks (including symlinked parent directories), binary
+/// files (any NUL byte anywhere in the file), empty files, and files larger
+/// than 512 KiB. Uses `python3` with kernel `O_NOFOLLOW` descriptor traversal
+/// when available, falling back to a single-descriptor `exec 3<` read so each
+/// file is read from the exact descriptor that was validated.
+const UNTRACKED_LINES_SCRIPT: &str = r#"if command -v python3 >/dev/null 2>&1; then
+  exec python3 -c '
+import os, stat, sys
+total = 0
+for rel in sys.argv[1:]:
+    parts = [p for p in rel.split("/") if p and p != "."]
+    if not parts or any(p == ".." for p in parts):
+        continue
+    dfd = os.open(".", os.O_RDONLY)
+    fd = None
+    try:
+        for part in parts[:-1]:
+            nfd = os.open(part, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=dfd)
+            os.close(dfd)
+            dfd = nfd
+            if not stat.S_ISDIR(os.fstat(dfd).st_mode):
+                os.close(dfd)
+                dfd = None
+                break
+        if dfd is not None:
+            fd = os.open(parts[-1], os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=dfd)
+            st = os.fstat(fd)
+            if stat.S_ISREG(st.st_mode) and 0 < st.st_size <= 524288:
+                chunks = []
+                rem = 524289
+                while rem > 0:
+                    c = os.read(fd, rem)
+                    if not c:
+                        break
+                    chunks.append(c)
+                    rem -= len(c)
+                data = b"".join(chunks)
+                if 0 < len(data) <= 524288 and b"\x00" not in data:
+                    total += data.count(b"\n") + (1 if data[-1] != 10 else 0)
+    except OSError:
+        pass
+    finally:
+        if fd is not None:
+            os.close(fd)
+        if dfd is not None:
+            os.close(dfd)
+print(total)
+' "$@"
+fi
+t=$(mktemp "${TMPDIR:-/tmp}/tempest-cnt.XXXXXX") || exit 1
+trap 'rm -f "$t"' EXIT INT TERM
+for f do
+  d="$f"
+  ok=1
+  while [ "$d" != "." ] && [ "$d" != "/" ] && [ -n "$d" ]; do
+    if [ -L "$d" ]; then ok=0; break; fi
+    d=$(dirname -- "$d")
+  done
+  [ "$ok" = 1 ] && [ ! -L "$f" ] && [ -f "$f" ] || continue
+  id1=$(LC_ALL=C ls -id -- "$f" 2>/dev/null) || continue
+  exec 3< "$f" 2>/dev/null || continue
+  id2=$(LC_ALL=C ls -id -- "$f" 2>/dev/null) || { exec 3<&-; continue; }
+  if [ "$id1" != "$id2" ] || [ -L "$f" ] || [ ! -f "$f" ]; then exec 3<&-; continue; fi
+  dd bs=524289 count=1 0<&3 > "$t" 2>/dev/null
+  exec 3<&-
+  s=$(wc -c < "$t" 2>/dev/null) || continue
+  [ "$s" -gt 0 ] && [ "$s" -le 524288 ] || continue
+  [ "$(tr -d '\000' < "$t" 2>/dev/null | wc -c)" -eq "$s" ] || continue
+  n=$(wc -l < "$t" 2>/dev/null) || continue
+  e=$(tail -c 1 -- "$t" | wc -l)
+  echo $((n + 1 - e))
+done | awk '{s+=$1} END {print s+0}'"#;
 
 /// What the working copy at `worktree` changed since `base`, committed or
 /// not, new files included, as the same counts are made for one here.
@@ -785,40 +880,160 @@ pub fn changes_since(
     worktree: &str,
     base: &str,
 ) -> Result<ChangesSince, String> {
+    use crate::vcs::diff_filter::{
+        LinguistAttrOverride, parse_linguist_check_attr_z, parse_numstat_z,
+        should_include_in_diff_stats,
+    };
+
     if !crate::vcs::is_commit_id(base) {
         return Err(format!("Invalid base commit: {base}"));
     }
-    let mut stats = crate::vcs::DiffStats::default();
-    let mut files = std::collections::BTreeSet::new();
-    for line in git_ok(runner, worktree, &["diff", "--numstat", base, "--"], SLOW)?.lines() {
-        let mut parts = line.splitn(3, '\t');
-        let (Some(added), Some(removed), Some(path)) = (parts.next(), parts.next(), parts.next())
-        else {
-            continue;
-        };
-        stats.additions = stats.additions.saturating_add(added.parse().unwrap_or(0));
-        stats.deletions = stats.deletions.saturating_add(removed.parse().unwrap_or(0));
-        files.insert(path.to_owned());
+    let raw_diff = git_ok_allow_lossy(
+        runner,
+        worktree,
+        &[
+            "diff",
+            "--numstat",
+            "-z",
+            "--no-ext-diff",
+            "--no-relative",
+            "--submodule=short",
+            "-M",
+            base,
+            "--",
+        ],
+        SLOW,
+    )?;
+    let mut tracked_all = std::collections::HashSet::new();
+    let _ = parse_numstat_z(raw_diff.as_bytes(), |path| {
+        if !path.contains('\u{FFFD}') {
+            tracked_all.insert(path.to_owned());
+        }
+        false
+    });
+
+    let untracked = git_ok_allow_lossy(
+        runner,
+        worktree,
+        &["ls-files", "--others", "--exclude-standard", "-z"],
+        SLOW,
+    )?;
+    let untracked_paths: Vec<&str> =
+        untracked.split('\0').filter(|p| !p.is_empty() && !p.contains('\u{FFFD}')).collect();
+    let untracked_set: std::collections::HashSet<&str> = untracked_paths.iter().copied().collect();
+
+    let mut all_files = std::collections::BTreeSet::new();
+    for path in &tracked_all {
+        all_files.insert(path.clone());
     }
-    let untracked =
-        git_ok(runner, worktree, &["ls-files", "--others", "--exclude-standard", "-z"], SLOW)?;
-    for path in untracked.split('\0').filter(|path| !path.is_empty()) {
-        files.insert(path.to_owned());
+    for path in &untracked_paths {
+        all_files.insert((*path).to_owned());
     }
-    if !untracked.is_empty() {
-        let counted =
-            runner.run(&["/bin/sh", "-c", UNTRACKED_LINES_SCRIPT], Some(worktree), SLOW)?;
-        if counted.succeeded() {
-            stats.additions =
-                stats.additions.saturating_add(counted.stdout.trim().parse().unwrap_or(0));
+
+    let mut candidate_paths: Vec<&str> = tracked_all.iter().map(String::as_str).collect();
+    candidate_paths.extend(untracked_paths.iter().copied());
+    let overrides = if !candidate_paths.is_empty() {
+        let mut merged: std::collections::HashMap<String, LinguistAttrOverride> =
+            std::collections::HashMap::new();
+        for chunk in candidate_paths.chunks(200) {
+            let mut args =
+                vec!["check-attr", "-z", "linguist-generated", "linguist-vendored", "--"];
+            args.extend_from_slice(chunk);
+            let attr_out = git_ok(runner, worktree, &args, SLOW)?;
+            merged.extend(parse_linguist_check_attr_z(attr_out.as_bytes()));
+        }
+
+        // Retired generated files whose `.gitattributes` rule was deleted in the
+        // same change are checked against `base`'s `.gitattributes`.
+        let deleted_raw = git_ok_allow_lossy(
+            runner,
+            worktree,
+            &[
+                "diff",
+                "--diff-filter=D",
+                "--name-only",
+                "-z",
+                "--no-ext-diff",
+                "--no-relative",
+                "--no-renames",
+                base,
+                "--",
+            ],
+            SLOW,
+        )?;
+        let deleted_unspecified: Vec<&str> = deleted_raw
+            .split('\0')
+            .filter(|p| !p.is_empty() && !p.contains('\u{FFFD}') && !untracked_set.contains(p))
+            .filter(|p| matches!(merged.get(*p), None | Some(LinguistAttrOverride::Unspecified)))
+            .collect();
+        for chunk in deleted_unspecified.chunks(200) {
+            let mut args = vec![
+                "check-attr",
+                "--source",
+                base,
+                "-z",
+                "linguist-generated",
+                "linguist-vendored",
+                "--",
+            ];
+            args.extend_from_slice(chunk);
+            if let Ok(base_attr) = git(runner, worktree, &args, SLOW)
+                && base_attr.succeeded()
+            {
+                base_attr.require_complete_utf8("git check-attr")?;
+                for (path, val) in parse_linguist_check_attr_z(base_attr.stdout.as_bytes()) {
+                    merged.entry(path).or_insert(val);
+                }
+            }
+        }
+        Some(merged)
+    } else {
+        None
+    };
+
+    let mut kept_tracked = std::collections::HashSet::new();
+    let mut stats = parse_numstat_z(raw_diff.as_bytes(), |path| {
+        let keep = should_include_in_diff_stats(path, overrides.as_ref());
+        if keep && !path.contains('\u{FFFD}') {
+            kept_tracked.insert(path.to_owned());
+        }
+        keep
+    });
+
+    let kept_untracked: Vec<&str> = untracked_paths
+        .into_iter()
+        .filter(|path| should_include_in_diff_stats(path, overrides.as_ref()))
+        .collect();
+    for path in &kept_untracked {
+        if !kept_tracked.contains(*path) {
+            stats.files_changed = stats.files_changed.saturating_add(1);
         }
     }
-    stats.files_changed = files.len() as u32;
-    let uncommitted =
-        !git_ok(runner, worktree, &["status", "--porcelain", "--untracked-files=all"], SLOW)?
-            .trim()
-            .is_empty();
-    Ok(ChangesSince { stats, changed_files: files.into_iter().collect(), uncommitted })
+    for chunk in kept_untracked.chunks(200) {
+        let mut argv = vec!["/bin/sh", "-c", UNTRACKED_LINES_SCRIPT, "sh"];
+        argv.extend_from_slice(chunk);
+        let counted = runner.run(&argv, Some(worktree), SLOW)?;
+        if !counted.succeeded() {
+            let reason = counted.reason();
+            return Err(if reason.is_empty() {
+                "untracked line count failed on host".to_owned()
+            } else {
+                reason
+            });
+        }
+        counted.require_complete_utf8("untracked line count")?;
+        stats.additions =
+            stats.additions.saturating_add(counted.stdout.trim().parse().unwrap_or(0));
+    }
+    let uncommitted = !git_ok_allow_lossy(
+        runner,
+        worktree,
+        &["status", "--porcelain", "--untracked-files=all"],
+        SLOW,
+    )?
+    .trim()
+    .is_empty();
+    Ok(ChangesSince { stats, changed_files: all_files.into_iter().collect(), uncommitted })
 }
 
 /// How many files in a working copy have changes that are not committed.
@@ -1058,20 +1273,56 @@ mod tests {
         sh(&runner, &format!("{home}/seed"), &format!("git push -q {remote} main"));
         assert_eq!(ensure_commit(&runner, &other, &local_only), Ok(true));
 
-        // What the worktree changed since its base: an edit, and a new file.
+        // What the worktree changed since its base: an edit, and a new file
+        // (while build outputs, packages, and lockfiles are excluded).
         assert_eq!(changes_since(&runner, &made.path, &pushed).unwrap(), ChangesSince::default());
         sh(
             &runner,
             &made.path,
-            "printf 'one\\nmore\\n' > a.txt && printf 'x\\ny\\nz\\n' > new.txt",
+            "mkdir -p node_modules/pkg dist && printf 'noise\\n' > node_modules/pkg/index.js && printf 'bundle\\n' > dist/app.js && printf 'lock\\n' > package-lock.json && printf 'one\\nmore\\n' > a.txt && printf 'x\\ny\\nz' > new.txt",
         );
+        // Write a 200 KiB untracked file with a trailing NUL byte so late-NUL
+        // binary files are verified not to inflate line counts (only counted in files_changed).
+        let mut late_nul = b"x\n".repeat(102_400);
+        late_nul.push(0);
+        std::fs::write(format!("{}/late_nul.dat", made.path), &late_nul).unwrap();
         let changed = changes_since(&runner, &made.path, &pushed).unwrap();
         assert_eq!(
             changed.stats,
-            crate::vcs::DiffStats { additions: 4, deletions: 0, files_changed: 2 }
+            crate::vcs::DiffStats { additions: 4, deletions: 0, files_changed: 3 }
         );
-        assert_eq!(changed.changed_files, vec!["a.txt".to_owned(), "new.txt".to_owned()]);
+        assert!(changed.changed_files.contains(&"a.txt".to_owned()));
+        assert!(changed.changed_files.contains(&"new.txt".to_owned()));
+        assert!(changed.changed_files.contains(&"package-lock.json".to_owned()));
         assert!(changed.uncommitted);
+
+        // Verify staged deletion + untracked replacement at the same path AND
+        // retiring a `linguist-generated` file together with its `.gitattributes` rule.
+        sh(
+            &runner,
+            &format!("{home}/seed"),
+            "printf 'retired.ts linguist-generated\\n' > .gitattributes && printf 'g1\\ng2\\ng3\\n' > retired.ts && git add .gitattributes retired.ts && git commit -q -m 'add generated' && git push -q ../remote.git main",
+        );
+        let gen_base = runner
+            .run(&["git", "rev-parse", "HEAD"], Some(&format!("{home}/seed")), QUICK)
+            .unwrap()
+            .stdout
+            .trim()
+            .to_owned();
+        assert_eq!(ensure_commit(&runner, &clone, &gen_base), Ok(true));
+        let made2 = create_worktree_at_commit(&runner, &clone, "c2", "run-c2", &gen_base).unwrap();
+        sh(
+            &runner,
+            &made2.path,
+            "git rm -q retired.ts .gitattributes && git commit -q -m 'retire' && git rm -q a.txt && printf 'r1\\nr2\\n' > a.txt",
+        );
+        let changed2 = changes_since(&runner, &made2.path, &gen_base).unwrap();
+        // `.gitattributes` (-1 deletion), `a.txt` (-1 old deletion, +2 new untracked lines, 1 file);
+        // `retired.ts` (-3 deletions) is excluded via `--source <base>`.
+        assert_eq!(
+            changed2.stats,
+            crate::vcs::DiffStats { additions: 2, deletions: 2, files_changed: 2 }
+        );
         drop(dir);
     }
 

@@ -15,6 +15,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use super::Tools;
+use super::review::is_commit_oid;
 use super::signals::DiffSignals;
 use super::unified_diff::DiffFile;
 use crate::diff::{Row, RowKind};
@@ -349,6 +350,19 @@ fn parse_grep_line(line: &str) -> Option<(&str, usize, &str)> {
     Some((path, number, parts.next()?))
 }
 
+/// A line of `git grep -z -n [rev]` output: `<rev>:<path>\0<line>\0<text>` when
+/// searching a tree revision, or `<path>\0<line>\0<text>` on the working tree.
+fn parse_grep_line_for_rev<'a>(
+    line: &'a str,
+    rev: Option<&str>,
+) -> Option<(&'a str, usize, &'a str)> {
+    let rest = match rev {
+        Some(r) => line.strip_prefix(r)?.strip_prefix(':')?,
+        None => line,
+    };
+    parse_grep_line(rest)
+}
+
 fn snippet(text: &str) -> String {
     let text = text.trim();
     match text.char_indices().nth(MAX_SNIPPET_CHARS) {
@@ -357,15 +371,24 @@ fn snippet(text: &str) -> String {
     }
 }
 
-/// `git grep` over the checkout for every pattern at once, read line by
-/// line. Empty when nothing matches or git fails: the blast radius is a
-/// hint, and its absence is not an error.
-fn git_grep(tools: &Tools, repo_path: &Path, flags: &[&str], patterns: &[&str]) -> Vec<String> {
+/// `git grep` over the checkout (or a committed revision `rev`) for every
+/// pattern at once, read line by line. Empty when nothing matches or git
+/// fails: the blast radius is a hint, and its absence is not an error.
+fn git_grep(
+    tools: &Tools,
+    repo_path: &Path,
+    rev: Option<&str>,
+    flags: &[&str],
+    patterns: &[&str],
+) -> Vec<String> {
     let mut args: Vec<&str> = vec!["grep", "--no-color", "-I", "-n", "-z", "--fixed-strings"];
     args.extend_from_slice(flags);
     for pattern in patterns {
         args.push("-e");
         args.push(pattern);
+    }
+    if let Some(rev) = rev {
+        args.push(rev);
     }
     args.extend_from_slice(&[
         "--",
@@ -388,6 +411,7 @@ fn git_grep(tools: &Tools, repo_path: &Path, flags: &[&str], patterns: &[&str]) 
 fn rust_test_module_starts(
     tools: &Tools,
     repo_path: &Path,
+    rev: Option<&str>,
     paths: &[&str],
 ) -> HashMap<String, usize> {
     let rust: Vec<&str> = paths.iter().copied().filter(|path| path.ends_with(".rs")).collect();
@@ -396,14 +420,18 @@ fn rust_test_module_starts(
         return starts;
     }
     let mut args: Vec<&str> =
-        vec!["grep", "--no-color", "-I", "-n", "-z", "--fixed-strings", "-e", "#[cfg(test)]", "--"];
+        vec!["grep", "--no-color", "-I", "-n", "-z", "--fixed-strings", "-e", "#[cfg(test)]"];
+    if let Some(rev) = rev {
+        args.push(rev);
+    }
+    args.push("--");
     // Cap path args so huge PRs never exceed OS argv limits.
     args.extend(rust.iter().take(500));
     if let Ok(output) = tools.git.output(&args, repo_path)
         && output.code == 0
     {
         for line in output.stdout.lines() {
-            if let Some((path, number, _)) = parse_grep_line(line) {
+            if let Some((path, number, _)) = parse_grep_line_for_rev(line, rev) {
                 starts
                     .entry(path.to_owned())
                     .and_modify(|first: &mut usize| *first = (*first).min(number))
@@ -412,6 +440,19 @@ fn rust_test_module_starts(
         }
     }
     starts
+}
+
+/// Prefer `head_oid` when that commit is present in `repo_path`'s Git object
+/// store; otherwise fall back to committed `HEAD` so dirty/staged local files
+/// are never scanned.
+fn resolve_committed_rev<'a>(tools: &Tools, repo_path: &Path, head_oid: &'a str) -> &'a str {
+    if is_commit_oid(head_oid) {
+        let spec = format!("{head_oid}^{{commit}}");
+        if tools.git.output(&["cat-file", "-e", &spec], repo_path).is_ok_and(|out| out.code == 0) {
+            return head_oid;
+        }
+    }
+    "HEAD"
 }
 
 /// The order hits are shown in: exact first, then by place.
@@ -495,6 +536,30 @@ pub fn compute_text_blast_radius(
     files: &[DiffFile],
     signals: &DiffSignals,
 ) -> PrBlastRadius {
+    compute_text_blast_radius_inner(tools, repo_path, None, files, signals)
+}
+
+/// Like [`compute_text_blast_radius`], but searches a committed Git tree:
+/// `head_oid` when that commit is present in `repo_path`, else committed `HEAD`.
+/// Never reads unstaged or staged-only local files from the working tree.
+pub fn compute_text_blast_radius_at_commit(
+    tools: &Tools,
+    repo_path: &Path,
+    head_oid: &str,
+    files: &[DiffFile],
+    signals: &DiffSignals,
+) -> PrBlastRadius {
+    let rev = resolve_committed_rev(tools, repo_path, head_oid);
+    compute_text_blast_radius_inner(tools, repo_path, Some(rev), files, signals)
+}
+
+fn compute_text_blast_radius_inner(
+    tools: &Tools,
+    repo_path: &Path,
+    rev: Option<&str>,
+    files: &[DiffFile],
+    signals: &DiffSignals,
+) -> PrBlastRadius {
     let symbols = extract_changed_symbols(files, signals);
     let diff_paths: HashSet<&str> = files
         .iter()
@@ -527,13 +592,13 @@ pub fn compute_text_blast_radius(
         owners.entry(symbol.name.as_str()).or_default().push(symbol);
     }
 
-    let lines = git_grep(tools, repo_path, &["-w"], &names);
+    let lines = git_grep(tools, repo_path, rev, &["-w"], &names);
     let parsed: Vec<(&str, usize, &str)> =
-        lines.iter().filter_map(|line| parse_grep_line(line)).collect();
+        lines.iter().filter_map(|line| parse_grep_line_for_rev(line, rev)).collect();
     let mut hit_paths: Vec<&str> = parsed.iter().map(|(path, _, _)| *path).collect();
     hit_paths.sort_unstable();
     hit_paths.dedup();
-    let test_modules = rust_test_module_starts(tools, repo_path, &hit_paths);
+    let test_modules = rust_test_module_starts(tools, repo_path, rev, &hit_paths);
 
     let mut affected: HashSet<String> = HashSet::new();
     for (path, line, text) in parsed {
@@ -1019,5 +1084,66 @@ diff --git a/Cargo.lock b/Cargo.lock
         let radius =
             compute_text_blast_radius(&repo.tools, &repo.path(), &files, &analyze_diff(&files));
         assert_eq!(radius, PrBlastRadius::default());
+    }
+
+    #[test]
+    fn commit_blast_radius_reads_exact_pr_commit_and_ignores_staged_local_files() {
+        let repo = Repo::new();
+        repo.write("src/pricing.rs", "pub fn settle_invoice() {}\n");
+        repo.write("src/base_caller.rs", "fn run() { settle_invoice(); }\n");
+        repo.git(&["add", "."]);
+        repo.git(&["commit", "-qm", "base"]);
+        let base_oid = repo.git(&["rev-parse", "HEAD"]).trim().to_owned();
+
+        // Commit a PR branch caller, then check out the base commit again so the
+        // main checkout does not have `src/pr_caller.rs` in its working tree.
+        repo.git(&["checkout", "-qb", "pr-branch"]);
+        repo.write("src/pr_caller.rs", "fn pr_only() { settle_invoice(); }\n");
+        repo.git(&["add", "."]);
+        repo.git(&["commit", "-qm", "pr commit"]);
+        let pr_oid = repo.git(&["rev-parse", "HEAD"]).trim().to_owned();
+        repo.git(&["checkout", "-q", &base_oid]);
+
+        // Stage an unpublished local-only file in the working tree.
+        repo.write("src/local_secret.rs", "fn unpublished() { settle_invoice(); }\n");
+        repo.git(&["add", "src/local_secret.rs"]);
+
+        let files = parse_unified_diff_raw(
+            "diff --git a/src/pricing.rs b/src/pricing.rs\n\
+             --- a/src/pricing.rs\n\
+             +++ b/src/pricing.rs\n\
+             @@ -1,1 +1,2 @@\n\
+             -pub fn settle_invoice() {}\n\
+             +pub fn settle_invoice() { /* updated */ }\n",
+        );
+        let signals = analyze_diff(&files);
+
+        // Searching at the PR commit sees `src/pr_caller.rs` even from the base
+        // checkout, and never leaks the staged unpublished `src/local_secret.rs`.
+        let at_pr = compute_text_blast_radius_at_commit(
+            &repo.tools,
+            &repo.path(),
+            &pr_oid,
+            &files,
+            &signals,
+        );
+        assert!(at_pr.unchanged_affected_files.contains(&"src/pr_caller.rs".to_owned()));
+        assert!(at_pr.unchanged_affected_files.contains(&"src/base_caller.rs".to_owned()));
+        assert!(
+            !at_pr.unchanged_affected_files.contains(&"src/local_secret.rs".to_owned()),
+            "staged unpublished file must not appear: {:?}",
+            at_pr.unchanged_affected_files
+        );
+
+        // Unknown commit OID falls back to committed HEAD, still ignoring staged files.
+        let at_head = compute_text_blast_radius_at_commit(
+            &repo.tools,
+            &repo.path(),
+            "deadbeefdeadbeef",
+            &files,
+            &signals,
+        );
+        assert!(at_head.unchanged_affected_files.contains(&"src/base_caller.rs".to_owned()));
+        assert!(!at_head.unchanged_affected_files.contains(&"src/local_secret.rs".to_owned()));
     }
 }

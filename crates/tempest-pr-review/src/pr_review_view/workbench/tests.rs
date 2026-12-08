@@ -2141,3 +2141,129 @@ fn building_a_guide_streams_orientation_before_chapters_and_post_pass_finish(
         assert_eq!(view.workbench.quiz_progress.answers.get("q1"), Some(&0));
     });
 }
+
+#[gpui_kit::test]
+fn long_critique_titles_wrap_and_long_file_chips_stay_within_card(cx: &mut TestAppContext) {
+    let gh = FakeGh::new(false);
+    let data = tempfile::tempdir().unwrap();
+    let paths = Paths::new(data.path());
+    let (view, cx) = open_critique(cx, &gh, &paths, TWO_FILE_DIFF);
+
+    let draw = |cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+    };
+
+    // Baseline single-line critique title height.
+    draw(cx);
+    let short_title = cx.debug_bounds("guide-critique-title-0").expect("short title bounds");
+
+    // Long title + long path + line number, grounded.
+    let long_path =
+        "crates/tempest-pr-review/src/pr_review_view/workbench/very_deep_nested_module_name.rs";
+    edit_finding(&view, cx, |finding| {
+        finding.title = "Pending critique finding is silently dropped when the pull request refreshes before the diff finishes loading".into();
+        finding.path = long_path.into();
+        finding.line = 2109;
+        finding.grounded = true;
+    });
+    draw(cx);
+
+    let drawer = cx.debug_bounds("guide-post-pass").expect("post-pass drawer bounds");
+    let card = cx.debug_bounds("guide-critique-card-0").expect("critique card bounds");
+    let long_title = cx.debug_bounds("guide-critique-title-0").expect("long title bounds");
+    let chip = cx.debug_bounds("guide-critique-0").expect("file chip bounds");
+    let chip_line = cx.debug_bounds("guide-critique-0-line").expect("file chip line bounds");
+
+    assert!(card.right() <= drawer.right(), "card {card:?} overflows drawer {drawer:?}");
+    assert!(long_title.right() <= card.right(), "title {long_title:?} overflows card {card:?}");
+    assert!(
+        long_title.size.height > short_title.size.height,
+        "long title {long_title:?} did not wrap taller than short title {short_title:?}"
+    );
+    assert!(chip.right() <= card.right(), "file chip {chip:?} overflows card {card:?}");
+    assert!(
+        chip_line.size.width > gpui_kit::px(0.) && chip_line.right() <= chip.right(),
+        "line suffix {chip_line:?} is cut off in chip {chip:?}"
+    );
+
+    // Same long path + line number when ungrounded (extra pill reduces available width).
+    edit_finding(&view, cx, |finding| {
+        finding.grounded = false;
+    });
+    draw(cx);
+
+    let card = cx.debug_bounds("guide-critique-card-0").expect("ungrounded card bounds");
+    let chip = cx.debug_bounds("guide-critique-0").expect("ungrounded file chip bounds");
+    let chip_line = cx.debug_bounds("guide-critique-0-line").expect("ungrounded line bounds");
+    assert!(card.right() <= drawer.right(), "ungrounded card {card:?} overflows drawer {drawer:?}");
+    assert!(chip.right() <= card.right(), "ungrounded chip {chip:?} overflows card {card:?}");
+    assert!(
+        chip_line.size.width > gpui_kit::px(0.) && chip_line.right() <= chip.right(),
+        "ungrounded line suffix {chip_line:?} is cut off in chip {chip:?}"
+    );
+
+    // Hovering a chip with an ultra-long path renders a wrapped tooltip inside the viewport.
+    let hover = |cx: &mut VisualTestContext, pos| {
+        cx.simulate_mouse_move(pos, None, Modifiers::default());
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            window.draw(cx).clear(cx);
+        });
+    };
+
+    edit_finding(&view, cx, |finding| {
+        finding.path = "src/a.rs".into();
+        finding.line = 2;
+        finding.grounded = true;
+    });
+    draw(cx);
+    let short_chip_bounds = cx.debug_bounds("guide-critique-0").expect("short chip");
+    hover(cx, short_chip_bounds.center());
+    let short_tip =
+        cx.debug_bounds("guide-critique-0-tooltip").expect("short chip tooltip rendered");
+
+    // Move mouse away to dismiss before testing the ultra-long path.
+    cx.simulate_mouse_move(
+        gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(0.)),
+        None,
+        Modifiers::default(),
+    );
+    draw(cx);
+
+    let huge_path = format!("src/{}.rs", "W".repeat(200));
+    edit_finding(&view, cx, |finding| {
+        finding.path = huge_path;
+        finding.line = 42;
+        finding.grounded = true;
+    });
+    draw(cx);
+    let huge_chip = cx.debug_bounds("guide-critique-0").expect("huge chip");
+    assert!(huge_chip.right() <= card.right(), "huge chip {huge_chip:?} overflows card {card:?}");
+    hover(cx, huge_chip.center());
+    let viewport = cx.update(|window, _| window.viewport_size());
+    let huge_tip = cx.debug_bounds("guide-critique-0-tooltip").expect("huge chip tooltip rendered");
+    assert!(
+        huge_tip.left() >= gpui_kit::px(0.) && huge_tip.right() <= viewport.width,
+        "huge path tooltip {huge_tip:?} overflows viewport width {:?}",
+        viewport.width
+    );
+    assert!(
+        huge_tip.size.height > short_tip.size.height,
+        "huge path tooltip {huge_tip:?} did not wrap taller than short tooltip {short_tip:?}"
+    );
+
+    // Long path without a line number also stays within the card and omits the line suffix.
+    edit_finding(&view, cx, |finding| {
+        finding.path = long_path.into();
+        finding.line = 0;
+        finding.grounded = true;
+    });
+    draw(cx);
+    let card = cx.debug_bounds("guide-critique-card-0").expect("no-line card bounds");
+    let chip = cx.debug_bounds("guide-critique-0").expect("no-line chip bounds");
+    assert!(chip.right() <= card.right(), "no-line chip {chip:?} overflows card {card:?}");
+    assert!(cx.debug_bounds("guide-critique-0-line").is_none());
+}

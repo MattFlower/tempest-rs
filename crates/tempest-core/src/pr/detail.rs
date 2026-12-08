@@ -211,25 +211,27 @@ const OPEN_BRANCH_PR_LIMIT_STR: &str = "500";
 /// about this repository's branches.
 pub fn branch_prs(tools: &Tools, repo_path: &Path) -> Result<HashMap<String, BranchPr>, String> {
     let owner_repo = super::origin_slug_result(tools, repo_path)?;
-    let (prs, _) = list_branch_prs(tools, &owner_repo, "all", BRANCH_PR_LIMIT, None, repo_path)?;
-    Ok(prs)
+    let (listed, _) =
+        list_branch_prs_raw(tools, &owner_repo, "all", BRANCH_PR_LIMIT, None, repo_path)?;
+    Ok(parse_branch_prs(&listed))
 }
 
 /// Result of querying open pull requests for a repository.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OpenBranchPrs {
-    /// Same-repository open (including draft) pull requests keyed by `headRefName`.
-    pub prs: HashMap<String, BranchPr>,
+    /// Same-repository open (including draft) pull requests keyed by `headRefName`,
+    /// newest first.
+    pub prs: HashMap<String, Vec<BranchPr>>,
     /// Resolved `owner/repo` slug used for the query (for per-head fallback if truncated).
     pub owner_repo: String,
     /// `true` when GitHub returned a full page of [`OPEN_BRANCH_PR_LIMIT`] PRs
     /// (before filtering cross-repository fork PRs), meaning older open PRs may
     /// exist outside the page and unmatched branches should use
-    /// [`open_branch_pr_for_head`].
+    /// [`open_branch_prs_for_head`].
     pub truncated: bool,
 }
 
-/// The open (including draft) pull request of each branch in `repo_path`,
+/// The open (including draft) pull requests of each branch in `repo_path`,
 /// from one `gh pr list --state open` call. Supports Git as well as colocated
 /// and non-colocated Jujutsu repositories without escaping to an enclosing Git
 /// checkout.
@@ -259,31 +261,36 @@ fn open_branch_prs_in_with_limit(
     } else {
         limit.to_string()
     };
-    let (prs, raw_count) = list_branch_prs(tools, owner_repo, "open", &limit_str, None, cwd)?;
-    Ok(OpenBranchPrs { prs, owner_repo: owner_repo.to_owned(), truncated: raw_count >= limit })
+    let (listed, raw_count) =
+        list_branch_prs_raw(tools, owner_repo, "open", &limit_str, None, cwd)?;
+    Ok(OpenBranchPrs {
+        prs: parse_open_branch_prs(&listed),
+        owner_repo: owner_repo.to_owned(),
+        truncated: raw_count >= limit,
+    })
 }
 
 /// Targeted fallback lookup for a single branch `head` when [`open_branch_prs`]
 /// hit its page limit, filtering by `--head` server-side so fork PRs or large
-/// open PR backlogs cannot hide a same-repository branch's open PR.
-pub fn open_branch_pr_for_head(
+/// open PR backlogs cannot hide a same-repository branch's open PRs.
+pub fn open_branch_prs_for_head(
     tools: &Tools,
     owner_repo: &str,
     head: &str,
     cwd: &Path,
-) -> Result<Option<BranchPr>, String> {
-    let (mut prs, _) = list_branch_prs(tools, owner_repo, "open", "20", Some(head), cwd)?;
-    Ok(prs.remove(head))
+) -> Result<Vec<BranchPr>, String> {
+    let (listed, _) = list_branch_prs_raw(tools, owner_repo, "open", "20", Some(head), cwd)?;
+    Ok(parse_open_branch_prs(&listed).remove(head).unwrap_or_default())
 }
 
-fn list_branch_prs(
+fn list_branch_prs_raw(
     tools: &Tools,
     owner_repo: &str,
     state: &str,
     limit: &str,
     head: Option<&str>,
     cwd: &Path,
-) -> Result<(HashMap<String, BranchPr>, usize), String> {
+) -> Result<(String, usize), String> {
     let mut args = vec![
         "pr",
         "list",
@@ -305,7 +312,40 @@ fn list_branch_prs(
         .ok()
         .and_then(|v| v.as_array().map(Vec::len))
         .unwrap_or(0);
-    Ok((parse_branch_prs(&listed), raw_count))
+    Ok((listed, raw_count))
+}
+
+/// Read the answer to the `gh pr list --state open` of [`open_branch_prs`],
+/// keeping every same-repository open (or draft) pull request per branch,
+/// newest first.
+pub fn parse_open_branch_prs(listed: &str) -> HashMap<String, Vec<BranchPr>> {
+    let mut prs: HashMap<String, Vec<BranchPr>> = HashMap::new();
+    let Ok(Value::Array(listed)) = serde_json::from_str::<Value>(listed) else {
+        return prs;
+    };
+    for raw in &listed {
+        if raw["isCrossRepository"].as_bool() == Some(true) {
+            continue;
+        }
+        let Some(branch) = raw["headRefName"].as_str().filter(|branch| !branch.is_empty()) else {
+            continue;
+        };
+        let detail = transform(raw, CommentCounts::default());
+        if !matches!(detail.state, PrState::Open | PrState::Draft) {
+            continue;
+        }
+        let pr = BranchPr {
+            number: detail.number,
+            url: detail.url,
+            title: detail.title,
+            state: detail.state,
+        };
+        let entry = prs.entry(branch.to_owned()).or_default();
+        if !entry.iter().any(|existing| existing.number == pr.number) {
+            entry.push(pr);
+        }
+    }
+    prs
 }
 
 /// Read the answer to the `gh pr list` of [`branch_prs`], newest first.
@@ -500,8 +540,9 @@ JSON
         assert!(!open.truncated);
         assert_eq!(open.owner_repo, "acme/demo");
         assert_eq!(open.prs.len(), 1);
-        assert_eq!(open.prs["feat/bg"].number, 12);
-        assert_eq!(open.prs["feat/bg"].state, PrState::Draft);
+        assert_eq!(open.prs["feat/bg"].len(), 1);
+        assert_eq!(open.prs["feat/bg"][0].number, 12);
+        assert_eq!(open.prs["feat/bg"][0].state, PrState::Draft);
         assert!(!open.prs.contains_key("main"));
 
         let called = std::fs::read_to_string(&log).unwrap();
@@ -511,9 +552,36 @@ JSON
         // `truncated` is true so callers can fall back to `--head` per branch.
         let truncated = open_branch_prs_in_with_limit(&tools, "acme/demo", &repo, 2).unwrap();
         assert!(truncated.truncated);
-        let targeted = open_branch_pr_for_head(&tools, "acme/demo", "feat/bg", &repo).unwrap();
-        assert_eq!(targeted.unwrap().number, 12);
+        let targeted = open_branch_prs_for_head(&tools, "acme/demo", "feat/bg", &repo).unwrap();
+        assert_eq!(targeted.len(), 1);
+        assert_eq!(targeted[0].number, 12);
         let called = std::fs::read_to_string(&log).unwrap();
         assert!(called.contains("--head feat/bg"), "expected --head fallback in: {called}");
+    }
+
+    #[test]
+    fn parse_open_branch_prs_keeps_multiple_open_prs_per_branch() {
+        let listed = json!([
+            {"number": 21, "url": "https://github.com/o/r/pull/21", "title": "To main", "state": "OPEN", "isDraft": false,
+             "headRefName": "feature", "isCrossRepository": false},
+            {"number": 20, "url": "https://github.com/o/r/pull/20", "title": "To release", "state": "OPEN", "isDraft": true,
+             "headRefName": "feature", "isCrossRepository": false},
+            {"number": 21, "url": "https://github.com/o/r/pull/21", "title": "Duplicate", "state": "OPEN", "isDraft": false,
+             "headRefName": "feature", "isCrossRepository": false},
+            {"number": 19, "url": "https://github.com/o/r/pull/19", "title": "Closed one", "state": "CLOSED", "isDraft": false,
+             "headRefName": "feature", "isCrossRepository": false},
+            {"number": 18, "url": "https://github.com/o/r/pull/18", "title": "Fork one", "state": "OPEN", "isDraft": false,
+             "headRefName": "feature", "isCrossRepository": true},
+            {"number": 17, "url": "https://github.com/o/r/pull/17", "title": "Merged", "state": "MERGED", "isDraft": false,
+             "headRefName": "done", "isCrossRepository": false},
+        ])
+        .to_string();
+        let prs = parse_open_branch_prs(&listed);
+        assert_eq!(prs.len(), 1);
+        let feature = &prs["feature"];
+        assert_eq!(feature.len(), 2);
+        assert_eq!((feature[0].number, feature[0].state), (21, PrState::Open));
+        assert_eq!((feature[1].number, feature[1].state), (20, PrState::Draft));
+        assert!(!prs.contains_key("done"));
     }
 }

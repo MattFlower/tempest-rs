@@ -427,6 +427,8 @@ impl AppView {
         let place = self.core.read(cx).pr_place(&worktree.path);
         cx.spawn_in(window, async move |this, cx| {
             let bookmark_name = new.bookmark_name.clone();
+            let pr_title = new.title.clone();
+            let pr_draft = new.draft;
             let (path, repo) = (PathBuf::from(&worktree.path), PathBuf::from(&worktree.repo_path));
             let opened =
                 cx.background_executor()
@@ -447,6 +449,26 @@ impl AppView {
                     let url = super::pr_watch::pr_key(&pr_url);
                     this.core.update(cx, |core, cx| {
                         core.pr_details.remove(&worktree.path);
+                        if let Some((_, _, number)) = pr::review::parse_pr_reference(&url) {
+                            let entry = core
+                                .discovered_branch_prs
+                                .entry(worktree.path.clone())
+                                .or_default();
+                            entry.retain(|existing| super::pr_watch::pr_key(&existing.url) != url);
+                            entry.insert(
+                                0,
+                                pr::detail::BranchPr {
+                                    number,
+                                    url: url.clone(),
+                                    title: pr_title,
+                                    state: if pr_draft {
+                                        pr::detail::PrState::Draft
+                                    } else {
+                                        pr::detail::PrState::Open
+                                    },
+                                },
+                            );
+                        }
                         core.remember_pr(&worktree.path, OpenPrState { bookmark_name, pr_url }, cx);
                         // Asked about now, so that what Settings has new pull
                         // requests watched for starts at once.

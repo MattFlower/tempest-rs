@@ -1581,6 +1581,100 @@ exit 1
     assert_eq!(linked.label(), "TEM-9");
     assert_eq!(linked.source, tempest_core::issue::IssueSource::Linear);
     assert_eq!(linear.issue_state("TEM-9").as_deref(), Some("In Progress"));
+
+    // 4. Create from Linear issue TEM-39 through Claude JSON mode (no API key
+    //    or OAuth token): fetches the issue and moves it to In Progress via Claude.
+    let moved_via_claude = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let moved_flag = moved_via_claude.clone();
+    let claude_runner = std::sync::Arc::new(tempest_linear::claude::ScriptedClaudeRunner::new(
+        move |inv| {
+            let issue_core = |state_id: &str, state_name: &str, state_type: &str| {
+                serde_json::json!({
+                    "summary": {
+                        "id": "uuid-tem-39",
+                        "identifier": "TEM-39",
+                        "number": 39,
+                        "title": "Claude as a Linear Data Mule",
+                        "url": "https://linear.app/acme/issue/TEM-39/claude-data-mule",
+                        "updatedAt": "2026-12-08T12:00:00Z",
+                        "priority": 2,
+                        "state": { "id": state_id, "name": state_name, "type": state_type },
+                        "team": { "id": "team-1", "key": "TEM", "name": "Tempest" },
+                        "assigneeName": "Matt",
+                        "creatorName": "Matt",
+                        "labels": []
+                    },
+                    "description": "Use Claude JSON mode.",
+                    "branchName": "matt/tem-39-claude-data-mule"
+                })
+            };
+            if inv.stdin.contains("Fetch the Linear issue identified by `issueId`") {
+                Ok(tempest_linear::claude::ScriptedClaudeRunner::structured_ok(serde_json::json!({
+                    "ok": true,
+                    "error": null,
+                    "found": true,
+                    "issue": issue_core("st-todo", "Todo", "unstarted")
+                })))
+            } else if inv.stdin.contains("Fetch the comments on the Linear issue") {
+                Ok(tempest_linear::claude::ScriptedClaudeRunner::structured_ok(serde_json::json!({
+                    "ok": true,
+                    "error": null,
+                    "comments": [],
+                    "truncated": false
+                })))
+            } else if inv.stdin.contains("Read-only lookup: fetch the Linear issue") {
+                Ok(tempest_linear::claude::ScriptedClaudeRunner::structured_ok(serde_json::json!({
+                    "ok": true,
+                    "error": null,
+                    "found": true,
+                    "issue": issue_core("st-todo", "Todo", "unstarted"),
+                    "teamStates": [
+                        { "id": "st-todo", "name": "Todo", "type": "unstarted", "position": 1.0 },
+                        { "id": "st-prog", "name": "In Progress", "type": "started", "position": 2.0 }
+                    ],
+                    "attachments": []
+                })))
+            } else if inv.stdin.contains("Update the Linear issue identified by `issueId`") {
+                moved_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(tempest_linear::claude::ScriptedClaudeRunner::structured_ok(serde_json::json!({
+                    "ok": true,
+                    "error": null,
+                    "issue": issue_core("st-prog", "In Progress", "started")
+                })))
+            } else {
+                panic!("unexpected claude prompt: {}", inv.stdin);
+            }
+        },
+    ));
+    let claude_store =
+        tempest_linear::credentials::MemoryStore::with(tempest_linear::credentials::Saved {
+            credentials: tempest_linear::Credentials::Claude { mcp_server: None },
+            account: None,
+        });
+    let claude_auth = tempest_linear::Auth::new(
+        std::sync::Arc::new(claude_store),
+        tempest_linear::Endpoints::at("http://127.0.0.1:9"),
+    );
+    ctrl.set_linear_provider(tempest_linear::LinearIssueProvider::new(
+        tempest_linear::LinearClient::with_claude_runner(claude_auth, claude_runner),
+    ));
+    let claude_created = ctrl
+        .create_worktree(tempest_control::types::CreateWorktreeParams {
+            from_issue: Some("tem-39".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(claude_created.worktree.name, "tem-39-claude-as-a-linear-data-mule");
+    assert_eq!(
+        run_git(Path::new(&claude_created.worktree.path), &["rev-parse", "--abbrev-ref", "HEAD"]),
+        "matt/tem-39-claude-data-mule"
+    );
+    let claude_linked = claude_created.issue.as_ref().expect("Linear issue linked via Claude");
+    assert_eq!(claude_linked.label(), "TEM-39");
+    assert!(
+        moved_via_claude.load(std::sync::atomic::Ordering::SeqCst),
+        "TEM-39 should be moved to In Progress via Claude"
+    );
 }
 
 #[test]

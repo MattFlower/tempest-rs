@@ -670,6 +670,22 @@ impl AppCore {
             crate::editor_view::WorktreeGuardRegistry::new(paths.clone()),
         ));
 
+        // Tests never read the real Keychain, reach Linear, or run Claude.
+        #[cfg(not(test))]
+        let linear = tempest_linear::LinearIssueProvider::new(
+            tempest_linear::LinearClient::from_paths(&paths),
+        );
+        #[cfg(test)]
+        let linear = tempest_linear::LinearIssueProvider::new(
+            tempest_linear::LinearClient::with_claude_runner(
+                tempest_linear::Auth::new(
+                    Arc::new(tempest_linear::credentials::MemoryStore::default()),
+                    tempest_linear::Endpoints::at("http://127.0.0.1:9"),
+                ),
+                Arc::new(tempest_linear::claude::DisabledClaudeRunner),
+            ),
+        );
+
         Self {
             manager: None,
             session: None,
@@ -777,16 +793,7 @@ impl AppCore {
             keep_phase2_gate: None,
             repo_settings: HashMap::new(),
             issue_links: BTreeMap::new(),
-            // Tests never read the real Keychain or reach Linear.
-            #[cfg(not(test))]
-            linear: Default::default(),
-            #[cfg(test)]
-            linear: tempest_linear::LinearIssueProvider::new(tempest_linear::LinearClient::new(
-                tempest_linear::Auth::new(
-                    Arc::new(tempest_linear::credentials::MemoryStore::default()),
-                    tempest_linear::Endpoints::at("http://127.0.0.1:9"),
-                ),
-            )),
+            linear,
             linear_settings: Default::default(),
             cloud_client: tempest_claude_cloud::CloudClient::system(),
             claude_cloud_settings: Default::default(),

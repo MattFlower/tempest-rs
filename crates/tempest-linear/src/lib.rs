@@ -17,6 +17,7 @@
 //! Everything here blocks on the network; call it off the main thread.
 
 pub mod api;
+pub mod claude;
 pub mod credentials;
 mod http;
 pub mod oauth;
@@ -29,6 +30,7 @@ pub use api::{
     CLAIM_ATTACHMENT_URL, ClaimOutcome, Comment, DEFAULT_CLAIM_VERIFY_DELAY, DoneTransition,
     IssueQuery, LinearClient, Mine, StateTransition, TeamWithStates, WorkflowState,
 };
+pub use claude::{ClaudeRunner, ProcessClaudeRunner};
 pub use credentials::{Account, Auth, Connection, Credentials};
 pub use http::Endpoints;
 pub use provider::LinearIssueProvider;

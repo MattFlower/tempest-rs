@@ -2455,6 +2455,7 @@ impl Control {
         }
         config.mcp_tools =
             Some(self.mcp_tools_override.clone().unwrap_or_else(McpToolConfig::all_disabled));
+        config.change_review = Some(tempest_core::config::ChangeReviewMode::Off);
         let resolver = self.host_path_resolver.clone().unwrap_or_default();
         let probe = |codex: &Path, hooks: &str, cwd: &str| {
             probe_codex_hook_trust(codex, hooks, cwd, resolver.search_path())

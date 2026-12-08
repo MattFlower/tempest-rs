@@ -1079,7 +1079,7 @@ fn pages(view: &WeakEntity<AppView>, app: &AppCore) -> Vec<SettingPage> {
             SettingGroup::new()
                 .title("Change Review")
                 .description(
-                    "Two independent reviewers check a worktree's change, and only what needs doing is reported. `tempest review` runs one from a terminal whatever is chosen here.",
+                    "Two independent reviewers check a worktree's change, and only what needs doing is reported. Invoke `/tempest:change-review` in Claude Code, Antigravity, or Pi (or write `tempest:change-review` in Codex) to run one from an agent session; `tempest review` runs one from a terminal whatever is chosen here.",
                 )
                 .item(
                     SettingItem::new(

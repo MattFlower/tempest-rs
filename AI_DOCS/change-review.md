@@ -126,20 +126,59 @@ the base's rules and the request.
 `changeReview` in `config.json` (`ChangeReviewMode`), Settings → Agents →
 Change Review. Unset means `whenAsked`.
 
-| Value | Tools listed | Instructions |
-|-------|--------------|--------------|
+| Value | Tools & command offered | Instructions |
+|-------|-------------------------|--------------|
 | `off` | no | none |
 | `whenAsked` | yes | run it when the user asks; never unasked |
 | `always` | yes | run it before opening a pull request |
 
 The setting changes what agents are *told*; nothing blocks `gh pr create`.
-It is read when an agent's MCP server starts, so it applies to agents started
-afterwards. `tempest review` in a terminal works whatever it says: that is the
-user's own command. With every other MCP tool switched off, the server is
-still registered for an agent unless Change Review is off too
-(`agents.rs`, `mcp()`).
+It is read when an agent's MCP server starts (and when the agent tab is
+launched for Antigravity and Pi), so it applies to agents started afterwards.
+`tempest review` in a terminal works whatever it says: that is the user's own
+command. With every other MCP tool switched off, the server is still registered
+for an agent unless Change Review is off too (`agents.rs`, `mcp()`).
 
 Not offered on SSH hosts: the reviewers and the repository are on the Mac.
+
+## Invoking via `/tempest:change-review`
+
+When Change Review is not `off` (and the launch is local, not on an SSH host),
+Tempest exposes a command so users can trigger the exact same agent-driven
+change review without typing a prose prompt, without touching any agent's
+user-level config (`~/.claude`, `~/.codex`, `~/.gemini`, `~/.pi`):
+
+- **Claude Code:** `tempest mcp` advertises the MCP `prompts` capability
+  (`prompts/list` / `prompts/get` with prompt name `change-review` and an
+  optional `request` argument). Claude Code mounts server prompts as
+  `/<server>:<prompt>`, so `/tempest:change-review [optional note]` appears
+  natively in Claude Code's slash-command picker (including `--resume` and
+  `--teleport`) with no extra flags or plugin files.
+- **Antigravity (`agy`):** Tempest writes a private per-session plugin at
+  `.agents/plugins/tempest/{plugin.json,skills/change-review/SKILL.md}` inside
+  the injected `--add-dir` directory. Antigravity namespaces plugin skills as
+  `/tempest:change-review` in its `/` picker (matching both `/tempest` and
+  `/change-review`). The skill's `description` explicitly instructs Antigravity
+  to activate it only when invoked or asked, so it does not auto-trigger in
+  `whenAsked` mode.
+- **Pi:** When Change Review is enabled on a local launch, Tempest loads a
+  dedicated content-hashed extension (`pi-change-review-<hash>.ts`, mode `0600`)
+  via a second `-e` flag (separate from `pi-tempest-extension.ts`, so SSH hosts,
+  `off` mode, and user shell/Keychain env vars can never activate or alter it).
+  It registers `/tempest:change-review` via `pi.registerCommand`, baking in the
+  resolved `tempest` binary path and the `MAX_COMMAND_REQUEST_CHARS` cap. Its
+  handler sends a user message (`pi.sendUserMessage`, queued as `followUp` if Pi
+  is mid-turn) instructing Pi to use the MCP tools if configured, or run
+  `<tempest> review --json --request-file -` otherwise, following the same
+  `AGENT_HOW` rules.
+- **Codex:** Codex CLI's TUI hard-codes `/` commands (rejecting unknown `/...`
+  entries before reaching the model or hooks), has removed `~/.codex/prompts`,
+  does not yet surface MCP `prompts/list` in its `/` menu, and has no CLI flag
+  or `-c` override to add skill roots without writing into `~/.codex` or
+  `~/.agents/skills`. `tempest mcp` still exposes the standard MCP
+  `change-review` prompt (ready if Codex adds MCP prompt support) and tells the
+  agent in its `initialize` instructions to run Change Review immediately when
+  the user writes `tempest:change-review` (without a leading `/`).
 
 ## Why two tools
 

@@ -1790,13 +1790,18 @@ pub trait CommandRunner: Send + Sync {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ProcessRunner;
 
-fn tail_chars(text: &str, max: usize) -> &str {
+fn head_and_tail_chars(text: &str, max: usize) -> String {
     let count = text.chars().count();
     if count <= max {
-        return text;
+        return text.to_owned();
     }
-    let skip = text.char_indices().nth(count - max).map_or(0, |(at, _)| at);
-    &text[skip..]
+    // Preserve both the leading diagnostic line (where CLIs print unknown-flag
+    // errors before long usage text) and the trailing summary.
+    let head_len = max / 2;
+    let tail_len = max.saturating_sub(head_len);
+    let head_end = text.char_indices().nth(head_len).map_or(text.len(), |(at, _)| at);
+    let tail_start = text.char_indices().nth(count - tail_len).map_or(0, |(at, _)| at);
+    format!("{}\n…\n{}", &text[..head_end], &text[tail_start..])
 }
 
 impl CommandRunner for ProcessRunner {
@@ -1829,7 +1834,7 @@ impl CommandRunner for ProcessRunner {
                 return Err(error);
             }
             let said = if ran.stderr.trim().is_empty() { &ran.stdout } else { &ran.stderr };
-            let said = tail_chars(said.trim(), 600);
+            let said = head_and_tail_chars(said.trim(), 600);
             let code = ran.exit_code.map_or_else(|| "a signal".to_owned(), |c| format!("code {c}"));
             return Err(if said.is_empty() {
                 format!("{name} exited with {code}.")
@@ -4418,5 +4423,39 @@ diff --git a/src/b.rs b/src/b.rs
         let stdin = calls[0].stdin.as_deref().unwrap();
         assert!(stdin.contains("truncated"));
         assert!(!stdin.contains("Do not edit files, call tools"));
+    }
+
+    #[test]
+    fn long_cli_usage_message_preserves_leading_unknown_flag_error_for_fallback() {
+        let bin = Bin::new();
+        let reply = agent_guide_json();
+        std::fs::write(bin.path("codex.reply"), &reply).unwrap();
+        let root = bin.dir.path().display();
+        let usage_pad = "x".repeat(900);
+        let script = format!(
+            "#!/bin/sh\n\
+             for arg in \"$@\"; do\n\
+               if [ \"$arg\" = \"--ephemeral\" ]; then\n\
+                 printf 'error: unexpected argument --ephemeral found\\nUsage: {usage_pad}\\n' >&2\n\
+                 exit 2\n\
+               fi\n\
+             done\n\
+             cat '{root}/codex.reply'\n"
+        );
+        let path = bin.dir.path().join("bin").join("codex");
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let raw = bin
+            .context(None)
+            .run_for_guide(
+                ReviewAgentKind::Codex,
+                bin.dir.path(),
+                "prompt",
+                ASK_TIMEOUT,
+                GuideRunMode::SingleTurn,
+            )
+            .unwrap();
+        assert_eq!(raw, reply);
     }
 }

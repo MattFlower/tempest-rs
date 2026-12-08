@@ -730,11 +730,26 @@ impl PrReviewView {
                         let files = parse_unified_diff_raw(&diff_text);
                         let digests: Vec<_> = files.iter().map(review_state::digest_file).collect();
                         let signals = signals::analyze_diff(&files);
-                        let repo_path = detail.local.as_ref().and_then(|l| {
-                            repos.iter().find(|r| r.id == l.repo_id).map(|r| PathBuf::from(&r.path))
-                        });
-                        let blast_radius = repo_path.as_deref().map(|path| {
-                            blast_radius::compute_text_blast_radius(&tools, path, &files, &signals)
+                        let scan_path = detail
+                            .local
+                            .as_ref()
+                            .and_then(|l| l.worktree_path.as_ref().map(PathBuf::from))
+                            .or_else(|| {
+                                detail.local.as_ref().and_then(|l| {
+                                    repos
+                                        .iter()
+                                        .find(|r| r.id == l.repo_id)
+                                        .map(|r| PathBuf::from(&r.path))
+                                })
+                            });
+                        let blast_radius = scan_path.as_deref().map(|path| {
+                            blast_radius::compute_text_blast_radius_at_commit(
+                                &tools,
+                                path,
+                                &detail.head_ref_oid,
+                                &files,
+                                &signals,
+                            )
                         });
                         let cwd = detail
                             .local
@@ -917,7 +932,8 @@ impl PrReviewView {
             None
         };
         let blast_already_loading = shown.is_some() && self.workbench.blast_radius_loading;
-        let local_repo_path = self.local_repo_path();
+        let blast_scan_path =
+            self.local_worktree_path().map(PathBuf::from).or_else(|| self.local_repo_path());
         let (tools, config, runner, cwd) =
             (self.tools.clone(), self.config.clone(), self.agent_runner.clone(), self.agent_cwd());
         let (tx, mut rx) = futures::channel::mpsc::unbounded::<GuideBuildMessage>();
@@ -928,6 +944,7 @@ impl PrReviewView {
                 let (diff_text, files, digests, signals, commit_messages, computed_blast) =
                     match shown {
                         Some((diff_text, files, digests, signals)) => {
+                            let head_oid = detail.head_ref_oid.as_str();
                             let (commits, blast) = std::thread::scope(|scope| {
                                 let commits_t = scope.spawn(|| {
                                     review::fetch_commit_messages(&tools, &owner, &repo, number)
@@ -936,9 +953,9 @@ impl PrReviewView {
                                     if existing_blast.is_some() || blast_already_loading {
                                         return None;
                                     }
-                                    local_repo_path.as_deref().map(|repo_path| {
-                                        blast_radius::compute_text_blast_radius(
-                                            &tools, repo_path, &files, &signals,
+                                    blast_scan_path.as_deref().map(|scan_path| {
+                                        blast_radius::compute_text_blast_radius_at_commit(
+                                            &tools, scan_path, head_oid, &files, &signals,
                                         )
                                     })
                                 });
@@ -954,9 +971,13 @@ impl PrReviewView {
                                 fetch_pr_inputs_parallel(&tools, &owner, &repo, number)?;
                             detail.head_ref_oid = head;
                             let blast = if existing_blast.is_none() {
-                                local_repo_path.as_deref().map(|repo_path| {
-                                    blast_radius::compute_text_blast_radius(
-                                        &tools, repo_path, &files, &signals,
+                                blast_scan_path.as_deref().map(|scan_path| {
+                                    blast_radius::compute_text_blast_radius_at_commit(
+                                        &tools,
+                                        scan_path,
+                                        &detail.head_ref_oid,
+                                        &files,
+                                        &signals,
                                     )
                                 })
                             } else {
@@ -2000,7 +2021,9 @@ impl PrReviewView {
 
     /// Work out, with one `git grep`, what the changed symbols are used by.
     pub(super) fn load_blast_radius(&mut self, cx: &mut Context<Self>) {
-        let Some(repo_path) = self.local_repo_path() else {
+        let Some(repo_path) =
+            self.local_worktree_path().map(PathBuf::from).or_else(|| self.local_repo_path())
+        else {
             return;
         };
         let Some(Ok(shown)) = &self.diff else {
@@ -2010,6 +2033,7 @@ impl PrReviewView {
         self.workbench.blast_radius_loading = true;
         let request = self.workbench.blast_request;
         let head_oid = shown.head_oid.clone();
+        let scan_head = head_oid.clone();
         let wanted = self.selected.clone();
         let tools = self.tools.clone();
         let files: Vec<DiffFile> = shown.files.iter().map(|f| (**f).clone()).collect();
@@ -2018,7 +2042,9 @@ impl PrReviewView {
             let radius = cx
                 .background_executor()
                 .spawn(async move {
-                    blast_radius::compute_text_blast_radius(&tools, &repo_path, &files, &signals)
+                    blast_radius::compute_text_blast_radius_at_commit(
+                        &tools, &repo_path, &scan_head, &files, &signals,
+                    )
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {

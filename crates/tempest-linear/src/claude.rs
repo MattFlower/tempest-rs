@@ -14,7 +14,9 @@
 //! - `--no-session-persistence` prevents background Linear queries from
 //!   polluting Claude Code's session history.
 //! - Claude runs in a dedicated empty working directory under Tempest's data
-//!   folder so project `CLAUDE.md` files and hooks are not loaded.
+//!   folder, with `--setting-sources user`, so project `CLAUDE.md` files,
+//!   project settings and their hooks are not loaded. User settings must stay:
+//!   they enable the plugins and claude.ai connectors that provide Linear.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
@@ -326,7 +328,7 @@ pub fn allowed_tools_arg(mcp_server: Option<&str>) -> Result<String> {
 /// Build the exact `claude` CLI invocation for a JSON-mode Linear query.
 ///
 /// When `compat` is `false`, passes `--json-schema`, `--tools ""`,
-/// `--setting-sources ""`, `--no-session-persistence`,
+/// `--setting-sources user`, `--no-session-persistence`,
 /// `--disable-slash-commands`, and `--effort low`.
 /// When `compat` is `true` (fallback for older Claude Code versions that reject
 /// one of those newer flags), omits them while keeping `--output-format json`,
@@ -350,8 +352,10 @@ pub fn build_invocation(
             compact_schema,
             "--tools".to_owned(),
             String::new(),
+            // Not `""`: user settings enable the Linear plugin and claude.ai
+            // connectors, and without them Claude sees no Linear tools.
             "--setting-sources".to_owned(),
-            String::new(),
+            "user".to_owned(),
         ]);
     }
     command.extend([
@@ -2094,7 +2098,7 @@ mod tests {
         assert!(inv.command.windows(2).any(|w| w == ["--output-format", "json"]));
         assert!(inv.command.windows(2).any(|w| w == ["--permission-mode", "dontAsk"]));
         assert!(inv.command.windows(2).any(|w| w == ["--tools", ""]));
-        assert!(inv.command.windows(2).any(|w| w == ["--setting-sources", ""]));
+        assert!(inv.command.windows(2).any(|w| w == ["--setting-sources", "user"]));
         assert!(inv.command.contains(&"--no-session-persistence".to_owned()));
         assert!(inv.command.contains(&"--disable-slash-commands".to_owned()));
         assert!(inv.command.windows(2).any(|w| w == ["--effort", "low"]));

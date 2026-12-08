@@ -1131,13 +1131,14 @@ fn read_attachments_schema() -> Value {
         "properties": {
             "ok": { "type": "boolean" },
             "error": nullable_string(),
+            "supported": { "type": "boolean" },
             "found": { "type": "boolean" },
             "attachments": {
                 "type": "array",
                 "items": attachment_schema()
             }
         },
-        "required": ["ok", "error", "found", "attachments"],
+        "required": ["ok", "error", "supported", "found", "attachments"],
         "additionalProperties": false
     })
 }
@@ -1148,9 +1149,10 @@ fn upsert_attachment_schema() -> Value {
         "properties": {
             "ok": { "type": "boolean" },
             "error": nullable_string(),
+            "supported": { "type": "boolean" },
             "attachmentId": nullable_string()
         },
-        "required": ["ok", "error", "attachmentId"],
+        "required": ["ok", "error", "supported", "attachmentId"],
         "additionalProperties": false
     })
 }
@@ -1459,8 +1461,14 @@ struct UpdateStateReply {
     issue: Option<WireIssueCore>,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Deserialize)]
 struct ReadAttachmentsReply {
+    #[serde(default = "default_true")]
+    supported: bool,
     found: bool,
     attachments: Vec<WireAttachment>,
 }
@@ -1468,6 +1476,8 @@ struct ReadAttachmentsReply {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct UpsertAttachmentReply {
+    #[serde(default = "default_true")]
+    supported: bool,
     attachment_id: Option<String>,
 }
 
@@ -1589,7 +1599,8 @@ pub(crate) fn issue_with_team_states(
 Read-only lookup: fetch the Linear issue identified by `issueId` (identifier like TEM-9 or UUID), all workflow states configured on that issue's team (`teamStates`), and any attachments on the issue (`attachments`, including `claimId` and `instanceId` from metadata if present, e.g. for `claimAttachmentUrl`). Do NOT modify the issue.
 If the issue does not exist or cannot be found, set `ok` to true, `found` to false, `issue` to null, and empty arrays.
 Use numeric priority (0 none, 1 urgent, 2 high, 3 medium, 4 low) and lowercase state `type` (`triage`, `backlog`, `unstarted`, `started`, `completed`, or `canceled`).
-If the Linear tools do not expose a workflow state's position, set its `position` to null and keep the order Linear returns; a missing position is not an error.";
+If the Linear tools do not expose a workflow state's position, set its `position` to null and keep the order Linear returns; a missing position is not an error.
+If the Linear tools do not expose issue attachments at all, set `attachments` to an empty array. If attachments are exposed without metadata, still return each attachment's `id` and `url` and set `claimId` and `instanceId` to null. Missing attachment or metadata support is not an error.";
     let (reply, _): (IssueWithTeamStatesReply, _) = call_claude(
         runner,
         mcp_server,
@@ -1860,14 +1871,24 @@ Return the updated issue in `issue`. If the update fails, set `ok` to false and 
     Ok(updated)
 }
 
+/// Result of reading Tempest's claim attachment through a Linear connector.
+pub(crate) enum ClaimAttachmentRead {
+    /// The connector supports reading attachments and metadata; `None` means no
+    /// Tempest claim attachment is currently present on the issue.
+    Supported(Option<AttachmentNode>),
+    /// The connector does not expose issue attachments or attachment metadata.
+    Unsupported,
+}
+
 pub(crate) fn read_claim_attachment(
     runner: &dyn ClaudeRunner,
     mcp_server: Option<&str>,
     issue_id: &str,
-) -> Result<Option<AttachmentNode>> {
+) -> Result<ClaimAttachmentRead> {
     let schema = read_attachments_schema();
     let task = "\
-Read-only lookup: list the attachments on Linear issue `issueId`, including `id`, `url`, and metadata fields `claimId` and `instanceId` (especially for URL `claimAttachmentUrl`). Do NOT modify the issue.";
+Read-only lookup: list the attachments on Linear issue `issueId`, including `id`, `url`, and metadata fields `claimId` and `instanceId` (especially for URL `claimAttachmentUrl`), and set `supported` to true. Do NOT modify the issue.
+If your Linear connector does not expose issue attachments or attachment metadata, do NOT treat that as an error: return `ok`: true, `supported`: false, `found`: true, `attachments`: [], `error`: null.";
     let (reply, _): (ReadAttachmentsReply, _) = call_claude(
         runner,
         mcp_server,
@@ -1875,14 +1896,32 @@ Read-only lookup: list the attachments on Linear issue `issueId`, including `id`
         &json!({ "issueId": issue_id, "claimAttachmentUrl": CLAIM_ATTACHMENT_URL }),
         &schema,
     )?;
-    if !reply.found {
-        return Ok(None);
-    }
-    Ok(reply
+    let claim = reply
         .attachments
         .into_iter()
         .map(WireAttachment::into_node)
-        .find(|att| att.url == CLAIM_ATTACHMENT_URL))
+        .find(|att| att.url == CLAIM_ATTACHMENT_URL);
+    if !reply.supported {
+        if claim.as_ref().is_some_and(|att| att.metadata.get("claimId").is_some()) {
+            return Ok(ClaimAttachmentRead::Supported(claim));
+        }
+        return Ok(ClaimAttachmentRead::Unsupported);
+    }
+    if !reply.found {
+        return Ok(ClaimAttachmentRead::Supported(None));
+    }
+    Ok(ClaimAttachmentRead::Supported(claim))
+}
+
+/// Result of creating or replacing Tempest's claim attachment through a Linear connector.
+pub(crate) enum ClaimAttachmentUpsert {
+    /// Connector created/updated the claim attachment and returned its ID.
+    Created(String),
+    /// Connector does not support URL+metadata attachments and created nothing.
+    Unsupported,
+    /// Contradictory reply: connector reported `supported: false` yet still
+    /// returned an attachment ID that callers must clean up rather than ignore.
+    UnsupportedWithId(String),
 }
 
 pub(crate) fn upsert_claim_attachment(
@@ -1891,12 +1930,13 @@ pub(crate) fn upsert_claim_attachment(
     issue_id: &str,
     instance_id: &str,
     claim_id: &str,
-) -> Result<String> {
+) -> Result<ClaimAttachmentUpsert> {
     let short_instance: String = instance_id.chars().take(8).collect();
     let schema = upsert_attachment_schema();
     let task = "\
-Create or replace a Linear attachment on `issueId` with the given `url`, `title`, `subtitle`, and `metadata`, returning its ID in `attachmentId`.
-If your Linear connector does not expose an attachment-creation tool, set `ok` to false and explain that attachments are unsupported by the connector.";
+Create or replace a Linear attachment on `issueId` with the given `url`, `title`, `subtitle`, and `metadata`, returning its ID in `attachmentId` and setting `supported` to true.
+If your Linear connector does not expose a tool that creates or updates an issue attachment with a custom `url` and `metadata` (for example, if it only supports file uploads, only supports plain links without `metadata`, or has no attachment-creation tool), do NOT treat that as an error: do NOT call an unrelated tool, and return `ok`: true, `supported`: false, `attachmentId`: null, `error`: null.
+Only set `ok` to false if a Linear tool call actually fails (for example authentication, permission, or network errors).";
     let (reply, _): (UpsertAttachmentReply, _) = call_claude(
         runner,
         mcp_server,
@@ -1913,11 +1953,16 @@ If your Linear connector does not expose an attachment-creation tool, set `ok` t
         }),
         &schema,
     )?;
-    reply
-        .attachment_id
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| Error::Api("Claude saved the claim attachment without an ID.".into()))
+    let attachment_id = reply.attachment_id.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+    if !reply.supported {
+        return Ok(match attachment_id {
+            Some(id) => ClaimAttachmentUpsert::UnsupportedWithId(id),
+            None => ClaimAttachmentUpsert::Unsupported,
+        });
+    }
+    let id = attachment_id
+        .ok_or_else(|| Error::Api("Claude saved the claim attachment without an ID.".into()))?;
+    Ok(ClaimAttachmentUpsert::Created(id))
 }
 
 pub(crate) fn delete_attachment(

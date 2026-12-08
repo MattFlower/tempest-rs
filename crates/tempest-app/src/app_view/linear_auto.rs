@@ -2624,4 +2624,141 @@ mod tests {
             assert!(prompt.contains("> Keep local tools off."), "{prompt}");
         });
     }
+
+    #[gpui_kit::test]
+    fn auto_pickup_succeeds_via_claude_when_connector_does_not_support_attachments(
+        cx: &mut TestAppContext,
+    ) {
+        let (_scratch, view, cx) = app_on_repo(cx);
+        let upsert_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let upsert_calls_clone = upsert_calls.clone();
+        let runner = Arc::new(tempest_linear::claude::ScriptedClaudeRunner::new(move |inv| {
+            let issue_core = |id: &str,
+                              num: u32,
+                              title: &str,
+                              state_id: &str,
+                              state_name: &str,
+                              state_type: &str| {
+                serde_json::json!({
+                    "summary": {
+                        "id": format!("uuid-{id}"),
+                        "identifier": id,
+                        "number": num,
+                        "title": title,
+                        "url": format!("https://linear.app/acme/issue/{id}/ticket"),
+                        "updatedAt": "2026-12-08T12:00:00Z",
+                        "priority": 2,
+                        "state": { "id": state_id, "name": state_name, "type": state_type },
+                        "team": { "id": "team-1", "key": "TEM", "name": "Tempest" },
+                        "assigneeName": "Matt",
+                        "creatorName": "Matt",
+                        "labels": []
+                    },
+                    "description": format!("Body for {id}"),
+                    "branchName": format!("matt/{}-ticket", id.to_ascii_lowercase())
+                })
+            };
+            if inv.stdin.contains("Search Linear issues") {
+                Ok(tempest_linear::claude::ScriptedClaudeRunner::structured_ok(serde_json::json!({
+                    "ok": true,
+                    "error": null,
+                    "viewerName": "Matt",
+                    "issues": [
+                        issue_core("TEM-44", 44, "First ticket", "st-todo", "Todo", "unstarted")["summary"],
+                        issue_core("TEM-45", 45, "Second ticket", "st-todo", "Todo", "unstarted")["summary"]
+                    ],
+                    "nextCursor": null
+                })))
+            } else if inv.stdin.contains("Read-only lookup: fetch the Linear issue") {
+                let (id, num, title) = if inv.stdin.contains("TEM-45") {
+                    ("TEM-45", 45, "Second ticket")
+                } else {
+                    ("TEM-44", 44, "First ticket")
+                };
+                Ok(tempest_linear::claude::ScriptedClaudeRunner::structured_ok(serde_json::json!({
+                    "ok": true,
+                    "error": null,
+                    "found": true,
+                    "issue": issue_core(id, num, title, "st-todo", "Todo", "unstarted"),
+                    "teamStates": [
+                        { "id": "st-todo", "name": "Todo", "type": "unstarted", "position": null },
+                        { "id": "st-prog", "name": "In Progress", "type": "started", "position": null }
+                    ],
+                    "attachments": []
+                })))
+            } else if inv.stdin.contains("Create or replace a Linear attachment") {
+                upsert_calls_clone.fetch_add(1, Ordering::SeqCst);
+                Ok(tempest_linear::claude::ScriptedClaudeRunner::structured_ok(serde_json::json!({
+                    "ok": true,
+                    "error": null,
+                    "supported": false,
+                    "attachmentId": null
+                })))
+            } else if inv.stdin.contains("Update the Linear issue identified by `issueId`") {
+                let (id, num, title) = if inv.stdin.contains("TEM-45") {
+                    ("TEM-45", 45, "Second ticket")
+                } else {
+                    ("TEM-44", 44, "First ticket")
+                };
+                Ok(tempest_linear::claude::ScriptedClaudeRunner::structured_ok(serde_json::json!({
+                    "ok": true,
+                    "error": null,
+                    "issue": issue_core(id, num, title, "st-prog", "In Progress", "started")
+                })))
+            } else if inv.stdin.contains("Fetch the comments on the Linear issue") {
+                Ok(tempest_linear::claude::ScriptedClaudeRunner::structured_ok(serde_json::json!({
+                    "ok": true,
+                    "error": null,
+                    "comments": [],
+                    "truncated": false
+                })))
+            } else {
+                panic!("unexpected claude prompt: {}", inv.stdin);
+            }
+        }));
+
+        let store = MemoryStore::with(Saved {
+            credentials: Credentials::Claude { mcp_server: None },
+            account: None,
+        });
+        let auth = Auth::new(Arc::new(store), tempest_linear::Endpoints::at("http://127.0.0.1:9"));
+        let repo = view.read_with(cx, |app, cx| app.core.read(cx).repos[0].clone());
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, cx| {
+                core.linear = LinearIssueProvider::new(LinearClient::with_claude_runner(
+                    auth,
+                    runner.clone(),
+                ));
+                core.repo_settings.entry(repo.path.clone()).or_default().linear =
+                    Some(LinearRepoConfig {
+                        auto_pickup: Some(true),
+                        team_key: Some("TEM".into()),
+                        max_concurrent: Some(2),
+                        ..Default::default()
+                    });
+                core.trigger_linear_pickup_for_repo(&repo.path, false, cx);
+            });
+        });
+
+        eventually(cx, "TEM-44 and TEM-45 picked up without attachment support", |cx| {
+            view.read_with(cx, |app, cx| {
+                let core = app.core.read(cx);
+                let active = core.active_linear_identifiers(&repo.id);
+                !core.linear_auto.in_flight_repos.contains(&repo.path)
+                    && active.contains("TEM-44")
+                    && active.contains("TEM-45")
+            })
+        });
+
+        assert_eq!(
+            upsert_calls.load(Ordering::SeqCst),
+            1,
+            "second ticket should reuse cached unsupported-attachments capability"
+        );
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            let status = core.linear_auto.status.get(&repo.path).expect("repo status recorded");
+            assert_eq!(status.last_error, None);
+        });
+    }
 }

@@ -982,6 +982,24 @@ impl AppView {
                                 core.dismiss_pr_monitor_draft(draft_id, abandon, cx);
                             });
                         }
+                        PrReviewEvent::DetailLoaded(detail) => {
+                            let detail = (**detail).clone();
+                            this.core.update(cx, |core, cx| {
+                                core.on_pr_detail_observed(detail, cx);
+                            });
+                        }
+                        PrReviewEvent::PrMerged { owner, repo, number } => {
+                            let (owner, repo, number) = (owner.clone(), repo.clone(), *number);
+                            this.core.update(cx, |core, cx| {
+                                core.on_pr_merge_requested(&owner, &repo, number, cx);
+                            });
+                        }
+                        PrReviewEvent::MergeConflict { owner, repo, number } => {
+                            let (owner, repo, number) = (owner.clone(), repo.clone(), *number);
+                            this.core.update(cx, |core, cx| {
+                                core.on_pr_merge_conflict(&owner, &repo, number, cx);
+                            });
+                        }
                     }
                 })
                 .detach();

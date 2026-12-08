@@ -1,0 +1,3 @@
+### Fixed
+
+- **Auto-fix** and **PR Review** now detect pull request merge conflicts reliably after the target branch moves. Before, GitHub could leave a pull request's mergeability stuck as unknown after another pull request merged into the base branch, so **Auto-fix** never told the agent to resolve the conflict (and **PR Review** could keep showing **Checking merge…** until the pull request was opened on GitHub or a merge attempt failed). Tempest now triggers GitHub's mergeability check when merge status is unknown, re-checks promptly until GitHub finishes, re-checks other open pull requests in the same repository right after a pull request merges, and re-checks immediately if a merge attempt fails due to conflicts.

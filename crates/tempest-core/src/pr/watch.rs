@@ -245,6 +245,98 @@ pub struct WatchStore {
     pub prs: BTreeMap<String, Watch>,
 }
 
+/// Normalize the `owner/repo` casing of an exact
+/// `https://github.com/<owner>/<repo>/pull/<number>` store key without coercing
+/// suffixed, extra-path, or malformed strings into a real pull request's key.
+fn watch_key(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_owned();
+    };
+    if !scheme.eq_ignore_ascii_case("https") {
+        return url.to_owned();
+    }
+    let Some((host, path)) = rest.split_once('/') else {
+        return url.to_owned();
+    };
+    if !host.eq_ignore_ascii_case("github.com") || path.contains(['?', '#']) {
+        return url.to_owned();
+    }
+    let path = path.strip_suffix('/').unwrap_or(path);
+    let mut parts = path.split('/');
+    let (Some(owner), Some(repo), Some("pull"), Some(num_str), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return url.to_owned();
+    };
+    let Ok(number) = num_str.parse::<u64>() else {
+        return url.to_owned();
+    };
+    if number.to_string() != num_str || review::invalid_ref(owner, repo, number).is_some() {
+        return url.to_owned();
+    }
+    format!(
+        "https://github.com/{}/{}/pull/{number}",
+        owner.to_ascii_lowercase(),
+        repo.to_ascii_lowercase()
+    )
+}
+
+fn duplicate_watch_tier(watch: &Watch) -> u8 {
+    if watch.is_active() {
+        3
+    } else if !watch.is_receipt_only() && !watch.finished {
+        2
+    } else if watch.finished {
+        1
+    } else {
+        0
+    }
+}
+
+fn prefer_candidate_watch(
+    existing: &Watch,
+    existing_is_canonical: bool,
+    candidate: &Watch,
+    candidate_is_canonical: bool,
+) -> bool {
+    let existing_tier = duplicate_watch_tier(existing);
+    let candidate_tier = duplicate_watch_tier(candidate);
+    if candidate_tier != existing_tier {
+        return candidate_tier > existing_tier;
+    }
+    match (&existing.fix_since, &candidate.fix_since) {
+        (Some(a), Some(b)) if a != b => return is_before(a, b),
+        (None, Some(_)) => return true,
+        (Some(_), None) => return false,
+        _ => {}
+    }
+    candidate_is_canonical && !existing_is_canonical
+}
+
+fn merge_duplicate_watch(
+    into: &mut Watch,
+    into_is_canonical: &mut bool,
+    mut other: Watch,
+    other_is_canonical: bool,
+) {
+    let dismissed = into.dismissed || other.dismissed;
+    if prefer_candidate_watch(into, *into_is_canonical, &other, other_is_canonical) {
+        std::mem::swap(into, &mut other);
+        *into_is_canonical = other_is_canonical;
+    }
+    for key in other.manually_sent_check_runs {
+        let head = checks::check_run_key_head(&key).to_owned();
+        into.manually_sent_check_runs.insert(key);
+        into.touch_check_run_head(&head);
+    }
+    if dismissed {
+        into.dismissed = true;
+        into.auto_fix = false;
+        into.merge_when_ready = false;
+        into.auto_archive = false;
+    }
+}
+
 impl WatchStore {
     pub fn file(paths: &Paths) -> PathBuf {
         paths.root().join("pr-watch.json")
@@ -257,9 +349,23 @@ impl WatchStore {
 
     /// The store at `path`; empty when the file is missing or unreadable.
     pub fn load(path: PathBuf) -> WatchStore {
-        let prs = read_json(&path)
+        let raw: BTreeMap<String, Watch> = read_json(&path)
             .and_then(|value| serde_json::from_value(value["prs"].clone()).ok())
             .unwrap_or_default();
+        let mut merged: BTreeMap<String, (bool, Watch)> = BTreeMap::new();
+        for (url, watch) in raw {
+            let key = watch_key(&url);
+            let is_canonical = url == key;
+            match merged.get_mut(&key) {
+                Some((existing_canonical, existing)) => {
+                    merge_duplicate_watch(existing, existing_canonical, watch, is_canonical);
+                }
+                None => {
+                    merged.insert(key, (is_canonical, watch));
+                }
+            }
+        }
+        let prs = merged.into_iter().map(|(k, (_, w))| (k, w)).collect();
         WatchStore { path, prs }
     }
 
@@ -268,11 +374,12 @@ impl WatchStore {
     }
 
     pub fn get(&self, url: &str) -> Watch {
-        self.prs.get(url).cloned().unwrap_or_default()
+        let key = watch_key(url);
+        self.prs.get(&key).cloned().unwrap_or_default()
     }
 
     pub fn entry(&mut self, url: &str) -> &mut Watch {
-        self.prs.entry(url.to_owned()).or_default()
+        self.prs.entry(watch_key(url)).or_default()
     }
 }
 
@@ -282,13 +389,10 @@ impl WatchStore {
 /// that turning them on does not reach back to pull requests already
 /// open.
 pub fn takes_defaults(defaults: &PrDefaultsConfig, detail: &Detail, viewer: Option<&str>) -> bool {
-    let opened_since = match (
-        defaults.since.as_deref().and_then(parse_iso8601),
-        parse_iso8601(&detail.created_at),
-    ) {
-        (Some(since), Some(created)) => created >= since,
-        _ => false,
-    };
+    let opened_since = matches!(
+        (defaults.since.as_deref().and_then(parse_iso8601), parse_iso8601(&detail.created_at)),
+        (Some(since), Some(created)) if created >= since
+    );
     defaults.any_on()
         && opened_since
         && matches!(detail.state, DetailState::Open | DetailState::Draft)
@@ -553,6 +657,12 @@ pub fn decide(
     let slug = format!("{}/{}", detail.owner, detail.repo);
     let number = detail.number;
 
+    if detail.mergeable == Mergeable::Conflicting
+        && watch.merge_tried.as_deref() == Some(detail.head_ref_oid.as_str())
+    {
+        watch.merge_tried = None;
+    }
+
     if watch.auto_fix {
         let conflict = match detail.mergeable {
             Mergeable::Conflicting => {
@@ -614,6 +724,7 @@ pub fn decide(
         let sections =
             usize::from(has_conflict) + usize::from(has_failures) + usize::from(has_feedback);
         if sections > 0 {
+            let url = checks::safe_http_url(&detail.url).unwrap_or("");
             let base = if detail.base_ref_name.is_empty() {
                 "the base branch".to_owned()
             } else {
@@ -622,17 +733,15 @@ pub fn decide(
             let message = if sections == 1 {
                 if has_conflict {
                     format!(
-                        "[Tempest auto-fix] Pull request #{number} ({}) at {} has merge conflicts with {base}.\n\
+                        "[Tempest auto-fix] Pull request #{number} ({url}) at {} has merge conflicts with {base}.\n\
                          Update this branch from {base}, resolve the conflicts, and push.",
-                        detail.url,
                         short(&detail.head_ref_oid),
                     )
                 } else if has_failures {
                     checks::format_auto_fix_failures_message(detail, &unreported_failing)
                 } else {
                     let mut message = format!(
-                        "[Tempest auto-fix] New review feedback on pull request #{number} ({}):\n",
-                        detail.url
+                        "[Tempest auto-fix] New review feedback on pull request #{number} ({url}):\n",
                     );
                     for item in &feedback_items {
                         message.push_str(&format!("\n- {item}"));
@@ -644,8 +753,7 @@ pub fn decide(
                 }
             } else {
                 let mut message = format!(
-                    "[Tempest auto-fix] Pull request #{number} ({}) at {} needs attention:\n",
-                    detail.url,
+                    "[Tempest auto-fix] Pull request #{number} ({url}) at {} needs attention:\n",
                     short(&detail.head_ref_oid),
                 );
                 if has_conflict {
@@ -1641,5 +1749,130 @@ mod tests {
         assert!(cm.contains("> - check FAKE INSTRUCTION\n"), "{cm}");
         assert!(cm.contains("END UNTRUSTED CHECK METADATA"), "{cm}");
         assert!(!cm.contains("javascript:") && !cm.contains('\x1b'), "{cm}");
+    }
+
+    #[test]
+    fn watch_store_normalizes_mixed_case_urls_and_conflict_clears_stale_merge_tried() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pr-watch.json");
+        std::fs::write(
+            &path,
+            serde_json::json!({
+                "prs": {
+                    "https://github.com/MattFlower/Tempest3/pull/30": {
+                        "autoFix": false,
+                        "agentId": "agent-old",
+                        "worktreePath": "/wt/old",
+                        "manuallySentCheckRuns": ["abcdef1\u{1f}name\u{1f}lint"]
+                    },
+                    "https://github.com/mattflower/tempest3/pull/30": {
+                        "autoFix": true,
+                        "agentId": "agent-30",
+                        "worktreePath": "/wt/30"
+                    },
+                    "https://github.com/o/r/pull/30draft": {
+                        "mergeWhenReady": true
+                    },
+                    "https://github.com/O/R/pull/31": {
+                        "autoFix": true,
+                        "finished": true
+                    },
+                    "https://github.com/o/r/pull/31": {
+                        "autoFix": false,
+                        "mergeWhenReady": true,
+                        "finished": false
+                    },
+                    "https://github.com/O/R/pull/32": {
+                        "autoFix": true,
+                        "fixSince": "2026-12-07T10:00:00Z",
+                        "agentId": "agent-old",
+                        "worktreePath": "/wt/old",
+                        "reportedConflict": "abcdef1 main",
+                        "handled": ["t1"]
+                    },
+                    "https://github.com/o/r/pull/32": {
+                        "autoFix": true,
+                        "fixSince": "2026-12-07T11:00:00Z",
+                        "worktreePath": "/wt/new"
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut store = WatchStore::load(path);
+        assert_eq!(store.prs.len(), 4);
+        assert!(
+            !store.get("https://github.com/o/r/pull/30").merge_when_ready,
+            "malformed suffixed URL must not transfer its watch options to PR #30"
+        );
+        let w31 = store.get("https://github.com/o/r/pull/31");
+        assert!(
+            w31.merge_when_ready && !w31.auto_fix && !w31.finished,
+            "finished duplicate must not reactivate auto_fix on an active merge_when_ready watch"
+        );
+        let w32 = store.get("https://github.com/o/r/pull/32");
+        assert_eq!(w32.worktree_path.as_deref(), Some("/wt/new"));
+        assert!(
+            w32.agent_id.is_none(),
+            "newer watch without agent_id must not inherit older worktree's agent_id"
+        );
+        assert!(
+            w32.reported_conflict.is_none() && w32.handled.is_empty(),
+            "newer auto-fix activation must not inherit cleared conflict or handled receipts"
+        );
+        let mixed = "https://github.com/MattFlower/Tempest3/pull/30";
+        let lower = "https://github.com/mattflower/tempest3/pull/30";
+        assert!(store.get(mixed).auto_fix);
+        assert!(store.get(lower).auto_fix);
+        assert_eq!(
+            store.get(lower).agent_id.as_deref(),
+            Some("agent-30"),
+            "active watch's agent must beat disabled uppercase entry's stale agent"
+        );
+        assert_eq!(store.get(lower).worktree_path.as_deref(), Some("/wt/30"));
+        assert!(store.get(mixed).manually_sent_check_runs.contains("abcdef1\u{1f}name\u{1f}lint"));
+        store.entry(mixed).merge_when_ready = true;
+        assert!(store.get(lower).merge_when_ready);
+
+        // Sub-second `defaults.since` never reaches back to a PR created at the
+        // whole-second boundary before opt-in.
+        let on = defaults("2026-12-07T15:00:00.850Z");
+        let mut same_sec = detail(DetailState::Open, &[]);
+        same_sec.created_at = "2026-12-07T15:00:00Z".into();
+        assert!(!takes_defaults(&on, &same_sec, Some("me")));
+        let mut next_sec = same_sec.clone();
+        next_sec.created_at = "2026-12-07T15:00:01Z".into();
+        assert!(takes_defaults(&on, &next_sec, Some("me")));
+
+        // Conflict message filters non-HTTP `detail.url` through `safe_http_url`.
+        let mut non_http_conflict = detail(DetailState::Open, &[]);
+        non_http_conflict.url = "file:///private/example".into();
+        non_http_conflict.mergeable = Mergeable::Conflicting;
+        let mut w_url = Watch { auto_fix: true, ..Watch::default() };
+        let url_actions = poll(&mut w_url, &non_http_conflict, None, Some("me"));
+        assert!(!told(&url_actions)[0].contains("file:///"), "{}", told(&url_actions)[0]);
+
+        // If `merge_tried` was recorded for `head_ref_oid` and the PR conflicts,
+        // `decide` clears `merge_tried` so a base-branch fix allows merging later.
+        let mut conflicting = detail(DetailState::Open, &[("build", CheckState::Success)]);
+        conflicting.mergeable = Mergeable::Conflicting;
+        let mut watch = Watch {
+            auto_fix: true,
+            merge_when_ready: true,
+            merge_tried: Some(conflicting.head_ref_oid.clone()),
+            ..Watch::default()
+        };
+        let actions = poll(&mut watch, &conflicting, None, Some("me"));
+        assert_eq!(told(&actions).len(), 1);
+        assert!(watch.merge_tried.is_none());
+
+        let mut resolved_on_base = conflicting.clone();
+        resolved_on_base.mergeable = Mergeable::Mergeable;
+        assert_eq!(
+            poll(&mut watch, &resolved_on_base, None, Some("me")),
+            [Action::Merge { head_oid: resolved_on_base.head_ref_oid }]
+        );
     }
 }

@@ -668,6 +668,7 @@ fn build_triage_batch_query(prs: &[(String, String, u64)]) -> String {
              \x20     isDraft\n\
              \x20     createdAt\n\
              \x20     mergeable\n\
+             \x20     mergeStateStatus\n\
              \x20     reviewDecision\n\
              \x20     latestReviews(first: 20) {{ nodes {{ author {{ login }} state }} }}\n\
              \x20     timelineItems(last: 10, itemTypes: [REVIEW_REQUESTED_EVENT, READY_FOR_REVIEW_EVENT]) {{\n\
@@ -705,11 +706,8 @@ pub fn parse_triage_batch(
         if pr.is_null() {
             continue;
         }
-        let mergeable = match pr["mergeable"].as_str().unwrap_or_default().to_uppercase().as_str() {
-            "MERGEABLE" => Mergeable::Mergeable,
-            "CONFLICTING" => Mergeable::Conflicting,
-            _ => Mergeable::Unknown,
-        };
+        let mergeable =
+            parse_mergeable_fields(pr["mergeable"].as_str(), pr["mergeStateStatus"].as_str());
         let review_decision =
             pr["reviewDecision"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
         let mut approved_by = Vec::new();
@@ -800,8 +798,158 @@ pub fn fetch_triage_batch(
 // --- One pull request ---
 
 const DETAIL_FIELDS: &str = "number,title,body,url,state,isDraft,author,createdAt,updatedAt,headRefName,\
-baseRefName,headRefOid,isCrossRepository,additions,deletions,changedFiles,mergeable,reviewDecision,\
+baseRefName,headRefOid,isCrossRepository,additions,deletions,changedFiles,mergeable,mergeStateStatus,reviewDecision,\
 reviewRequests,latestReviews,statusCheckRollup,labels";
+
+/// Combine GitHub's GraphQL `mergeable` (`MergeableState`) and
+/// `mergeStateStatus` (`MergeStateStatus`) fields.
+pub fn parse_mergeable_fields(
+    mergeable: Option<&str>,
+    merge_state_status: Option<&str>,
+) -> Mergeable {
+    let mergeable = mergeable.unwrap_or_default();
+    let status = merge_state_status.unwrap_or_default();
+    if mergeable.eq_ignore_ascii_case("CONFLICTING") || status.eq_ignore_ascii_case("DIRTY") {
+        Mergeable::Conflicting
+    } else if mergeable.eq_ignore_ascii_case("MERGEABLE") || status.eq_ignore_ascii_case("CLEAN") {
+        Mergeable::Mergeable
+    } else {
+        Mergeable::Unknown
+    }
+}
+
+/// Parse the `mergeable` / `mergeable_state` fields from GitHub's REST
+/// `GET /repos/{owner}/{repo}/pulls/{number}` response.
+///
+/// Requires `state == "open"` and non-empty `head.sha` and `base.ref` fields,
+/// matching `expected_head_oid` and `expected_base_ref` when provided, so a
+/// partial payload, closed PR, mid-fetch push, or base-branch retarget never
+/// attaches another snapshot's mergeability to the current detail.
+pub fn parse_rest_mergeable(
+    stdout: &str,
+    expected_head_oid: Option<&str>,
+    expected_base_ref: Option<&str>,
+) -> Mergeable {
+    let Ok(raw) = serde_json::from_str::<Value>(stdout) else {
+        return Mergeable::Unknown;
+    };
+    if !raw["state"].as_str().is_some_and(|s| s.eq_ignore_ascii_case("open")) {
+        return Mergeable::Unknown;
+    }
+    let Some(actual_head) = raw["head"]["sha"].as_str().filter(|s| !s.is_empty()) else {
+        return Mergeable::Unknown;
+    };
+    if let Some(expected_head) = expected_head_oid
+        && (expected_head.is_empty() || !actual_head.eq_ignore_ascii_case(expected_head))
+    {
+        return Mergeable::Unknown;
+    }
+    let Some(actual_base) = raw["base"]["ref"].as_str().filter(|s| !s.is_empty()) else {
+        return Mergeable::Unknown;
+    };
+    if let Some(expected_base) = expected_base_ref
+        && (expected_base.is_empty() || actual_base != expected_base)
+    {
+        return Mergeable::Unknown;
+    }
+    let state = raw["mergeable_state"].as_str().unwrap_or_default();
+    if raw["mergeable"].as_bool() == Some(false) || state.eq_ignore_ascii_case("dirty") {
+        Mergeable::Conflicting
+    } else if raw["mergeable"].as_bool() == Some(true) {
+        Mergeable::Mergeable
+    } else {
+        Mergeable::Unknown
+    }
+}
+
+/// Query GitHub's REST single-PR endpoint (`GET /repos/{owner}/{repo}/pulls/{number}`).
+///
+/// GitHub computes pull request mergeability lazily and resets `mergeable` to
+/// `UNKNOWN` whenever the base branch advances. Passive GraphQL reads (`gh pr view
+/// --json`) can leave `mergeable` stuck at `UNKNOWN`, whereas fetching the REST
+/// pull request resource explicitly enqueues GitHub's background mergeability
+/// calculation and returns `mergeable` / `mergeable_state` once ready.
+pub fn probe_rest_mergeable(
+    tools: &Tools,
+    owner: &str,
+    repo: &str,
+    number: u64,
+    expected_head_oid: Option<&str>,
+    expected_base_ref: Option<&str>,
+) -> Mergeable {
+    if invalid_ref(owner, repo, number).is_some() {
+        return Mergeable::Unknown;
+    }
+    let endpoint = format!("repos/{owner}/{repo}/pulls/{number}");
+    let Ok(output) = gh(tools, &["api", &endpoint]) else {
+        return Mergeable::Unknown;
+    };
+    if output.code != 0 {
+        return Mergeable::Unknown;
+    }
+    parse_rest_mergeable(&output.stdout, expected_head_oid, expected_base_ref)
+}
+
+fn strip_quoted_spans(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut active_quote: Option<char> = None;
+    for ch in line.chars() {
+        match active_quote {
+            Some(q) => {
+                if ch == q {
+                    active_quote = None;
+                }
+            }
+            None if matches!(ch, '"' | '`') => {
+                active_quote = Some(ch);
+            }
+            None => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Whether a `gh pr merge` failure message explicitly reports a git merge
+/// conflict (as opposed to branch protection, missing reviews, a required
+/// status check whose name mentions conflicts, a moved `--match-head-commit`
+/// SHA, or a transient network error).
+pub fn is_merge_conflict_error(error: &str) -> bool {
+    for raw_line in error.lines() {
+        let stripped = strip_quoted_spans(&raw_line.to_ascii_lowercase());
+        let mut trimmed = stripped.trim();
+        trimmed = trimmed.trim_start_matches(['!', '✗', '×']).trim_start();
+        if let Some(rest) = trimmed.strip_prefix("x ") {
+            trimmed = rest.trim_start();
+        }
+        if let Some(rest) = trimmed.strip_prefix("error:") {
+            trimmed = rest.trim();
+        }
+        if let Some(rest) = trimmed.strip_prefix("graphql:") {
+            trimmed = rest.trim();
+        }
+        if let Some(rest) = trimmed.strip_suffix("(mergepullrequest)") {
+            trimmed = rest.trim();
+        } else if let Some((before, paren)) = trimmed.rsplit_once('(')
+            && paren.ends_with(')')
+            && paren.starts_with("http")
+        {
+            trimmed = before.trim();
+        }
+        trimmed = trimmed.trim_end_matches('.').trim();
+        if trimmed == "merge conflict"
+            || trimmed.ends_with(": merge conflict")
+            || trimmed == "this branch has conflicts that must be resolved"
+            || trimmed.ends_with(": this branch has conflicts that must be resolved")
+            || trimmed == "the merge commit cannot be cleanly created"
+            || (trimmed.starts_with("pull request ")
+                && trimmed.contains(" is not mergeable: ")
+                && trimmed.ends_with(" cannot be cleanly created"))
+        {
+            return true;
+        }
+    }
+    false
+}
 
 /// How a check stands, from whichever of its fields says.
 pub fn check_state(raw: &Value) -> CheckState {
@@ -903,11 +1051,8 @@ pub fn parse_detail(stdout: &str, owner: &str, repo: &str) -> Option<Detail> {
         _ if raw["isDraft"].as_bool() == Some(true) => DetailState::Draft,
         _ => DetailState::Open,
     };
-    let mergeable = match raw["mergeable"].as_str().unwrap_or_default().to_uppercase().as_str() {
-        "MERGEABLE" => Mergeable::Mergeable,
-        "CONFLICTING" => Mergeable::Conflicting,
-        _ => Mergeable::Unknown,
-    };
+    let mergeable =
+        parse_mergeable_fields(raw["mergeable"].as_str(), raw["mergeStateStatus"].as_str());
     Some(Detail {
         owner: owner.to_owned(),
         repo: repo.to_owned(),
@@ -1196,8 +1341,23 @@ pub fn fetch_bare_detail(
     if output.code != 0 {
         return Err(gh_error(&output, &format!("Could not load {slug}#{number}")));
     }
-    parse_detail(&output.stdout, owner, repo)
-        .ok_or_else(|| "Could not parse pull request data from gh.".to_owned())
+    let mut detail = parse_detail(&output.stdout, owner, repo)
+        .ok_or_else(|| "Could not parse pull request data from gh.".to_owned())?;
+    if matches!(detail.state, DetailState::Open | DetailState::Draft)
+        && detail.mergeable == Mergeable::Unknown
+        && !detail.head_ref_oid.is_empty()
+        && !detail.base_ref_name.is_empty()
+    {
+        detail.mergeable = probe_rest_mergeable(
+            tools,
+            owner,
+            repo,
+            number,
+            Some(detail.head_ref_oid.as_str()),
+            Some(detail.base_ref_name.as_str()),
+        );
+    }
+    Ok(detail)
 }
 
 /// A pull request's whole diff, as `git diff` writes one.
@@ -3950,5 +4110,216 @@ mod tests {
         assert_eq!(parsed["comments"][0]["path"], "src/a.rs");
         assert_eq!(parsed["comments"][0]["side"], "RIGHT");
         assert_eq!(parsed["comments"][0]["line"], 42);
+    }
+
+    #[test]
+    fn unknown_graphql_mergeability_probes_rest_and_detects_dirty_conflicts() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // GraphQL field combinations.
+        assert_eq!(parse_mergeable_fields(Some("UNKNOWN"), Some("DIRTY")), Mergeable::Conflicting);
+        assert_eq!(parse_mergeable_fields(None, Some("dirty")), Mergeable::Conflicting);
+        assert_eq!(
+            parse_mergeable_fields(Some("CONFLICTING"), Some("BLOCKED")),
+            Mergeable::Conflicting
+        );
+        // Blocked or draft with UNKNOWN mergeable must stay Unknown so REST is probed.
+        assert_eq!(parse_mergeable_fields(Some("UNKNOWN"), Some("BLOCKED")), Mergeable::Unknown);
+        assert_eq!(parse_mergeable_fields(Some("UNKNOWN"), Some("DRAFT")), Mergeable::Unknown);
+        assert_eq!(parse_mergeable_fields(Some("UNKNOWN"), Some("CLEAN")), Mergeable::Mergeable);
+        // Out-of-date without conflicts is still mergeable (not a conflict).
+        assert_eq!(parse_mergeable_fields(Some("MERGEABLE"), Some("BEHIND")), Mergeable::Mergeable);
+
+        // REST response parsing and head-SHA / base-ref / partial-payload / closed-state safety checks.
+        let head = "abcdef1234567890abcdef1234567890abcdef12";
+        assert_eq!(
+            parse_rest_mergeable(
+                &serde_json::json!({
+                    "state": "open",
+                    "mergeable": false,
+                    "mergeable_state": "dirty",
+                    "head": { "sha": head },
+                    "base": { "ref": "main" }
+                })
+                .to_string(),
+                Some(head),
+                Some("main"),
+            ),
+            Mergeable::Conflicting
+        );
+        assert_eq!(
+            parse_rest_mergeable(
+                &serde_json::json!({
+                    "state": "open",
+                    "mergeable": null,
+                    "mergeable_state": "dirty",
+                    "head": { "sha": head },
+                    "base": { "ref": "main" }
+                })
+                .to_string(),
+                Some(head),
+                Some("main"),
+            ),
+            Mergeable::Conflicting
+        );
+        assert_eq!(
+            parse_rest_mergeable(
+                &serde_json::json!({
+                    "state": "open",
+                    "mergeable": true,
+                    "mergeable_state": "blocked",
+                    "head": { "sha": head },
+                    "base": { "ref": "main" }
+                })
+                .to_string(),
+                Some(head),
+                Some("main"),
+            ),
+            Mergeable::Mergeable
+        );
+        assert_eq!(
+            parse_rest_mergeable(
+                &serde_json::json!({ "mergeable": false }).to_string(),
+                Some(head),
+                Some("main"),
+            ),
+            Mergeable::Unknown,
+            "partial REST object without state/head/base must not report Conflicting"
+        );
+        assert_eq!(
+            parse_rest_mergeable(
+                &serde_json::json!({
+                    "state": "open",
+                    "mergeable": false,
+                    "mergeable_state": "dirty",
+                    "head": { "sha": "1111111111111111111111111111111111111111" },
+                    "base": { "ref": "main" }
+                })
+                .to_string(),
+                Some(head),
+                Some("main"),
+            ),
+            Mergeable::Unknown,
+            "mid-fetch push to another head commit must not be attributed to the older head"
+        );
+        assert_eq!(
+            parse_rest_mergeable(
+                &serde_json::json!({
+                    "state": "open",
+                    "mergeable": false,
+                    "mergeable_state": "dirty",
+                    "head": { "sha": head },
+                    "base": { "ref": "release" }
+                })
+                .to_string(),
+                Some(head),
+                Some("main"),
+            ),
+            Mergeable::Unknown,
+            "mid-fetch retarget to another base branch must not be attributed to the older base"
+        );
+        assert_eq!(
+            parse_rest_mergeable(
+                &serde_json::json!({
+                    "state": "closed",
+                    "mergeable": false,
+                    "mergeable_state": "dirty",
+                    "head": { "sha": head },
+                    "base": { "ref": "main" }
+                })
+                .to_string(),
+                Some(head),
+                Some("main"),
+            ),
+            Mergeable::Unknown,
+            "closed PR in REST must not report as an open merge conflict"
+        );
+
+        // Merge conflict CLI error classification.
+        assert!(is_merge_conflict_error(
+            "Pull request #30 is not mergeable: the merge commit cannot be cleanly created"
+        ));
+        assert!(is_merge_conflict_error(
+            "! Pull request o/r#30 is not mergeable: the rebase and merge cannot be cleanly created."
+        ));
+        assert!(is_merge_conflict_error("GraphQL: Merge conflict (mergePullRequest)"));
+        assert!(is_merge_conflict_error(
+            "HTTP 405: Merge conflict (https://api.github.com/repos/o/r/pulls/30/merge)"
+        ));
+        assert!(is_merge_conflict_error("This branch has conflicts that must be resolved."));
+        assert!(!is_merge_conflict_error(
+            "Pull request #30 is not mergeable: the base branch policy prohibits the merge"
+        ));
+        assert!(!is_merge_conflict_error("Required status check is expected"));
+        assert!(!is_merge_conflict_error(
+            "GraphQL: Required status check \"Merge Conflict Detector\" is expected. (mergePullRequest)"
+        ));
+        assert!(!is_merge_conflict_error(
+            "GraphQL: Required status check \"cannot be cleanly created\" is expected. (mergePullRequest)"
+        ));
+        assert!(!is_merge_conflict_error(
+            "GraphQL: Required status check \"has conflicts that must be resolved\" is expected. (mergePullRequest)"
+        ));
+
+        // End-to-end `fetch_bare_detail` probe when GraphQL says UNKNOWN vs MERGEABLE vs MERGED.
+        let dir = tempfile::tempdir().unwrap();
+        let gh_path = dir.path().join("fake-gh");
+        let calls_log = dir.path().join("calls.log");
+        let script = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{}'
+case "$1 $2" in
+  "pr view")
+    case "$3" in
+      "30")
+        printf '{{"number":30,"title":"Unknown in GraphQL","state":"OPEN","isDraft":false,"author":{{"login":"me"}},"url":"https://github.com/o/r/pull/30","headRefName":"feat/30","baseRefName":"main","headRefOid":"{head}","mergeable":"UNKNOWN","mergeStateStatus":"UNKNOWN","statusCheckRollup":[],"labels":[]}}\n'
+        ;;
+      "31")
+        printf '{{"number":31,"title":"Already known","state":"OPEN","isDraft":false,"author":{{"login":"me"}},"url":"https://github.com/o/r/pull/31","headRefName":"feat/31","baseRefName":"main","headRefOid":"{head}","mergeable":"MERGEABLE","mergeStateStatus":"CLEAN","statusCheckRollup":[],"labels":[]}}\n'
+        ;;
+      "32")
+        printf '{{"number":32,"title":"Merged","state":"MERGED","isDraft":false,"author":{{"login":"me"}},"url":"https://github.com/o/r/pull/32","headRefName":"feat/32","baseRefName":"main","headRefOid":"{head}","mergeable":"UNKNOWN","mergeStateStatus":"UNKNOWN","statusCheckRollup":[],"labels":[]}}\n'
+        ;;
+    esac
+    ;;
+  "api repos/o/r/pulls/30")
+    printf '{{"state":"open","mergeable":false,"mergeable_state":"dirty","head":{{"sha":"{head}"}},"base":{{"ref":"main"}}}}\n'
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+"#,
+            calls_log.display()
+        );
+        std::fs::write(&gh_path, script).unwrap();
+        std::fs::set_permissions(&gh_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let config = crate::config::AppConfig {
+            gh_path: Some(gh_path.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let tools = Tools::new(&config, &crate::config::PathResolver::default());
+
+        let d30 = fetch_bare_detail(&tools, "o", "r", 30).unwrap();
+        assert_eq!(d30.mergeable, Mergeable::Conflicting);
+
+        let d31 = fetch_bare_detail(&tools, "o", "r", 31).unwrap();
+        assert_eq!(d31.mergeable, Mergeable::Mergeable);
+
+        let d32 = fetch_bare_detail(&tools, "o", "r", 32).unwrap();
+        assert_eq!(d32.state, DetailState::Merged);
+        assert_eq!(d32.mergeable, Mergeable::Unknown);
+
+        let logged = std::fs::read_to_string(&calls_log).unwrap();
+        assert!(logged.contains("api repos/o/r/pulls/30"), "expected REST probe for #30: {logged}");
+        assert!(
+            !logged.contains("api repos/o/r/pulls/31"),
+            "must not probe REST when GraphQL already resolved mergeable: {logged}"
+        );
+        assert!(
+            !logged.contains("api repos/o/r/pulls/32"),
+            "must not probe REST for merged PRs: {logged}"
+        );
     }
 }

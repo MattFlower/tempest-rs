@@ -142,7 +142,7 @@ pub fn parse_session(v: &Value) -> Option<CloudSession> {
     let environment_id = str_field(v, &["environment_id"])
         .or_else(|| v.get("environment").and_then(|e| str_field(e, &["id"])))
         .map(str::to_owned);
-    let (repo_url, branch) = v
+    let (repo_url, branch, mount_path) = v
         .get("resources")
         .and_then(Value::as_array)
         .and_then(|resources| {
@@ -155,10 +155,11 @@ pub fn parse_session(v: &Value) -> Option<CloudSession> {
                     .get("checkout")
                     .and_then(|c| str_field(c, &["name", "ref", "branch"]))
                     .map(str::to_owned);
-                Some((Some(url), br))
+                let mount = str_field(r, &["mount_path"]).map(str::to_owned);
+                Some((Some(url), br, mount))
             })
         })
-        .unwrap_or((None, None));
+        .unwrap_or((None, None, None));
     Some(CloudSession {
         id,
         source: SessionSource::ManagedAgent,
@@ -175,6 +176,7 @@ pub fn parse_session(v: &Value) -> Option<CloudSession> {
         environment_id,
         repo_url,
         branch,
+        mount_path,
         created_at: str_field(v, &["created_at"]).map(str::to_owned),
         updated_at: str_field(v, &["updated_at"]).map(str::to_owned),
         archived_at,

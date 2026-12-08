@@ -8,6 +8,7 @@
 //! All network and credential operations run off the main thread (CLAUDE.md
 //! rule 1).
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,7 +30,9 @@ use tempest_claude_cloud::{
     CreateManagedSessionRequest, ManagedAgentDef, ManagedRepoMount, SessionEvent, SessionEventKind,
     SessionSource, SessionStatus, pending_tool_approvals,
 };
+use tempest_core::file_links::{ChatLink, FileRef, linkify_markdown, parse_markdown_link};
 use tempest_ui::theme;
+use tempest_ui::widgets::interactive_chat_text;
 
 /// How often an actively followed Claude Code Cloud session refreshes events.
 const CLOUD_POLL_INTERVAL: Duration = Duration::from_secs(4);
@@ -42,10 +45,18 @@ pub struct WorktreeDefaults {
 }
 
 pub enum ClaudeCloudEvent {
-    /// Open `https://claude.ai/code/<id>` in a Tempest browser tab.
+    /// Open `https://claude.ai/code/<id>` or a clicked web link in a Tempest browser tab.
     OpenInBrowser(String),
-    /// Open `https://claude.ai/code/<id>` in the system default browser (⌘-click).
+    /// Open `https://claude.ai/code/<id>` or a clicked web link in the system default browser (⌘-click).
     OpenExternally(String),
+    /// Open a file link or file path clicked in a cloud session transcript.
+    OpenFile {
+        file: FileRef,
+        repo_url: Option<String>,
+        branch: Option<String>,
+        mount_path: Option<String>,
+        builtin_only: bool,
+    },
     /// Launch a local Claude tab running `claude --teleport <session_id>`.
     Teleport { session_id: String, title: String, repo_url: Option<String>, branch: Option<String> },
     /// Launch a local terminal running `ant beta:sessions connect <session_id>`.
@@ -119,7 +130,14 @@ pub struct ClaudeCloudView {
     /// (for example, restoring an initial prompt after Managed session creation
     /// succeeded but sending the prompt failed).
     pending_drafts: HashMap<(SessionSource, String), String>,
+    /// Remembered repository mount paths per session id (preserving custom
+    /// `mount_path` values entered during Managed Agents creation even if a
+    /// subsequent session-list response omits `resources[].mount_path`).
+    session_mounts: HashMap<String, String>,
     create_form: Option<CreateForm>,
+    /// Cached linkified Markdown per event index `(raw_text, linkified_markdown)`
+    /// so typing in the composer never re-parses unchanged transcript messages.
+    linkified_cache: RefCell<HashMap<usize, (String, SharedString)>>,
     sessions_scroll: ScrollHandle,
     events_scroll: ScrollHandle,
     form_scroll: ScrollHandle,
@@ -169,7 +187,9 @@ impl ClaudeCloudView {
             events_gen: 0,
             composers: HashMap::new(),
             pending_drafts: HashMap::new(),
+            session_mounts: HashMap::new(),
             create_form: None,
+            linkified_cache: RefCell::new(HashMap::new()),
             sessions_scroll: ScrollHandle::new(),
             events_scroll: ScrollHandle::new(),
             form_scroll: ScrollHandle::new(),
@@ -893,6 +913,8 @@ impl ClaudeCloudView {
         self.busy = true;
         self.error = None;
         let initial_prompt = req.prompt.clone();
+        let requested_mount =
+            req.repo.as_ref().map(|r| r.mount_path.trim().to_owned()).filter(|m| !m.is_empty());
         let client = self.client.clone();
         let allow_keychain = self.allow_keychain;
         cx.notify();
@@ -907,6 +929,9 @@ impl ClaudeCloudView {
                 match res {
                     Ok(created) => {
                         let id = created.session.id.clone();
+                        if let Some(ref mp) = requested_mount {
+                            this.session_mounts.insert(id.clone(), mp.clone());
+                        }
                         this.refresh_gen = this.refresh_gen.wrapping_add(1);
                         let widened_filter = this
                             .filter
@@ -1852,8 +1877,23 @@ impl ClaudeCloudView {
                 if self.loading_events { "Loading transcript…" } else { "No events yet." },
             ));
         } else {
+            let weak = cx.entity().downgrade();
+            let session_ctx = SessionFileContext {
+                repo_url: session.repo_url.clone(),
+                branch: session.branch.clone(),
+                mount_path: session
+                    .mount_path
+                    .clone()
+                    .or_else(|| self.session_mounts.get(&session.id).cloned()),
+            };
             for (idx, event) in self.events.iter().enumerate() {
-                timeline = timeline.child(render_event_card(idx, event));
+                timeline = timeline.child(render_event_card(
+                    idx,
+                    event,
+                    &self.linkified_cache,
+                    weak.clone(),
+                    session_ctx.clone(),
+                ));
             }
         }
 
@@ -2121,7 +2161,47 @@ fn field_row(label: &'static str, control: AnyElement) -> AnyElement {
         .into_any_element()
 }
 
-fn render_event_card(idx: usize, event: &SessionEvent) -> AnyElement {
+#[derive(Clone)]
+struct SessionFileContext {
+    repo_url: Option<String>,
+    branch: Option<String>,
+    mount_path: Option<String>,
+}
+
+fn emit_cloud_chat_link(
+    view: &gpui_kit::WeakEntity<ClaudeCloudView>,
+    link: ChatLink,
+    ctx_info: SessionFileContext,
+    modifiers: gpui_kit::Modifiers,
+    cx: &mut gpui_kit::App,
+) {
+    let _ = view.update(cx, |_, cx| match link {
+        ChatLink::Web(url) => {
+            if tempest_ui::keys::command_held(&modifiers) {
+                cx.emit(ClaudeCloudEvent::OpenExternally(url));
+            } else {
+                cx.emit(ClaudeCloudEvent::OpenInBrowser(url));
+            }
+        }
+        ChatLink::File(file) => {
+            cx.emit(ClaudeCloudEvent::OpenFile {
+                file,
+                repo_url: ctx_info.repo_url,
+                branch: ctx_info.branch,
+                mount_path: ctx_info.mount_path,
+                builtin_only: modifiers.alt,
+            });
+        }
+    });
+}
+
+fn render_event_card(
+    idx: usize,
+    event: &SessionEvent,
+    linkified_cache: &RefCell<HashMap<usize, (String, SharedString)>>,
+    view: gpui_kit::WeakEntity<ClaudeCloudView>,
+    session_ctx: SessionFileContext,
+) -> AnyElement {
     let (label, accent, bg) = match event.kind {
         SessionEventKind::UserMessage => {
             ("You".to_owned(), theme::blue(), theme::blue().opacity(0.08))
@@ -2145,6 +2225,44 @@ fn render_event_card(idx: usize, event: &SessionEvent) -> AnyElement {
             theme::overlay(),
             theme::base(),
         ),
+    };
+
+    let body: AnyElement = if event.kind == SessionEventKind::AgentMessage {
+        let linked = {
+            let mut cache = linkified_cache.borrow_mut();
+            if let Some((raw, md)) = cache.get(&idx)
+                && raw == &event.text
+            {
+                md.clone()
+            } else {
+                if cache.len() >= 256 {
+                    cache.clear();
+                }
+                let md = SharedString::from(linkify_markdown(&event.text));
+                cache.insert(idx, (event.text.clone(), md.clone()));
+                md
+            }
+        };
+        gpui_kit::component::text::TextView::markdown(
+            SharedString::from(format!("cloud-event-md-{idx}")),
+            linked,
+        )
+        .selectable(true)
+        .on_link_click(move |url, click, _, cx| {
+            if let Some(link) = parse_markdown_link(url.as_ref()) {
+                emit_cloud_chat_link(&view, link, session_ctx.clone(), click.modifiers(), cx);
+            }
+        })
+        .into_any_element()
+    } else {
+        interactive_chat_text(
+            SharedString::from(format!("cloud-event-txt-{idx}")),
+            event.text.clone(),
+            Vec::new(),
+            move |link, modifiers, _, cx| {
+                emit_cloud_chat_link(&view, link, session_ctx.clone(), modifiers, cx);
+            },
+        )
     };
 
     div()
@@ -2173,6 +2291,6 @@ fn render_event_card(idx: usize, event: &SessionEvent) -> AnyElement {
                     row.child(div().text_size(px(10.)).text_color(theme::overlay()).child(ts))
                 }),
         )
-        .child(div().text_size(px(12.)).text_color(theme::text()).child(event.text.clone()))
+        .child(div().text_size(px(12.)).text_color(theme::text()).child(body))
         .into_any_element()
 }

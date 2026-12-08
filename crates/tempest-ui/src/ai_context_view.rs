@@ -30,6 +30,7 @@ use crate::diff_render::plain_unified_row;
 use crate::history_view::{ago, readable};
 use crate::theme;
 use crate::widgets::button;
+use tempest_core::file_links::{ChatLink, linkify_markdown, parse_markdown_link};
 
 /// Every agent's past sessions. Reading them blocks, so [`History::aggregator`]
 /// is only ever called on a background executor.
@@ -520,6 +521,7 @@ fn item_row<V: 'static>(
     markdown_states: &MarkdownStates,
     view: &WeakEntity<V>,
     get: fn(&mut V) -> &mut AiContext,
+    on_link: fn(&mut V, ChatLink, gpui_kit::Modifiers, &mut Context<V>),
     cx: &mut App,
 ) -> AnyElement {
     match item {
@@ -543,11 +545,23 @@ fn item_row<V: 'static>(
                 }
                 states
                     .entry(index)
-                    .or_insert_with(|| cx.new(|cx| TextViewState::markdown(text.as_ref(), cx)))
+                    .or_insert_with(|| {
+                        let linked = linkify_markdown(text.as_ref());
+                        cx.new(|cx| TextViewState::markdown(&linked, cx))
+                    })
                     .clone()
             };
+            let link_view = view.clone();
             let body = TextView::new(&md_state)
                 .selectable(true)
+                .on_link_click(move |url, event, _, cx| {
+                    if let Some(link) = parse_markdown_link(url.as_ref()) {
+                        let mods = event.modifiers();
+                        let _ = link_view.update(cx, |view, cx| {
+                            on_link(view, link, mods, cx);
+                        });
+                    }
+                })
                 .when(clamped, |md| md.max_lines(FOLDED_LINES));
             let view = view.clone();
             div()
@@ -673,6 +687,7 @@ pub fn render<V: 'static>(
     state: &AiContext,
     cx: &mut Context<V>,
     get: fn(&mut V) -> &mut AiContext,
+    on_link: fn(&mut V, ChatLink, gpui_kit::Modifiers, &mut Context<V>),
 ) -> Option<AnyElement> {
     let loaded = state.loaded.as_ref()?;
     let count = loaded.item_of_change.len();
@@ -730,6 +745,7 @@ pub fn render<V: 'static>(
             &markdown_states,
             &view,
             get,
+            on_link,
             cx,
         )
     })
@@ -755,10 +771,11 @@ pub fn column<V: 'static>(
     cx: &mut Context<V>,
     get: fn(&mut V) -> &mut AiContext,
     resized: fn(&mut V, f32, &mut Context<V>),
+    on_link: fn(&mut V, ChatLink, gpui_kit::Modifiers, &mut Context<V>),
 ) -> gpui_kit::Div {
     let column = div().relative().flex_1().min_h_0().h_full().flex().flex_col().overflow_hidden();
     let diff = div().flex_1().min_h_0().overflow_hidden().child(diff);
-    let Some(panel) = render(state, cx, get) else {
+    let Some(panel) = render(state, cx, get, on_link) else {
         return column.child(diff);
     };
     let edge = div()
@@ -1060,7 +1077,12 @@ pub mod tests {
                 _: &mut gpui_kit::Window,
                 cx: &mut Context<Self>,
             ) -> impl IntoElement {
-                div().w(px(600.)).h(px(400.)).children(render(&self.ai, cx, |host| &mut host.ai))
+                div().w(px(600.)).h(px(400.)).children(render(
+                    &self.ai,
+                    cx,
+                    |host| &mut host.ai,
+                    |_, _, _, _| {},
+                ))
             }
         }
 

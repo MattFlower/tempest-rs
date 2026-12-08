@@ -1504,6 +1504,12 @@ pub struct HostAgentInjection {
     /// Antigravity: private `--add-dir` directory containing `.agents/hooks.json`
     /// and `.agents/mcp_config.json`.
     pub antigravity_add_dir: Option<String>,
+    /// Antigravity: path to a private `0600` `--settings` file on the host
+    /// combining `trustedWorkspaces` and Tempest MCP `permissions.allow`
+    /// (preserving any existing remote `permissions` without transferring
+    /// remote settings off the host or putting rules in `argv`). Falls back to
+    /// inline [`antigravity_remote_trust_settings`] when `None`.
+    pub antigravity_settings: Option<String>,
     /// Pi: path to `pi-tempest-extension.ts` on the host.
     pub pi_extension: Option<String>,
 }
@@ -1610,10 +1616,14 @@ pub fn host_agent_command(spec: &HostAgentSpec<'_>) -> Option<Vec<String>> {
             {
                 arguments.extend(["--add-dir".to_owned(), dir.clone()]);
             }
-            if !antigravity_args_override_settings(spec.configured)
-                && let Some(settings) = spec.folder.and_then(antigravity_remote_trust_settings)
-            {
-                arguments.extend(["--settings".to_owned(), settings]);
+            if !antigravity_args_override_settings(spec.configured) {
+                let settings = spec
+                    .injection
+                    .and_then(|inj| inj.antigravity_settings.clone())
+                    .or_else(|| spec.folder.and_then(antigravity_remote_trust_settings));
+                if let Some(settings) = settings {
+                    arguments.extend(["--settings".to_owned(), settings]);
+                }
             }
             arguments.extend(spec.configured.iter().cloned());
             if let Some(model) = spec.model {
@@ -1744,6 +1754,121 @@ if ! (
   exit 1
 fi
 printf '%s\n' "$chosen"
+"#;
+
+/// Python 3 script run on an SSH host to build Antigravity's private `0600`
+/// `--settings` file entirely on the host. Reads only `permissions` from
+/// `$HOME/.gemini/antigravity-cli/settings.json` (if present), adds Tempest's
+/// MCP allow rule, prunes stale `agy-settings-*.json` snapshots older than 5
+/// minutes, writes the caller-specified `agy-settings-<uuid>.json` (`0600`)
+/// inside `runtime_dir`, and prints only that exact path so unrelated remote
+/// settings never leave the host and permission rules never appear in `argv`.
+pub const REMOTE_AGY_SETTINGS_PY: &str = r#"import json, os, secrets, stat, sys, time
+user_path, runtime_dir, target_name, folder, rule = sys.argv[1:6]
+if (
+    not target_name.startswith("agy-settings-")
+    or not target_name.endswith(".json")
+    or "/" in target_name
+    or "\\" in target_name
+    or ".." in target_name
+):
+    sys.exit(1)
+max_bytes = 256 * 1024
+max_age_secs = 300
+perms = {}
+try:
+    fd = os.open(user_path, os.O_RDONLY | os.O_NONBLOCK)
+except FileNotFoundError:
+    fd = None
+except OSError:
+    sys.exit(1)
+if fd is not None:
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            sys.exit(1)
+        chunks = []
+        total = 0
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                sys.exit(1)
+            chunks.append(chunk)
+        raw = b"".join(chunks).decode("utf-8").lstrip("\ufeff")
+    except Exception:
+        sys.exit(1)
+    finally:
+        os.close(fd)
+    def reject_constant(_):
+        raise ValueError("non-finite JSON constant")
+    try:
+        root = json.loads(raw, parse_constant=reject_constant)
+    except Exception:
+        sys.exit(1)
+    if not isinstance(root, dict):
+        sys.exit(1)
+    existing = root.get("permissions")
+    if existing is None:
+        perms = {}
+    elif isinstance(existing, dict):
+        perms = dict(existing)
+    else:
+        sys.exit(1)
+allow = perms.get("allow")
+if allow is None:
+    perms["allow"] = [rule]
+elif isinstance(allow, list) and all(isinstance(item, str) for item in allow):
+    if rule not in allow:
+        allow = list(allow)
+        allow.append(rule)
+    perms["allow"] = allow
+else:
+    sys.exit(1)
+out = {"permissions": perms}
+if folder:
+    out["trustedWorkspaces"] = [folder]
+try:
+    text = json.dumps(out, indent=2, allow_nan=False)
+except (TypeError, ValueError):
+    sys.exit(1)
+os.makedirs(runtime_dir, mode=0o700, exist_ok=True)
+os.chmod(runtime_dir, 0o700)
+now = time.time()
+try:
+    for name in os.listdir(runtime_dir):
+        is_snapshot = name.startswith("agy-settings-") and name.endswith(".json")
+        is_staging = name.startswith(".agy-settings-") and name.endswith(".tmp")
+        if not (is_snapshot or is_staging):
+            continue
+        candidate = os.path.join(runtime_dir, name)
+        try:
+            st = os.lstat(candidate)
+            if stat.S_ISREG(st.st_mode) and (now - st.st_mtime) >= max_age_secs:
+                os.unlink(candidate)
+        except OSError:
+            pass
+except OSError:
+    pass
+target = os.path.join(runtime_dir, target_name)
+tmp = os.path.join(runtime_dir, f".{target_name}.{secrets.token_hex(8)}.tmp")
+fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+try:
+    os.fchmod(fd, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, target)
+except Exception:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    sys.exit(1)
+sys.stdout.write(target + "\n")
 "#;
 
 /// POSIX `/bin/sh` script (`$1` = dir) that prints its canonical physical path
@@ -2657,6 +2782,9 @@ mod tests {
             codex_hooks_toml: Some("{Stop=[]}".into()),
             codex_mcp_toml: Some("{command=\"t\"}".into()),
             antigravity_add_dir: Some("/tmp/tempest-agy/abc".into()),
+            antigravity_settings: Some(
+                "/home/me/.local/share/tempest/runtime/agy-settings-0123456789ab.json".into(),
+            ),
             pi_extension: Some("/home/me/.local/share/tempest/runtime/pi.ts".into()),
         };
         let claude = host_agent_command(&HostAgentSpec {
@@ -2716,6 +2844,7 @@ mod tests {
         .unwrap();
         assert!(agy[2].contains("--conversation"));
         assert!(agy[2].contains("--add-dir"));
+        assert!(agy[2].contains("agy-settings-0123456789ab.json"));
 
         let pi = host_agent_command(&HostAgentSpec {
             kind: "pi",
@@ -2727,6 +2856,102 @@ mod tests {
         .unwrap();
         assert!(pi[2].contains("-e"));
         assert!(pi[2].contains("--session"));
+    }
+
+    #[test]
+    fn remote_agy_settings_script_rejects_non_finite_json_and_prunes_stale_snapshots() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = dir.path().join("runtime");
+        std::fs::create_dir_all(&runtime).unwrap();
+
+        // Non-finite JSON number (`1e400` -> Python `inf`) must fail instead of
+        // emitting invalid JSON containing `Infinity`.
+        let inf_user = dir.path().join("inf-settings.json");
+        std::fs::write(&inf_user, r#"{"permissions":{"deny":["command(deploy)"],"limit":1e400}}"#)
+            .unwrap();
+        let bad_target = "agy-settings-00000000000000000000000000000001.json";
+        let out = std::process::Command::new("python3")
+            .args([
+                "-c",
+                REMOTE_AGY_SETTINGS_PY,
+                inf_user.to_str().unwrap(),
+                runtime.to_str().unwrap(),
+                bad_target,
+                "/home/me/app",
+                "mcp(tempest/*)",
+            ])
+            .output()
+            .expect("run python3");
+        assert!(!out.status.success(), "1e400 must be rejected rather than writing Infinity");
+        assert!(!runtime.join(bad_target).exists());
+
+        // Non-string entries in `permissions.allow` must be rejected too.
+        let bad_allow_user = dir.path().join("bad-allow.json");
+        std::fs::write(&bad_allow_user, r#"{"permissions":{"allow":[false]}}"#).unwrap();
+        let out = std::process::Command::new("python3")
+            .args([
+                "-c",
+                REMOTE_AGY_SETTINGS_PY,
+                bad_allow_user.to_str().unwrap(),
+                runtime.to_str().unwrap(),
+                bad_target,
+                "/home/me/app",
+                "mcp(tempest/*)",
+            ])
+            .output()
+            .expect("run python3");
+        assert!(!out.status.success(), "non-string permissions.allow entries must be rejected");
+        assert!(!runtime.join(bad_target).exists());
+
+        // Stale snapshot and interrupted staging file (> 5 min old) are pruned while a fresh launch writes a 0600 file.
+        let stale = runtime.join("agy-settings-00000000000000000000000000000000.json");
+        let stale_tmp =
+            runtime.join(".agy-settings-00000000000000000000000000000000.json.abcdef01.tmp");
+        std::fs::write(&stale, "{}").unwrap();
+        std::fs::write(&stale_tmp, "{}").unwrap();
+        let old_times = [
+            libc::timespec { tv_sec: 1_000_000, tv_nsec: 0 },
+            libc::timespec { tv_sec: 1_000_000, tv_nsec: 0 },
+        ];
+        for path in [&stale, &stale_tmp] {
+            let path_c = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+            assert_eq!(
+                unsafe { libc::utimensat(libc::AT_FDCWD, path_c.as_ptr(), old_times.as_ptr(), 0) },
+                0
+            );
+        }
+        let good_user = dir.path().join("good-settings.json");
+        std::fs::write(
+            &good_user,
+            r#"{"permissions":{"allow":["command(git)"],"deny":["command(rm -rf)"]},"secret":"keep-on-host"}"#,
+        )
+        .unwrap();
+        let good_target = "agy-settings-00000000000000000000000000000002.json";
+        let out = std::process::Command::new("python3")
+            .args([
+                "-c",
+                REMOTE_AGY_SETTINGS_PY,
+                good_user.to_str().unwrap(),
+                runtime.to_str().unwrap(),
+                good_target,
+                "/home/me/app",
+                "mcp(tempest/*)",
+            ])
+            .output()
+            .expect("run python3");
+        assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
+        let printed = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        assert_eq!(printed, runtime.join(good_target).to_string_lossy());
+        assert!(!stale.exists(), "stale agy-settings snapshot should be pruned");
+        assert!(!stale_tmp.exists(), "interrupted agy-settings staging file should be pruned");
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(runtime.join(good_target)).unwrap()).unwrap();
+        assert_eq!(
+            parsed["permissions"]["allow"],
+            serde_json::json!(["command(git)", "mcp(tempest/*)"])
+        );
+        assert_eq!(parsed["permissions"]["deny"], serde_json::json!(["command(rm -rf)"]));
+        assert!(parsed.get("secret").is_none());
     }
 
     #[test]

@@ -962,6 +962,15 @@ impl AppCore {
                 TerminalViewEvent::OpenUrl { url, in_pane: true } => {
                     this.open_terminal_url_in_tab(&worktree, None, url, cx);
                 }
+                TerminalViewEvent::OpenFile { file, builtin_only } => {
+                    this.open_terminal_file_in_tab(
+                        &worktree,
+                        None,
+                        file.clone(),
+                        *builtin_only,
+                        cx,
+                    );
+                }
                 _ => {}
             }
         })

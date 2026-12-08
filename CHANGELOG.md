@@ -13,6 +13,13 @@ here. `PORTING.md` has the full account of what was carried over and how.
 
 Unreleased entries live as individual files in [`changelog.d/`](changelog.d/) so parallel pull requests do not conflict. They are folded into this file when cutting a release.
 
+## [0.42.0] - 2026-12-08
+
+### Added
+
+- **Rendered HTML preview in PR Review.** HTML files (`.html` and `.htm`) in PR Review's Changes tab now offer a Rendered button (shortcut `R`), alongside Markdown files. Modified HTML files can be viewed as After, Before, or Side by Side, while added and deleted files render their available version directly in a sandboxed preview with scripts and external network requests blocked.
+- **Connect Tempest to Linear through Claude Code in JSON mode.** Under **Settings → Linear → Claude connector**, click **Use Claude** to fetch and update Linear data through Claude Code's configured Linear connector or MCP server when you cannot sign in to Linear directly or create a personal API key (with an optional MCP server name field if your connector uses a custom name). Once connected, **New Worktree → From Linear**, `tempest worktree create --from-issue`, automatic ticket pickup, **Repository Settings… → Linear** team and status pickers, and moving issues to **In Progress** / **Done** all work through Claude in JSON mode, with local file and shell tools disabled and session persistence turned off so background queries never clutter **Chat History**.
+
 ## [0.41.0] - 2026-12-08
 
 ### Added

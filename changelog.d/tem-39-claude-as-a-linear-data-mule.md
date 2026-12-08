@@ -1,3 +1,0 @@
-### Added
-
-- **Connect Tempest to Linear through Claude Code in JSON mode.** Under **Settings → Linear → Claude connector**, click **Use Claude** to fetch and update Linear data through Claude Code's configured Linear connector or MCP server when you cannot sign in to Linear directly or create a personal API key (with an optional MCP server name field if your connector uses a custom name). Once connected, **New Worktree → From Linear**, `tempest worktree create --from-issue`, automatic ticket pickup, **Repository Settings… → Linear** team and status pickers, and moving issues to **In Progress** / **Done** all work through Claude in JSON mode, with local file and shell tools disabled and session persistence turned off so background queries never clutter **Chat History**.

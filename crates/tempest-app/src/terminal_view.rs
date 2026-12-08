@@ -10,7 +10,9 @@ use tempest_core::file_links::{ChatLink, FileRef, classify_osc8, classify_termin
 use crate::theme;
 use futures::StreamExt;
 use futures::channel::mpsc::UnboundedReceiver;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{
+    Copy as InputCopy, Input, InputEvent, InputState, Paste as InputPaste,
+};
 use gpui_kit::{
     App, Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler, EventEmitter,
     FocusHandle, Font, FontStyle, FontWeight, Hsla, IntoElement, KeyDownEvent, Modifiers,
@@ -28,7 +30,7 @@ use tempest_term::{
 };
 use tempest_ui::keys::{TerminalCommand, terminal_command_label};
 
-actions!(terminal, [SendTab, SendBackTab, SendControlQ]);
+actions!(terminal, [SendTab, SendBackTab, SendControlQ, SendControlC]);
 
 /// The key context of a terminal, for the keys it binds over the window's.
 pub const KEY_CONTEXT: &str = "Terminal";
@@ -41,10 +43,12 @@ pub fn key_bindings() -> Vec<KeyBinding> {
     vec![
         KeyBinding::new("tab", SendTab, context),
         KeyBinding::new("shift-tab", SendBackTab, context),
-        // Off macOS, Ctrl+Q quits the window's way; in a terminal it is the
-        // program's (Emacs's quoted insert, flow control).
+        // Off macOS, Ctrl+Q quits the window's way and Root binds Ctrl+C to
+        // Copy; in a terminal both belong to the program (flow control / SIGINT).
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-q", SendControlQ, context),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-c", SendControlC, context),
     ]
 }
 
@@ -671,6 +675,53 @@ impl TerminalView {
         cx.notify();
     }
 
+    /// Ctrl+C to the program on non-macOS platforms, where `Root` binds
+    /// `ctrl-c` to `Copy`. Only for the terminal itself, as with Tab and Ctrl+Q.
+    fn send_control_c(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.focus.is_focused(window) || !self.composing.borrow().is_empty() {
+            cx.propagate();
+            return;
+        }
+        self.terminal.clear_selection();
+        let key = Key {
+            key: "c",
+            text: Some("c"),
+            mods: Mods { control: true, alt: false, shift: false, platform: false },
+        };
+        if answers_a_prompt("\x03") {
+            cx.emit(TerminalViewEvent::PromptAnswered);
+        }
+        self.terminal.send_key(key);
+        cx.notify();
+    }
+
+    /// Copy the terminal's selection when `Edit → Copy` (or ⌘C) is dispatched.
+    fn copy_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.focus.is_focused(window) {
+            cx.propagate();
+            return;
+        }
+        if let Some(text) = self.terminal.selection_text() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        } else {
+            cx.propagate();
+        }
+    }
+
+    /// Paste clipboard text into the terminal when `Edit → Paste` is dispatched.
+    fn paste_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.focus.is_focused(window) {
+            cx.propagate();
+            return;
+        }
+        if self.exit_code.is_some() {
+            return;
+        }
+        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            self.terminal.paste(&text);
+        }
+    }
+
     // --- Mouse ---
 
     /// The cell under a window position, clamped to the grid.
@@ -1110,6 +1161,13 @@ impl Render for TerminalView {
             )
             .on_action(
                 cx.listener(|this, _: &SendControlQ, window, cx| this.send_control_q(window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &SendControlC, window, cx| this.send_control_c(window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &InputCopy, window, cx| this.copy_action(window, cx)))
+            .on_action(
+                cx.listener(|this, _: &InputPaste, window, cx| this.paste_action(window, cx)),
             )
             .on_key_down(cx.listener(Self::key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
@@ -1830,5 +1888,72 @@ mod tests {
                 )))
             );
         });
+    }
+
+    #[gpui_kit::test]
+    fn edit_menu_copy_and_paste_actions_work_in_terminal_and_search_bar(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (terminal, view, cx, _windows) = cat_terminal(cx);
+        cx.simulate_input("hello world");
+        cx.simulate_keystrokes("enter");
+        wait_for(&terminal, cx, "world");
+
+        // Select "world" via search, close search to return focus to the terminal
+        // while keeping the terminal selection, then dispatch Edit → Copy.
+        cx.simulate_keystrokes("cmd-f");
+        cx.simulate_input("world");
+        cx.run_until_parked();
+        assert_eq!(terminal.selection_text().as_deref(), Some("world"));
+
+        // While the search bar input has focus, Edit → Paste pastes into the
+        // search bar rather than the terminal PTY.
+        cx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("!".into())));
+        cx.dispatch_action(InputPaste);
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            let query = view.search.as_ref().expect("search bar open").read(cx).value();
+            assert_eq!(query.as_ref(), "world!");
+        });
+
+        // Return focus to the terminal, select "world" directly on the terminal.
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(terminal.search_with("world", true, tempest_term::SearchOptions::default()));
+        assert_eq!(terminal.selection_text().as_deref(), Some("world"));
+
+        // Edit → Copy copies the terminal's selection to the clipboard.
+        cx.dispatch_action(InputCopy);
+        cx.run_until_parked();
+        let copied = cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()));
+        assert_eq!(copied.as_deref(), Some("world"));
+
+        // Edit → Paste pastes the clipboard into the focused terminal PTY.
+        cx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("from-menu".into())));
+        cx.dispatch_action(InputPaste);
+        cx.simulate_keystrokes("enter");
+        wait_for(&terminal, cx, "from-menu");
+    }
+
+    #[gpui_kit::test]
+    fn send_control_c_action_emits_prompt_answered_and_sends_interrupt(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (terminal, view, cx, _windows) =
+            terminal_running("stty -isig; printf 'ready\\n'; cat -v", cx);
+        wait_for(&terminal, cx, "ready");
+        let answered = Rc::new(StdCell::new(false));
+        let flag = answered.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&view, move |_, event: &TerminalViewEvent, _| {
+                if matches!(event, TerminalViewEvent::PromptAnswered) {
+                    flag.set(true);
+                }
+            })
+            .detach();
+        });
+
+        cx.dispatch_action(SendControlC);
+        cx.simulate_keystrokes("enter");
+        wait_for(&terminal, cx, "^C");
+        assert!(answered.get(), "SendControlC should emit PromptAnswered");
     }
 }

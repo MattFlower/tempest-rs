@@ -810,20 +810,21 @@ impl AppCore {
                                 (open.owner_repo.clone(), numbers)
                             });
                             for (wt, head_before) in heads {
-                                let branch_prs = match open.prs.get(&head_before).cloned() {
-                                    Some(prs) => prs,
-                                    None if open.truncated => {
-                                        match detail::open_branch_prs_for_head(
-                                            &tools,
-                                            &open.owner_repo,
-                                            &head_before,
-                                            &repo_path,
-                                        ) {
-                                            Ok(prs) => prs,
-                                            Err(_) => continue,
-                                        }
+                                let branch_prs = if open.truncated {
+                                    match detail::open_branch_prs_for_head(
+                                        &tools,
+                                        &open.owner_repo,
+                                        &head_before,
+                                        &repo_path,
+                                    ) {
+                                        Ok(prs) => prs,
+                                        Err(_) => match open.prs.get(&head_before).cloned() {
+                                            Some(prs) => prs,
+                                            None => continue,
+                                        },
                                     }
-                                    None => Vec::new(),
+                                } else {
+                                    open.prs.get(&head_before).cloned().unwrap_or_default()
                                 };
                                 scanned.push(DiscoveredBranchWorktree {
                                     worktree_path: wt,
@@ -903,18 +904,21 @@ impl AppCore {
                             let Some(open) = open.as_ref() else {
                                 continue;
                             };
-                            let branch_prs = match open.prs.get(&head_before).cloned() {
-                                Some(prs) => prs,
-                                None if open.truncated => match detail::open_branch_prs_for_head(
+                            let branch_prs = if open.truncated {
+                                match detail::open_branch_prs_for_head(
                                     &tools,
                                     &open.owner_repo,
                                     &head_before,
                                     &gh_cwd_here(),
                                 ) {
                                     Ok(prs) => prs,
-                                    Err(_) => continue,
-                                },
-                                None => Vec::new(),
+                                    Err(_) => match open.prs.get(&head_before).cloned() {
+                                        Some(prs) => prs,
+                                        None => continue,
+                                    },
+                                }
+                            } else {
+                                open.prs.get(&head_before).cloned().unwrap_or_default()
                             };
                             scanned.push(ScannedHostWorktree {
                                 wt_path,
@@ -1638,6 +1642,7 @@ impl AppCore {
                 .chain(self.hosted.values().map(|h| h.worktree.as_str()))
                 .chain(self.panel_prs.keys().map(String::as_str))
                 .chain(self.discovered_pr_states.keys().map(String::as_str))
+                .chain(self.discovered_branch_prs.keys().map(String::as_str))
                 .find(|path| !path.is_empty() && matches(path))
             {
                 return Some(found.to_owned());
@@ -1652,6 +1657,9 @@ impl AppCore {
         // 1. Authoritative: the worktree whose branch / remembered PR owns `url`.
         if let Some(found) = find_worktree(&|path| {
             self.worktree_pr_state(path).is_some_and(|known| pr_key(&known.pr_url) == key)
+                || self.discovered_branch_prs.get(path).is_some_and(|discovered| {
+                    discovered.prs.iter().any(|pr| pr_key(&pr.url) == key)
+                })
         }) {
             return Some(found);
         }
@@ -3625,6 +3633,37 @@ esac
         assert!(!open[0].is_draft);
         assert_eq!(open[1].number, 202);
         assert!(open[1].is_draft);
+
+        // F9: Secondary discovered PR (#202) resolves authoritatively to `bg_worktree`
+        // even when another worktree has the same branch name in `sidebar_info`.
+        let secondary_detail = review::parse_detail(
+            &serde_json::json!({
+                "number": 202,
+                "title": "To release",
+                "state": "OPEN",
+                "isDraft": true,
+                "url": "https://github.com/acme/demo/pull/202",
+                "headRefName": "feat/multi",
+                "baseRefName": "release",
+                "isCrossRepository": false,
+            })
+            .to_string(),
+            "acme",
+            "demo",
+        )
+        .unwrap();
+        core.update(cx, |core, _| {
+            core.sidebar_info.entry(scratch.worktree.clone()).or_default().bookmark_name =
+                Some("feat/multi".into());
+            assert_eq!(
+                core.pr_worktree_path_for_detail(
+                    "https://github.com/acme/demo/pull/202",
+                    Some(&secondary_detail),
+                )
+                .as_deref(),
+                Some(bg_worktree.as_str())
+            );
+        });
 
         // Once GitHub no longer returns open PRs for the branch, the next scan clears them.
         std::fs::write(&state_file, "[]").unwrap();

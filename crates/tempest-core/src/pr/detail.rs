@@ -230,7 +230,7 @@ pub struct OpenBranchPrs {
     pub owner_repo: String,
     /// `true` when GitHub returned a full page of [`OPEN_BRANCH_PR_LIMIT`] PRs
     /// (before filtering cross-repository fork PRs), meaning older open PRs may
-    /// exist outside the page and unmatched branches should use
+    /// exist outside the page and checked-out branches should use
     /// [`open_branch_prs_for_head`].
     pub truncated: bool,
 }
@@ -335,6 +335,9 @@ pub fn parse_open_branch_prs(listed: &str) -> HashMap<String, Vec<BranchPr>> {
         let Some(branch) = raw["headRefName"].as_str().filter(|branch| !branch.is_empty()) else {
             continue;
         };
+        if !raw["state"].as_str().is_some_and(|state| state.eq_ignore_ascii_case("OPEN")) {
+            continue;
+        }
         let detail = transform(raw, CommentCounts::default());
         if !matches!(detail.state, PrState::Open | PrState::Draft) {
             continue;
@@ -577,6 +580,8 @@ JSON
             {"number": 21, "url": "https://github.com/o/r/pull/21", "title": "Duplicate", "state": "OPEN", "isDraft": false,
              "headRefName": "feature", "isCrossRepository": false},
             {"number": 19, "url": "https://github.com/o/r/pull/19", "title": "Closed one", "state": "CLOSED", "isDraft": false,
+             "headRefName": "feature", "isCrossRepository": false},
+            {"number": 16, "url": "https://github.com/o/r/pull/16", "title": "Lowercase closed", "state": "closed", "isDraft": false,
              "headRefName": "feature", "isCrossRepository": false},
             {"number": 18, "url": "https://github.com/o/r/pull/18", "title": "Fork one", "state": "OPEN", "isDraft": false,
              "headRefName": "feature", "isCrossRepository": true},

@@ -1710,8 +1710,10 @@ fn is_plausible_plain_file_path(
         if segs.iter().all(|s| s.bytes().all(|b| b.is_ascii_digit())) {
             return false;
         }
-        // Reject domain/IP paths without scheme (`github.com/o/r`, `127.0.0.1/8`).
-        if looks_like_host_or_ip(segs[0]) {
+        // Reject domain/IP paths without scheme (`github.com/o/r`, `127.0.0.1/8`),
+        // while keeping bundle/project folders (`MyApp.xcodeproj/...`, `MyApp.app/...`,
+        // `myapp.app/Contents/...`).
+        if looks_like_host_or_ip(segs[0], segs.get(1).copied()) {
             return false;
         }
         // Reject GitHub `owner/repo#12` issue references.
@@ -1800,7 +1802,7 @@ fn is_unix_root_prefix(first_seg: &str) -> bool {
     )
 }
 
-fn looks_like_host_or_ip(first_seg: &str) -> bool {
+fn looks_like_host_or_ip(first_seg: &str, second_seg: Option<&str>) -> bool {
     if first_seg.contains(':') {
         return true;
     }
@@ -1810,20 +1812,94 @@ fn looks_like_host_or_ip(first_seg: &str) -> bool {
     {
         return true;
     }
-    if first_seg.starts_with('.') {
+    if first_seg.starts_with('.') || first_seg.starts_with('-') || first_seg.ends_with('-') {
         return false;
     }
-    // `github.com`, `linear.app`, `docs.rs`, `gotempest.net`, `crates.io`:
-    // directory names in source repos do not end in `.tld` (`.d` like
-    // `changelog.d` has length 1, so `tld.len() >= 2` preserves `changelog.d/`!).
-    if let Some((before, tld)) = first_seg.rsplit_once('.')
-        && !before.is_empty()
-        && tld.len() >= 2
-        && tld.chars().all(|c| c.is_ascii_alphabetic())
+    // DNS hostnames in unschemed URLs (`github.com/o/r`, `linear.app/...`,
+    // `docs.rs/...`, `gotempest.net/...`) consist of lowercase ASCII DNS labels
+    // ending in a real web TLD. Mixed-case bundle names (`MyApp.app/...`,
+    // `MyApp.xcodeproj/...`), macOS `.app/Contents/...` bundles, and project
+    // directory suffixes (`.xcodeproj`, `.xcworkspace`, `.xcassets`, `.lproj`,
+    // `.framework`, `.bundle`, `.d`, etc.) are preserved as file paths.
+    if !first_seg
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'.'))
     {
-        return true;
+        return false;
     }
-    false
+    let Some((before, tld)) = first_seg.rsplit_once('.') else {
+        return false;
+    };
+    if before.is_empty() || before.ends_with('.') {
+        return false;
+    }
+    if tld == "app" && second_seg == Some("Contents") {
+        return false;
+    }
+    is_common_web_tld(tld)
+}
+
+fn is_common_web_tld(tld: &str) -> bool {
+    matches!(
+        tld,
+        "com"
+            | "org"
+            | "net"
+            | "edu"
+            | "gov"
+            | "mil"
+            | "int"
+            | "io"
+            | "ai"
+            | "dev"
+            | "app"
+            | "rs"
+            | "sh"
+            | "co"
+            | "me"
+            | "tv"
+            | "uk"
+            | "de"
+            | "fr"
+            | "jp"
+            | "ca"
+            | "au"
+            | "us"
+            | "ch"
+            | "nl"
+            | "se"
+            | "no"
+            | "fi"
+            | "es"
+            | "it"
+            | "br"
+            | "in"
+            | "cn"
+            | "kr"
+            | "tw"
+            | "hk"
+            | "sg"
+            | "nz"
+            | "xyz"
+            | "tech"
+            | "cloud"
+            | "codes"
+            | "tools"
+            | "page"
+            | "site"
+            | "online"
+            | "gg"
+            | "so"
+            | "to"
+            | "fm"
+            | "ly"
+            | "be"
+            | "at"
+            | "cz"
+            | "pl"
+            | "pt"
+            | "ie"
+    )
 }
 
 fn looks_like_bare_domain_or_ip(token: &str) -> bool {
@@ -1851,12 +1927,12 @@ fn has_plausible_multi_segment_extension(filename: &str) -> bool {
     };
     !stem.is_empty()
         && !ext.is_empty()
-        && ext.len() <= 12
+        && ext.len() <= 20
         && ext.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
         && ext.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
-fn has_known_file_extension(filename: &str, allow_single_letter: bool) -> bool {
+fn has_known_file_extension(filename: &str, strict_context: bool) -> bool {
     let name = filename.rsplit('/').next().unwrap_or(filename);
     let Some((stem, raw_ext)) = name.rsplit_once('.') else {
         return false;
@@ -1865,7 +1941,26 @@ fn has_known_file_extension(filename: &str, allow_single_letter: bool) -> bool {
         return false;
     }
     let ext = raw_ext.to_ascii_lowercase();
-    if allow_single_letter && matches!(ext.as_str(), "c" | "h" | "m" | "r" | "s") {
+    if matches!(ext.as_str(), "c" | "h" | "m" | "r" | "s") {
+        if strict_context {
+            return true;
+        }
+        // In bare prose (without backticks, `/` directory prefix, or `:line`),
+        // require a >=2-character stem so abbreviations (`a.m.`, `p.m.`, `U.S.`,
+        // `B.C.`) and 1-letter struct fields (`c.r`, `r.h`) stay plain, and skip
+        // common geometry/color member accesses (`rect.h`, `size.h`, `color.r`).
+        if stem.chars().count() < 2 {
+            return false;
+        }
+        if ext == "h" && matches!(stem, "rect" | "size" | "bounds" | "dim" | "dims") {
+            return false;
+        }
+        if ext == "r"
+            && raw_ext == "r"
+            && matches!(stem, "color" | "colour" | "rgb" | "rgba" | "hsl" | "hsla")
+        {
+            return false;
+        }
         return true;
     }
     matches!(
@@ -2353,6 +2448,7 @@ mod tests {
             "Code self.terminal, this.menu, cx.notify(), std::fs::File, color.r, rect.h, self.ts, this.event.ts.",
             "Issue owner/repo#12 under the MIT license; please notice that e.g. i.e. etc.",
             "Redirect > /dev/null 2>&1",
+            "Schedule at 10 a.m. or 3 p.m. in the U.S. (500 B.C.).",
         ];
         for sample in falses {
             let found = find_text_links(sample);
@@ -2618,6 +2714,33 @@ let x = \"PLAN.md\";
         assert_eq!(
             resolve_local_file(&FileRef::new("only_after_limit.rs", None), &big_roots, false),
             ResolvedFile::Found(late_unique.to_string_lossy().into_owned())
+        );
+
+        // 7. Dotted project/bundle directories and bare C/ObjC/Assembly/R filenames in prose.
+        let bundle_and_c = find_text_links(
+            "Updated main.c, config.h, AppDelegate.m, boot.S, plot.R, MyApp.xcodeproj/project.pbxproj, app.xcodeproj/project.pbxproj, MyApp.xcworkspace/contents.xcworkspacedata, MyApp.app/Contents/Info.plist, and myapp.app/Contents/Info.plist.",
+        );
+        let paths: Vec<String> = bundle_and_c
+            .into_iter()
+            .filter_map(|(_, l)| match l {
+                ChatLink::File(f) => Some(f.path),
+                ChatLink::Web(_) => None,
+            })
+            .collect();
+        assert_eq!(
+            paths,
+            vec![
+                "main.c",
+                "config.h",
+                "AppDelegate.m",
+                "boot.S",
+                "plot.R",
+                "MyApp.xcodeproj/project.pbxproj",
+                "app.xcodeproj/project.pbxproj",
+                "MyApp.xcworkspace/contents.xcworkspacedata",
+                "MyApp.app/Contents/Info.plist",
+                "myapp.app/Contents/Info.plist",
+            ]
         );
     }
 }

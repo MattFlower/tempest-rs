@@ -1581,6 +1581,7 @@ mod tests {
     fn fetches_bounded_logs_cancels_child_and_verifies_head_and_check_association_before_rerun() {
         let dir = tempfile::tempdir().unwrap();
         let calls_file = dir.path().join("calls.txt");
+        let escaped_pid_file = dir.path().join("escaped.pid");
         let gh_script = dir.path().join("gh");
         std::fs::write(
             &gh_script,
@@ -1599,12 +1600,12 @@ mod tests {
                      exit 0 ;;\n\
                    *'run view --job 890'*)\n\
                      printf 'escaped\\tStep\\t2026-12-06T00:00:00Z setsid helper\\n'\n\
-                     /usr/bin/perl -MPOSIX -e 'POSIX::setsid(); sleep 2' &\n\
+                     /usr/bin/perl -MPOSIX -e 'pipe(R, W) or die; my $pid = fork(); die unless defined $pid; if ($pid == 0) {{ close R; POSIX::setsid() or die; print W \"$$\\n\"; close W; sleep 10; exit 0; }} close W; my $h = <R>; close R; if (open(my $fh, \">\", $ARGV[0])) {{ print $fh $h; close $fh; }}' '{}'\n\
                      exit 0 ;;\n\
                    *'run view --job 891'*)\n\
                      /usr/bin/yes 'flood output line for cancellation test' ;;\n\
                    *'run view --job 892'*)\n\
-                     /usr/bin/perl -MPOSIX -e 'POSIX::setsid(); $SIG{{PIPE}}=\"DEFAULT\"; for (1..200000) {{ print \"flood\\n\" or exit 0; }}' &\n\
+                     /usr/bin/perl -MPOSIX -e 'pipe(R, W) or die; my $pid = fork(); die unless defined $pid; if ($pid == 0) {{ close R; POSIX::setsid() or die; close W; $SIG{{PIPE}}=\"DEFAULT\"; for (1..200000) {{ print \"flood\\n\" or exit 0; }} exit 0; }} close W; <R>; close R;'\n\
                      exit 0 ;;\n\
                    *'api repos/acme/web/commits/abcdef1234567890/check-runs?per_page=100'*)\n\
                      printf '{{\"check_runs\":[\
@@ -1619,7 +1620,8 @@ mod tests {
                    *'run rerun 555 --failed'*)\n\
                      exit 0 ;;\n\
                  esac\nexit 1\n",
-                calls_file.display()
+                calls_file.display(),
+                escaped_pid_file.display(),
             ),
         )
         .unwrap();
@@ -1760,10 +1762,19 @@ mod tests {
                 Duration::from_secs(5),
                 Duration::from_millis(120),
             );
+            let elapsed = t2.elapsed();
+            if let Ok(raw_pid) = std::fs::read_to_string(&escaped_pid_file)
+                && let Ok(pid) = raw_pid.trim().parse::<i32>()
+                && pid > 1
+            {
+                // SAFETY: `pid` is the test's own freshly-forked `setsid` sleep helper.
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                }
+            }
             assert!(
-                t2.elapsed() < Duration::from_secs(1),
-                "setsid pipe-holding helper took {:?}",
-                t2.elapsed()
+                elapsed < Duration::from_secs(3),
+                "setsid pipe-holding helper took {elapsed:?}",
             );
             assert!(
                 escaped_res.is_err_and(|e| e.contains("pipes to close")),

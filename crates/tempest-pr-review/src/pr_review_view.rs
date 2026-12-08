@@ -2310,11 +2310,41 @@ impl PrReviewView {
             if self.selected_html_file().is_some() { "rendered_html" } else { "rendered_markdown" };
         self.record_diff_option(option, if self.rendered_preview { "on" } else { "off" }, cx);
         if self.rendered_preview {
+            if self.is_selected_rendered_now() {
+                self.diff_search_open = false;
+                self.diff_search_matches.clear();
+            }
             self.ensure_rendered_preview(cx);
         } else {
             self.clear_html_surfaces();
         }
         cx.notify();
+    }
+
+    pub(super) fn is_file_rendered_at(&self, file_index: usize) -> bool {
+        let Some(Ok(shown)) = &self.diff else {
+            return false;
+        };
+        let Some(file) = shown.files.get(file_index) else {
+            return false;
+        };
+        (markdown_diff_view::offers_rendered(&file.path, file.binary) && !file.rows.is_empty())
+            || Self::html_file_offered(file)
+    }
+
+    fn is_selected_rendered_now(&self) -> bool {
+        self.rendered_preview
+            && (self.selected_markdown_file().is_some() || self.selected_html_file().is_some())
+    }
+
+    fn html_file_offered(file: &DiffFile) -> bool {
+        use tempest_core::vcs::git_changes::ChangeType;
+        html_preview_view::offers_rendered(&file.path, file.binary)
+            && (!file.rows.is_empty()
+                || !matches!(
+                    file.status,
+                    ChangeType::Added | ChangeType::Deleted | ChangeType::Untracked
+                ))
     }
 
     /// The file shown, when it is Markdown that can be read rendered.
@@ -2341,8 +2371,7 @@ impl PrReviewView {
         }
         let selected = shown.selected.min(shown.files.len() - 1);
         let file = &shown.files[selected];
-        (html_preview_view::offers_rendered(&file.path, file.binary) && !file.rows.is_empty())
-            .then(|| (selected, file.clone()))
+        Self::html_file_offered(file).then(|| (selected, file.clone()))
     }
 
     fn ensure_rendered_preview(&mut self, cx: &mut Context<Self>) {
@@ -2491,9 +2520,9 @@ impl PrReviewView {
                 .spawn(async move {
                     use tempest_core::html_preview::MAX_HTML_PREVIEW_BYTES;
                     use tempest_core::vcs::git_changes::ChangeType;
-                    let rows = match file.status {
+                    match file.status {
                         ChangeType::Added | ChangeType::Deleted | ChangeType::Untracked => {
-                            file.rows.clone()
+                            HtmlDiffSides::from_rows(file.status, &file.rows)
                         }
                         _ => {
                             let text = match cached_full_text {
@@ -2521,10 +2550,13 @@ impl PrReviewView {
                                     "HTML file is too large to render (over 5 MB).".to_owned()
                                 );
                             }
-                            signals::expand_diff_with_full_context(&file, &text)
+                            if file.rows.is_empty() {
+                                return HtmlDiffSides::from_unchanged(&text);
+                            }
+                            let rows = signals::expand_diff_with_full_context(&file, &text);
+                            HtmlDiffSides::from_rows(file.status, &rows)
                         }
-                    };
-                    HtmlDiffSides::from_rows(file.status, &rows)
+                    }
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -2542,7 +2574,7 @@ impl PrReviewView {
         cx.notify();
     }
 
-    fn clear_html_surfaces(&mut self) {
+    pub(super) fn clear_html_surfaces(&mut self) {
         self.html_surface_after = None;
         self.html_surface_before = None;
     }
@@ -2636,6 +2668,8 @@ impl PrReviewView {
                     "Side by Side",
                     HtmlPreviewMode::SideBySide,
                 ));
+        } else if sides.unchanged {
+            bar = bar.child(div().text_color(theme::subtext()).child("Unchanged content"));
         } else if sides.after.is_some() {
             bar = bar.child(div().text_color(theme::green()).child("Added file"));
         } else if sides.before.is_some() {
@@ -3031,6 +3065,10 @@ impl PrReviewView {
         line: Option<usize>,
         cx: &mut Context<Self>,
     ) {
+        if line.is_some() && self.rendered_preview && self.is_file_rendered_at(file_index) {
+            self.rendered_preview = false;
+            self.clear_html_surfaces();
+        }
         self.pending_scroll_line = line.map(|l| (file_index, l, None));
         let already_selected =
             matches!(&self.diff, Some(Ok(s)) if !self.showing_orphaned && s.selected == file_index);
@@ -3050,6 +3088,10 @@ impl PrReviewView {
         };
         if shown.selected != target_file || self.active_prepared(target_file).is_none() {
             return;
+        }
+        if self.is_selected_rendered_now() {
+            self.rendered_preview = false;
+            self.clear_html_surfaces();
         }
         self.ensure_thread_cache();
         let item = match side {
@@ -3360,7 +3402,13 @@ impl PrReviewView {
             self.focus_check_log_search(window, cx);
             return;
         }
-        if command && !mods.shift && !mods.alt && key == "f" && self.page == Page::Changes {
+        if command
+            && !mods.shift
+            && !mods.alt
+            && key == "f"
+            && self.page == Page::Changes
+            && !self.is_selected_rendered_now()
+        {
             self.diff_search_open = true;
             self.diff_search.update(cx, |input, cx| input.focus(window, cx));
             cx.notify();
@@ -3472,7 +3520,7 @@ impl PrReviewView {
                 self.list_collapsed = !self.list_collapsed;
                 cx.notify();
             }
-            "/" => {
+            "/" if !self.is_selected_rendered_now() => {
                 self.diff_search_open = true;
                 self.diff_search.update(cx, |input, cx| input.focus(window, cx));
                 cx.notify();
@@ -3693,6 +3741,10 @@ impl PrReviewView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.is_selected_rendered_now() {
+            self.rendered_preview = false;
+            self.clear_html_surfaces();
+        }
         let same = self.composer.as_ref() == Some(&target);
         if same {
             if self.inline_comment.read(cx).value().trim().is_empty() {
@@ -5648,8 +5700,7 @@ impl PrReviewView {
         };
         let markdown_offered =
             markdown_diff_view::offers_rendered(&file.path, file.binary) && !file.rows.is_empty();
-        let html_offered =
-            html_preview_view::offers_rendered(&file.path, file.binary) && !file.rows.is_empty();
+        let html_offered = Self::html_file_offered(file);
         let rendered_markdown_now = self.rendered_preview && markdown_offered;
         let rendered_html_now = self.rendered_preview && html_offered;
         let rendered_now = rendered_markdown_now || rendered_html_now;
@@ -5849,7 +5900,7 @@ impl PrReviewView {
                 .into_any_element()
         };
 
-        let search_bar = self.diff_search_open.then(|| {
+        let search_bar = (self.diff_search_open && !rendered_now).then(|| {
             let count = if self.diff_search.read(cx).value().is_empty() {
                 String::new()
             } else if self.diff_search_matches.is_empty() {
@@ -6133,25 +6184,27 @@ impl PrReviewView {
                                     },
                                 )),
                             ))
-                            .child(
-                                chrome::tool_button(
-                                    "review-find-in-diff",
-                                    IconName::Search,
-                                    None,
-                                    tempest_core::keystroke::shortcut_label("Find in this file (⌘F)"),
-                                )
-                                .selected(self.diff_search_open)
-                                .on_click(cx.listener(
-                                    |this, _, window, cx| {
+                            .when(!rendered_now, |row| {
+                                row.child(
+                                    chrome::tool_button(
+                                        "review-find-in-diff",
+                                        IconName::Search,
+                                        None,
+                                        tempest_core::keystroke::shortcut_label(
+                                            "Find in this file (⌘F)",
+                                        ),
+                                    )
+                                    .selected(self.diff_search_open)
+                                    .on_click(cx.listener(|this, _, window, cx| {
                                         this.diff_search_open = !this.diff_search_open;
                                         if this.diff_search_open {
                                             this.diff_search
                                                 .update(cx, |input, cx| input.focus(window, cx));
                                         }
                                         cx.notify();
-                                    },
-                                )),
-                            )
+                                    })),
+                                )
+                            })
                             .when(has_worktree, |row| {
                                 row.child(
                                     chrome::tool_button(
@@ -8186,9 +8239,9 @@ mod tests {
                 .as_ref()
                 .and_then(|s| s.loaded_html())
                 .expect("after html loaded");
-            assert!(
-                loaded.starts_with("<!DOCTYPE html>\n<meta http-equiv=\"Content-Security-Policy\"")
-            );
+            assert!(loaded.starts_with(
+                "<!DOCTYPE html>\n<html>\n<meta http-equiv=\"Content-Security-Policy\""
+            ));
             assert!(loaded.contains("<h1>Welcome</h1>"));
             assert!(view.html_surface_before.is_none());
         });
@@ -8579,6 +8632,189 @@ mod tests {
             assert!(view.html_diffs.get(&0).unwrap().is_ok(), "retry after failure must succeed");
         });
         assert!(cx.debug_bounds("html-preview-pane-after").is_some());
+    }
+
+    #[gpui_kit::test]
+    fn pure_renamed_html_renders_and_line_jumps_search_and_composers_leave_rendered(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::Modifiers;
+        use tempest_core::config::PathResolver;
+        use tempest_core::vcs::Tool;
+
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let git_bin = which_git();
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new(&git_bin)
+                .args(args)
+                .current_dir(dir.path())
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .expect("git runs");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        run_git(&["init", "-b", "main"]);
+        std::fs::write(
+            dir.path().join("old.html"),
+            "<!DOCTYPE html><html><head data-theme=\"dark\"><style>p{color:green}</style></head><body><p>Moved</p></body></html>\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("edit.html"), "<!DOCTYPE html>\n<p>Before</p>\n").unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "base"]);
+        run_git(&["mv", "old.html", "new.html"]);
+        std::fs::write(dir.path().join("edit.html"), "<!DOCTYPE html>\n<p>After</p>\n").unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "rename and edit"]);
+        let head_oid = run_git(&["rev-parse", "HEAD"]);
+        let patch = run_git(&["diff", "-M", "HEAD~1", "HEAD"]);
+
+        let resolver = PathResolver::default();
+        let tools = Tools {
+            git: Tool::new("git", Some(git_bin), resolver.clone()),
+            jj: Tool::new("jj", Some("/nonexistent/jj".into()), resolver.clone()),
+            gh: Tool::new("gh", Some("/nonexistent/gh".into()), resolver),
+        };
+        let repo_path = dir.path().to_string_lossy().into_owned();
+        let local_repo = LocalRepo {
+            id: "r1".into(),
+            name: "r".into(),
+            path: repo_path,
+            vcs: tempest_core::types::VcsType::Git,
+            worktrees: Vec::new(),
+        };
+        let (view, cx) =
+            cx.add_window_view(|window, cx| PrReviewView::new(tools, vec![local_repo], window, cx));
+        cx.run_until_parked();
+
+        let files: Vec<Arc<DiffFile>> =
+            parse_unified_diff_raw(&patch).into_iter().map(Arc::new).collect();
+        let rename_ix =
+            files.iter().position(|f| f.path == "new.html").expect("renamed html file present");
+        let edit_ix =
+            files.iter().position(|f| f.path == "edit.html").expect("edited html file present");
+        assert!(files[rename_ix].rows.is_empty(), "pure rename has no hunk rows");
+
+        let prepared = files
+            .iter()
+            .map(|file| {
+                Some(
+                    prepare_patch_diff(
+                        &file.path,
+                        file.old_path.as_deref(),
+                        &file.rows,
+                        theme::is_light(),
+                    )
+                    .into(),
+                )
+            })
+            .collect();
+        view.update(cx, |view, cx| {
+            view.selected = Some(("o".into(), "r".into(), 4));
+            view.detail = Some(Ok(Detail {
+                owner: "o".into(),
+                repo: "r".into(),
+                number: 4,
+                title: "Rename HTML".into(),
+                body: String::new(),
+                url: "https://github.com/o/r/pull/4".into(),
+                state: DetailState::Open,
+                author: "alice".into(),
+                created_at: String::new(),
+                updated_at: String::new(),
+                head_ref_name: "rename-html".into(),
+                base_ref_name: "main".into(),
+                head_ref_oid: head_oid.clone(),
+                is_cross_repository: false,
+                additions: 1,
+                deletions: 1,
+                changed_files: 2,
+                mergeable: Mergeable::Mergeable,
+                review_decision: None,
+                reviewers: Vec::new(),
+                checks: Vec::new(),
+                labels: Vec::new(),
+                viewer_login: None,
+                local: Some(review::Local {
+                    repo_id: "r1".into(),
+                    repo_name: "r".into(),
+                    worktree_path: None,
+                    up_to_date: None,
+                }),
+            }));
+            view.page = Page::Changes;
+            view.diff = Some(Ok(ShownDiff {
+                head_oid: head_oid.clone(),
+                files,
+                selected: rename_ix,
+                prepared,
+                scroll: DiffScroll::default(),
+            }));
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        // 1. Pure rename offers Rendered and loads the unchanged head HTML.
+        let switch = cx.debug_bounds("review-toggle-html").expect("HTML toggle on pure rename");
+        cx.simulate_click(switch.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("html-preview-pane-after").is_some());
+        assert!(cx.debug_bounds("review-find-in-diff").is_none(), "Find hidden in rendered mode");
+        view.read_with(cx, |view, _| {
+            let sides = view.html_diffs.get(&rename_ix).unwrap().as_ref().unwrap();
+            assert!(sides.unchanged);
+            let html = sides.after.as_deref().unwrap();
+            assert!(html.contains(
+                "<head data-theme=\"dark\">\n<meta http-equiv=\"Content-Security-Policy\""
+            ));
+            assert!(html.contains("<p>Moved</p>"));
+        });
+
+        // 2. Jumping to a specific line in an HTML file exits Rendered mode so the line is visible.
+        view.update(cx, |view, cx| view.jump_to_file_line(edit_ix, Some(2), cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("diff-body").is_some(), "line jump reveals text diff");
+        assert!(cx.debug_bounds("review-find-in-diff").is_some(), "Find returns in text mode");
+        view.read_with(cx, |view, _| {
+            assert!(!view.rendered_preview);
+            assert!(view.html_surface_after.is_none());
+        });
+
+        // 3. Re-enabling Rendered, then opening an inline composer exits Rendered mode.
+        let switch = cx.debug_bounds("review-toggle-html").expect("HTML toggle");
+        cx.simulate_click(switch.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("html-preview-pane-after").is_some());
+        view.update_in(cx, |view, window, cx| {
+            view.open_composer(
+                InlineComposer::NewLine {
+                    commit_id: head_oid.clone(),
+                    path: "edit.html".into(),
+                    line: 2,
+                    side: DiffSide::Right,
+                },
+                1,
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("diff-body").is_some(), "composer reveals text diff");
+        view.read_with(cx, |view, _| {
+            assert!(!view.rendered_preview);
+            assert!(view.composer.is_some());
+            assert!(view.html_surface_after.is_none());
+        });
     }
 
     #[gpui_kit::test]

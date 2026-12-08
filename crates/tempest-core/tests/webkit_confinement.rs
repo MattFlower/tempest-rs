@@ -513,11 +513,11 @@ mod macos {
         };
         let raw_html = format!(
             "<!DOCTYPE html>\n\
-             <html lang=\"en\" class=\"dark-mode\">\n\
-             <head>\n\
+             <html lang=\"en\" class=\"dark-mode\" style=\"background-image:url(http://127.0.0.1:{blocked_port}/preview-html-bg)\">\n\
+             <head data-theme=\"dark\">\n\
                <title>Safe Preview</title>\n\
                <link rel=\"stylesheet\" href=\"http://127.0.0.1:{blocked_port}/preview-css\">\n\
-               <style>body {{ color: rgb(1, 2, 3); }}</style>\n\
+               <style>head[data-theme=\"dark\"] ~ body {{ color: rgb(1, 2, 3); }}</style>\n\
              </head>\n\
              <body>\n\
                <img src=\"http://127.0.0.1:{blocked_port}/preview-img\">\n\

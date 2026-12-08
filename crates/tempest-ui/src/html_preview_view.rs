@@ -26,9 +26,10 @@ use tempest_core::html_preview;
 use crate::theme;
 use crate::widgets::safe_http_url;
 
-/// Whether a rendered HTML toggle belongs on a file: it is HTML and not binary.
+/// Whether a rendered HTML toggle belongs on a file: rendered HTML preview is
+/// supported on macOS, and the file must be non-binary HTML.
 pub fn offers_rendered(path: &str, binary: bool) -> bool {
-    !binary && html_preview::is_html_path(path)
+    cfg!(target_os = "macos") && !binary && html_preview::is_html_path(path)
 }
 
 /// Identifies which HTML document is currently loaded into a preview surface so
@@ -657,8 +658,8 @@ mod tests {
 
     #[test]
     fn offers_rendered_matches_non_binary_html_only() {
-        assert!(offers_rendered("website/index.html", false));
-        assert!(offers_rendered("page.htm", false));
+        assert_eq!(offers_rendered("website/index.html", false), cfg!(target_os = "macos"));
+        assert_eq!(offers_rendered("page.htm", false), cfg!(target_os = "macos"));
         assert!(!offers_rendered("doc.xhtml", false));
         assert!(!offers_rendered("website/index.html", true));
         assert!(!offers_rendered("README.md", false));
